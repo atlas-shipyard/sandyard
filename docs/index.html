@@ -3,91 +3,334 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sandyard: a yard for each coding agent</title>
-<meta name="description" content="Design-stage open-source project: run each coding agent in its own sandboxed user on your Mac, Linux box or VPS.">
+<title>Sandyard</title>
+<meta name="description" content="Design-stage open-source project: run each coding agent as its own sandboxed user on your Mac, Linux box or VPS.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sofia+Sans+Condensed:wght@700;800&family=Instrument+Sans:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
-  :root {
-    --bg: #fbfaf7; --fg: #1d1c1a; --muted: #5f5c55; --line: #e4e1da;
-    --accent: #8a5a12; --warn-bg: #fff4dc; --warn-line: #e8c77a; --code: #f1efe9;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #161513; --fg: #ece9e2; --muted: #a8a399; --line: #2e2c28;
-      --accent: #e0b062; --warn-bg: #2a2211; --warn-line: #6b5420; --code: #22201d;
-    }
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--fg);
-    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }
-  main { max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
-  h1 { font-size: 2.2rem; line-height: 1.15; margin: 0 0 .5rem; letter-spacing: -.01em; }
-  h2 { font-size: 1.15rem; margin: 2.5rem 0 .75rem; }
-  p.lede { font-size: 1.2rem; color: var(--muted); margin: 0 0 1.5rem; }
-  .status {
-    border: 1px solid var(--warn-line); background: var(--warn-bg);
-    border-radius: 8px; padding: .9rem 1rem; margin: 0 0 2rem;
-  }
-  .status strong { display: block; }
-  ul { padding-left: 1.2rem; }
-  li { margin: .3rem 0; }
-  table { width: 100%; border-collapse: collapse; font-size: .95rem; }
-  th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-weight: 600; }
-  code { background: var(--code); padding: .1rem .35rem; border-radius: 4px; font-size: .9em; }
-  a { color: var(--accent); }
-  .links { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0 0; }
-  .links a {
-    text-decoration: none; border: 1px solid var(--line); border-radius: 8px;
-    padding: .5rem .9rem; font-weight: 600;
-  }
-  .links a:hover { border-color: var(--accent); }
-  footer { margin-top: 3rem; color: var(--muted); font-size: .9rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+/* VOICE occasion, but sober: an open-source security project at design stage
+   IDEA a surveyor's site plan of a yard: fenced plots on sand, one gate out
+   PICTURE the machine drawn as a plan: three fenced yards, your account walled off, the proxy gate, allowed and denied hosts
+   COLOUR sand ground and paper, dark ink, cobalt for allowed paths, signal red for denied
+   TYPE Sofia Sans Condensed 800 + Instrument Sans, JetBrains Mono for commands
+   LAYOUT laptop: title row with status note at right, plan full width beneath; phone: title, status, plan drawn vertically */
+:root{color-scheme:light dark;
+--bg:light-dark(#fffdf8,#14120e);--sand:light-dark(#ecd9ae,#262015);--plot:light-dark(#f6ead0,#1d1810);--grain:light-dark(#e6d3a6,#2e2617);
+--ink:light-dark(#1c1a16,#f3ead6);--mute:light-dark(#5a5346,#b9ae96);--line:light-dark(#d6c49b,#3a3122);--fence:light-dark(#7a6640,#a8956a);
+--blue:light-dark(#1f47c9,#86a6ff);--red:light-dark(#d23519,#ff7a63);--night:light-dark(#1b1813,#0b0a07)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+a{color:inherit}
+code,pre{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace}
+code{font-size:.88em;overflow-wrap:anywhere}
+.band{padding:clamp(36px,5vw,72px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2,h3{font-family:"Sofia Sans Condensed","Arial Narrow",sans-serif;font-weight:800;line-height:1.05;letter-spacing:-.01em;margin:0;text-wrap:balance}
+h1{font-size:clamp(44px,6.4vw,84px)}
+h2{font-size:clamp(32px,3.6vw,48px);margin-bottom:20px}
+h3{font-size:24px;font-weight:700;margin-bottom:6px}
+p{margin:0 0 12px}
+.lede{font-size:clamp(18px,1.6vw,21px);max-width:38em;margin-top:18px}
+nav{position:sticky;top:0;z-index:5;background:var(--sand);border-bottom:1px solid var(--line);padding:10px max(5vw,16px)}
+nav .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px}
+.brand{display:flex;align-items:center;gap:10px;font:800 24px/1 "Sofia Sans Condensed",sans-serif;text-decoration:none;margin-right:auto}
+nav a:not(.brand){text-decoration:none;font-weight:600;font-size:15px;padding:8px 0}
+nav a:not(.brand):hover{text-decoration:underline;text-underline-offset:4px}
+.hero{background:var(--sand)}
+#top{padding-top:clamp(28px,4vw,56px)}
+.top{display:grid;gap:24px 48px;align-items:end;margin-bottom:28px}
+@media(min-width:900px){.top{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
+.status{border:2px solid var(--ink);border-radius:12px;padding:16px 18px;background:var(--plot)}
+.status b{display:block;font-size:18px;margin-bottom:4px}
+.status p{margin:0;color:var(--mute)}
+.btns{display:flex;flex-wrap:wrap;gap:12px;margin-top:20px}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border-radius:999px;font-weight:600;text-decoration:none;border:2px solid var(--ink)}
+.btn.solid{background:var(--ink);color:var(--bg)}
+.btn:hover{background:var(--blue);border-color:var(--blue);color:var(--bg)}
+.btn:focus-visible,nav a:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.plan{background:var(--plot);border:2px solid var(--ink);border-radius:16px;padding:8px;margin:0}
+#planbox svg{display:block;width:100%}
+#planbox text{font-family:"Instrument Sans",sans-serif;fill:var(--ink)}
+#planbox .m{font-family:"JetBrains Mono",monospace}
+.legend{display:flex;flex-wrap:wrap;gap:8px 24px;margin:14px 4px 0;font-size:14px;color:var(--mute)}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.k{display:inline-block;flex:none;width:26px;height:0;border-top:3px solid var(--blue)}
+.k.no{border-top:3px dashed var(--red)}
+.cols{display:grid;gap:28px 40px}
+@media(min-width:900px){.cols.three{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(min-width:960px){.cols.split{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr)}}
+.cols p{color:var(--mute)}
+.why h3{border-top:3px solid var(--ink);padding-top:14px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:11px 12px 11px 0;border-bottom:1px solid var(--line)}
+thead th{border-bottom:2px solid var(--ink);font-size:14px}
+tbody th{font-weight:600;white-space:nowrap}
+.tbd{color:var(--red);font-weight:600;white-space:nowrap}
+pre{margin:0;background:var(--night);color:#efe6d0;border-radius:12px;padding:18px 20px;font-size:14px;line-height:1.7;overflow-x:auto}
+pre .c{color:#a99d82}
+.note{font-size:14px;color:var(--mute);margin-top:10px}
+.dark{background:var(--night);color:#f3ead6}
+.dark h2,.dark h3{color:#f3ead6}
+.dark p,.dark li{color:#cfc4ab}
+.limits{list-style:none;padding:0;margin:0;display:grid;gap:14px}
+.limits li{padding-left:34px;position:relative}
+.limits li::before{content:"";position:absolute;left:4px;top:7px;width:14px;height:14px;background:linear-gradient(45deg,transparent 42%,#ff7a63 42% 58%,transparent 58%),linear-gradient(-45deg,transparent 42%,#ff7a63 42% 58%,transparent 58%)}
+.limits b{color:#f3ead6}
+.dark th,.dark td{border-color:#3a3122}
+.dark thead th{border-color:#f3ead6;color:#f3ead6}
+.dark tbody td:first-child{color:#f3ead6}
+.dark .tbd{color:#ff7a63}
+.road{list-style:none;padding:0;margin:8px 0 0;display:grid}
+.road li{position:relative;padding:0 18px 22px 30px;border-left:3px solid var(--ink)}
+.road li::before{content:"";position:absolute;left:-11px;top:2px;width:16px;height:16px;border-radius:50%;background:var(--sand);border:3px solid var(--ink)}
+.road li.done::before{background:var(--ink)}
+.road b{display:block;font:800 22px/1.1 "Sofia Sans Condensed",sans-serif;margin-bottom:4px}
+.road span{display:block;font-size:13px;font-weight:600;color:var(--mute);margin-bottom:4px}
+.road p{font-size:15px;color:var(--mute);margin:0}
+@media(min-width:700px){.road{grid-template-columns:repeat(3,minmax(0,1fr))}.road li{border-left:0;border-top:3px solid var(--ink);padding:22px 20px 26px 0}.road li::before{left:0;top:-11px}}
+@media(min-width:1100px){.road{grid-template-columns:repeat(6,minmax(0,1fr))}}
+.hard{list-style:none;padding:0;margin:0 0 20px;display:grid;gap:10px}
+.hard li{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--plot)}
+footer{background:var(--sand);border-top:1px solid var(--line);padding:28px max(5vw,16px);font-size:14px;color:var(--mute)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-between}
+footer a{font-weight:600;color:var(--ink)}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack th,.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;white-space:normal}.stack th{padding-inline-start:0;font-size:16px}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;font-weight:600;color:var(--mute)}}
 </style>
 </head>
 <body>
-<main>
-  <h1>Sandyard</h1>
-  <p class="lede">Run each coding agent in its own yard on your Mac, Linux box or VPS: its own user, its own files, a network allowlist, and keys it never sees.</p>
-
-  <div class="status">
-    <strong>Design stage.</strong>
-    There is no code and nothing to install yet. Nothing has been tested or audited, so don't rely on it to protect anything. "Sandyard" is a working name.
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect x="2" y="2" width="22" height="22" rx="5" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="2.5 4" stroke-linecap="round"/><rect x="9" y="9" width="8" height="8" rx="2" fill="currentColor"/></svg>Sandyard</a>
+    <a href="#yard">How it works</a>
+    <a href="#limits">Limits</a>
+    <a href="#roadmap">Roadmap</a>
+    <a href="https://github.com/atlas-shipyard/sandyard">GitHub</a>
   </div>
+</nav>
 
-  <h2>The gap</h2>
-  <p>Coding agents now run with approvals off and can do anything their user account can. Each agent's built-in sandbox has its own rules, some are off by default, and none keeps several agents apart or keeps your logins out of reach. The VM-based tools put the agent in Linux, which leaves no Xcode and no Simulator.</p>
-  <p>Sandyard aims at several agents on one machine, Apple app work included, and the same model on a Linux box or VPS. No cloud, no VM required, no account.</p>
-
-  <h2>What a yard is meant to be</h2>
-  <table>
-    <tr><th></th><th>macOS</th><th>Linux and VPS</th></tr>
-    <tr><td>Identity</td><td>A separate, non-admin user</td><td>A separate user, no sudo</td></tr>
-    <tr><td>Files</td><td>Unix permissions plus Seatbelt</td><td>Unix permissions plus Landlock</td></tr>
-    <tr><td>Network</td><td>pf rule by user (to be proven), local allowlist proxy</td><td>nftables rule by user, same proxy</td></tr>
-    <tr><td>Secrets</td><td colspan="2">Kept outside the yard; the proxy adds them for allowed hosts</td></tr>
-  </table>
-
-  <h2>What it will not protect against</h2>
-  <ul>
-    <li>Kernel bugs. A yard is not a VM.</li>
-    <li>Data sent out through a host you allowed.</li>
-    <li>Harmful calls made with a credential you gave the yard.</li>
-    <li>Files the agent writes that you later run yourself, like build scripts and Git hooks.</li>
-    <li>Malicious packages from registries you allowed.</li>
-  </ul>
-
-  <h2>First milestone</h2>
-  <p>Grok Build sandbox profiles that work with <code>xcodebuild</code>, SwiftPM and the Simulator, plus the first escape tests: reading <code>~/.ssh</code>, another yard, the local network, an unlisted host. Results, including what fails, will be published in the repository.</p>
-
-  <div class="links">
-    <a href="https://github.com/atlas-shipyard/sandyard">Repository</a>
-    <a href="design.html">Design notes</a>
-    <a href="threat-model.html">Threat model</a>
+<header class="band hero" id="top">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>A fenced yard for every coding agent</h1>
+        <p class="lede">Sandyard will run each agent as its own user on your Mac, Linux box or VPS, with a kernel sandbox profile, a network allowlist and your keys kept outside. It is built first for Apple app work, where agents need Xcode and the Simulator.</p>
+      </div>
+      <div>
+        <div class="status">
+          <b>Design stage</b>
+          <p>There is no code yet. Nothing has been tested or audited, so don't rely on it to protect anything. "Sandyard" is a working name.</p>
+        </div>
+        <div class="btns">
+          <a class="btn solid" href="https://github.com/atlas-shipyard/sandyard/blob/main/docs/design.md">Read the design</a>
+          <a class="btn" href="https://github.com/atlas-shipyard/sandyard">Follow on GitHub</a>
+        </div>
+      </div>
+    </div>
+    <figure class="plan">
+      <div id="planbox" role="img" aria-label="Plan of one machine: three fenced yards, each running an agent as its own user. Your account and keys sit outside the yards. All traffic leaves through a proxy that allows github.com and api.x.ai and denies the home network and unlisted hosts."></div>
+    </figure>
+    <div class="legend">
+      <span><i class="k"></i>Allowed, through the yard's proxy</span>
+      <span><i class="k no"></i>Denied by user permissions, the sandbox profile or the firewall</span>
+      <span>The planned design. None of these boundaries is built yet.</span>
+    </div>
   </div>
+</header>
 
-  <footer>Open source under Apache-2.0. Report security problems privately through the repository's Security tab.</footer>
-</main>
+<section class="band">
+  <div class="wrap">
+    <h2>Agents run with approvals off. The boundary has to sit outside them.</h2>
+    <div class="cols three why">
+      <div><h3>Full access is the norm</h3><p>Agents run with <code>--always-approve</code>, <code>--dangerously-skip-permissions</code> or full access. A confused or prompt-injected agent can do whatever its user account can.</p></div>
+      <div><h3>Every tool has its own sandbox</h3><p>Each has different rules, and some are off by default. None keeps several agents apart from each other, and none keeps your logins out of reach.</p></div>
+      <div><h3>VM sandboxes mean Linux</h3><p>Docker Sandboxes, OpenShell and Microsandbox put the agent in a Linux guest. Fine for web work, but there is no Xcode and no Simulator in there.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="yard" style="padding-top:0">
+  <div class="wrap">
+    <h2>A yard is four OS-native layers. No VM, daemon or account.</h2>
+    <div class="cols split">
+      <div>
+        <table class="stack">
+          <thead><tr><th>Layer</th><th>macOS</th><th>Linux and VPS</th></tr></thead>
+          <tbody>
+            <tr><th>Identity</th><td data-l="macOS">A standard user <code>yard-&lt;name&gt;</code>, home mode 700</td><td data-l="Linux, VPS">A user with no sudo, not in the docker group</td></tr>
+            <tr><th>Files</th><td data-l="macOS">Unix permissions plus a Seatbelt profile</td><td data-l="Linux, VPS">Unix permissions plus Landlock</td></tr>
+            <tr><th>Network</th><td data-l="macOS">pf rule by user, to be proven, then the allowlist proxy</td><td data-l="Linux, VPS">nftables rule by user, then the same proxy</td></tr>
+            <tr><th>Secrets</th><td data-l="macOS">Held by the proxy, added only for the right host</td><td data-l="Linux, VPS">The same</td></tr>
+            <tr><th>Limits</th><td data-l="macOS">Process and file limits only</td><td data-l="Linux, VPS">systemd memory, CPU and task limits</td></tr>
+            <tr><th>Simulator</th><td data-l="macOS">One per yard, approach to be proven</td><td data-l="Linux, VPS">Android emulator, later</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <pre><span class="c"># once, as admin</span>
+sandyard init
+sandyard yard add build-1 --profile xcode
+sandyard share ~/code/app --to build-1 --mode clone
+sandyard net allow build-1 github.com api.x.ai
+
+<span class="c"># any CLI agent, approvals off, inside the yard</span>
+sandyard run build-1 -- grok -p "fix the tests"
+sandyard run build-1 claude
+sandyard sim build-1
+sandyard status</pre>
+        <p class="note">A sketch of the planned CLI. It will change. One binary, one small root helper with fixed verbs, one <code>yard.toml</code> per yard that names secrets but never holds them.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band dark" id="limits">
+  <div class="wrap">
+    <h2>What a yard won't stop, said up front</h2>
+    <div class="cols split">
+      <ul class="limits">
+        <li><b>Kernel or hypervisor bugs.</b> A yard is a user plus a sandbox profile, not a VM. An optional VM backend comes later.</li>
+        <li><b>Data sent out through a host you allowed.</b> A push to an attacker's repo is still a push to github.com.</li>
+        <li><b>Harmful calls made with a credential the yard may use.</b> The proxy keeps the key out of reach, not the request.</li>
+        <li><b>Files the agent writes that you later run yourself:</b> build scripts, package scripts, Git hooks, editor tasks. Review what you merge.</li>
+        <li><b>Malicious packages from registries you allowed.</b></li>
+        <li><b>Bugs in the root helper.</b> It is kept small enough to read in one sitting, but it still has to be right.</li>
+      </ul>
+      <div>
+        <h3>Escape tests for the first milestone</h3>
+        <p>Each must fail from inside a yard. Results, failures included, will be published in the repository.</p>
+        <table>
+          <thead><tr><th>Attempt</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Read <code>~/.ssh</code> or the keychain files</td><td class="tbd">Not run</td></tr>
+            <tr><td>Read or write another yard</td><td class="tbd">Not run</td></tr>
+            <tr><td>Reach the home network or tailnet</td><td class="tbd">Not run</td></tr>
+            <tr><td>Reach a host not on the list</td><td class="tbd">Not run</td></tr>
+            <tr><td>Write outside home, workspace and temp</td><td class="tbd">Not run</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band hero" id="roadmap">
+  <div class="wrap">
+    <h2>Mac first, then Linux and VPS</h2>
+    <ol class="road">
+      <li class="done"><b>M0</b><span>Done</span><p>Public repo, design notes, threat model, license and security policy.</p></li>
+      <li><b>M1</b><span>Next</span><p>Grok Build sandbox profiles that work with xcodebuild, SwiftPM and simctl. First escape tests.</p></li>
+      <li><b>v0.1</b><span>macOS</span><p>Yards, share modes, Seatbelt profiles, pf plus proxy, a Simulator per yard, tests in CI.</p></li>
+      <li><b>v0.2</b><span>Linux and VPS</span><p>The same CLI on Landlock, nftables and systemd scopes. Tested on Ubuntu and Arch.</p></li>
+      <li><b>v0.3</b><span>Secrets</span><p>The proxy adds API keys. An audit log, and a check for files the host will run.</p></li>
+      <li><b>Later</b><span>Options</span><p>An optional VM backend, a Homebrew tap, fuller docs.</p></li>
+    </ol>
+    <p class="note">The implementation language is still open. Go is the lean, for one static binary and a solid HTTP proxy in the standard library; Rust is the alternative.</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap cols split">
+    <div>
+      <h2>Help with the hard parts</h2>
+      <ul class="hard">
+        <li><b>Nested Seatbelt.</b> Xcode and SwiftPM sandbox themselves, and a sandbox inside a sandbox breaks <code>swift</code> and <code>xcodebuild</code>.</li>
+        <li><b>pf rules by user</b> still have to be proven on macOS 26. The fallbacks are a Network Extension or a per-app firewall.</li>
+        <li><b>A Simulator for a second user.</b> macOS ties the WindowServer to the logged-in user, so it runs headless or behind a fixed <code>simctl</code> bridge.</li>
+      </ul>
+      <div class="btns">
+        <a class="btn solid" href="https://github.com/atlas-shipyard/sandyard/issues">Open an issue</a>
+        <a class="btn" href="https://github.com/atlas-shipyard/sandyard/security/advisories/new">Report a vulnerability privately</a>
+      </div>
+    </div>
+    <div>
+      <h3>Prior art and thanks</h3>
+      <p>SandVault, nono, Anthropic's sandbox-runtime, NVIDIA OpenShell, Docker Sandboxes, and the sandboxes built into Claude Code, Codex, Copilot and Grok Build. Sandyard borrows their ideas, credits them, and contributes upstream what fits there.</p>
+      <h3 style="margin-top:24px">Read more</h3>
+      <p><a href="https://github.com/atlas-shipyard/sandyard/blob/main/docs/design.md">Design notes</a>, <a href="https://github.com/atlas-shipyard/sandyard/blob/main/docs/threat-model.md">threat model</a> and <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">security policy</a>.</p>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>Sandyard (working name). Open source under Apache-2.0.</span>
+    <span>Questions and ideas: <a href="https://github.com/atlas-shipyard/sandyard/issues">GitHub issues</a></span>
+  </div>
+</footer>
+
+<script>
+{
+const box=document.getElementById('planbox');
+const yards=[{n:'yard-build-1',a:'grok -p'},{n:'yard-build-2',a:'claude'},{n:'yard-review',a:'codex'}];
+const hosts=[{h:'github.com',ok:1,m:1},{h:'api.x.ai',ok:1,m:1},{h:'home network',ok:0},{h:'unlisted hosts',s:'other hosts',ok:0}];
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const T=(x,y,t,c,a)=>`<text x="${x}" y="${y}" class="${c||''}" ${a||''}>${t}</text>`;
+const X=(x,y)=>`<path d="M${x-6} ${y-6}l12 12M${x+6} ${y-6}l-12 12" stroke="var(--red)" stroke-width="3" stroke-linecap="round"/>`;
+const yard=(x,y,w,h,d,full)=>{
+  let g=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="url(#hatch)" stroke="var(--fence)" stroke-width="1.5"/>`;
+  g+=`<rect x="${x+5}" y="${y+5}" width="${w-10}" height="${h-10}" rx="7" fill="none" stroke="var(--fence)" stroke-width="4" stroke-dasharray="1 10" stroke-linecap="round"/>`;
+  g+=`<rect x="${x+16}" y="${y+16}" width="32" height="24" rx="5" fill="var(--ink)"/>`+T(x+22,y+33,'&gt;_','m','font-size="12" style="fill:var(--plot)"');
+  g+=T(x+58,y+34,d.n,'','font-size="16" font-weight="600"');
+  if(full){g+=T(x+18,y+68,'Own user and home','','font-size="14" style="fill:var(--mute)"')+T(x+18,y+88,'Workspace: a clone','','font-size="14" style="fill:var(--mute)"')}
+  g+=T(x+18,y+h-18,'runs '+d.a,'m','font-size="13"');
+  return g;
+};
+const box2=(x,y,w,h,title,sub,fill,ink)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${fill}" stroke="var(--ink)" stroke-width="2"/>`+T(x+14,y+26,title,'',`font-size="16" font-weight="600" style="fill:${ink}"`)+T(x+14,y+46,sub,'',`font-size="13" style="fill:${ink}"`);
+const pill=(x,y,w,d)=>`<rect x="${x}" y="${y}" width="${w}" height="40" rx="20" fill="var(--bg)" stroke="${d.ok?'var(--blue)':'var(--red)'}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`+(d.ok?`<path d="M${x+14} ${y+20}l5 5 9-10" fill="none" stroke="var(--blue)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`:X(x+21,y+20))+T(x+38,y+25,w<170&&d.s?d.s:d.h,d.m?'m':'','font-size="14"');
+const draw=()=>{
+  const W=box.clientWidth;if(!W)return;
+  const wide=W>=900,m=14;let H,o='',tok='';
+  if(wide){
+    H=440;const x0=m,y0=40,x1=Math.round(W*.72),bot=H-12,pad=18,sc=168,sx=x1-pad-sc,ax=x0+pad,aw=sx-28-ax;
+    const hy=y0+pad,hh=56,gap=30,yw=(aw-2*gap)/3,yt=hy+hh+44,yb=bot-58,bus=bot-28,py=(yt+yb)/2-36;
+    o+=T(x0,26,'Your Mac, Linux box or VPS','','font-size="15" font-weight="600"');
+    o+=`<rect x="${x0}" y="${y0}" width="${x1-x0}" height="${bot-y0}" rx="14" fill="none" stroke="var(--ink)" stroke-width="2"/>`;
+    o+=box2(ax,hy,aw,hh,'Your own account','~/.ssh, keychain, browser logins, ~/code','var(--bg)','var(--ink)');
+    o+=box2(sx,hy,sc,hh,'Keys','held outside every yard','var(--bg)','var(--ink)');
+    yards.forEach((d,i)=>{const x=ax+i*(yw+gap);o+=yard(x,yt,yw,yb-yt,d,1);
+      o+=`<path d="M${x+yw/2} ${yt} V${hy+hh}" stroke="var(--red)" stroke-width="2.5" stroke-dasharray="6 5"/>`+X(x+yw/2,(yt+hy+hh)/2);
+      if(i)o+=X(x-gap/2,(yt+yb)/2);
+      o+=`<path d="M${x+yw/2} ${yb} V${bus}" stroke="var(--blue)" stroke-width="2.5" fill="none"/>`;});
+    o+=`<path d="M${ax+yw/2} ${bus} H${sx+sc/2} V${py+72}" stroke="var(--blue)" stroke-width="2.5" fill="none"/>`;
+    o+=`<path d="M${sx+sc/2} ${hy+hh} V${py}" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="2 4"/>`;
+    const hx=x1+34,hw=Math.min(W-m-hx,250),n=hosts.length,step=58,top=(yt+yb)/2-(n*step-18)/2,sy=py+36;
+    o+=T(hx,top-14,'The internet','','font-size="14" style="fill:var(--mute)"');
+    hosts.forEach((d,i)=>{const y=top+i*step,c=d.ok?'var(--blue)':'var(--red)';
+      o+=`<path d="M${sx+sc} ${sy} C${x1+10} ${sy} ${hx-24} ${y+20} ${hx} ${y+20}" fill="none" stroke="${c}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`;
+      if(!d.ok)o+=X(x1,sy+(y+20-sy)*.5);
+      o+=pill(hx,y,hw,d);
+      if(i==0)tok=`M${ax+yw/2} ${yb} V${bus} H${sx+sc/2} V${py+72} L${sx+sc} ${sy} C${x1+10} ${sy} ${hx-24} ${y+20} ${hx} ${y+20}`;});
+    o+=box2(sx,py,sc,72,'Proxy','allowlist for each yard','var(--blue)','var(--bg)');
+  }else{
+    const x0=m,y0=40,x1=W-m,pad=14,ax=x0+pad,ar=x1-pad,tx=ar-22,yw=tx-14-ax,hy=y0+pad,hh=56,yh=74,gap=28,yt=hy+hh+34;
+    o+=T(x0,26,'Your Mac, Linux box or VPS','','font-size="15" font-weight="600"');
+    yards.forEach((d,i)=>{const y=yt+i*(yh+gap);o+=yard(ax,y,yw,yh,d,0);
+      o+=`<path d="M${ax+yw} ${y+yh/2} H${tx}" stroke="var(--blue)" stroke-width="2.5"/>`;
+      if(i)o+=X(ax+yw/2,y-gap/2);});
+    o+=`<path d="M${ax+yw/2} ${yt} V${hy+hh}" stroke="var(--red)" stroke-width="2.5" stroke-dasharray="6 5"/>`+X(ax+yw/2,(yt+hy+hh)/2);
+    const ye=yt+3*yh+2*gap,py=ye+30,mid=W/2,pw=ar-(mid-24);
+    o+=`<path d="M${tx} ${yt+yh/2} V${py}" stroke="var(--blue)" stroke-width="2.5"/>`;
+    o+=box2(ax,hy,ar-ax,hh,'Your own account','~/.ssh, keychain, logins, ~/code','var(--bg)','var(--ink)');
+    o+=box2(ax,py,mid-36-ax,64,'Your keys',W<480?'':'outside yards','var(--bg)','var(--ink)');
+    const bot=py+64+pad,ht=bot+44,cw=(W-2*m-28)/2;
+    o+=`<rect x="${x0}" y="${y0}" width="${x1-x0}" height="${bot-y0}" rx="14" fill="none" stroke="var(--ink)" stroke-width="2"/>`;
+    o+=T(m,ht-12,'The internet','','font-size="14" style="fill:var(--mute)"');
+    o+=`<path d="M${mid} ${py+64} V${ht+78}" stroke="var(--ink)" stroke-width="2.5"/>`;
+    hosts.forEach((d,i)=>{const L=i<2,y=ht+(i%2)*58,x=L?m:mid+14,c=d.ok?'var(--blue)':'var(--red)';
+      o+=`<path d="M${mid} ${y+20} H${L?x+cw:x}" stroke="${c}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`;
+      o+=pill(x,y,cw,d);});
+    o+=box2(mid-24,py,pw,64,'Proxy','allowlist per yard','var(--blue)','var(--bg)');
+    H=ht+58+40+10;
+    tok=`M${ax+yw} ${yt+yh/2} H${tx} V${py+32} L${mid} ${py+64} V${ht+20} H${m+cw}`;
+  }
+  const anim=still?'':`<circle r="5" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"><animateMotion dur="5s" repeatCount="indefinite" path="${tok}"/></circle>`;
+  box.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" aria-hidden="true"><defs><pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="var(--plot)"/><line x1="0" y1="0" x2="0" y2="9" stroke="var(--grain)" stroke-width="3"/></pattern></defs>${o}${anim}</svg>`;
+};
+const ro=new ResizeObserver(draw);ro.observe(box);
+}
+</script>
 </body>
 </html>
