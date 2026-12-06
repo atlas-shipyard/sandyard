@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sandyard: a yard for each coding agent</title>
+<meta name="description" content="Design-stage open-source project: run each coding agent in its own sandboxed user on your Mac, Linux box or VPS.">
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1d1c1a; --muted: #5f5c55; --line: #e4e1da;
+    --accent: #8a5a12; --warn-bg: #fff4dc; --warn-line: #e8c77a; --code: #f1efe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161513; --fg: #ece9e2; --muted: #a8a399; --line: #2e2c28;
+      --accent: #e0b062; --warn-bg: #2a2211; --warn-line: #6b5420; --code: #22201d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+  h1 { font-size: 2.2rem; line-height: 1.15; margin: 0 0 .5rem; letter-spacing: -.01em; }
+  h2 { font-size: 1.15rem; margin: 2.5rem 0 .75rem; }
+  p.lede { font-size: 1.2rem; color: var(--muted); margin: 0 0 1.5rem; }
+  .status {
+    border: 1px solid var(--warn-line); background: var(--warn-bg);
+    border-radius: 8px; padding: .9rem 1rem; margin: 0 0 2rem;
+  }
+  .status strong { display: block; }
+  ul { padding-left: 1.2rem; }
+  li { margin: .3rem 0; }
+  table { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; }
+  code { background: var(--code); padding: .1rem .35rem; border-radius: 4px; font-size: .9em; }
+  a { color: var(--accent); }
+  .links { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0 0; }
+  .links a {
+    text-decoration: none; border: 1px solid var(--line); border-radius: 8px;
+    padding: .5rem .9rem; font-weight: 600;
+  }
+  .links a:hover { border-color: var(--accent); }
+  footer { margin-top: 3rem; color: var(--muted); font-size: .9rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sandyard</h1>
+  <p class="lede">Run each coding agent in its own yard on your Mac, Linux box or VPS: its own user, its own files, a network allowlist, and keys it never sees.</p>
+
+  <div class="status">
+    <strong>Design stage.</strong>
+    There is no code and nothing to install yet. Nothing has been tested or audited, so don't rely on it to protect anything. "Sandyard" is a working name.
+  </div>
+
+  <h2>The gap</h2>
+  <p>Coding agents now run with approvals off and can do anything their user account can. Each agent's built-in sandbox has its own rules, some are off by default, and none keeps several agents apart or keeps your logins out of reach. The VM-based tools put the agent in Linux, which leaves no Xcode and no Simulator.</p>
+  <p>Sandyard aims at several agents on one machine, Apple app work included, and the same model on a Linux box or VPS. No cloud, no VM required, no account.</p>
+
+  <h2>What a yard is meant to be</h2>
+  <table>
+    <tr><th></th><th>macOS</th><th>Linux and VPS</th></tr>
+    <tr><td>Identity</td><td>A separate, non-admin user</td><td>A separate user, no sudo</td></tr>
+    <tr><td>Files</td><td>Unix permissions plus Seatbelt</td><td>Unix permissions plus Landlock</td></tr>
+    <tr><td>Network</td><td>pf rule by user (to be proven), local allowlist proxy</td><td>nftables rule by user, same proxy</td></tr>
+    <tr><td>Secrets</td><td colspan="2">Kept outside the yard; the proxy adds them for allowed hosts</td></tr>
+  </table>
+
+  <h2>What it will not protect against</h2>
+  <ul>
+    <li>Kernel bugs. A yard is not a VM.</li>
+    <li>Data sent out through a host you allowed.</li>
+    <li>Harmful calls made with a credential you gave the yard.</li>
+    <li>Files the agent writes that you later run yourself, like build scripts and Git hooks.</li>
+    <li>Malicious packages from registries you allowed.</li>
+  </ul>
+
+  <h2>First milestone</h2>
+  <p>Grok Build sandbox profiles that work with <code>xcodebuild</code>, SwiftPM and the Simulator, plus the first escape tests: reading <code>~/.ssh</code>, another yard, the local network, an unlisted host. Results, including what fails, will be published in the repository.</p>
+
+  <div class="links">
+    <a href="https://github.com/atlas-shipyard/sandyard">Repository</a>
+    <a href="design.html">Design notes</a>
+    <a href="threat-model.html">Threat model</a>
+  </div>
+
+  <footer>Open source under Apache-2.0. Report security problems privately through the repository's Security tab.</footer>
+</main>
+</body>
+</html>
