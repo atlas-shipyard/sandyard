@@ -91,6 +91,15 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump python3-venv >/dev/null
           dpkg-query -W bubblewrap
 
+      # GitHub keeps the services of its user running without a login. An ordinary computer does
+      # not, and some tests look at exactly this. Each step that needs the services logs in itself.
+      - name: End the services of this user with the last logout, as everywhere else
+        run: |
+          [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
+          set -euo pipefail
+          sudo loginctl disable-linger "$(id -un)"
+          test ! -e "/var/lib/systemd/linger/$(id -un)"
+
       - name: Download and check nono 0.83.0
         env:
           NONO_ARCHIVE_URL: "https://github.com/nolabs-ai/nono/releases/download/v0.83.0/nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz"

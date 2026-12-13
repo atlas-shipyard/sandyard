@@ -1,284 +1,154 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sandyard</title>
-<meta name="description" content="Linux launcher for running autonomous coding agents in closed workspaces (yards) using bubblewrap, nono, systemd limits, and a network filter.">
-<style>
-:root{color-scheme:light dark;
---bg:light-dark(#fffdf8,#14120e);--sand:light-dark(#ecd9ae,#262015);--plot:light-dark(#f6ead0,#1d1810);--grain:light-dark(#e6d3a6,#2e2617);
---ink:light-dark(#1c1a16,#f3ead6);--mute:light-dark(#5a5346,#b9ae96);--line:light-dark(#d6c49b,#3a3122);--fence:light-dark(#7a6640,#a8956a);
---blue:light-dark(#1f47c9,#86a6ff);--red:light-dark(#d23519,#ff7a63);--night:light-dark(#1b1813,#0b0a07)}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
-html{scroll-padding-top:72px}
-body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
-a{color:inherit}
-code,pre{font-family:ui-monospace,"Liberation Mono",Menlo,monospace}
-code{font-size:.88em;overflow-wrap:anywhere}
-.band{padding:clamp(36px,5vw,72px) max(5vw,16px)}
-.wrap{max-width:1240px;margin:0 auto}
-h1,h2,h3{font-family:"Arial Narrow","Liberation Sans Narrow",system-ui,sans-serif;font-weight:800;line-height:1.06;letter-spacing:-.01em;margin:0;text-wrap:balance}
-h1{font-size:clamp(42px,6vw,78px)}
-h2{font-size:clamp(30px,3.4vw,44px);margin-bottom:20px}
-h3{font-size:23px;font-weight:700;margin-bottom:6px}
-p{margin:0 0 12px}
-.lede{font-size:clamp(18px,1.5vw,20px);max-width:39em;margin-top:16px}
-nav{position:sticky;top:0;z-index:5;background:var(--sand);border-bottom:1px solid var(--line);padding:10px max(5vw,16px)}
-nav .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px}
-.brand{display:flex;align-items:center;gap:10px;font:800 24px/1 "Arial Narrow","Liberation Sans Narrow",sans-serif;text-decoration:none;margin-right:auto}
-nav a:not(.brand){text-decoration:none;font-weight:600;font-size:15px;padding:8px 0}
-nav a:not(.brand):hover{text-decoration:underline;text-underline-offset:4px}
-.hero{background:var(--sand)}
-#top{padding-top:clamp(28px,4vw,52px)}
-.top{display:grid;gap:24px 48px;align-items:end;margin-bottom:26px}
-@media(min-width:900px){.top{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
-.status{border:2px solid var(--ink);border-radius:12px;padding:16px 18px;background:var(--plot)}
-.status b{display:block;font-size:18px;margin-bottom:4px}
-.status p{margin:0;color:var(--mute)}
-.btns{display:flex;flex-wrap:wrap;gap:12px;margin-top:18px}
-.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 20px;border-radius:999px;font-weight:600;text-decoration:none;border:2px solid var(--ink)}
-.btn.solid{background:var(--ink);color:var(--bg)}
-.btn:hover{background:var(--blue);border-color:var(--blue);color:var(--bg)}
-.btn:focus-visible,nav a:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
-.plan{background:var(--plot);border:2px solid var(--ink);border-radius:16px;padding:8px;margin:0}
-#planbox svg{display:block;width:100%}
-#planbox text{font-family:ui-sans-serif,system-ui,sans-serif;fill:var(--ink)}
-#planbox .m{font-family:ui-monospace,Menlo,monospace}
-.legend{display:flex;flex-wrap:wrap;gap:8px 24px;margin:14px 4px 0;font-size:14px;color:var(--mute)}
-.legend span{display:inline-flex;align-items:center;gap:8px}
-.k{display:inline-block;flex:none;width:26px;height:0;border-top:3px solid var(--blue)}
-.k.no{border-top:3px dashed var(--red)}
-.cols{display:grid;gap:28px 40px}
-@media(min-width:900px){.cols.three{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(min-width:960px){.cols.split{grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}}
-.cols p{color:var(--mute)}
-.why h3{border-top:3px solid var(--ink);padding-top:14px}
-table{width:100%;border-collapse:collapse;font-size:15px}
-th,td{text-align:left;vertical-align:top;padding:10px 12px 10px 0;border-bottom:1px solid var(--line)}
-thead th{border-bottom:2px solid var(--ink);font-size:14px}
-tbody th{font-weight:600;white-space:nowrap}
-pre{margin:0;background:var(--night);color:#efe6d0;border-radius:12px;padding:18px 20px;font-size:14px;line-height:1.7;overflow-x:auto}
-pre .c{color:#a99d82}
-.note{font-size:14px;color:var(--mute);margin-top:10px}
-.dark{background:var(--night);color:#f3ead6}
-.dark h2,.dark h3{color:#f3ead6}
-.dark p,.dark li{color:#cfc4ab}
-.dark a{color:#f3ead6}
-.limits{list-style:none;padding:0;margin:0;display:grid;gap:14px}
-.limits li{padding-left:32px;position:relative}
-.limits li::before{content:"";position:absolute;left:4px;top:7px;width:14px;height:14px;background:linear-gradient(45deg,transparent 42%,#ff7a63 42% 58%,transparent 58%),linear-gradient(-45deg,transparent 42%,#ff7a63 42% 58%,transparent 58%)}
-.limits b{color:#f3ead6}
-.road{list-style:none;padding:0;margin:8px 0 0;display:grid}
-.road li{position:relative;padding:0 18px 22px 30px;border-left:3px solid var(--ink)}
-.road li::before{content:"";position:absolute;left:-11px;top:2px;width:16px;height:16px;border-radius:50%;background:var(--sand);border:3px solid var(--ink)}
-.road li.done::before{background:var(--ink)}
-.road b{display:block;font:800 22px/1.1 "Arial Narrow","Liberation Sans Narrow",sans-serif;margin-bottom:4px}
-.road span{display:block;font-size:13px;font-weight:600;color:var(--mute);margin-bottom:4px}
-.road p{font-size:15px;color:var(--mute);margin:0}
-@media(min-width:800px){.road{grid-template-columns:repeat(4,minmax(0,1fr))}.road li{border-left:0;border-top:3px solid var(--ink);padding:22px 20px 10px 0}.road li::before{left:0;top:-11px}}
-footer{background:var(--sand);border-top:1px solid var(--line);padding:26px max(5vw,16px);font-size:14px;color:var(--mute)}
-footer .wrap{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-between}
-footer a{font-weight:600;color:var(--ink)}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sandyard — Isolated workspaces for coding agents on Linux</title>
+  <meta name="description" content="Run Claude Code, Codex or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Version 0.1 is unreleased.">
+  <meta property="og:title" content="Sandyard — Give your agent its own yard">
+  <meta property="og:description" content="An open-source Linux launcher for coding agents. Version 0.1 is unreleased.">
+  <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
+  <meta property="og:image:alt" content="Sandyard’s orange robot in a fenced island workspace">
+  <link rel="icon" href="assets/fence.svg">
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/home.css">
+  <script defer src="assets/site.js"></script>
+  <script defer src="assets/islands.js"></script>
 </head>
 <body>
-<nav>
-  <div class="wrap">
-    <a class="brand" href="#top"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect x="2" y="2" width="22" height="22" rx="5" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="2.5 4" stroke-linecap="round"/><rect x="9" y="9" width="8" height="8" rx="2" fill="currentColor"/></svg>Sandyard</a>
-    <a href="#yard">How it works</a>
-    <a href="#limits">Limits</a>
-    <a href="#roadmap">Roadmap</a>
-    <a href="guide.md">Guide</a>
-    <a href="https://github.com/atlas-shipyard/sandyard">GitHub</a>
-  </div>
-</nav>
-
-<header class="band hero" id="top">
-  <div class="wrap">
-    <div class="top">
-      <div>
-        <h1>A closed yard for every coding agent</h1>
-        <p class="lede">Sandyard lets Claude Code, Codex, or any command-line program work without asking before every step, inside a closed workspace with its own copy of your project. It cannot see the rest of your files and can open only the servers on a list, with no virtual machine and no extra user account.</p>
-      </div>
-      <div>
-        <div class="status">
-          <b>Version 0.1 &mdash; not released yet</b>
-          <p>Linux only: Arch, Omarchy, and Ubuntu 24.04 on 64-bit PCs. Unattended use is being tested. Do not rely on it until released.</p>
-        </div>
-        <div class="btns">
-          <a class="btn solid" href="guide.md">Read the guide</a>
-          <a class="btn" href="design.md">Design</a>
-          <a class="btn" href="limits.md">Limits</a>
-        </div>
-      </div>
-    </div>
-    <figure class="plan">
-      <div id="planbox" role="img" aria-label="Site plan of one Linux machine: three fenced yards running Claude Code, Codex, and npm test inside bubblewrap and nono. Your home folder and keys stay hidden from every yard. Allowed connections leave through each yard's filter, while private networks and unlisted servers are blocked."></div>
-    </figure>
-    <div class="legend">
-      <span><i class="k"></i>Allowed server, through the yard's filter</span>
-      <span><i class="k no"></i>Blocked by bubblewrap, nono, or the network filter</span>
-      <span>Same user account on Linux: host programs can reach into yards.</span>
-    </div>
-  </div>
+<div class="sky">
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="index.html"><img src="assets/fence.svg" width="36" height="36" alt="">Sandyard</a>
+  <nav aria-label="Main">
+    <a class="wide" href="index.html#work">How it works</a>
+    <a class="wide" href="#try">Try it</a>
+    <a href="limits.html">Limits</a>
+    <a href="guide.html">Docs</a>
+    <a class="wide" href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
+    <button hidden id="theme" aria-label="Dark mode" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 14a9 9 0 0 1-11-11A9.2 9.2 0 1 0 21 14Z"/></svg>
+    </button>
+  </nav>
 </header>
-
-<section class="band">
-  <div class="wrap">
-    <h2>Agents run with approvals off. The walls have to sit outside them.</h2>
-    <div class="cols three why">
-      <div><h3>Whole harness inside</h3><p>Sandyard wraps the agent, its <code>git</code> commands, build tools, and local MCP servers together in one yard so nothing runs outside the walls.</p></div>
-      <div><h3>Your folder stays untouched</h3><p>Each yard works in its own Git clone. Uncommitted files stay out unless admitted, and <code>sandyard diff</code> flags risky files before <code>sandyard land</code>.</p></div>
-      <div><h3>Fail closed by default</h3><p>If bubblewrap, verified <code>nono</code>, user namespaces, cgroup limits, or host-address checks fail, Sandyard refuses to start and runs nothing.</p></div>
+<main id="main">
+  <div class="wrap hero">
+    <div>
+      <div class="label"><i></i> Open source · Linux only</div>
+      <h1>Give your agent<br>its own <em>yard.</em></h1>
+      <p>Run Claude Code, Codex or any command-line agent in a fenced workspace. It gets its own copy of your project and can reach only servers on your list.</p>
+      <div class="actions">
+        <a href="guide.html">Read the guide <span aria-hidden="true">→</span></a>
+        <a href="https://github.com/atlas-shipyard/sandyard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> View source</a>
+      </div>
+      <small><b>Version 0.1, not released yet.</b> Do not rely on it until it is released.</small>
+    </div>
+    <div class="scene">
+      <div class="island" role="img" aria-label="A robot inside its own fenced yard. It tries the fence, stops and goes back to work on a commit.">
+        <img src="assets/yard.png" alt="">
+        <img src="assets/trees.png" alt="">
+        <div class="walker"><img src="assets/bot.png" alt=""></div>
+        <img src="assets/gate.png" alt="">
+        <canvas width="200" height="166"></canvas>
+      </div>
+      <button hidden id="pause" aria-pressed="false" aria-label="Pause animations"></button>
     </div>
   </div>
-</section>
-
-<section class="band" id="yard" style="padding-top:0">
-  <div class="wrap">
-    <h2>Built on Linux primitives and verified nono</h2>
-    <div class="cols split">
-      <div>
-        <table>
-          <thead><tr><th>Layer</th><th>Version 0.1 on Linux</th></tr></thead>
-          <tbody>
-            <tr><th>Identity</th><td>Rootless, under your own user account (separate OS users for servers later)</td></tr>
-            <tr><th>Files</th><td>Empty root via <code>bubblewrap</code> plus Landlock via SHA-256-verified <code>nono</code> 0.83.0; locked Git, shell, and agent settings</td></tr>
-            <tr><th>Network</th><td>Private loopback namespace, doorway socket verified by <code>SO_NETNS_COOKIE</code>, <code>CONNECT</code> filter (no port 80, plain HTTP, or private/host IPs)</td></tr>
-            <tr><th>Sign-in</th><td>Host keys stay outside; agent sign-ins live inside each yard's home (proxy-held API keys later)</td></tr>
-            <tr><th>Limits</th><td>Transient <code>systemd --user</code> service (3 GiB RAM, 256 processes, 1.5 CPUs, 12 h), shared slice cap, and disk-reserve stop</td></tr>
-            <tr><th>Review</th><td>Offline-yard <code>sandyard diff</code> (risks first) and fast-forward <code>sandyard land</code> with hooks and filters off</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div>
-        <pre><span class="c"># check protections on this computer</span>
-sandyard check
-
-<span class="c"># start an agent in a yard, allow a server if needed</span>
-sandyard run claude
-sandyard allow registry.npmjs.org
-
-<span class="c"># review risks and commits, then land on your branch</span>
-sandyard diff
-sandyard land
-sandyard delete --yard claude-1</pre>
-        <p class="note">Written in Rust. On Ubuntu 24.04, <code>sandyard setup</code> installs a narrow AppArmor rule once without turning off Ubuntu's namespace protection.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section class="band dark" id="limits">
-  <div class="wrap">
-    <h2>What a yard does not stop, said up front</h2>
-    <div class="cols split">
-      <ul class="limits">
-        <li><b>Linux kernel bugs.</b> Every yard shares the host kernel; a yard is not a virtual machine.</li>
-        <li><b>Other programs under your account.</b> Yards run as your Linux user, so host programs can reach into yards, their sign-ins, and logs.</li>
-        <li><b>The agent reading its yard sign-in.</b> In version 0.1, Claude Code and Codex sign-ins live inside the yard home.</li>
-        <li><b>Data leaving through allowed servers.</b> Sandyard limits which servers a yard can open; some host many sites, and traffic inside TLS is not inspected.</li>
-        <li><b>Destructive use of granted keys or accounts.</b> A credential given to a yard can do everything it allows on remote servers.</li>
-        <li><b>Landed code and allowed packages.</b> Once you land commits and build or open your project, that code runs normally outside the yard.</li>
-      </ul>
-      <div>
-        <h3>Read the full documentation</h3>
-        <p>The tests in <code>tests/</code> make a forbidden attempt inside a yard and, as a control, the same attempt outside it.</p>
-        <p><a href="guide.md">Guide</a> &middot; <a href="install.md">Install</a> &middot; <a href="commands.md">Commands</a> &middot; <a href="agents.md">Agents</a> &middot; <a href="problems.md">Problems</a> &middot; <a href="refusals.md">Refusals</a></p>
-        <p><a href="limits.md">Full limits</a> &middot; <a href="design.md">Design</a> &middot; <a href="threat-model.md">Threat model</a> &middot; <a href="../SECURITY.md">Security policy</a></p>
+  <div class="horizon"><div></div></div>
+  <div class="systems">Arch <span>✦</span> Omarchy <span>✦</span> Ubuntu 24.04 <b>64-bit PC (x86_64)</b></div>
+  <div class="wrap" id="work">
+    <div class="label">How it works</div>
+    <h2>From a copy to a commit.</h2>
+    <div class="story">
+      <div class="stage" aria-hidden="true"><canvas width="320" height="235"></canvas></div>
+      <div class="chapters">
+        <section class="chapter">
+          <div class="label">01 / Copy</div>
+          <h3>Start with a clean copy</h3>
+          <p>On the first run, Sandyard copies your committed branch into a yard with its own home folder. Uncommitted files stay out unless you let them in.</p>
+          <p>The agent can work with permission prompts off. If a required protection fails its check, Sandyard refuses to start.</p>
+          <a href="agents.html">See what each agent gets →</a>
+          <div class="command"><code>sandyard run claude</code></div>
+          <div class="illustration" role="img" aria-label="A copy of the project crosses into the yard. The owner’s home, keys and mail stay behind.">
+            <img src="assets/copy.png" width="320" height="235" alt="">
+            <canvas width="320" height="235"></canvas>
+          </div>
+        </section>
+        <section class="chapter">
+          <div class="label">02 / Servers</div>
+          <h3>Choose the servers</h3>
+          <p>Claude Code and Codex each start with a preset list. A plain command starts with no servers by default. Add a server and the change takes effect on the next run.</p>
+          <a href="commands.html#sandyard-allow">Read the server rules →</a>
+          <div class="command"><code>sandyard allow registry.npmjs.org</code></div>
+          <div class="illustration" role="img" aria-label="A bridge brings a package from the listed server. A request to the unlisted server falls short.">
+            <img src="assets/servers.png" width="320" height="235" alt="">
+            <canvas width="320" height="235"></canvas>
+          </div>
+        </section>
+        <section class="chapter">
+          <div class="label">03 / Review</div>
+          <h3>Review before you land</h3>
+          <p>The agent commits inside the yard. You inspect its commits offline with <code>diff</code>, which lists risks first. Then <code>land</code> can bring only the commits you saw onto your branch.</p>
+          <p>If your branch moved, Sandyard refuses to land. You push the changes yourself.</p>
+          <a href="guide.html">Follow a complete run →</a>
+          <div class="command"><code>sandyard diff</code><code>sandyard land</code></div>
+          <div class="illustration" role="img" aria-label="The commit opens on a table, risks first. Only after review can it cross to the owner’s branch.">
+            <img src="assets/review.png" width="320" height="235" alt="">
+            <canvas width="320" height="235"></canvas>
+          </div>
+        </section>
       </div>
     </div>
   </div>
-</section>
-
-<section class="band hero" id="roadmap">
-  <div class="wrap">
-    <h2>Linux first, then keys, servers, and macOS</h2>
-    <ol class="road">
-      <li class="done"><b>v0.1</b><span>Linux (not released yet)</span><p>Bubblewrap + nono 0.83.0, doorway filter, systemd limits, Claude Code &amp; Codex presets, offline diff and land. Unattended use being tested.</p></li>
-      <li><b>Next</b><span>Git &amp; API keys</span><p>Push-restricted Git route and proxy-held API keys that stay outside yards.</p></li>
-      <li><b>Servers</b><span>Multi-user Linux</span><p>Separate OS users per yard on Linux servers so host processes and yards sit under distinct accounts.</p></li>
-      <li><b>Later</b><span>VMs &amp; macOS</span><p>Optional VM backend for stronger kernel isolation, and macOS support once tested on a Mac.</p></li>
-    </ol>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <span>Sandyard v0.1 (not released yet). Open source under Apache-2.0.</span>
-    <span><a href="../SECURITY.md">Report a vulnerability</a> &middot; <a href="https://github.com/atlas-shipyard/sandyard">GitHub</a></span>
-  </div>
+  <section class="play" id="try">
+    <div class="wrap">
+      <div class="controls">
+        <div class="label">Inside the yard</div>
+        <h2>Try to get out</h2>
+        <p>You’re the agent. This illustrates real test results. No yard runs in your browser.</p>
+        <dl>
+          <dt>Read the owner’s file</dt>
+          <dd><samp>No such file or directory</samp>The file is outside the yard.</dd>
+          <dt>Open an unlisted server</dt>
+          <dd><samp>403</samp>The filter refuses the connection.</dd>
+          <dt>Plant a Git hook</dt>
+          <dd><samp>Read-only file system</samp>The agent can’t write to <code>.git/hooks/</code>.</dd>
+          <dt>Fill <code>/tmp</code></dt>
+          <dd><samp>ENOSPC</samp>No space left on device. The temporary folder has reached its limit.</dd>
+          <dt>Find the owner’s program</dt>
+          <dd><samp>program False</samp>The test looked for a running program outside the yard and couldn’t see it.</dd>
+        </dl>
+      </div>
+      <div class="console">
+        <canvas width="270" height="181" aria-hidden="true"></canvas>
+        <div class="display" hidden>
+          <div class="label">Inside the yard</div>
+          <div role="status" aria-atomic="true"></div>
+        </div>
+      </div>
+    </div>
+    <img class="dusk" src="assets/dusk.png" width="720" height="86" alt="">
+  </section>
+  <section class="limits">
+    <div class="wrap">
+      <div class="label">Limits</div>
+      <h2>What a yard doesn’t stop</h2>
+      <div class="risks">
+        <div><h3>Access from outside</h3><p>A kernel flaw can open a yard. Other programs running under your Linux account can read its files and sign-ins.</p></div>
+        <div><h3>Misuse of access</h3><p>The agent can read its yard sign-in and use every right you grant it. Data can leave through any allowed server.</p></div>
+        <div><h3>Harmful code</h3><p>Once you land a commit, its code can run under your account when you open or build the project. Read the changes carefully.</p></div>
+      </div>
+      <a href="limits.html">Read all limits →</a>
+      <a href="threat-model.html">Threat model →</a>
+    </div>
+  </section>
+</main>
+<footer class="wrap">
+  <strong>Sandyard · Apache-2.0</strong>
+  <a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
+  <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
+  <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
 </footer>
-
-<script>
-{
-const box=document.getElementById('planbox');
-const yards=[{n:'claude-1',a:'claude'},{n:'codex-1',a:'codex'},{n:'yard-1',a:'-- npm test'}];
-const hosts=[{h:'api.anthropic.com',s:'Claude',ok:1,m:1},{h:'chatgpt.com',s:'ChatGPT',ok:1,m:1},{h:'local network',ok:0},{h:'unlisted servers',s:'other servers',ok:0}];
-const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
-const T=(x,y,t,c,a)=>`<text x="${x}" y="${y}" class="${c||''}" ${a||''}>${t}</text>`;
-const X=(x,y)=>`<path d="M${x-6} ${y-6}l12 12M${x+6} ${y-6}l-12 12" stroke="var(--red)" stroke-width="3" stroke-linecap="round"/>`;
-const yard=(x,y,w,h,d,full)=>{
-  let g=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="url(#hatch)" stroke="var(--fence)" stroke-width="1.5"/>`;
-  g+=`<rect x="${x+5}" y="${y+5}" width="${w-10}" height="${h-10}" rx="7" fill="none" stroke="var(--fence)" stroke-width="4" stroke-dasharray="1 10" stroke-linecap="round"/>`;
-  g+=`<rect x="${x+16}" y="${y+16}" width="32" height="24" rx="5" fill="var(--ink)"/>`+T(x+22,y+33,'&gt;_','m','font-size="12" style="fill:var(--plot)"');
-  g+=T(x+58,y+34,d.n,'','font-size="16" font-weight="600"');
-  if(full){g+=T(x+18,y+68,'bubblewrap + nono','','font-size="14" style="fill:var(--mute)"')+T(x+18,y+88,'Own home &amp; Git copy','','font-size="14" style="fill:var(--mute)"')}
-  g+=T(x+18,y+h-18,'runs '+d.a,'m','font-size="13"');
-  return g;
-};
-const box2=(x,y,w,h,title,sub,fill,ink)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${fill}" stroke="var(--ink)" stroke-width="2"/>`+T(x+14,y+26,title,'',`font-size="16" font-weight="600" style="fill:${ink}"`)+T(x+14,y+46,sub,'',`font-size="13" style="fill:${ink}"`);
-const pill=(x,y,w,d)=>`<rect x="${x}" y="${y}" width="${w}" height="40" rx="20" fill="var(--bg)" stroke="${d.ok?'var(--blue)':'var(--red)'}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`+(d.ok?`<path d="M${x+14} ${y+20}l5 5 9-10" fill="none" stroke="var(--blue)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`:X(x+21,y+20))+T(x+38,y+25,w<180&&d.s?d.s:d.h,d.m?'m':'','font-size="14"');
-const draw=()=>{
-  const W=box.clientWidth;if(!W)return;
-  const wide=W>=900,m=14;let H,o='',tok='';
-  if(wide){
-    H=430;const x0=m,y0=40,x1=Math.round(W*.72),bot=H-12,pad=18,sc=176,sx=x1-pad-sc,ax=x0+pad,aw=sx-28-ax;
-    const hy=y0+pad,hh=56,gap=28,yw=(aw-2*gap)/3,yt=hy+hh+44,yb=bot-58,bus=bot-28,py=(yt+yb)/2-36;
-    o+=T(x0,26,'Your Linux PC or server (Arch, Omarchy, Ubuntu 24.04)','','font-size="15" font-weight="600"');
-    o+=`<rect x="${x0}" y="${y0}" width="${x1-x0}" height="${bot-y0}" rx="14" fill="none" stroke="var(--ink)" stroke-width="2"/>`;
-    o+=box2(ax,hy,aw+28+sc,hh,'Your home folder (hidden from every yard)','~/.ssh, cloud keys, browser logins, ~/code','var(--bg)','var(--ink)');
-    yards.forEach((d,i)=>{const x=ax+i*(yw+gap);o+=yard(x,yt,yw,yb-yt,d,1);
-      o+=`<path d="M${x+yw/2} ${yt} V${hy+hh}" stroke="var(--red)" stroke-width="2.5" stroke-dasharray="6 5"/>`+X(x+yw/2,(yt+hy+hh)/2);
-      if(i)o+=X(x-gap/2,(yt+yb)/2);
-      o+=`<path d="M${x+yw/2} ${yb} V${bus}" stroke="var(--blue)" stroke-width="2.5" fill="none"/>`;});
-    o+=`<path d="M${ax+yw/2} ${bus} H${sx+sc/2} V${py+72}" stroke="var(--blue)" stroke-width="2.5" fill="none"/>`;
-    const hx=x1+34,hw=Math.min(W-m-hx,250),n=hosts.length,step=58,top=(yt+yb)/2-(n*step-18)/2,sy=py+36;
-    o+=T(hx,top-14,'Network','','font-size="14" style="fill:var(--mute)"');
-    hosts.forEach((d,i)=>{const y=top+i*step,c=d.ok?'var(--blue)':'var(--red)';
-      o+=`<path d="M${sx+sc} ${sy} C${x1+10} ${sy} ${hx-24} ${y+20} ${hx} ${y+20}" fill="none" stroke="${c}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`;
-      if(!d.ok)o+=X(x1,sy+(y+20-sy)*.5);
-      o+=pill(hx,y,hw,d);
-      if(i===0)tok=`M${ax+yw/2} ${yb} V${bus} H${sx+sc/2} V${py+72} L${sx+sc} ${sy} C${x1+10} ${sy} ${hx-24} ${y+20} ${hx} ${y+20}`;});
-    o+=box2(sx,py,sc,72,'Filter','allowlist per yard','var(--blue)','var(--bg)');
-  }else{
-    const x0=m,y0=40,x1=W-m,pad=14,ax=x0+pad,ar=x1-pad,tx=ar-22,yw=tx-14-ax,hy=y0+pad,hh=56,yh=74,gap=26,yt=hy+hh+34;
-    o+=T(x0,26,'Your Linux PC or server','','font-size="15" font-weight="600"');
-    yards.forEach((d,i)=>{const y=yt+i*(yh+gap);o+=yard(ax,y,yw,yh,d,0);
-      o+=`<path d="M${ax+yw} ${y+yh/2} H${tx}" stroke="var(--blue)" stroke-width="2.5"/>`;
-      if(i)o+=X(ax+yw/2,y-gap/2);});
-    o+=`<path d="M${ax+yw/2} ${yt} V${hy+hh}" stroke="var(--red)" stroke-width="2.5" stroke-dasharray="6 5"/>`+X(ax+yw/2,(yt+hy+hh)/2);
-    const ye=yt+3*yh+2*gap,py=ye+28,mid=W/2;
-    o+=`<path d="M${tx} ${yt+yh/2} V${py}" stroke="var(--blue)" stroke-width="2.5"/>`;
-    o+=box2(ax,hy,ar-ax,hh,'Your home folder (hidden)','~/.ssh, keys, browser logins, ~/code','var(--bg)','var(--ink)');
-    const bot=py+64+pad,ht=bot+44,cw=(W-2*m-28)/2;
-    o+=`<rect x="${x0}" y="${y0}" width="${x1-x0}" height="${bot-y0}" rx="14" fill="none" stroke="var(--ink)" stroke-width="2"/>`;
-    o+=T(m,ht-12,'Network','','font-size="14" style="fill:var(--mute)"');
-    o+=`<path d="M${mid} ${py+64} V${ht+78}" stroke="var(--ink)" stroke-width="2.5"/>`;
-    hosts.forEach((d,i)=>{const L=i<2,y=ht+(i%2)*58,x=L?m:mid+14,c=d.ok?'var(--blue)':'var(--red)';
-      o+=`<path d="M${mid} ${y+20} H${L?x+cw:x}" stroke="${c}" stroke-width="2.5" ${d.ok?'':'stroke-dasharray="6 5"'}/>`;
-      o+=pill(x,y,cw,d);});
-    o+=box2(ax,py,ar-ax,64,'Filter','allowlist per yard','var(--blue)','var(--bg)');
-    H=ht+58+40+10;
-    tok=`M${ax+yw} ${yt+yh/2} H${tx} V${py+32} L${mid} ${py+64} V${ht+20} H${m+cw}`;
-  }
-  const anim=still?'':`<circle r="5" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"><animateMotion dur="5s" repeatCount="indefinite" path="${tok}"/></circle>`;
-  box.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" aria-hidden="true"><defs><pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="var(--plot)"/><line x1="0" y1="0" x2="0" y2="9" stroke="var(--grain)" stroke-width="3"/></pattern></defs>${o}${anim}</svg>`;
-};
-const ro=new ResizeObserver(draw);ro.observe(box);
-}
-</script>
+</div>
 </body>
 </html>

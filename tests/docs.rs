@@ -146,6 +146,8 @@ fn every_relative_link_and_anchor_leads_to_something() {
             .map(|e| e.unwrap().path())
             .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("md" | "html"))),
     );
+    let layout = root().join("docs/_layouts/default.html");
+    files.push(layout.clone());
     let mut count = 0;
     for file in &files {
         let text = fs::read_to_string(file).unwrap();
@@ -163,10 +165,31 @@ fn every_relative_link_and_anchor_leads_to_something() {
         {
             assert!(!link.starts_with("//"), "{file:?}: {link}");
             let (rel, frag) = link.split_once('#').unwrap_or((link, ""));
+            if file == &layout && link == "#{{ section_id }}" {
+                // Liquid takes this fragment directly from the rendered heading's id.
+                continue;
+            }
+            if file.extension().is_some_and(|ext| ext == "html") {
+                assert!(!rel.ends_with(".md"), "{file:?}: raw Markdown link {link}");
+            }
             let target = if rel.is_empty() {
                 file.clone()
+            } else if file == &layout {
+                root().join("docs").join(rel)
             } else {
                 file.parent().unwrap().join(rel)
+            };
+            // Jekyll publishes Markdown beside the static landing page as HTML.
+            // Validate fragments against the source of that exact page.
+            let target = if !target.exists()
+                && target
+                    .parent()
+                    .is_some_and(|dir| dir == root().join("docs"))
+                && target.extension().is_some_and(|ext| ext == "html")
+            {
+                target.with_extension("md")
+            } else {
+                target
             };
             assert!(target.exists(), "{file:?}: missing {link}");
             assert!(

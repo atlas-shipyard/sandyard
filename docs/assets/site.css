@@ -1,0 +1,54 @@
+@font-face {
+  font-family: Manrope;
+  src: url(manrope.woff2) format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#fffcf2, #111f24);
+  --sky: light-dark(#ecf8f4, #142f39);
+  --ink: light-dark(#132e2a, #fff9e8);
+  --text: light-dark(#354e49, #c2d5d3);
+  --green: light-dark(#17684c, #89e2b7);
+  --rule: light-dark(#c5d4c9, #395255);
+  --panel: light-dark(#f0f5ea, #1a2e33);
+  --mono: ui-monospace, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--paper); color: var(--text); font: 550 17px/1.7 Manrope, sans-serif }
+.wrap { width: min(86%, 1220px); margin: auto }
+header, header nav, .brand, footer { display: flex; align-items: center }
+header { justify-content: space-between; height: 96px }
+header nav { gap: clamp(20px, 3vw, 44px) }
+header a { font-size: 15px; color: var(--ink); text-decoration: none }
+.brand { gap: 10px; font-size: 26px; font-weight: 800; letter-spacing: -.055em }
+a { color: var(--green); font-weight: 750; text-underline-offset: .23em }
+a:hover { text-decoration: underline; text-decoration-thickness: 2px }
+:focus-visible { outline: solid 3px var(--green); outline-offset: 4px }
+.skip { position: absolute; z-index: 5; top: -100px; background: var(--paper); padding: 10px }
+.skip:focus { top: 8px; left: 8px }
+button {
+  width: 40px; height: 40px; color: var(--ink); cursor: pointer;
+  border-radius: 50%; border: 1px solid var(--rule); background: transparent;
+}
+#theme[hidden] { display: block; visibility: hidden }
+button:hover { background: var(--panel); border-color: var(--ink) }
+svg { display: block; width: 21px; margin: auto; stroke: currentColor; stroke-width: 2; fill: none; stroke-linejoin: round; stroke-linecap: round }
+h1, h2, h3, strong, b { color: var(--ink); font-weight: 800 }
+h1, h2, h3 { letter-spacing: -.045em; line-height: 1.16; margin: 0 }
+.label { font: 700 13px/1.5 var(--mono); text-transform: uppercase; color: var(--green); letter-spacing: .09em }
+code, pre { font-family: var(--mono); font-size: .92em }
+footer { flex-wrap: wrap; gap: 12px 28px; font-size: 14px; padding: 42px 0 }
+footer strong { margin-right: auto }
+@media (max-width: 760px) {
+  .wrap { width: 89% }
+  header { height: 74px }
+  .wide { display: none }
+  header nav { gap: 14px }
+  header a { font-size: 14px }
+  .brand { font-size: 21px; gap: 6px }
+  .brand img { width: 28px }
+  body { font-size: 16px }
+  footer strong { width: 100% }
+}

@@ -1,0 +1,17 @@
+title: Sandyard
+baseurl: /sandyard
+markdown: kramdown
+kramdown:
+  input: GFM
+plugins:
+  - jekyll-optional-front-matter
+  - jekyll-titles-from-headings
+  - jekyll-relative-links
+titles_from_headings:
+  strip_title: false
+defaults:
+  - scope:
+      path: ""
+      type: pages
+    values:
+      layout: default

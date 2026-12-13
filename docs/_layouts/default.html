@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page.title | escape }} · Sandyard</title>
+  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.1 is unreleased.">
+  <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
+  <link rel="icon" href="assets/fence.svg">
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="index.html"><img src="assets/fence.svg" width="36" height="36" alt="">Sandyard</a>
+  <nav aria-label="Main">
+    <a class="wide" href="index.html#work">How it works</a>
+    <a href="limits.html">Limits</a>
+    <a href="guide.html">Docs</a>
+    <a class="wide" href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
+    <button hidden id="theme" aria-label="Dark mode" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 14a9 9 0 0 1-11-11A9.2 9.2 0 1 0 21 14Z"/></svg>
+    </button>
+  </nav>
+</header>
+{% assign sections = content | split: '<h2 id="' %}
+<div class="wrap manual">
+  <aside>
+    <details open>
+      <summary class="label">Documentation</summary>
+      <nav aria-label="Documentation">
+        <a href="index.html">Home</a>
+        <a href="guide.html">Guide</a>
+        <a href="install.html">Installation</a>
+        <a href="commands.html">Commands</a>
+        <a href="agents.html">Agent presets</a>
+        <a href="problems.html">Common problems</a>
+        <a href="refusals.html">Refusal codes</a>
+        <a href="limits.html">Limits of a yard</a>
+        <a href="design.html">Design</a>
+        <a href="threat-model.html">Threat model</a>
+      </nav>
+    </details>
+  </aside>
+  {% if sections.size > 1 %}
+  <details open class="contents">
+    <summary class="label">On this page</summary>
+    <nav aria-label="On this page">
+      {% for section in sections offset:1 %}
+        {% assign heading = section | split: '</h2>' | first %}
+        {% assign section_id = heading | split: '"' | first %}
+        <a href="#{{ section_id }}">{{ heading | remove_first: section_id | remove_first: '">' | strip_html }}</a>
+      {% endfor %}
+    </nav>
+  </details>
+  {% endif %}
+  <main id="main">
+    <div class="label">Sandyard / v0.1 · Unreleased</div>
+    {{ content
+      | replace: '"../SECURITY.md"', '"https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md"'
+      | replace: '<table>', '<div class="table" tabindex="0" role="group" aria-label="Scrollable table"><table>'
+      | replace: '</table>', '</table></div>'
+      | replace: '<pre ', '<pre tabindex="0" ' }}
+    <a href="#main">Back to top ↑</a>
+  </main>
+</div>
+<footer class="wrap">
+  <strong>Sandyard · Apache-2.0</strong>
+  <a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
+  <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
+  <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
+</footer>
+</body>
+</html>
