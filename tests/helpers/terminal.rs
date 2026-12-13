@@ -1,0 +1,325 @@
+//! A terminal, a launcher and a supervisor for tests.
+//!
+//! The launcher must be a process of its own, with one thread and with the terminal as its
+//! input and output. So the test program starts itself again: see [`launcher_role`].
+use sandyard::{folders::ensure_private_dir, terminal::*, types::*, yards::*};
+use std::{
+    env,
+    fs::{self, File},
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+const ROLE: &str = "SANDYARD_TEST_LAUNCHER";
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Repeats the question until the answer is yes. It never waits for ever.
+pub fn until(what: &str, mut question: impl FnMut() -> bool) {
+    let end = Instant::now() + PATIENCE;
+    while !question() {
+        assert!(Instant::now() < end, "waited in vain: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Kills a process that a failed test leaves behind.
+pub struct Guard(pub Child);
+
+impl Guard {
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: the process is ours and nobody has waited for it, so the number is still its.
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, signal) }, 0);
+    }
+    pub fn end(&mut self) -> ExitStatus {
+        let mut status = None;
+        until("the process ends", || {
+            status = self.0.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap()
+    }
+    pub fn stopped(&self) -> bool {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.0.id())).unwrap();
+        stat.rsplit_once(") ").unwrap().1.starts_with('T')
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A terminal window. The test is the one who sits in front of it.
+pub struct Window {
+    outer: File,
+    inner: File,
+    seen: Vec<u8>,
+}
+
+impl Window {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        // SAFETY: takes plain numbers, and each new descriptor gets one owner.
+        let (outer, inner) = unsafe {
+            let outer = File::from_raw_fd(libc::posix_openpt(flags));
+            assert_eq!(libc::unlockpt(outer.as_raw_fd()), 0);
+            let inner = libc::ioctl(outer.as_raw_fd(), libc::TIOCGPTPEER, flags);
+            assert!(inner > 2);
+            (outer, File::from_raw_fd(inner))
+        };
+        let window = Self {
+            outer,
+            inner,
+            seen: Vec::new(),
+        };
+        window.resize(rows, cols);
+        window
+    }
+
+    /// The path of the terminal, such as `/dev/pts/5`.
+    pub fn path(&self) -> PathBuf {
+        fs::read_link(format!("/proc/self/fd/{}", self.inner.as_raw_fd())).unwrap()
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let size = [rows, cols, 0, 0];
+        // SAFETY: `size` is live and has the layout of `winsize`.
+        let done =
+            unsafe { libc::ioctl(self.outer.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+        assert_eq!(done, 0);
+    }
+
+    /// Everything that a program can set, for example whether typed letters are shown.
+    pub fn modes(&self) -> (Vec<u32>, Vec<u8>) {
+        // SAFETY: the structure holds only numbers, and it is live during the call.
+        let modes = unsafe {
+            let mut modes: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.inner.as_raw_fd(), &raw mut modes), 0);
+            modes
+        };
+        let flags = vec![modes.c_iflag, modes.c_oflag, modes.c_cflag, modes.c_lflag];
+        (flags, modes.c_cc.to_vec())
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.modes().0[3] & (libc::ICANON | libc::ECHO | libc::ISIG) == 0
+    }
+
+    pub fn type_in(&mut self, text: &str) {
+        self.outer.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Reads up to this text and returns everything before it.
+    pub fn read_to(&mut self, text: &str) -> String {
+        let text = text.as_bytes();
+        let end = Instant::now() + PATIENCE;
+        loop {
+            if let Some(at) = self.seen.windows(text.len()).position(|w| w == text) {
+                let rest = self.seen.split_off(at + text.len());
+                let all = std::mem::replace(&mut self.seen, rest);
+                return String::from_utf8_lossy(&all[..at]).into_owned();
+            }
+            let shown = self.seen.escape_ascii();
+            let wanted = text.escape_ascii();
+            assert!(Instant::now() < end, "{wanted} did not come, only: {shown}");
+            self.look(100);
+        }
+    }
+
+    /// Everything that was read and not returned yet.
+    pub fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    /// Reads what is there, after waiting at most so many milliseconds.
+    pub fn look(&mut self, patience: i32) -> bool {
+        let mut file = libc::pollfd {
+            fd: self.outer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `file` is one live entry.
+        let found = unsafe { libc::poll(&raw mut file, 1, patience) } == 1;
+        if found {
+            let mut buffer = [0; 4096];
+            let n = self.outer.read(&mut buffer).unwrap();
+            self.seen.extend(&buffer[..n]);
+        }
+        found
+    }
+
+    /// How many bytes a program in this window could read now without anybody typing.
+    pub fn waiting_input(&self) -> i32 {
+        let mut count = 0;
+        // SAFETY: `count` is live.
+        let done = unsafe { libc::ioctl(self.inner.as_raw_fd(), libc::FIONREAD, &raw mut count) };
+        assert_eq!(done, 0);
+        count
+    }
+
+    pub fn forget_input(&self) {
+        // SAFETY: takes plain numbers.
+        unsafe { libc::tcflush(self.inner.as_raw_fd(), libc::TCIFLUSH) };
+    }
+
+    /// Starts a program in this window, as a terminal program of the owner does.
+    pub fn start(&self, command: &mut Command) -> Guard {
+        self.connect(command);
+        Guard(own_terminal(command).spawn().unwrap())
+    }
+
+    /// The same, but the input, the output or the error output (0, 1 or 2) is no terminal.
+    pub fn start_without(&self, command: &mut Command, part: usize) -> Guard {
+        self.connect(command);
+        match part {
+            0 => command.stdin(Stdio::null()),
+            1 => command.stdout(Stdio::null()),
+            _ => command.stderr(Stdio::null()),
+        };
+        Guard(command.spawn().unwrap())
+    }
+
+    fn connect(&self, command: &mut Command) {
+        let file = || Stdio::from(self.inner.try_clone().unwrap());
+        command.stdin(file()).stdout(file()).stderr(file());
+    }
+}
+
+/// Makes the input of the program its own terminal. The starter does this in a yard.
+pub fn own_terminal(command: &mut Command) -> &mut Command {
+    let take = || {
+        // SAFETY: both calls take plain numbers.
+        if unsafe { libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 } {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the function makes only two system calls.
+    unsafe { command.pre_exec(take) }
+}
+
+/// The folders of one run, outside any yard.
+pub struct Place {
+    _dir: tempfile::TempDir,
+    pub base: PathBuf,
+}
+
+impl Place {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        ensure_private_dir(&base.join("yard")).unwrap();
+        Self { _dir: dir, base }
+    }
+    pub fn yard(&self) -> PathBuf {
+        self.base.join("yard")
+    }
+    pub fn lock(&self) -> PathBuf {
+        self.yard().join(".lock")
+    }
+    /// Longer than a socket address may be, as it can be for an owner with a long name.
+    pub fn socket(&self) -> PathBuf {
+        self.base.join("run".repeat(40)).join("socket")
+    }
+    pub fn session(&self, has_tty: bool) -> TerminalSession {
+        create_supervisor_io(&self.socket(), RunMode::Interactive, has_tty).unwrap()
+    }
+    /// The same program once more, as the launcher of this run.
+    pub fn launcher(&self) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.env(ROLE, &self.base);
+        command
+    }
+    /// What the launcher was told about the end.
+    pub fn outcome(&self) -> SandyardResult<RunOutcome> {
+        let text = fs::read(self.base.join("outcome")).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    }
+}
+
+/// What the launcher says when the command has started.
+pub const START_MESSAGE: &str = "the command starts";
+
+/// Becomes the launcher if this program was started as one. Each test file that needs it calls
+/// this before `main`, because the test library starts threads.
+pub fn launcher_role() {
+    let Some(base) = env::var_os(ROLE) else {
+        return;
+    };
+    // SAFETY: takes plain numbers. Rust does the same at the start of `main`.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    // A panic must not leave a function that C has called: that would end in a crash.
+    let done = std::panic::catch_unwind(|| launch(Path::new(&base)));
+    std::process::exit(if done.is_ok() { 0 } else { 1 });
+}
+
+fn launch(base: &Path) {
+    let socket = base.join("run".repeat(40)).join("socket");
+    let outcome = try_lock_yard(&base.join("yard"))
+        .and_then(|lock| handoff_yard_lock(&socket, lock))
+        .and_then(|channel| connect_launcher_channel(channel, || eprintln!("{START_MESSAGE}")));
+    fs::write(base.join("outcome"), serde_json::to_vec(&outcome).unwrap()).unwrap();
+}
+
+/// Starts a command with the input and output of the session, without a yard.
+pub fn start_command(session: &mut TerminalSession, has_tty: bool, script: &str) -> Guard {
+    let (stdin, stdout, stderr) = session.child_stdio().unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command.stdin(stdin).stdout(stdout).stderr(stderr);
+    if has_tty {
+        own_terminal(&mut command);
+    }
+    Guard(command.spawn().unwrap())
+}
+
+pub fn ended(code: i32) -> SupervisorMessage {
+    SupervisorMessage::Ended {
+        end: RunEnd {
+            reason: EndReason::CommandExited,
+            exit_code: Some(code),
+            signal: None,
+            nono_audit: NonoAuditStatus::Intact,
+            log_path: None,
+            blocked_hints: Vec::new(),
+        },
+    }
+}
+
+/// Sends one open file, as the launcher does with the lock.
+pub fn send_file(to: &UnixStream, data: &[u8], file: &File) {
+    let number = file.as_raw_fd();
+    let mut part = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let mut control = [0usize; 4];
+    // SAFETY: the buffers are live, aligned and large enough for one descriptor.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(4) as usize;
+        let head = libc::CMSG_FIRSTHDR(&raw const message);
+        (*head).cmsg_level = libc::SOL_SOCKET;
+        (*head).cmsg_type = libc::SCM_RIGHTS;
+        (*head).cmsg_len = libc::CMSG_LEN(4) as usize;
+        libc::CMSG_DATA(head).cast::<i32>().write_unaligned(number);
+        let sent = libc::sendmsg(to.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL);
+        assert_eq!(sent, data.len() as isize);
+    }
+}
+
+pub fn pipe() -> (File, OwnedFd) {
+    let (read, write) = std::io::pipe().unwrap();
+    (OwnedFd::from(read).into(), write.into())
+}

@@ -1,0 +1,83 @@
+# Sandyard
+abi <abi/4.0>,
+
+@{SANDYARD}=/usr/lib/sandyard
+# Where Bubblewrap may put folders and files of the caller's choice.
+@{YARD}=/newroot/{tmp,run,var,root,home,work}
+
+# The helper. Only this profile attaches to a path.
+profile sandyard @{SANDYARD}/sandyard-wall {
+  userns,
+  capability sys_admin,
+  capability net_admin,
+  network,
+  signal receive,
+  /{,**} rw,
+  /usr/bin/bwrap Px -> sandyard-wall,
+}
+
+# Bubblewrap. no_new_privs keeps this profile under everything it starts, so
+# its broad lines are also the upper limit of the two profiles below.
+profile sandyard-wall flags=(attach_disconnected) {
+  userns,
+  capability sys_admin,
+  capability setpcap,
+  capability net_admin,
+  capability sys_ptrace,
+  network,
+  signal,
+  ptrace,
+  /{,**} rwlkm,
+
+  # Bubblewrap's own steps.
+  mount options=(rw,silent,rslave) -> /,
+  mount fstype=tmpfs -> /tmp/,
+  mount /tmp/newroot/ -> /tmp/newroot/,
+  mount options=(rw,silent,rprivate) -> /oldroot/,
+  pivot_root,
+  remount,
+  umount,
+
+  # /usr, with nono and its libraries, exists only as the system's own, and only
+  # under our root folder, whose /lib64 link leads nono to the system's loader.
+  deny /newroot/usr{,/**} w,
+  mount /oldroot@{SANDYARD}/root/ -> /newroot/,
+  mount /oldroot/usr/ -> /newroot/usr/,
+  mount fstype=proc -> /newroot/proc/,
+  mount /oldroot/dev/null -> /newroot/proc/{keys,key-users},
+  mount fstype=tmpfs -> /newroot/{dev,dev/shm,etc}/,
+  mount fstype=devpts -> /newroot/dev/pts/,
+  mount /oldroot/dev/{null,zero,full,random,urandom,tty} -> /newroot/dev/{null,zero,full,random,urandom,tty},
+  mount /oldroot/etc/{passwd,group,nsswitch.conf,protocols,services,ld.so.cache} -> /newroot/etc/{passwd,group,nsswitch.conf,protocols,services,ld.so.cache},
+  mount /oldroot/etc/alternatives/ -> /newroot/etc/alternatives/,
+  mount /oldroot/etc/ssl/certs/ca-certificates.crt -> /newroot/etc/ssl/certs/ca-certificates.crt,
+  mount /bindfile* -> /newroot/etc/hosts,
+  mount -> @{YARD}{,/**},
+
+  @{SANDYARD}/nono Px -> sandyard-wall//&sandyard-nono,
+  /** px -> sandyard-wall//&sandyard-work,
+}
+
+# nono, on top of sandyard-wall. It loads code only from /usr/lib.
+profile sandyard-nono flags=(attach_disconnected) {
+  userns,
+  capability sys_admin,
+  capability net_admin,
+  capability sys_ptrace,
+  network,
+  signal,
+  ptrace,
+  /{,**} rwlk,
+  /usr/lib/** mr,
+  /** px -> sandyard-work,
+}
+
+# Everything else, on top of sandyard-wall: ordinary work, but no line for
+# userns, capability, mount or change_profile.
+profile sandyard-work flags=(attach_disconnected) {
+  network,
+  signal,
+  ptrace,
+  /{,**} rwlkm,
+  /** ix,
+}

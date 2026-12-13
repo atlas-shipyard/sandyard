@@ -1,0 +1,1665 @@
+use sandyard::{
+    report::*,
+    types::{RiskCategory::*, *},
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    },
+    path::Path,
+    process::Command,
+};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let result = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap().trim().into()
+}
+fn fixture() -> (tempfile::TempDir, String) {
+    let temp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+    let p = temp.path();
+    git(p, &["init", "-qb", "main"]);
+    git(p, &["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(p, &["rev-parse", "HEAD"]);
+    (temp, base)
+}
+fn summary(p: &Path, base: &str) -> HandoverSummary {
+    HandoverSummary {
+        given: vec![],
+        review_repo_dir: p.join(".git"),
+        base_commit: base.into(),
+        head_commit: git(p, &["rev-parse", "HEAD"]),
+        commit_count: 1,
+        uncommitted_count: 3,
+        more_uncommitted: false,
+        left_behind: vec![],
+        other_branch_count: 0,
+        worktrees: Default::default(),
+        unpacked_bytes: 4,
+    }
+}
+fn read(p: &Path, base: &str) -> ReviewReport {
+    build_review_report(&summary(p, base), "main").unwrap()
+}
+fn commit(p: &Path, message: &str) -> String {
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "--allow-empty", "-qm", message]);
+    git(p, &["rev-parse", "HEAD"])
+}
+/// Writes a file and the folders above it.
+fn put(p: &Path, name: impl AsRef<OsStr>, text: impl AsRef<[u8]>) {
+    let file = p.join(name.as_ref());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+fn full(p: &Path, report: &ReviewReport) -> String {
+    let mut out = vec![];
+    write_diff(&p.join(".git"), report, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+/// The details of one risk, or nothing when it is not listed.
+fn risk(report: &ReviewReport, kind: RiskCategory, path: &str) -> Option<(String, usize)> {
+    let found = |r: &&RiskItem| r.category == kind && r.path.to_string() == path;
+    report.risks.iter().find(found).map(|r| {
+        let details: Vec<_> = r.details.iter().map(ToString::to_string).collect();
+        (details.join(", "), r.commit_count)
+    })
+}
+
+/// `diff` says this whenever the owner has taken something back.
+const NOT_ALL: &str = "Your branch once had commits that it does not have any more, and Sandyard does \
+                       not see every way in which something of them can come back, for example a \
+                       squash after a change of the same file. So look for what you have removed \
+                       before you land.\n";
+
+/// The owner has taken back a commit with a file, and the agent's work has the same version of it in
+/// another commit, however that came.
+#[test]
+fn files_that_the_owner_has_taken_back_are_named() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let top = |text: &str| {
+        let text = text.split_once("Risks\n").unwrap().0;
+        text.to_owned()
+    };
+    put(p, "shared", "1\n");
+    put(p, "older", "1\n");
+    commit(p, "Start");
+    for (name, text) in [
+        ("secret \u{1b}", "key\n"),
+        ("empty", ""),
+        ("reworded", "r\n"),
+        ("shared", "2\n"),
+    ] {
+        put(p, name, text);
+    }
+    let old = commit(p, "With a secret");
+    git(p, &["branch", "old"]);
+    git(p, &["reset", "-q", "--hard", "HEAD~"]);
+    put(p, "reworded", "r\n");
+    let base = commit(p, "Without it");
+    let named = |files: &str| {
+        format!(
+            "Your branch had these files in the same version, and does not have them any more, but \
+             commits of the agent do. `sandyard land` would bring them back:\n{files}If you do not \
+             want that, ask the agent to take them out of all its commits, and run `sandyard diff` \
+             again.\n{NOT_ALL}"
+        )
+    };
+    let secret = format!("  \"secret \\x1b\" from {old} With a secret\n");
+    let shown = || {
+        let mut summary = summary(p, &base);
+        summary.given = vec![old.clone()];
+        top(&format_review_report(
+            &build_review_report(&summary, "main").unwrap(),
+        ))
+    };
+    let pick = ["cherry-pick", "-n", "old"];
+    let mine = || commit(p, "Mine");
+
+    // The same commit itself is named as a commit, and its files are not named once more.
+    git(p, &["merge", "-q", "-m", "Both", "-X", "ours", "old"]);
+    let itself = shown();
+    assert!(
+        itself.starts_with("Your branch had these commits"),
+        "{itself}"
+    );
+    assert!(itself.contains(&format!("\n  {old} With a secret\n")));
+    assert!(!itself.contains("these files"), "{itself}");
+
+    // A squash, a pick without a commit, and one with another name and author.
+    for way in ["squash", "pick", "other name", "deleted again"] {
+        git(p, &["reset", "-q", "--hard", &base]);
+        git(p, &["clean", "-qfd"]);
+        match way {
+            "squash" => drop(git(p, &["merge", "-q", "--squash", "-X", "ours", "old"])),
+            _ => drop(git(p, &pick)),
+        }
+        put(p, "own", "own\n");
+        if way == "other name" {
+            git(p, &["mv", "secret \u{1b}", "harmless"]);
+        }
+        mine();
+        if way == "deleted again" {
+            fs::remove_file(p.join("secret \u{1b}")).unwrap();
+            commit(p, "Not here");
+        }
+        let (empty, shared) = (
+            format!("  \"empty\" from {old} With a secret\n"),
+            format!("  \"shared\" from {old} With a secret\n"),
+        );
+        let files = match way {
+            "other name" => format!(
+                "{empty}{}{shared}",
+                secret.replace("secret \\x1b", "harmless")
+            ),
+            _ => format!("{empty}{secret}{shared}"),
+        };
+        assert_eq!(shown(), named(&files), "{way}");
+    }
+
+    // The control: the agent's own files, also an empty one and one that the owner still has.
+    git(p, &["reset", "-q", "--hard", &base]);
+    git(p, &["clean", "-qfd"]);
+    put(p, "own", "own\n");
+    put(p, "other empty", "");
+    put(p, "copy of reworded", "r\n");
+    mine();
+    assert_eq!(shown(), NOT_ALL);
+
+    // Git has deleted the commit, so there is nothing to compare with.
+    git(p, &["branch", "-qD", "old"]);
+    git(p, &["reflog", "expire", "--expire=now", "--all"]);
+    git(p, &["gc", "-q", "--prune=now"]);
+    let deleted = format!(
+        "Your branch once ended at these commits, and your Git has deleted them. So Sandyard cannot \
+         tell whether the agent's work has something of them:\n  {old}\n{NOT_ALL}"
+    );
+    assert_eq!(shown(), deleted);
+}
+
+/// The owner has taken back three commits and changed another line of the same file. The agent makes
+/// them again, so each file has a version that nobody had before, or one that the owner has too.
+#[test]
+fn commits_that_the_agent_has_made_again_are_named() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let lines = |first: &str| format!("{first}\n{}", "line\n".repeat(9));
+    put(p, "config", lines("one"));
+    put(p, "script", "#!/bin/sh\n");
+    put(p, "private", "key\n");
+    let start = commit(p, "Start");
+    put(p, "config", lines("one") + "TOKEN\n");
+    commit(p, "Set the token");
+    fs::set_permissions(p.join("script"), fs::Permissions::from_mode(0o755)).unwrap();
+    commit(p, "Only the mode");
+    git(p, &["mv", "private", "public"]);
+    let old = commit(p, "Only a move");
+    git(p, &["reset", "-q", "--hard", &start]);
+    put(p, "config", lines("another one"));
+    let base = commit(p, "Another line");
+    let shown = || {
+        let mut summary = summary(p, &base);
+        summary.given = vec![old.clone()];
+        let text = format_review_report(&build_review_report(&summary, "main").unwrap());
+        text.split_once("Risks\n").unwrap().0.to_owned()
+    };
+    for way in ["rebase", "cherry-pick", "squash"] {
+        match way {
+            "rebase" => {
+                git(p, &["reset", "-q", "--hard", &old]);
+                put(p, "own", "own\n");
+                commit(p, "Mine");
+                git(p, &["rebase", "-q", &base]);
+            }
+            _ => {
+                git(p, &["reset", "-q", "--hard", &base]);
+                git(p, &["cherry-pick", &format!("{start}..{old}")]);
+                if way == "squash" {
+                    git(p, &["reset", "-q", "--soft", &base]);
+                }
+                put(p, "own", "own\n");
+                commit(p, "Mine");
+            }
+        }
+        let config = fs::read_to_string(p.join("config")).unwrap();
+        assert_eq!(config, lines("another one") + "TOKEN\n", "the control");
+        if way == "squash" {
+            // This limit has a name, and the sentence is there without any finding.
+            assert_eq!(shown(), NOT_ALL);
+            continue;
+        }
+        let number = |at: &str| git(p, &["rev-parse", at]).trim().to_owned();
+        let expected = format!(
+            "Your branch had these commits and does not have them any more, but the agent's work \
+             does. `sandyard land` would bring them back:\n  {} Only a move\n  {} Only the mode\n  \
+             {} Set the token\nIf you do not want that, ask the agent to take them out of its \
+             branch, and run `sandyard diff` again.\n{NOT_ALL}",
+            number("HEAD~1"),
+            number("HEAD~2"),
+            number("HEAD~3")
+        );
+        assert_eq!(shown(), expected, "{way}");
+    }
+}
+
+#[test]
+fn history_includes_index_only_and_reverted_changes() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    for name in [
+        ".HuSkY/start",
+        "a/.CoDeX/config",
+        "a/.vscode/tasks.json",
+        "a/.github/workflows/build.yml",
+        "a/.cargo/config.toml",
+        "node_modules/a",
+        "node_modules/b",
+        "package.json",
+        "test",
+        "a/Makefile",
+        "a/.gitmodules",
+        "a/.envrc",
+        "a/CLAUDE.md",
+        "a/.mcp.json",
+        "a/.grok/settings",
+    ] {
+        fs::create_dir_all(p.join(name).parent().unwrap()).unwrap();
+        fs::write(p.join(name), "ordinary").unwrap();
+    }
+    for (name, to) in [
+        ("a/out", "../../other"),
+        ("a/in", "../test"),
+        ("a/git", "../.Git/config"),
+        ("abs", "/example"),
+    ] {
+        symlink(to, p.join(name)).unwrap();
+    }
+    git(p, &["add", "."]);
+    git(p, &["update-index", "--chmod=+x", "test"]);
+    let blob = git(p, &["hash-object", "-w", "test"]);
+    git(
+        p,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},AGENTS.md"),
+        ],
+    );
+    git(p, &["commit", "-qm", "first"]);
+    assert!(!p.join("AGENTS.md").exists());
+    git(p, &["read-tree", &base]);
+    git(p, &["commit", "-qm", "undo"]);
+    let report = read(p, &base);
+    assert_eq!(report.commits.len(), 2);
+    for (category, path) in [
+        (Executable, "test"),
+        (GitHook, ".HuSkY/start"),
+        (HookInstaller, "package.json"),
+        (AgentSetting, "AGENTS.md"),
+        (AgentSetting, "a/.CoDeX/config"),
+        (AgentSetting, "a/.grok/settings"),
+        (EditorTask, "a/.vscode/tasks.json"),
+        (EditorTask, "a/.envrc"),
+        (BuildScript, "a/.github/workflows/build.yml"),
+        (BuildScript, "a/.cargo/config.toml"),
+        (BuildScript, "a/Makefile"),
+        (GitConfiguration, "a/.gitmodules"),
+        (ExternalSymlink, "abs"),
+        (ExternalSymlink, "a/git"),
+        (ExternalSymlink, "a/out"),
+    ] {
+        assert!(
+            risk(&report, category, path).is_some(),
+            "{category:?} {path}"
+        );
+    }
+    assert_eq!(risk(&report, ExternalSymlink, "a/in"), None);
+    assert_eq!(
+        risk(&report, DependencyFolder, "node_modules"),
+        Some(("2 files, includes removed files".into(), 2))
+    );
+    let summary = format_review_report(&report);
+    assert!(summary.starts_with("Risks\n  Git hooks"));
+    assert!(summary.ends_with("Left in the yard: 3 uncommitted files\n"));
+}
+
+#[test]
+fn merge_and_binary_contents_are_visible_and_escaped() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    git(p, &["checkout", "-qb", "side"]);
+    git(p, &["commit", "--allow-empty", "-qm", "side"]);
+    git(p, &["checkout", "-q", "main"]);
+    git(p, &["commit", "--allow-empty", "-qm", "main"]);
+    assert!(format_review_report(&read(p, &base)).starts_with("Risks\n  none\n"));
+    git(p, &["merge", "--no-commit", "side"]);
+    fs::write(p.join(".gitattributes"), "* -diff -text\n").unwrap();
+    fs::write(p.join("build.rs"), "merge only\n").unwrap();
+    fs::write(p.join(OsStr::from_bytes(b"bad\n\xff")), b"\0binary\t\x1b").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-qm", "subject\x1b\u{202e}\u{200b}"]);
+    let report = read(p, &base);
+    assert_eq!(report.files_changed, 3);
+    assert!(risk(&report, BuildScript, "build.rs").is_some());
+    let short = format_review_report(&report);
+    assert!(short.contains(r"subject\x1b\u{202e}\u{200b}"));
+    assert!(!short.contains("merge only"));
+    // Plain Git hides the merge, and shows no text of the marked file.
+    let plain = git(p, &["log", "-p", "-1"]);
+    assert!(!plain.contains("merge only"), "{plain}");
+    let plain = git(p, &["show", "-m", "--format=", "HEAD"]);
+    assert!(!plain.contains("merge only") && plain.contains("Binary files"));
+    let full = full(p, &report);
+    assert_eq!(full.matches("+merge only").count(), 2);
+    assert!(full.contains("+\\x00binary\t\\x1b"));
+    assert!(!full.contains(['\x1b', '\u{202e}', '\u{200b}']));
+    let mut limited = vec![0; short.len() + 1];
+    let err = write_diff(&p.join(".git"), &report, &mut limited.as_mut_slice()).unwrap_err();
+    assert_eq!(err.code, "output-failed");
+    assert!(err.message.contains("failed to write whole buffer"));
+}
+
+#[test]
+fn five_thousand_risks_are_counted() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("Skipping 5,000 risks outside GitHub Actions");
+        return;
+    }
+    let (temp, base) = fixture();
+    let p = temp.path();
+    fs::create_dir(p.join(".agents")).unwrap();
+    for n in 0..5000 {
+        fs::write(p.join(format!(".agents/{n}")), "").unwrap();
+    }
+    git(p, &["add", "."]);
+    git(p, &["commit", "-qm", "many"]);
+    let report = read(p, &base);
+    assert_eq!(report.risks.len(), 5000);
+    assert!(format_review_report(&report).contains("WARNING: 4800 more of the most"));
+}
+
+#[test]
+fn hooks_cannot_crowd_out_other_kinds_or_count_one_commit_twice() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    fs::write(p.join("run"), "old").unwrap();
+    git(p, &["add", "run"]);
+    git(p, &["update-index", "--chmod=+x", "run"]);
+    git(p, &["commit", "-qm", "base script"]);
+    let base = git(p, &["rev-parse", "HEAD"]);
+    fs::create_dir(p.join(".husky")).unwrap();
+    for n in 0..25 {
+        fs::write(p.join(format!(".husky/{n}")), "").unwrap();
+    }
+    fs::write(p.join("AGENTS.md"), "first").unwrap();
+    fs::write(p.join("run"), "new").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["update-index", "--chmod=+x", "run"]);
+    git(p, &["commit", "-qm", "change"]);
+    git(p, &["rm", "AGENTS.md"]);
+    git(p, &["commit", "-qm", "remove"]);
+    let text = format_review_report(&read(p, &base));
+    assert!(text.contains("Git hooks can run when you commit (25)"));
+    assert!(text.contains("\n    5 more are not named\n"), "{text}");
+    assert_eq!(text.matches("\".husky/").count(), 20);
+    assert_eq!(text.matches("\"AGENTS.md\"").count(), 1);
+    assert!(text.contains("removed, 2 commits"));
+    assert!(text.contains("executable, changed, 1 commit"));
+}
+
+#[test]
+fn only_complete_output_counts_for_this_head_base_and_branch() {
+    use sandyard::yards::{read_copy_metadata, write_copy_metadata};
+    use std::io::{self, Write};
+    /// Takes everything, and breaks only at the flush after the last line.
+    struct BrokenFlush(bool);
+    impl Write for BrokenFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 |= String::from_utf8_lossy(bytes).contains("End of the commits");
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let closed = io::Error::new(io::ErrorKind::BrokenPipe, "closed at flush");
+            if self.0 { Err(closed) } else { Ok(()) }
+        }
+    }
+    let (temp, base) = fixture();
+    let p = temp.path();
+    fs::write(p.join("file"), "test").unwrap();
+    git(p, &["add", "file"]);
+    git(p, &["commit", "-qm", "change"]);
+    let path = p.join("metadata");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut summary = summary(p, &base);
+    let meta = CopyMetadata {
+        base_commit: base.clone(),
+        branch: "main".into(),
+        place: RecordedPlace {
+            worktree: p.into(),
+            git_dir: p.join(".git"),
+            common_dir: p.join(".git"),
+        },
+        reviewed_commit: None,
+        reviewed_base: None,
+        reviewed_branch: None,
+        places_left_behind: 0,
+        landing_started: None,
+        given: vec![],
+        taken_over: vec![],
+        told: vec![],
+        uncommitted_excluded: vec![],
+        secret_warnings: vec![],
+        has_submodules: false,
+        has_git_lfs: false,
+        neutral_author: false,
+    };
+    write_copy_metadata(&path, &meta).unwrap();
+    let mut buf = vec![];
+    show_and_record(&path, &summary, &mut buf).unwrap();
+    let mut seen = read_copy_metadata(&path).unwrap();
+    let head = &summary.head_commit;
+    assert!(review_matches(&seen, head));
+    assert!(!review_matches(&seen, &meta.base_commit));
+    seen.branch = "side".into();
+    assert!(!review_matches(&seen, head));
+    seen.branch = meta.branch.clone();
+    seen.base_commit = head.clone();
+    assert!(!review_matches(&seen, head));
+    let mut short = vec![0; buf.len() - 1];
+    let err = show_and_record(&path, &summary, &mut short.as_mut_slice()).unwrap_err();
+    assert!(err.message.contains("failed to write whole buffer"));
+    assert_eq!(read_copy_metadata(&path).unwrap(), meta);
+    let err = show_and_record(&path, &summary, &mut BrokenFlush(false)).unwrap_err();
+    assert!(err.message.contains("closed at flush"), "{err:?}");
+    assert_eq!(err.code, "output-failed");
+    assert_eq!(read_copy_metadata(&path).unwrap(), meta);
+
+    // Another handover than the one that this copy began with.
+    let other = CopyMetadata {
+        base_commit: summary.head_commit.clone(),
+        ..meta.clone()
+    };
+    write_copy_metadata(&path, &other).unwrap();
+    let mut out = vec![];
+    let err = show_and_record(&path, &summary, &mut out).unwrap_err();
+    assert_eq!(err.message, "Review base changed.");
+    assert!(out.is_empty());
+    assert_eq!(read_copy_metadata(&path).unwrap(), other);
+
+    // A head behind the base has no commits to show, and counts neither as empty nor as seen.
+    let newer = CopyMetadata {
+        base_commit: std::mem::replace(&mut summary.head_commit, base),
+        ..meta
+    };
+    summary.base_commit = newer.base_commit.clone();
+    write_copy_metadata(&path, &newer).unwrap();
+    let mut out = vec![];
+    let err = show_and_record(&path, &summary, &mut out).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::BranchMoved);
+    assert!(out.is_empty());
+    assert_eq!(read_copy_metadata(&path).unwrap(), newer);
+    summary.head_commit = summary.base_commit.clone();
+    show_and_record(&path, &summary, &mut out).unwrap();
+    assert!(out.starts_with(b"No new commits\n"));
+    assert_eq!(read_copy_metadata(&path).unwrap(), newer);
+}
+
+#[test]
+fn nothing_from_a_commit_reaches_the_screen_unescaped() {
+    const BAD: &str = "\u{1b}[?1049h\u{1b}[8m\r\nPLANTED\n\u{202e}\u{9b}\u{2028}\u{200b}";
+    const SHOWN: &str = r"\x1b[?1049h\x1b[8m\r\nPLANTED\n\u{202e}\u{9b}\u{2028}\u{200b}";
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "was", "");
+    let base = commit(p, "base");
+    // One name of each kind, each in a folder with a bad name, and each way to name a risk.
+    for name in [
+        ".husky/BAD",
+        "BAD/package.json",
+        "BAD/.claude/BAD",
+        "BAD.code-workspace",
+        "BAD/.git-hooks/BAD",
+        "BAD/Makefile",
+        "BAD/.gitconfig",
+        "BAD/node_modules/BAD",
+        ".github/workflows/BAD",
+        "BAD.instructions.md",
+        ".huskyrcBAD",
+        "BAD.txt",
+    ] {
+        put(p, name.replace("BAD", BAD), BAD);
+    }
+    symlink(format!("../../{BAD}out"), p.join(format!("{BAD}link"))).unwrap();
+    symlink(format!("{BAD}link/x"), p.join("through")).unwrap();
+    symlink(format!("/{BAD}first"), p.join("link")).unwrap();
+    git(p, &["add", "-A"]);
+    git(
+        p,
+        &["update-index", "--chmod=+x", &format!("{BAD}/Makefile")],
+    );
+    let author = format!("--author={BAD}author <{BAD}mail@example.invalid>");
+    let message = format!("{BAD}subject\n\n{BAD}body");
+    git(
+        p,
+        &[
+            "commit",
+            "-q",
+            &author,
+            "-m",
+            &message,
+            "--cleanup=verbatim",
+        ],
+    );
+
+    let mut handover = summary(p, &base);
+    // The handover has escaped these names, and nothing is escaped twice. The report does not rely
+    // on it, so the second name is a raw one.
+    let name = format!("{BAD}branch \"x");
+    let name = sandyard::escape::escape_untrusted(name.as_bytes(), 180);
+    handover.left_behind = vec![(name, 1), (format!("{BAD}raw"), 2)];
+    let report = build_review_report(&handover, &format!("{BAD}own")).unwrap();
+    let short = format_review_report(&report);
+    let full = full(p, &report);
+    assert!(full.starts_with(&short));
+    for text in [&short, &full] {
+        for c in text.chars() {
+            let hidden = c.is_control() && !matches!(c, '\n' | '\t');
+            let moves = matches!(c, '\u{2028}' | '\u{202e}' | '\u{200b}');
+            assert!(!hidden && !moves, "{c:?} in {text}");
+        }
+        // Only text that has lines of its own keeps them, and these never begin with the text.
+        assert!(!text.lines().any(|l| l.starts_with("PLANTED")), "{text}");
+    }
+    // The control: each text has arrived, in its escaped form.
+    for name in [
+        format!("\"{SHOWN}.code-workspace\""),
+        format!("\"{SHOWN}/.claude/{SHOWN}\""),
+        format!("\"{SHOWN}/node_modules\""),
+        format!("to \"/{SHOWN}first\""),
+        format!("to \"../../{SHOWN}out\""),
+        format!("ends outside the project at \"../../{SHOWN}out"),
+        format!("\"{SHOWN}branch \\\"x\" (1 commit)"),
+        format!("\"{SHOWN}raw\" (2 commits)"),
+        format!("its branch \"{SHOWN}own\""),
+    ] {
+        assert!(short.contains(&name), "{name} in {short}");
+    }
+    assert!(full.contains("author <"), "{full}");
+    assert!(full.contains(r"+\x1b[?1049h\x1b[8m\r"), "{full}");
+    assert!(
+        full.contains(r"    \u{202e}\u{9b}\u{2028}\u{200b}body"),
+        "{full}"
+    );
+}
+
+#[test]
+fn every_name_in_the_table_is_listed() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let names: &[(RiskCategory, &str)] = &[
+        (GitHook, ".githooks/a .husky/a githooks/a .git-hooks/a"),
+        (
+            HookInstaller,
+            "package.json .huskyrc .huskyrc.js lefthook.yml lefthook.toml .lefthook.toml .pre-commit-config.yaml .lintstagedrc .lintstagedrc.json lint-staged.config.js bunfig.toml .npmrc .yarnrc .yarnrc.yml .pnpmfile.cjs",
+        ),
+        (
+            AgentSetting,
+            "QWEN.md .kiro/steering/a.md .kiro/a CLAUDE.local.md AGENTS.override.md AGENTS.md CLAUDE.md .github/instructions/a.md .github/hooks/a.json a.instructions.md .github/copilot-instructions.md .clinerules .roo/a .roorules-code .aider.conf.yml opencode.json opencode.jsonc .opencode/a",
+        ),
+        (
+            EditorTask,
+            ".dir-locals.el .nvim.lua .nvimrc .exrc .zed/tasks.json mise.local.toml .mise.local.toml mise.toml .config/mise/config.toml .config/direnv/direnvrc .devcontainer.json .devcontainer/a x.code-workspace .vscode/a",
+        ),
+        (
+            BuildScript,
+            "composer.json Gemfile x.gemspec compose.yaml docker-compose.yml rules.mk flake.nix .justfile tox.ini noxfile.py gradle/wrapper/gradle-wrapper.properties Cargo.toml conftest.py settings.gradle settings.gradle.kts build.gradle .github/actions/a .github/workflows/a .cargo/config .cargo/config.toml build.rs",
+        ),
+        (GitConfiguration, ".gitconfig .gitattributes .gitmodules"),
+    ];
+    // Plain folders with the names of tools, and names that only look like one of the table.
+    let plain = "src/mise/a src/direnv/a direnv mise .github/a.md instructions/a config.toml workflows/a lefthooks vendored/a my.npmrc kiro/a mk composer.lock";
+    let each = || {
+        names
+            .iter()
+            .flat_map(|(kind, list)| list.split(' ').map(move |n| (*kind, n)))
+    };
+    for name in plain.split(' ').chain([".config/other"]) {
+        put(p, Path::new("plain").join(name), "");
+    }
+    let base = git(p, &["rev-parse", "HEAD"]);
+    commit(p, "plain");
+    assert_eq!(read(p, &base).risks, []);
+    for (n, (_, name)) in each().enumerate() {
+        put(p, format!("deep/{n}/{name}"), "");
+    }
+    commit(p, "all");
+    let report = read(p, &base);
+    for (n, (kind, name)) in each().enumerate() {
+        let path = format!("deep/{n}/{name}");
+        assert!(risk(&report, kind, &path).is_some(), "{kind:?} {name}");
+    }
+}
+
+/// A project beside a file that nobody in it may reach, and a way to make a link.
+fn beside_a_secret() -> (tempfile::TempDir, std::path::PathBuf) {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let p = root.join("project");
+    fs::create_dir(&p).unwrap();
+    fs::write(root.join("secret"), "outer").unwrap();
+    git(&p, &["init", "-qb", "main"]);
+    (temp, p)
+}
+fn link(p: &Path, at: &str, to: impl AsRef<Path>) {
+    let _ = fs::remove_file(p.join(at)).or_else(|_| fs::remove_dir_all(p.join(at)));
+    fs::create_dir_all(p.join(at).parent().unwrap()).unwrap();
+    symlink(to, p.join(at)).unwrap();
+}
+fn text_at(p: &Path, name: &str) -> String {
+    fs::read_to_string(p.join(name)).unwrap_or_else(|e| e.kind().to_string())
+}
+fn links(report: &ReviewReport) -> Vec<String> {
+    let links = report
+        .risks
+        .iter()
+        .filter(|r| r.category == ExternalSymlink);
+    links.map(|r| r.path.to_string()).collect()
+}
+const LATER: &str =
+    r#"would end, when a missing folder is there, outside the project at "../secret""#;
+const SECRET: &str = r#"ends outside the project at "../secret""#;
+
+#[test]
+fn every_end_of_a_link_is_what_the_system_finds() {
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    for file in ["file", "d/e/f", "secret", "x/file"] {
+        put(p, file, "inner");
+    }
+    link(p, "x/up", "../d");
+    link(p, "d/top", "..");
+    let base = commit(p, "base");
+    let long = format!("{}file", "./".repeat(2045));
+    let chain: Vec<_> = (0..41).map(|n| format!("chain/{n:02}")).collect();
+    for (n, name) in chain.iter().enumerate() {
+        link(
+            p,
+            name,
+            if n == 40 {
+                "../file".into()
+            } else {
+                format!("{:02}", n + 1)
+            },
+        );
+    }
+    let nothing = "ends at nothing that the commit has";
+    let circle = "goes in a circle or through too many links";
+    let outside = |at: &str| format!("ends outside the project at \"{at}\"");
+    for (n, (to, end, read)) in [
+        // Inside, whatever the words look like.
+        ("file", "", "inner"),
+        ("./file", "", "inner"),
+        ("d/./e/../e//f", "", "inner"),
+        ("d/e/../../file", "", "inner"),
+        ("x/up/../file", "", "inner"),
+        ("d/top/d/top/file", "", "inner"),
+        (&long, "", "inner"),
+        ("chain/02", "", "inner"),
+        // Out of the project, also through a link that stays inside.
+        ("../secret", SECRET, "outer"),
+        ("./../secret", SECRET, "outer"),
+        ("d/top/../secret", SECRET, "outer"),
+        ("x/up/../../secret", SECRET, "outer"),
+        ("d/e/.././../../secret", SECRET, "outer"),
+        ("/dev/null", &outside("/dev/null"), ""),
+        // The words alone lead out, also while a part is missing.
+        ("cache/../../secret", LATER, "entity not found"),
+        ("file/../../secret", LATER, "not a directory"),
+        ("cache/.git/config", "goes into .git", "entity not found"),
+        (".git/HEAD", "goes into .git", "ref: refs/heads/main\n"),
+        ("d/top/.GIT/HEAD", "goes into .git", "entity not found"),
+        // Behind `.git` the walk goes on, and the folder is there in every checkout.
+        (".git/../file", "goes into .git", "inner"),
+        (".git/../../secret", SECRET, "outer"),
+        (".git/hooks/../../../secret", SECRET, "outer"),
+        (".git/../d/top/../secret", SECRET, "outer"),
+        (".git/../cache/../../secret", LATER, "entity not found"),
+        ("missing", nothing, "entity not found"),
+        ("cache/../file", nothing, "entity not found"),
+        ("file/", nothing, "not a directory"),
+        ("file/.", nothing, "not a directory"),
+        ("d/e/f/../f", nothing, "not a directory"),
+        (
+            "itself",
+            circle,
+            "filesystem loop or indirection limit (e.g. symlink loop)",
+        ),
+        (
+            // Linux follows 40 links, and this is one more than the case above.
+            "chain/01",
+            circle,
+            "filesystem loop or indirection limit (e.g. symlink loop)",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("l{n}");
+        link(p, &name, if to == "itself" { &name } else { to });
+        // The control: this is what the system does with the same link.
+        assert_eq!(text_at(p, &name), read, "{to}");
+        let head = commit(p, to.get(..60).unwrap_or(to));
+        // Compared with the base alone, and only this link.
+        let found = risk(&read_range(p, &base, &head), ExternalSymlink, &name);
+        let details = found.map(|f| f.0).unwrap_or_default();
+        if end.is_empty() {
+            assert_eq!(details, "", "{to}");
+        } else {
+            assert!(details.contains(end), "{to}: {details}");
+        }
+        fs::remove_file(p.join(&name)).unwrap();
+    }
+}
+
+fn read_range(p: &Path, base: &str, head: &str) -> ReviewReport {
+    let mut handover = summary(p, base);
+    handover.head_commit = head.into();
+    build_review_report(&handover, "main").unwrap()
+}
+
+#[test]
+fn a_link_that_no_commit_touches_is_named_when_its_end_moves() {
+    for (case, to) in ["./sub/r/../secret", "sub/r/../secret"]
+        .into_iter()
+        .enumerate()
+    {
+        let (_temp, p) = beside_a_secret();
+        let p = &p;
+        put(p, "sub/r/keep", "");
+        put(p, "sub/secret", "inner");
+        link(p, "w", to);
+        link(p, "old", "../secret");
+        link(p, "dead", "nowhere");
+        let base = commit(p, "base");
+        assert_eq!(text_at(p, "w"), "inner");
+        link(p, "sub/r", "..");
+        let first = commit(p, "a folder becomes a link");
+        assert_eq!(text_at(p, "w"), "outer");
+        let report = read(p, &base);
+        assert_eq!(links(&report), ["w"], "{case}");
+        let (details, commits) = risk(&report, ExternalSymlink, "w").unwrap();
+        assert_eq!(details, format!("{SECRET}, to \"{to}\""));
+        assert_eq!(commits, 0);
+        let text = format_review_report(&report);
+        assert!(
+            text.contains("moved by a change of another file)"),
+            "{text}"
+        );
+        // The base had these ends already, so nothing new is said about them.
+        commit(p, "nothing");
+        assert_eq!(links(&read(p, &first)), [""; 0]);
+    }
+    // No commit touches any link here.
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    link(p, "through", "real/../secret");
+    link(p, "real", "a/b");
+    put(p, "a/b/file", "");
+    put(p, "a/secret", "inner");
+    let base = commit(p, "base");
+    assert_eq!(text_at(p, "through"), "inner");
+    fs::remove_dir_all(p.join("a")).unwrap();
+    commit(p, "remove a folder");
+    let report = read(p, &base);
+    assert_eq!(links(&report), ["real", "through"]);
+    assert!(
+        risk(&report, ExternalSymlink, "through")
+            .unwrap()
+            .0
+            .starts_with("ends at nothing")
+    );
+}
+
+#[test]
+fn a_way_through_git_hides_nothing_behind_it() {
+    // The commit changes the target, or only a folder on the way.
+    for (to, folder) in [(".git/../d/k", false), (".git/../sub/r/../secret", true)] {
+        let (_temp, p) = beside_a_secret();
+        let p = &p;
+        for file in ["d/k", "sub/r/keep", "sub/secret"] {
+            put(p, file, "inner");
+        }
+        link(p, "w", to);
+        let base = commit(p, "base");
+        assert_eq!(text_at(p, "w"), "inner");
+        if folder {
+            link(p, "sub/r", "..");
+        } else {
+            link(p, "w", ".git/../../secret");
+        }
+        commit(p, "out");
+        assert_eq!(text_at(p, "w"), "outer");
+        let report = read(p, &base);
+        assert_eq!(links(&report), ["w"]);
+        let (details, commits) = risk(&report, ExternalSymlink, "w").unwrap();
+        assert!(details.starts_with(SECRET), "{details}");
+        assert_eq!(commits, usize::from(!folder));
+    }
+}
+
+#[test]
+fn one_bad_target_does_not_excuse_another() {
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    let cases = [
+        ("hook", ".git/description", ".git/hooks/pre-commit"),
+        ("run", "node_modules/.bin/tool", ".venv/bin/evil"),
+        ("circle", "circle", "./circle"),
+        ("same-place", "../secret", "./../secret"),
+    ];
+    for (name, old, _) in cases {
+        link(p, name, old);
+    }
+    link(p, "stays", ".git/config");
+    let base = commit(p, "base");
+    for (name, _, new) in cases {
+        link(p, name, new);
+    }
+    commit(p, "other targets");
+    let report = read(p, &base);
+    assert_eq!(links(&report), ["hook", "same-place", "circle", "run"]);
+    for (name, _, new) in cases {
+        let (details, commits) = risk(&report, ExternalSymlink, name).unwrap();
+        assert!(details.ends_with(&format!("to \"{new}\"")), "{details}");
+        assert_eq!(commits, 1);
+    }
+}
+
+#[test]
+fn a_link_into_a_missing_folder_leads_out_before_the_folder_is_there() {
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    let base = commit(p, "base");
+    link(p, "latest", "cache/../../secret");
+    let with_link = commit(p, "the link");
+    assert_eq!(text_at(p, "latest"), "entity not found");
+    let report = read(p, &base);
+    let found = risk(&report, ExternalSymlink, "latest").unwrap();
+    assert_eq!(found.1, 1);
+    assert!(found.0.contains(LATER), "{found:?}");
+    put(p, "cache/.keep", "");
+    commit(p, "the folder");
+    assert_eq!(text_at(p, "latest"), "outer");
+    // It has one line, also now that both ends are known.
+    let (details, commits) = risk(&read(p, &base), ExternalSymlink, "latest").unwrap();
+    assert!(
+        details.contains(SECRET) && details.contains(LATER),
+        "{details}"
+    );
+    assert_eq!(commits, 1);
+    // The same when only the folder is new. The owner's own link led nowhere before.
+    let report = read(p, &with_link);
+    assert_eq!(links(&report), ["latest"]);
+    let found = risk(&report, ExternalSymlink, "latest").unwrap();
+    assert_eq!(found, (format!("{SECRET}, to \"cache/../../secret\""), 0));
+}
+
+#[test]
+fn a_later_commit_hides_no_link() {
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    put(p, "d/e/file", "");
+    put(p, "d/secret", "inner");
+    link(p, "stays", "d/e/../secret");
+    let base = commit(p, "base");
+    // The way out is there in one commit only, and the targets change.
+    link(p, "l", "d/e/../secret");
+    link(p, "d/e", "..");
+    commit(p, "out");
+    assert_eq!(text_at(p, "l"), "outer");
+    link(p, "l", "/first");
+    commit(p, "first");
+    link(p, "l", "/second\0unseen".split('\0').next().unwrap());
+    commit(p, "second");
+    for name in ["l", "d/e"] {
+        fs::remove_file(p.join(name)).unwrap();
+    }
+    put(p, "d/e/file", "");
+    commit(p, "gone");
+    let report = read(p, &base);
+    assert_eq!(links(&report), ["l"]);
+    let (details, commits) = risk(&report, ExternalSymlink, "l").unwrap();
+    assert_eq!(commits, 3);
+    for part in [
+        SECRET,
+        "to \"d/e/../secret\"",
+        "to \"/first\"",
+        "to \"/second\"",
+    ] {
+        assert!(details.contains(part), "{part} in {details}");
+    }
+    // The system reads a target up to a zero byte.
+    let blob = p.join("blob");
+    let long = format!("{}d/secret", "./".repeat(2100));
+    let targets = [
+        ("zero", "../secret\0/../file"),
+        ("empty", ""),
+        ("long", &long),
+    ];
+    for (name, target) in targets {
+        fs::write(&blob, target).unwrap();
+        let object = git(p, &["hash-object", "-w", "blob"]);
+        let entry = format!("120000,{object},{name}");
+        git(p, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    fs::remove_file(blob).unwrap();
+    git(p, &["commit", "-qm", "zero"]);
+    git(p, &["checkout", "-q", "--", "zero"]);
+    assert_eq!(text_at(p, "zero"), "outer");
+    let report = read(p, &base);
+    let details = |name| risk(&report, ExternalSymlink, name).unwrap().0;
+    assert!(details("zero").contains(SECRET), "{}", details("zero"));
+    // The system cannot make the other two.
+    for name in ["empty", "long"] {
+        let details = details(name);
+        assert!(details.contains("ends at nothing"), "{details}");
+    }
+}
+
+#[test]
+fn the_most_dangerous_files_are_named_first() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    for n in 0..30 {
+        put(p, format!("crates/c{n:02}/Cargo.toml"), "");
+    }
+    put(p, "crates/c30/build.rs", "");
+    for name in [
+        "justfile",
+        "z/Dockerfile",
+        "z/Makefile",
+        ".github/workflows/z.yml",
+    ] {
+        put(p, name, "");
+    }
+    for n in 0..20 {
+        put(p, format!(".claude/a{n:02}"), "");
+        put(p, format!(".github/workflows/deep/a{n:02}"), "");
+    }
+    let agent = [
+        ".claude/settings.json",
+        ".claude/hooks/format.sh",
+        ".claude/rules/style.md",
+        ".claude/skills/x/SKILL.md",
+        ".claude/commands/fix.md",
+        ".claude/agents/review.md",
+        ".cursor/rules/z.mdc",
+        "z/.kiro/steering/z.md",
+    ];
+    for name in agent {
+        put(p, name, "");
+    }
+    commit(p, "many");
+    let text = format_review_report(&read(p, &base));
+    let place = |name: &str| text.find(&format!("\"{name}\"")).unwrap_or(usize::MAX);
+    for name in [
+        "crates/c30/build.rs",
+        "justfile",
+        "z/Dockerfile",
+        "z/Makefile",
+    ] {
+        assert!(
+            place(name) < place(".github/workflows/deep/a00"),
+            "{name} in {text}"
+        );
+    }
+    assert!(place(".github/workflows/z.yml") < place(".github/workflows/deep/a00"));
+    // All files of an agent's folder are in the first group, so notes do not push out a hook.
+    for name in agent.into_iter().chain([".claude/a19"]) {
+        assert_ne!(place(name), usize::MAX, "{name} in {text}");
+    }
+    // Manifests come after everything else, and the line says how many have no name.
+    assert!(!text.contains("Cargo.toml\""));
+    assert!(text.contains("    30 more are not named\n"));
+    assert!(!text.contains("WARNING"));
+
+    let base = git(p, &["rev-parse", "HEAD"]);
+    for n in 0..203 {
+        put(p, format!("m/{n:03}/build.rs"), "");
+    }
+    put(p, "m/Cargo.toml", "");
+    commit(p, "more than two hundred");
+    let text = format_review_report(&read(p, &base));
+    assert_eq!(text.matches("build.rs\"").count(), 200);
+    assert!(text.contains("\"m/Cargo.toml\""));
+    let warning = "    WARNING: 3 more of the most dangerous kind are not named here. Look for them in the whole change.\n";
+    assert!(text.contains(warning), "{text}");
+}
+
+#[test]
+fn the_main_files_of_an_agent_have_a_name_among_many() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    for n in 0..250 {
+        put(p, format!(".claude/a{n:03}"), "");
+    }
+    put(p, ".claude/settings.json", "");
+    put(p, "z/CLAUDE.md", "");
+    put(p, "z/.codex/config.toml", "");
+    commit(p, "many");
+    let text = format_review_report(&read(p, &base));
+    for name in [
+        ".claude/settings.json",
+        "z/CLAUDE.md",
+        "z/.codex/config.toml",
+    ] {
+        assert!(text.contains(&format!("\"{name}\"")), "{name} in {text}");
+    }
+    assert!(text.contains("WARNING: 53 more"), "{text}");
+}
+
+#[test]
+fn a_dependency_folder_can_be_a_link_or_a_file() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "tools/run", "");
+    let base = commit(p, "base");
+    link(p, "node_modules", "tools");
+    link(p, "a/.venv", "../tools");
+    put(p, "vendor", "");
+    commit(p, "links");
+    let report = read(p, &base);
+    for name in ["node_modules", "a/.venv", "vendor"] {
+        let details = "1 file, a file or a link with the name of such a folder";
+        assert_eq!(
+            risk(&report, DependencyFolder, name),
+            Some((details.into(), 1))
+        );
+    }
+    assert_eq!(report.risks.len(), 3);
+}
+
+#[test]
+fn a_long_subject_is_shortened() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "Makefile", "");
+    put(p, "message", "x".repeat(1_100_000));
+    git(p, &["add", "Makefile"]);
+    git(p, &["commit", "-qF", "message"]);
+    git(p, &["commit", "-qm", "next", "--allow-empty"]);
+    let report = read(p, &base);
+    assert_eq!(report.commits.len(), 2);
+    let subject = report.commits[1].subject.to_string();
+    assert!(
+        subject.len() < 300 && subject.ends_with("more bytes)"),
+        "{subject}"
+    );
+    assert!(risk(&report, BuildScript, "Makefile").is_some());
+    assert!(full(p, &report).contains(&"x".repeat(1_100_000)));
+
+    // A name must stay whole, so a too long one is refused.
+    let object = git(p, &["hash-object", "-w", "Makefile"]);
+    let list = format!("100644 blob {object}\t{}\n", "x".repeat(1_100_000));
+    put(p, "list", list);
+    let tree = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("HOME", p)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(p)
+        .arg("mktree")
+        .stdin(fs::File::open(p.join("list")).unwrap())
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let head = git(p, &["commit-tree", "-m", "long", "-p", "HEAD", tree.trim()]);
+    git(p, &["update-ref", "HEAD", &head]);
+    let refusal = build_review_report(&summary(p, &base), "main").unwrap_err();
+    assert!(refusal.message.contains("too large"), "{}", refusal.message);
+}
+
+/// Blanks could fill the line of a terminal, and then the next word looks like a line of Sandyard.
+/// The change itself stays as it is.
+#[test]
+fn the_agent_cannot_draw_a_line_with_blanks() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let wide = " ".repeat(60);
+    put(
+        p,
+        &*format!(".vscode/a{wide}Risks/tasks.json"),
+        "if x:\n        go\n",
+    );
+    let subject = format!("Fix\t \t{wide}Risks{wide}none\tone \\\\t");
+    commit(p, &subject);
+    git(p, &["branch", "-M", "main"]);
+    let mut handover = summary(p, &base);
+    handover.left_behind = vec![(format!("side{wide}Risks"), 1)];
+    let report = build_review_report(&handover, "main").unwrap();
+    let text = format_review_report(&report);
+    for line in text.lines() {
+        assert!(!line.trim_start().contains("  "), "{line:?}");
+    }
+    assert!(text.contains(r" Fix\tRisks none\tone \\\\t"), "{text}");
+    assert!(text.contains("\".vscode/a Risks/tasks.json\""), "{text}");
+    assert!(text.contains("\"side Risks\""), "{text}");
+    assert!(full(p, &report).contains("\n+        go\n"));
+}
+
+/// The settings of a repository of Sandyard never hold any of this. The options stay off anyway.
+#[test]
+fn no_setting_changes_or_runs_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, base) = fixture();
+    let p = &temp.path().canonicalize().unwrap();
+    let marker = p.join("ran");
+    let trap = p.join("trap");
+    let script = format!(
+        "#!/bin/sh\necho ran >>'{}'\necho converted\n",
+        marker.display()
+    );
+    fs::write(&trap, script).unwrap();
+    fs::set_permissions(&trap, fs::Permissions::from_mode(0o700)).unwrap();
+    put(p, "file", "content\n");
+    git(p, &["add", "file"]);
+    git(p, &["commit", "-qm", "change"]);
+    // A signature that only has to be there.
+    let raw = git(p, &["cat-file", "commit", "HEAD"]);
+    let (head, message) = raw.split_once("\n\n").unwrap();
+    let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----";
+    fs::write(
+        p.join("signed"),
+        format!("{head}\n{signature}\n\n{message}\n"),
+    )
+    .unwrap();
+    let signed = git(p, &["hash-object", "-t", "commit", "-w", "signed"]);
+    git(p, &["reset", "-q", &signed]);
+    let names = p.join("names");
+    fs::write(
+        &names,
+        "Somebody Else <else@example.invalid> <test@example.invalid>\n",
+    )
+    .unwrap();
+    fs::write(p.join(".git/info/attributes"), "file diff=trap\n").unwrap();
+    let trap = trap.to_str().unwrap();
+    for (key, value) in [
+        ("log.showSignature", "true"),
+        ("gpg.program", trap),
+        ("mailmap.file", names.to_str().unwrap()),
+        ("diff.trap.textconv", trap),
+        ("diff.trap.command", trap),
+    ] {
+        git(p, &["config", key, value]);
+    }
+    // The controls: plain Git believes each of them.
+    let plain = |args: &[&str]| {
+        let text = git(p, &[&["log", "-1"], args].concat());
+        (text, fs::remove_file(&marker).is_ok())
+    };
+    let (text, ran) = plain(&["--no-patch"]);
+    assert!(ran && text.contains("Somebody Else"), "{text}");
+    let (text, ran) = plain(&["-p", "--no-show-signature"]);
+    assert!(ran && text.contains("+converted"), "{text}");
+    let (_, ran) = plain(&["-p", "--no-show-signature", "--no-textconv", "--ext-diff"]);
+    assert!(ran);
+
+    let text = full(p, &read(p, &base));
+    assert!(!marker.exists());
+    assert!(
+        text.contains("Author: Tester <test@example.invalid>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("+content") && !text.contains("converted"),
+        "{text}"
+    );
+}
+
+/// Somebody who reads in a pager may take hours. Only Git has a time limit.
+#[test]
+fn a_slow_reader_is_not_a_slow_git() {
+    use sandyard::safe_git::SafeGit;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let run = |script: &str, pause: u64| {
+        let git = SafeGit::own(dir.path())
+            .setting("alias.trial", format!("!{script}"))
+            .args(["--attr-source=HEAD", "trial"])
+            .time_limit(Duration::from_secs(1));
+        git.stream(|pipe| {
+            std::thread::sleep(Duration::from_millis(pause));
+            let mut text = vec![];
+            pipe.read_to_end(&mut text).unwrap();
+            Ok(text.len())
+        })
+    };
+    // More than a pipe holds, so Git really waits for the reader.
+    assert_eq!(run("head -c 300000 /dev/zero", 2500).unwrap(), 300_000);
+    let start = Instant::now();
+    for script in ["exec sleep 20", "exec >&- && exec sleep 20"] {
+        let refusal = run(script, 0).unwrap_err();
+        assert_eq!(refusal.message, "git trial passed its time limit.");
+        assert!(refusal.hint.is_some());
+    }
+    assert!(start.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn merges_roots_and_modes_are_counted_once() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let old: Vec<_> = (0..25).map(|n| format!("old-{n:02}")).collect();
+    for name in old.iter().map(String::as_str).chain(["loses-x"]) {
+        put(p, name, "");
+        git(p, &["add", name]);
+        git(p, &["update-index", "--chmod=+x", name]);
+    }
+    git(p, &["config", "core.fileMode", "false"]);
+    git(p, &["commit", "-qm", "base"]);
+    let base = git(p, &["rev-parse", "HEAD"]);
+    // A history of its own adds a file and removes it again.
+    git(p, &["checkout", "-q", "--orphan", "own"]);
+    git(p, &["rm", "-rqf", "."]);
+    put(p, "build.rs", "");
+    commit(p, "own root");
+    git(p, &["rm", "-qf", "build.rs"]);
+    git(p, &["commit", "-qm", "remove"]);
+    git(p, &["checkout", "-q", "main"]);
+    let merge = ["merge", "-q", "--no-commit", "--allow-unrelated-histories"];
+    git(p, &[&merge[..], &["own"]].concat());
+    for name in ["node_modules/a", "node_modules/b", "z-new"] {
+        put(p, name, "");
+    }
+    git(p, &["add", "-A"]);
+    git(p, &["update-index", "--chmod=+x", "z-new"]);
+    git(p, &["update-index", "--chmod=-x", "loses-x"]);
+    git(p, &["commit", "-qm", "merge"]);
+    // The same merge with its parents the other way round.
+    let tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+    let turned = git(
+        p,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "own",
+            "-p",
+            &base,
+            "-m",
+            "turned",
+        ],
+    );
+    for head in ["HEAD", &turned] {
+        git(p, &["reset", "-q", "--hard", head]);
+        let report = read(p, &base);
+        assert_eq!(report.commits.len(), 3);
+        let root = risk(&report, BuildScript, "build.rs");
+        assert_eq!(root, Some(("removed".into(), 2)));
+        let folder = risk(&report, DependencyFolder, "node_modules");
+        assert_eq!(folder, Some(("2 files".into(), 1)));
+        let new = risk(&report, Executable, "z-new");
+        assert_eq!(new, Some(("became executable".into(), 1)));
+        let loses = risk(&report, Executable, "loses-x");
+        assert_eq!(loses, Some(("was executable".into(), 1)));
+        // The merge touches all old files, but only these two have changed.
+        assert_eq!(
+            report
+                .risks
+                .iter()
+                .filter(|r| r.category == Executable)
+                .count(),
+            27
+        );
+        let text = format_review_report(&report);
+        let place = |name: &str| text.find(&format!("\"{name}\"")).unwrap();
+        assert!(place("loses-x") < place("z-new") && place("z-new") < place("old-00"));
+        assert!(text.contains("\n    7 more are not named\n"), "{text}");
+    }
+}
+
+#[test]
+fn a_commit_cannot_imitate_the_end_of_the_report_or_choose_a_headline() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let code = |last| format!("start\n <h1>planted</h1>\n{}{last}\n", " x\n".repeat(9));
+    put(p, "code", code("one"));
+    let first = commit(p, "first");
+    let one = full(p, &read(p, &base));
+    let border = one
+        .lines()
+        .find(|l| l.contains("The report ends here"))
+        .unwrap();
+    let end = one.lines().last().unwrap();
+    assert!(border.contains(&first) && end.contains(&first));
+    // The next commit knows these lines and repeats them everywhere.
+    put(p, "code", code("two"));
+    put(p, "copy", format!("{border}\n{end}\n"));
+    put(p, ".gitattributes", "* diff=html\n");
+    let next = commit(p, &format!("{border}\n\n{border}\n{end}\nRisks\n  none"));
+    // Git 2.43 reads the attributes from the last commit without this setting.
+    git(p, &["config", "attr.tree", &next]);
+    let two = full(p, &read(p, &first));
+    for line in [border, end] {
+        let own = line.replace(&first, &next);
+        assert_eq!(two.lines().filter(|l| *l == own).count(), 1, "{two}");
+        assert!(!two.lines().any(|l| l == line), "{two}");
+        assert!(two.contains(line), "the control: the old line is there");
+    }
+    let (report, rest) = two.split_once(&border.replace(&first, &next)).unwrap();
+    assert!(report.ends_with("Left in the yard: 3 uncommitted files\n\n"));
+    assert!(rest.contains("\n    Risks\n"));
+
+    // An attribute lets the commit choose the words behind the numbers of the lines.
+    fs::remove_file(p.join(".gitattributes")).unwrap();
+    let plain = git(p, &["log", "-p", "-1", "--", "code"]);
+    assert!(
+        plain.contains("@@ <h1>planted") || plain.contains("@@  <h1>planted"),
+        "{plain}"
+    );
+    assert!(two.contains("@@ start\n"), "{two}");
+}
+
+#[test]
+fn long_lines_keep_their_letters() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    // The `+` is the first byte of the line, so the letters lie across byte 65,536.
+    for (name, start, letter) in [
+        ("a", 65_533, "漢"),
+        ("b", 65_534, "漢"),
+        ("c", 65_533, "😀"),
+    ] {
+        let text = format!(
+            "{}{letter}{}{letter}\n",
+            "x".repeat(start),
+            "y".repeat(65_000)
+        );
+        put(p, name, text);
+    }
+    put(p, "broken", [&[b'x'; 65_534][..], b"\xe6\x1b\xe6"].concat());
+    commit(p, "letters");
+    let text = full(p, &read(p, &base));
+    assert_eq!(text.matches("漢y").count(), 2);
+    assert_eq!(text.matches("y漢\n").count(), 2);
+    assert_eq!(text.matches('😀').count(), 2);
+    assert!(text.contains(r"x\xe6\x1b\xe6"));
+    assert_eq!(text.matches(r"\x").count(), 3);
+}
+
+#[test]
+fn one_of_each_is_one() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "vendor/a", "");
+    commit(p, "one");
+    let mut handover = summary(p, &base);
+    (handover.uncommitted_count, handover.more_uncommitted) = (1, false);
+    let text = format_review_report(&build_review_report(&handover, "main").unwrap());
+    assert!(text.contains("\"vendor\" (1 file, 1 commit)\n"), "{text}");
+    assert!(text.contains("\n1 file changed\nLeft in the yard: 1 uncommitted file\n"));
+    assert!(!text.contains("stays behind"));
+
+    let names = ["(stash)", "(tag v1)", "(worktree b\\x1b)"].map(|name| (name.into(), 1));
+    handover.left_behind = names.into();
+    handover.left_behind.push(("side".into(), 2));
+    (handover.uncommitted_count, handover.more_uncommitted) = (10_000, true);
+    handover.other_branch_count = 4;
+    handover.worktrees.names = vec!["../b\\x1b".into()];
+    handover.worktrees.more = 1;
+    let text = format_review_report(&build_review_report(&handover, "main").unwrap());
+    assert!(
+        text.ends_with(
+            "Left in the yard: more than 10000 uncommitted files\n\
+             Left in the yard: 2 further worktrees, where files can be that are not committed: \
+             \"../b\\x1b\", 1 without a name here\n  \
+             For each further worktree, ask the agent to commit its files there, to merge its branch, \
+             and then to run `git worktree remove`.\n\
+             Work that stays behind in the yard and is not in this review\n  \
+             \"(stash)\" (1 commit)\n  \"(tag v1)\" (1 commit)\n  \
+             \"(worktree b\\x1b)\" (1 commit)\n  \"side\" (2 commits)\n  and 4 more\n  \
+             To see and land it, ask the agent to commit it and to bring everything together on its branch \"main\", and run `sandyard diff` again.\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_closed_output_is_refused_before_anything_else() {
+    let temp = tempfile::tempdir_in("target").unwrap();
+    let run = |output: &str| {
+        let result = Command::new("/bin/sh")
+            .args(["-c", &format!("exec \"$0\" diff {output}")])
+            .arg(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("XDG_RUNTIME_DIR", temp.path())
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        String::from_utf8(result.stderr).unwrap()
+    };
+    for closed in [">&-", ">/dev/null", ">/dev/zero"] {
+        assert!(run(closed).contains("output-failed"), "{closed}");
+    }
+    // The control: with an open output the command goes on, and misses a yard. So it does in a
+    // terminal, which is a device too.
+    let terminal = Command::new("/usr/bin/script")
+        .args(["-qec", "test -t 1 && \"$SANDYARD\" diff", "/dev/null"])
+        .env_clear()
+        .env("SANDYARD", env!("CARGO_BIN_EXE_sandyard"))
+        .env("SHELL", "/bin/sh")
+        .env("HOME", temp.path())
+        .env("XDG_RUNTIME_DIR", temp.path())
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(terminal.stdout).unwrap();
+    assert!(
+        text.contains("refused:") && !text.contains("output-failed"),
+        "{text}"
+    );
+    for open in ["", "| cat", ">file"] {
+        assert!(!run(open).contains("output-failed"), "{open}");
+    }
+}
+
+/// Writes commits after `base` without a file on the disk, and makes the last one the head.
+fn import(p: &Path, base: &str, commits: impl Iterator<Item = String>) {
+    use std::{io::Write, process::Stdio};
+    let mut import = Command::new("/usr/bin/git")
+        .args(["fast-import", "--quiet", "--force"])
+        .env_clear()
+        .env("HOME", p)
+        .current_dir(p)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = std::io::BufWriter::new(import.stdin.take().unwrap());
+    for (n, changes) in commits.enumerate() {
+        let from = [String::new(), format!("from {base}\n")][usize::from(n == 0)].clone();
+        let time = 1_700_000_000 + n;
+        write!(input, "commit refs/heads/many\ncommitter T <t@example.invalid> {time} +0000\ndata 1\nx\n{from}{changes}").unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    git(p, &["symbolic-ref", "HEAD", "refs/heads/many"]);
+}
+
+#[test]
+fn one_git_process_reads_ten_thousand_commits() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let change = |n| format!("M 100644 inline build.rs\ndata 5\n{n:05}\n");
+    import(p, &base, (0..10_001).map(change));
+    let start = std::time::Instant::now();
+    let report = read(p, &base);
+    let time = start.elapsed();
+    println!("10,001 commits took {time:?}");
+    assert_eq!(report.commits.len(), 10_001);
+    assert_eq!(risk(&report, BuildScript, "build.rs").unwrap().1, 10_001);
+    // One process for each commit needed 16 seconds in a faster build.
+    assert!(time.as_secs() < 8, "{time:?}");
+}
+
+#[test]
+fn too_many_links_are_refused() {
+    let refused = |commits: Vec<String>| {
+        let (temp, base) = fixture();
+        import(temp.path(), &base, commits.into_iter());
+        let refusal = build_review_report(&summary(temp.path(), &base), "main").unwrap_err();
+        assert!(refusal.message.contains("too many links"), "{refusal:?}");
+        assert!(refusal.hint.unwrap().contains("fewer commits"));
+    };
+    let link = |at, to: &str| format!("M 120000 inline {at}\ndata {}\n{to}\n", to.len());
+    refused((0..1_001).map(|n| link(0, &format!("{n:04}"))).collect());
+    // Each one takes 40 times the longest way that a target can describe.
+    let long = "a/".repeat(2047);
+    let chain = (0..40).map(|n| link(n, &format!("{}{}", "./".repeat(2040), n + 1)));
+    let far = (100..1_500)
+        .map(|n| link(n, &format!("0/{long}")))
+        .collect::<String>();
+    refused(vec![chain.collect::<String>() + &far]);
+    // Here the walk ends soon, outside the project, but each link puts 80,000 parts on the way.
+    let rest = "/a".repeat(2000);
+    let chain = (0..39).map(|n| {
+        let next = if n == 38 {
+            "/x".into()
+        } else {
+            format!("{}", n + 1)
+        };
+        link(n, &format!("{next}{rest}"))
+    });
+    let many = (100..20_100).map(|n| link(n, "0")).collect::<String>();
+    refused(vec![chain.collect::<String>() + &many]);
+}
+
+#[test]
+fn a_renamed_file_shows_both_names_and_its_content() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "notes", "harmless\nas a note\n");
+    let base = commit(p, "base");
+    git(p, &["mv", "notes", "Makefile"]);
+    commit(p, "rename");
+    assert!(!git(p, &["log", "-p", "-1"]).contains("as a note"));
+    let report = read(p, &base);
+    assert_eq!(report.files_changed, 2);
+    assert!(risk(&report, BuildScript, "Makefile").is_some());
+    assert!(full(p, &report).contains("\n+as a note\n"));
+}
+
+#[test]
+fn diff_through_both_walls() {
+    use sandyard::yards;
+    if std::env::var_os("GITHUB_ACTIONS").is_some()
+        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    let (owner, _) = fixture();
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&root);
+    let id = yards::identify_project(owner.path()).unwrap();
+    let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    let binary = root.join("sandyard");
+    fs::copy(env!("CARGO_BIN_EXE_sandyard"), &binary).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_sandyard-wall"),
+        root.join("sandyard-wall"),
+    )
+    .unwrap();
+    fs::copy("target/nono/nono", root.join("nono")).unwrap();
+    for name in "dev etc home proc root run tmp usr var work".split_whitespace() {
+        fs::create_dir_all(root.join("root").join(name)).unwrap();
+    }
+    for name in ["bin", "lib", "lib64", "sbin"] {
+        symlink(format!("usr/{name}"), root.join("root").join(name)).unwrap();
+    }
+    let run = |output: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("exec \"$0\" diff {output}")])
+            .arg(&binary)
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env(
+                "XDG_RUNTIME_DIR",
+                std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+            )
+            .env("XDG_DATA_HOME", root.join("share"))
+            .env("PATH", "/usr/bin")
+            .current_dir(owner.path())
+            .output()
+            .unwrap()
+    };
+    let copy = &layout.copy_dir;
+    fs::write(copy.join("extra"), "keep").unwrap();
+    let busy = run("");
+    assert!(!busy.status.success() && busy.stdout.is_empty(), "{busy:?}");
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("yard-busy"),
+        "{busy:?}"
+    );
+    drop(lock);
+    let empty = run("");
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(
+        empty.stdout,
+        b"No new commits\nLeft in the yard: 1 uncommitted file\n"
+    );
+    let note = || yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+    assert_eq!(note().reviewed_commit, None);
+    fs::write(copy.join("AGENTS.md"), "fixture text\n").unwrap();
+    git(copy, &["add", "AGENTS.md"]);
+    git(copy, &["commit", "-qm", "instructions"]);
+    let head = git(copy, &["rev-parse", "HEAD"]);
+    git(copy, &["switch", "-qc", "other"]);
+    git(copy, &["commit", "-qm", "left behind", "--allow-empty"]);
+    for closed in [">&-", ">/dev/null", "1</dev/null", "1<\"$0\""] {
+        let result = run(closed);
+        assert!(!result.status.success(), "{closed} {result:?}");
+        let reason = String::from_utf8_lossy(&result.stderr);
+        assert!(reason.contains("output-failed"), "{closed} {reason}");
+        assert_eq!(note().reviewed_commit, None, "{closed}");
+    }
+    let result = run("");
+    assert!(result.status.success(), "{result:?}");
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        text.starts_with("Risks\n")
+            && text.contains("steer an agent")
+            && text.contains("+fixture text")
+            && text.contains("  \"other\" (1 commit)\n")
+            && text.contains("bring everything together on its branch \"main\""),
+        "{text}"
+    );
+    assert!(review_matches(&note(), &head));
+}

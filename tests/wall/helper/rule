@@ -1,0 +1,79 @@
+# AppArmor rule for the test-only outer-wall helper used by wall, protected,
+# and starter tests on Ubuntu. Never installed for a user.
+abi <abi/4.0>,
+
+@{SANDYARD}=/usr/lib/sandyard-test-wall
+# Where Bubblewrap may put folders and files of the caller's choice.
+@{YARD}=/newroot/{proc,dev,tmp,run,var,root,home,etc,work}
+
+# The helper. Only this profile attaches to a path.
+profile sandyard-test @{SANDYARD}/door {
+  userns,
+  capability sys_admin,
+  capability net_admin,
+  network,
+  signal receive,
+  /{,**} rw,
+  /usr/bin/bwrap Px -> sandyard-test-wall,
+}
+
+# Bubblewrap. no_new_privs keeps this profile under everything it starts, so
+# its broad lines are also the upper limit of the two profiles below.
+profile sandyard-test-wall flags=(attach_disconnected) {
+  userns,
+  capability sys_admin,
+  capability setpcap,
+  capability net_admin,
+  capability sys_ptrace,
+  network,
+  signal,
+  ptrace,
+  /{,**} rwlkm,
+
+  # Bubblewrap's own steps.
+  mount options=(rw,silent,rslave) -> /,
+  mount fstype=tmpfs -> /tmp/,
+  mount /tmp/newroot/ -> /tmp/newroot/,
+  mount options=(rw,silent,rprivate) -> /oldroot/,
+  pivot_root,
+  remount,
+  umount,
+
+  # /usr, with nono and its libraries, exists only as the system's own, and only
+  # under our root folder, whose /lib64 link leads nono to the system's loader.
+  deny /newroot/usr{,/**} w,
+  mount /oldroot@{SANDYARD}/root/ -> /newroot/,
+  mount /oldroot/usr/ -> /newroot/usr/,
+  mount -> @{YARD}{,/**},
+
+  # nono's private /tmp and its own files in it.
+  mount options=(rw,move) -> /tmp/{,**},
+
+  @{SANDYARD}/nono Px -> sandyard-test-wall//&sandyard-test-nono,
+  /** px -> sandyard-test-wall//&sandyard-test-work,
+}
+
+# nono, on top of sandyard-test-wall. It loads code only from /usr/lib.
+profile sandyard-test-nono flags=(attach_disconnected) {
+  userns,
+  capability sys_admin,
+  capability net_admin,
+  capability sys_ptrace,
+  network,
+  signal,
+  ptrace,
+  mount,
+  /{,**} rwlk,
+  /usr/lib/** mr,
+  /** px -> sandyard-test-work,
+}
+
+# Everything else, on top of sandyard-test-wall: ordinary work, but no line for
+# userns, capability, mount or change_profile.
+profile sandyard-test-work flags=(attach_disconnected) {
+  network,
+  signal,
+  ptrace,
+  /{,**} rwlkm,
+  /** ix,
+}

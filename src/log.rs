@@ -1,0 +1,622 @@
+//! The log of each run, and `sandyard log`.
+//!
+//! One file for each run, outside the yard, with one JSON object on each line: the start, every
+//! decision about a connection, and the end.
+//!
+//! **Equal decisions within one minute share one line.** The line is written at once, and its
+//! numbers are then changed in place. So nothing waits in memory, and a killed supervisor loses
+//! nothing that it had recorded. The numbers stand at the end of the line and always have the
+//! same width, so a line never grows.
+//!
+//! **No text from a yard gets into the file as it was.** Every text goes through
+//! [`escape_untrusted`] first. A line that holds anything else was not written by this module,
+//! and [`read_run_log`] reports it and does not believe it.
+
+use std::collections::HashMap;
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::escape::escape_untrusted;
+use crate::folders::{ensure_private_dir, open_checked_dir, open_checked_file};
+use crate::hints::{hint_for_owner, hint_for_shown};
+use crate::types::{
+    AllowedServer, CheckedFile, ConnectionDecision, DEFAULT_LOG_MAX_BYTES,
+    DEFAULT_LOG_NAME_MAX_CHARS, EndReason, EventSource, LogEvent, NonoAuditStatus, Refusal,
+    RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp, YardId,
+};
+use crate::yards::{find_existing_yard, identify_project, name_in_commands, wait_lock};
+
+/// Equal decisions share a line for this long.
+const WINDOW_MS: u64 = 60_000;
+/// Only the last line may use this space.
+const ROOM_FOR_THE_END: u64 = 4096;
+/// For texts that do not come from a program in the yard.
+const OTHER_TEXT_MAX_CHARS: usize = 300;
+/// A file of 16 MiB can have as many broken lines as bytes.
+const MAX_PROBLEMS: usize = 100;
+/// What [`escape_untrusted`] may add to a text that it has shortened.
+const MARK_CHARS: usize = 40;
+const PAGE: u64 = 4096;
+
+fn internal(reason: impl Into<String>) -> Refusal {
+    Refusal::new(RefusalKind::InternalError, reason)
+}
+
+fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
+    move |e| internal(format!("Could not {what}: {e}."))
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// Stateful writer for a single run's JSONL log file outside the yard. It holds the lock of the
+/// file as long as it lives, so that nobody else writes into the log of a run that still works.
+#[derive(Debug)]
+pub struct LogWriter {
+    file: File,
+    pub path: PathBuf,
+    pub bytes_written: u64,
+    /// The newest line of each decision. There are never more than lines in the file.
+    lines: HashMap<String, Line>,
+}
+
+/// The numbers of one line, and where they stand in the file.
+#[derive(Debug)]
+struct Line {
+    time_ms: u64,
+    at: u64,
+    numbers: Numbers,
+}
+
+/// Bytes sent, bytes received, and the count.
+type Numbers = [u64; 3];
+
+/// The end of the line of a connection. Its length is always the same.
+fn tail([sent, received, count]: Numbers) -> String {
+    format!("\"bytes_sent\":{sent:>20},\"bytes_received\":{received:>20},\"count\":{count:>20}}}\n")
+}
+
+/// Creates and opens the `0600` JSONL log file for `run_id`. A log that exists is never changed.
+pub fn open_run_log(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<LogWriter> {
+    let dir = ensure_private_dir(&paths.logs_dir)?;
+    let path = paths.run_log_path(run_id);
+    let name = path.file_name().unwrap_or_default();
+    let mut new = File::options();
+    new.write(true).create_new(true).mode(0o600);
+    let open = || {
+        let file = new.open(dir.fd_path().join(name))?;
+        // The umask can take rights away.
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
+    };
+    let file = open().map_err(failed("make the log of this run"))?;
+    wait_lock(&file, "the log")?;
+    Ok(LogWriter {
+        file,
+        path,
+        bytes_written: 0,
+        lines: HashMap::new(),
+    })
+}
+
+/// Records an event: a new line, or a larger count in the line of an equal decision.
+///
+/// An event with the count 0 is the end of a connection that has its line already. Its bytes are
+/// added there. Nobody knows which one of several open connections to a server it was, so the
+/// newest line of that server gets them, and the sum is right in any case.
+///
+/// The error [`RefusalKind::LogLimitExceeded`] means that there was no place for this event. The
+/// yard must end then. The last line still has its place.
+pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResult<()> {
+    for (text, max) in texts(&mut event) {
+        *text = escape_untrusted(text.as_bytes(), max);
+    }
+    let LogEvent::Connection {
+        time,
+        source,
+        host,
+        port,
+        decision,
+        rule,
+        address,
+        bytes_sent,
+        bytes_received,
+        count,
+    } = &event
+    else {
+        return writer.append(&event).map(drop);
+    };
+    // Who decided, why, and to which address belongs to a decision. The end of an allowed
+    // connection carries another word in the place of the rule.
+    let rule = if *decision == ConnectionDecision::Allowed {
+        ""
+    } else {
+        rule
+    };
+    let key = format!("{source:?} {decision:?} {port} {address:?} {rule:?} {host}");
+    let (time_ms, numbers) = (time.unix_ms(), [*bytes_sent, *bytes_received, *count]);
+    if let Some(line) = writer.lines.get_mut(&key)
+        && (*count == 0 || time_ms.abs_diff(line.time_ms) < WINDOW_MS)
+    {
+        for (sum, more) in line.numbers.iter_mut().zip(numbers) {
+            *sum = sum.saturating_add(more);
+        }
+        let text = tail(line.numbers);
+        let written = writer.file.write_all_at(text.as_bytes(), line.at);
+        return written.map_err(failed("write the log"));
+    }
+    let at = writer.append(&event)?;
+    let line = Line {
+        time_ms,
+        at,
+        numbers,
+    };
+    writer.lines.insert(key, line);
+    Ok(())
+}
+
+/// Adds the last line to the log of a run whose supervisor could not write it any more. Returns
+/// false if the log has its last line already.
+///
+/// It writes once or not at all. So a log changes only when its last line is complete afterwards.
+pub fn finish_run_log(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    reason: EndReason,
+    exit_code: Option<i32>,
+) -> SandyardResult<bool> {
+    let path = paths.run_log_path(run_id);
+    let checked = open_log(&path)?;
+    let mut file = File::options();
+    let file = file.read(true).write(true).open(checked.fd_path());
+    let file = file.map_err(failed("open the log"))?;
+    // Two commands may have found the same dead run, and a run that still works has its writer.
+    wait_lock(&file, "the log")?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(DEFAULT_LOG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed("read the log"))?;
+    let bytes_written = bytes.len() as u64;
+    if bytes_written > DEFAULT_LOG_MAX_BYTES {
+        return Err(internal("The file is larger than any log."));
+    }
+    let ended = |events: &[LogEvent]| matches!(events.last(), Some(LogEvent::End { .. }));
+    let mut events = read_events(&bytes).events;
+    let mut missing = String::new();
+    if !ended(&events) && !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        // The kill came in the middle of a line. The reader reports that one, and the last line
+        // stands alone. Only if nothing but the end of the line was missing, the line counts.
+        missing.push('\n');
+        bytes.push(b'\n');
+        events = read_events(&bytes).events;
+    }
+    match events.first() {
+        Some(LogEvent::Start { run_id: id, .. }) if id == run_id => (),
+        _ => return Err(internal("The log of this run has no first line.")),
+    }
+    if !ended(&events) {
+        let detail = "The supervisor of the yard was killed.".to_owned();
+        missing += &json_line(&LogEvent::End {
+            time: Timestamp::now(),
+            reason,
+            exit_code,
+            nono_audit: NonoAuditStatus::Unavailable { detail },
+        })?;
+    }
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let mut writer = LogWriter {
+        file,
+        path,
+        bytes_written,
+        lines: HashMap::new(),
+    };
+    writer.write(&missing, DEFAULT_LOG_MAX_BYTES)?;
+    Ok(true)
+}
+
+fn json_line(event: &LogEvent) -> SandyardResult<String> {
+    let line = serde_json::to_string(event);
+    let line = line.map_err(|_| internal("An event cannot be written into the log."))?;
+    Ok(line + "\n")
+}
+
+impl LogWriter {
+    /// Returns the place of the numbers in the new line.
+    fn append(&mut self, event: &LogEvent) -> SandyardResult<u64> {
+        let mut line = json_line(event)?;
+        let mut limit = DEFAULT_LOG_MAX_BYTES - ROOM_FOR_THE_END;
+        let mut at = 0;
+        match event {
+            LogEvent::Connection {
+                bytes_sent,
+                bytes_received,
+                count,
+                ..
+            } => {
+                let tail = tail([*bytes_sent, *bytes_received, *count]);
+                // A quotation mark in a text has a backslash, so only the field itself matches.
+                line.truncate(line.rfind("\"bytes_sent\":").unwrap_or(line.len()));
+                at = self.bytes_written + line.len() as u64;
+                // A kill can stop a write between two pages. So the numbers never lie on two,
+                // and no reader ever finds half of an old and half of a new number.
+                let left = PAGE - at % PAGE;
+                if left < tail.len() as u64 {
+                    line.extend((0..left).map(|_| ' '));
+                    at += left;
+                }
+                line += &tail;
+            }
+            LogEvent::Start { .. } | LogEvent::Problem { .. } => (),
+            LogEvent::End { .. } => limit = DEFAULT_LOG_MAX_BYTES,
+            // Nobody sends this event, because nothing reliable knows of blocked files. A path
+            // must not get into the log by accident.
+            LogEvent::FileBlock { .. } => {
+                return Err(internal("The log has no place for files and paths."));
+            }
+        }
+        self.write(&line, limit)?;
+        Ok(at)
+    }
+
+    /// Writes all of the text or nothing.
+    fn write(&mut self, text: &str, limit: u64) -> SandyardResult<()> {
+        if self.bytes_written + text.len() as u64 > limit {
+            return Err(Refusal::new(
+                RefusalKind::LogLimitExceeded,
+                format!(
+                    "The log of this run has reached its limit of {} MiB, so later connections \
+                     are missing in it.",
+                    DEFAULT_LOG_MAX_BYTES >> 20
+                ),
+            ));
+        }
+        let written = self.file.write_all_at(text.as_bytes(), self.bytes_written);
+        if let Err(e) = written {
+            // Half a line must not stand before the last one.
+            let _ = self.file.set_len(self.bytes_written);
+            return Err(failed("write the log")(e));
+        }
+        self.bytes_written += text.len() as u64;
+        Ok(())
+    }
+}
+
+/// Every free text of an event, and how long it may be. The other fields can only hold numbers
+/// and words that Sandyard knows.
+fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
+    let other = |text| (text, OTHER_TEXT_MAX_CHARS);
+    match event {
+        LogEvent::Start {
+            version,
+            allowed_servers,
+            rules_checksum,
+            ..
+        } => {
+            let servers = allowed_servers.iter_mut().map(|s| &mut s.host);
+            servers
+                .chain([version, rules_checksum])
+                .map(other)
+                .collect()
+        }
+        LogEvent::Connection { host, rule, .. } => {
+            let max = DEFAULT_LOG_NAME_MAX_CHARS;
+            vec![(host, max), (rule, max)]
+        }
+        LogEvent::FileBlock { path, .. } => vec![other(path)],
+        LogEvent::Problem { message, .. } => vec![other(message)],
+        LogEvent::End { nono_audit, .. } => match nono_audit {
+            NonoAuditStatus::Intact => Vec::new(),
+            NonoAuditStatus::Tampered { detail }
+            | NonoAuditStatus::Truncated { detail }
+            | NonoAuditStatus::Unavailable { detail } => vec![other(detail)],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// What a log file holds.
+#[derive(Debug)]
+pub struct RunLog {
+    /// Only whole lines that this module can have written.
+    pub events: Vec<LogEvent>,
+    /// What was found instead of a line, in words for the owner. They never quote the file. After
+    /// the first hundred, the last one only says how many more there are.
+    pub problems: Vec<String>,
+}
+
+/// Reads all events of a log, also one that an older or a broken run left. It never fails because
+/// of what the file holds: see [`RunLog::problems`].
+pub fn read_run_log(log_path: &Path) -> SandyardResult<RunLog> {
+    Ok(read_events(&read_start(
+        log_path,
+        DEFAULT_LOG_MAX_BYTES + 1,
+    )?))
+}
+
+fn read_events(bytes: &[u8]) -> RunLog {
+    let mut log = RunLog {
+        events: Vec::new(),
+        problems: Vec::new(),
+    };
+    if bytes.len() as u64 > DEFAULT_LOG_MAX_BYTES {
+        let problem = "The file is larger than any log, so only its beginning was read.";
+        log.problems.push(problem.to_owned());
+    }
+    let (mut ended, mut more) = (false, 0_u64);
+    for (number, line) in (1..).zip(bytes.split_inclusive(|b| *b == b'\n')) {
+        let problem = if !line.ends_with(b"\n") {
+            "has no end, so it was not finished"
+        } else if ended {
+            "stands after the end of the run, so it does not belong here"
+        } else {
+            match believed(line) {
+                // The first line, and no other, is the start.
+                Some(event) if matches!(event, LogEvent::Start { .. }) == (number == 1) => {
+                    ended = matches!(event, LogEvent::End { .. });
+                    log.events.push(event);
+                    continue;
+                }
+                Some(_) => "stands in the wrong place",
+                None => "is damaged",
+            }
+        };
+        if log.problems.len() < MAX_PROBLEMS {
+            log.problems
+                .push(format!("Line {number} {problem}. It is ignored."));
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        log.problems
+            .push(format!("{more} more lines are ignored as well."));
+    }
+    if bytes.is_empty() {
+        log.problems.push("The file is empty.".to_owned());
+    }
+    log
+}
+
+fn open_log(path: &Path) -> SandyardResult<CheckedFile> {
+    let (dir, name) = (path.parent(), path.file_name());
+    let (Some(dir), Some(name)) = (dir, name) else {
+        return Err(internal("This is no path of a log."));
+    };
+    open_checked_file(dir, name.as_ref(), true)
+}
+
+fn read_start(path: &Path, limit: u64) -> SandyardResult<Vec<u8>> {
+    let file = open_log(path)?;
+    let mut bytes = Vec::new();
+    File::open(file.fd_path())
+        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+        .map_err(failed("read the log"))?;
+    Ok(bytes)
+}
+
+/// The event of a line, if this module can have written it.
+fn believed(line: &[u8]) -> Option<LogEvent> {
+    let mut event = serde_json::from_slice(line).ok()?;
+    if matches!(event, LogEvent::FileBlock { .. }) {
+        return None;
+    }
+    // A backslash and a quotation mark are what escaping itself has added.
+    let escaped = |(text, max): (&mut String, usize)| {
+        let rest = text.replace(['\\', '"'], "");
+        text.chars().count() <= max + MARK_CHARS
+            && escape_untrusted(rest.as_bytes(), usize::MAX) == rest
+    };
+    texts(&mut event).into_iter().all(escaped).then_some(event)
+}
+
+// ---------------------------------------------------------------------------
+// `sandyard log`
+// ---------------------------------------------------------------------------
+
+/// Implements the `sandyard log` CLI command: the log of one run, or of the newest run of a yard.
+pub fn run_log_command(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    run_id: Option<&RunId>,
+) -> SandyardResult<()> {
+    let (path, strange) = match (run_id, yard) {
+        (Some(run_id), _) => (paths.run_log_path(run_id), 0),
+        (None, Some(yard)) => newest_log(paths, yard)?,
+        (None, None) => {
+            let project = identify_project(project.unwrap_or(Path::new(".")))?;
+            newest_log(
+                paths,
+                &find_existing_yard(paths, &project, None, None)?.yard_id,
+            )?
+        }
+    };
+    if path.symlink_metadata().is_err() {
+        return Err(no_log("There is no log of this run.")
+            .with_hint("Without `--run`, `sandyard log` shows the newest run of this project."));
+    }
+    let log = read_run_log(&path)?;
+    let yard = log.events.iter().find_map(|event| match event {
+        LogEvent::Start { yard, .. } => Some(yard),
+        _ => None,
+    });
+    if let Some(yard) = yard
+        && let Ok(project) = identify_project(project.unwrap_or(Path::new(".")))
+    {
+        name_in_commands(paths, &project, yard);
+    }
+    let mut text = show(&log);
+    if strange > 0 {
+        text += &format!(
+            "Not believed: {strange} files in the folder of the logs do not say whose run they \
+             belong to. To see one: sandyard log --run NAME\n"
+        );
+    }
+    match io::stdout().lock().write_all(text.as_bytes()) {
+        // The reader has seen enough, for example `head`.
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        shown => shown.map_err(failed("show the log")),
+    }
+}
+
+fn no_log(reason: &str) -> Refusal {
+    Refusal::with_code(RefusalKind::InternalError, "no-log", reason)
+}
+
+/// Also returns how many files have no first line that says whose log they are.
+fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, usize)> {
+    let none =
+        || no_log("There is no log of this yard yet.").with_hint("Its first run writes one.");
+    if !paths.logs_dir.exists() {
+        return Err(none());
+    }
+    let (parent, name) = (paths.logs_dir.parent(), paths.logs_dir.file_name());
+    let (parent, name) = parent.zip(name).ok_or_else(none)?;
+    let dir = open_checked_dir(parent, name.as_ref())?;
+    let (mut newest, mut strange) = (None, 0);
+    for entry in fs::read_dir(dir.fd_path()).map_err(failed("read the folder of the logs"))? {
+        let name = entry.map_err(failed("read the folder of the logs"))?;
+        let path = paths.logs_dir.join(name.file_name());
+        let first = read_start(&path, 1 << 20).unwrap_or_default();
+        let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
+        match believed(&first[..end]) {
+            Some(LogEvent::Start {
+                time,
+                run_id,
+                yard: owner,
+                ..
+            }) if path == paths.run_log_path(&run_id) => {
+                if owner == *yard && newest.as_ref().is_none_or(|(t, _)| time > *t) {
+                    newest = Some((time, path));
+                }
+            }
+            _ => strange += 1,
+        }
+    }
+    newest.map(|(_, path)| (path, strange)).ok_or_else(none)
+}
+
+/// The log in words. Every text in it is escaped already.
+pub fn show(log: &RunLog) -> String {
+    let servers = log.events.iter().find_map(|event| match event {
+        LogEvent::Start {
+            allowed_servers, ..
+        } => Some(&allowed_servers[..]),
+        _ => None,
+    });
+    let mut out: String = log.events.iter().map(|e| words(e, servers)).collect();
+    if !matches!(log.events.last(), Some(LogEvent::End { .. })) {
+        out += "This log has no last line. The run goes on, or it was killed.\n";
+    }
+    for problem in &log.problems {
+        out += &format!("Not believed: {problem}\n");
+    }
+    out
+}
+
+/// `servers` is the list of the run, if the log still says it.
+fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
+    match event {
+        LogEvent::Start {
+            time,
+            run_id,
+            yard,
+            preset,
+            version,
+            allowed_servers,
+            limits,
+            rules_checksum,
+        } => {
+            let preset = preset.map_or("no preset", |p| p.as_str());
+            let servers: Vec<_> = allowed_servers.iter().map(ToString::to_string).collect();
+            format!(
+                "{time}  start  Run {run_id}, yard {yard}, {preset}, Sandyard {version}\n  \
+                 servers  {}\n  limits   {} MiB of memory, {} processes, {}% of a processor, \
+                 {} seconds\n  rules    {rules_checksum}\n",
+                match servers.len() {
+                    0 => "none".to_owned(),
+                    _ => servers.join(", "),
+                },
+                limits.memory_bytes >> 20,
+                limits.max_processes,
+                limits.cpu_quota_percent,
+                limits.runtime_limit_secs,
+            )
+        }
+        LogEvent::Connection {
+            time,
+            source,
+            host,
+            port,
+            decision,
+            rule,
+            address,
+            bytes_sent,
+            bytes_received,
+            count,
+        } => {
+            let what = match (decision, source) {
+                (ConnectionDecision::Blocked, source) => {
+                    let by = match source {
+                        EventSource::Nono => ", by nono",
+                        EventSource::Filter => ", by the filter",
+                        EventSource::Supervisor => "",
+                    };
+                    hint_for_owner(&hint_for_shown(host, *port, rule, servers), by)
+                }
+                // The filter decides about the same connection once more.
+                (ConnectionDecision::Allowed, EventSource::Nono) => {
+                    format!("  passed   {host}, port {port}, from nono to the filter.\n")
+                }
+                (ConnectionDecision::Allowed, _) => format!("  allowed  {host}, port {port}.\n"),
+            };
+            let to = address.map_or(String::new(), |a| format!(", address {a}"));
+            let numbers = match (count, bytes_sent, bytes_received) {
+                (1, 0, 0) if to.is_empty() => String::new(),
+                _ => format!(
+                    "           count {count}, {bytes_sent} bytes sent, {bytes_received} bytes \
+                     received{to}\n"
+                ),
+            };
+            format!("{time}{what}{numbers}")
+        }
+        LogEvent::Problem { time, message } => format!("{time}  error  {message}\n"),
+        LogEvent::End {
+            time,
+            reason: EndReason::StartRefused,
+            nono_audit: NonoAuditStatus::Unavailable { detail },
+            ..
+        } => format!("{time}  end    The start was refused: {detail}. The command has not run.\n"),
+        LogEvent::End {
+            time,
+            reason,
+            exit_code,
+            nono_audit,
+        } => {
+            // The same word as in the file, such as `command-exited`.
+            let word = serde_json::to_value(reason).unwrap_or_default();
+            let reason = match reason {
+                EndReason::MemoryLimitExceeded => "The yard was ended because memory ran out",
+                _ => word.as_str().unwrap_or_default(),
+            };
+            let code = exit_code.map_or(String::new(), |c| format!(", exit code {c}"));
+            let (record, detail) = match nono_audit {
+                NonoAuditStatus::Intact => ("intact", ""),
+                NonoAuditStatus::Tampered { detail } => ("CHANGED. ", detail.as_str()),
+                NonoAuditStatus::Truncated { detail } => ("INCOMPLETE. ", detail.as_str()),
+                NonoAuditStatus::Unavailable { detail } => ("NOT CHECKED. ", detail.as_str()),
+            };
+            format!("{time}  end    {reason}{code}\n  record of nono: {record}{detail}\n")
+        }
+        LogEvent::FileBlock { .. } => String::new(),
+    }
+}

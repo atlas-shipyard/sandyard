@@ -1,0 +1,729 @@
+//! Whole runs through the real service, with a place to fail after each step. Shared test code.
+//! The test program plays every part itself, see [`roles`]: it has the whole library, and the
+//! supervisor in it calls back after each step. The product has no switch for that. Everything
+//! lies in one throwaway folder below `target/`, also the run folder, which has links to the
+//! sockets of the real systemd.
+use sandyard::{
+    cli, folders::*, presets::get_preset, service::*, supervisor::*, terminal::*, types::*,
+    yards::*,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::MetadataExt, fs::symlink, process::ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const PLAN: &str = "SANDYARD_TEST_RUN";
+/// This program was started as Sandyard by its owner, and not by `cargo test`.
+const OWNER: &str = "SANDYARD_TEST_OWNER";
+/// The first word of the next command of the owner, see [`Lab::clean_dead_runs`].
+const CLEAN: &str = "clean-dead-runs";
+/// A file with the seconds after which a launcher is let go that takes nothing.
+pub const LET_GO: &str = "let-go";
+/// A run has 30 seconds for everything to vanish.
+pub const GONE: Duration = Duration::from_secs(30);
+/// For a whole start. The checksum of nono alone takes seconds in a test build.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Asks nono for a connection, and says how it answers.
+pub const ASK: &str = r#"
+import base64, os, socket, sys
+from urllib.parse import urlsplit
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+login = base64.b64encode(f'{proxy.username}:{proxy.password}'.encode()).decode()
+def ask(name, port=443):
+    s = socket.create_connection((proxy.hostname, proxy.port), 20)
+    s.sendall(f'CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n'
+              f'Proxy-Authorization: Basic {login}\r\n\r\n'.encode())
+    return s.recv(4096).split(b'\r\n')[0].decode()
+"#;
+
+/// What one run shall do.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub run: String,
+    pub yard: Option<String>,
+    pub command: Vec<String>,
+    pub servers: Vec<String>,
+    pub tools: Vec<PathBuf>,
+    pub preset: Option<PresetKind>,
+    pub mode: RunMode,
+    pub has_tty: bool,
+    pub seconds: u64,
+    pub processes: u32,
+    pub shared: Option<u64>,
+    pub reserve: Option<u64>,
+    pub resolve: bool,
+}
+
+/// Ubuntu starts no yard without its rule, and only the workflow installs one.
+/// That workflow fails when it finds the word SKIPPED.
+fn can_start() -> bool {
+    let installed = env::var_os("SANDYARD_TEST_DOOR").is_some();
+    if env::var_os("GITHUB_ACTIONS").is_some() && !installed {
+        skipped("this step has no rule for yards, see \"All tests of the supervisor\" in ci.yml");
+        return false;
+    }
+    true
+}
+
+/// Writes past `cargo test`, which hides what a passing test prints.
+pub fn skipped(reason: &str) {
+    let test = std::thread::current();
+    let test = test.name().unwrap_or_default();
+    writeln!(std::io::stdout(), "SKIPPED {test}: {reason}").unwrap();
+}
+
+/// Git without any settings of the owner of this computer.
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let mut git = Command::new("/usr/bin/git");
+    git.env_clear().env("GIT_CONFIG_NOSYSTEM", "1");
+    let out = git.current_dir(dir).args(args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {err}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The empty root folder of a yard, as it will be installed.
+fn empty_root(bin: &Path) {
+    let root = bin.join("root");
+    fs::create_dir(&root).unwrap();
+    for name in "dev etc home proc root run tmp usr var work".split(' ') {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    for name in ["bin", "lib", "lib64", "sbin"] {
+        symlink(Path::new("usr").join(name), root.join(name)).unwrap();
+    }
+}
+
+/// Floods and yards that use up a limit run only on GitHub's machines.
+pub fn may_flood() -> bool {
+    let may = env::var_os("GITHUB_ACTIONS").is_some();
+    if !may {
+        skipped("it uses up a limit and runs on GitHub");
+    }
+    may
+}
+
+/// The server on a "public" address, `shop.example`. Only the workflow has it.
+pub fn outside() -> bool {
+    let there = env::var_os("SANDYARD_TEST_OUTSIDE").is_some();
+    if !there {
+        skipped("only ci.yml makes the network outside");
+    }
+    there
+}
+
+pub fn until(what: &str, patience: Duration, mut question: impl FnMut() -> bool) {
+    let end = Instant::now() + patience;
+    while !question() {
+        assert!(Instant::now() < end, "waited in vain: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The parts of Sandyard, played by the test program
+// ---------------------------------------------------------------------------
+
+/// Becomes a part of Sandyard if this program was started as one. Each test file that needs it
+/// calls this before `main`, because the test library starts threads.
+pub fn roles() {
+    let role = env::args_os().nth(1).unwrap_or_default();
+    let role = role.to_string_lossy().into_owned();
+    let (plan, owner) = (env::var(PLAN), env::var_os(OWNER).is_some());
+    if !role.starts_with("internal-") && !owner {
+        return;
+    }
+    if let Ok(secs) = fs::read_to_string(home().join(LET_GO)) {
+        let secs = secs.parse().unwrap_or_default();
+        sandyard::terminal::LET_GO_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: takes plain numbers. Rust does the same at the start of `main`.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    // A panic must not leave a function that C has called: that would end in a crash.
+    let code = std::panic::catch_unwind(|| match (role.as_str(), plan) {
+        ("internal-supervisor", _) => supervisor(),
+        (CLEAN, _) if owner => {
+            let sweep = clean_dead_runs(&SandyardPaths::from_env().unwrap()).unwrap();
+            assert_eq!(sweep.problems, [""; 0]);
+            println!("{}", sweep.cleaned.len());
+            0
+        }
+        (_, Ok(plan)) if !role.starts_with("internal-") => launcher(&plan),
+        _ => cli::parse_and_dispatch(),
+    });
+    std::process::exit(code.unwrap_or(101));
+}
+
+fn home() -> PathBuf {
+    env::home_dir().unwrap()
+}
+
+fn supervisor() -> i32 {
+    let args: Vec<String> = env::args().collect();
+    let value = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).unwrap();
+    let args = SupervisorRoleArgs {
+        run_id: RunId::new(value("--run-id=")).unwrap(),
+        spec_path: value("--spec=").into(),
+    };
+    let fail = fs::read_to_string(home().join("fail")).unwrap_or_default();
+    let outcome = run_with_steps(&args, &mut |step| {
+        if fail == format!("fail {step:?}") {
+            return Err(Refusal::new(RefusalKind::InternalError, "a planted error"));
+        }
+        if fail == format!("stop {step:?}") {
+            // As `sandyard stop` does, but without waiting for the end. The step then fails, as
+            // if it had met a part that the same order has ended.
+            let mut stop = Command::new("/usr/bin/systemctl");
+            stop.args(["--user", "--no-block", "stop"]);
+            stop.arg(unit_name_for_run(&args.run_id));
+            // It belongs to the service here, so its own order may end it.
+            stop.status().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            return Err(Refusal::new(RefusalKind::InternalError, "a part has died"));
+        }
+        if let Some(part) = fail.strip_prefix("lose ")
+            && let Some(part) = part.strip_suffix(&format!(" {step:?}"))
+        {
+            let pid = process(&unit_name_for_run(&args.run_id), part);
+            // Only this says exactly when the supervisor can see the end. Before it, the process
+            // has no memory and no command line any more.
+            // SAFETY: takes plain numbers.
+            let end = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+            assert!(end >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: the kernel has just given this number to us alone.
+            let end = unsafe { OwnedFd::from_raw_fd(end) };
+            kill(pid);
+            let mut ended = [libc::pollfd {
+                fd: end.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: the list has one live entry.
+            assert_eq!(unsafe { libc::poll(ended.as_mut_ptr(), 1, 30_000) }, 1);
+        }
+        if fail == format!("fill {step:?}") {
+            // One gigabyte at once, far faster than the next look of the monitor.
+            let mut fill = Command::new("/usr/bin/fallocate");
+            let file = home().join("share/filler");
+            assert!(
+                fill.args(["-l", "1G"])
+                    .arg(file)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        if fail == format!("wait {step:?}") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        if fail == format!("kill {step:?}") {
+            // SAFETY: ends this process only.
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+        Ok(())
+    });
+    match outcome {
+        Ok(outcome) => cli::outcome_exit_code(outcome, &mut std::io::sink()),
+        Err(refusal) => {
+            fs::write(home().join("last-error"), refusal.to_string()).unwrap();
+            REFUSAL_EXIT_CODE
+        }
+    }
+}
+
+/// Steps 1 and 2 of a start, without the checks, and then the owner's side of the run.
+fn launcher(plan: &str) -> i32 {
+    let plan: Plan = serde_json::from_str(plan).unwrap();
+    let outcome = launch(&plan);
+    let file = home().join(format!("{}.outcome", plan.run));
+    let new = file.with_extension("new");
+    fs::write(&new, serde_json::to_vec(&outcome).unwrap()).unwrap();
+    fs::rename(new, file).unwrap();
+    match outcome {
+        Ok(outcome) => cli::outcome_exit_code(outcome, &mut std::io::stderr()),
+        Err(refusal) => cli::write_refusal(&refusal, &mut std::io::stderr()),
+    }
+}
+
+fn launch(plan: &Plan) -> SandyardResult<RunOutcome> {
+    let paths = SandyardPaths::from_env()?;
+    let project = identify_project(&home().join("project"))?;
+    let yard = plan.yard.clone().map(YardId::new).transpose()?;
+    let (layout, lock) = acquire_yard(&paths, &project, None, yard.as_ref())?;
+    let run_id = RunId::new(plan.run.as_str())?;
+    let server = |name: &String| AllowedServer {
+        host: name.clone(),
+        port: 443,
+    };
+    let limits = YardLimits {
+        memory_bytes: 512 << 20,
+        max_processes: plan.processes,
+        cpu_quota_percent: 150,
+        runtime_limit_secs: plan.seconds,
+        tmpfs_size_bytes: 32 << 20,
+    };
+    let start = SupervisorStartSpec {
+        run_id: run_id.clone(),
+        project,
+        layout,
+        effective_rules: EffectiveRules {
+            rules: Rules {
+                allowed_servers: plan.servers.iter().map(server).collect(),
+                tool_dirs: plan.tools.clone(),
+                limits: limits.clone(),
+                shared_memory_limit_bytes: plan.shared,
+                disk_reserve_bytes: plan.reserve.unwrap_or(DEFAULT_DISK_RESERVE_BYTES),
+                ..Rules::default()
+            },
+            preset: plan.preset,
+            checksum_sha256: String::new(),
+        },
+        preset: plan.preset.map(get_preset).transpose()?,
+        command: plan.command.clone(),
+        mode: plan.mode,
+        has_tty: plan.has_tty,
+        resolve: plan.resolve,
+        resolve_command: String::new(),
+        place: Default::default(),
+        socket_path: paths.run_socket_path(&run_id),
+        paths,
+    };
+    let service = ServiceSpec {
+        slice_name: "sandyard.slice".to_owned(),
+        limits,
+        supervisor_spec_path: start.paths.run_spec_path(&run_id),
+        socket_path: start.socket_path.clone(),
+        run_id,
+    };
+    ensure_private_dir(&start.paths.runtime_dir)?;
+    write_start_spec(&start, &service.supervisor_spec_path)?;
+    let fail = fs::read_to_string(home().join("fail")).unwrap_or_default();
+    if fail == "kill launcher" {
+        kill(std::process::id() as i32);
+    }
+    let run_id = &service.run_id;
+    let started = start_yard_service(&service);
+    if fail == "kill launcher later" && started.is_ok() {
+        kill(std::process::id() as i32);
+    }
+    let more = match fail.as_str() {
+        "more memory" => Some(""),
+        // Of all yards together. Only for a test that has the slice to itself.
+        "more shared memory" => Some("/.."),
+        _ => None,
+    };
+    if let Some(of) = more
+        && started.is_ok()
+    {
+        // The same file that systemd would change for `MemoryMax`, but nothing of it stays.
+        // Right after the start, systemd does not always name the group yet.
+        let mut limit = String::new();
+        until("the group of the service", PATIENCE, || {
+            let group = property(&unit_name_for_run(run_id), "ControlGroup");
+            limit = format!("/sys/fs/cgroup{group}{of}/memory.max");
+            group.ends_with(".service") && Path::new(&limit).exists()
+        });
+        fs::write(limit, (2048u64 << 20).to_string()).unwrap();
+    }
+    let outcome = started
+        .and_then(|_| handoff_yard_lock(&service.socket_path, lock))
+        .and_then(|channel| connect_launcher_channel(channel, || ()));
+    settle(run_id, outcome)
+}
+
+/// What the launcher does after each end, also after a refused start: it asks systemd for the
+/// reason that a killed supervisor could not give, and then lets the service go.
+fn settle(run_id: &RunId, mut outcome: SandyardResult<RunOutcome>) -> SandyardResult<RunOutcome> {
+    // The supervisor sends the end shortly before its own.
+    let end = Instant::now() + GONE;
+    let result = loop {
+        match service_result(run_id) {
+            Err(e) if e.kind == RefusalKind::YardRunning && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => break result?,
+        }
+    };
+    if let Ok(RunOutcome::Finished(end)) = &mut outcome
+        && end.reason == EndReason::SupervisorError
+        && let Some(reason) = result.and_then(|result| result.reason)
+    {
+        end.reason = reason;
+    }
+    // In this order: what stays after a sudden death in between still has its record, and so the
+    // next command finds it.
+    forget_yard_service(run_id)?;
+    run_cleanup_role(run_id)?;
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// The folder of a test
+// ---------------------------------------------------------------------------
+
+pub struct Lab {
+    _dir: tempfile::TempDir,
+    pub base: PathBuf,
+}
+
+impl Lab {
+    /// `None` where no yard can start.
+    pub fn new() -> Option<Self> {
+        if !can_start() {
+            return None;
+        }
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for name in ["bin", "runtime", "share", "state"] {
+            ensure_private_dir(&base.join(name)).unwrap();
+        }
+        let bin = base.join("bin");
+        // One more name for each program, so that they lie beside each other as installed.
+        fs::hard_link(env::current_exe().unwrap(), bin.join("sandyard")).unwrap();
+        let helper = env!("CARGO_BIN_EXE_sandyard-wall");
+        fs::hard_link(helper, bin.join("sandyard-wall")).unwrap();
+        // On Ubuntu the workflow has installed it, and then that one counts.
+        let nono = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/nono/nono");
+        fs::hard_link(nono, bin.join("nono")).unwrap();
+        empty_root(&bin);
+        let real = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("a user session"));
+        for name in ["bus", "systemd"] {
+            symlink(real.join(name), base.join("runtime").join(name)).unwrap();
+        }
+
+        let project = base.join("project");
+        fs::create_dir(&project).unwrap();
+        git(&project, &["init", "-q", "--template=", "-b", "main"]);
+        git(&project, &["config", "user.name", "Owner"]);
+        git(&project, &["config", "user.email", "owner@example.invalid"]);
+        fs::write(project.join("file"), "one\n").unwrap();
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "first"]);
+        Some(Self { _dir: dir, base })
+    }
+
+    pub fn paths(&self) -> SandyardPaths {
+        SandyardPaths {
+            config_file: self.base.join(".config/sandyard/config.toml"),
+            yards_dir: self.base.join("share/sandyard/yards"),
+            reviews_dir: self.base.join("share/sandyard/reviews"),
+            logs_dir: self.base.join("state/sandyard/logs"),
+            runtime_dir: self.base.join("runtime/sandyard"),
+        }
+    }
+
+    /// Sandyard as a program of this owner. Nothing of the real environment goes along.
+    pub fn sandyard(&self) -> Command {
+        let mut command = Command::new(self.base.join("bin/sandyard"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(OWNER, "1")
+            .env("HOME", &self.base)
+            .env("XDG_RUNTIME_DIR", self.base.join("runtime"))
+            .env("XDG_DATA_HOME", self.base.join("share"))
+            .env("XDG_STATE_HOME", self.base.join("state"))
+            .current_dir(self.base.join("project"));
+        command
+    }
+
+    /// Lets the next supervisors fail (`fail Copy`), die (`kill Copy`), be stopped (`stop Copy`),
+    /// meet a full disk (`fill Copy`, only on a disk made for that)
+    /// or lose a part (`lose nono Checked`) after a step.
+    pub fn fail(&self, what: &str) {
+        fs::write(self.base.join("fail"), what).unwrap();
+    }
+
+    pub fn plan(&self, script: &str) -> Plan {
+        static NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Plan {
+            run: format!("test-{}-{number}", std::process::id()),
+            yard: None,
+            command: ["/bin/sh", "-c", script].map(str::to_owned).into(),
+            servers: Vec::new(),
+            tools: Vec::new(),
+            preset: None,
+            mode: RunMode::Unattended,
+            has_tty: false,
+            seconds: 120,
+            processes: 128,
+            shared: None,
+            reserve: None,
+            resolve: false,
+        }
+    }
+
+    pub fn command(&self, plan: &Plan) -> Command {
+        let mut command = self.sandyard();
+        command.env(PLAN, serde_json::to_string(plan).unwrap());
+        command
+    }
+
+    /// Starts a run, with files for its output.
+    pub fn start(&self, plan: &Plan) -> Run {
+        let file = |kind: &str| File::create(self.base.join(&plan.run).with_extension(kind));
+        let mut command = self.command(plan);
+        command.stdin(Stdio::null());
+        command.stdout(file("out").unwrap());
+        command.stderr(file("err").unwrap());
+        self.watch(plan, command.spawn().unwrap())
+    }
+
+    /// A run whose launcher was started in another way, for example in a window.
+    pub fn watch(&self, plan: &Plan, launcher: Child) -> Run {
+        Run {
+            base: self.base.clone(),
+            unit: format!("sandyard-{}.service", plan.run),
+            name: plan.run.clone(),
+            launcher,
+        }
+    }
+
+    /// The next command of the owner cleans up after runs whose launcher has died. Returns how
+    /// many it found.
+    pub fn clean_dead_runs(&self) -> usize {
+        let out = self.sandyard().arg(CLEAN).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The same cleanup that systemd starts after the end of a service.
+    pub fn cleanup(&self, run: &str) -> Child {
+        let mut command = self.sandyard();
+        command.args(["internal-cleanup", "--", run]);
+        command.spawn().unwrap()
+    }
+
+    /// The names of all yards, also of unfinished ones.
+    pub fn yards(&self) -> Vec<String> {
+        names(&self.paths().yards_dir)
+    }
+
+    /// What the runs have left in the runtime folder.
+    pub fn run_files(&self) -> Vec<String> {
+        names(&self.paths().runtime_dir)
+    }
+}
+
+pub fn names(dir: &Path) -> Vec<String> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+// ---------------------------------------------------------------------------
+// One run
+// ---------------------------------------------------------------------------
+
+/// A run, seen from outside. Dropping it stops exactly its own service.
+pub struct Run {
+    base: PathBuf,
+    pub unit: String,
+    pub name: String,
+    pub launcher: Child,
+}
+
+impl Run {
+    fn text(&self, kind: &str) -> String {
+        fs::read_to_string(self.base.join(&self.name).with_extension(kind)).unwrap_or_default()
+    }
+    pub fn out(&self) -> String {
+        self.text("out")
+    }
+    pub fn err(&self) -> String {
+        self.text("err")
+    }
+
+    /// Waits for this text in the output of the command.
+    pub fn says(&mut self, text: &str) {
+        let end = Instant::now() + PATIENCE;
+        while !self.out().contains(text) {
+            let ended = self.launcher.try_wait().unwrap().is_some() && !self.out().contains(text);
+            if ended || Instant::now() > end {
+                let last = fs::read_to_string(self.base.join("last-error"));
+                let (out, err) = (self.out(), self.err());
+                panic!("{text:?} did not come. Out: {out}\nErr: {err}\nLast: {last:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for the launcher, and returns its exit code and what it heard.
+    pub fn end(&mut self) -> (Option<i32>, SandyardResult<RunOutcome>) {
+        until("the launcher ends", PATIENCE, || {
+            self.launcher.try_wait().unwrap().is_some()
+        });
+        let status = self.launcher.wait().unwrap();
+        assert_eq!(status.signal(), None);
+        // Otherwise the cleanup of the service could still take the lock of the yard for a
+        // moment, and the next run of the owner would hear that the yard is busy.
+        let state = property(&self.unit, "ActiveState");
+        let faster = format!("the launcher was faster: {status}\n{}", self.err());
+        assert_eq!(state, "inactive", "{faster}");
+        // systemd forgets an ended service only a moment later.
+        until("the service is forgotten", GONE, || !self.service_exists());
+        let outcome = fs::read(self.base.join(&self.name).with_extension("outcome")).unwrap();
+        (status.code(), serde_json::from_slice(&outcome).unwrap())
+    }
+
+    /// The end of a run whose command had started.
+    pub fn finished(&mut self) -> RunEnd {
+        match self.end().1 {
+            Ok(RunOutcome::Finished(end)) => end,
+            other => panic!("{other:?}\n{}", self.err()),
+        }
+    }
+
+    pub fn refused(&mut self) -> Refusal {
+        match self.end().1 {
+            Ok(RunOutcome::Refused(refusal)) => refusal,
+            other => panic!("{other:?}\n{}", self.err()),
+        }
+    }
+
+    /// The log of the run, which must be whole.
+    pub fn events(&self) -> Vec<LogEvent> {
+        let log = format!("state/sandyard/logs/{}.jsonl", self.name);
+        let log = sandyard::log::read_run_log(&self.base.join(log)).unwrap();
+        assert_eq!(log.problems, [""; 0]);
+        log.events
+    }
+
+    pub fn processes(&self) -> Vec<(i32, String)> {
+        processes(&self.unit)
+    }
+
+    /// The first process with this program or role, for example `nono` or `internal-filter`.
+    pub fn process(&self, name: &str) -> i32 {
+        process(&self.unit, name)
+    }
+
+    /// The private networks of the yard: the one of the doorway, and the one that nono makes.
+    pub fn networks(&self) -> Vec<u64> {
+        let own = network(std::process::id() as i32).unwrap();
+        let all = self.processes().into_iter().map(|(pid, _)| network(pid));
+        let mut all: Vec<_> = all.flatten().filter(|n| *n != own).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Waits until nothing runs any more after the launcher was killed. Its unit stays, because
+    /// nobody has read the result, and nothing else. The next command must take it away.
+    pub fn is_dead(&self) {
+        until(&format!("{} is dead", self.unit), GONE, || {
+            self.processes().is_empty() && property(&self.unit, "ActiveState") == "failed"
+        });
+    }
+
+    /// Waits until nothing runs any more: no process, no service and no network of `before`.
+    pub fn vanishes(&self, before: &[u64]) {
+        let begin = Instant::now();
+        until(&format!("{} vanishes", self.unit), GONE, || {
+            self.processes().is_empty() && !self.service_exists()
+        });
+        let all = fs::read_dir("/proc").unwrap().flatten();
+        let numbers = all.filter_map(|e| e.file_name().to_str()?.parse().ok());
+        let left = numbers.filter(|pid| network(*pid).is_some_and(|n| before.contains(&n)));
+        // The kernel gives the number of an ended network to the next one, also to one of a yard
+        // of another test that runs at the same time. Only a process outside of all yards, or of
+        // this one, has got away.
+        let other = |pid: &i32| {
+            let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            group.contains("/sandyard.slice/sandyard-") && !group.contains(&self.unit)
+        };
+        let left: Vec<i32> = left.filter(|pid| !other(pid)).collect();
+        assert_eq!(left, [0; 0], "processes in the network of the yard");
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!mounts.contains(self.base.to_str().unwrap()), "{mounts}");
+        println!("{} vanished after {:?}", self.unit, begin.elapsed());
+    }
+
+    pub fn service_exists(&self) -> bool {
+        exists(&self.unit)
+    }
+}
+
+/// Every process of a service: its number and its command line.
+fn processes(unit: &str) -> Vec<(i32, String)> {
+    let all = fs::read_dir("/proc").unwrap().flatten();
+    let numbers = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    numbers
+        .filter_map(|pid| {
+            let dir = PathBuf::from(format!("/proc/{pid}"));
+            let group = fs::read_to_string(dir.join("cgroup")).ok()?;
+            let line = fs::read(dir.join("cmdline")).ok()?;
+            let mut line = String::from_utf8_lossy(&line).replace('\0', " ");
+            line.truncate(line.floor_char_boundary(150));
+            group.contains(unit).then_some((pid, line))
+        })
+        .collect()
+}
+
+fn process(unit: &str, name: &str) -> i32 {
+    let all = processes(unit);
+    let called = |line: &str| {
+        let mut words = line.split(' ');
+        let program = words.next().unwrap_or_default();
+        program.rsplit('/').next() == Some(name) || words.next() == Some(name)
+    };
+    let found = all.iter().filter(|(_, line)| called(line));
+    let first = found.map(|(pid, _)| *pid).min();
+    first.unwrap_or_else(|| panic!("{name}: {all:?}"))
+}
+
+fn exists(unit: &str) -> bool {
+    property(unit, "LoadState") != "not-found"
+}
+
+fn property(unit: &str, name: &str) -> String {
+    let mut show = Command::new("/usr/bin/systemctl");
+    show.args(["--user", "show", "-p", name, "--value", unit]);
+    let out = show.output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = self.launcher.kill();
+        let _ = self.launcher.wait();
+        if self.service_exists() {
+            for order in ["stop", "reset-failed"] {
+                let mut command = Command::new("/usr/bin/systemctl");
+                let _ = command.args(["--user", order, &self.unit]).output();
+            }
+        }
+    }
+}
+
+fn network(pid: i32) -> Option<u64> {
+    let network = fs::metadata(format!("/proc/{pid}/ns/net"));
+    network.ok().map(|m| m.ino())
+}
+
+/// `pid` must be this process or come from [`Run::process`], so that it belongs to the test.
+pub fn kill(pid: i32) {
+    assert!(pid > 1);
+    // SAFETY: takes plain numbers.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+}

@@ -2,35 +2,32 @@
 
 ## Status
 
-Sandyard is at the design stage. There is no released code, nothing has been tested against escapes, and nothing has been audited. Don't use anything in this repository as your only protection.
+Sandyard is version 0.1 (Linux only: Arch, Omarchy, and Ubuntu 24.04 on 64-bit PCs) and is not released yet. Unattended use is being tested. Do not rely on this repository to protect secrets or isolate untrusted code until a version is tested and released.
 
-When code exists, every protection it claims will come with an escape test that shows it, run in CI. A protection without a test is marked "to be proven".
+## Reporting a vulnerability
 
-## Reporting a problem
+Report security problems privately through GitHub's private vulnerability reporting: open the **Security** tab of this repository and select **Report a vulnerability**. Do not open a public issue for security bugs.
 
-Please report security problems privately, through GitHub's private vulnerability reporting: open the **Security** tab of this repository and choose **Report a vulnerability**. Don't open a public issue for them.
+Include, if you can:
 
-Design flaws are welcome too, even now. If you see a way out of a yard as designed in [docs/design.md](docs/design.md), report it the same way, or open a normal issue if it is already public knowledge.
-
-What to include, if you can:
-
-- what the attacker controls (usually: the agent and everything it runs inside a yard);
-- what it can reach that it shouldn't;
-- the OS and version;
-- steps or a proof of concept.
-
-## What to expect
-
-This is a small project run by one maintainer in spare time. Expect an acknowledgment within 7 days. Fixes will be credited to the reporter unless you'd rather not be named.
+- What the attacker controls (usually the agent and what it runs inside a yard).
+- What it can reach or change that it should not.
+- The Linux distribution, kernel version, and `sandyard --version`.
+- Minimal steps or a proof of concept to reproduce the issue.
 
 ## Scope
 
-In scope: anything that lets code inside a yard read, change or reach what the [threat model](docs/threat-model.md) says it shouldn't.
+In scope: anything that lets code inside a yard read, modify, exhaust, or reach resources outside the boundaries in [docs/threat-model.md](docs/threat-model.md), or that causes `sandyard` commands to run untrusted code on the host.
 
-Out of scope, because the threat model already says Sandyard does not protect against them:
+Out of scope by design for version 0.1 (see [docs/limits.md](docs/limits.md)):
 
-- kernel or hypervisor bugs;
-- data sent out through a host the yard is allowed to reach;
-- harmful calls made with a credential the yard is allowed to use;
-- files the agent writes that you later run outside the yard;
-- malicious packages from allowed registries.
+- Bugs in the Linux kernel or underlying hardware.
+- Other programs running under your own user account reaching into a yard, its sign-ins, or its logs.
+- The agent reading the sign-in stored inside its own yard.
+- Data sent through an allowed server, including other sites hosted on the same shared server.
+- Destructive or unwanted actions taken using a credential or sign-in the yard is allowed to use.
+- Landed files that you later run, build, or open outside the yard, and malicious packages from allowed registries.
+
+## Ubuntu setup note
+
+Anyone who can write to the folder containing `sandyard` can gain administrator rights the next time you run `sandyard setup`. After `sandyard setup --remove`, AppArmor may keep a compiled cache copy, though it does not reload it without the policy file.

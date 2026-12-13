@@ -1,0 +1,852 @@
+use sandyard::{
+    safe_git::SafeGit,
+    types::{Refusal, RefusalKind},
+};
+use std::{path::Path, time::Duration};
+
+#[test]
+fn stream_checks_exit_and_stops_the_group() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let git = |script: &str| {
+        SafeGit::own(dir.path())
+            .setting("alias.trial", format!("!{script}"))
+            .args(["trial"])
+    };
+    let place = sandyard::types::RecordedPlace {
+        worktree: dir.path().into(),
+        git_dir: dir.path().into(),
+        common_dir: dir.path().into(),
+    };
+    assert_eq!(
+        SafeGit::owner(&place)
+            .args(["status"])
+            .stream(|_| Ok(()))
+            .unwrap_err()
+            .message,
+        "Streaming requires a private repository."
+    );
+    let err = git("printf large >&2")
+        .max_output(2)
+        .stream(|_| Ok(()))
+        .unwrap_err();
+    assert!(err.message.contains("error output limit"), "{err:?}");
+    let mut bytes = Vec::new();
+    let err = git("printf first && echo refused >&2 && exit 17")
+        .stream(|pipe| {
+            pipe.read_to_end(&mut bytes).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(bytes, b"first");
+    assert!(err.message.contains("refused"), "{err:?}");
+    let mut pid = 0;
+    let err = git("echo $$ && exec sleep 20")
+        .stream::<()>(|pipe| {
+            use std::io::BufRead;
+            pid = std::io::BufReader::new(pipe)
+                .lines()
+                .next()
+                .unwrap()
+                .unwrap()
+                .parse::<u32>()
+                .unwrap();
+            Err(Refusal::new(RefusalKind::HandoverInvalid, "too large"))
+        })
+        .unwrap_err();
+    assert_eq!(err.message, "too large");
+    for _ in 0..50 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    // `timeout` alone would wait five more seconds for a program that ignores its first signal.
+    let start = std::time::Instant::now();
+    let err = git("trap '' TERM && exec sleep 20")
+        .time_limit(Duration::from_secs(1))
+        .stream(|pipe| {
+            std::io::copy(pipe, &mut std::io::sink()).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.message.contains("time limit"), "{err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "it was not stopped"
+    );
+}
+
+mod helpers_git;
+use sandyard::{
+    folders,
+    types::{HandoverSummary, SandyardPaths, SandyardResult},
+    yards,
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::symlink,
+    process::{Command, Stdio},
+};
+
+// Like the supervisor tests, let this executable play its service role before libtest.
+#[used]
+// SAFETY: the ELF initializer has the C calling convention and returns normally
+// for test invocations. Only the two explicit child roles exit here.
+#[unsafe(link_section = ".init_array")]
+static ENTRY: extern "C" fn() = {
+    extern "C" fn child() {
+        match std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|v| v.to_str())
+        {
+            Some("internal-offline") => std::process::exit(sandyard::cli::parse_and_dispatch()),
+            Some("offline-tmp-limit") => {
+                let work = std::env::args_os().nth(2).unwrap();
+                let work = Path::new(&work);
+                let dir = folders::open_checked_dir(
+                    work.parent().unwrap(),
+                    work.file_name().unwrap().as_ref(),
+                )
+                .unwrap();
+                let limits = sandyard::types::YardLimits {
+                    memory_bytes: 256 << 20,
+                    max_processes: 64,
+                    cpu_quota_percent: 100,
+                    runtime_limit_secs: 60,
+                    tmpfs_size_bytes: 1 << 20,
+                };
+                let script = std::env::args_os().nth(3).unwrap();
+                let out =
+                    sandyard::offline::run_in_offline_yard(sandyard::types::OfflineYardSpec {
+                        plan: sandyard::types::OfflinePlan::Read,
+                        work_dir: dir,
+                        command: [
+                            "/usr/bin/python3".into(),
+                            "-I".into(),
+                            "-c".into(),
+                            script,
+                            "inside".into(),
+                            "/tmp/fill".into(),
+                        ]
+                        .into(),
+                        limits,
+                        time_limit: Duration::from_secs(30),
+                    });
+                match out {
+                    Ok(out) => {
+                        let _ = std::io::stdout().write_all(&out.stdout);
+                        let _ = std::io::stderr().write_all(&out.stderr);
+                        std::process::exit(out.status_code);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(std::io::stderr(), "{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Some("handover-client") => {
+                let result = (|| {
+                    let (paths, layout, meta): (
+                        SandyardPaths,
+                        sandyard::types::YardLayout,
+                        sandyard::types::CopyMetadata,
+                    ) = serde_json::from_reader(std::io::stdin())
+                        .map_err(|e| Refusal::new(RefusalKind::InternalError, e.to_string()))?;
+                    sandyard::handover::export_and_import_bundle(&paths, &layout, &meta)
+                })();
+                let ok = serde_json::to_writer(std::io::stdout(), &result).is_ok();
+                std::process::exit(i32::from(!ok));
+            }
+            _ => (),
+        }
+    }
+    child
+};
+
+fn launch(
+    root: &Path,
+    paths: &SandyardPaths,
+    layout: &sandyard::types::YardLayout,
+    meta: &sandyard::types::CopyMetadata,
+) -> SandyardResult<HandoverSummary> {
+    answer(client(root, paths, layout, meta))
+}
+
+fn answer(client: std::process::Child) -> SandyardResult<HandoverSummary> {
+    let out = client.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn client(
+    root: &Path,
+    paths: &SandyardPaths,
+    layout: &sandyard::types::YardLayout,
+    meta: &sandyard::types::CopyMetadata,
+) -> std::process::Child {
+    let binary = root.join("sandyard%$HOME-${HOME}");
+    if !binary.exists() {
+        fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    }
+    let mut client = Command::new(binary)
+        .arg("handover-client")
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+        )
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(client.stdin.take().unwrap(), &(paths, layout, meta)).unwrap();
+    client
+}
+
+#[test]
+fn through_both_walls() {
+    if std::env::var_os("GITHUB_ACTIONS").is_some()
+        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("yard-")
+        .tempdir_in("target")
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = helpers_git::TrapProject::new(&root);
+    project.must(&project.owner, &["status", "--porcelain"]);
+    assert!(project.did_run("file-monitor"));
+    project.clear();
+    let base = project.head(&project.owner);
+    let head = project.head(&project.agent);
+    let id = yards::identify_project(&project.owner).unwrap();
+    let paths = SandyardPaths::with_base(&root);
+    let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    let meta =
+        sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    assert_eq!(meta.base_commit, base);
+    project.agent_commits(&layout.copy_dir);
+    let expected = project.head(&layout.copy_dir);
+    assert_ne!(head, base);
+    fs::write(layout.copy_dir.join("untracked"), "change").unwrap();
+    // Git in the copy may run a clean filter. Make it return the committed
+    // bytes only after the three offline restrictions have been observed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::create_dir_all(&layout.yard_home).unwrap();
+    fs::write(layout.yard_home.join("marker"), "home").unwrap();
+    let host_net = fs::read_link("/proc/self/ns/net")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let host_ipc = fs::read_link("/proc/self/ns/ipc")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let probe = layout.copy_dir.join(".git/probe");
+    fs::write(
+        &probe,
+        format!(
+            r#"import errno, os, socket, sys
+home=sys.argv[1]
+inside=home=='/home/yard'
+def attempt(call,expected):
+    try:
+        call()
+    except OSError as e:
+        assert inside and e.errno==expected, (e,expected)
+    else:
+        assert not inside, expected
+def connect():
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        sock.connect(('127.0.0.1',{port}))
+import ctypes
+libc=ctypes.CDLL(None,use_errno=True)
+assert libc.syscall(250, 99999, 0, 0, 0, 0) == -1
+assert ctypes.get_errno()==(errno.ENOSYS if inside else errno.EOPNOTSUPP), ctypes.get_errno()
+assert (os.readlink('/proc/self/ns/net')!='{host_net}')==inside
+assert (os.readlink('/proc/self/ns/ipc')!='{host_ipc}')==inside
+assert (socket.gethostname()=='yard')==inside, socket.gethostname()
+# The list of the owner's kernel keys is covered.
+attempt(lambda:open('/proc/keys').read(),errno.EACCES)
+attempt(lambda:open('/proc/key-users').read(),errno.EACCES)
+attempt(connect,errno.ECONNREFUSED)
+attempt(lambda:open(home+'/marker').read(),errno.ENOENT)
+attempt(lambda:open('kept.txt','a').close(),errno.EROFS)
+# Only what disappears with the yard can be written, by whatever name.
+mounts=[line.split(' - ') for line in open('/proc/self/mountinfo')]
+disk=[a for a,b in mounts if 'rw' in a.split()[5].split(',') and b.split()[0] not in ('tmpfs','proc','devtmpfs','devpts','mqueue')]
+assert (not disk)==inside, disk
+# These and no other folders in memory can be written.
+places={{'/dev/shm','/home','/root','/run','/run/nono-state','/tmp','/var'}}
+found={{a.split()[4] for a,b in mounts if 'rw' in a.split()[5].split(',') and b.split()[0]=='tmpfs'}}
+assert (found==places)==inside, found
+print('one')
+"#
+        ),
+    )
+    .unwrap();
+    let control = Command::new("/usr/bin/python3")
+        .env_clear()
+        .current_dir(&layout.copy_dir)
+        .arg(&probe)
+        .arg(&layout.yard_home)
+        .output()
+        .unwrap();
+    assert!(control.status.success(), "{control:?}");
+    listener.set_nonblocking(true).unwrap();
+    drop(listener.accept().unwrap());
+    fs::create_dir_all(layout.copy_dir.join(".git/info")).unwrap();
+    fs::write(
+        layout.copy_dir.join(".git/info/attributes"),
+        "kept.txt filter=check\n",
+    )
+    .unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(layout.copy_dir.join(".git/config"))
+        .unwrap();
+    writeln!(config,"[filter \"check\"]\n clean = /usr/bin/python3 .git/probe /home/yard\n required = true\n smudge = cat").unwrap();
+    fs::write(layout.copy_dir.join("kept.txt"), "two\n").unwrap();
+    project.clear();
+    let binary = root.join("sandyard%$HOME-${HOME}");
+    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    install_wall(&root);
+    let nono = if Path::new("/usr/lib/sandyard/nono").exists() {
+        Path::new("/usr/lib/sandyard/nono")
+    } else {
+        Path::new("target/nono/nono")
+    };
+    let request = serde_json::json!({"paths":paths,"yard":layout.yard_id,"project":project.owner,"nono":nono.canonicalize().unwrap()});
+    let wrong_limits = || {
+        let mut child = Command::new("/usr/bin/systemd-run")
+            .env_clear()
+            .env(
+                "XDG_RUNTIME_DIR",
+                std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+            )
+            .args([
+                "--user",
+                "--pipe",
+                "--collect",
+                "--wait",
+                "--expand-environment=no",
+                "-p",
+                "MemoryMax=192M",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "OOMPolicy=kill",
+                "-p",
+                "CPUQuota=100%",
+                "-p",
+                "TasksMax=64",
+                "-p",
+                "RuntimeMaxSec=60",
+            ])
+            .arg(format!(
+                "--unit=sandyard-handover-test@{}",
+                std::process::id()
+            ))
+            .args(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin"])
+            .arg(format!("HOME={}/home", root.display()))
+            .arg(format!(
+                "XDG_RUNTIME_DIR={}",
+                std::env::var("XDG_RUNTIME_DIR").unwrap()
+            ))
+            .arg(&binary)
+            .arg("internal-offline")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The service ends with its input, so that stays open.
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{request}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<SandyardResult<HandoverSummary>>(&out.stdout).unwrap()
+    };
+    let err = wrong_limits().unwrap_err();
+    assert_eq!(err.kind, RefusalKind::LimitsNotEnforced, "{err:?}");
+    assert!(err.message.contains("memory.max expected"), "{err:?}");
+    let run = || launch(&root, &paths, &layout, &meta);
+    let busy = run().unwrap_err();
+    assert_eq!(busy.kind, RefusalKind::YardBusy, "{busy:?}");
+    drop(lock);
+    let abandoned = paths
+        .reviews_dir
+        .join(format!(".handover-{}", layout.yard_id));
+    folders::ensure_private_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("stale"), "partial").unwrap();
+    folders::ensure_private_dir(&layout.review_repo_dir).unwrap();
+    fs::write(layout.review_repo_dir.join("previous"), "old").unwrap();
+    for i in 0..3000 {
+        fs::write(layout.review_repo_dir.join(format!("old-{i}")), "").unwrap();
+    }
+    // At every moment one whole review is there: all files of the old one, or the new one.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let summary = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let there = |name: &str| layout.review_repo_dir.join(name).exists();
+            let names = ["previous", "old-0", "old-1500", "old-2999"];
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                // The exchange can happen between two questions, so the new one is asked last.
+                let whole = names.iter().all(|name| there(name)) || there("HEAD");
+                assert!(
+                    whole,
+                    "the old review was deleted before the new one was there"
+                );
+            }
+        });
+        let summary = run();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        watcher.join().unwrap();
+        summary.unwrap()
+    });
+    assert!(!abandoned.exists());
+    assert!(!layout.review_repo_dir.join("previous").exists());
+    assert!(!layout.review_repo_dir.join("stale").exists());
+    assert_eq!(summary.head_commit, expected);
+    assert_eq!(summary.base_commit, base);
+    assert_eq!((summary.commit_count, summary.uncommitted_count), (1, 1));
+    assert_eq!(
+        SafeGit::own(&summary.review_repo_dir)
+            .args(["rev-parse", "refs/heads/review"])
+            .read()
+            .unwrap()
+            .trim_ascii(),
+        expected.as_bytes()
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(project.ran().is_empty(), "{:?}", project.ran());
+    assert_eq!(fs::read_dir(&paths.reviews_dir).unwrap().count(), 1);
+    yards::try_lock_yard(&layout.yard_dir).unwrap();
+}
+
+#[test]
+fn measure_handover() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none()
+        || std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("Large projects run only in the Ubuntu handover job.");
+        return;
+    }
+    for fixture in ["django", "git", "history", "large", "untracked"] {
+        let tmp = tempfile::tempdir_in("target").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let owner = Path::new("target")
+            .join("measure")
+            .join(if fixture == "untracked" {
+                "large"
+            } else {
+                fixture
+            })
+            .canonicalize()
+            .unwrap();
+        let id = yards::identify_project(&owner).unwrap();
+        let paths = SandyardPaths::with_base(&root);
+        let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+        let layout = yards::finalize_staging_yard(&stage).unwrap();
+        // The normal end-to-end test covers initial copying. Here prepare
+        // independent local objects without timing a scan of all old commits.
+        let clone = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .args([
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                "--no-tags",
+                "--template=",
+                "--",
+            ])
+            .arg(&owner)
+            .arg(&layout.copy_dir)
+            .output()
+            .unwrap();
+        assert!(clone.status.success(), "{clone:?}");
+        let git = |args: &[&str]| {
+            let output = Command::new("/usr/bin/git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &root)
+                .current_dir(&layout.copy_dir)
+                .args([
+                    "-c",
+                    "user.name=Trial",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let meta = sandyard::types::CopyMetadata {
+            branch: git(&["symbolic-ref", "--short", "HEAD"]),
+            base_commit: git(&["rev-parse", "HEAD"]),
+            place: sandyard::safe_git::record_place(&id).unwrap(),
+            reviewed_commit: None,
+            reviewed_base: None,
+            reviewed_branch: None,
+            places_left_behind: 0,
+            landing_started: None,
+            given: vec![],
+            taken_over: vec![],
+            told: vec![],
+            uncommitted_excluded: vec![],
+            secret_warnings: vec![],
+            has_submodules: false,
+            has_git_lfs: false,
+            neutral_author: false,
+        };
+        yards::write_copy_metadata(&layout.copy_meta_file, &meta).unwrap();
+        let size = if fixture == "large" { 150 << 20 } else { 8 };
+        fs::File::create(layout.copy_dir.join("handover-test"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        git(&["add", "-f", "handover-test"]);
+        git(&["commit", "-qm", "trial"]);
+        let expected = git(&["rev-parse", "HEAD"]);
+        if fixture == "untracked" {
+            let files = layout.copy_dir.join("untracked-trial");
+            fs::create_dir(&files).unwrap();
+            for i in 0..200_000 {
+                fs::File::create(files.join(format!("uncommitted-file-{i:06}"))).unwrap();
+            }
+        }
+        drop(lock);
+        let start = std::time::Instant::now();
+        let summary = launch(&root, &paths, &layout, &meta).unwrap();
+        println!(
+            "Measurement {fixture}: {:?}, {} changed bytes, {} uncommitted or more",
+            start.elapsed(),
+            summary.unpacked_bytes,
+            summary.uncommitted_count
+        );
+        assert_eq!(summary.head_commit, expected);
+        assert_eq!(summary.unpacked_bytes, size);
+        assert_eq!(summary.commit_count, 1);
+        if fixture == "untracked" {
+            assert!(summary.more_uncommitted);
+            assert_eq!(summary.uncommitted_count, 10_000);
+        }
+    }
+}
+
+fn install_wall(root: &Path) {
+    fs::copy("target/nono/nono", root.join("nono")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_sandyard-wall"),
+        root.join("sandyard-wall"),
+    )
+    .unwrap();
+    for name in "dev etc home proc root run tmp usr var work".split_whitespace() {
+        fs::create_dir_all(root.join("root").join(name)).unwrap();
+    }
+    for name in ["bin", "lib", "lib64", "sbin"] {
+        symlink(format!("usr/{name}"), root.join("root").join(name)).unwrap();
+    }
+}
+
+#[test]
+fn branch_choice_and_leftovers() {
+    if std::env::var_os("GITHUB_ACTIONS").is_some()
+        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    install_wall(&root);
+    let project = helpers_git::TrapProject::harmless(&root);
+    let id = yards::identify_project(&project.owner).unwrap();
+    let paths = SandyardPaths::with_base(&root);
+    let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    let meta =
+        sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    drop(lock);
+    let git = |args: &[&str]| project.must(&layout.copy_dir, args);
+    let run = || launch(&root, &paths, &layout, &meta);
+    git(&["switch", "-qc", "feature"]);
+    git(&["commit", "-qm", "first", "--allow-empty"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    let feature = run().unwrap();
+    assert_eq!(feature.head_commit, first);
+    assert!(feature.left_behind.is_empty());
+    git(&["branch", "-D", "main"]);
+    git(&["branch", "-m", "renamed"]);
+    assert_eq!(run().unwrap().head_commit, first);
+    git(&["switch", "--detach", "-q"]);
+    git(&["commit", "-qm", "second", "--allow-empty"]);
+    let second = git(&["rev-parse", "HEAD"]);
+    assert_eq!(run().unwrap().head_commit, second);
+    git(&["branch", "main", &first]);
+    git(&["branch", "other", &second]);
+    let preferred = run().unwrap();
+    assert_eq!(preferred.head_commit, first);
+    assert_eq!(
+        preferred.left_behind,
+        vec![("(detached HEAD)".into(), 1), ("other".into(), 1)]
+    );
+    assert_eq!(preferred.other_branch_count, 0);
+    git(&["branch", "-f", "main", "main~2"]);
+    assert_eq!(run().unwrap().head_commit, second);
+    git(&["switch", "-q", "main"]);
+    let err = run().unwrap_err();
+    assert!(err.message.contains("has rewritten it"), "{err:?}");
+    assert!(err.hint.unwrap().contains("agent"));
+    assert_eq!(
+        SafeGit::own(&layout.review_repo_dir)
+            .args(["rev-parse", "refs/heads/review"])
+            .read()
+            .unwrap()
+            .trim_ascii(),
+        second.as_bytes()
+    );
+
+    // An old commit in the folder is no rewritten history, and work elsewhere is still named.
+    let base = &meta.base_commit;
+    git(&["branch", "-D", "renamed"]);
+    git(&["checkout", "-q", "--detach", "main"]);
+    git(&["branch", "-f", "main", base]);
+    let old = run().unwrap();
+    assert_eq!((&old.head_commit, old.commit_count), (base, 0));
+    assert_eq!(old.left_behind, vec![("other".into(), 2)]);
+    assert_eq!(old.worktrees, Default::default());
+
+    // Work that no branch has: a stash, a tag and a second worktree. A tag of a branch is no news.
+    git(&["switch", "-q", "main"]);
+    git(&["tag", "known", "other"]);
+    fs::write(layout.copy_dir.join("kept.txt"), "stashed\n").unwrap();
+    git(&["stash", "push", "-q"]);
+    let commit = |message: &str| git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", message]);
+    git(&["tag", "-a", "-m", "kept", "only-here", &commit("tagged")]);
+    let second = commit("in the second worktree");
+    let worktree = |name: &str, commit: &str| {
+        let path = format!(".git/{name}");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            "--detach",
+            &path,
+            commit,
+        ]);
+    };
+    // These hold nothing new, and they do not use up the twenty names.
+    for i in 0..21 {
+        worktree(&format!("known-{i}"), "other");
+    }
+    worktree("second", &second);
+    let named = run().unwrap();
+    assert_eq!((&named.head_commit, named.commit_count), (base, 0));
+    assert_eq!(
+        named.left_behind,
+        vec![
+            ("other".into(), 2),
+            // Git keeps the files and the prepared files as two commits.
+            ("(stash)".into(), 2),
+            ("(tag only-here)".into(), 1),
+            ("(worktree second)".into(), 1),
+        ]
+    );
+    assert_eq!(named.other_branch_count, 0);
+    // Where files can be that nobody has committed: the first ones by their path, the rest counted.
+    let worktrees = &named.worktrees;
+    assert_eq!((worktrees.names.len(), worktrees.more), (10, 12));
+    let is_named = |path: &String| path.contains("/copy-");
+    assert!(worktrees.names.iter().all(is_named), "{worktrees:?}");
+
+    // A folder on a new branch without any commit.
+    git(&["symbolic-ref", "HEAD", "refs/heads/empty"]);
+    assert_eq!(run().unwrap().commit_count, 0);
+
+    // The service is stopped in the middle, here while Git waits for a slow filter.
+    let attributes = layout.copy_dir.join(".git/info/attributes");
+    fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    fs::write(attributes, "kept.txt filter=slow\n").unwrap();
+    git(&["config", "filter.slow.clean", "sleep 60"]);
+    let kept = layout.copy_dir.join("kept.txt");
+    fs::write(&kept, fs::read(&kept).unwrap()).unwrap();
+    let stage = paths
+        .reviews_dir
+        .join(format!(".handover-{}", layout.yard_id));
+    let client = client(&root, &paths, &layout, &meta);
+    let begin = std::time::Instant::now();
+    while !stage.exists() {
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(stage.join("large"), "partial").unwrap();
+    let unit = format!("sandyard-offline@{}.service", client.id());
+    // What systemd has really taken over, and the variables of the service.
+    let shown = Command::new("/usr/bin/systemctl")
+        .args(["--user", "show", &unit])
+        .arg("--property=KillMode,TimeoutStopUSec,CollectMode,MainPID")
+        .output()
+        .unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let pid = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("MainPID="))
+        .unwrap();
+    let variables = fs::read_to_string(format!("/proc/{pid}/environ"));
+    let stopped = Command::new("/usr/bin/systemctl")
+        .args(["--user", "kill", "--signal=KILL", &unit])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    let err = answer(client).unwrap_err();
+    assert!(err.message.contains("ended with an error"), "{err:?}");
+    assert!(!stage.exists());
+    assert!(layout.review_repo_dir.join("HEAD").exists());
+    // Only now, so that a wrong one does not leave the service running.
+    for line in [
+        "KillMode=control-group",
+        "TimeoutStopUSec=2s",
+        "CollectMode=inactive-or-failed",
+    ] {
+        assert!(shown.lines().any(|l| l == line), "{line}: {shown}");
+    }
+    let variables = variables.unwrap();
+    let mut variables: Vec<&str> = variables.split_terminator('\0').collect();
+    variables.sort_unstable();
+    let home = format!("HOME={}", root.join("home").display());
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let runtime = format!("XDG_RUNTIME_DIR={runtime}");
+    assert_eq!(variables, [&*home, "PATH=/usr/bin:/bin", &*runtime]);
+}
+
+#[test]
+fn offline_yard_bounds_temporary_space() {
+    if std::env::var_os("GITHUB_ACTIONS").is_some()
+        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    const CHECK_TMPFS: &str = r#"
+import errno, os, sys
+if sys.argv[1] == 'control':
+    with open(sys.argv[2], 'wb') as f:
+        f.write(b'x' * (2 << 20))
+    print('ok')
+    sys.exit(0)
+bad = []
+for line in open('/proc/self/mountinfo'):
+    mount, kind = line.split(' - ', 1)
+    fields = mount.split(' ')
+    opts = fields[5].split(',')
+    if kind.startswith('tmpfs ') and 'ro' not in opts and 'size=' not in kind:
+        bad.append(f'{fields[4]}: {kind.strip()}')
+print('sized' if not bad else 'unsized: ' + '; '.join(bad))
+try:
+    with open(sys.argv[2], 'wb') as f:
+        for _ in range(32):
+            f.write(b'x' * (64 << 10))
+    print('wrote')
+except OSError as e:
+    print(errno.errorcode[e.errno])
+finally:
+    try:
+        os.unlink(sys.argv[2])
+    except OSError:
+        pass
+print('alive')
+"#;
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let control = root.join("control-fill");
+    let outside = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", CHECK_TMPFS, "control"])
+        .arg(&control)
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+    assert_eq!(outside.stdout, b"ok\n", "the control failed");
+    fs::remove_file(&control).unwrap();
+
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let binary = root.join("offline-runner");
+    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    if !Path::new("/usr/lib/sandyard/sandyard-wall").exists() {
+        install_wall(&root);
+    }
+    let out = Command::new("/usr/bin/systemd-run")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+        )
+        .args([
+            "--user",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--expand-environment=no",
+            "--service-type=exec",
+            "-p",
+            "MemoryMax=268435456",
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            "OOMPolicy=kill",
+            "-p",
+            "KillMode=control-group",
+            "-p",
+            "TimeoutStopSec=2",
+            "-p",
+            "TasksMax=64",
+            "-p",
+            "CPUQuota=100%",
+            "-p",
+            "RuntimeMaxSec=60",
+        ])
+        .arg(format!(
+            "--unit=sandyard-offline-tmp-{}",
+            std::process::id()
+        ))
+        .args(["--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin"])
+        .arg(format!("HOME={}", home.display()))
+        .arg(format!(
+            "XDG_RUNTIME_DIR={}",
+            std::env::var("XDG_RUNTIME_DIR").unwrap()
+        ))
+        .arg(&binary)
+        .arg("offline-tmp-limit")
+        .arg(&work)
+        .arg(CHECK_TMPFS)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout, "sized\nENOSPC\nalive\n", "stderr={stderr}");
+}

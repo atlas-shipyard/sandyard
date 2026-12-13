@@ -1,0 +1,634 @@
+//! Pin filesystem objects before inspecting or using them.
+use crate::types::{CheckedDir, CheckedFile, Refusal, RefusalKind, SandyardResult};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, DirBuilder, File, Metadata, Permissions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+};
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) fn at(path: &Path) -> impl FnOnce(Refusal) -> Refusal + '_ {
+    move |e| {
+        let action = match e.kind {
+            RefusalKind::NotAGitRepository => {
+                "Go to the folder of your project, or use `--project`."
+            }
+            RefusalKind::YardBusy => {
+                "Wait until the run or the other command has ended, or choose another yard."
+            }
+            RefusalKind::MissingProtection => "Use a kernel with openat2 enabled.",
+            RefusalKind::ProtectedPathOverlap => "Choose a separate writable mount.",
+            _ => "Check the path, owner, links and permissions before retrying.",
+        };
+        if e.hint.is_some() {
+            e
+        } else {
+            e.with_hint(format!("{path:?} — {action}"))
+        }
+    }
+}
+
+pub(crate) fn refuse(reason: impl ToString) -> Refusal {
+    Refusal::new(RefusalKind::UnsafeFolder, reason.to_string())
+}
+
+pub(crate) fn error(e: io::Error) -> Refusal {
+    if e.raw_os_error() == Some(libc::ENOSYS) {
+        return Refusal::new(
+            RefusalKind::MissingProtection,
+            "openat2 is required but unavailable",
+        );
+    }
+    refuse(e)
+}
+
+pub(crate) fn owned(m: &Metadata) -> SandyardResult<()> {
+    check_owner(m, euid())
+}
+
+pub(crate) fn euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn check_owner(m: &Metadata, uid: u32) -> SandyardResult<()> {
+    if m.uid() != uid {
+        return Err(refuse("unexpected owner"));
+    }
+    Ok(())
+}
+
+pub(crate) fn pinned(fd: &impl AsRawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+const BELOW: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;
+
+// Only the trusted prefix may cross mounts (including a separately mounted home).
+// O_PATH avoids opening a device or waiting for a writer on a FIFO.
+fn resolve(base: RawFd, path: &Path, flags: i32, restrictions: u64) -> io::Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: all fields of open_how are integers, zero denotes no options.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | restrictions;
+    // SAFETY: name is NUL terminated and how is live for the indicated size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            base,
+            name.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 returned a fresh descriptor which is owned only here.
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+}
+
+pub(crate) fn optional_anchor(path: &Path) -> SandyardResult<Option<File>> {
+    match resolve(libc::AT_FDCWD, path, libc::O_DIRECTORY, 0) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at(path)(error(e))),
+    }
+}
+
+pub(crate) fn anchor(path: &Path) -> SandyardResult<File> {
+    resolve(libc::AT_FDCWD, path, libc::O_DIRECTORY, 0)
+        .map_err(error)
+        .map_err(at(path))
+}
+
+pub(crate) fn child(dir: &File, path: &Path) -> io::Result<File> {
+    resolve(dir.as_raw_fd(), path, 0, BELOW)
+}
+
+/// Decides whether only the owner and root can write to a file or folder. In a folder it is
+/// enough if others cannot exchange the next part of the path, which belongs to `next`.
+pub(crate) fn only_ours(m: &Metadata, next: Option<u32>) -> bool {
+    settled(euid(), m.uid(), m.gid(), m.mode(), next)
+}
+
+fn settled(uid: u32, owner: u32, group: u32, mode: u32, next: Option<u32>) -> bool {
+    let ours = |id| id == 0 || id == uid;
+    // Ubuntu and Arch make a private group with the same number for each user, and Ubuntu's
+    // folders are often writable for it. Whoever an administrator adds there has this access
+    // on purpose. The same is true for a name in an extended access list (ACL), which only the
+    // owner or an administrator can add. Any other group counts as others.
+    let others = if group == uid { 0o002 } else { 0o022 };
+    let sticky = mode & 0o1000 != 0 && next.is_some_and(ours);
+    ours(owner) && (mode & others == 0 || sticky)
+}
+
+/// Resolves the links of a path that lies outside the reach of an agent. Checks every folder
+/// on the way, also those that contain the links.
+pub(crate) fn trusted(path: &Path) -> SandyardResult<PathBuf> {
+    // Refuses broken links and circles, so that the walk below comes to an end.
+    fs::canonicalize(path).map_err(error)?;
+    let check = |dir: &Path, next: Option<u32>| {
+        let m = dir.metadata().map_err(error)?;
+        if !only_ours(&m, next) {
+            return Err(refuse(format!("others can write to the folder {dir:?}")));
+        }
+        Ok(())
+    };
+    let parts = |p: &Path| -> Vec<_> { p.iter().rev().map(OsStr::to_owned).collect() };
+    let mut rest = parts(&std::path::absolute(path).map_err(error)?);
+    let mut done = PathBuf::from("/");
+    while let Some(part) = rest.pop() {
+        let next = done.join(&part);
+        let m = next.symlink_metadata().map_err(error)?;
+        check(&done, Some(m.uid()))?;
+        if m.is_symlink() {
+            rest.extend(parts(&fs::read_link(&next).map_err(error)?));
+        } else if part == ".." {
+            done.pop();
+        } else {
+            done = next;
+        }
+    }
+    check(&done, None)?;
+    Ok(done)
+}
+
+fn inspect(base: &Path, path: &Path) -> SandyardResult<(File, Metadata)> {
+    let dir = anchor(base)?;
+    let f = child(&dir, path).map_err(error)?;
+    let m = f.metadata().map_err(error)?;
+    owned(&m)?;
+    Ok((f, m))
+}
+
+pub fn open_checked_dir(base: &Path, path: &Path) -> SandyardResult<CheckedDir> {
+    let (f, m) = inspect(base, path).map_err(at(&base.join(path)))?;
+    if !m.is_dir() {
+        return Err(at(&base.join(path))(refuse("expected directory")));
+    }
+    Ok(CheckedDir::from_verified(
+        f.into(),
+        base.join(path),
+        m.dev(),
+        m.ino(),
+    ))
+}
+
+pub fn open_checked_file(
+    base: &Path,
+    path: &Path,
+    reject_hardlinks: bool,
+) -> SandyardResult<CheckedFile> {
+    let (f, m) = inspect(base, path).map_err(at(&base.join(path)))?;
+    if !m.is_file() {
+        return Err(at(&base.join(path))(refuse("expected regular file")));
+    }
+    if reject_hardlinks && m.nlink() != 1 {
+        return Err(at(&base.join(path))(refuse("expected single link")));
+    }
+    Ok(CheckedFile::from_verified(
+        f.into(),
+        base.join(path),
+        m.dev(),
+        m.ino(),
+        m.nlink(),
+        m.len(),
+    ))
+}
+
+/// Compare mount destinations, which must be in the same path namespace.
+pub fn check_no_protected_overlap(
+    writable: &[PathBuf],
+    protected: &[PathBuf],
+) -> SandyardResult<()> {
+    for p in writable.iter().chain(protected) {
+        if p.as_os_str().is_empty()
+            || p.components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(refuse("ambiguous mount path").with_hint(format!(
+                "{p:?} — Use a normalized mount path without . or .. components."
+            )));
+        }
+    }
+    for w in writable {
+        for p in protected {
+            if w.is_absolute() != p.is_absolute() || w.starts_with(p) || p.starts_with(w) {
+                return Err(at(w)(Refusal::new(
+                    RefusalKind::ProtectedPathOverlap,
+                    format!("writable mount conflicts with {p:?}"),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn private(f: &File) -> SandyardResult<Metadata> {
+    let m = f.metadata().map_err(error)?;
+    owned(&m)?;
+    if !m.is_dir() || m.mode() & 0o7777 != 0o700 {
+        return Err(refuse("expected private directory (0700)"));
+    }
+    Ok(m)
+}
+
+pub(crate) fn mkdir(dir: &File, name: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(pinned(dir).join(name))?;
+    // The umask can take rights away.
+    fs::set_permissions(pinned(&child(dir, name)?), Permissions::from_mode(0o700))
+}
+
+pub fn ensure_private_dir(path: &Path) -> SandyardResult<CheckedDir> {
+    ensure(path).map_err(at(path))
+}
+
+fn ensure(path: &Path) -> SandyardResult<CheckedDir> {
+    let mut dir = anchor(if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    })?;
+    for part in path.components() {
+        let name = match part {
+            Component::Normal(n) => Path::new(n),
+            Component::RootDir | Component::CurDir => continue,
+            _ => return Err(refuse("unexpected parent component")),
+        };
+        match resolve(
+            dir.as_raw_fd(),
+            name,
+            libc::O_DIRECTORY,
+            libc::RESOLVE_BENEATH,
+        ) {
+            Ok(next) => dir = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = mkdir(&dir, name)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(error(e));
+                }
+                dir = child(&dir, name).map_err(error)?;
+                private(&dir)?;
+            }
+            Err(e) => return Err(error(e)),
+        }
+    }
+    trusted(path)?;
+    let m = private(&dir)?;
+    Ok(CheckedDir::from_verified(
+        dir.into(),
+        path.into(),
+        m.dev(),
+        m.ino(),
+    ))
+}
+
+/// Never chmod a non-directory, which could be a hard link outside the tree.
+pub fn remove_dir_no_follow(path: &Path) -> SandyardResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| at(path)(refuse("expected directory name")))?;
+    remove_child(&anchor(parent)?, Path::new(name)).map_err(at(path))
+}
+
+fn writable(f: &File, m: &Metadata) -> SandyardResult<()> {
+    owned(m)?;
+    // Btrfs reserves inode 256 for subvolume roots. Do not change flags
+    // anywhere else, even on another inode in the same subvolume.
+    if m.ino() == 256 && m.mode() & 0o400 != 0 {
+        const GET: libc::Ioctl = libc::_IOR::<u64>(0x94, 25);
+        const SET: libc::Ioctl = libc::_IOW::<u64>(0x94, 26);
+        const READ_ONLY: u64 = 2;
+        let dir = File::open(pinned(f)).map_err(error)?;
+        let mut flags = 0u64;
+        // SAFETY: the pinned directory and output u64 live across GETFLAGS.
+        if unsafe { libc::ioctl(dir.as_raw_fd(), GET, &mut flags) } == 0 && flags & READ_ONLY != 0 {
+            flags &= !READ_ONLY;
+            // SAFETY: SETFLAGS reads one initialized u64 from this live address.
+            if unsafe { libc::ioctl(dir.as_raw_fd(), SET, &flags) } != 0 {
+                return Err(error(io::Error::last_os_error()));
+            }
+        }
+    }
+    if m.mode() & 0o700 != 0o700
+        && let Err(e) = fs::set_permissions(pinned(f), Permissions::from_mode(0o700))
+    {
+        if e.raw_os_error() == Some(libc::EROFS) && m.ino() == 256 && m.mode() & 0o400 == 0 {
+            let path = fs::read_link(pinned(f)).map_err(error)?;
+            // Bash ANSI-C quoting keeps arbitrary filename bytes out of shell syntax.
+            let quoted = path.as_os_str().as_bytes().escape_ascii();
+            return Err(refuse(format!(
+                "Unreadable read-only subvolume {path:?}. After checking the path, remove it with sudo btrfs subvolume delete -- $'{quoted}'"
+            )));
+        }
+        return Err(error(e));
+    }
+    Ok(())
+}
+
+pub(crate) fn inode(f: &File) -> SandyardResult<(u64, u64)> {
+    let m = f.metadata().map_err(error)?;
+    Ok((m.dev(), m.ino()))
+}
+
+// Linux supplies a resume cookie for each entry. Keep one bounded batch
+// across the entire walk and discard unread names whenever we change folders.
+const BATCH_BYTES: usize = 4096;
+fn batch(dir: &File, cookie: u64) -> io::Result<Vec<(u64, PathBuf)>> {
+    use std::io::{Seek, SeekFrom};
+    use std::mem::offset_of;
+    let mut stream = File::open(pinned(dir))?;
+    if cookie != 0 {
+        stream.seek(SeekFrom::Start(cookie))?;
+    }
+    let mut buffer = [0u8; BATCH_BYTES];
+    // SAFETY: stream is live and the writable buffer spans exactly the requested bytes.
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_getdents64,
+            stream.as_raw_fd(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = &buffer[..n as usize];
+    let mut entries = Vec::new();
+    const NAME: usize = offset_of!(libc::dirent64, d_name);
+    const LEN: usize = offset_of!(libc::dirent64, d_reclen);
+    const OFF: usize = offset_of!(libc::dirent64, d_off);
+    while !bytes.is_empty() {
+        if bytes.len() <= NAME {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let len = u16::from_ne_bytes(bytes[LEN..LEN + 2].try_into().unwrap()) as usize;
+        let next = u64::from_ne_bytes(bytes[OFF..OFF + 8].try_into().unwrap());
+        let name = bytes
+            .get(NAME..len)
+            .and_then(|b| std::ffi::CStr::from_bytes_until_nul(b).ok())
+            .ok_or(io::ErrorKind::InvalidData)?
+            .to_bytes();
+        if name.is_empty() || name.contains(&b'/') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        entries.push((next, PathBuf::from(std::ffi::OsStr::from_bytes(name))));
+        bytes = &bytes[len..];
+    }
+    entries.reverse();
+    Ok(entries)
+}
+
+/// What keeps the removal from this entry, as far as it shows without a change.
+fn look(f: File, m: &Metadata) -> SandyardResult<Option<File>> {
+    let refused = may_write(&f).err().and_then(|e| e.raw_os_error());
+    let is_readable = m.mode() & 0o400 != 0;
+    match refused {
+        // The removal changes the mode, and it makes a read-only subvolume writable.
+        None | Some(libc::EACCES) => (),
+        Some(libc::EROFS) if m.ino() != 256 || is_readable => (),
+        Some(number) => {
+            let path = fs::read_link(pinned(&f)).map_err(error)?;
+            let reason = io::Error::from_raw_os_error(number);
+            return Err(refuse(format!("{path:?}: {reason}")));
+        }
+    }
+    if !m.is_dir() {
+        return Ok(None);
+    }
+    owned(m)?;
+    Ok((m.mode() & 0o500 == 0o500).then_some(f))
+}
+
+fn may_write(f: &File) -> io::Result<()> {
+    let path = CString::new(pinned(f).as_os_str().as_bytes())?;
+    // SAFETY: the NUL-terminated path is live for this call, which only answers.
+    match unsafe { libc::access(path.as_ptr(), libc::W_OK) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether [`remove_child`] would work. This changes nothing. It cannot see what is in a folder that
+/// nobody may read.
+pub(crate) fn check_removal(parent: &File, name: &Path) -> SandyardResult<()> {
+    may_write(parent).map_err(error)?;
+    walk(parent, name, true)
+}
+
+fn enter(parent: &File, name: &Path, only_look: bool) -> SandyardResult<Option<File>> {
+    let f = resolve(parent.as_raw_fd(), name, libc::O_NOFOLLOW, BELOW).map_err(error)?;
+    let m = f.metadata().map_err(error)?;
+    if only_look {
+        return look(f, &m);
+    }
+    if !m.is_dir() {
+        fs::remove_file(pinned(parent).join(name)).map_err(error)?;
+        return Ok(None);
+    }
+    writable(&f, &m)?;
+    Ok(Some(f))
+}
+
+pub(crate) fn remove_child(parent: &File, name: &Path) -> SandyardResult<()> {
+    walk(parent, name, false)
+}
+
+// The upward step is always the literal ".." and may not cross mounts.
+// Verify the reopened parent before using it, even after a child failed.
+fn walk(parent: &File, name: &Path, only_look: bool) -> SandyardResult<()> {
+    let Some(mut dir) = enter(parent, name, only_look)? else {
+        return Ok(());
+    };
+    let mut stack = vec![(inode(parent)?, name.to_owned(), 0)];
+    let mut pending = Vec::new();
+    let mut cookie = 0;
+    let mut failure = None;
+    loop {
+        crate::supervisor::check_start()?;
+        if pending.is_empty() {
+            pending = batch(&dir, cookie).map_err(error)?;
+        }
+        if let Some((next, name)) = pending.pop() {
+            cookie = next;
+            if name == Path::new(".") || name == Path::new("..") {
+                continue;
+            }
+            match enter(&dir, &name, only_look) {
+                Ok(Some(f)) => {
+                    stack.push((inode(&dir)?, name, cookie));
+                    dir = f;
+                    cookie = 0;
+                    pending.clear();
+                }
+                Ok(None) => (),
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+            continue;
+        }
+        let (expected, name, resume) = stack.pop().unwrap();
+        let up = resolve(
+            dir.as_raw_fd(),
+            Path::new(".."),
+            libc::O_DIRECTORY,
+            libc::RESOLVE_NO_XDEV,
+        )
+        .map_err(error)?;
+        if inode(&up)? != expected {
+            return Err(refuse("directory moved during cleanup"));
+        }
+        if !only_look && let Err(e) = fs::remove_dir(pinned(&up).join(name)) {
+            failure.get_or_insert_with(|| error(e));
+        }
+        if stack.is_empty() {
+            return failure.map_or(Ok(()), Err);
+        }
+        dir = up;
+        cookie = resume;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wide_directory_uses_bounded_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("wide");
+        fs::create_dir(&path).unwrap();
+        let source = d.path().join("outside");
+        fs::write(&source, b"marker").unwrap();
+        for i in 0..2048 {
+            fs::hard_link(&source, path.join(format!("{i:0200}"))).unwrap();
+        }
+        let dir = anchor(&path).unwrap();
+        let names = batch(&dir, 0).unwrap();
+        // At most eighteen 224-byte records plus the two dot entries.
+        assert!(!names.is_empty() && names.len() <= 20);
+        drop(names);
+        remove_dir_no_follow(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::metadata(source).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn private_rejects_another_owner_before_checking_mode() {
+        let dir = File::open("/usr").unwrap();
+        assert_eq!(private(&dir).unwrap_err().message, "unexpected owner");
+    }
+
+    #[test]
+    fn others_must_not_be_able_to_exchange_a_trusted_folder() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        let chmod = |name: &str, mode| {
+            fs::set_permissions(p.join(name), Permissions::from_mode(mode)).unwrap();
+        };
+        fs::create_dir_all(p.join("way/base")).unwrap();
+        fs::create_dir(p.join("links")).unwrap();
+        symlink("../way/../links/second", p.join("links/first")).unwrap();
+        symlink(p.join("way/base"), p.join("links/second")).unwrap();
+        let base = fs::canonicalize(p.join("way/base")).unwrap();
+        let passes = |path: &str| assert_eq!(trusted(&p.join(path)).unwrap(), base);
+        let refused = |path: &str, folder: &str| {
+            let e = trusted(&p.join(path)).unwrap_err();
+            let folder = fs::canonicalize(p.join(folder)).unwrap();
+            let expected = format!("others can write to the folder {folder:?}");
+            assert_eq!(e.message, expected);
+        };
+        // A shared folder with the sticky bit is fine, like `/tmp` above this test.
+        for (folder, mode) in [("way", 0o755), ("way", 0o1777), ("links", 0o1777)] {
+            chmod(folder, mode);
+            passes("way/base");
+            passes("links/first");
+            chmod(folder, 0o755);
+        }
+        for mode in [0o777, 0o757] {
+            chmod("way", mode);
+            refused("way/base", "way");
+            refused("links/first", "way");
+            let e = ensure_private_dir(&p.join("way/base/new")).unwrap_err();
+            assert!(e.message.contains("others can write"), "{}", e.message);
+            chmod("way", 0o755);
+
+            // The folder that contains the links.
+            chmod("links", mode);
+            passes("way/base");
+            refused("links/first", "links");
+            chmod("links", 0o755);
+
+            // The last folder itself. Nobody knows here what will be opened below it.
+            chmod("way/base", mode);
+            refused("way/base", "way/base");
+            chmod("way/base", 0o755);
+        }
+        for (path, code) in [("links/loop", libc::ELOOP), ("links/broken", libc::ENOENT)] {
+            symlink(
+                if code == libc::ELOOP {
+                    "loop"
+                } else {
+                    "nowhere"
+                },
+                p.join(path),
+            )
+            .unwrap();
+            let e = trusted(&p.join(path)).unwrap_err();
+            assert_eq!(e.message, io::Error::from_raw_os_error(code).to_string());
+        }
+    }
+
+    #[test]
+    fn who_can_exchange_a_folder_on_the_way() {
+        let (me, other, root) = (1000, 1001, 0);
+        for (ok, owner, group, mode, next) in [
+            (true, me, me, 0o755, None),
+            (true, root, root, 0o755, None),
+            (false, other, other, 0o755, None),
+            // The private group of the owner may write, every other group may not.
+            (true, me, me, 0o775, None),
+            (false, me, other, 0o775, None),
+            (false, me, root, 0o775, None),
+            (false, other, me, 0o775, None),
+            // Everybody may write only with the sticky bit, and then the next part counts.
+            (false, me, me, 0o757, Some(me)),
+            (false, me, me, 0o777, Some(me)),
+            (true, root, root, 0o1777, Some(me)),
+            (true, root, root, 0o1777, Some(root)),
+            (false, root, root, 0o1777, Some(other)),
+            (false, root, root, 0o1777, None),
+        ] {
+            let case = format!("{owner}:{group} {mode:o} {next:?}");
+            assert_eq!(settled(me, owner, group, mode, next), ok, "{case}");
+        }
+    }
+
+    #[test]
+    fn wrong_owner_and_missing_syscall() {
+        let d = tempfile::tempdir().unwrap();
+        let m = fs::metadata(d.path()).unwrap();
+        owned(&m).unwrap();
+        assert_eq!(
+            check_owner(&m, m.uid() ^ 1).unwrap_err().message,
+            "unexpected owner"
+        );
+        let e = error(io::Error::from_raw_os_error(libc::ENOSYS));
+        assert_eq!(e.kind, RefusalKind::MissingProtection);
+        assert!(e.message.contains("openat2"));
+    }
+}

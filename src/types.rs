@@ -1,0 +1,1735 @@
+//! Shared data types exchanged across Sandyard modules.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::ffi::OsString;
+use std::fmt;
+use std::net::IpAddr;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::ValueEnum;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::report::Shown;
+
+pub const REFUSAL_EXIT_CODE: i32 = 1;
+
+pub const DEFAULT_MEMORY_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_PROCESSES: u32 = 256;
+pub const DEFAULT_CPU_QUOTA_PERCENT: u32 = 150;
+pub const DEFAULT_RUNTIME_LIMIT_SECS: u64 = 12 * 60 * 60;
+pub const DEFAULT_TMPFS_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_DISK_RESERVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_SHARED_MEMORY_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_LOG_NAME_MAX_CHARS: usize = 100;
+
+pub const INSIDE_YARD_HOME: &str = "/home/yard";
+pub const INSIDE_COPY_DIR: &str = "/work/shop";
+pub const INSIDE_BLOCKED_HINT_FILE: &str = "/run/sandyard/blocked";
+
+pub type SandyardResult<T> = Result<T, Refusal>;
+
+/// Escapes ASCII/C1 control characters and Unicode bidi overrides before printing.
+pub fn escape_control_chars(input: &str, preserve_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if ch == '\n' && preserve_newlines {
+            out.push('\n');
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\x1b' {
+            out.push_str("\\x1b");
+        } else if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else if matches!(
+            code,
+            0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069
+        ) {
+            out.push_str(&format!("\\u{{{code:04x}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusalKind {
+    UnsupportedSystem,
+    MissingProtection,
+    InvalidRules,
+    /// The command itself is wrong, for example an option that does not exist.
+    InvalidCommand,
+    NonoVerificationFailed,
+    UnsafeFolder,
+    ProtectedPathOverlap,
+    GithubLoginFound,
+    OwnAddressesUnavailable,
+    AddressRefused,
+    NetworkBlocked,
+    DoorwayInvalid,
+    LimitsNotEnforced,
+    SharedLimitExceeded,
+    DiskReserveLow,
+    NotAGitRepository,
+    /// Sandyard cannot work with this kind of Git project, or not in its present state.
+    UnsupportedProject,
+    /// Git ended with an error, ran too long or wrote too much.
+    GitFailed,
+    GitConflict,
+    UnreviewedCommit,
+    BranchMoved,
+    UncommittedWork,
+    UnlandedCommits,
+    YardBusy,
+    YardRunning,
+    SignInRequired,
+    HandoverInvalid,
+    /// The owner's terminal, file or pipe did not take everything that had to be shown.
+    OutputFailed,
+    SetupFailed,
+    LogLimitExceeded,
+    InternalError,
+}
+
+impl RefusalKind {
+    pub const fn default_code(self) -> &'static str {
+        match self {
+            Self::UnsupportedSystem => "unsupported-system",
+            Self::MissingProtection => "missing-protection",
+            Self::InvalidRules => "invalid-rules",
+            Self::InvalidCommand => "invalid-command",
+            Self::NonoVerificationFailed => "nono-verification-failed",
+            Self::UnsafeFolder => "unsafe-folder",
+            Self::ProtectedPathOverlap => "protected-path-overlap",
+            Self::GithubLoginFound => "github-login-found",
+            Self::OwnAddressesUnavailable => "own-addresses-unavailable",
+            Self::AddressRefused => "address-refused",
+            Self::NetworkBlocked => "network-blocked",
+            Self::DoorwayInvalid => "doorway-invalid",
+            Self::LimitsNotEnforced => "limits-not-enforced",
+            Self::SharedLimitExceeded => "shared-limit-exceeded",
+            Self::DiskReserveLow => "disk-reserve-low",
+            Self::NotAGitRepository => "not-a-git-repository",
+            Self::UnsupportedProject => "unsupported-project",
+            Self::GitFailed => "git-failed",
+            Self::GitConflict => "git-conflict",
+            Self::UnreviewedCommit => "unreviewed-commit",
+            Self::BranchMoved => "branch-moved",
+            Self::UncommittedWork => "uncommitted-work",
+            Self::UnlandedCommits => "unlanded-commits",
+            Self::YardBusy => "yard-busy",
+            Self::YardRunning => "yard-running",
+            Self::SignInRequired => "sign-in-required",
+            Self::HandoverInvalid => "handover-invalid",
+            Self::OutputFailed => "output-failed",
+            Self::SetupFailed => "setup-failed",
+            Self::LogLimitExceeded => "log-limit-exceeded",
+            Self::InternalError => "internal-error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub kind: RefusalKind,
+    pub code: String,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl Refusal {
+    pub fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code: kind.default_code().to_owned(),
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn with_code(
+        kind: RefusalKind,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            code: code.into(),
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "sandyard: refused: {}",
+            escape_control_chars(&self.code, false)
+        )?;
+        if !self.message.is_empty() {
+            write!(f, "\n{}", escape_control_chars(&self.message, true))?;
+        }
+        if let Some(hint) = &self.hint {
+            write!(f, "\n{}", escape_control_chars(hint, true))?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for Refusal {}
+
+// ---------------------------------------------------------------------------
+// Timestamps (strict UTC RFC-3339: YYYY-MM-DDTHH:MM:SS.mmmZ, 1970..=9999)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    unix_ms: u64,
+}
+
+impl Timestamp {
+    pub fn now() -> Self {
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        Self { unix_ms }
+    }
+
+    pub const fn from_unix_ms(unix_ms: u64) -> Self {
+        Self { unix_ms }
+    }
+
+    pub const fn unix_ms(self) -> u64 {
+        self.unix_ms
+    }
+
+    pub fn to_rfc3339(self) -> String {
+        let total_secs = self.unix_ms / 1_000;
+        let millis = self.unix_ms % 1_000;
+        let days = (total_secs / 86_400) as i64;
+        let secs_of_day = total_secs % 86_400;
+        let (year, month, day) = civil_from_days(days);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+            secs_of_day / 3_600,
+            (secs_of_day % 3_600) / 60,
+            secs_of_day % 60
+        )
+    }
+
+    pub fn parse_rfc3339(input: &str) -> Result<Self, String> {
+        let b = input.as_bytes();
+        if b.len() != 24
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || b[10] != b'T'
+            || b[13] != b':'
+            || b[16] != b':'
+            || b[19] != b'.'
+            || b[23] != b'Z'
+        {
+            return Err(format!(
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ: {}",
+                escape_control_chars(input, false)
+            ));
+        }
+        let year = parse_digits::<u32>(&input[0..4])?;
+        let month = parse_digits::<u32>(&input[5..7])?;
+        let day = parse_digits::<u32>(&input[8..10])?;
+        let hour = parse_digits::<u64>(&input[11..13])?;
+        let minute = parse_digits::<u64>(&input[14..16])?;
+        let second = parse_digits::<u64>(&input[17..19])?;
+        let millis = parse_digits::<u64>(&input[20..23])?;
+
+        if !(1970..=9999).contains(&year)
+            || !(1..=12).contains(&month)
+            || day == 0
+            || day > days_in_month(year, month)
+            || hour >= 24
+            || minute >= 60
+            || second >= 60
+        {
+            return Err(format!(
+                "invalid date or time in timestamp: {}",
+                escape_control_chars(input, false)
+            ));
+        }
+        let days = days_from_civil(i64::from(year), month, day) as u64;
+        let unix_ms = (days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + millis;
+        Ok(Self { unix_ms })
+    }
+}
+
+fn parse_digits<T: std::str::FromStr>(s: &str) -> Result<T, String> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected ASCII digits".to_owned());
+    }
+    s.parse::<T>().map_err(|_| "digit parse error".to_owned())
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_rfc3339())
+    }
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_rfc3339())
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_rfc3339(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validated Identifiers and Paths
+// ---------------------------------------------------------------------------
+
+fn validate_single_component_id(label: &str, raw: &str) -> SandyardResult<()> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('.')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    if !valid {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "The name of a {label} has only letters, digits, `.`, `_` and `-`, and does not begin \
+                 with a dot: {}",
+                escape_control_chars(raw, false)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct RunId(String);
+
+impl RunId {
+    pub fn new(raw: impl Into<String>) -> SandyardResult<Self> {
+        let s = raw.into();
+        validate_single_component_id("run", &s)?;
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(|e| serde::de::Error::custom(e.message))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct YardId(String);
+
+impl YardId {
+    pub fn new(raw: impl Into<String>) -> SandyardResult<Self> {
+        let s = raw.into();
+        validate_single_component_id("yard", &s)?;
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for YardId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for YardId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(|e| serde::de::Error::custom(e.message))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PresetKind {
+    Claude,
+    Codex,
+}
+
+impl PresetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+impl fmt::Display for PresetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandyardPaths {
+    pub config_file: PathBuf,
+    pub yards_dir: PathBuf,
+    pub reviews_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+impl SandyardPaths {
+    pub fn from_env() -> SandyardResult<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            Refusal::new(
+                RefusalKind::InternalError,
+                "HOME environment variable is not set.",
+            )
+        })?;
+        let env_or = |var: &str, fallback: PathBuf| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(fallback)
+        };
+        let state_base = env_or("XDG_STATE_HOME", home.join(".local/state"));
+        Ok(Self {
+            config_file: env_or("XDG_CONFIG_HOME", home.join(".config"))
+                .join("sandyard/config.toml"),
+            yards_dir: env_or("XDG_DATA_HOME", home.join(".local/share")).join("sandyard/yards"),
+            reviews_dir: env_or("XDG_DATA_HOME", home.join(".local/share"))
+                .join("sandyard/reviews"),
+            logs_dir: state_base.join("sandyard/logs"),
+            runtime_dir: env_or("XDG_RUNTIME_DIR", state_base.join("run")).join("sandyard"),
+        })
+    }
+
+    pub fn with_base(base: &Path) -> Self {
+        Self {
+            config_file: base.join("config/sandyard/config.toml"),
+            yards_dir: base.join("share/sandyard/yards"),
+            reviews_dir: base.join("share/sandyard/reviews"),
+            logs_dir: base.join("state/sandyard/logs"),
+            runtime_dir: base.join("runtime/sandyard"),
+        }
+    }
+
+    pub fn yard_dir(&self, yard: &YardId) -> PathBuf {
+        self.yards_dir.join(yard.as_str())
+    }
+
+    pub fn review_repo_dir(&self, yard: &YardId) -> PathBuf {
+        self.reviews_dir.join(yard.as_str())
+    }
+
+    pub fn run_log_path(&self, run_id: &RunId) -> PathBuf {
+        self.logs_dir.join(format!("{}.jsonl", run_id.as_str()))
+    }
+
+    pub fn run_socket_path(&self, run_id: &RunId) -> PathBuf {
+        self.runtime_dir.join(format!("{}.sock", run_id.as_str()))
+    }
+
+    /// Deterministic runtime spec path read by both `internal-supervisor` and `internal-cleanup`.
+    pub fn run_spec_path(&self, run_id: &RunId) -> PathBuf {
+        self.runtime_dir
+            .join(format!("{}.spec.json", run_id.as_str()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rules and Limits
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AllowedServer {
+    pub host: String,
+    pub port: u16,
+}
+
+impl fmt::Display for AllowedServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardLimits {
+    pub memory_bytes: u64,
+    pub max_processes: u32,
+    pub cpu_quota_percent: u32,
+    pub runtime_limit_secs: u64,
+    pub tmpfs_size_bytes: u64,
+}
+
+impl Default for YardLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_MEMORY_BYTES,
+            max_processes: DEFAULT_MAX_PROCESSES,
+            cpu_quota_percent: DEFAULT_CPU_QUOTA_PERCENT,
+            runtime_limit_secs: DEFAULT_RUNTIME_LIMIT_SECS,
+            tmpfs_size_bytes: DEFAULT_TMPFS_SIZE_BYTES,
+        }
+    }
+}
+
+/// Shared memory and CPU limits for `sandyard.slice`, derived from host capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedLimits {
+    pub slice_name: String,
+    pub max_memory_bytes: u64,
+    pub cpu_quota_percent: u32,
+}
+
+impl SharedLimits {
+    pub fn from_host_capacity(
+        host_memory_bytes: u64,
+        host_cpus: u32,
+        memory_override: Option<u64>,
+        cpu_quota_override: Option<u32>,
+    ) -> SandyardResult<Self> {
+        if host_memory_bytes < 2 || host_cpus == 0 {
+            return Err(Refusal::new(
+                RefusalKind::LimitsNotEnforced,
+                "Host memory or CPU capacity could not be determined.",
+            ));
+        }
+        let max_memory_bytes = match memory_override {
+            Some(0) => {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidRules,
+                    "Shared memory limit override must be greater than zero.",
+                ));
+            }
+            Some(v) => v,
+            None => (host_memory_bytes / 2).min(DEFAULT_SHARED_MEMORY_CAP_BYTES),
+        };
+        let cpu_quota_percent = match cpu_quota_override {
+            Some(0) => {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidRules,
+                    "Shared CPU quota override must be greater than zero.",
+                ));
+            }
+            Some(v) => v,
+            None => (host_cpus.saturating_mul(100) / 2).max(50),
+        };
+        Ok(Self {
+            slice_name: "sandyard.slice".to_owned(),
+            max_memory_bytes,
+            cpu_quota_percent,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    pub allowed_servers: Vec<AllowedServer>,
+    pub own_addresses: Vec<IpAddr>,
+    pub tool_dirs: Vec<PathBuf>,
+    pub limits: YardLimits,
+    pub disk_reserve_bytes: u64,
+    pub shared_memory_limit_bytes: Option<u64>,
+    pub shared_cpu_quota_percent: Option<u32>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            allowed_servers: Vec::new(),
+            own_addresses: Vec::new(),
+            tool_dirs: Vec::new(),
+            limits: YardLimits::default(),
+            disk_reserve_bytes: DEFAULT_DISK_RESERVE_BYTES,
+            shared_memory_limit_bytes: None,
+            shared_cpu_quota_percent: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveRules {
+    pub rules: Rules,
+    pub preset: Option<PresetKind>,
+    pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOverrides {
+    pub memory_bytes: Option<u64>,
+    pub max_processes: Option<u32>,
+    pub cpu_quota_percent: Option<u32>,
+    pub runtime_limit_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunMode {
+    Interactive,
+    Unattended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRequest {
+    pub project_dir: PathBuf,
+    pub preset: Option<PresetKind>,
+    pub command: Vec<String>,
+    pub yard: Option<YardId>,
+    pub unattended_flag: bool,
+    pub overrides: RunOverrides,
+    /// See [`SupervisorStartSpec::resolve`].
+    pub resolve: bool,
+    pub resolve_command: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LingerStatus {
+    Enabled,
+    Disabled,
+}
+
+// ---------------------------------------------------------------------------
+// Verified Handles and Mount Plans
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct CheckedDir {
+    fd: OwnedFd,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl CheckedDir {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified(fd: OwnedFd, path: PathBuf, dev: u64, ino: u64) -> Self {
+        Self { fd, path, dev, ino }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn fd_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    pub fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+}
+
+impl AsFd for CheckedDir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+#[derive(Debug)]
+pub struct CheckedFile {
+    fd: OwnedFd,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    size: u64,
+}
+
+impl CheckedFile {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified(
+        fd: OwnedFd,
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        size: u64,
+    ) -> Self {
+        Self {
+            fd,
+            path,
+            dev,
+            ino,
+            nlink,
+            size,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn fd_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    pub fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub fn nlink(&self) -> u64 {
+        self.nlink
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+}
+
+impl AsFd for CheckedFile {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+#[derive(Debug)]
+pub enum CheckedHandle {
+    Dir(CheckedDir),
+    File(CheckedFile),
+}
+
+impl CheckedHandle {
+    pub fn fd_path(&self) -> PathBuf {
+        match self {
+            Self::Dir(d) => d.fd_path(),
+            Self::File(f) => f.fd_path(),
+        }
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Dir(d) => d.raw_fd(),
+            Self::File(f) => f.raw_fd(),
+        }
+    }
+
+    pub fn dev(&self) -> u64 {
+        match self {
+            Self::Dir(d) => d.dev(),
+            Self::File(f) => f.dev(),
+        }
+    }
+
+    pub fn ino(&self) -> u64 {
+        match self {
+            Self::Dir(d) => d.ino(),
+            Self::File(f) => f.ino(),
+        }
+    }
+}
+
+impl AsFd for CheckedHandle {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Dir(d) => d.as_fd(),
+            Self::File(f) => f.as_fd(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountAccess {
+    ReadWrite,
+    ReadOnly,
+}
+
+#[derive(Debug)]
+pub struct VerifiedMount {
+    pub source: CheckedHandle,
+    pub target: PathBuf,
+    pub access: MountAccess,
+}
+
+/// One step of a [`MountPlan`]. Bubblewrap does them in order, and a later mount lies on top
+/// of an earlier one.
+#[derive(Debug)]
+pub enum MountStep {
+    /// Options that need no open file, such as `--size N --tmpfs /tmp`.
+    Args(Vec<OsString>),
+    /// A checked folder or file of the computer.
+    Bind(VerifiedMount),
+    /// A small read-only file with the text that can be read from `content`.
+    File { content: OwnedFd, target: PathBuf },
+}
+
+/// Owns every verified open descriptor until bubblewrap has started and derives the
+/// `--bind-fd` / `--ro-bind-fd` arguments directly from those handles so they can never disagree.
+///
+/// Bubblewrap gets the number of a handle and never a path like `/proc/self/fd/N`. With a path it
+/// would not know the handle and would leave it open in the yard, where it leads out of the yard
+/// and past every read-only mount.
+///
+/// Bubblewrap must be started with an empty environment. The command can read that environment in
+/// `/proc/1/environ`, whatever the plan says about its own.
+#[derive(Debug)]
+pub struct MountPlan {
+    mounts: Vec<VerifiedMount>,
+    files: Vec<OwnedFd>,
+    bwrap_args: Vec<OsString>,
+}
+
+impl MountPlan {
+    pub fn new(steps: Vec<MountStep>, inner_command: Vec<OsString>) -> Self {
+        let (mut mounts, mut files, mut bwrap_args) = (Vec::new(), Vec::new(), Vec::new());
+        for step in steps {
+            let (flag, fd, target) = match step {
+                MountStep::Args(args) => {
+                    bwrap_args.extend(args);
+                    continue;
+                }
+                MountStep::Bind(mount) => {
+                    let flag = match mount.access {
+                        MountAccess::ReadWrite => "--bind-fd",
+                        MountAccess::ReadOnly => "--ro-bind-fd",
+                    };
+                    let place = (flag, mount.source.raw_fd(), mount.target.clone());
+                    mounts.push(mount);
+                    place
+                }
+                MountStep::File { content, target } => {
+                    let fd = content.as_raw_fd();
+                    files.push(content);
+                    ("--ro-bind-data", fd, target)
+                }
+            };
+            bwrap_args.extend([flag.into(), fd.to_string().into(), target.into()]);
+        }
+        if !inner_command.is_empty() {
+            bwrap_args.push(OsString::from("--"));
+            bwrap_args.extend(inner_command);
+        }
+        Self {
+            mounts,
+            files,
+            bwrap_args,
+        }
+    }
+
+    pub fn mounts(&self) -> &[VerifiedMount] {
+        &self.mounts
+    }
+
+    pub fn bwrap_args(&self) -> &[OsString] {
+        &self.bwrap_args
+    }
+
+    pub fn inherited_fds(&self) -> Vec<RawFd> {
+        let mounts = self.mounts.iter().map(|m| m.source.raw_fd());
+        mounts
+            .chain(self.files.iter().map(AsRawFd::as_raw_fd))
+            .collect()
+    }
+}
+
+/// Verified host handles passed into `wall::build_mount_plan`.
+#[derive(Debug)]
+pub struct WallInputs {
+    /// Sandyard's empty root folder, from `wall::open_root_dir`.
+    pub root: CheckedDir,
+    pub yard_home: CheckedDir,
+    pub copy_dir: CheckedDir,
+    pub ca_bundle: CheckedFile,
+    /// Read-only files for nono and the starter. They must lie below `/run`.
+    pub run_files: Vec<VerifiedMount>,
+    pub tool_dirs: Vec<CheckedDir>,
+    /// Everything that `wall::prepare_placeholders` returned.
+    pub protected_mounts: Vec<VerifiedMount>,
+    /// The list that `wall::prepare_placeholders` got. Only files that it resets or cleans before
+    /// each start may lack a read-only mount, because the agent must be able to write them.
+    pub protected: Vec<ProtectedPath>,
+    /// Sandyard's own folders, only to refuse a tool folder that touches them.
+    pub paths: SandyardPaths,
+    pub tmpfs_size_bytes: u64,
+    /// The variables of the yard. They stand in the command line of bubblewrap, which other
+    /// programs on the computer can read, so a secret must never be in here.
+    pub env: Vec<(String, String)>,
+    pub inner_command: Vec<OsString>,
+}
+
+/// What an offline yard can write. The wall helper has a fixed plan for each of these, and accepts
+/// nothing else under its name.
+#[derive(Debug)]
+pub enum OfflinePlan {
+    /// Reads `work_dir`, and can write nowhere.
+    Read,
+    /// Copies this folder, which it can only read, into `work_dir`. It runs no other command.
+    Duplicate(CheckedDir),
+    /// Can write to `work_dir`, and sees no other folder of the owner. The file is its input.
+    Merge(std::fs::File),
+}
+
+/// Verified host handles passed into `offline::run_in_offline_yard` (no raw paths).
+#[derive(Debug)]
+pub struct OfflineYardSpec {
+    pub plan: OfflinePlan,
+    /// The place of work, `/work/shop` in the yard.
+    pub work_dir: CheckedDir,
+    /// [`OfflinePlan::Duplicate`] ignores this.
+    pub command: Vec<OsString>,
+    pub limits: YardLimits,
+    /// The yard is ended after this time.
+    pub time_limit: std::time::Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProtectedRoot {
+    Copy,
+    YardHome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProtectedEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProtectedPath {
+    pub root: ProtectedRoot,
+    pub relative_path: PathBuf,
+    pub kind: ProtectedEntryKind,
+}
+
+// ---------------------------------------------------------------------------
+// Project, Yard, Copy, and Supervisor Protocol Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIdentity {
+    pub project_id: String,
+    pub project_name: String,
+    pub git_common_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub worktree_id: String,
+    pub invoked_in_subdir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardLayout {
+    pub yard_id: YardId,
+    pub yard_dir: PathBuf,
+    pub staging_dir: Option<PathBuf>,
+    pub yard_home: PathBuf,
+    pub yard_rules_file: PathBuf,
+    pub copy_dir: PathBuf,
+    pub copy_meta_file: PathBuf,
+    pub review_repo_dir: PathBuf,
+    pub is_first_start: bool,
+}
+
+/// The folders of the owner's project when a run began. Every later step compares them with what
+/// Git uses then, because a setting can lead Git into another project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedPlace {
+    pub worktree: PathBuf,
+    /// `.git`, or the folder of a linked worktree inside it.
+    pub git_dir: PathBuf,
+    /// What all worktrees share: objects, branches and settings.
+    pub common_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyMetadata {
+    pub branch: String,
+    pub base_commit: String,
+    pub place: RecordedPlace,
+    pub reviewed_commit: Option<String>,
+    pub reviewed_base: Option<String>,
+    pub reviewed_branch: Option<String>,
+    /// In how many other places of the copy `diff` has seen commits that stay behind: branches,
+    /// tags, worktrees without a branch, and stashes.
+    #[serde(default)]
+    pub places_left_behind: usize,
+    /// Git began to land this commit. It stays until the landing is noted, or until it is sure
+    /// that nothing was written, also across a new review.
+    #[serde(default)]
+    pub landing_started: Option<String>,
+    /// Where the owner's branch was at earlier starts, as far as the base does not have it: earlier
+    /// bases, and what the copy has got as a branch `yours/BRANCH`. That is no work of the agent.
+    /// When the owner has taken such commits back, a landing of the agent's work can bring them back.
+    #[serde(default)]
+    pub given: Vec<String>,
+    /// The commits that Sandyard itself has put on the agent's branch, for the protected files. Only
+    /// they are no work of the agent. The commits before them are.
+    #[serde(default)]
+    pub taken_over: Vec<String>,
+    /// [`Self::given`] at the last landing. `diff` has warned of these commits in general, and goes
+    /// on to name what it finds of them.
+    #[serde(default)]
+    pub told: Vec<String>,
+    /// Lines that are ready to show: escaped, a whole folder as one line, and not too many.
+    pub uncommitted_excluded: Vec<String>,
+    /// The same for committed files with the typical name of a secret.
+    pub secret_warnings: Vec<String>,
+    pub has_submodules: bool,
+    pub has_git_lfs: bool,
+    /// The owner's settings have no name or no address for commits.
+    pub neutral_author: bool,
+}
+
+impl CopyMetadata {
+    pub fn invalidate_review(&mut self) {
+        self.reviewed_commit = None;
+        self.reviewed_base = None;
+        self.reviewed_branch = None;
+        self.places_left_behind = 0;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRepoSummary {
+    pub place: RecordedPlace,
+    pub branch: String,
+    pub head_commit: String,
+    /// Lines that are ready to show: escaped, a whole folder as one line, and not too many.
+    pub uncommitted_excluded: Vec<String>,
+    /// The same for committed files with the typical name of a secret.
+    pub secret_warnings: Vec<String>,
+    pub has_submodules: bool,
+    pub has_git_lfs: bool,
+    /// The owner's settings have no name or no address for commits.
+    pub neutral_author: bool,
+}
+
+/// Contains owner-supplied arguments and paths, never credential contents or environment values.
+/// Frozen start payload written by `service::write_start_spec` and read by `internal-supervisor`
+/// and `internal-cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorStartSpec {
+    pub run_id: RunId,
+    pub paths: SandyardPaths,
+    pub project: ProjectIdentity,
+    pub layout: YardLayout,
+    pub effective_rules: EffectiveRules,
+    pub preset: Option<PresetSpec>,
+    pub command: Vec<String>,
+    pub mode: RunMode,
+    pub has_tty: bool,
+    pub socket_path: PathBuf,
+    /// When the owner's new commits cannot simply go into the copy, the agent starts all the same,
+    /// with its own files. It gets the commits as a branch, and merges them itself.
+    pub resolve: bool,
+    /// The command of this start with `--resolve`, as the owner can type it.
+    pub resolve_command: String,
+    /// For the other commands that a message of the supervisor names.
+    #[serde(default)]
+    pub place: crate::printed::Place,
+}
+
+/// Control messages sent from the supervisor back to the launcher (framed by `src/terminal.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupervisorMessage {
+    Ready,
+    Refused { refusal: Refusal },
+    Ended { end: RunEnd },
+}
+
+// ---------------------------------------------------------------------------
+// Audit Log Events and Run Outcomes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventSource {
+    Filter,
+    Nono,
+    Supervisor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionDecision {
+    Allowed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EndReason {
+    CommandExited,
+    StoppedByOwner,
+    TimeLimitExceeded,
+    /// The yard was ended because memory ran out. This can also be the memory of all yards or of
+    /// the computer, so a text must not say that the yard reached its own limit.
+    MemoryLimitExceeded,
+    DiskReserveLow,
+    /// The free space could not be read any more, so nobody knows whether it is low.
+    DiskReserveUnknown,
+    LogLimitExceeded,
+    FilterDied,
+    WallDied,
+    NonoDied,
+    TerminalClosed,
+    SupervisorError,
+    /// The command does not exist or cannot be run, so it never began.
+    CommandNotStarted,
+    /// nono's record was broken, replaced or could not be read.
+    NonoRecordBroken,
+    /// Only in the log: the start was refused, so the command never began. The detail of
+    /// [`LogEvent::End::nono_audit`] is then the code of the [`Refusal`].
+    StartRefused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum NonoAuditStatus {
+    Intact,
+    Tampered { detail: String },
+    Truncated { detail: String },
+    Unavailable { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedHint {
+    pub host: String,
+    pub port: u16,
+    pub reason: String,
+    pub allow_command: String,
+}
+
+/// JSONL record written outside the yard; intentionally has no fields for request bodies,
+/// environment variables, credentials, or command lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LogEvent {
+    Start {
+        time: Timestamp,
+        run_id: RunId,
+        yard: YardId,
+        preset: Option<PresetKind>,
+        version: String,
+        allowed_servers: Vec<AllowedServer>,
+        limits: YardLimits,
+        rules_checksum: String,
+    },
+    Connection {
+        time: Timestamp,
+        source: EventSource,
+        host: String,
+        port: u16,
+        decision: ConnectionDecision,
+        rule: String,
+        address: Option<IpAddr>,
+        bytes_sent: u64,
+        bytes_received: u64,
+        count: u64,
+    },
+    FileBlock {
+        time: Timestamp,
+        path: String,
+        count: u64,
+    },
+    /// The error of Sandyard itself that ended the yard. The end has only its reason. The text can
+    /// hold anything, so it must be escaped like a name.
+    Problem { time: Timestamp, message: String },
+    End {
+        time: Timestamp,
+        reason: EndReason,
+        exit_code: Option<i32>,
+        nono_audit: NonoAuditStatus,
+    },
+}
+
+/// Outcome details recorded ONLY after the starter wrote `started` and the command ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnd {
+    pub reason: EndReason,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub nono_audit: NonoAuditStatus,
+    pub log_path: Option<PathBuf>,
+    pub blocked_hints: Vec<BlockedHint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RunOutcome {
+    Refused(Refusal),
+    Finished(RunEnd),
+}
+
+// ---------------------------------------------------------------------------
+// Strict Protection Probes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeKind {
+    System,
+    Kernel,
+    Bubblewrap,
+    Nono,
+    Limits,
+    Git,
+    OwnAddresses,
+    SharedLimit,
+    DiskReserve,
+}
+
+impl ProbeKind {
+    pub const ALL_REQUIRED: [Self; 9] = [
+        Self::System,
+        Self::Kernel,
+        Self::Bubblewrap,
+        Self::Nono,
+        Self::Limits,
+        Self::Git,
+        Self::OwnAddresses,
+        Self::SharedLimit,
+        Self::DiskReserve,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Kernel => "kernel",
+            Self::Bubblewrap => "bubblewrap",
+            Self::Nono => "nono",
+            Self::Limits => "limits",
+            Self::Git => "git",
+            Self::OwnAddresses => "own-addresses",
+            Self::SharedLimit => "shared-limit",
+            Self::DiskReserve => "disk-reserve",
+        }
+    }
+}
+
+impl fmt::Display for ProbeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProbeStatus {
+    Pass {
+        detail: String,
+    },
+    Fail {
+        reason: String,
+        hint: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub kind: ProbeKind,
+    pub status: ProbeStatus,
+}
+
+impl ProbeReport {
+    pub fn is_passed(&self) -> bool {
+        matches!(self.status, ProbeStatus::Pass { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckReport {
+    pub probes: Vec<ProbeReport>,
+}
+
+impl CheckReport {
+    /// Strict check: true only when every distinct kind in [`ProbeKind::ALL_REQUIRED`] is
+    /// present exactly once and actively passed.
+    pub fn all_passed(&self) -> bool {
+        if self.probes.len() != ProbeKind::ALL_REQUIRED.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(ProbeKind::ALL_REQUIRED.len());
+        for probe in &self.probes {
+            if !probe.is_passed() || !seen.insert(probe.kind) {
+                return false;
+            }
+        }
+        ProbeKind::ALL_REQUIRED.iter().all(|k| seen.contains(k))
+    }
+
+    /// Lists every required probe kind that is missing, duplicated, or did not pass.
+    pub fn missing_or_failed(&self) -> Vec<ProbeKind> {
+        let mut counts = HashMap::new();
+        for probe in &self.probes {
+            *counts.entry(probe.kind).or_insert(0usize) += 1;
+        }
+        ProbeKind::ALL_REQUIRED
+            .into_iter()
+            .filter(|required| {
+                counts.get(required).copied() != Some(1)
+                    || !self
+                        .probes
+                        .iter()
+                        .any(|p| p.kind == *required && p.is_passed())
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Presets, Git Handover, Diff Report, Landing, and Role Arguments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSpec {
+    pub kind: PresetKind,
+    pub display_name: String,
+    pub default_servers: Vec<AllowedServer>,
+    pub command: Vec<String>,
+    pub protected_paths: Vec<ProtectedPath>,
+    pub sign_in_rel_path: PathBuf,
+    pub blocked_hint_instruction: String,
+    /// Fixed values. They never come from the owner's environment.
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeGitOutput {
+    pub status_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// The further worktrees of a copy. Each one can have files that are not committed, and lie where Git
+/// ignores it or outside of the copy. So it is work, without a look into it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktrees {
+    /// Where the first ones are, escaped.
+    pub names: Vec<String>,
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverSummary {
+    pub review_repo_dir: PathBuf,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub commit_count: usize,
+    /// Capped at 10,000. The flag distinguishes an exact count from a lower bound.
+    pub uncommitted_count: usize,
+    pub more_uncommitted: bool,
+    /// Up to twenty escaped branch names and counts of commits outside the review.
+    /// Other places have a name in brackets: "(detached HEAD)", "(stash)", "(tag NAME)" and
+    /// "(worktree FOLDER)". A tag, a stash or a worktree is listed only if no branch has its commits.
+    pub left_behind: Vec<(String, u64)>,
+    pub other_branch_count: usize,
+    pub worktrees: Worktrees,
+    /// [`CopyMetadata::given`] as it is now.
+    pub given: Vec<String>,
+    /// Size of the files that a landing writes: those that differ between the base and the head.
+    pub unpacked_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RiskCategory {
+    GitHook,
+    HookInstaller,
+    EditorTask,
+    AgentSetting,
+    GitConfiguration,
+    Executable,
+    BuildScript,
+    ExternalSymlink,
+    DependencyFolder,
+}
+
+// Every text from a commit is a `Shown` here, so nothing in a report can reach the screen unescaped.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskItem {
+    pub category: RiskCategory,
+    /// It runs or steers without another file, or it is a link that leaves the project.
+    pub runs_itself: bool,
+    /// 0 for a link whose end was moved by a change of another file.
+    pub commit_count: usize,
+    pub path: Shown,
+    pub details: Vec<Shown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub oid: String,
+    pub subject: Shown,
+}
+
+/// What the owner's branch once had and has no more, and what a landing would bring back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenBack {
+    /// There is something of that kind, whether the agent's work has it or not.
+    pub is_any: bool,
+    /// Such commits that are in the agent's work, as they were or made again with the same author,
+    /// time and subject.
+    pub commits: Vec<CommitSummary>,
+    /// Files that other commits of the agent have in the very same version, with the commit that the
+    /// version comes from.
+    pub files: Vec<(Shown, CommitSummary)>,
+    /// Commits that the owner's Git has deleted, so there is nothing to compare with.
+    pub deleted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewReport {
+    pub base_commit: String,
+    pub head_commit: String,
+    pub branch: Shown,
+    /// The newest one comes first.
+    pub commits: Vec<CommitSummary>,
+    pub taken_back: TakenBack,
+    pub files_changed: usize,
+    pub uncommitted_in_yard: usize,
+    /// There are more uncommitted files than the number says.
+    pub more_uncommitted: bool,
+    /// Branches, tags, a stash and other places with commits that are not in this report, and how
+    /// many commits. The rest of the places is only counted.
+    pub left_behind: Vec<(Shown, u64)>,
+    pub other_branch_count: usize,
+    /// The line about the further worktrees, when there are any.
+    pub worktrees: Option<Shown>,
+    pub risks: Vec<RiskItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandResult {
+    pub branch: String,
+    pub previous_commit: String,
+    pub landed_commit: String,
+    pub commit_count: usize,
+    pub filtered_files: Vec<PathBuf>,
+    /// Places of the copy with commits that have not landed, such as a branch, a tag or a stash.
+    pub places_left_behind: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstBytesVerdict {
+    Allow,
+    NeedMoreBytes,
+    Refuse { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterSpec {
+    pub run_id: RunId,
+    /// The wall helper of this yard. The filter accepts only a port in the network of exactly
+    /// this process.
+    pub helper_pid: u32,
+    pub allowed_servers: Vec<AllowedServer>,
+    pub extra_own_addresses: Vec<IpAddr>,
+    pub request_timeout_ms: u64,
+    pub dns_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSpec {
+    pub run_id: RunId,
+    pub slice_name: String,
+    pub limits: YardLimits,
+    pub supervisor_spec_path: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorRoleArgs {
+    pub run_id: RunId,
+    pub spec_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterRoleArgs {
+    pub spec_path: PathBuf,
+    pub handoff_fd: i32,
+    pub event_fd: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarterRoleArgs {
+    pub expected_env: Vec<String>,
+    pub command: Vec<OsString>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::unix::fs::MetadataExt;
+
+    fn passing_probes() -> Vec<ProbeReport> {
+        ProbeKind::ALL_REQUIRED
+            .iter()
+            .map(|&kind| ProbeReport {
+                kind,
+                status: ProbeStatus::Pass {
+                    detail: "ok".to_owned(),
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refusal_escapes_control_chars() {
+        let r = Refusal::new(RefusalKind::InvalidRules, "bad: 1\x1b[2J");
+        let s = r.to_string();
+        assert!(s.starts_with("sandyard: refused: invalid-rules\n"));
+        assert!(!s.contains('\x1b'));
+        assert!(s.contains("\\x1b[2J"));
+    }
+
+    #[test]
+    fn check_report_strict_requires_all_nine_distinct_passes() {
+        assert!(
+            CheckReport {
+                probes: passing_probes()
+            }
+            .all_passed()
+        );
+
+        for omitted in ProbeKind::ALL_REQUIRED {
+            let probes: Vec<_> = passing_probes()
+                .into_iter()
+                .filter(|p| p.kind != omitted)
+                .collect();
+            let report = CheckReport { probes };
+            assert!(!report.all_passed());
+            assert_eq!(report.missing_or_failed(), vec![omitted]);
+        }
+
+        // Duplicate replacing a required kind must fail.
+        let mut dup = passing_probes();
+        dup.pop();
+        dup.push(ProbeReport {
+            kind: ProbeKind::System,
+            status: ProbeStatus::Pass {
+                detail: "dup".to_owned(),
+            },
+        });
+        assert!(!CheckReport { probes: dup }.all_passed());
+    }
+
+    #[test]
+    fn mount_plan_derives_bind_source_and_stays_pinned_after_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir_a, dir_b, dir_old) = (
+            tmp.path().join("a"),
+            tmp.path().join("b"),
+            tmp.path().join("old"),
+        );
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        fs::write(dir_a.join("marker"), "original").unwrap();
+        fs::write(dir_b.join("marker"), "swapped").unwrap();
+
+        let fd = File::open(&dir_a).unwrap();
+        let meta = fd.metadata().unwrap();
+        let checked =
+            CheckedDir::from_verified(OwnedFd::from(fd), dir_a.clone(), meta.dev(), meta.ino());
+        let fd_num = checked.raw_fd();
+        let plan = MountPlan::new(
+            vec![MountStep::Bind(VerifiedMount {
+                source: CheckedHandle::Dir(checked),
+                target: PathBuf::from(INSIDE_COPY_DIR),
+                access: MountAccess::ReadWrite,
+            })],
+            vec![OsString::from("/bin/true")],
+        );
+
+        fs::rename(&dir_a, &dir_old).unwrap();
+        fs::rename(&dir_b, &dir_a).unwrap();
+        assert_eq!(fs::read_to_string(dir_a.join("marker")).unwrap(), "swapped");
+
+        // Inspect the exact bind source emitted in bwrap_args.
+        assert_eq!(plan.inherited_fds(), vec![fd_num]);
+        let args = plan.bwrap_args();
+        let number = fd_num.to_string();
+        assert_eq!(args[..3], ["--bind-fd", &number, INSIDE_COPY_DIR]);
+        let actual_source = plan.mounts()[0].source.fd_path();
+        assert_eq!(
+            fs::read_to_string(actual_source.join("marker")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn ids_reject_traversal_and_escape_attempts() {
+        for bad in ["", ".", "..", ".dot", "/tmp/other", "../x", "a/b", "a\x1bb"] {
+            assert!(RunId::new(bad).is_err());
+            assert!(YardId::new(bad).is_err());
+            let json = serde_json::to_string(bad).unwrap();
+            assert!(serde_json::from_str::<RunId>(&json).is_err());
+            assert!(serde_json::from_str::<YardId>(&json).is_err());
+        }
+        let paths = SandyardPaths::with_base(Path::new("/tmp/sandyard-base"));
+        let run = RunId::new("run-1").unwrap();
+        assert!(paths.run_socket_path(&run).starts_with(&paths.runtime_dir));
+        assert!(paths.run_spec_path(&run).starts_with(&paths.runtime_dir));
+    }
+
+    #[test]
+    fn shared_limits_derive_from_host_capacity() {
+        let gib = 1024 * 1024 * 1024u64;
+        let small = SharedLimits::from_host_capacity(8 * gib, 4, None, None).unwrap();
+        assert_eq!(
+            (small.max_memory_bytes, small.cpu_quota_percent),
+            (4 * gib, 200)
+        );
+        let large = SharedLimits::from_host_capacity(64 * gib, 16, None, None).unwrap();
+        assert_eq!(
+            (large.max_memory_bytes, large.cpu_quota_percent),
+            (12 * gib, 800)
+        );
+        assert!(SharedLimits::from_host_capacity(0, 4, None, None).is_err());
+        assert!(SharedLimits::from_host_capacity(8 * gib, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn timestamp_rejects_invalid_dates_and_overflow_years() {
+        let leap = Timestamp::parse_rfc3339("2024-02-29T23:59:59.987Z").unwrap();
+        assert_eq!(leap.to_rfc3339(), "2024-02-29T23:59:59.987Z");
+        for bad in [
+            "2026-02-31T00:00:00.000Z",
+            "2025-02-29T00:00:00.000Z",
+            "9223372036854775807-01-01T00:00:00.000Z",
+            "1969-12-31T23:59:59.999Z",
+        ] {
+            assert!(Timestamp::parse_rfc3339(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn copy_metadata_invalidate_review_clears_fields() {
+        let mut meta = CopyMetadata {
+            branch: "main".into(),
+            base_commit: "aaa".into(),
+            place: RecordedPlace {
+                worktree: PathBuf::from("/tmp/repo"),
+                git_dir: PathBuf::from("/tmp/repo/.git"),
+                common_dir: PathBuf::from("/tmp/repo/.git"),
+            },
+            reviewed_commit: Some("bbb".into()),
+            reviewed_base: Some("aaa".into()),
+            reviewed_branch: Some("main".into()),
+            places_left_behind: 2,
+            landing_started: None,
+            given: vec![],
+            taken_over: vec![],
+            told: vec![],
+            uncommitted_excluded: vec![],
+            secret_warnings: vec![],
+            has_submodules: false,
+            has_git_lfs: false,
+            neutral_author: false,
+        };
+        meta.invalidate_review();
+        assert!(meta.reviewed_commit.is_none());
+        assert!(meta.reviewed_base.is_none());
+        assert!(meta.reviewed_branch.is_none());
+        assert_eq!(meta.places_left_behind, 0);
+    }
+}

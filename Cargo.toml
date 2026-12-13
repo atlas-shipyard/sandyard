@@ -1,0 +1,31 @@
+[package]
+name = "sandyard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+description = "Linux safety launcher for autonomous coding agents"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Every start computes the checksum of nono, and without this it takes ten times longer. Our own code
+# stays as it is, with its checks for overflows.
+[profile.dev.package."*"]
+opt-level = 2
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"

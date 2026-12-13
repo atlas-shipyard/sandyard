@@ -1,0 +1,169 @@
+//! The real program, the real service and whole yards, as one owner uses them.
+
+use super::failpoints::{self, Lab, names};
+use sandyard::{log::read_run_log, types::*};
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+/// The computer of one owner. Dropping it ends every run of it that is left.
+pub struct Owner(Lab);
+
+impl std::ops::Deref for Owner {
+    type Target = Lab;
+    fn deref(&self) -> &Lab {
+        &self.0
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // A run that has only begun has no log yet, but a file that is named after it.
+        let files = self.run_files().into_iter();
+        let begun = files.filter_map(|name| Some(name.split('.').next()?.to_owned()));
+        let runs: BTreeSet<String> = self.runs().into_iter().chain(begun).collect();
+        for run in runs {
+            for order in ["stop", "reset-failed"] {
+                let mut systemctl = Command::new("/usr/bin/systemctl");
+                systemctl.args(["--user", order, &unit(&run)]);
+                let _ = systemctl.stderr(Stdio::null()).status();
+            }
+        }
+    }
+}
+
+pub fn unit(run: &str) -> String {
+    format!("sandyard-{run}.service")
+}
+
+impl Owner {
+    /// With the real program in the place of the test program.
+    pub fn new() -> Option<Self> {
+        let lab = Lab::new()?;
+        let program = lab.base.join("bin/sandyard");
+        fs::remove_file(&program).unwrap();
+        fs::hard_link(env!("CARGO_BIN_EXE_sandyard"), program).unwrap();
+        Some(Self(lab))
+    }
+
+    /// The test program plays Sandyard here, and lets go of a launcher that takes nothing after so
+    /// many seconds.
+    pub fn with_patience(secs: u64) -> Option<Self> {
+        let lab = Lab::new()?;
+        fs::write(lab.base.join(failpoints::LET_GO), secs.to_string()).unwrap();
+        Some(Self(lab))
+    }
+
+    /// `sandyard run` with small limits, and without a terminal.
+    pub fn run(&self, words: &[&str]) -> Command {
+        let mut command = self.sandyard();
+        command.args(["run", "--memory", "512M", "--max-processes", "128"]);
+        command.args(["--cpus", "1.5", "--time-limit", "120s"]);
+        command.args(words).stdin(Stdio::null());
+        command
+    }
+
+    pub fn script(&self, script: &str) -> Command {
+        self.run(&["--", "/bin/sh", "-c", script])
+    }
+
+    /// Writes the rules of the owner.
+    pub fn rules(&self, text: &str) {
+        let config = self.paths().config_file;
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(config, text).unwrap();
+    }
+
+    /// Writes a program into the folder of the owner.
+    pub fn program(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.base.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The names of all runs that have a log, the oldest first.
+    pub fn runs(&self) -> Vec<String> {
+        let logs = names(&self.paths().logs_dir).into_iter();
+        logs.map(|name| name.strip_suffix(".jsonl").unwrap().to_owned())
+            .collect()
+    }
+
+    pub fn end_in_log(&self, run: &str) -> (EndReason, Option<i32>) {
+        let path = self.paths().logs_dir.join(format!("{run}.jsonl"));
+        let log = read_run_log(&path).unwrap();
+        assert_eq!(log.problems, [""; 0]);
+        match log.events.last() {
+            Some(LogEvent::End {
+                reason, exit_code, ..
+            }) => (*reason, *exit_code),
+            other => panic!("{run}: {other:?}"),
+        }
+    }
+
+    pub fn home(&self, yard: &str) -> PathBuf {
+        self.paths().yards_dir.join(yard).join("home")
+    }
+
+    /// The same after a run whose launcher is gone, so that nobody has waited for its end.
+    pub fn nothing_is_left_soon(&self) {
+        failpoints::until("the run has ended", failpoints::GONE, || {
+            self.run_files().is_empty()
+        });
+        self.nothing_is_left();
+    }
+
+    /// No service, no file of a run and no unfinished yard.
+    pub fn nothing_is_left(&self) {
+        assert_eq!(self.run_files(), [""; 0]);
+        let unfinished = |name: &String| name.starts_with('.') && name != ".lock";
+        assert!(!self.yards().iter().any(unfinished), "{:?}", self.yards());
+        for run in self.runs() {
+            // systemd forgets an ended service only a moment later.
+            let mut state = String::new();
+            failpoints::until("the service is forgotten", failpoints::GONE, || {
+                state = property(&unit(&run), "LoadState");
+                state == "not-found"
+            });
+        }
+    }
+}
+
+pub fn property(unit: &str, name: &str) -> String {
+    let mut show = Command::new("/usr/bin/systemctl");
+    show.args(["--user", "show", "-p", name, "--value", unit]);
+    String::from_utf8(show.output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// The exit code, the output and the error output. A run that waits for an answer fails here.
+pub fn end(command: &mut Command) -> (Option<i32>, String, String) {
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    words(wait(child.spawn().unwrap()))
+}
+
+pub fn words(out: Output) -> (Option<i32>, String, String) {
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+pub fn wait(mut child: Child) -> Output {
+    let end = Instant::now() + Duration::from_secs(90);
+    // The texts are short, so the pipes never fill up.
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            child.kill().unwrap();
+            panic!("it waits: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}

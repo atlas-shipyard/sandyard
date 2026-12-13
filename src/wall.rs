@@ -1,0 +1,965 @@
+//! Bubblewrap outer wall, protected file mounts, and placeholders for missing protected paths.
+//!
+//! The mounts have one order: the empty root, the system's folders, the temporary folders, the
+//! writable folders, and the protected files last. Every folder or file of the owner enters and
+//! leaves this module as a verified open handle (`CheckedDir`, `CheckedFile`, `VerifiedMount`,
+//! `MountPlan`). Paths are used only to place it inside and to name it in messages.
+
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use crate::folders::{
+    anchor, at, check_no_protected_overlap, child, error, mkdir, only_ours, owned, pinned, refuse,
+    remove_child, trusted,
+};
+use crate::presets::{Setting, setting};
+use crate::types::{
+    CheckedDir, CheckedFile, CheckedHandle, INSIDE_COPY_DIR, INSIDE_YARD_HOME, MountAccess,
+    MountPlan, MountStep, PresetSpec, ProbeKind, ProbeReport, ProbeStatus, ProtectedEntryKind,
+    ProtectedPath, ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult,
+    VerifiedMount, WallInputs,
+};
+
+/// The certificates have this place in every yard.
+pub const INSIDE_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// nono's own home, which the command cannot open.
+pub const INSIDE_NONO_HOME: &str = "/run/nono-home";
+/// nono's record. It has a size of its own, so that nothing else can fill it.
+pub const INSIDE_NONO_STATE: &str = "/run/nono-state";
+pub(crate) const NONO_STATE_BYTES: u64 = 64 * 1024 * 1024;
+
+const BWRAP: &str = "/usr/bin/bwrap";
+
+// The root folder holds these links into `/usr` and these empty places, and nothing else. The
+// Ubuntu rule allows mounts only in these places.
+const ROOT_LINKS: [&str; 4] = ["bin", "lib", "lib64", "sbin"];
+const ROOT_PLACES: [&str; 10] = [
+    "dev", "etc", "home", "proc", "root", "run", "tmp", "usr", "var", "work",
+];
+/// Places with a size that the command may fill. `/etc` and `/work` are closed after they have
+/// been prepared.
+const TEMPORARY: [&str; 7] = ["/etc", "/home", "/root", "/run", "/tmp", "/var", "/work"];
+/// Where a tool folder of the owner may lie. `/tmp` is writable, and the other places could show
+/// sockets and processes of the computer.
+const TOOL_PLACES: [&str; 4] = ["/home", "/root", "/var", "/work"];
+/// Where a yard looks for programs, in the order of its `PATH`.
+pub(crate) const SYSTEM_BIN_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+
+/// Every place of the system that a yard shows.
+pub(crate) fn system_places() -> impl Iterator<Item = PathBuf> {
+    let links = ROOT_LINKS.map(|link| Path::new("/").join(link));
+    let files = ETC.map(PathBuf::from).into_iter();
+    files.chain(links).chain(["/usr".into()])
+}
+
+/// Files of the computer that the yard sees in `/etc`. Ubuntu needs the last two: the list of
+/// libraries, and a folder of links through which `awk` or `cc` are found.
+const ETC: [&str; 7] = [
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/protocols",
+    "/etc/services",
+    "/etc/ld.so.cache",
+    "/etc/alternatives",
+];
+const HOSTS: &[u8] = b"127.0.0.1 localhost\n::1 localhost\n";
+
+/// Git reads this file in every Git folder, and takes hooks and settings from the folder that it
+/// names. Git stops when the file is empty, so its placeholder names the same folder. With `.`
+/// instead of `./`, libgit2 finds no repository, and `cargo new` makes one inside the copy.
+const COMMONDIR: &str = ".git/commondir";
+const SAME_FOLDER: &[u8] = b"./\n";
+const EXCLUDE: &str = ".git/info/exclude";
+
+const COPY_FILES: [&str; 4] = [
+    ".git/config",
+    ".git/config.worktree",
+    COMMONDIR,
+    ".mcp.json",
+];
+const COPY_DIRS: [&str; 10] = [
+    ".git/hooks",
+    ".git/info",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".gemini",
+    ".grok",
+    ".opencode",
+    ".windsurf",
+];
+const HOME_FILES: [&str; 17] = [
+    ".gitconfig",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".inputrc",
+    ".profile",
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".zlogout",
+    // zsh runs a compiled file instead of the one beside it when it is newer.
+    ".zshenv.zwc",
+    ".zprofile.zwc",
+    ".zshrc.zwc",
+    ".zlogin.zwc",
+    ".zlogout.zwc",
+];
+const HOME_DIRS: [&str; 2] = [".config/git", ".config/fish"];
+
+const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024;
+const MAX_CLEANED_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ENTRIES: usize = 10_000;
+
+/// Returns the default protected paths for a yard, extended with any preset-specific paths.
+pub fn protected_paths_for_run(preset: Option<&PresetSpec>) -> SandyardResult<Vec<ProtectedPath>> {
+    use ProtectedEntryKind::{Directory, File};
+    use ProtectedRoot::{Copy, YardHome};
+    let list = |names: &[&str], root, kind| -> Vec<ProtectedPath> {
+        let path = |name: &&str| ProtectedPath {
+            root,
+            relative_path: name.into(),
+            kind,
+        };
+        names.iter().map(path).collect()
+    };
+    let mut all = [
+        list(&COPY_FILES, Copy, File),
+        list(&COPY_DIRS, Copy, Directory),
+        list(&HOME_FILES, YardHome, File),
+        list(&HOME_DIRS, YardHome, Directory),
+    ]
+    .concat();
+    all.extend(preset.into_iter().flat_map(|p| p.protected_paths.clone()));
+    Ok(all)
+}
+
+fn inside(root: ProtectedRoot) -> &'static Path {
+    Path::new(match root {
+        ProtectedRoot::Copy => INSIDE_COPY_DIR,
+        ProtectedRoot::YardHome => INSIDE_YARD_HOME,
+    })
+}
+
+/// The folders between a writable folder and a path in it, from the top.
+fn parents(path: &Path) -> Vec<&Path> {
+    let mut all: Vec<_> = path.ancestors().skip(1).collect();
+    all.pop();
+    all.reverse();
+    all
+}
+
+/// Ensures every protected path exists (creating empty placeholder files or directories inside
+/// the copy and listing them in `.git/info/exclude` when missing) and returns verified open
+/// [`VerifiedMount`] handles ready for [`build_mount_plan`].
+///
+/// Only files that are reset or cleaned here, before each start, stay writable. Other protected
+/// paths are read-only.
+/// The folders between them and the copy or the home are in
+/// the list too, writable: Linux refuses to rename or delete a folder that is a mount itself, but
+/// it would rename the parent of one, and the agent could then make a new, open one.
+pub fn prepare_placeholders(
+    copy_dir: &CheckedDir,
+    yard_home: &CheckedDir,
+    protected: &[ProtectedPath],
+) -> SandyardResult<Vec<VerifiedMount>> {
+    let copy = Tree::new(copy_dir)?;
+    let home = Tree::new(yard_home)?;
+    for p in protected {
+        let mut parts = p.relative_path.components().peekable();
+        if parts.peek().is_none() || parts.any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(refuse(format!(
+                "{:?} is no path that can be protected",
+                p.relative_path
+            )));
+        }
+    }
+    // Without this the walk below would make an empty one.
+    if copy.open(Path::new(".git"), Need::Parent)?.is_none() {
+        return Err(copy.stop(Path::new(".git"), "is missing", "Delete this yard."));
+    }
+    list_placeholders(&copy, protected)?;
+
+    let mut mounts = BTreeMap::new();
+    let mut add = |p: &ProtectedPath, path: &Path, need: Need| {
+        let tree = match p.root {
+            ProtectedRoot::Copy => &copy,
+            ProtectedRoot::YardHome => &home,
+        };
+        let preset = if need == Need::File { setting(p) } else { None };
+        if let Some(Setting::Cleaned(clean)) = preset {
+            return tree.clean_setting(path, clean);
+        }
+        let f = tree.take(path, need).map_err(|e| {
+            if preset.is_some() && e.hint.as_deref() == Some(REPLACE) {
+                e.with_hint(
+                    "Inspect this file outside the yard and remove it. Sandyard restores \
+                             its own contents at every start, overwriting any changes.",
+                )
+            } else {
+                e
+            }
+        })?;
+        if need == Need::Folder {
+            tree.check_contents(path, protected, p.root)?;
+        } else if p.root == ProtectedRoot::Copy && path == Path::new(COMMONDIR) {
+            tree.fill_commondir(&f)?;
+        } else if let Some(Setting::Locked(text) | Setting::ResetOnStart(text)) = preset {
+            tree.restore_setting(path, &f, text.as_bytes())?;
+            if matches!(preset, Some(Setting::ResetOnStart(_))) {
+                return Ok(());
+            }
+        }
+        let target = inside(p.root).join(path);
+        let mount = VerifiedMount {
+            source: handle(f, tree.host.join(path), need)?,
+            target: target.clone(),
+            access: match need {
+                Need::Parent => MountAccess::ReadWrite,
+                _ => MountAccess::ReadOnly,
+            },
+        };
+        mounts.entry(target).or_insert(mount);
+        SandyardResult::Ok(())
+    };
+    for p in protected {
+        let need = match p.kind {
+            ProtectedEntryKind::File => Need::File,
+            ProtectedEntryKind::Directory => Need::Folder,
+        };
+        add(p, &p.relative_path, need)?;
+    }
+    // Last, so that a parent that is protected itself stays read-only.
+    for p in protected {
+        for path in parents(&p.relative_path) {
+            add(p, path, Need::Parent)?;
+        }
+    }
+    // In this order every folder comes before what lies in it.
+    Ok(mounts.into_values().collect())
+}
+
+/// Puts the missing paths of the copy on the list of files that Git ignores, once. This comes
+/// before they are made, so that a start that fails in between leaves no unlisted file.
+fn list_placeholders(copy: &Tree, protected: &[ProtectedPath]) -> SandyardResult<()> {
+    let mut lines = Vec::new();
+    for p in protected {
+        let path = &p.relative_path;
+        if p.root == ProtectedRoot::Copy
+            && !path.starts_with(".git")
+            && child(&copy.dir, path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            lines.push([b"/", path.as_os_str().as_bytes()].concat());
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(EXCLUDE);
+    let f = copy.take(path, Need::File)?;
+    let failed = |e: io::Error| copy.stop(path, &e.to_string(), RIGHTS);
+    if f.metadata().map_err(failed)?.len() > MAX_EXCLUDE_BYTES {
+        return Err(copy.stop(path, "is larger than 1 MiB", REPLACE));
+    }
+    let mut old = Vec::new();
+    File::open(pinned(&f))
+        .and_then(|f| f.take(MAX_EXCLUDE_BYTES).read_to_end(&mut old))
+        .map_err(failed)?;
+    lines.retain(|line| !old.split(|&b| b == b'\n').any(|l| l == line));
+    let mut new = Vec::new();
+    for line in lines {
+        if new.is_empty() && old.last().is_some_and(|&b| b != b'\n') {
+            new.push(b'\n');
+        }
+        new.extend(line);
+        new.push(b'\n');
+    }
+    File::options()
+        .append(true)
+        .open(pinned(&f))
+        .and_then(|mut f| f.write_all(&new))
+        .map_err(failed)
+}
+
+fn handle(f: File, path: PathBuf, need: Need) -> SandyardResult<CheckedHandle> {
+    let m = f.metadata().map_err(error)?;
+    let (dev, ino) = (m.dev(), m.ino());
+    Ok(if need == Need::File {
+        let (links, size) = (m.nlink(), m.len());
+        CheckedHandle::File(CheckedFile::from_verified(
+            f.into(),
+            path,
+            dev,
+            ino,
+            links,
+            size,
+        ))
+    } else {
+        CheckedHandle::Dir(CheckedDir::from_verified(f.into(), path, dev, ino))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Need {
+    /// An ordinary file with one name.
+    File,
+    /// A folder that will be read-only.
+    Folder,
+    /// A folder that stays writable, because only something in it is protected.
+    Parent,
+}
+
+const REPLACE: &str = "Look at it from outside the yard, then delete it or put an ordinary file or \
+     folder of your own in its place. If it is missing, the next start makes an empty one.";
+const CLEANED: &str = "Sandyard must look into this file before each start, because an earlier run can \
+     leave settings in it. Look at it from outside the yard, then repair it or delete it. Without it, \
+     the agent asks its first questions again.";
+const RIGHTS: &str = "Give yourself the rights back with chmod u+rwX.";
+
+/// The copy or the home of a yard. The agent may have prepared anything in it during the last
+/// run, so nothing is opened through a link, and each folder on the way is looked at by itself.
+struct Tree<'a> {
+    dir: File,
+    host: &'a Path,
+}
+
+impl<'a> Tree<'a> {
+    fn new(dir: &'a CheckedDir) -> SandyardResult<Self> {
+        let fd = dir.as_fd().try_clone_to_owned().map_err(error)?;
+        Ok(Self {
+            dir: fd.into(),
+            host: dir.path(),
+        })
+    }
+
+    fn stop(&self, path: &Path, reason: &str, hint: &str) -> Refusal {
+        refuse(format!("{:?} {reason}", self.host.join(path))).with_hint(hint)
+    }
+
+    /// Opens what is at `path`, if anything, and refuses everything but the thing we need.
+    fn open(&self, path: &Path, need: Need) -> SandyardResult<Option<File>> {
+        let f = match child(&self.dir, path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(match e.raw_os_error() {
+                    Some(libc::ELOOP) => self.stop(path, "is a link", REPLACE),
+                    Some(libc::EACCES) => self.stop(path, "cannot be opened", RIGHTS),
+                    Some(libc::ENOSYS) => error(e),
+                    _ => self.stop(path, &e.to_string(), REPLACE),
+                });
+            }
+        };
+        let m = f.metadata().map_err(error)?;
+        owned(&m).map_err(|e| self.stop(path, &format!("has an {}", e.message), REPLACE))?;
+        let rights = match need {
+            Need::File if !m.is_file() => {
+                return Err(self.stop(path, "is not an ordinary file", REPLACE));
+            }
+            Need::File if m.nlink() != 1 => {
+                let reason = "has a second name (a hard link), through which it could be changed";
+                return Err(self.stop(path, reason, REPLACE));
+            }
+            Need::Folder | Need::Parent if !m.is_dir() => {
+                return Err(self.stop(path, "is not a folder", REPLACE));
+            }
+            Need::File => 0o400,
+            Need::Folder => 0o500,
+            Need::Parent => 0o700,
+        };
+        if m.mode() & rights != rights {
+            return Err(self.stop(path, "has lost the rights of its owner", RIGHTS));
+        }
+        Ok(Some(f))
+    }
+
+    /// Opens `path`, after it has made whatever was missing.
+    fn take(&self, path: &Path, need: Need) -> SandyardResult<File> {
+        let mut dir = self.dir.try_clone().map_err(error)?;
+        for parent in parents(path) {
+            dir = self.entry(&dir, parent, Need::Parent)?;
+        }
+        self.entry(&dir, path, need)
+    }
+
+    fn entry(&self, dir: &File, path: &Path, need: Need) -> SandyardResult<File> {
+        if let Some(f) = self.open(path, need)? {
+            return Ok(f);
+        }
+        let name = Path::new(path.file_name().unwrap_or_default());
+        let made = if need == Need::File {
+            let mut new = File::options();
+            new.write(true).create_new(true).mode(0o600);
+            new.open(pinned(dir).join(name)).map(drop)
+        } else {
+            mkdir(dir, name)
+        };
+        made.map_err(|e| self.stop(path, &format!("cannot be made: {e}"), RIGHTS))?;
+        self.open(path, need)?
+            .ok_or_else(|| self.stop(path, "has vanished", REPLACE))
+    }
+
+    /// Use the checked, single-link file itself, both for a new placeholder
+    /// and for an older yard. Never reopen a name supplied by the yard.
+    fn restore_setting(&self, path: &Path, f: &File, expected: &[u8]) -> SandyardResult<()> {
+        let failed = |e: io::Error| self.stop(path, &e.to_string(), RIGHTS);
+        let mut current = Vec::new();
+        File::open(pinned(f))
+            .and_then(|file| {
+                file.take(expected.len() as u64 + 1)
+                    .read_to_end(&mut current)
+            })
+            .map_err(failed)?;
+        if current != expected {
+            File::options()
+                .write(true)
+                .truncate(true)
+                .open(pinned(f))
+                .and_then(|mut file| file.write_all(expected))
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the settings of an earlier run out of a file that the agent needs and may write.
+    /// Its other content stays as it is, letter for letter. A new file takes the place of the old
+    /// one in one step, so that a sudden end leaves one of them whole.
+    fn clean_setting(
+        &self,
+        path: &Path,
+        clean: fn(&str) -> serde_json::Result<String>,
+    ) -> SandyardResult<()> {
+        let advise = |e: Refusal| match e.hint.as_deref() {
+            Some(REPLACE) => e.with_hint(CLEANED),
+            _ => e,
+        };
+        let Some(f) = self.open(path, Need::File).map_err(advise)? else {
+            return Ok(());
+        };
+        let failed = |e: io::Error| self.stop(path, &format!("cannot be cleaned: {e}"), RIGHTS);
+        let mut old = Vec::new();
+        File::open(pinned(&f))
+            .and_then(|f| f.take(MAX_CLEANED_BYTES + 1).read_to_end(&mut old))
+            .map_err(failed)?;
+        if old.len() as u64 > MAX_CLEANED_BYTES {
+            return Err(self.stop(path, "is larger than 16 MiB", CLEANED));
+        }
+        let no_json = |e: &dyn Display| self.stop(path, &format!("is no valid JSON: {e}"), CLEANED);
+        let old = str::from_utf8(&old).map_err(|e| no_json(&e))?;
+        let new = clean(old).map_err(|e| no_json(&e))?;
+        if new == old {
+            return Ok(());
+        }
+
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let dir = child(&self.dir, &Path::new(".").join(parent)).map_err(failed)?;
+        // A run or a start that ended suddenly can have left anything at this name.
+        let name = path.file_name().unwrap_or_default();
+        let mut unfinished = name.to_owned();
+        unfinished.push(".sandyard-new");
+        let unfinished = Path::new(&unfinished);
+        let temp = pinned(&dir).join(unfinished);
+        if temp.symlink_metadata().is_ok() {
+            remove_child(&dir, unfinished)?;
+        }
+        let replace = || {
+            let mut f = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            // The umask can take rights away, and then the next start would refuse the file.
+            f.set_permissions(Permissions::from_mode(0o600))?;
+            f.write_all(new.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&temp, pinned(&dir).join(name))?;
+            File::open(pinned(&dir))?.sync_all()
+        };
+        replace().map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            failed(e)
+        })
+    }
+
+    fn fill_commondir(&self, f: &File) -> SandyardResult<()> {
+        let path = Path::new(COMMONDIR);
+        let failed = |e: io::Error| self.stop(path, &e.to_string(), RIGHTS);
+        let mut text = Vec::new();
+        File::open(pinned(f))
+            .and_then(|f| f.take(8).read_to_end(&mut text))
+            .map_err(failed)?;
+        if text.is_empty() {
+            let mut f = File::options()
+                .write(true)
+                .open(pinned(f))
+                .map_err(failed)?;
+            return f.write_all(SAME_FOLDER).map_err(failed);
+        }
+        if text != SAME_FOLDER {
+            let reason = "leads Git to the hooks and settings of another folder";
+            return Err(self.stop(path, reason, REPLACE));
+        }
+        Ok(())
+    }
+
+    /// A read-only folder protects the names in it, but not a file with a second name elsewhere
+    /// or the far end of a link. A link to another protected path is fine: projects use them to
+    /// share one folder between several agents.
+    fn check_contents(
+        &self,
+        top: &Path,
+        protected: &[ProtectedPath],
+        root: ProtectedRoot,
+    ) -> SandyardResult<()> {
+        let mut todo = vec![top.to_owned()];
+        let mut seen = 0;
+        while let Some(path) = todo.pop() {
+            let Some(dir) = self.open(&path, Need::Folder)? else {
+                continue;
+            };
+            for entry in fs::read_dir(pinned(&dir)).map_err(error)? {
+                let entry = entry.map_err(error)?;
+                seen += 1;
+                if seen > MAX_ENTRIES {
+                    let reason = format!("holds more than {MAX_ENTRIES} files and folders");
+                    return Err(self.stop(top, &reason, REPLACE));
+                }
+                let path = path.join(entry.file_name());
+                let kind = entry.file_type().map_err(error)?;
+                if kind.is_symlink() {
+                    let target = fs::read_link(entry.path()).map_err(error)?;
+                    let end = end_of_link(&path, &target);
+                    if !end.is_some_and(|end| {
+                        protected.iter().any(|p| {
+                            p.root == root
+                                && end.starts_with(&p.relative_path)
+                                && !setting(p).is_some_and(Setting::stays_writable)
+                        })
+                    }) {
+                        let reason = "is a link to a place that is not protected";
+                        return Err(self.stop(&path, reason, REPLACE));
+                    }
+                } else if kind.is_dir() {
+                    todo.push(path);
+                } else {
+                    self.open(&path, Need::File)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where a link leads, as far as its text alone can say. After a name, `..` could start from
+/// the far end of another link, so it is allowed only in front.
+fn end_of_link(link: &Path, target: &Path) -> Option<PathBuf> {
+    let mut end = link.parent()?.to_owned();
+    let mut down = false;
+    for part in target.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir if !down && end.pop() => (),
+            Component::Normal(name) => {
+                down = true;
+                end.push(name);
+            }
+            _ => return None,
+        }
+    }
+    Some(end)
+}
+
+/// Consumes verified [`WallInputs`] and builds a [`MountPlan`] that keeps every open handle
+/// alive until the wall helper / `bwrap` has inherited those exact descriptors and started.
+///
+/// Writable mounts come first, protected read-only mounts come last, and `--size` precedes
+/// each `--tmpfs` directly (compatible with bubblewrap 0.9+).
+///
+/// The kernel keyrings of the owner belong to no mount and no namespace: the wall helper forbids
+/// `keyctl`, `add_key` and `request_key` before it becomes bubblewrap. Their names are in two files
+/// of `/proc`, which are covered here.
+pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
+    let size = inputs.tmpfs_size_bytes.to_string();
+    let state_size = NONO_STATE_BYTES.to_string();
+    let args = |list: &[&str]| MountStep::Args(list.iter().map(Into::into).collect());
+
+    let mut system = vec!["--die-with-parent"];
+    system.extend(["--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
+    system.extend(["--hostname", "yard", "--chdir", INSIDE_COPY_DIR]);
+    system.push("--clearenv");
+    for (name, value) in &inputs.env {
+        system.extend(["--setenv", name, value]);
+    }
+    system.extend(["--proc", "/proc"]);
+    for list in ["/proc/keys", "/proc/key-users"] {
+        system.extend(["--ro-bind", "/dev/null", list]);
+    }
+    // Bubblewrap gives `/dev` and its `shm` no size, so one is closed and the other replaced.
+    system.extend(["--dev", "/dev"]);
+    system.extend(["--size", &size, "--tmpfs", "/dev/shm"]);
+    system.extend(["--remount-ro", "/dev", "--ro-bind", "/usr", "/usr"]);
+    for place in TEMPORARY {
+        system.extend(["--size", &size, "--tmpfs", place]);
+    }
+    for file in ETC {
+        system.extend(["--ro-bind-try", file, file]);
+    }
+    let mut run = vec!["--remount-ro", "/etc", "--dir", INSIDE_NONO_HOME];
+    run.extend(["--size", &state_size, "--tmpfs", INSIDE_NONO_STATE]);
+    let (hosts, mut writer) = io::pipe().map_err(error)?;
+    writer.write_all(HOSTS).map_err(error)?;
+
+    let (home, copy) = (inputs.yard_home, inputs.copy_dir);
+    let tools = tool_mounts(inputs.tool_dirs, &inputs.paths)?;
+    let mut mounts = inputs.run_files;
+    for m in &mounts {
+        if !m.target.starts_with("/run") || m.access != MountAccess::ReadOnly {
+            let reason = format!("{:?} must be read-only and below /run", m.target);
+            return Err(refuse(reason));
+        }
+    }
+    for (dir, place) in [(home, INSIDE_YARD_HOME), (copy, INSIDE_COPY_DIR)] {
+        mounts.push(VerifiedMount {
+            access: MountAccess::ReadWrite,
+            ..read_only(CheckedHandle::Dir(dir), place)
+        });
+    }
+    check_protected(&inputs.protected_mounts, inputs.protected)?;
+    mounts.extend(inputs.protected_mounts);
+    check_order(tools.iter().chain(&mounts))?;
+
+    let mut steps = vec![
+        MountStep::Bind(read_only(CheckedHandle::Dir(inputs.root), "/")),
+        args(&system),
+        MountStep::File {
+            content: hosts.into(),
+            target: "/etc/hosts".into(),
+        },
+        MountStep::Bind(read_only(
+            CheckedHandle::File(inputs.ca_bundle),
+            INSIDE_CA_BUNDLE,
+        )),
+        args(&run),
+    ];
+    steps.extend(tools.into_iter().map(MountStep::Bind));
+    // Closed, so that no second worktree can be made there, which would be lost at the end.
+    steps.push(args(&["--dir", INSIDE_COPY_DIR, "--remount-ro", "/work"]));
+    steps.extend(mounts.into_iter().map(MountStep::Bind));
+    Ok(MountPlan::new(steps, inputs.inner_command))
+}
+
+fn read_only(source: CheckedHandle, target: impl Into<PathBuf>) -> VerifiedMount {
+    VerifiedMount {
+        source,
+        target: target.into(),
+        access: MountAccess::ReadOnly,
+    }
+}
+
+/// Refuses a tool folder that has no place in a yard, or touches Sandyard's own folders.
+pub(crate) fn check_tool_place(dir: &Path, paths: &SandyardPaths) -> SandyardResult<()> {
+    let stop = |reason: &str, hint: &str| {
+        Err(refuse(format!("The tool folder {dir:?} {reason}")).with_hint(hint))
+    };
+    if !TOOL_PLACES
+        .iter()
+        .any(|p| dir.starts_with(p) && dir != Path::new(p))
+    {
+        return stop(
+            "cannot appear in a yard",
+            "Use a folder below /home, /root, /var or /work. A yard has no other place for it.",
+        );
+    }
+    let mut own = Vec::new();
+    let parents = [&paths.yards_dir, &paths.logs_dir, &paths.config_file];
+    let parents = parents.into_iter().filter_map(|p| p.parent());
+    for dir in parents.chain([paths.reviews_dir.as_path(), &paths.runtime_dir]) {
+        own.push(dir.to_owned());
+        own.extend(fs::canonicalize(dir));
+    }
+    if check_no_protected_overlap(&[dir.to_owned()], &own).is_err() {
+        return stop(
+            "touches the yard or Sandyard's own folders",
+            "Choose a folder that neither contains them nor lies in them.",
+        );
+    }
+    Ok(())
+}
+
+/// The tool folders of the owner, read-only and under their own path.
+fn tool_mounts(dirs: Vec<CheckedDir>, paths: &SandyardPaths) -> SandyardResult<Vec<VerifiedMount>> {
+    let mut mounts: Vec<VerifiedMount> = Vec::new();
+    for dir in dirs {
+        let path = fs::read_link(dir.fd_path()).map_err(error)?;
+        let stop = |reason: &str, hint: &str| {
+            let reason = format!("The tool folder {:?} {reason}", dir.path());
+            Err(refuse(reason).with_hint(hint))
+        };
+        if path != dir.path() {
+            return stop("has been moved", "Start again.");
+        }
+        check_tool_place(&path, paths)?;
+        if mounts.iter().any(|m| m.target.starts_with(&path)) {
+            return stop(
+                "is listed twice, or after a folder that lies in it",
+                "List each tool folder once, and an outer folder before the ones in it.",
+            );
+        }
+        mounts.push(read_only(CheckedHandle::Dir(dir), path));
+    }
+    Ok(mounts)
+}
+
+fn overlap(reason: String) -> Refusal {
+    Refusal::new(RefusalKind::ProtectedPathOverlap, reason)
+        .with_hint("Choose another place for that folder.")
+}
+
+/// Refuses a list that leaves out a protected path or the folders above one.
+fn check_protected(mounts: &[VerifiedMount], more: Vec<ProtectedPath>) -> SandyardResult<()> {
+    let has = |path: &Path, access| {
+        mounts
+            .iter()
+            .any(|m| m.target == path && (m.access == access || m.access == MountAccess::ReadOnly))
+    };
+    for p in protected_paths_for_run(None)?.into_iter().chain(more) {
+        let path = inside(p.root).join(&p.relative_path);
+        // Such a file lives in its writable parent without a file mount.
+        if setting(&p).is_some_and(Setting::stays_writable) {
+            continue;
+        }
+        if !has(&path, MountAccess::ReadOnly) {
+            return Err(overlap(format!("{path:?} is not protected")));
+        }
+    }
+    for m in mounts {
+        let roots = [INSIDE_COPY_DIR, INSIDE_YARD_HOME].map(Path::new);
+        let Some((root, path)) = roots
+            .iter()
+            .find_map(|r| Some((r, m.target.strip_prefix(r).ok()?)))
+        else {
+            return Err(overlap(format!("{:?} is not in the yard", m.target)));
+        };
+        for parent in parents(path) {
+            if !has(&root.join(parent), MountAccess::ReadWrite) {
+                let reason = format!("{parent:?} above {:?} could be renamed", m.target);
+                return Err(overlap(reason));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a mount that would cover an earlier one, or open a place in a read-only one.
+fn check_order<'a>(mounts: impl Iterator<Item = &'a VerifiedMount>) -> SandyardResult<()> {
+    let fixed = ["/dev", "/etc", "/proc", "/usr", INSIDE_NONO_HOME];
+    let fixed = fixed.into_iter().chain([INSIDE_NONO_STATE]);
+    let mut earlier: Vec<_> = fixed
+        .map(|p| (Path::new(p), MountAccess::ReadOnly))
+        .chain(TEMPORARY.map(|p| (Path::new(p), MountAccess::ReadWrite)))
+        .collect();
+    for m in mounts {
+        if m.target.components().any(|c| c == Component::ParentDir) {
+            return Err(overlap(format!("{:?} is not a plain path", m.target)));
+        }
+        for (path, access) in &earlier {
+            let opens = *access == MountAccess::ReadOnly && m.access == MountAccess::ReadWrite;
+            if path.starts_with(&m.target) || (opens && m.target.starts_with(path)) {
+                let reason = format!("a mount at {:?} would undo the one at {path:?}", m.target);
+                return Err(overlap(reason));
+            }
+        }
+        earlier.push((&m.target, m.access));
+    }
+    Ok(())
+}
+
+/// Opens the folder that becomes the root of every yard. It holds only the links into `/usr`
+/// and empty folders to mount on, and nobody but root and the owner can change it.
+pub fn open_root_dir(path: &Path) -> SandyardResult<CheckedDir> {
+    let open = || {
+        let dir = anchor(&trusted(path)?)?;
+        let mut found = 0;
+        for entry in fs::read_dir(pinned(&dir)).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let name = entry.file_name();
+            let same = |n: &&str| name == **n;
+            let expected = if ROOT_PLACES.iter().any(same) {
+                let place = child(&dir, Path::new(&name)).map_err(error)?;
+                only_ours(&place.metadata().map_err(error)?, None)
+                    && fs::read_dir(pinned(&place))
+                        .map_err(error)?
+                        .next()
+                        .is_none()
+            } else {
+                ROOT_LINKS.iter().any(same)
+                    && fs::read_link(entry.path()).map_err(error)? == Path::new("usr").join(&name)
+            };
+            if !expected {
+                return Err(refuse(format!("unexpected {name:?} in the empty root")));
+            }
+            found += 1;
+        }
+        if found != ROOT_PLACES.len() + ROOT_LINKS.len() {
+            return Err(refuse("the empty root is not complete"));
+        }
+        let m = dir.metadata().map_err(error)?;
+        let (dev, ino) = (m.dev(), m.ino());
+        Ok(CheckedDir::from_verified(dir.into(), path.into(), dev, ino))
+    };
+    open().map_err(at(path))
+}
+
+/// Detects and safely opens the host's system CA bundle file (Arch or Ubuntu).
+pub fn detect_ca_bundle() -> SandyardResult<CheckedFile> {
+    // On Arch the first one is a link to the second.
+    const PLACES: [&str; 2] = [
+        INSIDE_CA_BUNDLE,
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    ];
+    let Some(place) = PLACES.iter().map(Path::new).find(|p| p.exists()) else {
+        return Err(
+            refuse("No certificates found in /etc/ssl or /etc/ca-certificates")
+                .with_hint("Install the package ca-certificates."),
+        );
+    };
+    let open = || {
+        // Also checks that only root or the owner can write to it.
+        let path = trusted(place)?;
+        let f = child(
+            &anchor(Path::new("/"))?,
+            path.strip_prefix("/").map_err(refuse)?,
+        )
+        .map_err(error)?;
+        let m = f.metadata().map_err(error)?;
+        if !m.is_file() || m.len() == 0 {
+            return Err(refuse("expected a file with certificates"));
+        }
+        let (dev, ino, links, size) = (m.dev(), m.ino(), m.nlink(), m.len());
+        let f = f.into();
+        Ok(CheckedFile::from_verified(f, path, dev, ino, links, size))
+    };
+    open().map_err(at(place))
+}
+
+/// Protection probe checking kernel Landlock/seccomp/syscall support for the outer wall, and that
+/// bubblewrap can take an open folder. Whether a yard starts at all is for `doorway::probe`.
+pub fn probe() -> ProbeReport {
+    let help = Command::new(BWRAP).arg("--help").env_clear().output();
+    let help = help.map(|out| out.stdout);
+    let status = match check_kernel().and_then(|()| check_bwrap(help)) {
+        Ok(()) => ProbeStatus::Pass {
+            detail: "Landlock, seccomp, open folders for bubblewrap".to_owned(),
+        },
+        Err(e) => ProbeStatus::Fail {
+            reason: e.message,
+            hint: e.hint,
+        },
+    };
+    ProbeReport {
+        kind: ProbeKind::Kernel,
+        status,
+    }
+}
+
+fn missing(what: &str, hint: &str) -> Refusal {
+    Refusal::new(RefusalKind::MissingProtection, what).with_hint(hint)
+}
+
+fn check_kernel() -> SandyardResult<()> {
+    const HINT: &str = "Use Linux 6.8 or newer with this part enabled.";
+    let action = libc::SECCOMP_RET_USER_NOTIF;
+    let none = std::ptr::null::<libc::c_void>();
+    // SAFETY: takes no structure and returns the version of Landlock.
+    let landlock = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, none, 0usize, 1u32) };
+    // SAFETY: only reads the live number `action`.
+    let seccomp = unsafe {
+        let ask = libc::SECCOMP_GET_ACTION_AVAIL;
+        libc::syscall(libc::SYS_seccomp, ask, 0u32, &raw const action)
+    };
+    // SAFETY: plain numbers. No open file has the highest possible one, so nothing is closed.
+    let close = unsafe { libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0u32) };
+    // SAFETY: plain numbers. The new handle is closed at once and used nowhere else.
+    let pidfd = unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0u32);
+        libc::close(fd as i32)
+    };
+    let found = [
+        // Linux 6.8 has version 4 of Landlock.
+        ("Landlock", landlock >= 4),
+        ("seccomp", seccomp == 0),
+        ("close_range", close == 0),
+        ("pidfd_open", pidfd == 0),
+    ];
+    if let Some((name, _)) = found.iter().find(|(_, ok)| !ok) {
+        return Err(missing(&format!("The kernel has no usable {name}"), HINT));
+    }
+    anchor(Path::new("/")).map(drop)
+}
+
+/// Looks at the help text of bubblewrap. It does not start the program itself, so that its test
+/// starts none either: a new process holds the locks of the other tests for a moment.
+fn check_bwrap(help: io::Result<Vec<u8>>) -> SandyardResult<()> {
+    let help =
+        help.map_err(|e| missing(&format!("Cannot start {BWRAP}: {e}"), "Install bubblewrap."))?;
+    let text = String::from_utf8_lossy(&help);
+    if ["--bind-fd FD", "--ro-bind-fd FD"]
+        .iter()
+        .all(|o| text.contains(o))
+    {
+        return Ok(());
+    }
+    Err(missing(
+        "This bubblewrap cannot take an open folder (--bind-fd)",
+        "Update the package bubblewrap. Ubuntu 24.04 needs 0.9.0-1ubuntu0.1 or newer.",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_names_what_is_missing() {
+        check_kernel().unwrap();
+        // Says nothing about open folders, like the older package of Ubuntu.
+        let old = check_bwrap(Ok(b"    --bind SRC DEST\n".into())).unwrap_err();
+        assert_eq!(old.kind, RefusalKind::MissingProtection);
+        assert!(old.message.contains("--bind-fd"));
+        assert!(old.hint.unwrap().starts_with("Update the package"));
+        let none = check_bwrap(Err(ErrorKind::NotFound.into())).unwrap_err();
+        assert!(none.message.starts_with("Cannot start"));
+    }
+
+    #[test]
+    fn only_the_text_of_a_link_decides_where_it_leads() {
+        for (link, target, end) in [
+            (
+                ".claude/skills/a",
+                "../../.agents/skills/a",
+                Some(".agents/skills/a"),
+            ),
+            (".claude/a", "./b", Some(".claude/b")),
+            (".claude/a", "../b", Some("b")),
+            (".claude/a", "../../b", None),
+            (".claude/a", "/b", None),
+            // `x` could be a link itself, and `..` then starts from its far end.
+            (".claude/a", "x/../b", None),
+        ] {
+            let found = end_of_link(Path::new(link), Path::new(target));
+            assert_eq!(found.as_deref(), end.map(Path::new), "{link} -> {target}");
+        }
+    }
+}
