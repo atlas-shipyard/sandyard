@@ -45,4 +45,4 @@ sandyard land
 - [Limits of a yard](docs/limits.md)
 - [When Sandyard refuses](docs/refusals.md)
 - [Design](docs/design.md) and [Threat model](docs/threat-model.md)
-- [Security](SECURITY.md) and [License](LICENSE) (Apache-2.0)
+- [Changelog](CHANGELOG.md), [Security](SECURITY.md), and [License](LICENSE) (Apache-2.0)

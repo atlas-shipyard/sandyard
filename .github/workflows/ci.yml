@@ -156,6 +156,12 @@ jobs:
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           python3 tests/release/run.py --list
 
+      - name: Test the release script
+        run: |
+          [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
+          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py tests/release/run.py tests/release/test_release.py
+          python3 -B tests/release/test_release.py -v
+
       # `sandyard setup` installs and removes our rule. It needs a machine where no step has loaded a
       # rule yet and no yard runs, so it comes first. It leaves nothing installed.
       - name: Ubuntu setup and removal

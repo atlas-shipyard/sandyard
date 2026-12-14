@@ -13,11 +13,30 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = Path(__file__).resolve().with_name("requirements.tsv")
+DEFAULT_RESULTS = ROOT / "target" / "release-results.json"
 PASSED_RE = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored;")
+
+
+def detect_system(os_release: Path = Path("/etc/os-release")) -> tuple[str, str, str, str, str]:
+    """Return (pretty_name, os_id, os_version_id, kernel, arch) with no host or user names."""
+    fields: dict[str, str] = {}
+    if os_release.is_file():
+        for raw in os_release.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip().strip('"').strip("'")
+    os_id = fields.get("ID", "unknown")
+    version_id = fields.get("VERSION_ID", "")
+    pretty = fields.get("PRETTY_NAME") or (f"{os_id} {version_id}".strip() or "unknown")
+    uname = os.uname()
+    return pretty, os_id, version_id, uname.release, uname.machine
 
 
 def sha256(path: Path) -> str:
@@ -141,12 +160,13 @@ def find_nono() -> Path:
     raise RuntimeError("nono 0.83.0 binary not found")
 
 
-def install_from_archive() -> tuple[Path, Path, Path]:
-    archive_dir = ROOT / "target" / "release-archive"
-    if archive_dir.exists():
-        shutil.rmtree(archive_dir)
-    proc = run(["sh", "packaging/archive.sh", str(archive_dir)], capture=True)
-    archive = Path(proc.stdout.strip().splitlines()[-1])
+def install_from_archive(archive: Path | None = None) -> tuple[Path, Path, Path]:
+    if archive is None:
+        archive_dir = ROOT / "target" / "release-archive"
+        if archive_dir.exists():
+            shutil.rmtree(archive_dir)
+        proc = run(["sh", "packaging/archive.sh", str(archive_dir)], capture=True)
+        archive = Path(proc.stdout.strip().splitlines()[-1])
     run(["sh", "packaging/install.sh", str(archive)])
     current = Path.home() / ".local" / "lib" / "sandyard" / "current"
     sandyard = current / "sandyard"
@@ -304,6 +324,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Check every v0.1 requirement against installed Sandyard.")
     ap.add_argument("--list", action="store_true", help="Check that every named test exists and exit.")
     ap.add_argument("--table", type=Path, default=TABLE, help="Path to requirements table.")
+    ap.add_argument("--archive", type=Path, default=None,
+                    help="Install and test an existing archive instead of building one.")
+    ap.add_argument("--out", type=Path, default=DEFAULT_RESULTS,
+                    help="Path to write machine-readable JSON results.")
     ap.add_argument("--this-computer-may-be-changed", action="store_true",
                     help="Allow running on a non-CI machine (runs sandyard setup).")
     args = ap.parse_args()
@@ -326,12 +350,30 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
+    args.out.unlink(missing_ok=True)
     (ROOT / "target" / "tmp").mkdir(parents=True, exist_ok=True)
-    sandyard, wall, nono = install_from_archive()
+    sandyard, wall, nono = install_from_archive(args.archive)
     sum_s, sum_w = place_and_verify(sandyard, wall, debug_dir)
     shutil.copy2(nono, debug_dir / "nono")
 
     results: list[tuple[str, str, str, float]] = []
+    structured: dict[str, dict[str, object]] = {}
+
+    def record(req: str, tests_str: str, status: str, result_code: str, detail: str, secs: float) -> None:
+        results.append((req, tests_str, status, secs))
+        test_names = (
+            []
+            if tests_str.startswith("needs a person:") or not tests_str
+            else [t.strip() for t in tests_str.split(",") if t.strip()]
+        )
+        structured[req] = {
+            "requirement": req,
+            "result": result_code,
+            "tests": test_names,
+            "detail": detail,
+            "seconds": round(secs, 2),
+        }
+
     # Run before_setup requirements before `sandyard setup` installs the rule.
     for req, tests_str, tags in rows:
         if "before_setup" not in tags:
@@ -343,7 +385,9 @@ def main() -> int:
             ok, msg = run_one_test(bins[crate], name, ign, tags, debug_dir, sum_s, sum_w)
             if not ok:
                 break
-        results.append((req, tests_str, "passed" if ok else f"FAILED ({msg})", time.monotonic() - t0))
+        elapsed = time.monotonic() - t0
+        result_code = "passed" if ok else ("skipped" if msg == "SKIPPED" else "failed")
+        record(req, tests_str, "passed" if ok else f"FAILED ({msg})", result_code, msg, elapsed)
         if not ok:
             run(["sudo", "rm", "-rf", "/usr/lib/sandyard", "/etc/apparmor.d/sandyard"], check=False)
 
@@ -364,10 +408,10 @@ def main() -> int:
             if "before_setup" in tags:
                 continue
             if tests_str.startswith("needs a person:"):
-                results.append((req, tests_str, tests_str, 0.0))
+                record(req, tests_str, tests_str, "needs_person", tests_str, 0.0)
                 continue
             if not tests_str:
-                results.append((req, "-", "FAILED (no test)", 0.0))
+                record(req, "-", "FAILED (no test)", "failed", "no test", 0.0)
                 continue
             t0 = time.monotonic()
             ok, msg = True, "passed"
@@ -378,11 +422,28 @@ def main() -> int:
                     break
             elapsed = time.monotonic() - t0
             status = "passed" if ok else f"FAILED ({msg})"
+            result_code = "passed" if ok else ("skipped" if msg == "SKIPPED" else "failed")
             print(f"  [{status}] {req} ({elapsed:.1f}s)", flush=True)
-            results.append((req, tests_str, status, elapsed))
+            record(req, tests_str, status, result_code, msg, elapsed)
     finally:
         stop_outside_net()
         run(["sudo", "systemctl", "stop", session], check=False)
+
+    pretty, os_id, os_version_id, kernel, arch = detect_system()
+    payload = {
+        "format_version": 1,
+        "system": pretty,
+        "os_id": os_id,
+        "os_version_id": os_version_id,
+        "kernel": kernel,
+        "arch": arch,
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sandyard_sha256": sum_s,
+        "sandyard_wall_sha256": sum_w,
+        "results": [structured[req] for req, _tests, _tags in rows if req in structured],
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     print(f"\n{'Requirement':<60} | {'Tests':<45} | {'Result':<22} | {'Time':>6}")
     print("-" * 142)
@@ -398,6 +459,7 @@ def main() -> int:
         print(f"{req[:60]:<60} | {t_col[:45]:<45} | {status[:22]:<22} | {secs:5.1f}s")
     print("-" * 142)
     print(f"Summary: {passed} passed, {failed} failed, {manual} needs a person")
+    print(f"Results written to {args.out}")
     return 0 if failed == 0 else 1
 
 
