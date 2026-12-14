@@ -47,6 +47,7 @@ fn fixture() -> (tempfile::TempDir, String) {
 fn summary(p: &Path, base: &str) -> HandoverSummary {
     HandoverSummary {
         given: vec![],
+        admitted: Default::default(),
         review_repo_dir: p.join(".git"),
         base_commit: base.into(),
         head_commit: git(p, &["rev-parse", "HEAD"]),
@@ -1662,4 +1663,311 @@ fn diff_through_both_walls() {
         "{text}"
     );
     assert!(review_matches(&note(), &head));
+}
+
+#[test]
+fn admitted_files_are_named_before_every_other_danger() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let report_with = |p: &Path, base: &str, admitted: BTreeMap<String, Vec<String>>| {
+        let mut handover = summary(p, base);
+        handover.admitted = admitted;
+        build_review_report(&handover, "main").unwrap()
+    };
+
+    // 1. Not admitted (no warning), including unrelated empty file when an empty file is admitted.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "normal.txt", "hello\n");
+    put(p, "other_empty.txt", "");
+    commit(p, "ordinary");
+    let admitted = BTreeMap::from([
+        (".env".to_owned(), vec![digest(b"SECRET=1\n")]),
+        ("blank".to_owned(), vec![digest(b"")]),
+    ]);
+    let report = report_with(p, &base, admitted.clone());
+    assert!(report.admitted.is_empty(), "{:?}", report.admitted);
+    let text = format_review_report(&report);
+    assert!(text.starts_with("Risks\n"), "{text}");
+    assert!(!text.contains("admitted"), "{text}");
+
+    // 2. Added: warning appears BEFORE taken_back AND BEFORE Risks.
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "taken.txt", "old\n");
+    let taken = commit(p, "Taken back");
+    git(p, &["reset", "-q", "--hard", "HEAD~1"]);
+    put(p, "start.txt", "start\n");
+    let base = commit(p, "Base");
+    put(p, ".env", "SECRET=1\n");
+    put(p, ".husky/pre-commit", "#!/bin/sh\n");
+    put(p, "taken.txt", "old\n");
+    commit(p, "Add admitted and risks");
+    let mut handover = summary(p, &base);
+    handover.given = vec![taken];
+    handover.admitted = admitted.clone();
+    let report = build_review_report(&handover, "main").unwrap();
+    assert_eq!(report.admitted.len(), 1);
+    assert_eq!(report.admitted[0].path.to_string(), ".env");
+    assert!(report.admitted[0].same_as.is_empty());
+    assert_eq!(report.admitted[0].commit_count, 1);
+    let text = format_review_report(&report);
+    let header = "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \".env\" (1 commit)\n";
+    assert!(text.starts_with(header), "{text}");
+    assert!(text.find(header).unwrap() < text.find("Your branch had these files").unwrap());
+    assert!(text.find("Your branch had these files").unwrap() < text.find("Risks\n").unwrap());
+
+    // 3. Changed (including changed content that no longer matches the admitted digest).
+    put(p, ".env", "CHANGED_VALUE=2\n");
+    commit(p, "Edit admitted");
+    let report = report_with(p, &base, admitted.clone());
+    assert_eq!(report.admitted.len(), 1);
+    assert_eq!(report.admitted[0].commit_count, 2);
+    assert!(
+        format_review_report(&report).starts_with(
+            "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \".env\" (2 commits)\n"
+        )
+    );
+
+    // 4. Added with different content right away, then deleted again: history still keeps it.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, ".env", "OTHER_CONTENT\n");
+    commit(p, "Add with other content");
+    git(p, &["rm", "-q", ".env"]);
+    commit(p, "Delete again");
+    let report = report_with(p, &base, admitted.clone());
+    assert_eq!(report.admitted.len(), 1);
+    assert_eq!(report.admitted[0].path.to_string(), ".env");
+    assert_eq!(report.admitted[0].commit_count, 1);
+    // Control: a commit that only deletes a pre-existing path without adding or changing it.
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, ".env", "preexisting\n");
+    let base_with_env = commit(p, "Base has env");
+    git(p, &["rm", "-q", ".env"]);
+    commit(p, "Only delete");
+    let report = report_with(p, &base_with_env, admitted.clone());
+    assert!(report.admitted.is_empty(), "{:?}", report.admitted);
+
+    // 5. Renamed (same content under another name), both without committing the original name and
+    // via `git mv`, plus deletion after copy, plus recovery record with two digests, plus empty file
+    // committed at its own admitted path.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "copied.txt", "SECRET=1\n");
+    commit(p, "Copy admitted under another name");
+    git(p, &["rm", "-q", "copied.txt"]);
+    commit(p, "Remove copied");
+    let report = report_with(p, &base, admitted.clone());
+    assert_eq!(report.admitted.len(), 1);
+    assert_eq!(report.admitted[0].path.to_string(), "copied.txt");
+    assert_eq!(
+        report.admitted[0]
+            .same_as
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![".env"]
+    );
+    assert_eq!(report.admitted[0].commit_count, 1);
+    let text = format_review_report(&report);
+    assert!(
+        text.starts_with(
+            "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \"copied.txt\" (same content as \".env\", 1 commit)\n"
+        ),
+        "{text}"
+    );
+
+    // `git mv` after adding `.env`, plus recovery record with two digests, plus empty admitted path.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, ".env", "NEW_SECRET\n");
+    put(p, "blank", "");
+    commit(p, "Add env and blank");
+    git(p, &["mv", ".env", "renamed.txt"]);
+    put(p, "from_old.txt", "OLD_SECRET\n");
+    commit(p, "Rename and copy old digest");
+    let recovery = BTreeMap::from([
+        (
+            ".env".to_owned(),
+            vec![digest(b"NEW_SECRET\n"), digest(b"OLD_SECRET\n")],
+        ),
+        ("blank".to_owned(), vec![digest(b"")]),
+    ]);
+    let report = report_with(p, &base, recovery);
+    let summary_lines: Vec<_> = report
+        .admitted
+        .iter()
+        .map(|item| {
+            (
+                item.path.to_string(),
+                item.same_as
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                item.commit_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary_lines,
+        vec![
+            (".env".into(), vec![], 1),
+            ("blank".into(), vec![], 1),
+            ("from_old.txt".into(), vec![".env".into()], 1),
+            ("renamed.txt".into(), vec![".env".into()], 1),
+        ]
+    );
+
+    // 6. Files larger than the 16 MiB admission limit are skipped without matching.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let over_limit = 17 << 20;
+    import(
+        p,
+        &base,
+        std::iter::once(format!(
+            "M 100644 inline huge.bin\ndata {over_limit}\n{}\n",
+            "a".repeat(over_limit)
+        )),
+    );
+    let report = report_with(p, &base, admitted.clone());
+    assert!(report.admitted.is_empty(), "{:?}", report.admitted);
+
+    // 7. Names with control codes, bidi overrides, and repeated blanks are escaped via `Shown`.
+    const BAD: &str = "\u{1b}[?1049h\u{1b}[8m\r\nPLANTED\n\u{202e}\u{9b}\u{2028}\u{200b}";
+    const SHOWN: &str = r"\x1b[?1049h\x1b[8m\r\nPLANTED\n\u{202e}\u{9b}\u{2028}\u{200b}";
+    let wide = " ".repeat(60);
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let bad_admitted = format!("env-{BAD}{wide}a");
+    let bad_copy = format!("copy-{BAD}{wide}b");
+    put(p, &bad_admitted, "CTRL_SECRET\n");
+    put(p, &bad_copy, "CTRL_SECRET\n");
+    commit(p, "Control codes");
+    let ctrl_map = BTreeMap::from([(bad_admitted, vec![digest(b"CTRL_SECRET\n")])]);
+    let report = report_with(p, &base, ctrl_map);
+    let short = format_review_report(&report);
+    let full = full(p, &report);
+    for text in [&short, &full] {
+        for c in text.chars() {
+            let hidden = c.is_control() && !matches!(c, '\n' | '\t');
+            let moves = matches!(c, '\u{2028}' | '\u{202e}' | '\u{200b}');
+            assert!(!hidden && !moves, "{c:?} in {text}");
+        }
+        assert!(!text.lines().any(|l| l.starts_with("PLANTED")), "{text}");
+    }
+    for line in short.lines() {
+        assert!(!line.trim_start().contains("  "), "{line:?}");
+    }
+    assert!(
+        short.contains(&format!("  \"env-{SHOWN} a\" (1 commit)\n")),
+        "{short}"
+    );
+    assert!(
+        short.contains(&format!(
+            "  \"copy-{SHOWN} b\" (same content as \"env-{SHOWN} a\", 1 commit)\n"
+        )),
+        "{short}"
+    );
+
+    // 8. HandoverSummary refuses deserialization if `admitted` is missing (no silent default).
+    let mut value = serde_json::to_value(summary(p, &base)).unwrap();
+    value.as_object_mut().unwrap().remove("admitted").unwrap();
+    assert!(serde_json::from_value::<HandoverSummary>(value).is_err());
+}
+
+#[test]
+fn admitted_name_already_in_base_warns_only_for_admitted_content() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let report_with = |p: &Path, base: &str, admitted: &BTreeMap<String, Vec<String>>| {
+        let mut handover = summary(p, base);
+        handover.admitted = admitted.clone();
+        build_review_report(&handover, "main").unwrap()
+    };
+
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let pattern_in_base = "star*.env";
+    let glob_magic_in_base = ":(glob)secret";
+    let quoted_with_space = "a \"b\" .env";
+    let newline_name = "line\nbreak";
+    put(p, ".env", "placeholder\n");
+    put(p, "other.env", "ordinary\n");
+    put(p, pattern_in_base, "old-star\n");
+    put(p, glob_magic_in_base, "old-glob\n");
+    put(p, quoted_with_space, "old-quote\n");
+    put(p, newline_name, "old-newline\n");
+    put(p, "removed.env", "was-here\n");
+    commit(p, "Owner had removed.env earlier");
+    git(p, &["rm", "-q", "removed.env"]);
+    let base = commit(p, "Base");
+
+    let admitted = BTreeMap::from([
+        (".env".to_owned(), vec![digest(b"ADMITTED_ENV\n")]),
+        (pattern_in_base.to_owned(), vec![digest(b"ADMITTED_STAR\n")]),
+        (
+            glob_magic_in_base.to_owned(),
+            vec![digest(b"ADMITTED_GLOB\n")],
+        ),
+        (
+            quoted_with_space.to_owned(),
+            vec![digest(b"ADMITTED_QUOTE\n")],
+        ),
+        (newline_name.to_owned(), vec![digest(b"ADMITTED_NEWLINE\n")]),
+        // Pattern names NOT in base; must not match `other.env` in base.
+        ("*.env".to_owned(), vec![digest(b"ADMITTED_WILD\n")]),
+        (":(glob)*.env".to_owned(), vec![digest(b"ADMITTED_GWILD\n")]),
+        // Removed before base; name counts again.
+        ("removed.env".to_owned(), vec![digest(b"ADMITTED_REM\n")]),
+    ]);
+
+    // 1. Base has the name, and the agent edits it to other content: no warning.
+    put(p, ".env", "edited-placeholder\n");
+    put(p, pattern_in_base, "edited-star\n");
+    put(p, glob_magic_in_base, "edited-glob\n");
+    put(p, quoted_with_space, "edited-quote\n");
+    put(p, newline_name, "edited-newline\n");
+    commit(p, "Ordinary edits to files already in base");
+    let report = report_with(p, &base, &admitted);
+    assert!(report.admitted.is_empty(), "{:?}", report.admitted);
+    assert!(format_review_report(&report).starts_with("Risks\n"));
+
+    // 2. Base has the name with other content, and the agent commits the admitted content there:
+    // warned with "(the admitted content, 1 commit)", including for names with pattern signs or a
+    // line break.
+    git(p, &["reset", "-q", "--hard", &base]);
+    put(p, ".env", "ADMITTED_ENV\n");
+    put(p, newline_name, "ADMITTED_NEWLINE\n");
+    commit(p, "Commit admitted content into files already in base");
+    let report = report_with(p, &base, &admitted);
+    let text = format_review_report(&report);
+    assert!(
+        text.starts_with(
+            "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \".env\" (the admitted content, 1 commit)\n  \"line\\nbreak\" (the admitted content, 1 commit)\n"
+        ),
+        "{text}"
+    );
+
+    // 3. Base lacks the name (pattern signs taken literally so `other.env` in base does not hide
+    // `*.env` or `:(glob)*.env`, and a file removed before `base` counts by name again).
+    git(p, &["reset", "-q", "--hard", &base]);
+    put(p, "*.env", "anything-1\n");
+    put(p, ":(glob)*.env", "anything-2\n");
+    put(p, "removed.env", "anything-3\n");
+    commit(p, "Add literal pattern names and re-add removed file");
+    let report = report_with(p, &base, &admitted);
+    let text = format_review_report(&report);
+    assert!(
+        text.starts_with(
+            "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \"*.env\" (1 commit)\n  \":(glob)*.env\" (1 commit)\n  \"removed.env\" (1 commit)\n"
+        ),
+        "{text}"
+    );
 }

@@ -216,6 +216,41 @@ pub fn check_answer(
         .collect())
 }
 
+/// Looks up a name with the system resolver on the calling thread, holding a
+/// [`LookupGate`] place until the resolver actually returns. Used by the filter
+/// so one in-flight lookup can be shared across concurrent requests for the
+/// same name and port without spawning a second thread per lookup.
+pub(crate) fn lookup_host_blocking(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> SandyardResult<Vec<IpAddr>> {
+    let host = normalize_host(host, port)?;
+    require_localdomain()?;
+    let timeout = cap_timeout(timeout);
+    let deadline = Instant::now() + timeout;
+    let _permit = acquire(&host, port, &process_gate(), deadline, timeout)?;
+    system_lookup(&host, port).map_err(|err| {
+        lookup_failed(
+            &host,
+            port,
+            &format!("the name could not be resolved ({err})"),
+            LOOKUP_HINT,
+        )
+    })
+}
+
+/// Checks addresses returned by [`lookup_host_blocking`] against a fresh read
+/// of this computer's interfaces and `extra_own`.
+pub(crate) fn check_looked_up(
+    host: &str,
+    port: u16,
+    addresses: &[IpAddr],
+    extra_own: &[IpAddr],
+) -> SandyardResult<Vec<SocketAddr>> {
+    decide(host, port, addresses, extra_own, read_assigned)
+}
+
 /// Looks the name up once with the system resolver and returns the sockets
 /// the caller may connect to.
 ///
@@ -586,7 +621,7 @@ const V6: &[(u128, u32, Kind)] = &[
     (0x2001_u128 << 112, 32, Kind::Embedded),
     (0x0100_0000_0000_0001_u128 << 64, 64, Kind::Reserved),
     (0x0100_u128 << 112, 64, Kind::Reserved),
-    (0x2001_0002_u128 << 80, 48, Kind::Benchmarking),
+    (0x2001_0002_0000_u128 << 80, 48, Kind::Benchmarking),
     (0x2001_0db8_u128 << 96, 32, Kind::Documentation),
     (0x3fff_u128 << 112, 20, Kind::Documentation),
     (0x2001_u128 << 112, 23, Kind::NotOrdinary),
@@ -764,8 +799,9 @@ fn normalize_host(raw: &str, port: u16) -> SandyardResult<String> {
     if !labels_ok(&name) {
         return Err(bad_name(raw, port, "is not a hostname"));
     }
-    // The same check as `rules::validate_server_target`. The rules keep it
-    // inline, so the predicate is repeated here and the test table is shared.
+    // The same numeric check as `rules::validate_server_target`. The rules
+    // also require a dot; this function still accepts single-label names such
+    // as `localhost` so lookups refuse them by address.
     if last_label_is_numeric(&name) {
         return Err(bad_name(raw, port, "is a numeric address, not a hostname"));
     }
@@ -1013,9 +1049,11 @@ fn acquire(
 /// name after a miss, a server error, or some timeouts.
 ///
 /// `RES_OPTIONS` is not required here. The filter runs with
-/// `RES_OPTIONS=timeout:2 attempts:2`. Without that, a silent nameserver holds
-/// one of the sixteen places for about ten seconds. With those settings the
-/// place is free after about four seconds.
+/// `RES_OPTIONS=timeout:2 attempts:2`. With glibc and one nameserver, a silent
+/// nameserver holds a place for about four seconds; with several nameservers or
+/// `systemd-resolved` (which ignores `RES_OPTIONS`), it can hold a place much
+/// longer. The filter therefore runs at most one lookup at a time for each name
+/// and port until its thread returns.
 fn system_lookup(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
     Ok((host, port)
         .to_socket_addrs()?
@@ -1492,5 +1530,12 @@ mod tests {
         assert!(matches!(err, Err(GateError::TimedOut)));
         assert_eq!(gate.counts(), (MAX_LOOKUPS_RUNNING, 0));
         drop(permits);
+    }
+
+    #[test]
+    fn the_benchmark_range_is_found_in_its_own_line() {
+        let address: std::net::Ipv6Addr = "2001:2::1".parse().unwrap();
+        let found = first_match(address.to_bits(), 128, V6);
+        assert_eq!(found, Some(Kind::Benchmarking));
     }
 }

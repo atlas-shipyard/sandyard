@@ -27,7 +27,7 @@ fn the_one_form_of_a_request_is_accepted() {
         ("shop.example:443", "shop.example:443"),
         ("Shop.EXAMPLE.:2222", "shop.example:2222"),
         ("xn--bcher-kva.example:65535", "xn--bcher-kva.example:65535"),
-        ("localhost:1", "localhost:1"),
+        ("a.example:1", "a.example:1"),
         // The list refuses this port, so that the log can show the name.
         ("shop.example:80", "shop.example:80"),
     ] {
@@ -125,6 +125,8 @@ fn a_name_that_is_no_name_or_means_an_address_is_refused() {
         "-a.example",
         "a-.example",
         ".",
+        "dev",
+        "localhost",
         &long,
     ];
     for name in ADDRESS_LIKE_NAMES.iter().copied().chain(broken) {

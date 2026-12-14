@@ -549,3 +549,137 @@ fn when_memory_runs_out_the_owner_hears_exactly_that() {
     assert_eq!(last, (EndReason::MemoryLimitExceeded, None));
     owner.nothing_is_left();
 }
+
+#[test]
+fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    fs::write(project.join(".gitignore"), ".env\n").unwrap();
+    for words in [
+        &["add", ".gitignore"][..],
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-qm",
+            "ignore env",
+        ],
+    ] {
+        git(&project, words);
+    }
+    fs::write(project.join(".env"), "PLANTED_SECRET=1\n").unwrap();
+    fs::write(project.join("kept.env"), "KEPT_SECRET=1\n").unwrap();
+
+    // First run creates the yard copy; then admit `.env` and `kept.env`.
+    let (code, _, err) = end(&mut owner.script("true"));
+    assert_eq!(code, Some(0), "{err}");
+    for name in [".env", "kept.env"] {
+        let (code, out, err) = end(owner.sandyard().args(["admit", name]));
+        assert_eq!(code, Some(0), "{name}: {out}{err}");
+    }
+
+    // Not admitted: no warning in the short report or in `diff`, and `land` works.
+    let (code, _, err) =
+        end(&mut owner.script("echo ok > app.txt && git add app.txt && git commit -qm ok"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("Files that you admitted"), "{err}");
+    let (code, out, err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!out.contains("Files that you admitted"), "{out}");
+    let (code, out, err) = end(owner.sandyard().arg("land"));
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    // Admitted file copied under another name, changed and committed under its own name, then
+    // deleted in a later commit, plus `kept.env` committed and kept for landing, alongside a
+    // build-script risk.
+    let (code, _, err) = end(&mut owner.script(
+        "cp .env moved.txt && echo changed > .env && git add -f .env kept.env moved.txt \
+         && git commit -qm leak && git rm -q .env && git commit -qm hide \
+         && echo 'fn main() {}' > build.rs && git add build.rs && git commit -qm build",
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    let expected = "Files that you admitted are in the agent's commits. After `land` they are in your history:\n  \".env\" (1 commit)\n  \"kept.env\" (1 commit)\n  \"moved.txt\" (same content as \".env\", 1 commit)\n";
+    assert!(err.contains(expected), "{err}");
+    assert!(
+        err.find(expected).unwrap() < err.find("Risks\n").unwrap(),
+        "{err}"
+    );
+
+    let (code, out, err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with(expected), "{out}");
+    assert!(
+        out.find(expected).unwrap() < out.find("Risks\n").unwrap(),
+        "{out}"
+    );
+
+    // It is a warning, not a refusal: `land` still succeeds after `diff` has shown it (moving the
+    // owner's untracked `kept.env` aside so Git does not overwrite it).
+    fs::remove_file(project.join("kept.env")).unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("land"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        fs::read_to_string(project.join("moved.txt")).unwrap(),
+        "PLANTED_SECRET=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("kept.env")).unwrap(),
+        "KEPT_SECRET=1\n"
+    );
+
+    // Damaged admission record: short report shows the refusal in place of the warning plus the
+    // rest of the report; `diff` refuses with the same message and hint as `admit`, and `land`
+    // refuses the unreviewed commit. Editing the already-landed `kept.env` to other content also
+    // verifies that once the record is restored, an admitted name already in base gives no warning.
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let record = fs::read_dir(&yard_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "admitted"))
+        .unwrap();
+    let valid = fs::read(&record).unwrap();
+    fs::write(&record, b"{").unwrap();
+
+    let (code, _, err) = end(&mut owner.script(
+        "echo more >> app.txt && echo updated > kept.env && git add app.txt kept.env && git commit -qm more",
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(REFUSED), "{err}");
+    let damaged_msg = "Cannot use the admission record";
+    let damaged_hint = "If the file is damaged, delete it.";
+    assert!(
+        err.contains(damaged_msg) && err.contains(damaged_hint),
+        "{err}"
+    );
+    assert!(
+        err.find(damaged_msg).unwrap() < err.find("Risks\n").unwrap(),
+        "{err}"
+    );
+    assert!(
+        err.contains("Commits (1)\n") && err.contains("2 files changed\n"),
+        "{err}"
+    );
+
+    let (code, out, err) = end(owner.sandyard().arg("diff"));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(
+        err.starts_with("sandyard: refused: unsafe-folder\n")
+            && err.contains(damaged_msg)
+            && err.contains(damaged_hint),
+        "{err}"
+    );
+
+    let (code, out, err) = end(owner.sandyard().arg("land"));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("unreviewed-commit"), "{err}");
+
+    // Restoring the record makes `diff` work again, and editing `kept.env` (now in base) gives no
+    // admitted-file warning by name.
+    fs::write(&record, &valid).unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("Risks\n"), "{out}");
+    owner.nothing_is_left();
+}

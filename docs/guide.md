@@ -145,6 +145,8 @@ If your project has an uncommitted or ignored file that the yard needs, copy it 
 sandyard admit .env
 ```
 
+Once admitted, the agent can read the file, send it to allowed servers, and commit it even if Git ignores it. If any new commit holds an admitted file (by name unless your branch already has it, or with the same content under any name, even if a later commit removes it), both the short report after a run and `sandyard diff` warn about it at the top, before `Risks`. That is a warning, not a refusal: `sandyard land` still lands those commits if you choose to, so ask the agent to take the file out of its commits before you land if you do not want it in your history.
+
 See [Common problems](problems.md) for hook installers, Git LFS, and other issues.
 
 ## 6. Review what the agent committed (`sandyard diff`)

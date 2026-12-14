@@ -695,9 +695,10 @@ fn the_exit_code_and_the_record_are_there_after_the_end() {
     }
 }
 
-/// Runs inside and outside. It tries to take a file from, to signal and to debug a process.
+/// Runs inside and outside. It tries to take a file from, to signal and to debug a process,
+/// and to connect to a local pathname socket in `/tmp`.
 const TAKE: &str = r#"
-import ctypes, os, signal, subprocess, sys
+import ctypes, glob, os, signal, socket, subprocess, sys, tempfile
 libc = ctypes.CDLL(None, use_errno=True)
 def attempt(name, action):
     try:
@@ -710,6 +711,9 @@ def call(*args):
     if result < 0:
         raise OSError(ctypes.get_errno(), '')
     return result
+def connect_unix(path):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(path)
 def take(pid):
     for number in (1, 2):
         attempt(f'open {number}', lambda: os.open(f'/proc/{pid}/fd/{number}', os.O_WRONLY))
@@ -723,12 +727,21 @@ if sys.argv[1] == 'own':
     # A pipe can be opened again, a connection cannot. Both can be taken.
     take(child.pid)
     child.kill()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, 's')
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(path)
+            srv.listen(1)
+            attempt('tmp socket', lambda: connect_unix(path))
 else:
     for pid in (p for p in os.listdir('/proc') if p.isdigit()):
         name = open(f'/proc/{pid}/comm').read().strip()
         if name in ('bwrap', 'nono'):
             print('#', name)
             take(int(pid))
+    socks = glob.glob('/tmp/nono-url-sock-*/supervisor.sock')
+    assert socks, f'no nono socket in /tmp: {os.listdir("/tmp")}'
+    attempt('tmp socket', lambda: connect_unix(socks[0]))
 "#;
 
 #[test]
@@ -738,7 +751,7 @@ fn the_command_cannot_reach_nono_or_the_first_process() {
     }
     let out = Command::new("python3").args(["-c", TAKE, "own"]).output();
     let control = String::from_utf8(out.unwrap().stdout).unwrap();
-    assert_eq!(control.matches("worked").count(), 7, "{control}");
+    assert_eq!(control.matches("worked").count(), 8, "{control}");
 
     let yard = Yard::new();
     let got = success(InYard::start(&yard, &["python3", "-c", TAKE, "others"]).output());
@@ -747,7 +760,8 @@ fn the_command_cannot_reach_nono_or_the_first_process() {
         assert!(got.contains(name), "{got}");
     }
     assert!(!got.contains("worked"), "{got}");
-    assert_eq!(got.matches("errno").count(), 14, "{got}");
+    assert!(got.contains("tmp socket errno 13\n"), "{got}");
+    assert_eq!(got.matches("errno").count(), 15, "{got}");
 }
 
 /// The same folder with another size, as if somebody had put it there.
@@ -763,6 +777,11 @@ fn another_folder_is_not_taken_for_the_one_of_nono() {
         (format!("{right} /run/nono-state"), None),
         (
             "--size 33554432 --tmpfs /run/nono-state".to_owned(),
+            Some(other),
+        ),
+        // A folder on another file system (not tmpfs).
+        (
+            format!("--bind {} /run/nono-state", yard.home.to_str().unwrap()),
             Some(other),
         ),
         // A link to a folder that would pass.

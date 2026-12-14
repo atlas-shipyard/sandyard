@@ -104,6 +104,12 @@ pub fn validate_server_target(raw: &str) -> SandyardResult<AllowedServer> {
     if last.starts_with(|c: char| c.is_ascii_digit()) {
         bad!("A name is needed here and not an address: {raw:?}");
     }
+    // `systemd-resolved` ignores `LOCALDOMAIN` and appends search domains to single-label names.
+    if !host.contains('.') {
+        bad!(
+            "A full name with a dot is needed, because a search domain can turn a short one into another server: {raw:?}"
+        );
+    }
     Ok(AllowedServer {
         host: host.to_owned(),
         port,

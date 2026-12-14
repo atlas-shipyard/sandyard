@@ -6,6 +6,7 @@ use crate::{
     types::{RiskCategory::*, *},
     work::REMOVE_WORKTREES,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::{self, Write as _},
@@ -19,6 +20,10 @@ use std::{
 const LOG: &str = "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 log --no-renames --diff-merges=separate --no-show-signature --no-mailmap";
 /// The number of the content of every empty file.
 const EMPTY_FILE: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+/// SHA-256 of an empty file. Empty files only match an admitted file under the same name.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// Upper bound on uncompressed bytes hashed across unique candidate blobs in one review.
+const MAX_ADMITTED_HASH_BYTES: u64 = 1 << 30;
 const LIMIT: usize = 100;
 const PER_KIND: usize = 20;
 /// The same for files that run or steer by themselves.
@@ -215,11 +220,21 @@ struct FileHistory {
 }
 
 #[derive(Default)]
+struct AdmittedHistory {
+    commits: BTreeSet<usize>,
+    same_as: BTreeSet<Shown>,
+    by_path: bool,
+}
+
+#[derive(Default)]
 struct Changes {
     files: BTreeMap<Shown, FileHistory>,
     /// The paths of the links that each commit adds or changes.
     links: BTreeMap<usize, BTreeSet<Vec<u8>>>,
     risks: BTreeMap<(RiskCategory, Shown), History>,
+    admitted: BTreeMap<Shown, AdmittedHistory>,
+    /// Unique blob OIDs of non-path-matched added/changed files, when admitted hashes exist.
+    admitted_candidates: BTreeMap<String, Vec<(Shown, usize)>>,
 }
 
 impl Changes {
@@ -251,9 +266,11 @@ impl Changes {
         parents: usize,
         header: &[u8],
         raw: &[u8],
+        admitted_by_path: &HashSet<&str>,
+        has_admitted_hashes: bool,
     ) -> SandyardResult<()> {
         let fields: Vec<_> = header.split(|&b| b == b' ').collect();
-        let [old, new, _, _, status] = fields[..] else {
+        let [old, new, _, new_oid, status] = fields[..] else {
             return Err(failed("Malformed raw Git change"));
         };
         let path = Shown::new(raw, usize::MAX);
@@ -263,7 +280,22 @@ impl Changes {
             (file.commit, file.parents) = (commit, 0);
         }
         file.parents += 1;
-        file.changed |= file.parents == parents.max(1);
+        let changed_here = file.parents == parents.max(1);
+        file.changed |= changed_here;
+
+        if changed_here && new != b"000000" && (!admitted_by_path.is_empty() || has_admitted_hashes)
+        {
+            if std::str::from_utf8(raw).is_ok_and(|name| admitted_by_path.contains(name)) {
+                let entry = self.admitted.entry(path.clone()).or_default();
+                entry.commits.insert(commit);
+                entry.by_path = true;
+            } else if has_admitted_hashes && new != b"160000" && new_oid != EMPTY_FILE.as_bytes() {
+                self.admitted_candidates
+                    .entry(id(new_oid)?)
+                    .or_default()
+                    .push((path.clone(), commit));
+            }
+        }
 
         let removed = (status == b"D").then_some("removed");
         let mode = match (old, new) {
@@ -305,6 +337,126 @@ impl Changes {
                 let details = details.into_iter().flatten();
                 let history = self.flag(category, &whole, Some(commit), danger, details);
                 history.dependencies.insert(path.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Hashes unique candidate blobs up to the admission size limit and flags any whose SHA-256
+    /// matches an admitted file under another name.
+    fn match_admitted_contents(
+        &mut self,
+        repo: &Path,
+        admitted_hashes: &HashMap<String, BTreeSet<Shown>>,
+    ) -> SandyardResult<()> {
+        let candidates = std::mem::take(&mut self.admitted_candidates);
+        if candidates.is_empty() || admitted_hashes.is_empty() {
+            return Ok(());
+        }
+        let oids: Vec<&String> = candidates.keys().collect();
+        let size_input: Vec<u8> = oids
+            .iter()
+            .flat_map(|oid| format!("{oid}\n").into_bytes())
+            .collect();
+        let mut selected: Vec<(&String, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        SafeGit::own(repo)
+            .args(["cat-file", "--batch-check=%(objectsize)"])
+            .input(Input::Bytes(size_input))
+            .stream(|r| {
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                for &oid in &oids {
+                    line.clear();
+                    if (&mut reader)
+                        .take(1024)
+                        .read_line(&mut line)
+                        .map_err(failed)?
+                        == 0
+                    {
+                        return Err(failed("Incomplete Git object size answer"));
+                    }
+                    let size: u64 = line
+                        .trim_end()
+                        .parse()
+                        .map_err(|_| failed("Malformed Git object size answer"))?;
+                    if (1..=crate::admit::LIMIT).contains(&size) {
+                        total_bytes = total_bytes.saturating_add(size);
+                        if total_bytes > MAX_ADMITTED_HASH_BYTES {
+                            return Err(failed(
+                                "These commits change too much data to compare all files with admitted files.",
+                            )
+                            .with_hint(
+                                "Ask the agent to leave large files out of its commits.",
+                            ));
+                        }
+                        selected.push((oid, size));
+                    }
+                }
+                Ok(())
+            })?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let batch_input: Vec<u8> = selected
+            .iter()
+            .flat_map(|(oid, _)| format!("{oid}\n").into_bytes())
+            .collect();
+        let mut matched: Vec<(&String, &BTreeSet<Shown>)> = Vec::new();
+        SafeGit::own(repo)
+            .args(["cat-file", "--batch=%(objectsize)"])
+            .input(Input::Bytes(batch_input))
+            .stream(|r| {
+                let mut reader = BufReader::new(r);
+                let mut header = String::new();
+                let mut buf = [0u8; 65536];
+                for &(oid, expected_size) in &selected {
+                    header.clear();
+                    if (&mut reader)
+                        .take(1024)
+                        .read_line(&mut header)
+                        .map_err(failed)?
+                        == 0
+                    {
+                        return Err(failed("Incomplete Git object answer"));
+                    }
+                    let size: u64 = header
+                        .trim_end()
+                        .parse()
+                        .map_err(|_| failed("Malformed Git object answer"))?;
+                    if size != expected_size {
+                        return Err(failed("Unexpected Git object size"));
+                    }
+                    let mut hasher = Sha256::new();
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        let want = remaining.min(buf.len() as u64) as usize;
+                        let n = reader.read(&mut buf[..want]).map_err(failed)?;
+                        if n == 0 {
+                            return Err(failed("Truncated Git object"));
+                        }
+                        hasher.update(&buf[..n]);
+                        remaining -= n as u64;
+                    }
+                    let mut end = [0u8; 1];
+                    reader.read_exact(&mut end).map_err(failed)?;
+                    if end[0] != b'\n' {
+                        return Err(failed("Malformed Git object end"));
+                    }
+                    let digest = format!("{:x}", hasher.finalize());
+                    if let Some(names) = admitted_hashes.get(&digest) {
+                        matched.push((oid, names));
+                    }
+                }
+                Ok(())
+            })?;
+        for (oid, names) in matched {
+            if let Some(occurrences) = candidates.get(oid) {
+                for (path, commit) in occurrences {
+                    let entry = self.admitted.entry(path.clone()).or_default();
+                    entry.commits.insert(*commit);
+                    entry.same_as.extend(names.iter().cloned());
+                }
             }
         }
         Ok(())
@@ -554,6 +706,62 @@ fn read_log(
         })
 }
 
+/// Returns the admitted paths that already exist as non-directory entries in `base`.
+fn admitted_in_base(
+    repo: &Path,
+    base: &str,
+    admitted: &BTreeMap<String, Vec<String>>,
+) -> SandyardResult<HashSet<String>> {
+    let names: Vec<&str> = admitted
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut in_base = HashSet::new();
+    let mut start = 0;
+    while start < names.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < names.len() && (end == start || bytes + names[end].len() < 512 << 10) {
+            bytes += names[end].len() + 1;
+            end += 1;
+        }
+        SafeGit::own(repo)
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                base,
+                "--",
+            ])
+            .args(&names[start..end])
+            .stream(|r| {
+                let mut reader = BufReader::new(r);
+                while let Some(entry) = record(&mut reader, false)? {
+                    if entry.starts_with(b"040000 ") {
+                        continue;
+                    }
+                    let tab = entry
+                        .iter()
+                        .position(|&b| b == b'\t')
+                        .ok_or_else(|| failed("Malformed Git tree"))?;
+                    if let Ok(name) = std::str::from_utf8(&entry[tab + 1..])
+                        && admitted.contains_key(name)
+                    {
+                        in_base.insert(name.to_owned());
+                    }
+                }
+                Ok(())
+            })?;
+        start = end;
+    }
+    Ok(in_base)
+}
+
 /// Inspect every parent, including the empty tree for an unrelated root.
 pub fn build_review_report(
     handover: &HandoverSummary,
@@ -562,6 +770,31 @@ pub fn build_review_report(
     let repo = &handover.review_repo_dir;
     let [base, head] = [&handover.base_commit, &handover.head_commit];
     let range = format!("{}..{}", id(base.as_bytes())?, id(head.as_bytes())?);
+    let in_base = if base != head && !handover.admitted.is_empty() {
+        admitted_in_base(repo, base, &handover.admitted)?
+    } else {
+        HashSet::new()
+    };
+    let admitted_by_path: HashSet<&str> = handover
+        .admitted
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !in_base.contains(*name))
+        .collect();
+    let mut admitted_hashes: HashMap<String, BTreeSet<Shown>> = HashMap::new();
+    for (name, hashes) in &handover.admitted {
+        let shown = Shown::new(name.as_bytes(), usize::MAX);
+        for hash in hashes {
+            let lower = hash.to_ascii_lowercase();
+            if lower != EMPTY_SHA256 {
+                admitted_hashes
+                    .entry(lower)
+                    .or_default()
+                    .insert(shown.clone());
+            }
+        }
+    }
+    let has_admitted_hashes = !admitted_hashes.is_empty();
     let mut changes = Changes::default();
     let mut commits: Vec<CommitSummary> = vec![];
     let mut parents = 0;
@@ -569,7 +802,14 @@ pub fn build_review_report(
         if let Some(header) = row.strip_prefix(b":") {
             let commit = commits.len().checked_sub(1);
             let commit = commit.ok_or_else(|| failed("Missing Git commit ID"))?;
-            return changes.inspect(commit, parents, header, next);
+            return changes.inspect(
+                commit,
+                parents,
+                header,
+                next,
+                &admitted_by_path,
+                has_admitted_hashes,
+            );
         }
         let ids = row.split(|&b| b == b' ').map(id);
         let ids = ids.collect::<SandyardResult<Vec<_>>>()?;
@@ -591,9 +831,29 @@ pub fn build_review_report(
         .with_hint(format!("Run `{}` again.", here("sandyard diff"))));
     }
     if !commits.is_empty() {
+        changes.match_admitted_contents(repo, &admitted_hashes)?;
         changes.follow(repo, handover, &commits)?;
     }
-    let Changes { files, risks, .. } = changes;
+    let Changes {
+        files,
+        risks,
+        admitted,
+        ..
+    } = changes;
+    let mut admitted_items: Vec<_> = admitted.into_iter().collect();
+    admitted_items.sort_by(|(pa, ha), (pb, hb)| (!ha.by_path, pa).cmp(&(!hb.by_path, pb)));
+    let admitted = admitted_items
+        .into_iter()
+        .map(|(path, history)| AdmittedItem {
+            path,
+            same_as: if history.by_path {
+                Vec::new()
+            } else {
+                history.same_as.into_iter().collect()
+            },
+            commit_count: history.commits.len(),
+        })
+        .collect();
     let changed = |path: &Shown| files.get(path).is_none_or(|f| f.changed);
     let mut risks: Vec<_> = risks.into_iter().collect();
     // What a merge only touches comes last, whatever it is.
@@ -637,6 +897,7 @@ pub fn build_review_report(
         base_commit: base.clone(),
         head_commit: head.clone(),
         branch: Shown::new(branch.as_bytes(), 180),
+        admitted,
         taken_back: taken_back(repo, handover, &commits)?,
         commits,
         files_changed: files.len(),
@@ -758,6 +1019,37 @@ fn list(commits: &[CommitSummary]) -> String {
 
 pub fn format_review_report(report: &ReviewReport) -> String {
     let mut out = String::new();
+    if !report.admitted.is_empty() {
+        out += "Files that you admitted are in the agent's commits. After `land` they are in your history:\n";
+        for item in report.admitted.iter().take(LIMIT) {
+            let commits = count(item.commit_count, "commit");
+            if item.same_as.is_empty() {
+                out += &format!("  \"{}\" ({commits})\n", item.path);
+            } else {
+                let own = item.same_as.contains(&item.path);
+                let others: Vec<_> = item
+                    .same_as
+                    .iter()
+                    .filter(|n| *n != &item.path)
+                    .map(|n| format!("\"{n}\""))
+                    .collect();
+                let reason = match (own, others.is_empty()) {
+                    (true, true) => "the admitted content".to_owned(),
+                    (true, false) => {
+                        format!(
+                            "the admitted content, same content as {}",
+                            others.join(", ")
+                        )
+                    }
+                    (false, _) => format!("same content as {}", others.join(", ")),
+                };
+                out += &format!("  \"{}\" ({reason}, {commits})\n", item.path);
+            }
+        }
+        if report.admitted.len() > LIMIT {
+            out += &format!("  {}\n", count(report.admitted.len() - LIMIT, "more file"));
+        }
+    }
     let TakenBack {
         is_any,
         commits,
@@ -938,8 +1230,10 @@ pub fn run_diff_command(
     // The service released its lock before returning. Pin the same yard again
     // and reject any intervening replacement of the copy or received history.
     let (locked, _lock) = yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
+    let current_admitted = crate::admit::read_admissions(&locked)?;
     if locked.review_repo_dir != handover.review_repo_dir
         || yards::read_copy_metadata(&locked.copy_meta_file)? != before
+        || current_admitted != handover.admitted
         || SafeGit::own(&locked.review_repo_dir)
             .args(["rev-parse", "refs/heads/base", "refs/heads/review"])
             .read()?
@@ -987,15 +1281,23 @@ pub(crate) fn after_a_run_locked(
     binary: &Path,
 ) -> SandyardResult<String> {
     use crate::handover::{cleanup_handover, handover_locked};
+    let admitted_error = crate::admit::read_admissions(layout).err();
     let handover = handover_locked(layout, lock, limits, binary, false)?;
     let meta = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
     let report = review(&handover, &meta);
     cleanup_handover(layout, lock)?;
     let report = report?;
+    let warning = admitted_error.map_or_else(String::new, |refusal| {
+        let mut text = format!("{}\n", refusal.message);
+        if let Some(hint) = refusal.hint {
+            text += &format!("{hint}\n");
+        }
+        text
+    });
     let diff = here("sandyard diff");
     if !report.commits.is_empty() {
         return Ok(format!(
-            "{}Next: `{diff}` shows the changes, and then `{}` puts them on your branch.\n",
+            "{warning}{}Next: `{diff}` shows the changes, and then `{}` puts them on your branch.\n",
             format_review_report(&report),
             here("sandyard land")
         ));
@@ -1005,10 +1307,10 @@ pub(crate) fn after_a_run_locked(
         && report.other_branch_count == 0
         && report.worktrees.is_none();
     Ok(match all_is_there {
-        true => "No new commits.\n".into(),
-        false => {
-            format!("No new commits. Other work stays in the yard, and `{diff}` says what it is.\n")
-        }
+        true => format!("{warning}No new commits.\n"),
+        false => format!(
+            "{warning}No new commits. Other work stays in the yard, and `{diff}` says what it is.\n"
+        ),
     })
 }
 

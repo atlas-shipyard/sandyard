@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -320,6 +320,8 @@ fn on_another_port_the_server_may_speak_first_and_never_gets_plain_http() {
             b"\r\npost / HTTP/1.1\r\n\r\n",
             b"PRI * HTTP/2.0\r\n\r\n",
             b"\x0cGET\t/ HTTP/1.1\r\n\r\n",
+            b"PROPFIND / HTTP/1.1\r\n\r\n",
+            b"query / HTTP/1.1\r\n\r\n",
         ];
         for words in refused {
             // All at once, and one byte at a time.
@@ -418,9 +420,16 @@ fn a_slow_or_unclear_request_is_refused_and_hides_nothing_in_the_log() {
 #[test]
 fn only_sixteen_lookups_run_at_the_same_moment() {
     private_network(|net| {
-        net.name("silent.example", &[]);
-        let filter = net.filter(&[("silent.example", 443)]);
-        let _asking = [(); 20].map(|()| filter.send(request("silent.example:443").as_bytes()));
+        let names: Vec<String> = (0..20).map(|i| format!("silent-{i}.example")).collect();
+        for name in &names {
+            net.name(name, &[]);
+        }
+        let list: Vec<(&str, u16)> = names.iter().map(|n| (n.as_str(), 443)).collect();
+        let filter = net.filter(&list);
+        let _asking: Vec<_> = names
+            .iter()
+            .map(|name| filter.send(request(&format!("{name}:443")).as_bytes()))
+            .collect();
         let lookups = || {
             let threads = fs::read_dir(format!("/proc/{}/task", filter.handle.pid())).unwrap();
             let names = threads.map(|t| fs::read_to_string(t.unwrap().path().join("comm")));
@@ -468,6 +477,176 @@ fn a_silent_name_server_and_a_dead_server_end_with_their_reason() {
         let event = filter.event();
         assert_eq!((event.allowed, &*event.rule), (false, "connect-failed"));
         assert_eq!(event.address.as_deref(), Some(PUBLIC));
+    });
+}
+
+#[test]
+fn a_slow_name_asked_sixteen_times_does_not_stop_a_fast_name() {
+    private_network(|net| {
+        net.name("silent.example", &[]);
+        net.name("fast.example", &[PUBLIC]);
+        let _fast = net.server(PUBLIC, 2222, "ok");
+        let mut spec = spec(&[("silent.example", 443), ("fast.example", 2222)]);
+        spec.dns_timeout_ms = 300;
+        let filter = Filter::start(spec);
+        // Sixteen concurrent requests for one silent name share one lookup place.
+        let mut yards: Vec<_> = (0..16)
+            .map(|_| filter.send(request("silent.example:443").as_bytes()))
+            .collect();
+        for yard in &mut yards {
+            assert_eq!(status(yard), 403);
+        }
+        for _ in 0..16 {
+            let event = filter.event();
+            assert_eq!((event.allowed, &*event.rule), (false, "lookup-timeout"));
+        }
+        // Even after the timeout has passed, the stuck lookup thread still owns
+        // the name, so another request for it does not take a second place.
+        filter.refuses("silent.example:443", "lookup-timeout");
+        let lookup_threads = fs::read_dir(format!("/proc/{}/task", filter.handle.pid()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim() == "filter-lookup")
+            })
+            .count();
+        assert_eq!(
+            lookup_threads, 1,
+            "expected exactly one stuck lookup thread, found {lookup_threads}"
+        );
+        // A fast name still answers at once.
+        let started = Instant::now();
+        let (code, mut yard) = filter.ask("fast.example:2222");
+        assert_eq!(code, 200);
+        let mut got = [0; 2];
+        yard.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(filter.event().rule, "on-list");
+        drop(yard);
+        assert_eq!(filter.event().rule, "closed");
+    });
+}
+
+#[test]
+fn fifty_requests_for_one_good_name_all_succeed() {
+    private_network(|net| {
+        net.name("shop.example", &[PUBLIC]);
+        let _server = net.server(PUBLIC, 2222, "ok");
+        let filter = net.filter(&[("shop.example", 2222)]);
+        let mut yards: Vec<_> = (0..50)
+            .map(|_| filter.send(request("shop.example:2222").as_bytes()))
+            .collect();
+        for yard in &mut yards {
+            assert_eq!(status(yard), 200);
+            let mut got = [0; 2];
+            yard.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ok");
+        }
+        drop(yards);
+        let mut rules: Vec<_> = (0..100).map(|_| filter.event().rule).collect();
+        rules.sort();
+        assert_eq!(rules.iter().filter(|r| r.as_str() == "on-list").count(), 50);
+        assert_eq!(rules.iter().filter(|r| r.as_str() == "closed").count(), 50);
+    });
+}
+
+#[test]
+fn a_lookup_answer_is_not_reused_for_a_later_request() {
+    private_network(|net| {
+        net.name("shop.example", &[PUBLIC]);
+        let _first = net.server(PUBLIC, 2222, "11");
+        let _second = net.server(PUBLIC_2, 2222, "22");
+        let filter = net.filter(&[("shop.example", 2222)]);
+
+        let (code, mut yard) = filter.ask("shop.example:2222");
+        assert_eq!(code, 200);
+        let mut got = [0; 2];
+        yard.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"11");
+        assert_eq!(filter.event().address.as_deref(), Some(PUBLIC));
+        drop(yard);
+        assert_eq!(filter.event().rule, "closed");
+
+        // The next request must ask the resolver again, not reuse the first answer.
+        net.name("shop.example", &[PUBLIC_2]);
+        let (code, mut yard) = filter.ask("shop.example:2222");
+        assert_eq!(code, 200);
+        yard.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"22");
+        assert_eq!(filter.event().address.as_deref(), Some(PUBLIC_2));
+        drop(yard);
+        assert_eq!(filter.event().rule, "closed");
+
+        net.name("shop.example", &["127.0.0.1"]);
+        filter.refuses("shop.example:2222", "address-refused");
+    });
+}
+
+#[test]
+fn an_address_that_swallows_packets_times_out_at_connect() {
+    private_network(|net| {
+        const BLACKHOLE: &str = "51.15.20.32";
+        // Blackhole route lives strictly inside the test's isolated `outside` namespace.
+        net.outside(|| {
+            let status = Command::new("ip")
+                .args(["route", "add", "blackhole", &format!("{BLACKHOLE}/32")])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        });
+        net.name("blackhole.example", &[BLACKHOLE]);
+        let filter = net.filter(&[("blackhole.example", 2222)]);
+        let started = Instant::now();
+        let (code, mut yard) = filter.ask("blackhole.example:2222");
+        assert_eq!(code, 200);
+        assert_eq!(read_rest(&mut yard), b"");
+        let elapsed = started.elapsed();
+        let event = filter.event();
+        assert_eq!((event.allowed, &*event.rule), (false, "connect-failed"));
+        assert_eq!(event.address.as_deref(), Some(BLACKHOLE));
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7),
+            "{elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn a_refused_client_that_stays_open_does_not_hold_its_place() {
+    private_network(|net| {
+        let filter = net.filter(&[]);
+        let open_fds = || {
+            fs::read_dir(format!("/proc/{}/fd", filter.handle.pid()))
+                .unwrap()
+                .count()
+        };
+        let base_fds = open_fds();
+        let mut kept: Vec<_> = (0..4)
+            .map(|_| {
+                let mut yard = filter.send(request("blocked.example:443").as_bytes());
+                assert_eq!(status(&mut yard), 403);
+                assert_eq!(filter.event().rule, "not-on-list");
+                yard
+            })
+            .collect();
+        // Clients keep their write halves open; the filter must drop them after the 1 s drain.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while open_fds() > base_fds && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            open_fds() <= base_fds,
+            "filter kept {} FDs open (baseline {base_fds}) while refused clients stayed open",
+            open_fds()
+        );
+        // Keep the clients alive until after the check.
+        kept.clear();
     });
 }
 
@@ -681,18 +860,81 @@ fn an_ordered_stop_writes_the_end_of_every_connection() {
     });
 }
 
-/// Not a test: the supervisor that the next test kills. It prints the process numbers of the
-/// filter and of one in the network of the yard, and the port of its door, and waits.
+/// Not a test: the supervisor that the next tests kill. It prints the process numbers of the
+/// filter (and of one in the network of the yard, and the port of its door), and waits.
 #[test]
 #[ignore = "started by the_filter_ends_when_the_supervisor_is_killed"]
 fn supervisor_to_be_killed() {
-    if std::env::var_os("SANDYARD_TEST_SUPERVISOR").is_none() {
+    let Some(mode) = std::env::var_os("SANDYARD_TEST_SUPERVISOR") else {
+        return;
+    };
+    if mode == "waiting" {
+        let handoff = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let program = env!("CARGO_BIN_EXE_sandyard").as_ref();
+        let filter = spawn_filter_program(program, &spec(&[]), handoff, writer.into()).unwrap();
+        let pid = filter.pid();
+        // Wait until the filter has exec'd and set PR_SET_DUMPABLE (right before PR_SET_PDEATHSIG).
+        until("the filter has started", || {
+            File::open(format!("/proc/{pid}/environ")).is_err()
+        });
+        thread::sleep(Duration::from_millis(50));
+        println!("\nwaiting {pid}");
+        let _ = std::io::stdout().flush();
+        thread::sleep(Duration::from_secs(60));
         return;
     }
     let filter = Filter::start(spec(&[("git.example", 2222)]));
     let (pid, port) = (filter.handle.pid(), filter.door.port());
     println!("\nfilter {pid} {} {port}", filter.yard.helper_pid());
     thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn the_filter_ends_when_the_supervisor_is_killed_before_ready() {
+    // Keep the peer end of `handoff` open in this test so killing the supervisor does not
+    // close `handoff`; only PR_SET_PDEATHSIG can end the filter while it waits in `prepare()`.
+    let (_helper_end, filter_end) = UnixStream::pair().unwrap();
+    let mut supervisor = Killed(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg("supervisor_to_be_killed")
+            .env("SANDYARD_TEST_SUPERVISOR", "waiting")
+            .stdin(OwnedFd::from(filter_end))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let out = std::io::BufReader::new(supervisor.0.stdout.take().unwrap());
+    let line = std::io::BufRead::lines(out)
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("waiting "))
+        .unwrap();
+    let pid: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let ended =
+        || fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.contains(") Z "));
+    assert!(!ended(), "filter exited before supervisor was killed");
+
+    let start = Instant::now();
+    supervisor.0.kill().unwrap();
+    let _ = supervisor.0.wait();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ended() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let died = ended();
+    if !died {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+    assert!(
+        died,
+        "filter {pid} stayed alive after its supervisor died while waiting for handoff"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

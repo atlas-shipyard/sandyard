@@ -1,6 +1,6 @@
 //! Shared data types exchanged across Sandyard modules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -32,7 +32,7 @@ pub const INSIDE_BLOCKED_HINT_FILE: &str = "/run/sandyard/blocked";
 
 pub type SandyardResult<T> = Result<T, Refusal>;
 
-/// Escapes ASCII/C1 control characters and Unicode bidi overrides before printing.
+/// Escapes control characters and characters that nobody sees or that move other text.
 pub fn escape_control_chars(input: &str, preserve_newlines: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -51,7 +51,7 @@ pub fn escape_control_chars(input: &str, preserve_newlines: bool) -> String {
             out.push_str(&format!("\\x{code:02x}"));
         } else if matches!(
             code,
-            0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069
+            0x061c | 0x200b | 0x200e..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xe0000..=0xe0fff
         ) {
             out.push_str(&format!("\\u{{{code:04x}}}"));
         } else {
@@ -1425,6 +1425,8 @@ pub struct HandoverSummary {
     pub worktrees: Worktrees,
     /// [`CopyMetadata::given`] as it is now.
     pub given: Vec<String>,
+    /// Admitted relative paths and their SHA-256 digests from the yard's record outside the copy.
+    pub admitted: BTreeMap<String, Vec<String>>,
     /// Size of the files that a landing writes: those that differ between the base and the head.
     pub unpacked_bytes: u64,
 }
@@ -1476,11 +1478,22 @@ pub struct TakenBack {
     pub deleted: Vec<String>,
 }
 
+/// A file in the agent's commits that matches an admitted file by path or by content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedItem {
+    pub path: Shown,
+    /// Admitted paths matched by content (empty when matched by name alone because the base lacked it).
+    pub same_as: Vec<Shown>,
+    pub commit_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewReport {
     pub base_commit: String,
     pub head_commit: String,
     pub branch: Shown,
+    /// Files in the agent's commits that the owner admitted (by path or content).
+    pub admitted: Vec<AdmittedItem>,
     /// The newest one comes first.
     pub commits: Vec<CommitSummary>,
     pub taken_back: TakenBack,
@@ -1731,5 +1744,13 @@ mod tests {
         assert!(meta.reviewed_base.is_none());
         assert!(meta.reviewed_branch.is_none());
         assert_eq!(meta.places_left_behind, 0);
+    }
+
+    #[test]
+    fn a_refusal_shows_characters_that_nobody_sees() {
+        let text = "a\u{61c}\u{200b}\u{2028}\u{2029}\u{2060}\u{feff}\u{e0041}b";
+        let shown = r"a\u{061c}\u{200b}\u{2028}\u{2029}\u{2060}\u{feff}\u{e0041}b";
+        assert_eq!(escape_control_chars(text, false), shown);
+        assert_eq!(escape_control_chars("é 日本 👩‍💻", false), "é 日本 👩‍💻");
     }
 }

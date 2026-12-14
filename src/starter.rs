@@ -209,8 +209,7 @@ impl StartLink {
         let mut found: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: the descriptor is open and `found` is live.
         check(unsafe { libc::fstatfs(folder.as_raw_fd(), &raw mut found) }).map_err(&setup)?;
-        let bytes = found.f_blocks * found.f_bsize as u64;
-        if found.f_type != libc::TMPFS_MAGIC || bytes != NONO_STATE_BYTES {
+        if !is_record_fs(&found) {
             return Err(refused(
                 "The folder with nono's record is not the expected one.",
             ));
@@ -502,6 +501,11 @@ fn checked_env(
     Ok(found)
 }
 
+fn is_record_fs(found: &libc::statfs) -> bool {
+    let bytes = found.f_blocks.saturating_mul(found.f_bsize as u64);
+    found.f_type == libc::TMPFS_MAGIC && bytes == NONO_STATE_BYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +574,25 @@ mod tests {
             preset.extra_env = vec![(name.to_owned(), String::new())];
             assert!(expected_env_names(Some(&preset), false).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_folder_on_another_file_system_is_refused() {
+        // SAFETY: `libc::statfs` holds only plain numeric fields.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        fs.f_type = libc::TMPFS_MAGIC;
+        fs.f_bsize = 4096;
+        fs.f_blocks = NONO_STATE_BYTES / 4096;
+        assert!(is_record_fs(&fs));
+
+        // Same size, but another filesystem type must still be refused.
+        let mut ext4 = fs;
+        ext4.f_type = libc::EXT4_SUPER_MAGIC;
+        assert!(!is_record_fs(&ext4));
+
+        // Tmpfs with another size must also be refused.
+        let mut smaller = fs;
+        smaller.f_blocks = NONO_STATE_BYTES / 4096 / 2;
+        assert!(!is_record_fs(&smaller));
     }
 }

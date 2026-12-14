@@ -19,7 +19,7 @@ A yard starts with only the servers its preset needs (or none, when you run a co
 sandyard allow registry.npmjs.org
 ```
 
-Add `:PORT` for ports other than 443 (for example `sandyard allow example.com:8443`). Port 80 is always refused, and wildcards or IP addresses are refused. Add `--global` to allow the server for all yards instead of only the current project's yard.
+Add `:PORT` for ports other than 443 (for example `sandyard allow example.com:8443`). Port 80 is always refused, and wildcards, IP addresses, or short names without a dot are refused. Add `--global` to allow the server for all yards instead of only the current project's yard.
 
 The change takes effect at the next start; it does not change a running yard. Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
 

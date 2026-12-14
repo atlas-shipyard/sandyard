@@ -1061,6 +1061,45 @@ fn a_damaged_record_is_an_error() {
     symlink(dir.path().join("elsewhere"), &path).unwrap();
     let e = record_in(dir.path()).drain().unwrap_err();
     assert!(e.message.contains("symbolic links"), "{}", e.message);
+
+    // A folder in place of the record ends at once with an error.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let e = record_in(dir.path()).drain().unwrap_err();
+    assert_eq!(e.kind, RefusalKind::NonoVerificationFailed);
+    assert!(e.message.contains("invalid data"), "{}", e.message);
+
+    // A FIFO in place of the record ends at once instead of blocking on open.
+    fs::remove_dir(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let state = dir.path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = tx.send(record_in(&state).drain());
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Err(e)) => {
+            worker.join().unwrap();
+            assert_eq!(e.kind, RefusalKind::NonoVerificationFailed);
+            assert!(e.message.contains("invalid data"), "{}", e.message);
+        }
+        Ok(Ok(events)) => {
+            worker.join().unwrap();
+            panic!("FIFO record was accepted: {events:?}");
+        }
+        Err(_) => {
+            // Unblock the stuck reader cleanly before failing the test.
+            let _ = File::options().write(true).open(&path);
+            let _ = worker.join();
+            panic!("opening a FIFO in place of a record did not fail at once");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

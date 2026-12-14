@@ -65,9 +65,12 @@ pub(crate) fn hint_for_shown(
     // returns: letters, digits, dots and hyphens. An escaped or a cut name never passes it.
     let server = validate_server_target(&format!("{host}:{port}")).ok();
     let never = |name: &str| NEVER.contains(&name) || name.ends_with(".localhost");
+    let is_localhost =
+        host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
     let mut allow_command = String::new();
     let reason = match (rule, server) {
         _ if port == 80 => "Port 80 is not encrypted and is never allowed.",
+        ("nono" | "not-on-list", None) if is_localhost => "This name is never allowed.",
         ("nono" | "not-on-list", None) => "This is no name of a server that can be allowed.",
         ("nono" | "not-on-list", Some(server)) if never(&server.host) => {
             "This name is never allowed."

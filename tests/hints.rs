@@ -93,6 +93,8 @@ fn a_name_that_is_no_server_name_gives_no_command() {
         ".",
         "127.0.0.1",
         "[::1]",
+        "dev",
+        "notlocalhost",
         "bücher.example",
         &long,
     ] {
@@ -159,8 +161,9 @@ fn only_a_server_that_is_not_listed_gets_a_command() {
         ("metadata.google.internal", 443, "nono", never, ""),
         ("Metadata.Azure.Internal.", 8443, "nono", never, ""),
         ("localhost", 443, "nono", never, ""),
+        ("LOCALHOST.", 443, "nono", never, ""),
         ("a.localhost", 443, "nono", never, ""),
-        ("notlocalhost", 443, "nono", missing, "notlocalhost"),
+        ("a.notlocalhost", 443, "nono", missing, "a.notlocalhost"),
     ] {
         let event = event(host, port, rule, ConnectionDecision::Blocked);
         let hint = blocked_hint(&event, &servers).unwrap();

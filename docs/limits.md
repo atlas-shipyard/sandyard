@@ -39,7 +39,7 @@ Some agent folders must stay writable so the agent works. For Codex, `.codex/ski
 ## 8. 32-bit programs and what the network filter checks
 
 - **32-bit programs do not run.** The inner sandbox refuses system calls from 32-bit x86 programs. Sandyard supports 64-bit x86_64 Linux programs only.
-- **The network filter checks only the beginning of a connection.** On port 443, it checks that the first bytes form a valid TLS opening handshake (`ClientHello`). On other allowed ports, it blocks plain HTTP request lines at the start. Port 80 is always refused. After the opening bytes pass, the filter passes bytes in both directions without inspecting what travels inside.
+- **The network filter checks only the beginning of a connection.** On port 443, it checks that the first bytes form a valid TLS opening handshake (`ClientHello`). On other allowed ports, it blocks the usual plain HTTP requests (such as `GET`, `POST` and `PROPFIND`) at the start. Port 80 is always refused. After the opening bytes pass, the filter passes bytes in both directions without inspecting what travels inside.
 
 ## 9. Accounts tried in version 0.1
 
@@ -53,5 +53,6 @@ Sandyard must be started from an ordinary terminal on your computer or server. I
 
 - **Landed code runs normally.** `sandyard diff` and `sandyard land` never run code from the agent's commits. Once commits are on your branch and you build, test, or open the project outside the yard, that code runs under your own account like any other code.
 - **Disk space reserve is an early stop, not a hard quota.** Temporary folders inside a yard (`/tmp`, `/dev/shm`, `/var`, `/run`, `/home`, `/root`) have a fixed memory-backed size (128 MiB each by default). The project folder on your disk has no hard quota; Sandyard checks free disk space and free file entries four times a second and stops the yard if they drop below the reserve (5 GiB and 4,096 free entries by default). A single huge write between two checks can still fill the disk before the stop takes effect.
+- **nono's files in `/tmp`.** nono places a copy of itself (about 36 MB) and a local socket in the yard's `/tmp`; the yard cannot connect to that socket, and about 92 MiB of the default 128 MiB remain free for the agent.
 - **Tool folders mounted during a run.** Folders you add in `tool_dirs` are mounted read-only. If you mount another filesystem inside a listed tool folder while a yard is running, that mount can appear inside the yard as well.
 - **Local Unix sockets.** Strict socket filtering blocks programs that rely on local Unix sockets to talk to background daemons or worker processes. See [Common problems](problems.md#a-package-that-needs-a-local-socket).

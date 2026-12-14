@@ -327,6 +327,11 @@ fn server_target_refuses_wildcards_ips_unusual_addresses_and_port_80() {
         "2001:db8::1",
         "::ffff:127.0.0.1",
         "fd00:ec2::254",
+        "dev",
+        "dev.",
+        "dev:443",
+        "localhost",
+        "localhost.",
     ];
 
     for bad in forbidden {
@@ -334,6 +339,13 @@ fn server_target_refuses_wildcards_ips_unusual_addresses_and_port_80() {
             validate_server_target(bad).expect_err(&format!("target {bad:?} must be refused"));
         assert_eq!(err.kind, RefusalKind::InvalidRules);
     }
+
+    let short = validate_server_target("dev").unwrap_err();
+    assert_eq!(short.kind, RefusalKind::InvalidRules);
+    assert_eq!(
+        short.message,
+        r#"A full name with a dot is needed, because a search domain can turn a short one into another server: "dev""#
+    );
 
     for name in ADDRESS_LIKE_NAMES {
         for target in [(*name).to_owned(), format!("{name}:443")] {

@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-const LIMIT: u64 = 16 << 20;
+pub(crate) const LIMIT: u64 = 16 << 20;
 // The yard lock serializes all admissions, including those for other worktrees.
 const TEMP: &str = ".admit-tmp";
 type Records = BTreeMap<String, Vec<String>>;

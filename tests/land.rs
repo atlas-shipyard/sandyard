@@ -169,6 +169,7 @@ fn receive(project: &TrapProject, layout: &YardLayout, limit: &str) -> HandoverS
     git(&["-c", &limit, "fetch", "-q", "--no-tags", copy, &branch]);
     HandoverSummary {
         given: vec![],
+        admitted: Default::default(),
         review_repo_dir: receiving.clone(),
         base_commit: meta.base_commit,
         head_commit: git(&["rev-parse", "refs/heads/review"]),

@@ -17,6 +17,7 @@
 //! **Memory.** One connection needs two buffers of [`BUFFER`] bytes, at most [`MAX_HELD`]
 //! bytes that are held back, and what the kernel queues. All of it counts as the yard's.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -24,8 +25,8 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -35,7 +36,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::address::{host_own_addresses, recheck_before_connect, resolve_and_check_host};
+use crate::address::{
+    LOOKUP_LIMIT, check_looked_up, host_own_addresses, lookup_host_blocking, recheck_before_connect,
+};
 use crate::doorway::{accept_doorway, receive_and_verify_doorway};
 use crate::rules::{is_listed, validate_server_target};
 use crate::types::{
@@ -48,10 +51,8 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// Longest request. It must be complete within `request_timeout_ms`, at most [`REQUEST_TIME`].
 pub const MAX_REQUEST: usize = 8 * 1024;
 pub const REQUEST_TIME: Duration = Duration::from_secs(5);
-/// Lookups at the same moment. Each needs two threads, and the yard's limit counts threads.
+/// Lookups at the same moment. Each needs one thread, and the yard's limit counts threads.
 const MAX_LOOKUPS: usize = 16;
-/// How long a connection waits until its lookup may begin.
-const LOOKUP_WAIT: Duration = Duration::from_secs(20);
 /// Most bytes held back until it is clear what they are.
 pub const MAX_HELD: usize = 16 * 1024;
 /// On port 443, counted from the 200. On other ports, from the first byte that is held back.
@@ -294,8 +295,9 @@ fn prepare(
     host_own_addresses(&spec.extra_own_addresses)?;
     let filter = Filter {
         request_time: Duration::from_millis(spec.request_timeout_ms).min(REQUEST_TIME),
-        lookup_time: Duration::from_millis(spec.dns_timeout_ms),
+        lookup_time: Duration::from_millis(spec.dns_timeout_ms).min(LOOKUP_LIMIT),
         lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
+        in_flight: Arc::new(Mutex::new(HashMap::new())),
         spec,
     };
     Ok((filter, listener, events, handoff))
@@ -311,11 +313,32 @@ fn take_fd(fd: RawFd) -> SandyardResult<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+type LookupKey = (String, u16);
+type LookupWaiters = Vec<oneshot::Sender<SandyardResult<Vec<IpAddr>>>>;
+
 struct Filter {
     spec: FilterSpec,
     request_time: Duration,
     lookup_time: Duration,
     lookups: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashMap<LookupKey, LookupWaiters>>>,
+}
+
+/// Removes an in-flight lookup entry if its thread ends unexpectedly.
+struct ClearInFlight {
+    in_flight: Arc<Mutex<HashMap<LookupKey, LookupWaiters>>>,
+    key: Option<LookupKey>,
+}
+
+impl Drop for ClearInFlight {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
 }
 
 /// Why one of the parts of the filter ended. The first end is the end of the filter.
@@ -474,21 +497,83 @@ impl Filter {
 
     async fn look_up(&self, host: &str, port: u16) -> SandyardResult<Vec<SocketAddr>> {
         let failed = |code: &str| Refusal::with_code(RefusalKind::NetworkBlocked, code, "");
-        let place = timeout(LOOKUP_WAIT, self.lookups.clone().acquire_owned()).await;
-        let Ok(Ok(place)) = place else {
-            return Err(failed("lookup-busy"));
+        let key = (host.to_owned(), port);
+        let limit = self.lookup_time;
+        let deadline = Instant::now() + limit;
+
+        // If a lookup for this name and port is already running, wait for its
+        // answer without taking one of the sixteen lookup places or a thread.
+        let mut answered = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(waiters) = map.get_mut(&key) {
+                waiters.retain(|tx| !tx.is_closed());
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                None
+            }
         };
-        let (answer, answered) = oneshot::channel();
-        let (host, limit) = (host.to_owned(), self.lookup_time);
-        let extra = self.spec.extra_own_addresses.clone();
-        thread::Builder::new()
-            .name("filter-lookup".to_owned())
-            .spawn(move || {
-                let _ = answer.send(resolve_and_check_host(&host, port, &extra, limit));
+
+        if answered.is_none() {
+            let place = timeout_at(deadline, self.lookups.clone().acquire_owned()).await;
+            let Ok(Ok(place)) = place else {
+                return Err(failed("lookup-timeout"));
+            };
+            let (tx, rx) = oneshot::channel();
+            let start = {
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(waiters) = map.get_mut(&key) {
+                    waiters.retain(|w| !w.is_closed());
+                    waiters.push(tx);
+                    false
+                } else {
+                    map.insert(key.clone(), vec![tx]);
+                    true
+                }
+            };
+            if start {
+                let in_flight = Arc::clone(&self.in_flight);
+                let looked_up = host.to_owned();
+                let key_for_thread = key.clone();
+                let spawned = thread::Builder::new()
+                    .name("filter-lookup".to_owned())
+                    .spawn(move || {
+                        let mut guard = ClearInFlight {
+                            in_flight: Arc::clone(&in_flight),
+                            key: Some(key_for_thread.clone()),
+                        };
+                        let result = lookup_host_blocking(&looked_up, port, limit);
+                        let waiters = {
+                            let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.key = None;
+                            map.remove(&key_for_thread).unwrap_or_default()
+                        };
+                        for waiter in waiters {
+                            let _ = waiter.send(result.clone());
+                        }
+                        // Hold the place until the lookup thread has really ended.
+                        drop(place);
+                    });
+                if spawned.is_err() {
+                    self.in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Err(failed("lookup-failed"));
+                }
+            } else {
                 drop(place);
-            })
-            .map_err(|_| failed("lookup-failed"))?;
-        answered.await.map_err(|_| failed("lookup-failed"))?
+            }
+            answered = Some(rx);
+        }
+
+        let ips = match timeout_at(deadline, answered.expect("receiver")).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => return Err(failed("lookup-failed")),
+            Err(_) => return Err(failed("lookup-timeout")),
+        };
+        check_looked_up(host, port, &ips, &self.spec.extra_own_addresses)
     }
 
     async fn connect(
@@ -881,8 +966,27 @@ fn is_client_hello(mut rest: &[u8]) -> Option<()> {
 }
 
 /// How plain HTTP begins, also in small letters. `PRI` begins HTTP/2.
-const HTTP_WORDS: [&[u8]; 10] = [
-    b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"PATCH", b"TRACE", b"CONNECT", b"PRI",
+const HTTP_WORDS: [&[u8]; 20] = [
+    b"GET",
+    b"POST",
+    b"HEAD",
+    b"PUT",
+    b"DELETE",
+    b"OPTIONS",
+    b"PATCH",
+    b"TRACE",
+    b"CONNECT",
+    b"PRI",
+    b"COPY",
+    b"LOCK",
+    b"MKCOL",
+    b"MOVE",
+    b"PROPFIND",
+    b"PROPPATCH",
+    b"QUERY",
+    b"REPORT",
+    b"SEARCH",
+    b"UNLOCK",
 ];
 /// More blanks than this before the first word are refused.
 const MAX_BLANKS: usize = 64;

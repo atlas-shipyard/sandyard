@@ -10,7 +10,7 @@ use crate::{
 };
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
@@ -539,6 +539,7 @@ fn receive(
         other_branch_count: 0,
         worktrees: Worktrees::default(),
         given: meta.given.clone(),
+        admitted: BTreeMap::new(),
         unpacked_bytes: bytes,
     })
 }
@@ -731,6 +732,11 @@ pub fn handover_locked(
 ) -> SandyardResult<HandoverSummary> {
     service::verify_active_cgroup_limits(limits)?;
     cleanup_handover(layout, lock)?;
+    let admitted = match crate::admit::read_admissions(layout) {
+        Ok(admitted) => admitted,
+        Err(e) if for_review => return Err(e),
+        Err(_) => BTreeMap::new(),
+    };
     let mut meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
     let recorded = meta.base_commit.clone();
     let tip = owner_tip(&meta)?;
@@ -865,6 +871,7 @@ pub fn handover_locked(
             }
             e
         })?;
+        summary.admitted = admitted;
         summary.uncommitted_count = inventory.files.min(10_000);
         summary.more_uncommitted = inventory.files > 10_000;
         summary.other_branch_count = inventory.extra;
