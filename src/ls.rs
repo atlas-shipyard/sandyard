@@ -1,20 +1,2263 @@
-//! `sandyard ls`: every yard on this computer. Only the command line is here so far.
+//! `sandyard ls`: lists every yard on this computer, as a table or as versioned JSON.
+//!
+//! This command never starts a yard, never executes anything inside a yard, never takes a yard
+//! lock, and never runs Git in a yard's copy. Unlanded commits are counted in the receiving
+//! repository only, with [`SafeGit::own`].
 
-use crate::types::{Refusal, SandyardPaths, SandyardResult};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Lists every yard, as a table or, with `json`, as data from [`crate::json`].
-pub fn run_ls_command(_paths: &SandyardPaths, _json: bool) -> SandyardResult<()> {
-    Err(Refusal::not_built("`sandyard ls`"))
+use serde::{Deserialize, Serialize};
+
+use crate::escape::escape_untrusted;
+use crate::folders::{
+    at, child, error, open_checked_file, optional_anchor, pinned, private, refuse,
+};
+use crate::safe_git::SafeGit;
+use crate::service::{manager, unit_name_for_run};
+use crate::types::{
+    CopyMetadata, LogEvent, PresetKind, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
+    Timestamp, YardId,
+};
+use crate::yards::{names, optional, read_copy_metadata, regular, resolved};
+
+/// Maximum bytes read from a yard's `identity` file (matches `yards.rs`).
+const MAX_IDENTITY_BYTES: u64 = 65_536;
+/// Maximum bytes read from a yard's `.lock` file (matches `supervisor.rs`).
+const MAX_LOCK_BYTES: u64 = 200;
+/// Maximum bytes read from the first line of a run's log file to find its start timestamp.
+const MAX_LOG_HEADER_BYTES: u64 = 65_536;
+/// Maximum directory depth when walking a yard for disk usage.
+const MAX_WALK_DEPTH: usize = 512;
+/// Maximum directory entries inspected per yard when computing disk usage.
+const MAX_WALK_ENTRIES: usize = 250_000;
+/// Maximum wall-clock time spent walking one yard for disk usage.
+const MAX_WALK_DURATION: Duration = Duration::from_secs(2);
+/// Maximum wall-clock time spent across all yards in one `sandyard ls` invocation.
+const MAX_TOTAL_DURATION: Duration = Duration::from_secs(15);
+/// Check the wall-clock deadline every N entries to avoid syscall overhead per file.
+const WALK_TIME_CHECK_STRIDE: usize = 256;
+/// Maximum characters shown per untrusted cell in the plain-text table (JSON keeps full values).
+const MAX_CELL_CHARS: usize = 200;
+
+/// The kind of a yard. Ordinary yards share the host kernel inside Bubblewrap and nono.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum YardKind {
+    Ordinary,
 }
 
-/// Take this test away when the code is built. Nothing else needs to change.
+impl YardKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+        }
+    }
+}
+
+/// Current state of a yard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum YardState {
+    Running,
+    Stopped,
+    Stale,
+    Broken,
+    Unknown,
+}
+
+impl YardState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Stale => "stale",
+            Self::Broken => "broken",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One yard entry reported by `sandyard ls` and `sandyard ls --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardEntry {
+    pub yard: YardId,
+    pub project: Option<String>,
+    pub worktree: Option<String>,
+    pub worktrees: Vec<String>,
+    pub kind: YardKind,
+    pub agent: Option<PresetKind>,
+    pub state: YardState,
+    pub reason: Option<String>,
+    pub run: Option<RunId>,
+    pub started_at: Option<Timestamp>,
+    pub memory_bytes: Option<u64>,
+    pub unlanded_commits: Option<u64>,
+    pub disk_bytes: Option<u64>,
+    pub disk_bytes_more: bool,
+}
+
+/// Complete list payload emitted by `sandyard ls --json` (wrapped with `schema_version` by
+/// [`crate::json`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsOutput {
+    pub yards: Vec<YardEntry>,
+}
+
+/// Copy of the `identity` file layout written by `yards.rs`.
+#[derive(Debug, Deserialize)]
+struct YardIdentity {
+    #[allow(dead_code)]
+    project_id: String,
+    preset: Option<PresetKind>,
+    project: String,
+}
+
+struct CopyRecord {
+    worktree: String,
+    meta: CopyMetadata,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RunStatus {
+    Stopped,
+    Running {
+        run_id: RunId,
+        started_at: Timestamp,
+        memory_bytes: Option<u64>,
+    },
+    Stale {
+        run_id: RunId,
+        started_at: Option<Timestamp>,
+        memory_bytes: Option<u64>,
+        reason: String,
+    },
+}
+
+enum UnlandedResult {
+    Known(u64),
+    Unknown,
+    Unsafe(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskUsage {
+    bytes: u64,
+    more: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LsLimits {
+    max_walk_depth: usize,
+    max_walk_entries: usize,
+    max_walk_duration: Duration,
+    max_total_duration: Duration,
+}
+
+impl LsLimits {
+    const fn standard() -> Self {
+        Self {
+            max_walk_depth: MAX_WALK_DEPTH,
+            max_walk_entries: MAX_WALK_ENTRIES,
+            max_walk_duration: MAX_WALK_DURATION,
+            max_total_duration: MAX_TOTAL_DURATION,
+        }
+    }
+}
+
+struct WalkBudget {
+    max_depth: usize,
+    max_entries: usize,
+    deadline: Instant,
+    entries_seen: usize,
+    truncated: bool,
+}
+
+impl WalkBudget {
+    fn from_limits(limits: LsLimits, now: Instant, overall_deadline: Instant) -> Self {
+        let walk_deadline = now
+            .checked_add(limits.max_walk_duration)
+            .map_or(overall_deadline, |d| d.min(overall_deadline));
+        Self {
+            max_depth: limits.max_walk_depth,
+            max_entries: limits.max_walk_entries,
+            deadline: walk_deadline,
+            entries_seen: 0,
+            truncated: false,
+        }
+    }
+
+    fn limit_exhausted(&self) -> bool {
+        self.entries_seen >= self.max_entries || Instant::now() >= self.deadline
+    }
+
+    fn record_entry(&mut self) -> bool {
+        self.entries_seen = self.entries_seen.saturating_add(1);
+        if self.entries_seen > self.max_entries
+            || (self.entries_seen.is_multiple_of(WALK_TIME_CHECK_STRIDE)
+                && Instant::now() >= self.deadline)
+        {
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// Lists every yard, as a table or, with `json`, as data from [`crate::json`].
+pub fn run_ls_command(paths: &SandyardPaths, json: bool) -> SandyardResult<()> {
+    let mut out = io::stdout().lock();
+    write_ls(paths, json, &mut out)
+}
+
+/// Writes `sandyard ls` output to `out`, either as a table or as one JSON line via [`crate::json`].
+pub fn write_ls(paths: &SandyardPaths, json: bool, out: &mut impl Write) -> SandyardResult<()> {
+    let list = collect_yards(paths)?;
+    if json {
+        crate::json::write_line(out, &list)
+    } else {
+        let text = format_table(&list);
+        match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+            written => written.map_err(|e| {
+                Refusal::new(
+                    RefusalKind::OutputFailed,
+                    format!("Could not write the list of yards: {e}."),
+                )
+            }),
+        }
+    }
+}
+
+/// Reads every yard on this computer without taking locks or executing code in any yard.
+///
+/// Problems with an individual yard (unsafe permissions, missing or corrupt metadata, unreachable
+/// user systemd for a leftover lock) produce a `broken` entry for that yard instead of hiding the
+/// rest of the list. Unsafe yard folders are never followed or read through. If the overall time
+/// limit is reached before every yard has been inspected, the remaining yards receive an `unknown`
+/// entry with a short reason and listing ends.
+pub fn collect_yards(paths: &SandyardPaths) -> SandyardResult<LsOutput> {
+    collect_yards_with_clock(paths, LsLimits::standard(), &mut Instant::now)
+}
+
+fn collect_yards_with_clock(
+    paths: &SandyardPaths,
+    limits: LsLimits,
+    now: &mut dyn FnMut() -> Instant,
+) -> SandyardResult<LsOutput> {
+    let overall_deadline = now() + limits.max_total_duration;
+    let paths = resolved(paths)?;
+    let Some(yards_root) = optional_anchor(&paths.yards_dir)? else {
+        return Ok(LsOutput { yards: Vec::new() });
+    };
+    private(&yards_root).map_err(at(&paths.yards_dir))?;
+
+    let reviews_root = match optional_anchor(&paths.reviews_dir)? {
+        Some(dir) => {
+            private(&dir).map_err(at(&paths.reviews_dir))?;
+            Some(dir)
+        }
+        None => None,
+    };
+
+    let mut yards = Vec::new();
+    for name in names(&yards_root).map_err(at(&paths.yards_dir))? {
+        let Ok(yard_id) = YardId::new(&name) else {
+            continue;
+        };
+        let current = now();
+        if current >= overall_deadline {
+            yards.push(unknown_timed_out_yard(yard_id));
+            continue;
+        }
+        if let Some(entry) = collect_one_yard(
+            &paths,
+            &yards_root,
+            reviews_root.as_ref(),
+            yard_id,
+            limits,
+            current,
+            overall_deadline,
+        ) {
+            yards.push(entry);
+        }
+    }
+
+    Ok(LsOutput { yards })
+}
+
+fn collect_one_yard(
+    paths: &SandyardPaths,
+    yards_root: &File,
+    reviews_root: Option<&File>,
+    yard_id: YardId,
+    limits: LsLimits,
+    started_yard: Instant,
+    overall_deadline: Instant,
+) -> Option<YardEntry> {
+    let yard_path = paths.yard_dir(&yard_id);
+    let yard_dir = match child(yards_root, Path::new(yard_id.as_str())) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => return Some(broken_unsafe_yard(yard_id, error(e).message)),
+    };
+    if let Err(e) = private(&yard_dir) {
+        return Some(broken_unsafe_yard(yard_id, e.message));
+    }
+
+    let mut problems: Vec<String> = Vec::new();
+
+    let (project, agent) = match read_identity(&yard_dir) {
+        Ok(Some(identity)) => (Some(project_root(&identity.project)), identity.preset),
+        Ok(None) => {
+            problems.push("missing identity file".to_owned());
+            (None, None)
+        }
+        Err(e) => {
+            problems.push(format!("identity: {}", e.message));
+            (None, None)
+        }
+    };
+
+    let (copies, copy_problems) = read_copies(&yard_dir, &yard_path);
+    problems.extend(copy_problems);
+    let (worktree, worktrees) = summarize_worktrees(&copies);
+
+    let status = match inspect_run(paths, &yard_dir, &yard_path, &yard_id, overall_deadline) {
+        Ok(status) => status,
+        Err(e) => {
+            problems.push(e.message);
+            RunStatus::Stopped
+        }
+    };
+
+    let review_repo_dir = paths.review_repo_dir(&yard_id);
+    let (unlanded_commits, review_dir_safe) =
+        match count_unlanded_commits(reviews_root, &review_repo_dir, &yard_id, &copies) {
+            UnlandedResult::Known(count) => (Some(count), true),
+            UnlandedResult::Unknown => (None, true),
+            UnlandedResult::Unsafe(msg) => {
+                problems.push(format!("review repository: {msg}"));
+                (None, false)
+            }
+        };
+
+    let mut disk = compute_disk_bytes_with_limits(
+        &yard_dir,
+        if review_dir_safe { reviews_root } else { None },
+        &yard_id,
+        limits,
+        started_yard,
+        overall_deadline,
+    );
+    if !review_dir_safe {
+        disk.more = true;
+    }
+
+    let (state, reason, run, started_at, memory_bytes) = match status {
+        RunStatus::Running {
+            run_id,
+            started_at,
+            memory_bytes,
+        } => {
+            if problems.is_empty() {
+                (
+                    YardState::Running,
+                    None,
+                    Some(run_id),
+                    Some(started_at),
+                    memory_bytes,
+                )
+            } else {
+                (
+                    YardState::Broken,
+                    Some(join_problems(&problems)),
+                    Some(run_id),
+                    Some(started_at),
+                    memory_bytes,
+                )
+            }
+        }
+        RunStatus::Stale {
+            run_id,
+            started_at,
+            memory_bytes,
+            reason: stale_reason,
+        } => {
+            if problems.is_empty() {
+                (
+                    YardState::Stale,
+                    Some(stale_reason),
+                    Some(run_id),
+                    started_at,
+                    memory_bytes,
+                )
+            } else {
+                problems.push(stale_reason);
+                (
+                    YardState::Broken,
+                    Some(join_problems(&problems)),
+                    Some(run_id),
+                    started_at,
+                    memory_bytes,
+                )
+            }
+        }
+        RunStatus::Stopped => {
+            if problems.is_empty() {
+                (YardState::Stopped, None, None, None, None)
+            } else {
+                (
+                    YardState::Broken,
+                    Some(join_problems(&problems)),
+                    None,
+                    None,
+                    None,
+                )
+            }
+        }
+    };
+
+    Some(YardEntry {
+        yard: yard_id,
+        project,
+        worktree,
+        worktrees,
+        kind: YardKind::Ordinary,
+        agent,
+        state,
+        reason,
+        run,
+        started_at,
+        memory_bytes,
+        unlanded_commits,
+        disk_bytes: Some(disk.bytes),
+        disk_bytes_more: disk.more,
+    })
+}
+
+fn broken_unsafe_yard(yard: YardId, reason: String) -> YardEntry {
+    let reason = if reason.trim().is_empty() {
+        "unsafe yard directory".to_owned()
+    } else {
+        reason
+    };
+    YardEntry {
+        yard,
+        project: None,
+        worktree: None,
+        worktrees: Vec::new(),
+        kind: YardKind::Ordinary,
+        agent: None,
+        state: YardState::Broken,
+        reason: Some(reason),
+        run: None,
+        started_at: None,
+        memory_bytes: None,
+        unlanded_commits: None,
+        disk_bytes: None,
+        disk_bytes_more: false,
+    }
+}
+
+fn unknown_timed_out_yard(yard: YardId) -> YardEntry {
+    YardEntry {
+        yard,
+        project: None,
+        worktree: None,
+        worktrees: Vec::new(),
+        kind: YardKind::Ordinary,
+        agent: None,
+        state: YardState::Unknown,
+        reason: Some("overall time limit reached before this yard was inspected".to_owned()),
+        run: None,
+        started_at: None,
+        memory_bytes: None,
+        unlanded_commits: None,
+        disk_bytes: None,
+        disk_bytes_more: false,
+    }
+}
+
+fn join_problems(problems: &[String]) -> String {
+    let joined: Vec<&str> = problems
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if joined.is_empty() {
+        "unreadable yard".to_owned()
+    } else {
+        joined.join("; ")
+    }
+}
+
+fn read_identity(yard_dir: &File) -> SandyardResult<Option<YardIdentity>> {
+    let info = match child(yard_dir, Path::new("identity")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    regular(&info)?;
+    let file = File::open(pinned(&info)).map_err(error)?;
+    let identity: YardIdentity =
+        serde_json::from_reader(file.take(MAX_IDENTITY_BYTES)).map_err(refuse)?;
+    if identity.project.is_empty() || project_root(&identity.project).is_empty() {
+        return Err(refuse("empty project path"));
+    }
+    Ok(Some(identity))
+}
+
+fn project_root(common_dir: &str) -> String {
+    let path = Path::new(common_dir);
+    if path.file_name() == Some(OsStr::new(".git"))
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return path_for_json(parent);
+    }
+    common_dir.to_owned()
+}
+
+/// Converts a filesystem path into a JSON-safe UTF-8 string. Valid UTF-8 paths stay exact (the
+/// JSON writer still escapes control/unseen characters on the wire); non-UTF-8 paths fall back to
+/// [`escape_untrusted`].
+fn path_for_json(path: &Path) -> String {
+    match path.to_str() {
+        Some(valid) => valid.to_owned(),
+        None => escape_untrusted(path.as_os_str().as_bytes(), usize::MAX),
+    }
+}
+
+fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<String>) {
+    let mut records = Vec::new();
+    let mut problems = Vec::new();
+    let entry_names = match names(yard_dir) {
+        Ok(entry_names) => entry_names,
+        Err(e) => {
+            problems.push(format!("cannot list yard folder: {}", e.message));
+            return (records, problems);
+        }
+    };
+    for name in entry_names {
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !stem.starts_with("copy-") || stem.contains('.') {
+            continue;
+        }
+        let meta_path = yard_path.join(&name);
+        let modified = match child(yard_dir, Path::new(&name)) {
+            Ok(file) => file.metadata().ok().and_then(|m| m.modified().ok()),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                problems.push(format!("{name}: {}", error(e).message));
+                continue;
+            }
+        };
+        let meta = match read_copy_metadata(&meta_path) {
+            Ok(meta) => meta,
+            Err(_) if meta_path.symlink_metadata().is_err() => continue,
+            Err(e) => {
+                problems.push(format!("{name}: {}", e.message));
+                continue;
+            }
+        };
+        let worktree = path_for_json(&meta.place.worktree);
+        if worktree.is_empty() {
+            problems.push(format!("{name}: empty worktree path"));
+            continue;
+        }
+        records.push(CopyRecord {
+            worktree,
+            meta,
+            modified,
+        });
+    }
+    (records, problems)
+}
+
+fn summarize_worktrees(copies: &[CopyRecord]) -> (Option<String>, Vec<String>) {
+    let all: BTreeSet<&str> = copies.iter().map(|c| c.worktree.as_str()).collect();
+    let worktrees: Vec<String> = all.into_iter().map(str::to_owned).collect();
+    let primary = copies
+        .iter()
+        .max_by(|a, b| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| b.worktree.cmp(&a.worktree))
+        })
+        .map(|c| c.worktree.clone());
+    (primary, worktrees)
+}
+
+fn inspect_run(
+    paths: &SandyardPaths,
+    yard_dir: &File,
+    yard_path: &Path,
+    yard_id: &YardId,
+    overall_deadline: Instant,
+) -> SandyardResult<RunStatus> {
+    let Some(lock) = optional(yard_dir, ".lock").map_err(at(yard_path))? else {
+        return Ok(RunStatus::Stopped);
+    };
+    let lock_meta = regular(&lock).map_err(at(&yard_path.join(".lock")))?;
+    let mut raw = Vec::new();
+    File::open(pinned(&lock))
+        .and_then(|file| file.take(MAX_LOCK_BYTES).read_to_end(&mut raw))
+        .map_err(error)
+        .map_err(at(&yard_path.join(".lock")))?;
+    let Ok(name) = String::from_utf8(raw) else {
+        return Ok(RunStatus::Stopped);
+    };
+    let Ok(run_id) = RunId::new(name) else {
+        return Ok(RunStatus::Stopped);
+    };
+
+    // Reuse `supervisor::running` as the single decision for whether a run holds this yard.
+    if let Some(active_run) = crate::supervisor::running(yard_path)? {
+        let unit = unit_name_for_run(&active_run);
+        let log_start = start_time_from_log(paths, &active_run, yard_id);
+        let service = if Instant::now() >= overall_deadline {
+            None
+        } else {
+            match query_service_info(&unit) {
+                Ok(info) => info,
+                Err(_) if log_start.is_some() => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let started_at = log_start
+            .or_else(|| service.as_ref().and_then(|s| s.started_at))
+            .or_else(|| timestamp_from_system_time(lock_meta.modified().ok()));
+        let Some(started_at) = started_at else {
+            return Ok(RunStatus::Stopped);
+        };
+        let memory_bytes = service
+            .as_ref()
+            .and_then(|s| read_cgroup_memory(&unit, &s.control_group, s.main_pid));
+        return Ok(RunStatus::Running {
+            run_id: active_run,
+            started_at,
+            memory_bytes,
+        });
+    }
+
+    if Instant::now() >= overall_deadline {
+        return Err(refuse("overall time limit reached while checking service"));
+    }
+
+    // `supervisor::running` says no run holds `.lock`. Check whether the named systemd unit is
+    // still active anyway (a stale service whose process no longer holds the yard lock).
+    let unit = unit_name_for_run(&run_id);
+    let Some(service) = query_service_info(&unit)? else {
+        return Ok(RunStatus::Stopped);
+    };
+    Ok(classify_non_running_service(
+        paths, yard_id, &run_id, &unit, &service,
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ServiceInfo {
+    load_state: String,
+    active_state: String,
+    main_pid: u32,
+    control_group: String,
+    started_at: Option<Timestamp>,
+}
+
+impl ServiceInfo {
+    fn is_active(&self) -> bool {
+        self.load_state == "loaded" && !matches!(self.active_state.as_str(), "inactive" | "failed")
+    }
+}
+
+fn query_service_info(unit: &str) -> SandyardResult<Option<ServiceInfo>> {
+    let reply = manager(
+        "/usr/bin/systemctl",
+        &[
+            "show",
+            "--all",
+            "--timestamp=unix",
+            "-p",
+            "LoadState,ActiveState,MainPID,ControlGroup,ActiveEnterTimestamp,InactiveExitTimestamp",
+            unit,
+        ],
+    )?;
+    Ok(parse_service_info(&reply))
+}
+
+fn classify_non_running_service(
+    paths: &SandyardPaths,
+    yard_id: &YardId,
+    run_id: &RunId,
+    unit: &str,
+    service: &ServiceInfo,
+) -> RunStatus {
+    if !service.is_active() {
+        return RunStatus::Stopped;
+    }
+    let started_at = start_time_from_log(paths, run_id, yard_id).or(service.started_at);
+    let memory_bytes = read_cgroup_memory(unit, &service.control_group, service.main_pid);
+    RunStatus::Stale {
+        run_id: run_id.clone(),
+        started_at,
+        memory_bytes,
+        reason: format!(
+            "stale service ({}) does not hold the yard lock; stop with `sandyard stop --run {}`",
+            service.active_state,
+            run_id.as_str(),
+        ),
+    }
+}
+
+fn parse_service_info(reply: &str) -> Option<ServiceInfo> {
+    let field = |key: &str| reply.lines().find_map(|l| l.strip_prefix(key));
+    let load_state = field("LoadState=")?.to_owned();
+    let active_state = field("ActiveState=")?.to_owned();
+    let main_pid = field("MainPID=")?.trim().parse::<u32>().ok()?;
+    let control_group = field("ControlGroup=").unwrap_or_default().trim().to_owned();
+    let started_at = field("ActiveEnterTimestamp=")
+        .and_then(parse_unix_timestamp)
+        .or_else(|| field("InactiveExitTimestamp=").and_then(parse_unix_timestamp));
+    Some(ServiceInfo {
+        load_state,
+        active_state,
+        main_pid,
+        control_group,
+        started_at,
+    })
+}
+
+fn parse_unix_timestamp(raw: &str) -> Option<Timestamp> {
+    let secs = raw.trim().strip_prefix('@')?.parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    secs.checked_mul(1_000).map(Timestamp::from_unix_ms)
+}
+
+fn timestamp_from_system_time(time: Option<SystemTime>) -> Option<Timestamp> {
+    let duration = time?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    u64::try_from(duration.as_millis())
+        .ok()
+        .map(Timestamp::from_unix_ms)
+}
+
+fn start_time_from_log(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    yard_id: &YardId,
+) -> Option<Timestamp> {
+    let name = format!("{}.jsonl", run_id.as_str());
+    let checked = open_checked_file(&paths.logs_dir, Path::new(&name), true).ok()?;
+    let mut bytes = Vec::new();
+    File::open(checked.fd_path())
+        .and_then(|file| file.take(MAX_LOG_HEADER_BYTES).read_to_end(&mut bytes))
+        .ok()?;
+    let end = bytes.iter().position(|&b| b == b'\n')?;
+    let event: LogEvent = serde_json::from_slice(&bytes[..end]).ok()?;
+    match event {
+        LogEvent::Start {
+            time,
+            run_id: log_run,
+            yard: log_yard,
+            ..
+        } if log_run == *run_id && log_yard == *yard_id => Some(time),
+        _ => None,
+    }
+}
+
+fn read_cgroup_memory(unit: &str, control_group: &str, main_pid: u32) -> Option<u64> {
+    let proc_group;
+    let group = if !control_group.is_empty() {
+        control_group
+    } else {
+        if main_pid == 0 {
+            return None;
+        }
+        proc_group = fs::read_to_string(format!("/proc/{main_pid}/cgroup"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))?
+            .to_owned();
+        &proc_group
+    };
+    let cgroup_dir = validated_cgroup_dir(group, unit)?;
+    let raw = fs::read_to_string(cgroup_dir.join("memory.current")).ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
+fn validated_cgroup_dir(group: &str, unit: &str) -> Option<PathBuf> {
+    let relative = Path::new(group).strip_prefix("/").ok()?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    if relative.file_name() != Some(OsStr::new(unit)) {
+        return None;
+    }
+    Some(Path::new("/sys/fs/cgroup").join(relative))
+}
+
+/// Counts commits not yet landed in the receiving repository ONLY. Never executes Git in a yard's
+/// copy or in the owner's project. Returns `Unknown` before the first `sandyard diff` or when Git
+/// cannot read the receiving repository.
+fn count_unlanded_commits(
+    reviews_root: Option<&File>,
+    review_repo_dir: &Path,
+    yard_id: &YardId,
+    copies: &[CopyRecord],
+) -> UnlandedResult {
+    let Some(reviews_root) = reviews_root else {
+        return UnlandedResult::Unknown;
+    };
+    let review_dir = match child(reviews_root, Path::new(yard_id.as_str())) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == ErrorKind::NotFound => return UnlandedResult::Unknown,
+        Err(e) => return UnlandedResult::Unsafe(error(e).message),
+    };
+    if let Err(e) = private(&review_dir) {
+        return UnlandedResult::Unsafe(e.message);
+    }
+
+    let Ok(parsed) = SafeGit::own(review_repo_dir)
+        .args([
+            "rev-parse",
+            "refs/heads/base^{commit}",
+            "refs/heads/review^{commit}",
+        ])
+        .run()
+    else {
+        return UnlandedResult::Unknown;
+    };
+    if parsed.status_code != 0 {
+        return UnlandedResult::Unknown;
+    }
+    let Ok(text) = std::str::from_utf8(&parsed.stdout) else {
+        return UnlandedResult::Unknown;
+    };
+    let mut lines = text.lines();
+    let (Some(base), Some(review), None) = (lines.next(), lines.next(), lines.next()) else {
+        return UnlandedResult::Unknown;
+    };
+    if !is_oid(base) || !is_oid(review) {
+        return UnlandedResult::Unknown;
+    }
+    if base == review || copies.iter().any(|copy| copy.meta.base_commit == review) {
+        return UnlandedResult::Known(0);
+    }
+
+    let mut excluded: Vec<&str> = vec![base];
+    for copy in copies {
+        let candidate = copy.meta.base_commit.as_str();
+        if candidate != base && is_oid(candidate) && !excluded.contains(&candidate) {
+            let check = SafeGit::own(review_repo_dir)
+                .args([
+                    "rev-parse",
+                    "-q",
+                    "--verify",
+                    &format!("{candidate}^{{commit}}"),
+                ])
+                .run();
+            if check.is_ok_and(|out| out.status_code == 0) {
+                excluded.push(candidate);
+            }
+        }
+    }
+
+    let mut args = vec!["rev-list", "--count", review, "--not"];
+    args.extend(excluded);
+    args.push("--");
+    let Ok(counted) = SafeGit::own(review_repo_dir).args(args).run() else {
+        return UnlandedResult::Unknown;
+    };
+    if counted.status_code != 0 {
+        return UnlandedResult::Unknown;
+    }
+    match std::str::from_utf8(counted.stdout.trim_ascii())
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(count) => UnlandedResult::Known(count),
+        None => UnlandedResult::Unknown,
+    }
+}
+
+fn is_oid(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Computes allocated disk bytes for the yard directory and (if present and safe) its receiving
+/// repository, without following symlinks, without double-counting hard-linked inodes, and within
+/// a bounded entry/depth/time budget. Any entry that cannot be counted for any reason sets `more`.
+fn compute_disk_bytes_with_limits(
+    yard_dir: &File,
+    reviews_root: Option<&File>,
+    yard_id: &YardId,
+    limits: LsLimits,
+    now: Instant,
+    overall_deadline: Instant,
+) -> DiskUsage {
+    let mut seen = HashSet::new();
+    let mut budget = WalkBudget::from_limits(limits, now, overall_deadline);
+    let mut total = dir_disk_bytes_with_budget(yard_dir, &mut seen, &mut budget);
+    if let Some(reviews_root) = reviews_root {
+        match child(reviews_root, Path::new(yard_id.as_str())) {
+            Ok(review_dir) => {
+                if private(&review_dir).is_err() || budget.limit_exhausted() {
+                    budget.truncated = true;
+                } else {
+                    total = total.saturating_add(dir_disk_bytes_with_budget(
+                        &review_dir,
+                        &mut seen,
+                        &mut budget,
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                budget.truncated = true;
+            }
+        }
+    }
+    DiskUsage {
+        bytes: total,
+        more: budget.truncated,
+    }
+}
+
+fn dir_disk_bytes_with_budget(
+    root: &File,
+    seen: &mut HashSet<(u64, u64)>,
+    budget: &mut WalkBudget,
+) -> u64 {
+    let mut total = match root.metadata() {
+        Ok(m) => m.blocks().saturating_mul(512),
+        Err(_) => {
+            budget.truncated = true;
+            0
+        }
+    };
+    let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+    while let Some((rel, depth)) = stack.pop() {
+        if budget.limit_exhausted() {
+            budget.truncated = true;
+            break;
+        }
+        let opened;
+        let dir = if rel.as_os_str().is_empty() {
+            root
+        } else {
+            let Ok(next) = child(root, &rel) else {
+                budget.truncated = true;
+                continue;
+            };
+            opened = next;
+            &opened
+        };
+        let Ok(entries) = fs::read_dir(pinned(dir)) else {
+            budget.truncated = true;
+            continue;
+        };
+        for entry in entries {
+            if !budget.record_entry() {
+                return total;
+            }
+            let Ok(entry) = entry else {
+                budget.truncated = true;
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                budget.truncated = true;
+                continue;
+            };
+            if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() {
+                if depth < budget.max_depth {
+                    let next = if rel.as_os_str().is_empty() {
+                        PathBuf::from(entry.file_name())
+                    } else {
+                        rel.join(entry.file_name())
+                    };
+                    stack.push((next, depth + 1));
+                } else {
+                    budget.truncated = true;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Formats `output` as a human-readable table with every untrusted text escaped and capped.
+pub fn format_table(output: &LsOutput) -> String {
+    if output.yards.is_empty() {
+        return "No yards.\n".to_owned();
+    }
+    let show_reason = output.yards.iter().any(|entry| entry.reason.is_some());
+    let mut headers: Vec<String> = [
+        "YARD", "STATE", "KIND", "AGENT", "RUN", "STARTED", "MEMORY", "UNLANDED", "DISK",
+        "PROJECT", "WORKTREE",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if show_reason {
+        headers.push("REASON".to_owned());
+    }
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(output.yards.len());
+    for entry in &output.yards {
+        let disk_cell = match entry.disk_bytes {
+            Some(bytes) if entry.disk_bytes_more => format!(">{}", format_bytes(bytes)),
+            Some(bytes) => format_bytes(bytes),
+            None => "-".to_owned(),
+        };
+        let mut row = vec![
+            entry.yard.as_str().to_owned(),
+            entry.state.as_str().to_owned(),
+            entry.kind.as_str().to_owned(),
+            entry.agent.map_or("none", PresetKind::as_str).to_owned(),
+            entry
+                .run
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |id| id.as_str().to_owned()),
+            entry
+                .started_at
+                .map_or_else(|| "-".to_owned(), |ts| ts.to_rfc3339()),
+            entry
+                .memory_bytes
+                .map_or_else(|| "-".to_owned(), format_bytes),
+            entry
+                .unlanded_commits
+                .map_or_else(|| "-".to_owned(), |n| n.to_string()),
+            disk_cell,
+            entry
+                .project
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), escape_cell),
+            format_worktrees_cell(entry),
+        ];
+        if show_reason {
+            row.push(
+                entry
+                    .reason
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), escape_cell),
+            );
+        }
+        rows.push(row);
+    }
+
+    let mut widths: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row.iter()) {
+            *width = (*width).max(display_width(cell));
+        }
+    }
+
+    let mut out = String::new();
+    write_row(&mut out, &headers, &widths);
+    for row in &rows {
+        write_row(&mut out, row, &widths);
+    }
+    out
+}
+
+fn escape_cell(text: &str) -> String {
+    escape_untrusted(text.as_bytes(), MAX_CELL_CHARS)
+}
+
+fn format_worktrees_cell(entry: &YardEntry) -> String {
+    if entry.worktrees.is_empty() {
+        return entry
+            .worktree
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), escape_cell);
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for (idx, wt) in entry.worktrees.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let remaining = MAX_CELL_CHARS.saturating_sub(used + sep.len());
+        if idx > 0 && remaining < 16 {
+            let rest = entry.worktrees.len() - idx;
+            out.push_str(&format!(", … (+{rest} more)"));
+            break;
+        }
+        out.push_str(sep);
+        let piece = escape_untrusted(wt.as_bytes(), remaining.max(1));
+        used += sep.len() + piece.chars().count();
+        out.push_str(&piece);
+    }
+    out
+}
+
+fn write_row(out: &mut String, row: &[String], widths: &[usize]) {
+    for (idx, (cell, &width)) in row.iter().zip(widths.iter()).enumerate() {
+        out.push_str(cell);
+        if idx + 1 < row.len() {
+            let pad = width.saturating_sub(display_width(cell)) + 2;
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+    out.push('\n');
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let c = ch as u32;
+    if c < 0x20 || (0x7f..=0x9f).contains(&c) {
+        return 0;
+    }
+    if c < 0x7f {
+        return 1;
+    }
+    if matches!(
+        c,
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff
+            | 0xfe20..=0xfe2f
+    ) {
+        return 0;
+    }
+    if matches!(
+        c,
+        0x1100..=0x115f
+            | 0x2329..=0x232a
+            | 0x2e80..=0x303e
+            | 0x3041..=0x33ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0xa4cf
+            | 0xa960..=0xa97f
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1faff
+            | 0x20000..=0x3fffd
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Formats a byte count using binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else if bytes < GIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::cli::assert_not_built;
+    use super::*;
+    use crate::folders::ensure_private_dir;
+    use crate::json::{SCHEMA_VERSION, VERSION_FIELD, to_line};
+    use crate::types::{RecordedPlace, escape_control_chars};
+    use crate::yards::write_copy_metadata;
+    use serde_json::{Value, json};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const LS_SCHEMA: &str = include_str!("../docs/schema/ls.json");
+
+    fn schema_validator() -> jsonschema::Validator {
+        let schema: Value = serde_json::from_str(LS_SCHEMA).unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    fn golden_fixture() -> LsOutput {
+        LsOutput {
+            yards: vec![
+                YardEntry {
+                    yard: YardId::new("yard-1").unwrap(),
+                    project: Some("/projects/alpha".into()),
+                    worktree: Some("/projects/alpha".into()),
+                    worktrees: vec!["/projects/alpha".into()],
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Running,
+                    reason: None,
+                    run: Some(RunId::new("run-1").unwrap()),
+                    started_at: Some(Timestamp::parse_rfc3339("2026-12-15T01:02:03.456Z").unwrap()),
+                    memory_bytes: Some(20 * 1024 * 1024),
+                    unlanded_commits: Some(2),
+                    disk_bytes: Some(512 * 1024),
+                    disk_bytes_more: false,
+                },
+                YardEntry {
+                    yard: YardId::new("claude-1").unwrap(),
+                    project: Some("/projects/beta".into()),
+                    worktree: Some("/projects/beta-wt".into()),
+                    worktrees: vec!["/projects/beta".into(), "/projects/beta-wt".into()],
+                    kind: YardKind::Ordinary,
+                    agent: Some(PresetKind::Claude),
+                    state: YardState::Stopped,
+                    reason: None,
+                    run: None,
+                    started_at: None,
+                    memory_bytes: None,
+                    unlanded_commits: None,
+                    disk_bytes: Some(4096),
+                    disk_bytes_more: false,
+                },
+                YardEntry {
+                    yard: YardId::new("stale-1").unwrap(),
+                    project: Some("/projects/gamma".into()),
+                    worktree: Some("/projects/gamma".into()),
+                    worktrees: vec!["/projects/gamma".into()],
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Stale,
+                    reason: Some(
+                        "stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`"
+                            .into(),
+                    ),
+                    run: Some(RunId::new("run-9").unwrap()),
+                    started_at: Some(Timestamp::parse_rfc3339("2026-12-15T00:10:00.000Z").unwrap()),
+                    memory_bytes: Some(8 * 1024 * 1024),
+                    unlanded_commits: Some(0),
+                    disk_bytes: Some(8192),
+                    disk_bytes_more: true,
+                },
+                YardEntry {
+                    yard: YardId::new("broken-1").unwrap(),
+                    project: None,
+                    worktree: None,
+                    worktrees: Vec::new(),
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Broken,
+                    reason: Some("expected private directory (0700)".into()),
+                    run: None,
+                    started_at: None,
+                    memory_bytes: None,
+                    unlanded_commits: None,
+                    disk_bytes: None,
+                    disk_bytes_more: false,
+                },
+                YardEntry {
+                    yard: YardId::new("unknown-1").unwrap(),
+                    project: None,
+                    worktree: None,
+                    worktrees: Vec::new(),
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Unknown,
+                    reason: Some(
+                        "overall time limit reached before this yard was inspected".into(),
+                    ),
+                    run: None,
+                    started_at: None,
+                    memory_bytes: None,
+                    unlanded_commits: None,
+                    disk_bytes: None,
+                    disk_bytes_more: false,
+                },
+            ],
+        }
+    }
 
     #[test]
-    fn ls_says_that_it_is_not_built() {
-        assert_not_built(&["ls"], "`sandyard ls`");
-        assert_not_built(&["ls", "--json"], "`sandyard ls`");
+    fn golden_fixture_matches_schema_and_exact_json() {
+        let validator = schema_validator();
+        let line = to_line(&golden_fixture()).unwrap();
+        assert_eq!(line.matches('\n').count(), 1);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value[VERSION_FIELD], SCHEMA_VERSION);
+        assert!(
+            validator.is_valid(&value),
+            "schema rejected golden fixture: {:?}",
+            validator.iter_errors(&value).collect::<Vec<_>>()
+        );
+
+        let expected = concat!(
+            r#"{"schema_version":1,"yards":["#,
+            r#"{"agent":null,"disk_bytes":524288,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":20971520,"#,
+            r#""project":"/projects/alpha","reason":null,"run":"run-1","started_at":"2026-12-15T01:02:03.456Z","#,
+            r#""state":"running","unlanded_commits":2,"worktree":"/projects/alpha","#,
+            r#""worktrees":["/projects/alpha"],"yard":"yard-1"},"#,
+            r#"{"agent":"claude","disk_bytes":4096,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
+            r#""project":"/projects/beta","reason":null,"run":null,"started_at":null,"#,
+            r#""state":"stopped","unlanded_commits":null,"worktree":"/projects/beta-wt","#,
+            r#""worktrees":["/projects/beta","/projects/beta-wt"],"yard":"claude-1"},"#,
+            r#"{"agent":null,"disk_bytes":8192,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":8388608,"#,
+            r#""project":"/projects/gamma","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
+            r#""run":"run-9","started_at":"2026-12-15T00:10:00.000Z","state":"stale","unlanded_commits":0,"#,
+            r#""worktree":"/projects/gamma","worktrees":["/projects/gamma"],"yard":"stale-1"},"#,
+            r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
+            r#""project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
+            r#""state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"broken-1"},"#,
+            r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
+            r#""project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
+            r#""state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"unknown-1"}]}"#,
+            "\n"
+        );
+        assert_eq!(line, expected);
+    }
+
+    /// F90: removing or retyping any field without bumping `schema_version` must fail validation.
+    #[test]
+    fn schema_rejects_removed_or_retyped_fields_and_wrong_version() {
+        let validator = schema_validator();
+        let base: Value = serde_json::from_str(&to_line(&golden_fixture()).unwrap()).unwrap();
+        assert!(validator.is_valid(&base));
+
+        let mut missing_version = base.clone();
+        missing_version
+            .as_object_mut()
+            .unwrap()
+            .remove(VERSION_FIELD);
+        assert!(!validator.is_valid(&missing_version));
+
+        let mut wrong_version = base.clone();
+        wrong_version[VERSION_FIELD] = json!(SCHEMA_VERSION + 1);
+        assert!(!validator.is_valid(&wrong_version));
+
+        let mut missing_yards = base.clone();
+        missing_yards.as_object_mut().unwrap().remove("yards");
+        assert!(!validator.is_valid(&missing_yards));
+
+        let mut extra_top = base.clone();
+        extra_top["extra"] = json!(true);
+        assert!(!validator.is_valid(&extra_top));
+
+        let fields = [
+            ("yard", json!(123)),
+            ("project", json!(false)),
+            ("worktree", json!(42)),
+            ("worktrees", json!("not-an-array")),
+            ("kind", json!("unknown-kind")),
+            ("agent", json!("unknown-agent")),
+            ("state", json!("paused")),
+            ("reason", json!(123)),
+            ("run", json!(99)),
+            ("started_at", json!("not-a-timestamp")),
+            ("memory_bytes", json!("20MiB")),
+            ("unlanded_commits", json!("2")),
+            ("disk_bytes", json!(-1)),
+            ("disk_bytes_more", json!("yes")),
+        ];
+        for (field, wrong_type) in fields {
+            let mut removed = base.clone();
+            removed["yards"][0].as_object_mut().unwrap().remove(field);
+            assert!(
+                !validator.is_valid(&removed),
+                "schema should reject missing field {field}"
+            );
+
+            let mut retyped = base.clone();
+            retyped["yards"][0][field] = wrong_type;
+            assert!(
+                !validator.is_valid(&retyped),
+                "schema should reject retyped field {field}"
+            );
+        }
+
+        let mut extra_entry_field = base.clone();
+        extra_entry_field["yards"][0]["unexpected"] = json!(1);
+        assert!(!validator.is_valid(&extra_entry_field));
+    }
+
+    #[test]
+    fn schema_enforces_cross_field_rules() {
+        let validator = schema_validator();
+        let base: Value = serde_json::from_str(&to_line(&golden_fixture()).unwrap()).unwrap();
+
+        // Running with unreadable cgroup memory (`memory_bytes: null`) MUST remain valid.
+        let mut running_no_mem = base.clone();
+        running_no_mem["yards"][0]["memory_bytes"] = Value::Null;
+        assert!(validator.is_valid(&running_no_mem));
+
+        // Running with missing run, started_at, project, disk_bytes, or non-null reason fails.
+        for (field, bad) in [
+            ("run", Value::Null),
+            ("started_at", Value::Null),
+            ("project", Value::Null),
+            ("disk_bytes", Value::Null),
+            ("reason", json!("unexpected")),
+        ] {
+            let mut mutated = base.clone();
+            mutated["yards"][0][field] = bad;
+            assert!(
+                !validator.is_valid(&mutated),
+                "running yard with invalid {field} should be rejected"
+            );
+        }
+
+        // Stopped with non-null run, started_at, memory_bytes, reason, or null project/disk fails.
+        for (field, bad) in [
+            ("run", json!("run-1")),
+            ("started_at", json!("2026-12-15T01:02:03.456Z")),
+            ("memory_bytes", json!(4096)),
+            ("reason", json!("why")),
+            ("project", Value::Null),
+            ("disk_bytes", Value::Null),
+        ] {
+            let mut mutated = base.clone();
+            mutated["yards"][1][field] = bad;
+            assert!(
+                !validator.is_valid(&mutated),
+                "stopped yard with invalid {field} should be rejected"
+            );
+        }
+
+        // Stale without run or reason fails.
+        for field in ["run", "reason", "project", "disk_bytes"] {
+            let mut mutated = base.clone();
+            mutated["yards"][2][field] = Value::Null;
+            assert!(
+                !validator.is_valid(&mutated),
+                "stale yard with null {field} should be rejected"
+            );
+        }
+
+        // Broken without reason fails; broken with disk_bytes: null and disk_bytes_more: true fails.
+        let mut broken_no_reason = base.clone();
+        broken_no_reason["yards"][3]["reason"] = Value::Null;
+        assert!(!validator.is_valid(&broken_no_reason));
+
+        let mut null_disk_more = base.clone();
+        null_disk_more["yards"][3]["disk_bytes_more"] = json!(true);
+        assert!(!validator.is_valid(&null_disk_more));
+
+        // Broken with run: null cannot carry started_at or memory_bytes.
+        let mut broken_mem_no_run = base.clone();
+        broken_mem_no_run["yards"][3]["memory_bytes"] = json!(1024);
+        assert!(!validator.is_valid(&broken_mem_no_run));
+
+        // Unknown without reason, or with run/started_at/memory_bytes fails.
+        for (field, bad) in [
+            ("reason", Value::Null),
+            ("run", json!("run-1")),
+            ("started_at", json!("2026-12-15T01:02:03.456Z")),
+            ("memory_bytes", json!(4096)),
+        ] {
+            let mut mutated = base.clone();
+            mutated["yards"][4][field] = bad;
+            assert!(
+                !validator.is_valid(&mutated),
+                "unknown yard with invalid {field} should be rejected"
+            );
+        }
+
+        // worktree / worktrees mismatch in both directions fails.
+        let mut wt_null_with_list = base.clone();
+        wt_null_with_list["yards"][0]["worktree"] = Value::Null;
+        assert!(!validator.is_valid(&wt_null_with_list));
+
+        let mut wt_set_with_empty = base.clone();
+        wt_set_with_empty["yards"][3]["worktree"] = json!("/projects/ghost");
+        assert!(!validator.is_valid(&wt_set_with_empty));
+    }
+
+    fn scratch_dir() -> tempfile::TempDir {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target).unwrap()
+    }
+
+    fn write_valid_yard(
+        paths: &SandyardPaths,
+        name: &str,
+        project: &str,
+        worktree: Option<&str>,
+        lock_contents: &str,
+    ) -> PathBuf {
+        let id = YardId::new(name).unwrap();
+        let yard_dir = paths.yard_dir(&id);
+        ensure_private_dir(&yard_dir).unwrap();
+        ensure_private_dir(&yard_dir.join("home")).unwrap();
+
+        let lock_path = yard_dir.join(".lock");
+        fs::write(&lock_path, lock_contents).unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let identity_path = yard_dir.join("identity");
+        fs::write(
+            &identity_path,
+            serde_json::to_string(&json!({
+                "project_id": format!("pid-{name}"),
+                "preset": null,
+                "project": format!("{project}/.git"),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        if let Some(wt) = worktree {
+            let meta = CopyMetadata {
+                branch: "main".into(),
+                base_commit: "1111111111111111111111111111111111111111".into(),
+                place: RecordedPlace {
+                    worktree: PathBuf::from(wt),
+                    git_dir: PathBuf::from(format!("{project}/.git")),
+                    common_dir: PathBuf::from(format!("{project}/.git")),
+                },
+                reviewed_commit: None,
+                reviewed_base: None,
+                reviewed_branch: None,
+                places_left_behind: 0,
+                landing_started: None,
+                given: Vec::new(),
+                taken_over: Vec::new(),
+                told: Vec::new(),
+                uncommitted_excluded: Vec::new(),
+                secret_warnings: Vec::new(),
+                has_submodules: false,
+                has_git_lfs: false,
+                neutral_author: false,
+            };
+            write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
+        }
+        yard_dir
+    }
+
+    #[test]
+    fn empty_yards_dir_outputs_clean_table_and_valid_json() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let mut table = Vec::new();
+        write_ls(&paths, false, &mut table).unwrap();
+        assert_eq!(String::from_utf8(table).unwrap(), "No yards.\n");
+
+        let mut data = Vec::new();
+        write_ls(&paths, true, &mut data).unwrap();
+        let line = String::from_utf8(data).unwrap();
+        assert_eq!(line, "{\"schema_version\":1,\"yards\":[]}\n");
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert!(schema_validator().is_valid(&parsed));
+    }
+
+    #[test]
+    fn table_escapes_control_codes_and_shows_every_field() {
+        let mut fixture = golden_fixture();
+        fixture.yards[0].project = Some("/projects/\x1b[31mred\u{202e}".into());
+        fixture.yards[0].worktree = Some("/wt/\nline".into());
+        fixture.yards[0].worktrees = vec!["/wt/\nline".into()];
+        fixture.yards[3].reason = Some("bad \x1b]0;title\x07\u{202e}folder".into());
+
+        let table = format_table(&fixture);
+        for line in table.lines() {
+            assert_eq!(
+                escape_control_chars(line, false),
+                line,
+                "unescaped control char in {line:?}"
+            );
+        }
+        assert!(table.contains("YARD"));
+        assert!(table.contains("REASON"));
+        assert!(table.contains("yard-1"));
+        assert!(table.contains("running"));
+        assert!(table.contains("ordinary"));
+        assert!(table.contains("run-1"));
+        assert!(table.contains("2026-12-15T01:02:03.456Z"));
+        assert!(table.contains("20.0 MiB"));
+        assert!(table.contains("512.0 KiB"));
+        assert!(table.contains(">8.0 KiB"));
+        assert!(table.contains("claude-1"));
+        assert!(table.contains("claude"));
+        assert!(table.contains("stopped"));
+        assert!(table.contains("stale-1"));
+        assert!(table.contains("stale"));
+        assert!(table.contains("broken-1"));
+        assert!(table.contains("broken"));
+        assert!(table.contains(r"\x1b[31mred\u{202e}"));
+        assert!(table.contains(r"/wt/\nline"));
+        assert!(table.contains(r"bad \x1b]0;title\x07\u{202e}folder"));
+    }
+
+    #[test]
+    fn table_cuts_long_names_and_aligns_wide_characters() {
+        let long_name = format!("/projects/{}", "a".repeat(5_000));
+        let mut fixture = golden_fixture();
+        fixture.yards.truncate(2);
+        fixture.yards[0].project = Some(long_name.clone());
+        fixture.yards[0].worktree = Some(long_name.clone());
+        fixture.yards[0].worktrees = vec![long_name.clone()];
+        fixture.yards[1].project = Some("/projects/漢字".into());
+        fixture.yards[1].worktree = Some("/wt/😀".into());
+        fixture.yards[1].worktrees = vec!["/wt/😀".into()];
+
+        // JSON keeps the full 5,000-character name untouched.
+        let json_line = to_line(&fixture).unwrap();
+        let parsed: LsOutput = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(parsed.yards[0].project.as_deref(), Some(long_name.as_str()));
+        assert_eq!(
+            parsed.yards[0].worktree.as_deref(),
+            Some(long_name.as_str())
+        );
+
+        // Table cuts long cells so rows stay compact.
+        let table = format_table(&fixture);
+        assert!(
+            table.len() < 2_500,
+            "table was not bounded for 5000-char name: {} bytes",
+            table.len()
+        );
+        assert!(table.contains(r"\…("), "{table}");
+
+        // Wide CJK characters are counted as display width 2 so WORKTREE aligns across rows.
+        let wide_only = LsOutput {
+            yards: vec![
+                YardEntry {
+                    yard: YardId::new("w1").unwrap(),
+                    project: Some("漢字".into()),
+                    worktree: Some("wt1".into()),
+                    worktrees: vec!["wt1".into()],
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Stopped,
+                    reason: None,
+                    run: None,
+                    started_at: None,
+                    memory_bytes: None,
+                    unlanded_commits: None,
+                    disk_bytes: Some(0),
+                    disk_bytes_more: false,
+                },
+                YardEntry {
+                    yard: YardId::new("w2").unwrap(),
+                    project: Some("abcd".into()),
+                    worktree: Some("wt2".into()),
+                    worktrees: vec!["wt2".into()],
+                    kind: YardKind::Ordinary,
+                    agent: None,
+                    state: YardState::Stopped,
+                    reason: None,
+                    run: None,
+                    started_at: None,
+                    memory_bytes: None,
+                    unlanded_commits: None,
+                    disk_bytes: Some(0),
+                    disk_bytes_more: false,
+                },
+            ],
+        };
+        let aligned = format_table(&wide_only);
+        let lines: Vec<&str> = aligned.lines().collect();
+        let col1 = display_width(lines[1].split("wt1").next().unwrap());
+        let col2 = display_width(lines[2].split("wt2").next().unwrap());
+        assert_eq!(col1, col2, "wide characters misaligned:\n{aligned}");
+    }
+
+    #[test]
+    fn disk_usage_ignores_symlinks_and_deduplicates_hard_links() {
+        let dir = scratch_dir();
+        let outside = dir.path().join("outside-big");
+        fs::write(&outside, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+
+        let yard = dir.path().join("yard");
+        let checked = ensure_private_dir(&yard).unwrap();
+        let data = yard.join("data.bin");
+        fs::write(&data, vec![b'a'; 128 * 1024]).unwrap();
+        fs::hard_link(&data, yard.join("link1.bin")).unwrap();
+        fs::hard_link(&data, yard.join("link2.bin")).unwrap();
+        symlink(&outside, yard.join("escape-file")).unwrap();
+        symlink(dir.path(), yard.join("escape-dir")).unwrap();
+
+        let root = File::from(checked.into_fd());
+        let now = Instant::now();
+        let mut budget =
+            WalkBudget::from_limits(LsLimits::standard(), now, now + MAX_TOTAL_DURATION);
+        let bytes = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut budget);
+        assert!(!budget.truncated);
+        assert!(bytes >= 128 * 1024, "expected >= 128 KiB, got {bytes}");
+        assert!(
+            bytes < 256 * 1024,
+            "hard links or symlinks inflated disk usage: {bytes}"
+        );
+    }
+
+    #[test]
+    fn disk_usage_stops_at_entry_depth_and_time_limits_with_more_flag() {
+        let dir = scratch_dir();
+        let yard = dir.path().join("yard");
+        let checked = ensure_private_dir(&yard).unwrap();
+        for i in 0..10 {
+            fs::write(yard.join(format!("f{i}.bin")), vec![b'z'; 8192]).unwrap();
+        }
+        let deep = yard.join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.bin"), vec![b'y'; 8192]).unwrap();
+
+        let root = File::from(checked.into_fd());
+
+        // Entry limit hit.
+        let mut entry_budget = WalkBudget {
+            max_depth: MAX_WALK_DEPTH,
+            max_entries: 3,
+            deadline: Instant::now() + Duration::from_secs(10),
+            entries_seen: 0,
+            truncated: false,
+        };
+        let partial = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut entry_budget);
+        assert!(entry_budget.truncated);
+        assert!(partial > 0);
+
+        // Depth limit hit.
+        let mut depth_budget = WalkBudget {
+            max_depth: 1,
+            max_entries: MAX_WALK_ENTRIES,
+            deadline: Instant::now() + Duration::from_secs(10),
+            entries_seen: 0,
+            truncated: false,
+        };
+        let _ = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut depth_budget);
+        assert!(depth_budget.truncated);
+
+        // Time limit hit.
+        let mut time_budget = WalkBudget {
+            max_depth: MAX_WALK_DEPTH,
+            max_entries: MAX_WALK_ENTRIES,
+            deadline: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+            entries_seen: 0,
+            truncated: false,
+        };
+        let _ = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut time_budget);
+        assert!(time_budget.truncated);
+
+        // Full walk fits comfortably within standard budget.
+        let now = Instant::now();
+        let mut full_budget =
+            WalkBudget::from_limits(LsLimits::standard(), now, now + MAX_TOTAL_DURATION);
+        let full = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut full_budget);
+        assert!(!full_budget.truncated);
+        assert!(
+            full > partial,
+            "full={full} should exceed partial={partial}"
+        );
+    }
+
+    #[test]
+    fn walk_limits_are_bounded() {
+        let limits = std::hint::black_box(LsLimits::standard());
+        assert!(limits.max_walk_depth > 0 && limits.max_walk_depth <= 1024);
+        assert!(limits.max_walk_entries > 0 && limits.max_walk_entries <= 500_000);
+        assert!(
+            limits.max_walk_duration > Duration::ZERO
+                && limits.max_walk_duration <= Duration::from_secs(10)
+        );
+        assert!(
+            limits.max_total_duration > Duration::ZERO
+                && limits.max_total_duration <= Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn collect_wires_walk_caps_to_disk_bytes_more_in_json_and_table() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+
+        let yard_dir = write_valid_yard(
+            &paths,
+            "yard-capped",
+            "/projects/capped",
+            Some("/projects/capped"),
+            "",
+        );
+        for i in 0..10 {
+            fs::write(yard_dir.join(format!("f{i}.bin")), vec![b'a'; 8192]).unwrap();
+        }
+        let deep = yard_dir.join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.bin"), vec![b'b'; 8192]).unwrap();
+
+        // Standard limits: full walk completes with disk_bytes_more == false.
+        let full = collect_yards(&paths).unwrap();
+        assert_eq!(full.yards.len(), 1);
+        assert!(!full.yards[0].disk_bytes_more);
+        let full_table = format_table(&full);
+        assert!(!full_table.contains('>'), "{full_table}");
+
+        let cases = [
+            (
+                "entry cap",
+                LsLimits {
+                    max_walk_entries: 3,
+                    ..LsLimits::standard()
+                },
+            ),
+            (
+                "depth cap",
+                LsLimits {
+                    max_walk_depth: 1,
+                    ..LsLimits::standard()
+                },
+            ),
+            (
+                "duration cap",
+                LsLimits {
+                    max_walk_duration: Duration::ZERO,
+                    ..LsLimits::standard()
+                },
+            ),
+        ];
+
+        for (label, limits) in cases {
+            let list = collect_yards_with_clock(&paths, limits, &mut Instant::now).unwrap();
+            assert_eq!(list.yards.len(), 1, "{label}");
+            let entry = &list.yards[0];
+            assert!(
+                entry.disk_bytes_more,
+                "{label} must set disk_bytes_more=true"
+            );
+            assert!(entry.disk_bytes.is_some(), "{label}");
+
+            let line = to_line(&list).unwrap();
+            let value: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                schema_validator().is_valid(&value),
+                "{label} failed schema: {:?}",
+                schema_validator().iter_errors(&value).collect::<Vec<_>>()
+            );
+            assert_eq!(value["yards"][0]["disk_bytes_more"], json!(true), "{label}");
+
+            let table = format_table(&list);
+            assert!(
+                table.contains('>'),
+                "{label} must show '>' prefix in table:\n{table}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_usage_sets_more_when_path_exceeds_path_max_or_dir_is_unreadable() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+
+        // 1. Nested path longer than Linux PATH_MAX (4096 bytes): 30 folders of 200 'd's.
+        let deep_yard = write_valid_yard(
+            &paths,
+            "deep-yard",
+            "/projects/deep",
+            Some("/projects/deep"),
+            "",
+        );
+        let seg = "d".repeat(200);
+        let mut cur = File::open(&deep_yard).unwrap();
+        for _ in 0..30 {
+            let next_path = pinned(&cur).join(&seg);
+            fs::create_dir(&next_path).unwrap();
+            cur = child(&cur, Path::new(&seg)).unwrap();
+        }
+        fs::write(pinned(&cur).join("big.bin"), vec![b'x'; 256 * 1024]).unwrap();
+
+        let list = collect_yards(&paths).unwrap();
+        let entry = list
+            .yards
+            .iter()
+            .find(|y| y.yard.as_str() == "deep-yard")
+            .unwrap();
+        assert!(
+            entry.disk_bytes_more,
+            "ENAMETOOLONG (>4096-byte path) must set disk_bytes_more=true"
+        );
+        let table = format_table(&list);
+        assert!(table.contains('>'), "{table}");
+
+        // 2. Unreadable (mode 0000) subdirectory inside a yard also sets disk_bytes_more=true.
+        let locked_yard = write_valid_yard(
+            &paths,
+            "locked-sub",
+            "/projects/locked",
+            Some("/projects/locked"),
+            "",
+        );
+        let secret_sub = locked_yard.join("no-read");
+        fs::create_dir(&secret_sub).unwrap();
+        fs::write(secret_sub.join("inside.bin"), vec![b'z'; 16 * 1024]).unwrap();
+        fs::set_permissions(&secret_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let list2 = collect_yards(&paths).unwrap();
+        // Restore permissions immediately so tempdir cleanup succeeds.
+        fs::set_permissions(&secret_sub, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let locked_entry = list2
+            .yards
+            .iter()
+            .find(|y| y.yard.as_str() == "locked-sub")
+            .unwrap();
+        assert!(
+            locked_entry.disk_bytes_more,
+            "unreadable subdirectory must set disk_bytes_more=true"
+        );
+    }
+
+    #[test]
+    fn overall_time_limit_marks_remaining_yards_unknown() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+
+        write_valid_yard(
+            &paths,
+            "a-first",
+            "/projects/first",
+            Some("/projects/first"),
+            "",
+        );
+        // Give b-second and c-third leftover `.lock` names to prove they are NOT inspected
+        // (and systemd is never invoked for them) once the overall deadline expires.
+        write_valid_yard(
+            &paths,
+            "b-second",
+            "/projects/second",
+            Some("/projects/second"),
+            "run-never-checked-b",
+        );
+        write_valid_yard(
+            &paths,
+            "c-third",
+            "/projects/third",
+            Some("/projects/third"),
+            "run-never-checked-c",
+        );
+
+        let base = Instant::now();
+        let mut calls = 0usize;
+        let mut fake_clock = || {
+            calls += 1;
+            // Call 1 computes overall_deadline; call 2 checks a-first (within budget);
+            // call 3+ checks b-second and c-third (past MAX_TOTAL_DURATION).
+            if calls <= 2 {
+                base
+            } else {
+                base + MAX_TOTAL_DURATION + Duration::from_secs(1)
+            }
+        };
+
+        let list = collect_yards_with_clock(&paths, LsLimits::standard(), &mut fake_clock).unwrap();
+        assert_eq!(list.yards.len(), 3);
+
+        let first = &list.yards[0];
+        assert_eq!(first.yard.as_str(), "a-first");
+        assert_eq!(first.state, YardState::Stopped);
+        assert_eq!(first.reason, None);
+
+        for name in ["b-second", "c-third"] {
+            let entry = list.yards.iter().find(|y| y.yard.as_str() == name).unwrap();
+            assert_eq!(entry.state, YardState::Unknown);
+            assert_eq!(entry.project, None);
+            assert_eq!(entry.run, None);
+            assert_eq!(entry.disk_bytes, None);
+            assert!(!entry.disk_bytes_more);
+            assert!(
+                entry.reason.as_deref().unwrap().contains("time limit"),
+                "{entry:?}"
+            );
+        }
+
+        let line = to_line(&list).unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            schema_validator().is_valid(&value),
+            "timed-out list failed schema: {:?}",
+            schema_validator().iter_errors(&value).collect::<Vec<_>>()
+        );
+
+        let table = format_table(&list);
+        assert!(table.contains("REASON"), "{table}");
+        assert!(table.contains("unknown"), "{table}");
+        assert!(table.contains("time limit"), "{table}");
+    }
+
+    #[test]
+    fn parses_service_info_classifies_stale_and_validates_cgroup_paths() {
+        let reply = "\
+LoadState=loaded\n\
+ActiveState=active\n\
+MainPID=4242\n\
+ControlGroup=/user.slice/user-1000.slice/user@1000.service/sandyard.slice/sandyard-run-1.service\n\
+ActiveEnterTimestamp=@1797296523\n";
+        let info = parse_service_info(reply).unwrap();
+        assert_eq!(info.load_state, "loaded");
+        assert_eq!(info.active_state, "active");
+        assert_eq!(info.main_pid, 4242);
+        assert!(info.is_active());
+        assert_eq!(
+            info.started_at,
+            Some(Timestamp::from_unix_ms(1_797_296_523_000))
+        );
+
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_id = YardId::new("yard-1").unwrap();
+        let run_id = RunId::new("run-1").unwrap();
+        let stale = classify_non_running_service(
+            &paths,
+            &yard_id,
+            &run_id,
+            "sandyard-run-1.service",
+            &info,
+        );
+        match stale {
+            RunStatus::Stale {
+                run_id: r,
+                started_at,
+                reason,
+                ..
+            } => {
+                assert_eq!(r, run_id);
+                assert_eq!(started_at, info.started_at);
+                assert!(reason.contains("stale service"), "{reason}");
+                assert!(reason.contains("run-1"), "{reason}");
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+
+        let inactive = parse_service_info(
+            "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nActiveEnterTimestamp=@0\n",
+        )
+        .unwrap();
+        assert!(!inactive.is_active());
+        assert_eq!(
+            classify_non_running_service(
+                &paths,
+                &yard_id,
+                &run_id,
+                "sandyard-run-1.service",
+                &inactive
+            ),
+            RunStatus::Stopped
+        );
+
+        assert_eq!(
+            validated_cgroup_dir(&info.control_group, "sandyard-run-1.service"),
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/sandyard.slice/sandyard-run-1.service"
+            ))
+        );
+        assert_eq!(
+            validated_cgroup_dir("/../etc/sandyard-run-1.service", "sandyard-run-1.service"),
+            None
+        );
+        assert_eq!(
+            validated_cgroup_dir("/user.slice/other.service", "sandyard-run-1.service"),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_skips_staging_dirs_and_reads_stopped_yard_without_systemd() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yards_root = ensure_private_dir(&paths.yards_dir).unwrap();
+        drop(yards_root);
+
+        // Staging directory must be ignored.
+        ensure_private_dir(&paths.yards_dir.join(".tmp-yard-9")).unwrap();
+
+        let id = YardId::new("yard-1").unwrap();
+        let yard_dir = paths.yard_dir(&id);
+        ensure_private_dir(&yard_dir).unwrap();
+        ensure_private_dir(&yard_dir.join("home")).unwrap();
+
+        let lock_path = yard_dir.join(".lock");
+        fs::write(&lock_path, "").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let identity_path = yard_dir.join("identity");
+        fs::write(
+            &identity_path,
+            r#"{"project_id":"pid","preset":"codex","project":"/tmp/proj/.git"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let meta = CopyMetadata {
+            branch: "main".into(),
+            base_commit: "1111111111111111111111111111111111111111".into(),
+            place: RecordedPlace {
+                worktree: PathBuf::from("/tmp/proj-wt"),
+                git_dir: PathBuf::from("/tmp/proj/.git/worktrees/proj-wt"),
+                common_dir: PathBuf::from("/tmp/proj/.git"),
+            },
+            reviewed_commit: None,
+            reviewed_base: None,
+            reviewed_branch: None,
+            places_left_behind: 0,
+            landing_started: None,
+            given: Vec::new(),
+            taken_over: Vec::new(),
+            told: Vec::new(),
+            uncommitted_excluded: Vec::new(),
+            secret_warnings: Vec::new(),
+            has_submodules: false,
+            has_git_lfs: false,
+            neutral_author: false,
+        };
+        write_copy_metadata(&yard_dir.join("copy-wt1.json"), &meta).unwrap();
+
+        let list = collect_yards(&paths).unwrap();
+        assert_eq!(list.yards.len(), 1);
+        let entry = &list.yards[0];
+        assert_eq!(entry.yard, id);
+        assert_eq!(entry.project.as_deref(), Some("/tmp/proj"));
+        assert_eq!(entry.worktree.as_deref(), Some("/tmp/proj-wt"));
+        assert_eq!(entry.worktrees, vec!["/tmp/proj-wt"]);
+        assert_eq!(entry.kind, YardKind::Ordinary);
+        assert_eq!(entry.agent, Some(PresetKind::Codex));
+        assert_eq!(entry.state, YardState::Stopped);
+        assert_eq!(entry.reason, None);
+        assert_eq!(entry.run, None);
+        assert_eq!(entry.started_at, None);
+        assert_eq!(entry.memory_bytes, None);
+        assert_eq!(entry.unlanded_commits, None);
+        assert!(entry.disk_bytes.unwrap() > 0);
+        assert!(!entry.disk_bytes_more);
+    }
+
+    #[test]
+    fn collect_isolates_broken_yards_and_never_reads_unsafe_folders() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+
+        // 1. Healthy yard before the broken ones.
+        write_valid_yard(
+            &paths,
+            "a-good",
+            "/projects/good-a",
+            Some("/projects/good-a"),
+            "",
+        );
+
+        // 2. Corrupt copy-*.json in an otherwise valid yard.
+        let corrupt_dir = write_valid_yard(
+            &paths,
+            "b-corrupt-copy",
+            "/projects/corrupt",
+            Some("/projects/corrupt"),
+            "",
+        );
+        let bad_copy = corrupt_dir.join("copy-a.json");
+        fs::write(&bad_copy, "{trunc").unwrap();
+        fs::set_permissions(&bad_copy, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Unsafe yard folder (mode 0755) containing a planted marker identity that must NEVER be read.
+        let unsafe_dir = write_valid_yard(
+            &paths,
+            "c-unsafe-mode",
+            "/projects/SECRET_0755_MARKER",
+            Some("/projects/SECRET_0755_MARKER"),
+            "",
+        );
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 4. Symlink yard entry pointing to a valid folder with a planted marker that must NEVER be followed.
+        let target = dir.path().join("symlink-target");
+        ensure_private_dir(&target).unwrap();
+        fs::write(
+            target.join("identity"),
+            r#"{"project_id":"p","preset":null,"project":"/projects/SECRET_SYMLINK_MARKER/.git"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(target.join("identity"), fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, paths.yards_dir.join("d-symlink")).unwrap();
+
+        // 5. Half-deleted yard without identity, still holding 128 KiB on disk.
+        let no_id_dir = paths.yards_dir.join("e-no-identity");
+        ensure_private_dir(&no_id_dir).unwrap();
+        fs::write(no_id_dir.join("leftover.bin"), vec![b'q'; 128 * 1024]).unwrap();
+
+        // 6. Healthy yard after all the broken ones.
+        write_valid_yard(
+            &paths,
+            "z-good",
+            "/projects/good-z",
+            Some("/projects/good-z"),
+            "",
+        );
+
+        let list = collect_yards(&paths).unwrap();
+        let line = to_line(&list).unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            schema_validator().is_valid(&value),
+            "broken list failed schema: {:?}",
+            schema_validator().iter_errors(&value).collect::<Vec<_>>()
+        );
+        assert!(!line.contains("SECRET_0755_MARKER"));
+        assert!(!line.contains("SECRET_SYMLINK_MARKER"));
+
+        assert_eq!(list.yards.len(), 6);
+        let by_name = |name: &str| list.yards.iter().find(|y| y.yard.as_str() == name).unwrap();
+
+        assert_eq!(by_name("a-good").state, YardState::Stopped);
+        assert_eq!(by_name("z-good").state, YardState::Stopped);
+
+        let corrupt = by_name("b-corrupt-copy");
+        assert_eq!(corrupt.state, YardState::Broken);
+        assert_eq!(corrupt.project.as_deref(), Some("/projects/corrupt"));
+        assert!(corrupt.reason.as_deref().unwrap().contains("copy-a.json"));
+        assert!(corrupt.disk_bytes.unwrap() > 0);
+
+        let unsafe_mode = by_name("c-unsafe-mode");
+        assert_eq!(unsafe_mode.state, YardState::Broken);
+        assert_eq!(unsafe_mode.project, None);
+        assert_eq!(unsafe_mode.disk_bytes, None);
+        assert!(!unsafe_mode.disk_bytes_more);
+        assert!(unsafe_mode.reason.as_deref().unwrap().contains("0700"));
+
+        let sym = by_name("d-symlink");
+        assert_eq!(sym.state, YardState::Broken);
+        assert_eq!(sym.project, None);
+        assert_eq!(sym.disk_bytes, None);
+        assert!(sym.reason.is_some());
+
+        let no_id = by_name("e-no-identity");
+        assert_eq!(no_id.state, YardState::Broken);
+        assert_eq!(no_id.project, None);
+        assert!(no_id.reason.as_deref().unwrap().contains("identity"));
+        assert!(no_id.disk_bytes.unwrap() >= 128 * 1024);
+    }
+
+    #[test]
+    fn format_bytes_uses_binary_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GiB");
     }
 }

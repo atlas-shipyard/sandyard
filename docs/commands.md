@@ -170,9 +170,9 @@ sandyard log
 
 ## sandyard ls
 
-List every yard on this computer, with what it does and what it holds.
+List every yard on this computer, with what it does and what it holds, without starting any yard, taking any lock, or running Git inside a yard's copy.
 
-This command is not built yet. It refuses with `not-built` and exit code 69, and does nothing.
+Unlanded commits are counted in the receiving repository only, so `UNLANDED` (`unlanded_commits` in JSON) shows `-` (`null` in JSON) before the first `sandyard diff` or when that repository cannot be read. A yard whose service is still active without holding the lock shows as `stale`; a yard whose folder or metadata cannot be read safely (or whose leftover `.lock` cannot be checked because user systemd is unreachable) shows as `broken` with a reason, while every other yard is still listed. If the overall listing time limit is reached before every yard has been inspected, the remaining yards show as `unknown` with a short reason. When the disk walk hits its limit or cannot count an entry, it prefixes the size with `>` (`disk_bytes_more: true` in JSON). The JSON shape is given in [docs/schema/ls.json](schema/ls.json).
 
 ```sh
 sandyard ls --json

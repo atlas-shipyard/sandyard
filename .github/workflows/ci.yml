@@ -468,7 +468,7 @@ jobs:
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
             sleep 1
           done
-          cargo test --no-fail-fast --test supervisor --test run --test unattended --test complete --test leftovers --test log --test hints --test budget --test reserve --test update -- --test-threads=2 --show-output 2>&1 | tee target/log
+          cargo test --no-fail-fast --test supervisor --test run --test unattended --test complete --test leftovers --test log --test ls --test hints --test budget --test reserve --test update -- --test-threads=2 --show-output 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
           export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
           cargo test --test codex -- --ignored --exact --show-output codex_welcome_screen_and_stop 2>&1 | tee target/log

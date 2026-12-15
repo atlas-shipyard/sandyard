@@ -1,0 +1,2836 @@
+//! Integration and security tests for the secret store and GitHub App pushing setup:
+//! - Secret store (`src/secrets.rs`, F66 store half)
+//! - GitHub App key handling, RS256 JWTs, and narrow single-repository installation tokens (`F74`)
+//! - Default-branch ruleset checks using a short-lived `administration: read` token (`F76`,
+//!   including `current_user_can_bypass == "never"` across repository and organization rulesets)
+//! - Workflow trigger warnings on `.github/workflows` (`F77`)
+//! - Absence of secrets from environment variables, command line, logs, errors, debug strings, and
+//!   non-secret state files
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, Permissions};
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use sandyard::cli::run_with_args;
+use sandyard::push::github::{
+    GitHubEndpoint, PermissionAccess, PushTarget, TOKEN_RENEWAL_AGE, TokenMintRequest,
+    check_project_workflows, check_rule_against, load_app_credentials, mint_installation_token,
+    parse_rsa_key_pair, push_target_for_yard, run_push_off, run_push_on_with, sign_app_jwt,
+    store_app_credentials,
+};
+use sandyard::secrets::{
+    SecretBytes, SecretScope, StorageMode, list_scoped, list_secrets, read_scoped, read_secret,
+    read_secret_with_creds_bin, remove_scoped, remove_secret, secret_exists_scoped,
+    secrets_dir_path, store_scoped, store_secret, store_secret_with_creds_bin,
+};
+use sandyard::types::{
+    NOT_BUILT_EXIT_CODE, REFUSAL_EXIT_CODE, RefusalKind, SandyardPaths, Timestamp, YardId,
+};
+use sandyard::yards::{acquire_yard, identify_project};
+
+/// Creates a throwaway test workspace below `target/` (never `/tmp` or the real home).
+fn target_tempdir() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&base).expect("create target");
+    tempfile::tempdir_in(base).expect("create throwaway tempdir in target")
+}
+
+/// Generates a fresh throwaway 2048-bit RSA keypair in PKCS#8 PEM format (and optionally PKCS#1
+/// traditional PEM format) in memory using `/usr/bin/openssl`, never touching any host key.
+fn generate_throwaway_rsa_pem(pkcs1: bool) -> Vec<u8> {
+    let generated = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .expect("run openssl genpkey");
+    assert!(
+        generated.status.success(),
+        "openssl genpkey failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    if !pkcs1 {
+        return generated.stdout;
+    }
+    let mut child = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args(["pkey", "-traditional"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run openssl pkey -traditional");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&generated.stdout)
+            .expect("feed pkcs8 to openssl pkey");
+    }
+    let out = child.wait_with_output().expect("wait openssl pkey");
+    assert!(
+        out.status.success(),
+        "openssl pkey -traditional failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// Generates a throwaway Root CA (`CA:TRUE`) and an RFC-5280 end-entity TLS server certificate
+/// (`CA:FALSE`, `serverAuth`, `subjectAltName=DNS:<dns_name>`) signed by that Root CA. Returns
+/// `(ca_cert_pem, leaf_cert_pem, leaf_key_pem)`.
+fn generate_tls_cert(dir: &Path, label: &str, dns_name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let ca_cert_path = dir.join(format!("{label}-ca-cert.pem"));
+    let ca_key_path = dir.join(format!("{label}-ca-key.pem"));
+    let csr_path = dir.join(format!("{label}-leaf.csr"));
+    let leaf_cert_path = dir.join(format!("{label}-leaf-cert.pem"));
+    let leaf_key_path = dir.join(format!("{label}-leaf-key.pem"));
+    let ext_path = dir.join(format!("{label}-leaf.ext"));
+
+    let ca_out = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=Sandyard Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-days",
+            "1",
+            "-keyout",
+        ])
+        .arg(&ca_key_path)
+        .arg("-out")
+        .arg(&ca_cert_path)
+        .output()
+        .expect("run openssl req CA");
+    assert!(
+        ca_out.status.success(),
+        "openssl CA failed: {}",
+        String::from_utf8_lossy(&ca_out.stderr)
+    );
+
+    let csr_out = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args([
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            &format!("/CN={dns_name}"),
+            "-keyout",
+        ])
+        .arg(&leaf_key_path)
+        .arg("-out")
+        .arg(&csr_path)
+        .output()
+        .expect("run openssl req CSR");
+    assert!(
+        csr_out.status.success(),
+        "openssl CSR failed: {}",
+        String::from_utf8_lossy(&csr_out.stderr)
+    );
+
+    fs::write(
+        &ext_path,
+        format!(
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature,keyEncipherment\n\
+             extendedKeyUsage=serverAuth\n\
+             subjectAltName=DNS:{dns_name}\n"
+        ),
+    )
+    .unwrap();
+
+    let sign_out = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args(["x509", "-req", "-in"])
+        .arg(&csr_path)
+        .arg("-CA")
+        .arg(&ca_cert_path)
+        .arg("-CAkey")
+        .arg(&ca_key_path)
+        .arg("-CAcreateserial")
+        .arg("-days")
+        .arg("1")
+        .arg("-extfile")
+        .arg(&ext_path)
+        .arg("-out")
+        .arg(&leaf_cert_path)
+        .output()
+        .expect("run openssl x509 sign");
+    assert!(
+        sign_out.status.success(),
+        "openssl x509 sign failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+
+    let ca_pem = fs::read(&ca_cert_path).unwrap();
+    let leaf_pem = fs::read(&leaf_cert_path).unwrap();
+    let leaf_key = fs::read(&leaf_key_path).unwrap();
+    for p in [
+        &ca_cert_path,
+        &ca_key_path,
+        &csr_path,
+        &leaf_cert_path,
+        &leaf_key_path,
+        &ext_path,
+        &dir.join(format!("{label}-ca-cert.srl")),
+    ] {
+        let _ = fs::remove_file(p);
+    }
+    (ca_pem, leaf_pem, leaf_key)
+}
+
+fn root_store_from_pem(cert_pem: &[u8]) -> rustls::RootCertStore {
+    let mut store = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(cert_pem) {
+        store.add(cert.expect("parse cert pem")).expect("add root");
+    }
+    store
+}
+
+/// Initializes a clean throwaway Git repository with an initial commit and `origin` remote, never
+/// touching the owner's `$HOME` or `$XDG_CONFIG_HOME`.
+fn init_git_project(root: &Path, remote_url: Option<&str>) -> PathBuf {
+    let repo = root.join("project");
+    let fake_home = root.join("git-empty-home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin")
+            .env("HOME", &fake_home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    fs::write(repo.join("README.md"), "throwaway fixture\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "Initial commit",
+    ]);
+    if let Some(url) = remote_url {
+        run_git(&["remote", "add", "origin", url]);
+    }
+    repo
+}
+
+// ---------------------------------------------------------------------------
+// Local Verified-TLS Fake GitHub Server
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct CannedReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    chunked: bool,
+}
+
+impl CannedReply {
+    fn json(status: u16, val: &Value) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(val).unwrap(),
+            chunked: false,
+        }
+    }
+
+    fn json_chunked(status: u16, val: &Value) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(val).unwrap(),
+            chunked: true,
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+            chunked: false,
+        }
+    }
+}
+
+type HandlerFn = Arc<dyn Fn(&RecordedRequest) -> CannedReply + Send + Sync>;
+
+struct FakeGitHubServer {
+    addr: SocketAddr,
+    cert_pem: Vec<u8>,
+    tcp_connections: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    stopped: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeGitHubServer {
+    fn start(dir: &Path, dns_name: &str, handler: HandlerFn) -> Self {
+        let (ca_pem, leaf_pem, key_pem) = generate_tls_cert(dir, "fake-gh", dns_name);
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&leaf_pem)
+            .map(|c| c.unwrap())
+            .collect();
+        let key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+
+        #[allow(deprecated)]
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+
+        let tcp_connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let tcp_counter = Arc::clone(&tcp_connections);
+        let req_log = Arc::clone(&requests);
+        let stop_flag = Arc::clone(&stopped);
+
+        let join = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).unwrap();
+                let mut tasks = Vec::new();
+                while let Ok((tcp, _)) = listener.accept().await {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tcp_counter.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    let req_log = Arc::clone(&req_log);
+                    let handler = Arc::clone(&handler);
+                    tasks.push(tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        if let Some(req) = read_one_http_request(&mut tls).await {
+                            let reply = handler(&req);
+                            req_log.lock().unwrap().push(req);
+                            let _ = write_http_reply(&mut tls, &reply).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }));
+                }
+                for task in tasks {
+                    let _ = task.await;
+                }
+            });
+        });
+
+        Self {
+            addr,
+            cert_pem: ca_pem,
+            tcp_connections,
+            requests,
+            stopped,
+            join: Some(join),
+        }
+    }
+
+    fn trusted_endpoint(&self, server_name: &str) -> GitHubEndpoint {
+        GitHubEndpoint::for_test(self.addr, server_name, root_store_from_pem(&self.cert_pem))
+            .unwrap()
+    }
+
+    fn connection_count(&self) -> usize {
+        self.tcp_connections.load(Ordering::SeqCst)
+    }
+
+    fn take_requests(&self) -> Vec<RecordedRequest> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl Drop for FakeGitHubServer {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+async fn read_one_http_request<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Option<RecordedRequest> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 65_536 {
+            return None;
+        }
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+
+    let mut content_len = 0usize;
+    let mut authorization = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.parse().ok()?;
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.to_owned());
+            }
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Some(RecordedRequest {
+        method,
+        path,
+        authorization,
+        body,
+    })
+}
+
+async fn write_http_reply<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    reply: &CannedReply,
+) -> std::io::Result<()> {
+    let mut out = format!("HTTP/1.1 {} OK\r\nConnection: close\r\n", reply.status).into_bytes();
+    for (k, v) in &reply.headers {
+        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if reply.chunked {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+        let mid = reply.body.len() / 2;
+        for part in [&reply.body[..mid], &reply.body[mid..]] {
+            if !part.is_empty() {
+                out.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                out.extend_from_slice(part);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+    } else {
+        out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", reply.body.len()).as_bytes());
+        out.extend_from_slice(&reply.body);
+    }
+    stream.write_all(&out).await?;
+    stream.flush().await
+}
+
+fn base64url_decode(s: &str) -> Vec<u8> {
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("invalid base64url byte: {b}"),
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let n = (u32::from(val(bytes[i])) << 18)
+            | (u32::from(val(bytes[i + 1])) << 12)
+            | (u32::from(val(bytes[i + 2])) << 6)
+            | u32::from(val(bytes[i + 3]));
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match bytes.len() - i {
+        0 => {}
+        2 => {
+            let n = (u32::from(val(bytes[i])) << 18) | (u32::from(val(bytes[i + 1])) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let n = (u32::from(val(bytes[i])) << 18)
+                | (u32::from(val(bytes[i + 1])) << 12)
+                | (u32::from(val(bytes[i + 2])) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        other => panic!("unexpected base64url tail length {other}"),
+    }
+    out
+}
+
+/// Cryptographically verifies a `Bearer <JWT>` header against `rsa_pem` and `expected_app_id`.
+fn verify_bearer_jwt(auth_header: &str, rsa_pem: &[u8], expected_app_id: u64) {
+    let jwt = auth_header
+        .strip_prefix("Bearer ")
+        .expect("Authorization header must start with Bearer ");
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "JWT must have 3 segments");
+
+    let header: Value = serde_json::from_slice(&base64url_decode(parts[0])).unwrap();
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["typ"], "JWT");
+
+    let payload: Value = serde_json::from_slice(&base64url_decode(parts[1])).unwrap();
+    assert_eq!(payload["iss"], expected_app_id.to_string());
+    let iat = payload["iat"].as_u64().expect("numeric iat");
+    let exp = payload["exp"].as_u64().expect("numeric exp");
+    assert!(exp > iat && exp - iat <= 600, "iat={iat} exp={exp}");
+
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let sig = base64url_decode(parts[2]);
+    let kp = parse_rsa_key_pair(rsa_pem).unwrap();
+    let verifier = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, kp.public().as_ref());
+    verifier
+        .verify(signing_input.as_bytes(), &sig)
+        .expect("RS256 JWT signature must verify under the App's RSA public key");
+}
+
+// ---------------------------------------------------------------------------
+// 1. Secret Store Tests (F66 store half)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_store_enforces_owner_only_permissions_and_systemd_creds_encryption() {
+    let tmp = target_tempdir();
+    let paths = SandyardPaths::with_base(tmp.path().join("store-a").as_path());
+    let no_creds = Path::new("/nonexistent/systemd-creds");
+
+    // 1. Private-file fallback (0600 inside 0700) when `systemd-creds --user` is unavailable.
+    let mode = store_secret_with_creds_bin(
+        &paths,
+        "github-app.private-key",
+        b"raw-marker-alpha",
+        no_creds,
+    )
+    .unwrap();
+    assert_eq!(mode, StorageMode::PrivateFile);
+    let sdir = secrets_dir_path(&paths).unwrap();
+    assert_eq!(fs::metadata(&sdir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(
+        fs::metadata(sdir.join("github-app.private-key"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap()
+            .as_bytes(),
+        b"raw-marker-alpha"
+    );
+
+    // Weakening file mode (`0644`), adding a second hard link, planting a symlinked secret file,
+    // or weakening the `secrets` folder mode (`0755`) must each refuse with `UnsafeFolder`.
+    let raw_file = sdir.join("github-app.private-key");
+    fs::set_permissions(&raw_file, Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::set_permissions(&raw_file, Permissions::from_mode(0o600)).unwrap();
+
+    let extra_link = sdir.join(".second-link");
+    fs::hard_link(&raw_file, &extra_link).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::remove_file(&extra_link).unwrap();
+
+    let sym_target = tmp.path().join("outside-secret");
+    fs::write(&sym_target, b"sandyard-secret-v1:raw\noutside").unwrap();
+    fs::set_permissions(&sym_target, Permissions::from_mode(0o600)).unwrap();
+    symlink(&sym_target, sdir.join("symlinked-secret")).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "symlinked-secret", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::remove_file(sdir.join("symlinked-secret")).unwrap();
+
+    fs::set_permissions(&sdir, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::set_permissions(&sdir, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap()
+            .as_bytes(),
+        b"raw-marker-alpha"
+    );
+
+    // Other-writable `sandyard` parent folder (`0757`) must be refused on both read and store.
+    let sandyard_parent = sdir.parent().unwrap();
+    fs::set_permissions(sandyard_parent, Permissions::from_mode(0o757)).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&paths, "github-app.private-key", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    assert_eq!(
+        store_secret_with_creds_bin(&paths, "other", b"v", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::set_permissions(sandyard_parent, Permissions::from_mode(0o700)).unwrap();
+
+    // Calling the production `store_secret` / `read_secret` probes the real `/usr/bin/systemd-creds`
+    // without administrator rights (falling back to a `0600` private file where `--user` is
+    // uninitialized, and encrypting where configured).
+    let real_probe_paths = SandyardPaths::with_base(tmp.path().join("store-real-probe").as_path());
+    let _real_mode = store_secret(&real_probe_paths, "real-probe", b"real-probe-value").unwrap();
+    assert_eq!(
+        read_secret(&real_probe_paths, "real-probe")
+            .unwrap()
+            .as_bytes(),
+        b"real-probe-value"
+    );
+
+    // Scoped helpers keep GitHub App keys separate from `sandyard key` API keys even when the
+    // user names an API key `private-key`.
+    store_scoped(
+        &paths,
+        SecretScope::GitHubApp,
+        "private-key",
+        b"app-secret-1",
+    )
+    .unwrap();
+    store_scoped(&paths, SecretScope::ApiKey, "private-key", b"api-secret-2").unwrap();
+    assert_eq!(
+        read_scoped(&paths, SecretScope::GitHubApp, "private-key")
+            .unwrap()
+            .as_bytes(),
+        b"app-secret-1"
+    );
+    assert_eq!(
+        read_scoped(&paths, SecretScope::ApiKey, "private-key")
+            .unwrap()
+            .as_bytes(),
+        b"api-secret-2"
+    );
+    assert_eq!(
+        list_scoped(&paths, SecretScope::ApiKey).unwrap(),
+        vec!["private-key".to_owned()]
+    );
+    assert!(secret_exists_scoped(&paths, SecretScope::ApiKey, "private-key").unwrap());
+    assert!(remove_scoped(&paths, SecretScope::ApiKey, "private-key").unwrap());
+    assert!(!secret_exists_scoped(&paths, SecretScope::ApiKey, "private-key").unwrap());
+    assert_eq!(
+        read_scoped(&paths, SecretScope::GitHubApp, "private-key")
+            .unwrap()
+            .as_bytes(),
+        b"app-secret-1"
+    );
+
+    // 2. `systemd-creds --user` backend (simulated via a strict mock binary in `target/` so the
+    //    encrypted path, `env_clear()` environment scrubbing, and fail-closed tamper/rename checks
+    //    run on Ubuntu 24.04 systemd 255 too).
+    let mock_creds = tmp.path().join("mock-systemd-creds");
+    let mock_script = r#"#!/usr/bin/python3 -I
+import base64, hashlib, os, sys
+
+# Verify `run_creds_subprocess` cleared the inherited parent environment (`CARGO_MANIFEST_DIR`,
+# `HOME`, etc. must NOT reach `systemd-creds`; CPython's PEP-538 startup may add `LC_CTYPE`).
+extra_env = set(os.environ.keys()) - {"PATH", "XDG_RUNTIME_DIR", "LC_CTYPE"}
+if extra_env:
+    sys.exit(99)
+
+args = sys.argv[1:]
+if "--user" not in args or "--no-ask-password" not in args:
+    sys.exit(2)
+name = None
+cmd = None
+for a in args:
+    if a.startswith("--name="):
+        name = a.split("=", 1)[1]
+    elif a in ("encrypt", "decrypt"):
+        cmd = a
+if not name or not cmd or args[-2:] != ["-", "-"]:
+    sys.exit(3)
+
+data = sys.stdin.buffer.read()
+mask = hashlib.sha256(("mock-host-key:" + name).encode()).digest()
+def xor_stream(buf):
+    out = bytearray(len(buf))
+    for i, b in enumerate(buf):
+        block = hashlib.sha256(mask + i.to_bytes(8, "little")).digest()
+        out[i] = b ^ block[0]
+    return bytes(out)
+
+if cmd == "encrypt":
+    ct = xor_stream(data)
+    tag = hashlib.sha256(mask + b":tag:" + ct).hexdigest().encode()
+    sys.stdout.buffer.write(base64.b64encode(tag + b":" + ct))
+else:
+    if "--refuse-null" not in args or "--newline=no" not in args:
+        sys.exit(4)
+    try:
+        raw = base64.b64decode(data.strip(), validate=True)
+        tag, ct = raw.split(b":", 1)
+    except Exception:
+        sys.exit(5)
+    want = hashlib.sha256(mask + b":tag:" + ct).hexdigest().encode()
+    if tag != want:
+        sys.exit(6)
+    sys.stdout.buffer.write(xor_stream(ct))
+"#;
+    fs::write(&mock_creds, mock_script).unwrap();
+    fs::set_permissions(&mock_creds, Permissions::from_mode(0o700)).unwrap();
+
+    let enc_paths = SandyardPaths::with_base(tmp.path().join("store-enc").as_path());
+    let planted_secret = b"PLANTED_ENCRYPTED_KEY_MARKER_73194628";
+    let control_marker = b"PLANTED_CONTROL_DISK_MARKER_11223344";
+
+    let enc_mode =
+        store_secret_with_creds_bin(&enc_paths, "my-key", planted_secret, &mock_creds).unwrap();
+    assert_eq!(enc_mode, StorageMode::SystemdCredsUser);
+
+    let enc_sdir = secrets_dir_path(&enc_paths).unwrap();
+    let on_disk = fs::read(enc_sdir.join("my-key")).unwrap();
+    let control_buf = control_marker.to_vec();
+    assert!(
+        control_buf
+            .windows(control_marker.len())
+            .any(|w| w == control_marker),
+        "positive control scan must find control marker"
+    );
+    assert!(
+        !on_disk
+            .windows(planted_secret.len())
+            .any(|w| w == planted_secret),
+        "plaintext secret marker must not appear on disk when systemd-creds --user works"
+    );
+    assert_eq!(
+        fs::metadata(enc_sdir.join("my-key")).unwrap().mode() & 0o7777,
+        0o600
+    );
+
+    // Roundtrip decryption returns the exact secret.
+    let loaded = read_secret_with_creds_bin(&enc_paths, "my-key", &mock_creds).unwrap();
+    assert_eq!(loaded.as_bytes(), planted_secret);
+
+    // Renaming the encrypted file (`my-key` -> `renamed-key`) must fail decryption because
+    // `--name` is cryptographically bound.
+    fs::copy(enc_sdir.join("my-key"), enc_sdir.join("renamed-key")).unwrap();
+    fs::set_permissions(enc_sdir.join("renamed-key"), Permissions::from_mode(0o600)).unwrap();
+    let rename_err =
+        read_secret_with_creds_bin(&enc_paths, "renamed-key", &mock_creds).unwrap_err();
+    assert_eq!(rename_err.kind, RefusalKind::UnsafeFolder);
+    remove_secret(&enc_paths, "renamed-key").unwrap();
+
+    // Flipping one byte in the stored ciphertext must fail closed (`UnsafeFolder`) and never
+    // return ciphertext as if it were the key.
+    let mut tampered = on_disk.clone();
+    let last = tampered.len() - 2;
+    tampered[last] ^= 0x01;
+    fs::write(enc_sdir.join("my-key"), &tampered).unwrap();
+    fs::set_permissions(enc_sdir.join("my-key"), Permissions::from_mode(0o600)).unwrap();
+    let tamper_err = read_secret_with_creds_bin(&enc_paths, "my-key", &mock_creds).unwrap_err();
+    assert_eq!(tamper_err.kind, RefusalKind::UnsafeFolder);
+
+    // Restoring original bytes succeeds again (positive control).
+    fs::write(enc_sdir.join("my-key"), &on_disk).unwrap();
+    fs::set_permissions(enc_sdir.join("my-key"), Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        read_secret_with_creds_bin(&enc_paths, "my-key", &mock_creds)
+            .unwrap()
+            .as_bytes(),
+        planted_secret
+    );
+
+    // 3. World-writable ancestor folder, symlinked `secrets` directory, and root-owned path must
+    //    all refuse with `UnsafeFolder`.
+    let world_parent = tmp.path().join("world-writable");
+    fs::create_dir_all(&world_parent).unwrap();
+    fs::set_permissions(&world_parent, Permissions::from_mode(0o777)).unwrap();
+    let unsafe_paths = SandyardPaths::with_base(&world_parent);
+    assert_eq!(
+        store_secret_with_creds_bin(&unsafe_paths, "k", b"v", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::set_permissions(&world_parent, Permissions::from_mode(0o700)).unwrap();
+
+    // Symlinked `secrets` directory below `share/sandyard/` is refused by `openat2`
+    // (`RESOLVE_NO_SYMLINKS`).
+    let sym_base = tmp.path().join("sym-store");
+    let sym_paths = SandyardPaths::with_base(&sym_base);
+    let sym_sandyard = sym_base.join("share/sandyard");
+    let real_target = tmp.path().join("elsewhere");
+    fs::create_dir_all(&sym_sandyard).unwrap();
+    fs::create_dir_all(&real_target).unwrap();
+    fs::set_permissions(&sym_sandyard, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&real_target, Permissions::from_mode(0o700)).unwrap();
+    symlink(&real_target, sym_sandyard.join("secrets")).unwrap();
+    assert_eq!(
+        store_secret_with_creds_bin(&sym_paths, "k", b"v", no_creds)
+            .unwrap_err()
+            .kind,
+        RefusalKind::UnsafeFolder
+    );
+    assert_eq!(
+        list_secrets(&sym_paths).unwrap_err().kind,
+        RefusalKind::UnsafeFolder
+    );
+
+    // Broken symlink in XDG prefix is refused (`UnsafeFolder`), never treated as "no secrets".
+    let broken_xdg = tmp.path().join("broken-xdg-share");
+    symlink(tmp.path().join("nowhere-target"), &broken_xdg).unwrap();
+    let broken_paths = SandyardPaths {
+        yards_dir: broken_xdg.join("sandyard/yards"),
+        ..SandyardPaths::with_base(tmp.path())
+    };
+    assert_eq!(
+        list_secrets(&broken_paths).unwrap_err().kind,
+        RefusalKind::UnsafeFolder
+    );
+
+    // Root-owned directory (`/usr`) is refused (`unexpected owner`).
+    if fs::metadata("/usr").unwrap().uid() != fs::metadata(tmp.path()).unwrap().uid() {
+        let root_paths = SandyardPaths {
+            yards_dir: PathBuf::from("/usr/yards"),
+            ..SandyardPaths::with_base(tmp.path())
+        };
+        assert_eq!(
+            list_secrets(&root_paths).unwrap_err().kind,
+            RefusalKind::UnsafeFolder
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Token Minting, Pre-Request Refusals, JWT, and TLS Verification (F74)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn minting_refuses_missing_repo_or_permissions_before_any_request_and_verifies_jwt_and_tls() {
+    let tmp = target_tempdir();
+    let rsa_pkcs8 = generate_throwaway_rsa_pem(false);
+    let rsa_pkcs1 = generate_throwaway_rsa_pem(true);
+    let app_id = 90421u64;
+
+    let rsa_for_server = rsa_pkcs8.clone();
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |req| {
+            verify_bearer_jwt(
+                req.authorization.as_deref().expect("auth header"),
+                &rsa_for_server,
+                app_id,
+            );
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/app/installations/77/access_tokens");
+            let req_json: Value = serde_json::from_slice(&req.body).unwrap();
+            let mut returned_perms = req_json["permissions"].clone();
+            // Real GitHub automatically includes `metadata: read` on every installation token.
+            returned_perms["metadata"] = json!("read");
+            CannedReply::json_chunked(
+                201,
+                &json!({
+                    "token": "fake_minted_tok_001122334455",
+                    "expires_at": "2026-12-15T12:00:00Z",
+                    "repository_selection": "selected",
+                    "permissions": returned_perms,
+                    "repositories": [{"id": 4242, "name": "throwaway"}]
+                }),
+            )
+        }),
+    );
+    let endpoint = server.trusted_endpoint("api.github.test");
+
+    // 1. Every invalid or overly broad mint request MUST refuse BEFORE opening a single TCP
+    //    connection to GitHub (`F74`).
+    let mut valid_perms = BTreeMap::new();
+    valid_perms.insert("contents".to_owned(), PermissionAccess::Write);
+
+    let bad_requests = [
+        // Missing installation ID.
+        TokenMintRequest {
+            installation_id: 0,
+            repository_ids: vec![4242],
+            permissions: valid_perms.clone(),
+        },
+        // Missing repository ID (`[]`).
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![],
+            permissions: valid_perms.clone(),
+        },
+        // Zero repository ID.
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![0],
+            permissions: valid_perms.clone(),
+        },
+        // Multiple repository IDs.
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242, 4243],
+            permissions: valid_perms.clone(),
+        },
+        // Empty permissions (`{}`).
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::new(),
+        },
+        // Forbidden `workflows: write` (`F77`).
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([("workflows".into(), PermissionAccess::Write)]),
+        },
+        // Forbidden `secrets: read` (`F77`).
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([("secrets".into(), PermissionAccess::Read)]),
+        },
+        // Forbidden `administration: write` (`F76`/`F77`).
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([("administration".into(), PermissionAccess::Write)]),
+        },
+        // Mixed permission sets wider than any single named token.
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([
+                ("contents".into(), PermissionAccess::Write),
+                ("administration".into(), PermissionAccess::Read),
+            ]),
+        },
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([
+                ("contents".into(), PermissionAccess::Write),
+                ("pull_requests".into(), PermissionAccess::Write),
+            ]),
+        },
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([
+                ("contents".into(), PermissionAccess::Write),
+                ("pull_requests".into(), PermissionAccess::Write),
+                ("administration".into(), PermissionAccess::Read),
+                ("metadata".into(), PermissionAccess::Read),
+            ]),
+        },
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([
+                ("administration".into(), PermissionAccess::Read),
+                ("metadata".into(), PermissionAccess::Read),
+            ]),
+        },
+        // Incomplete pull-request token (`pull_requests: write` without `contents: read`) or
+        // unrequested `contents: read` alone.
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([("pull_requests".into(), PermissionAccess::Write)]),
+        },
+        TokenMintRequest {
+            installation_id: 77,
+            repository_ids: vec![4242],
+            permissions: BTreeMap::from([("contents".into(), PermissionAccess::Read)]),
+        },
+    ];
+
+    for bad in &bad_requests {
+        let err = mint_installation_token(&endpoint, app_id, &rsa_pkcs8, bad).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::InvalidRules, "{bad:?}");
+    }
+    assert_eq!(
+        server.connection_count(),
+        0,
+        "invalid mint requests must be refused before opening any connection"
+    );
+
+    // 2. Positive control: narrow push token, PR token, and rule-check token succeed over verified
+    //    TLS (including chunked responses) and send exact `repository_ids` and `permissions`.
+    let push_req = TokenMintRequest::for_push(77, 4242);
+    let push_tok = mint_installation_token(&endpoint, app_id, &rsa_pkcs8, &push_req).unwrap();
+    assert_eq!(push_tok.token_bytes(), b"fake_minted_tok_001122334455");
+    assert_eq!(push_tok.repository_id(), 4242);
+
+    // Renewal threshold: 50 minutes old or within 10 minutes of `expires_at`.
+    let issued_ts = Timestamp::parse_rfc3339("2026-12-15T11:00:00.000Z").unwrap();
+    assert!(!push_tok.needs_renewal_at(Duration::from_secs(49 * 60), issued_ts));
+    assert!(push_tok.needs_renewal_at(TOKEN_RENEWAL_AGE, issued_ts));
+    let near_expiry = Timestamp::parse_rfc3339("2026-12-15T11:51:00.000Z").unwrap();
+    assert!(push_tok.needs_renewal_at(Duration::from_secs(10), near_expiry));
+
+    let pr_req = TokenMintRequest::for_pull_request(77, 4242);
+    let _pr_tok = mint_installation_token(&endpoint, app_id, &rsa_pkcs8, &pr_req).unwrap();
+
+    let rule_req = TokenMintRequest::for_rule_check(77, 4242);
+    let _rule_tok = mint_installation_token(&endpoint, app_id, &rsa_pkcs8, &rule_req).unwrap();
+
+    let recorded = server.take_requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&recorded[0].body).unwrap(),
+        json!({"repository_ids": [4242], "permissions": {"contents": "write"}})
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&recorded[1].body).unwrap(),
+        json!({"repository_ids": [4242], "permissions": {"contents": "read", "pull_requests": "write"}})
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&recorded[2].body).unwrap(),
+        json!({"repository_ids": [4242], "permissions": {"administration": "read"}})
+    );
+
+    // PKCS#1 traditional RSA private keys (`BEGIN RSA PRIVATE KEY`, as GitHub downloads) also sign
+    // verifiable RS256 JWTs.
+    let jwt_pkcs1 = sign_app_jwt(app_id, &rsa_pkcs1, 1_765_800_000).unwrap();
+    let header_str = format!(
+        "Bearer {}",
+        std::str::from_utf8(jwt_pkcs1.as_bytes()).unwrap()
+    );
+    verify_bearer_jwt(&header_str, &rsa_pkcs1, app_id);
+
+    // 3. TLS verification controls: untrusted CA and wrong hostname must both fail before any HTTP
+    //    request reaches the server.
+    let (other_ca_pem, _, _) = generate_tls_cert(tmp.path(), "untrusted-ca", "api.github.test");
+    let untrusted_ep = GitHubEndpoint::for_test(
+        server.addr,
+        "api.github.test",
+        root_store_from_pem(&other_ca_pem),
+    )
+    .unwrap();
+    let tls_err =
+        mint_installation_token(&untrusted_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+    assert_eq!(tls_err.kind, RefusalKind::NetworkBlocked);
+    assert!(
+        server.take_requests().is_empty(),
+        "no HTTP request or JWT may be sent over an untrusted TLS connection"
+    );
+
+    let wrong_host_ep = GitHubEndpoint::for_test(
+        server.addr,
+        "wrong-name.github.test",
+        root_store_from_pem(&server.cert_pem),
+    )
+    .unwrap();
+    let host_err =
+        mint_installation_token(&wrong_host_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+    assert_eq!(host_err.kind, RefusalKind::NetworkBlocked);
+    assert!(
+        server.take_requests().is_empty(),
+        "no HTTP request or JWT may be sent when TLS server name does not match certificate"
+    );
+
+    // 3b. Private-address refusal after DNS (`check_looked_up` / `resolve_and_check_host_for_tests`):
+    //     when DNS resolves the GitHub API host to loopback (`127.0.0.1`) or RFC-1918 (`10.0.0.1`),
+    //     Sandyard must refuse before opening any TCP connection.
+    let before_conns = server.connection_count();
+    for forbidden_ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+    ] {
+        let dns_ep = GitHubEndpoint::for_test_with_lookup(
+            "api.github.test",
+            server.addr.port(),
+            root_store_from_pem(&server.cert_pem),
+            vec![forbidden_ip],
+        )
+        .unwrap();
+        let dns_err = mint_installation_token(&dns_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+        assert_eq!(dns_err.kind, RefusalKind::AddressRefused, "{forbidden_ip}");
+    }
+    assert_eq!(
+        server.connection_count(),
+        before_conns,
+        "post-DNS private/loopback IP refusal must stop before opening any socket"
+    );
+
+    // 4. Server returning an empty token, `repository_selection: "all"`, missing `repositories`,
+    //    multi-repository `repositories`, wrong `repositories[0].id`, wider `permissions`, or an
+    //    HTTP redirect is refused fail-closed, revoking every non-empty token.
+    let bad_replies = Arc::new(Mutex::new(VecDeque::from([
+        // (a) Empty token -> refused immediately, no revocation call with empty bearer.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "selected",
+                "permissions": {"contents": "write"},
+                "repositories": [{"id": 4242}]
+            }),
+        ),
+        // (b) Multi-repository token -> refused + revoked.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "too_wide_tok",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "selected",
+                "permissions": {"contents": "write"},
+                "repositories": [{"id": 4242}, {"id": 9999}]
+            }),
+        ),
+        CannedReply::empty(204),
+        // (c) Wrong repository ID (`8888 != 4242`) -> refused + revoked.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "wrong_repo_id_tok",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "selected",
+                "permissions": {"contents": "write"},
+                "repositories": [{"id": 8888}]
+            }),
+        ),
+        CannedReply::empty(204),
+        // (d) `repository_selection: "all"` -> refused + revoked.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "all_selection_tok",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "all",
+                "permissions": {"contents": "write"},
+                "repositories": [{"id": 4242}]
+            }),
+        ),
+        CannedReply::empty(204),
+        // (e) Missing `repositories` field -> refused + revoked.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "missing_repos_tok",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "selected",
+                "permissions": {"contents": "write"}
+            }),
+        ),
+        CannedReply::empty(204),
+        // (f) Wider permissions than requested -> refused + revoked.
+        CannedReply::json(
+            201,
+            &json!({
+                "token": "wider_perms_tok",
+                "expires_at": "2026-12-15T12:00:00Z",
+                "repository_selection": "selected",
+                "permissions": {"contents": "write", "administration": "write", "workflows": "write"},
+                "repositories": [{"id": 4242}]
+            }),
+        ),
+        CannedReply::empty(204),
+        // (g) HTTP 307 redirect -> refused (`NetworkBlocked`).
+        CannedReply {
+            status: 307,
+            headers: vec![("Location".into(), "http://evil.invalid/steal".into())],
+            body: Vec::new(),
+            chunked: false,
+        },
+    ])));
+    let bad_server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |_req| {
+            bad_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| CannedReply::empty(500))
+        }),
+    );
+    let bad_ep = bad_server.trusted_endpoint("api.github.test");
+
+    let empty_err = mint_installation_token(&bad_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+    assert_eq!(empty_err.kind, RefusalKind::MissingProtection);
+    assert!(
+        empty_err
+            .message
+            .contains("empty installation access token"),
+        "{}",
+        empty_err.message
+    );
+    assert_eq!(bad_server.take_requests().len(), 1);
+
+    for expected_substr in [
+        "covering 2 repositories",
+        "unexpected repository ID",
+        "repository_selection",
+        "repositories",
+        "permissions do not match",
+    ] {
+        let scope_err =
+            mint_installation_token(&bad_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+        assert_eq!(
+            scope_err.kind,
+            RefusalKind::MissingProtection,
+            "{expected_substr}: {scope_err}"
+        );
+        assert!(
+            scope_err.message.contains(expected_substr),
+            "expected `{expected_substr}` in `{}`",
+            scope_err.message
+        );
+        let reqs = bad_server.take_requests();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "mismatched token for `{expected_substr}` must be revoked immediately"
+        );
+        assert_eq!(reqs[1].method, "DELETE");
+        assert_eq!(reqs[1].path, "/installation/token");
+    }
+
+    let redir_err = mint_installation_token(&bad_ep, app_id, &rsa_pkcs8, &push_req).unwrap_err();
+    assert_eq!(redir_err.kind, RefusalKind::NetworkBlocked);
+    assert!(redir_err.message.contains("redirect"));
+}
+
+#[test]
+fn ssl_cert_file_and_ssl_cert_dir_env_vars_never_replace_system_tls_roots() {
+    // Runs in a clean child execution of this test binary with `SSL_CERT_FILE` and `SSL_CERT_DIR`
+    // pointing directly at a fake GitHub server's Root CA so we never mutate environment variables
+    // in the multi-threaded test runner and never connect to real `api.github.com`.
+    if std::env::var_os("SANDYARD_INNER_SSL_ENV_TEST").is_none() {
+        let tmp = target_tempdir();
+        let out = Command::new(std::env::current_exe().expect("current test binary"))
+            .env("SANDYARD_INNER_SSL_ENV_TEST", "1")
+            .env("TMPDIR", tmp.path())
+            .args([
+                "--exact",
+                "ssl_cert_file_and_ssl_cert_dir_env_vars_never_replace_system_tls_roots",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            out.status.success(),
+            "child SSL_CERT_FILE/SSL_CERT_DIR check failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let tmp = target_tempdir();
+    let rsa_pem = generate_throwaway_rsa_pem(false);
+    let app_id = 31337u64;
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |_req| {
+            CannedReply::json(
+                201,
+                &json!({
+                    "token": "should_never_be_issued",
+                    "expires_at": "2026-12-15T12:00:00Z",
+                    "repository_selection": "selected",
+                    "permissions": {"contents": "write"},
+                    "repositories": [{"id": 1, "name": "r"}]
+                }),
+            )
+        }),
+    );
+
+    let ca_file = tmp.path().join("attacker-ca.pem");
+    let ca_dir = tmp.path().join("attacker-ca-dir");
+    fs::create_dir_all(&ca_dir).unwrap();
+    fs::write(&ca_file, &server.cert_pem).unwrap();
+    fs::write(ca_dir.join("ca.pem"), &server.cert_pem).unwrap();
+
+    // If we are not yet in the second hop that received `SSL_CERT_FILE`/`SSL_CERT_DIR` at process
+    // start, re-exec once with both variables set before the process starts (zero `unsafe` `set_var`).
+    if std::env::var_os("SANDYARD_INNER_SSL_ENV_READY").is_none() {
+        let out = Command::new(std::env::current_exe().expect("current test binary"))
+            .env("SANDYARD_INNER_SSL_ENV_TEST", "1")
+            .env("SANDYARD_INNER_SSL_ENV_READY", "1")
+            .env("SSL_CERT_FILE", &ca_file)
+            .env("SSL_CERT_DIR", &ca_dir)
+            .env("SANDYARD_FAKE_GH_ADDR", server.addr.to_string())
+            .args([
+                "--exact",
+                "ssl_cert_file_and_ssl_cert_dir_env_vars_never_replace_system_tls_roots",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child with SSL_CERT_FILE/SSL_CERT_DIR");
+        assert!(
+            out.status.success(),
+            "SSL env test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            server.take_requests().is_empty(),
+            "App JWT must never be transmitted when SSL_CERT_FILE points to an untrusted CA"
+        );
+        return;
+    }
+
+    let addr: SocketAddr = std::env::var("SANDYARD_FAKE_GH_ADDR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(std::env::var_os("SSL_CERT_FILE").is_some());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_some());
+
+    // `with_system_roots_for_test` loads its trust store via `GitHubEndpoint::github_com()`.
+    // Even with `SSL_CERT_FILE` and `SSL_CERT_DIR` pointing at the fake server's CA, TLS handshake
+    // MUST fail because Sandyard reads only the root-owned system CA bundle.
+    let sys_ep = GitHubEndpoint::with_system_roots_for_test(addr, "api.github.test").unwrap();
+    let req = TokenMintRequest::for_push(1, 1);
+    let err = mint_installation_token(&sys_ep, app_id, &rsa_pem, &req).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::NetworkBlocked);
+    assert!(
+        err.message
+            .contains("TLS verification of GitHub API failed"),
+        "{}",
+        err.message
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Branch Rule Check Tests (F76, including `current_user_can_bypass`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum FakeRuleScenario {
+    AppNotInstalled,
+    InstallationWrongAppId,
+    InstallationMissingAppId,
+    MintReturnsWideUnscopedToken,
+    MetadataWrongFullName,
+    MetadataIdDisagreesWithToken,
+    NoRulesets,
+    OnlyOtherBranchAndTagRulesets,
+    SlashDefaultBranchWithSingleStarRuleset,
+    OnlyAmbiguousIncludeRuleset,
+    OnlyAmbiguousExcludeRuleset,
+    RulesetDisabled,
+    RulesetEvaluate,
+    ActiveWithoutUpdateRestriction,
+    ActiveRulesetButBranchRulesEmpty,
+    BranchRulesUpdateMissingRulesetIdAlongsideKnown,
+    BranchRulesUpdateMissingRulesetIdAlone,
+    ExtraBranchRuleIsInactive,
+    DuplicateRulesetIdAcrossPages,
+    RulesetFetchHttp500,
+    RulesetIdMismatch,
+    EndlessPagination,
+    CrossOriginLinkHeader,
+    WrongRepositoryIdInLinkHeader,
+    BypassMissingField,
+    BypassNullField,
+    BypassNonStringField,
+    BypassUnexpectedString,
+    BypassAlways,
+    BypassPullRequestsOnly,
+    BypassExempt,
+    RepoNeverButOrgRulesetCanBypass,
+    AmbiguousBareIncludeBypassAlways,
+    AmbiguousBracketIncludeBypassAlways,
+    AmbiguousExcludeOnAllIncludeBypassAlways,
+    BranchRulesNamesExtraBypassableRuleset,
+    PaginatedViaLinkHeader,
+    PaginatedViaRepositoryIdLinkHeader,
+    RepoAndOrgBothNeverAllowed,
+}
+
+#[test]
+fn rule_check_uses_narrow_admin_read_token_and_verifies_every_f76_and_bypass_case() {
+    let tmp = target_tempdir();
+    let paths = SandyardPaths::with_base(tmp.path().join("rule-paths").as_path());
+    let rsa_pem = generate_throwaway_rsa_pem(true);
+    let app_id = 55123u64;
+    store_app_credentials(&paths, app_id, &rsa_pem).unwrap();
+
+    let scenario = Arc::new(Mutex::new(FakeRuleScenario::AppNotInstalled));
+    let scenario_srv = Arc::clone(&scenario);
+    let rsa_srv = rsa_pem.clone();
+    let revoked_count = Arc::new(AtomicUsize::new(0));
+    let revoked_srv = Arc::clone(&revoked_count);
+
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |req| {
+            let mode = *scenario_srv.lock().unwrap();
+            let auth = req.authorization.as_deref().expect("Authorization header");
+
+            if req.method == "GET" && req.path == "/repos/atlas-shipyard/throwaway/installation" {
+                verify_bearer_jwt(auth, &rsa_srv, app_id);
+                return match mode {
+                    FakeRuleScenario::AppNotInstalled => {
+                        CannedReply::json(404, &json!({"message": "Not Found"}))
+                    }
+                    FakeRuleScenario::InstallationWrongAppId => {
+                        CannedReply::json(200, &json!({"id": 313, "app_id": app_id + 1}))
+                    }
+                    FakeRuleScenario::InstallationMissingAppId => {
+                        CannedReply::json(200, &json!({"id": 313}))
+                    }
+                    _ => CannedReply::json(200, &json!({"id": 313, "app_id": app_id})),
+                };
+            }
+
+            if req.method == "POST" && req.path == "/app/installations/313/access_tokens" {
+                verify_bearer_jwt(auth, &rsa_srv, app_id);
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                // Must request ONLY `administration: read` and ONLY this one repository!
+                assert_eq!(body["permissions"], json!({"administration": "read"}));
+                let single_repo = body["repositories"] == json!(["throwaway"])
+                    || body["repository_ids"] == json!([8801]);
+                assert!(single_repo, "unexpected repo scope in mint body: {body}");
+                if matches!(mode, FakeRuleScenario::MintReturnsWideUnscopedToken) {
+                    return CannedReply::json(
+                        201,
+                        &json!({
+                            "token": "rogue_wide_tok_9911",
+                            "expires_at": "2026-12-15T12:00:00Z",
+                            "permissions": {
+                                "administration": "write",
+                                "contents": "write",
+                                "workflows": "write"
+                            },
+                            "repository_selection": "all"
+                        }),
+                    );
+                }
+                return CannedReply::json(
+                    201,
+                    &json!({
+                        "token": "short_lived_admin_read_tok_9911",
+                        "expires_at": "2026-12-15T12:00:00Z",
+                        "repository_selection": "selected",
+                        "permissions": {"administration": "read", "metadata": "read"},
+                        "repositories": [{"id": 8801, "name": "throwaway"}]
+                    }),
+                );
+            }
+
+            if req.method == "DELETE" && req.path == "/installation/token" {
+                assert!(
+                    auth == "Bearer short_lived_admin_read_tok_9911"
+                        || auth == "Bearer rogue_wide_tok_9911"
+                );
+                revoked_srv.fetch_add(1, Ordering::SeqCst);
+                return CannedReply::empty(204);
+            }
+
+            // Every repository/ruleset endpoint must authenticate with the short-lived
+            // `administration: read` installation token, never the App JWT.
+            assert_eq!(auth, "Bearer short_lived_admin_read_tok_9911");
+
+            if req.method == "GET" && req.path == "/repos/atlas-shipyard/throwaway" {
+                let (meta_id, full_name, default_branch) = match mode {
+                    FakeRuleScenario::MetadataWrongFullName => {
+                        (8801u64, "other-org/other-repo", "main")
+                    }
+                    FakeRuleScenario::MetadataIdDisagreesWithToken => {
+                        (9999u64, "atlas-shipyard/throwaway", "main")
+                    }
+                    FakeRuleScenario::SlashDefaultBranchWithSingleStarRuleset => {
+                        (8801u64, "atlas-shipyard/throwaway", "release/main")
+                    }
+                    _ => (8801u64, "atlas-shipyard/throwaway", "main"),
+                };
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": meta_id,
+                        "full_name": full_name,
+                        "default_branch": default_branch,
+                        "fork": false
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && (req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets?includes_parents=true")
+                    || req.path.starts_with("/repositories/8801/rulesets")
+                    || req.path.starts_with("/repositories/9999/rulesets"))
+            {
+                return match mode {
+                    FakeRuleScenario::NoRulesets => CannedReply::json(200, &json!([])),
+                    FakeRuleScenario::OnlyOtherBranchAndTagRulesets => CannedReply::json(
+                        200,
+                        &json!([
+                            {"id": 10, "target": "tag"},
+                            {"id": 11, "target": "branch"}
+                        ]),
+                    ),
+                    FakeRuleScenario::SlashDefaultBranchWithSingleStarRuleset => {
+                        CannedReply::json(200, &json!([{"id": 12, "target": "branch"}]))
+                    }
+                    FakeRuleScenario::EndlessPagination => {
+                        let page_num: usize = req
+                            .path
+                            .rsplit("page=")
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1);
+                        let next_page = page_num + 1;
+                        let mut reply = CannedReply::json(
+                            200,
+                            &json!([{"id": 1000 + page_num as u64, "target": "tag"}]),
+                        );
+                        reply.headers.push((
+                            "Link".into(),
+                            format!(
+                                "<https://api.github.test/repos/atlas-shipyard/throwaway/rulesets?includes_parents=true&per_page=100&page={next_page}>; rel=\"next\""
+                            ),
+                        ));
+                        reply
+                    }
+                    FakeRuleScenario::DuplicateRulesetIdAcrossPages => {
+                        if req.path.ends_with("&page=1") {
+                            let mut reply =
+                                CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]));
+                            reply.headers.push((
+                                "Link".into(),
+                                "<https://api.github.test/repos/atlas-shipyard/throwaway/rulesets?includes_parents=true&per_page=100&page=2>; rel=\"next\"".into(),
+                            ));
+                            reply
+                        } else {
+                            CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]))
+                        }
+                    }
+                    FakeRuleScenario::CrossOriginLinkHeader => {
+                        if req.path.ends_with("&page=1") {
+                            let mut reply =
+                                CannedReply::json(200, &json!([{"id": 10, "target": "tag"}]));
+                            reply.headers.push((
+                                "Link".into(),
+                                "<https://evil.example/repos/atlas-shipyard/throwaway/rulesets?includes_parents=true&per_page=100&page=2>; rel=\"next\"".into(),
+                            ));
+                            reply
+                        } else {
+                            CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]))
+                        }
+                    }
+                    FakeRuleScenario::WrongRepositoryIdInLinkHeader => {
+                        if req.path.ends_with("&page=1") {
+                            let mut reply =
+                                CannedReply::json(200, &json!([{"id": 10, "target": "tag"}]));
+                            reply.headers.push((
+                                "Link".into(),
+                                "<https://api.github.test/repositories/9999/rulesets?includes_parents=true&per_page=100&page=2>; rel=\"next\"".into(),
+                            ));
+                            reply
+                        } else {
+                            CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]))
+                        }
+                    }
+                    FakeRuleScenario::PaginatedViaLinkHeader => {
+                        if req.path.ends_with("&page=1") {
+                            let mut reply =
+                                CannedReply::json(200, &json!([{"id": 10, "target": "tag"}]));
+                            reply.headers.push((
+                                "Link".into(),
+                                "<https://api.github.test/repos/atlas-shipyard/throwaway/rulesets?includes_parents=true&per_page=100&page=2>; rel=\"next\"".into(),
+                            ));
+                            reply
+                        } else {
+                            CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]))
+                        }
+                    }
+                    FakeRuleScenario::PaginatedViaRepositoryIdLinkHeader => {
+                        if req.path.starts_with("/repos/") && req.path.ends_with("&page=1") {
+                            let mut reply =
+                                CannedReply::json(200, &json!([{"id": 10, "target": "tag"}]));
+                            reply.headers.push((
+                                "Link".into(),
+                                "<https://api.github.test/repositories/8801/rulesets?includes_parents=true&per_page=100&page=2>; rel=\"next\"".into(),
+                            ));
+                            reply
+                        } else {
+                            CannedReply::json(200, &json!([{"id": 42, "target": "branch"}]))
+                        }
+                    }
+                    FakeRuleScenario::RepoNeverButOrgRulesetCanBypass
+                    | FakeRuleScenario::RepoAndOrgBothNeverAllowed => CannedReply::json(
+                        200,
+                        &json!([
+                            {"id": 42, "target": "branch"},
+                            {"id": 77, "target": "branch"}
+                        ]),
+                    ),
+                    FakeRuleScenario::AmbiguousBareIncludeBypassAlways
+                    | FakeRuleScenario::AmbiguousBracketIncludeBypassAlways
+                    | FakeRuleScenario::AmbiguousExcludeOnAllIncludeBypassAlways => {
+                        CannedReply::json(
+                            200,
+                            &json!([
+                                {"id": 42, "target": "branch"},
+                                {"id": 78, "target": "branch"}
+                            ]),
+                        )
+                    }
+                    _ => CannedReply::json(200, &json!([{"id": 42, "target": "branch"}])),
+                };
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/11")
+            {
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 11,
+                        "name": "release-only",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": "never",
+                        "conditions": {"ref_name": {"include": ["refs/heads/release/*"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/12")
+            {
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 12,
+                        "name": "top-level-branches-only",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": "never",
+                        "conditions": {"ref_name": {"include": ["refs/heads/*"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/77")
+            {
+                let org_bypass = match mode {
+                    FakeRuleScenario::RepoNeverButOrgRulesetCanBypass => "pull_requests_only",
+                    FakeRuleScenario::RepoAndOrgBothNeverAllowed => "never",
+                    _ => unreachable!(),
+                };
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 77,
+                        "name": "org-protect-defaults",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": org_bypass,
+                        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/78")
+            {
+                let ref_name = match mode {
+                    FakeRuleScenario::AmbiguousBareIncludeBypassAlways => {
+                        json!({"include": ["main"], "exclude": []})
+                    }
+                    FakeRuleScenario::AmbiguousBracketIncludeBypassAlways => {
+                        json!({"include": ["refs/heads/[m]ain"], "exclude": []})
+                    }
+                    FakeRuleScenario::AmbiguousExcludeOnAllIncludeBypassAlways => {
+                        json!({"include": ["~ALL"], "exclude": ["refs/heads/[x]"]})
+                    }
+                    _ => unreachable!(),
+                };
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 78,
+                        "name": "ambiguous-org-rule",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": "always",
+                        "conditions": {"ref_name": ref_name},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/88")
+            {
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 88,
+                        "name": "extra-branch-rule",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": "always",
+                        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/89")
+            {
+                return CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 89,
+                        "name": "stale-evaluate-rule",
+                        "target": "branch",
+                        "enforcement": "evaluate",
+                        "current_user_can_bypass": "never",
+                        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                );
+            }
+
+            if req.method == "GET"
+                && req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rulesets/42")
+            {
+                if matches!(mode, FakeRuleScenario::RulesetFetchHttp500) {
+                    return CannedReply::json(500, &json!({"message": "Backend unavailable"}));
+                }
+                let returned_id = if matches!(mode, FakeRuleScenario::RulesetIdMismatch) {
+                    999u64
+                } else {
+                    42u64
+                };
+                let (enforcement, rules) = match mode {
+                    FakeRuleScenario::RulesetDisabled => ("disabled", json!([{"type": "update"}])),
+                    FakeRuleScenario::RulesetEvaluate => ("evaluate", json!([{"type": "update"}])),
+                    FakeRuleScenario::ActiveWithoutUpdateRestriction => (
+                        "active",
+                        json!([{"type": "deletion"}, {"type": "non_fast_forward"}]),
+                    ),
+                    _ => ("active", json!([{"type": "deletion"}, {"type": "update"}])),
+                };
+                let ref_name = match mode {
+                    FakeRuleScenario::OnlyAmbiguousIncludeRuleset => {
+                        json!({"include": ["refs/heads/[m]ain"], "exclude": []})
+                    }
+                    FakeRuleScenario::OnlyAmbiguousExcludeRuleset => {
+                        json!({"include": ["~ALL"], "exclude": ["refs/heads/[x]"]})
+                    }
+                    _ => json!({"include": ["~DEFAULT_BRANCH"], "exclude": []}),
+                };
+                let mut obj = json!({
+                    "id": returned_id,
+                    "name": "protect-main",
+                    "target": "branch",
+                    "enforcement": enforcement,
+                    "conditions": {"ref_name": ref_name},
+                    "rules": rules
+                });
+                match mode {
+                    FakeRuleScenario::BypassMissingField => {}
+                    FakeRuleScenario::BypassNullField => {
+                        obj["current_user_can_bypass"] = Value::Null;
+                    }
+                    FakeRuleScenario::BypassNonStringField => {
+                        obj["current_user_can_bypass"] = json!(true);
+                    }
+                    FakeRuleScenario::BypassUnexpectedString => {
+                        obj["current_user_can_bypass"] = json!("sometimes");
+                    }
+                    FakeRuleScenario::BypassAlways => {
+                        obj["current_user_can_bypass"] = json!("always");
+                    }
+                    FakeRuleScenario::BypassPullRequestsOnly => {
+                        obj["current_user_can_bypass"] = json!("pull_requests_only");
+                    }
+                    FakeRuleScenario::BypassExempt => {
+                        obj["current_user_can_bypass"] = json!("exempt");
+                    }
+                    _ => {
+                        obj["current_user_can_bypass"] = json!("never");
+                    }
+                }
+                return CannedReply::json(200, &obj);
+            }
+
+            if req.method == "GET"
+                && (req
+                    .path
+                    .starts_with("/repos/atlas-shipyard/throwaway/rules/branches/main")
+                    || req
+                        .path
+                        .starts_with("/repositories/8801/rules/branches/main"))
+            {
+                if matches!(mode, FakeRuleScenario::ActiveRulesetButBranchRulesEmpty) {
+                    return CannedReply::json(
+                        200,
+                        &json!([{"type": "deletion", "ruleset_id": 42}]),
+                    );
+                }
+                if matches!(
+                    mode,
+                    FakeRuleScenario::BranchRulesUpdateMissingRulesetIdAlongsideKnown
+                ) {
+                    return CannedReply::json(
+                        200,
+                        &json!([
+                            {"type": "update", "ruleset_id": 42},
+                            {"type": "update"}
+                        ]),
+                    );
+                }
+                if matches!(
+                    mode,
+                    FakeRuleScenario::BranchRulesUpdateMissingRulesetIdAlone
+                ) {
+                    return CannedReply::json(200, &json!([{"type": "update"}]));
+                }
+                if matches!(mode, FakeRuleScenario::ExtraBranchRuleIsInactive) {
+                    return CannedReply::json(
+                        200,
+                        &json!([
+                            {"type": "update", "ruleset_id": 42},
+                            {"type": "update", "ruleset_id": 89}
+                        ]),
+                    );
+                }
+                if matches!(
+                    mode,
+                    FakeRuleScenario::BranchRulesNamesExtraBypassableRuleset
+                ) {
+                    return CannedReply::json(
+                        200,
+                        &json!([
+                            {"type": "update", "ruleset_id": 42},
+                            {"type": "update", "ruleset_id": 88}
+                        ]),
+                    );
+                }
+                if matches!(mode, FakeRuleScenario::PaginatedViaRepositoryIdLinkHeader)
+                    && req.path.starts_with("/repos/")
+                {
+                    let mut reply =
+                        CannedReply::json(200, &json!([{"type": "deletion", "ruleset_id": 42}]));
+                    reply.headers.push((
+                        "Link".into(),
+                        "<https://api.github.test/repositories/8801/rules/branches/main?per_page=100&page=2>; rel=\"next\"".into(),
+                    ));
+                    return reply;
+                }
+                return CannedReply::json(
+                    200,
+                    &json!([
+                        {"type": "deletion", "ruleset_id": 42},
+                        {"type": "update", "ruleset_id": 42}
+                    ]),
+                );
+            }
+
+            panic!(
+                "unexpected fake GitHub request: {} {}",
+                req.method, req.path
+            );
+        }),
+    );
+
+    let endpoint = server.trusted_endpoint("api.github.test");
+
+    // Case 1a: App not installed -> MissingProtection.
+    *scenario.lock().unwrap() = FakeRuleScenario::AppNotInstalled;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(err.message.contains("not installed"), "{}", err.message);
+
+    // Case 1b: Installation `app_id` does not match or is omitted -> MissingProtection.
+    for bad_inst in [
+        FakeRuleScenario::InstallationWrongAppId,
+        FakeRuleScenario::InstallationMissingAppId,
+    ] {
+        *scenario.lock().unwrap() = bad_inst;
+        let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            err.message.contains("does not match the configured App ID"),
+            "{}",
+            err.message
+        );
+    }
+    assert_eq!(revoked_count.load(Ordering::SeqCst), 0);
+
+    // Case 1c: Mint response returns wide permissions + `repository_selection: all`
+    // and no `repositories` -> refused immediately at the mint and revoked!
+    *scenario.lock().unwrap() = FakeRuleScenario::MintReturnsWideUnscopedToken;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message.contains("repository_selection"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), 1);
+
+    // Case 1d: Repository metadata `full_name` mismatch -> refused + discovery token revoked.
+    *scenario.lock().unwrap() = FakeRuleScenario::MetadataWrongFullName;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("repository metadata that did not match"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), 2);
+
+    // Case 1e: Repository metadata `id` disagrees with minted token's `repository_id` -> refused + revoked.
+    *scenario.lock().unwrap() = FakeRuleScenario::MetadataIdDisagreesWithToken;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("disagreed with the installation token's repository ID"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), 3);
+
+    // Case 2a: No ruleset at all -> MissingProtection ("No branch ruleset protects..."),
+    // both discovery and ID-scoped tokens revoked.
+    let mut prev_revoked = revoked_count.load(Ordering::SeqCst);
+    *scenario.lock().unwrap() = FakeRuleScenario::NoRulesets;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("No branch ruleset protects the default branch `main`"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 2b: Only a tag ruleset and a branch ruleset for `release/*` -> `main` still unprotected.
+    *scenario.lock().unwrap() = FakeRuleScenario::OnlyOtherBranchAndTagRulesets;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("No branch ruleset protects the default branch `main`"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 2c (`FNM_PATHNAME`): Default branch `release/main` is NOT matched by `refs/heads/*`
+    // because `*` does not cross `/`.
+    *scenario.lock().unwrap() = FakeRuleScenario::SlashDefaultBranchWithSingleStarRuleset;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("No branch ruleset protects the default branch `release/main`"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 2d: Ambiguous `include` or `exclude` ref patterns (`refs/heads/[m]ain` or `~ALL` with
+    // `exclude: ["refs/heads/[x]"]`) never count as provable branch protection on their own.
+    for unprovable in [
+        FakeRuleScenario::OnlyAmbiguousIncludeRuleset,
+        FakeRuleScenario::OnlyAmbiguousExcludeRuleset,
+    ] {
+        *scenario.lock().unwrap() = unprovable;
+        let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            err.message
+                .contains("No branch ruleset protects the default branch `main`"),
+            "{}",
+            err.message
+        );
+        assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+        prev_revoked += 2;
+    }
+
+    // Case 3a: Ruleset targets `main`, but is `disabled` -> MissingProtection naming `not active` and `disabled`.
+    *scenario.lock().unwrap() = FakeRuleScenario::RulesetDisabled;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message.contains("is not active") && err.message.contains("disabled"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 3b: Ruleset targets `main`, but is `evaluate` -> MissingProtection naming `not active` and `evaluate`.
+    *scenario.lock().unwrap() = FakeRuleScenario::RulesetEvaluate;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message.contains("is not active") && err.message.contains("evaluate"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 4a: Active ruleset targets `main`, but lacks `Restrict updates` -> MissingProtection.
+    *scenario.lock().unwrap() = FakeRuleScenario::ActiveWithoutUpdateRestriction;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message.contains("does not restrict updates"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 4b: Ruleset detail claims `update`, but GitHub's `/rules/branches/main` endpoint reports
+    // no active `update` rule in force -> cross-check refuses with MissingProtection!
+    *scenario.lock().unwrap() = FakeRuleScenario::ActiveRulesetButBranchRulesEmpty;
+    let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(
+        err.message
+            .contains("no active `Restrict updates` rule in force"),
+        "{}",
+        err.message
+    );
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+    prev_revoked += 2;
+
+    // Case 4c: Error, missing `ruleset_id` on `/rules/branches/main`, inactive extra ruleset on
+    // `/rules/branches/main`, duplicate ruleset IDs across pages, mismatched ruleset ID, unbounded
+    // pagination, off-origin `Link` header, and wrong `/repositories/{id}/...` ID in `Link` header
+    // all refuse fail-closed with their specific reasons and revoke the read tokens.
+    for (bad_case, expected_substr) in [
+        (
+            FakeRuleScenario::BranchRulesUpdateMissingRulesetIdAlongsideKnown,
+            "without a valid `ruleset_id`",
+        ),
+        (
+            FakeRuleScenario::BranchRulesUpdateMissingRulesetIdAlone,
+            "without a valid `ruleset_id`",
+        ),
+        (
+            FakeRuleScenario::ExtraBranchRuleIsInactive,
+            "is not an active update-restricting ruleset",
+        ),
+        (
+            FakeRuleScenario::DuplicateRulesetIdAcrossPages,
+            "duplicate ruleset ID 42",
+        ),
+        (FakeRuleScenario::RulesetFetchHttp500, "HTTP 500"),
+        (FakeRuleScenario::RulesetIdMismatch, "mismatched ID"),
+        (
+            FakeRuleScenario::EndlessPagination,
+            "pagination that could not finish",
+        ),
+        (
+            FakeRuleScenario::CrossOriginLinkHeader,
+            "pointed to a different host",
+        ),
+        (
+            FakeRuleScenario::WrongRepositoryIdInLinkHeader,
+            "pointed outside the expected API path",
+        ),
+    ] {
+        *scenario.lock().unwrap() = bad_case;
+        let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            err.message.contains(expected_substr),
+            "expected `{expected_substr}` in `{}`",
+            err.message
+        );
+        assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+        prev_revoked += 2;
+    }
+
+    // Case 5: Every non-`"never"` `current_user_can_bypass` answer (`"always"`,
+    // `"pull_requests_only"`, `"exempt"`, missing field, `null`, non-string JSON, odd string,
+    // organization ruleset able to bypass while repository ruleset says `"never"`, ambiguous-glob
+    // ruleset able to bypass even when `/rules/branches/main` names only the `"never"` ruleset, or
+    // extra `ruleset_id` on `/rules/branches/main` able to bypass) refuses fail-closed with its
+    // reason and revokes the short-lived `administration: read` tokens.
+    for (bypass_case, expected_substr) in [
+        (
+            FakeRuleScenario::BypassMissingField,
+            "omitted `current_user_can_bypass`",
+        ),
+        (
+            FakeRuleScenario::BypassNullField,
+            "omitted `current_user_can_bypass`",
+        ),
+        (
+            FakeRuleScenario::BypassNonStringField,
+            "non-string `current_user_can_bypass`",
+        ),
+        (
+            FakeRuleScenario::BypassUnexpectedString,
+            "unexpected `current_user_can_bypass` value `sometimes`",
+        ),
+        (
+            FakeRuleScenario::BypassAlways,
+            "`current_user_can_bypass` is `always`, expected `never`",
+        ),
+        (
+            FakeRuleScenario::BypassPullRequestsOnly,
+            "`current_user_can_bypass` is `pull_requests_only`, expected `never`",
+        ),
+        (
+            FakeRuleScenario::BypassExempt,
+            "`current_user_can_bypass` is `exempt`, expected `never`",
+        ),
+        (
+            FakeRuleScenario::RepoNeverButOrgRulesetCanBypass,
+            "`org-protect-defaults` (id 77) on `main` (`current_user_can_bypass` is `pull_requests_only`",
+        ),
+        (
+            FakeRuleScenario::AmbiguousBareIncludeBypassAlways,
+            "`ambiguous-org-rule` (id 78) on `main` (`current_user_can_bypass` is `always`",
+        ),
+        (
+            FakeRuleScenario::AmbiguousBracketIncludeBypassAlways,
+            "`ambiguous-org-rule` (id 78) on `main` (`current_user_can_bypass` is `always`",
+        ),
+        (
+            FakeRuleScenario::AmbiguousExcludeOnAllIncludeBypassAlways,
+            "`ambiguous-org-rule` (id 78) on `main` (`current_user_can_bypass` is `always`",
+        ),
+        (
+            FakeRuleScenario::BranchRulesNamesExtraBypassableRuleset,
+            "`extra-branch-rule` (id 88) on `main` (`current_user_can_bypass` is `always`",
+        ),
+    ] {
+        *scenario.lock().unwrap() = bypass_case;
+        let err = check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            err.message.contains(expected_substr),
+            "expected `{expected_substr}` in `{}`",
+            err.message
+        );
+        assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+        prev_revoked += 2;
+    }
+
+    // Case 6a: Paginated rulesets where page 1 has fewer than 100 items and advertises page 2 via
+    // `Link: <...>; rel="next"` (both `/repos/{owner}/{repo}/...` and GitHub's
+    // `/repositories/{repository_id}/...` form), and page 2's active update-restricting ruleset
+    // reports `current_user_can_bypass: "never"` -> succeeds and revokes the read tokens!
+    for paginated_ok in [
+        FakeRuleScenario::PaginatedViaLinkHeader,
+        FakeRuleScenario::PaginatedViaRepositoryIdLinkHeader,
+    ] {
+        *scenario.lock().unwrap() = paginated_ok;
+        check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint).expect(
+            "active update-restricting ruleset with `current_user_can_bypass: never` must pass",
+        );
+        assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+        prev_revoked += 2;
+    }
+
+    // Case 6b: Both repository ruleset (id 42) and organization ruleset (id 77, via
+    // `includes_parents=true`) restrict updates on `main` and BOTH report
+    // `current_user_can_bypass: "never"` -> succeeds and revokes the read tokens!
+    *scenario.lock().unwrap() = FakeRuleScenario::RepoAndOrgBothNeverAllowed;
+    check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint)
+        .expect("repository + organization rulesets both reporting `never` must pass");
+    assert_eq!(revoked_count.load(Ordering::SeqCst), prev_revoked + 2);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Workflow Trigger Warnings (F77), End-to-End `push on`, and `push off`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_state() {
+    let tmp = target_tempdir();
+    let paths = SandyardPaths::with_base(tmp.path().join("wf-paths").as_path());
+    let repo_dir = init_git_project(
+        tmp.path(),
+        Some("https://github.com/atlas-shipyard/throwaway.git"),
+    );
+
+    let rsa_pem = generate_throwaway_rsa_pem(false);
+    let key_path = tmp.path().join("app-key.pem");
+    fs::write(&key_path, &rsa_pem).unwrap();
+    fs::set_permissions(&key_path, Permissions::from_mode(0o600)).unwrap();
+
+    let bypass_mode = Arc::new(Mutex::new("always"));
+    let bypass_srv = Arc::clone(&bypass_mode);
+    let discovery_mints = Arc::new(AtomicUsize::new(0));
+    let discovery_srv = Arc::clone(&discovery_mints);
+    let id_mints = Arc::new(AtomicUsize::new(0));
+    let id_srv = Arc::clone(&id_mints);
+
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/atlas-shipyard/throwaway/installation") => {
+                CannedReply::json(200, &json!({"id": 91, "app_id": 777}))
+            }
+            ("POST", "/app/installations/91/access_tokens") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["permissions"], json!({"administration": "read"}));
+                if body.get("repositories").is_some() {
+                    discovery_srv.fetch_add(1, Ordering::SeqCst);
+                } else if body["repository_ids"] == json!([5001]) {
+                    id_srv.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    panic!("unexpected token mint body: {body}");
+                }
+                CannedReply::json(
+                    201,
+                    &json!({
+                        "token": "wf_admin_tok_1",
+                        "expires_at": "2026-12-15T12:00:00Z",
+                        "repository_selection": "selected",
+                        "permissions": {"administration": "read"},
+                        "repositories": [{"id": 5001, "name": "throwaway"}]
+                    }),
+                )
+            }
+            ("DELETE", "/installation/token") => CannedReply::empty(204),
+            ("GET", "/repos/atlas-shipyard/throwaway") => CannedReply::json(
+                200,
+                &json!({
+                    "id": 5001,
+                    "full_name": "atlas-shipyard/throwaway",
+                    "default_branch": "main"
+                }),
+            ),
+            ("GET", p) if p.starts_with("/repos/atlas-shipyard/throwaway/rulesets?") => {
+                CannedReply::json(200, &json!([{"id": 1, "target": "branch"}]))
+            }
+            ("GET", p) if p.starts_with("/repos/atlas-shipyard/throwaway/rulesets/1") => {
+                let bypass = *bypass_srv.lock().unwrap();
+                CannedReply::json(
+                    200,
+                    &json!({
+                        "id": 1,
+                        "name": "main-lock",
+                        "target": "branch",
+                        "enforcement": "active",
+                        "current_user_can_bypass": bypass,
+                        "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+                        "rules": [{"type": "update"}]
+                    }),
+                )
+            }
+            ("GET", p) if p.starts_with("/repos/atlas-shipyard/throwaway/rules/branches/main") => {
+                CannedReply::json(200, &json!([{"type": "update", "ruleset_id": 1}]))
+            }
+            _ => panic!("unexpected request: {} {}", req.method, req.path),
+        }),
+    );
+    let endpoint = server.trusted_endpoint("api.github.test");
+
+    // 1. Positive warning + bypass-refusal case: workflow running on every `push` and
+    //    `pull_request` prints the F77 warning, while `current_user_can_bypass: "always"` causes
+    //    `run_push_on_with` to refuse with `MissingProtection` without storing the App key or
+    //    enabling pushing.
+    let wf_dir = repo_dir.join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("ci.yml"),
+        "name: CI\non:\n  push:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-24.04\n",
+    )
+    .unwrap();
+
+    let mut stderr = Vec::new();
+    let mut prompt_in = Cursor::new(format!("777\n{}\n", key_path.display()).into_bytes());
+    let res = run_push_on_with(
+        &paths,
+        None,
+        None,
+        Some(&repo_dir),
+        None,
+        &endpoint,
+        true,
+        &mut prompt_in,
+        &mut stderr,
+    );
+    let err = res.unwrap_err();
+    assert_eq!(err.kind, RefusalKind::MissingProtection);
+    assert!(err.message.contains("always"), "{}", err.message);
+    let stderr_text = String::from_utf8(stderr).unwrap();
+    assert!(
+        stderr_text.contains("sandyard: warning: workflow `.github/workflows/ci.yml`")
+            && stderr_text.contains("agent/**"),
+        "expected F77 warning, got: {stderr_text}"
+    );
+
+    // 1b. Flow mappings, multi-line flow forms, YAML anchors, partial agent branch globs,
+    //     single-yard `branches-ignore`, and double-quoted backslash escapes in `.github/workflows/`
+    //     must all emit F77 warnings.
+    for warn_wf in [
+        "name: Flow\non: {push: {}, pull_request: {}}\njobs:\n  t:\n    runs-on: ubuntu-24.04\n",
+        "name: MultiFlow\non: {\n  push: {},\n  pull_request: {}\n}\njobs: {}\n",
+        "name: Anchored\non: &t\n  push:\n    branches: [main]\njobs: {}\n",
+        "name: Feat\non:\n  push:\n    branches: ['agent/*/feat-*']\njobs: {}\n",
+        "name: Rel\non:\n  push:\n    branches: ['agent/**/release']\njobs: {}\n",
+        "name: Fix\non:\n  push:\n    branches: ['*/*/fix-*']\njobs: {}\n",
+        "name: Hotfix\non:\n  push:\n    branches: ['**/hotfix']\njobs: {}\n",
+        "name: OneYard\non:\n  push:\n    branches: ['agent/yard-2/**']\njobs: {}\n",
+        "name: IgnoreOneYard\non:\n  push:\n    branches-ignore: ['agent/yard-1/**']\njobs: {}\n",
+        "name: Escaped\non:\n  push:\n    branches: [\"agent/\\x2a\\x2a\"]\njobs: {}\n",
+        "name: EscapedPrefix\non:\n  push:\n    branches: [\"\\x61gent/**\"]\njobs: {}\n",
+    ] {
+        fs::write(wf_dir.join("ci.yml"), warn_wf).unwrap();
+        let warnings = check_project_workflows(&repo_dir).unwrap();
+        assert_eq!(warnings.len(), 1, "expected warning for:\n{warn_wf}");
+        assert!(warnings[0].contains("ci.yml"), "{}", warnings[0]);
+    }
+
+    // Because `run_push_on_with` refused when the App could bypass the ruleset, neither the App
+    // credentials nor any yard push target may be stored on disk.
+    let project_id = identify_project(&repo_dir).unwrap();
+    let yard_a = YardId::new("claude-1").unwrap();
+    assert!(load_app_credentials(&paths).is_err());
+    assert_eq!(
+        push_target_for_yard(&paths, &project_id.project_id, &yard_a).unwrap(),
+        None
+    );
+
+    // Symlinked workflow file inside `.github/workflows` is refused (`UnsafeFolder`) rather than
+    // followed.
+    let outside_wf = tmp.path().join("outside.yml");
+    fs::write(&outside_wf, "on: push\n").unwrap();
+    symlink(&outside_wf, wf_dir.join("linked.yml")).unwrap();
+    assert_eq!(
+        check_project_workflows(&repo_dir).unwrap_err().kind,
+        RefusalKind::UnsafeFolder
+    );
+    fs::remove_file(wf_dir.join("linked.yml")).unwrap();
+
+    // 2. End-to-end success case: workflow restricted to `branches: [main]` produces zero warnings,
+    //    and `current_user_can_bypass: "never"` lets `run_push_on_with` succeed, store the App key
+    //    in `0600` `secrets/`, and enable pushing for the project!
+    fs::write(
+        wf_dir.join("ci.yml"),
+        "name: CI\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n",
+    )
+    .unwrap();
+    assert!(check_project_workflows(&repo_dir).unwrap().is_empty());
+    *bypass_mode.lock().unwrap() = "never";
+
+    let mut clean_stderr = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    run_push_on_with(
+        &paths,
+        Some("777"),
+        Some(&key_path),
+        Some(&repo_dir),
+        None,
+        &endpoint,
+        false,
+        &mut empty_in,
+        &mut clean_stderr,
+    )
+    .expect("push on must succeed when ruleset restricts updates and bypass is `never`");
+    let clean_text = String::from_utf8(clean_stderr).unwrap();
+    assert!(
+        !clean_text.contains("sandyard: warning:"),
+        "unexpected warning on main-only workflow: {clean_text}"
+    );
+
+    let (stored_app, stored_key) = load_app_credentials(&paths).expect("stored App credentials");
+    assert_eq!(stored_app.app_id, 777);
+    assert_eq!(stored_key.as_bytes(), rsa_pem.as_slice());
+
+    // 3. Create two real yard entries (`yard-1` and `yard-2`) and verify pushing is enabled for
+    //    both, that a subsequent `check_rule_against` (step 4 of yard start) reuses the stored
+    //    numeric `repository_id` without minting another name-scoped discovery token, that
+    //    interactive `push on` pressing Enter twice reuses the stored App ID and key, and that
+    //    per-yard and project-wide `sandyard push off` work via CLI while keeping the shared key.
+    let (layout_1, lock_1) = acquire_yard(
+        &paths,
+        &project_id,
+        None,
+        Some(&YardId::new("yard-1").unwrap()),
+    )
+    .unwrap();
+    let stage_1 = layout_1.staging_dir.as_ref().unwrap();
+    fs::rename(stage_1, &layout_1.yard_dir).unwrap();
+    drop(lock_1);
+
+    let (layout_2, lock_2) = acquire_yard(
+        &paths,
+        &project_id,
+        None,
+        Some(&YardId::new("yard-2").unwrap()),
+    )
+    .unwrap();
+    let stage_2 = layout_2.staging_dir.as_ref().unwrap();
+    fs::rename(stage_2, &layout_2.yard_dir).unwrap();
+    drop(lock_2);
+
+    let y1 = YardId::new("yard-1").unwrap();
+    let y2 = YardId::new("yard-2").unwrap();
+    let expected_target = PushTarget {
+        repository: "atlas-shipyard/throwaway".into(),
+        repository_id: 5001,
+        installation_id: 91,
+        app_id: 777,
+    };
+    assert_eq!(
+        push_target_for_yard(&paths, &project_id.project_id, &y1).unwrap(),
+        Some(expected_target.clone())
+    );
+    assert_eq!(
+        push_target_for_yard(&paths, &project_id.project_id, &y2).unwrap(),
+        Some(expected_target)
+    );
+
+    let disc_before = discovery_mints.load(Ordering::SeqCst);
+    let id_before = id_mints.load(Ordering::SeqCst);
+    check_rule_against(&paths, "atlas-shipyard/throwaway", &endpoint)
+        .expect("start-time check_rule must pass with stored repository_id");
+    assert_eq!(
+        discovery_mints.load(Ordering::SeqCst),
+        disc_before,
+        "subsequent check_rule must use stored numeric repository_id without name-scoped discovery"
+    );
+    assert_eq!(id_mints.load(Ordering::SeqCst), id_before + 1);
+
+    // Interactive `push on` pressing Enter twice reuses stored App ID (777) and stored private key.
+    let mut reuse_stderr = Vec::new();
+    let mut reuse_in = Cursor::new(b"\n\n".to_vec());
+    run_push_on_with(
+        &paths,
+        None,
+        None,
+        Some(&repo_dir),
+        Some(&y1),
+        &endpoint,
+        true,
+        &mut reuse_in,
+        &mut reuse_stderr,
+    )
+    .expect("interactive push on reusing stored App ID and key must succeed");
+
+    // Disable pushing for `yard-1` only via the CLI (`sandyard push off --project ... --yard yard-1`).
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with_args(
+        [
+            "sandyard",
+            "push",
+            "off",
+            "--project",
+            repo_dir.to_str().unwrap(),
+            "--yard",
+            "yard-1",
+        ],
+        &paths,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        push_target_for_yard(&paths, &project_id.project_id, &y1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        push_target_for_yard(&paths, &project_id.project_id, &y2)
+            .unwrap()
+            .is_some()
+    );
+
+    // Disable pushing for the whole project via CLI (`sandyard push off --project ...`).
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with_args(
+        [
+            "sandyard",
+            "push",
+            "off",
+            "--project",
+            repo_dir.to_str().unwrap(),
+        ],
+        &paths,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        push_target_for_yard(&paths, &project_id.project_id, &y1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        push_target_for_yard(&paths, &project_id.project_id, &y2)
+            .unwrap()
+            .is_none()
+    );
+    // Project-wide `push off` keeps the shared GitHub App key in `secrets/` intact.
+    assert!(load_app_credentials(&paths).is_ok());
+
+    // Running `push off` again when already off is idempotent (exit 0).
+    run_push_off(&paths, Some(&repo_dir), None).unwrap();
+
+    // Passing a non-existent `--yard` to `push off` refuses cleanly (`UnsafeFolder`).
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let bad_code = run_with_args(
+        [
+            "sandyard",
+            "push",
+            "off",
+            "--project",
+            repo_dir.to_str().unwrap(),
+            "--yard",
+            "missing-yard",
+        ],
+        &paths,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(bad_code, REFUSAL_EXIT_CODE);
+
+    // Non-TTY `sandyard push on` without `--app-id` / `--key-file` refuses with `invalid-command`
+    // (no longer `not-built`!). Run with `Stdio::null()` stdin so this stays non-TTY even when
+    // `cargo test` itself runs in a terminal.
+    let empty_home = tmp.path().join("cli-home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let bin_out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("HOME", &empty_home)
+        .args(["push", "on", "--project", repo_dir.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run sandyard push on with null stdin");
+    assert_eq!(bin_out.status.code(), Some(REFUSAL_EXIT_CODE));
+    assert_ne!(bin_out.status.code(), Some(NOT_BUILT_EXIT_CODE));
+    let err_str = String::from_utf8(bin_out.stderr).unwrap();
+    assert!(
+        err_str.starts_with("sandyard: refused: invalid-command\n"),
+        "{err_str}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exhaustive Secret Non-Leakage Scan
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secrets_never_appear_in_env_cmdline_logs_errors_debug_text_or_panics() {
+    let tmp = target_tempdir();
+    let paths = SandyardPaths::with_base(tmp.path().join("leak-paths").as_path());
+    let repo_dir = init_git_project(
+        tmp.path(),
+        Some("https://github.com/atlas-shipyard/throwaway.git"),
+    );
+
+    let rsa_pem = generate_throwaway_rsa_pem(true);
+    let pem_text = String::from_utf8(rsa_pem.clone()).unwrap();
+    // Collect every non-header base64 line of the throwaway RSA private key as sensitive needles.
+    let mut secret_needles: Vec<Vec<u8>> = pem_text
+        .lines()
+        .filter(|l| !l.starts_with("-----") && l.len() >= 16)
+        .map(|l| l.as_bytes().to_vec())
+        .collect();
+    assert!(
+        secret_needles.len() >= 10,
+        "expected >= 10 private key body lines"
+    );
+
+    let minted_canary = "minted_tok_secret_canary_998877665544332211";
+    let bad_file_canary = "accidentally_passed_other_secret_key_5544332211";
+    secret_needles.push(minted_canary.as_bytes().to_vec());
+    secret_needles.push(bad_file_canary.as_bytes().to_vec());
+
+    let jwt = sign_app_jwt(4400, &rsa_pem, 1_765_800_000).unwrap();
+    // Signature segment of the JWT is secret-derived material too.
+    let jwt_str = std::str::from_utf8(jwt.as_bytes()).unwrap();
+    let jwt_sig = jwt_str.rsplit('.').next().unwrap().as_bytes().to_vec();
+    secret_needles.push(jwt_sig);
+
+    let key_file = tmp.path().join("throwaway-app.pem");
+    fs::write(&key_file, &rsa_pem).unwrap();
+    fs::set_permissions(&key_file, Permissions::from_mode(0o600)).unwrap();
+
+    let bad_key_file = tmp.path().join("not-an-rsa-key.pem");
+    fs::write(&bad_key_file, bad_file_canary.as_bytes()).unwrap();
+    fs::set_permissions(&bad_key_file, Permissions::from_mode(0o600)).unwrap();
+
+    let token_str = minted_canary.to_owned();
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/app/installations/12/access_tokens") => CannedReply::json(
+                201,
+                &json!({
+                    "token": token_str,
+                    "expires_at": "2026-12-15T12:00:00Z",
+                    "repository_selection": "selected",
+                    "permissions": {"contents": "write"},
+                    "repositories": [{"id": 77, "name": "throwaway"}]
+                }),
+            ),
+            ("GET", "/repos/atlas-shipyard/throwaway/installation") => {
+                CannedReply::json(401, &json!({"message": "Bad credentials"}))
+            }
+            _ => CannedReply::json(500, &json!({"message": "Internal failure"})),
+        }),
+    );
+    let endpoint = server.trusted_endpoint("api.github.test");
+
+    let mut inspected_texts: Vec<Vec<u8>> = Vec::new();
+
+    // Exercise storing/loading App credentials, Debug formatting, minting, API failures, bad PEM
+    // errors, and panic catching.
+    store_app_credentials(&paths, 4400, &rsa_pem).unwrap();
+    let (info, loaded_key) = load_app_credentials(&paths).unwrap();
+    let minted = mint_installation_token(
+        &endpoint,
+        4400,
+        loaded_key.as_bytes(),
+        &TokenMintRequest::for_push(12, 77),
+    )
+    .unwrap();
+
+    inspected_texts.push(format!("{info:?}").into_bytes());
+    inspected_texts.push(format!("{loaded_key:?}").into_bytes());
+    inspected_texts.push(format!("{minted:?}").into_bytes());
+    inspected_texts.push(format!("{endpoint:?}").into_bytes());
+    inspected_texts.push(format!("{:?}", SecretBytes::new(rsa_pem.clone())).into_bytes());
+
+    let bad_pem_err = parse_rsa_key_pair(bad_file_canary.as_bytes()).unwrap_err();
+    inspected_texts.push(bad_pem_err.to_string().into_bytes());
+
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let _ = run_with_args(
+        [
+            "sandyard",
+            "push",
+            "on",
+            "--project",
+            repo_dir.to_str().unwrap(),
+            "--app-id",
+            "4400",
+            "--key-file",
+            bad_key_file.to_str().unwrap(),
+        ],
+        &paths,
+        &mut cli_out,
+        &mut cli_err,
+    );
+    inspected_texts.push(cli_out);
+    inspected_texts.push(cli_err);
+
+    let mut push_err_buf = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let api_401 = run_push_on_with(
+        &paths,
+        Some("4400"),
+        Some(&key_file),
+        Some(&repo_dir),
+        None,
+        &endpoint,
+        false,
+        &mut empty_in,
+        &mut push_err_buf,
+    )
+    .unwrap_err();
+    inspected_texts.push(api_401.to_string().into_bytes());
+    inspected_texts.push(push_err_buf);
+
+    // Catch a panic around secret-bearing values dropped during unwinding and inspect panic text.
+    let unwind_res: Result<(), _> = std::panic::catch_unwind(|| {
+        let _held_key = SecretBytes::new(rsa_pem.clone());
+        panic!("deliberate test panic without secrets");
+    });
+    let payload = unwind_res.expect_err("expected deliberate panic");
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        inspected_texts.push(s.as_bytes().to_vec());
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        inspected_texts.push(s.as_bytes().to_vec());
+    }
+
+    // Collect environment, `/proc/self/environ`, `/proc/self/cmdline`, and every non-secret file
+    // under `paths` (`logs_dir`, `runtime_dir`, `config_file`, and `share/sandyard/push`).
+    for (k, v) in std::env::vars_os() {
+        inspected_texts.push(k.into_encoded_bytes());
+        inspected_texts.push(v.into_encoded_bytes());
+    }
+    for arg in std::env::args_os() {
+        inspected_texts.push(arg.into_encoded_bytes());
+    }
+    let proc_env_err = fs::read("/proc/self/environ")
+        .expect_err("non-dumpable secret-holding process must block /proc/self/environ reads");
+    assert_eq!(proc_env_err.kind(), std::io::ErrorKind::PermissionDenied);
+    inspected_texts.push(fs::read("/proc/self/cmdline").expect("read /proc/self/cmdline"));
+
+    let push_dir = paths.yards_dir.parent().unwrap().join("push");
+    for root in [&paths.logs_dir, &paths.runtime_dir, &push_dir] {
+        collect_files_recursively(root, &mut inspected_texts);
+    }
+
+    let contains_any_needle = |haystacks: &[Vec<u8>], needles: &[Vec<u8>]| -> bool {
+        haystacks.iter().any(|h| {
+            needles
+                .iter()
+                .any(|n| !n.is_empty() && h.windows(n.len()).any(|w| w == n.as_slice()))
+        })
+    };
+
+    // Positive control: prove the scanner catches a planted needle.
+    let control_needle = vec![b"PLANTED_SCANNER_POSITIVE_CONTROL_918273".to_vec()];
+    let control_haystack = vec![b"prefix PLANTED_SCANNER_POSITIVE_CONTROL_918273 suffix".to_vec()];
+    assert!(
+        contains_any_needle(&control_haystack, &control_needle),
+        "positive control for leak scanner must match"
+    );
+
+    // Zero matches for any secret needle anywhere outside the secret store itself.
+    assert!(
+        !contains_any_needle(&inspected_texts, &secret_needles),
+        "found leaked secret material in env, cmdline, logs, state files, debug output, or errors"
+    );
+}
+
+fn collect_files_recursively(dir: &Path, out: &mut Vec<Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.expect("read dir entry");
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).expect("stat entry");
+        if meta.is_dir() {
+            collect_files_recursively(&path, out);
+        } else if meta.is_file() {
+            out.push(fs::read(&path).expect("read non-secret file"));
+        }
+    }
+}

@@ -72,11 +72,30 @@ fn keep_open(command: &mut Command, files: Vec<RawFd>) {
     unsafe { command.pre_exec(keep) };
 }
 
+/// Linux `ETXTBSY`, "Text file busy".
+const ETXTBSY: i32 = 26;
+
+/// Starts a program that may have been written just before. The copy is made by a child process
+/// (see `helpers::install`), so this process should not hold it open for writing. As a second
+/// guard, an exec that fails with `ETXTBSY` is tried again up to five times, 50 ms apart. Any
+/// other error is returned at once.
+fn spawn_retrying(command: &mut Command) -> std::io::Result<std::process::Child> {
+    for _ in 0..5 {
+        match command.spawn() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+    command.spawn()
+}
+
 fn start(command: &mut Command, link: &mut StartLink) -> Guard {
     let output = link.take_yard_output().unwrap();
     command.stdin(Stdio::null());
     command.stdout(output.try_clone().unwrap()).stderr(output);
-    let child = command.spawn().unwrap();
+    let child = spawn_retrying(command).unwrap();
     // The command would keep a copy of the output.
     command.stdout(Stdio::null()).stderr(Stdio::null());
     Guard(child)
@@ -486,7 +505,7 @@ impl InYard {
         let command = starter(STARTER[0], &names, command);
         let profile = Path::new("/run/profile.json");
         // One link only: Cargo leaves a second name for the program that it has built.
-        fs::copy(PROGRAM, base.join("sandyard")).unwrap();
+        helpers::install(Path::new(PROGRAM), &base.join("sandyard"));
         let file = |name: &str| open_checked_file(base, name.as_ref(), true).unwrap();
         let mut files = vec![
             (file("profile.json"), profile),
@@ -591,7 +610,7 @@ fn the_command_gets_only_its_three_files_and_the_listed_variables() {
     }
     let yard = Yard::new();
     let program = helpers::probe(&yard.base);
-    fs::copy(&program, yard.copy.join("probe")).unwrap();
+    helpers::install(&program, &yard.copy.join("probe"));
     let marker = helpers::marker(&yard.base);
     let file = File::open(&marker).unwrap();
     let (connection, _peer) = UnixStream::pair().unwrap();
@@ -600,7 +619,12 @@ fn the_command_gets_only_its_three_files_and_the_listed_variables() {
     let mut outside = Command::new(&program);
     outside.arg("fds");
     keep_open(&mut outside, planted.to_vec());
-    let seen = String::from_utf8(outside.output().unwrap().stdout).unwrap();
+    outside
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = spawn_retrying(&mut outside).unwrap();
+    let seen = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     for number in planted {
         let line = format!("\n{number} ");
         assert!(seen.contains(&line), "the control failed: {seen}");

@@ -386,6 +386,14 @@ fn pass_on(mut to: impl Write, waiting: &mut Vec<u8>) -> io::Result<()> {
 
 /// Supervisor-side I/O and control channel attached to one run's Unix socket.
 ///
+/// **Whoever shows output of the yard to the owner's terminal must pass it through an
+/// [`OutputFilter`] (F82).** `run` does this in [`connect_launcher_channel`]. `attach`, `exec`,
+/// `shell` and the replay buffer must each make their own filter for each stream they show, and
+/// never share one: a replay can start or end inside of a sequence, so it needs a new filter
+/// first and a [`OutputFilter::finish`] at its end, before live output goes on with the filter
+/// of that stream. The bytes that this session and the [`Pump`] carry are raw, because the
+/// replay buffer keeps what the yard printed, and the filter belongs to the one who shows them.
+///
 /// The supervisor must receive and verify the [`YardLock`] via [`Self::receive_yard_lock`]
 /// before starting any yard work, and retain that lock until teardown finishes.
 #[derive(Debug)]
@@ -644,7 +652,8 @@ enum Order {
     Last(Vec<u8>),
 }
 
-/// Carries the bytes between the launcher and the command. It never waits for one side while
+/// Carries the bytes between the launcher and the command. The bytes are raw: whoever shows them
+/// to the owner filters them first with an [`OutputFilter`] of its own (see [`TerminalSession`]). It never waits for one side while
 /// the other one has something to do, and it keeps only a little of what one side sends when the
 /// other does not read.
 #[derive(Debug)]
@@ -1005,6 +1014,8 @@ pub fn connect_launcher_channel(
     let mut errors = own(io::stderr().as_fd())?;
 
     let mut buffer = vec![0; CHUNK];
+    // Nothing that a yard prints reaches the terminal of the owner without these (F82).
+    let (mut clean_output, mut clean_errors) = (OutputFilter::new(), OutputFilter::new());
     let mut incoming = Incoming::default();
     let mut to_supervisor = Vec::new();
     // Only between `Ready` and the end. Until then, Ctrl-C still ends the launcher.
@@ -1064,8 +1075,12 @@ pub fn connect_launcher_channel(
         loop {
             let shown = match incoming.next() {
                 Ok(None) => break,
-                Ok(Some((Kind::Output, bytes))) => show(&mut output, &bytes, &mut took),
-                Ok(Some((Kind::ErrorOutput, bytes))) => show(&mut errors, &bytes, &mut took),
+                Ok(Some((Kind::Output, bytes))) => {
+                    show(&mut output, &clean_output.filter(&bytes), &mut took)
+                }
+                Ok(Some((Kind::ErrorOutput, bytes))) => {
+                    show(&mut errors, &clean_errors.filter(&bytes), &mut took)
+                }
                 Ok(Some((kind, content))) => match parse(kind, &content) {
                     Ok(SupervisorMessage::Refused { refusal }) => {
                         return Ok(RunOutcome::Refused(refusal));
@@ -1133,6 +1148,399 @@ fn show(to: &mut File, mut bytes: &[u8], took: &mut impl FnMut()) -> SandyardRes
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The output filter (F82)
+// ---------------------------------------------------------------------------
+
+/// The longest sequence of parameters that is held back to be judged. A longer one is dropped.
+const LONGEST_HELD: usize = 256;
+
+/// Modes of the terminal that a yard may switch with `CSI ? … h` and `CSI ? … l`. Every other
+/// mode, and every mode without the question mark (one of them locks the keyboard), is dropped.
+const MODES_PASSED: [u32; 20] = [
+    1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1048, 1049, 2004,
+    2026,
+];
+
+/// Controls that move the cursor, change the colour or edit the screen. No one of them makes
+/// the terminal answer or reach outside.
+const CSI_PASSED: &[u8] = b"mABCDEFGHfd`aeIZJKLMPX@STrsu";
+
+/// Escape sequences of one more byte: cursor save and restore, keypad mode, line feeds, reset.
+const ESCAPE_PASSED: &[u8] = b"78=>DEHMc";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Ground,
+    Escape,
+    /// After `ESC` and a byte like `(` or `#`.
+    Choice,
+    Csi,
+    /// A string that the yard may fill with anything: OSC, DCS, APC, PM, SOS and the title of
+    /// Screen. Only `osc` ends with `BEL`.
+    Text {
+        osc: bool,
+    },
+    TextEscape,
+}
+
+/// Keeps everything out of a yard's output that could steer the terminal of the owner: it drops
+/// every string sequence (so clipboard writes with OSC 52, titles, colour changes and hyperlinks
+/// with OSC, and also DCS, APC, PM and SOS), every query, in 7-bit and 8-bit form, with `BEL`,
+/// `ESC \` and `ST` as end. Colour (SGR), cursor movement and editing of the screen pass.
+///
+/// What it lets through is a short list. Every other byte sequence that begins with `ESC` or a
+/// C1 control is dropped whole. So the output holds an `ESC` only at the start of a sequence that
+/// is on the list, and holds no C1 control at all. The state lives between calls, so a sequence
+/// that arrives in pieces, down to one byte at a time, is dropped like one that arrives whole. A
+/// sequence that does not end is dropped without end, as the terminal would take it: the memory
+/// stays small. Use one filter for each stream of output.
+///
+/// Letters of UTF-8 are held back until they are complete, and come out only when they are valid
+/// (shortest form, no surrogate, nothing above U+10FFFF). A byte that breaks a letter, or ends
+/// the output inside of one, gives U+FFFD, and the byte itself is handled as the start of
+/// something new. So a byte `80` to `9F` never comes out, alone or as a part of a letter. Known
+/// limit: a terminal that is not in UTF-8 mode shows the letters of other languages wrongly.
+#[derive(Debug)]
+pub struct OutputFilter {
+    part: Part,
+    held: Vec<u8>,
+    spoiled: bool,
+    more: u8,
+    /// A letter of UTF-8 in progress, held back until it is complete and valid: the bytes of it,
+    /// how many are still to come, and the range that the next one must be in.
+    letter: [u8; 4],
+    letter_len: usize,
+    letter_need: u8,
+    next_range: (u8, u8),
+    /// The lead byte of the letter that is in progress inside a string.
+    lead: u8,
+    dropped: u64,
+}
+
+impl Default for OutputFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutputFilter {
+    pub fn new() -> Self {
+        Self {
+            part: Part::Ground,
+            held: Vec::new(),
+            spoiled: false,
+            more: 0,
+            letter: [0; 4],
+            letter_len: 0,
+            letter_need: 0,
+            next_range: (0x80, 0xBF),
+            lead: 0,
+            dropped: 0,
+        }
+    }
+
+    /// How much memory the filter holds for a sequence in progress. It has a fixed bound.
+    pub fn held_capacity(&self) -> usize {
+        self.held.capacity()
+    }
+
+    /// How many sequences and controls were dropped so far.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The bytes that may be shown for these bytes of output.
+    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        self.filter_into(bytes, &mut out);
+        out
+    }
+
+    pub fn filter_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        for &b in bytes {
+            self.step(b, out);
+        }
+    }
+
+    /// The output ends. Only a letter that was held back comes out; a sequence never does.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.letter_need > 0 {
+            out.extend(REPLACEMENT);
+        }
+        self.part = Part::Ground;
+        self.held.clear();
+        self.spoiled = false;
+        self.more = 0;
+        self.lead = 0;
+        self.letter_len = 0;
+        self.letter_need = 0;
+        out
+    }
+
+    fn drop_one(&mut self) {
+        self.dropped += 1;
+    }
+
+    fn begin(&mut self, part: Part) {
+        self.part = part;
+        self.held.clear();
+        self.spoiled = false;
+    }
+
+    /// The first byte of a C1 control, which is the same as `ESC` and a letter.
+    fn control(&mut self, b: u8) {
+        match b {
+            0x9B => self.begin(Part::Csi),
+            0x9D => self.begin(Part::Text { osc: true }),
+            0x90 | 0x98 | 0x9E | 0x9F => self.begin(Part::Text { osc: false }),
+            _ => self.drop_one(),
+        }
+    }
+
+    fn step(&mut self, b: u8, out: &mut Vec<u8>) {
+        loop {
+            match self.part {
+                Part::Ground => {
+                    if self.letter_need > 0 {
+                        let (low, high) = self.next_range;
+                        if (low..=high).contains(&b) {
+                            self.letter[self.letter_len] = b;
+                            self.letter_len += 1;
+                            self.letter_need -= 1;
+                            self.next_range = (0x80, 0xBF);
+                            if self.letter_need == 0 {
+                                let len = std::mem::take(&mut self.letter_len);
+                                // `C2 80` to `C2 9F` is a control in UTF-8.
+                                match self.letter[0] == 0xC2 && b < 0xA0 {
+                                    true => self.control(b),
+                                    false => out.extend(&self.letter[..len]),
+                                }
+                            }
+                            return;
+                        }
+                        // Not a letter. A terminal shows a sign for it and goes on with this
+                        // byte, and so does this.
+                        out.extend(REPLACEMENT);
+                        self.letter_need = 0;
+                        self.letter_len = 0;
+                    }
+                    match b {
+                        0x1B => self.begin(Part::Escape),
+                        // The terminal could answer with a text of the owner's setting.
+                        0x05 => self.drop_one(),
+                        // A control, or the middle of a letter that does not exist.
+                        0x80..=0x9F => self.control(b),
+                        0xC2..=0xF4 => {
+                            self.letter[0] = b;
+                            self.letter_len = 1;
+                            self.letter_need = more_bytes(b);
+                            // The second byte has a narrower range after these leads, so no
+                            // longer form and no surrogate gets through.
+                            self.next_range = match b {
+                                0xE0 => (0xA0, 0xBF),
+                                0xED => (0x80, 0x9F),
+                                0xF0 => (0x90, 0xBF),
+                                0xF4 => (0x80, 0x8F),
+                                _ => (0x80, 0xBF),
+                            };
+                        }
+                        _ => out.push(b),
+                    }
+                    return;
+                }
+                Part::Escape | Part::Choice | Part::Csi => {
+                    // The terminal runs these at once and goes on with the sequence.
+                    match b {
+                        0x18 | 0x1A => {
+                            self.drop_one();
+                            self.part = Part::Ground;
+                            return;
+                        }
+                        0x1B => {
+                            self.drop_one();
+                            self.begin(Part::Escape);
+                            return;
+                        }
+                        0x05 | 0x7F => return,
+                        0x00..=0x1F => {
+                            out.push(b);
+                            return;
+                        }
+                        0x80..=0xFF => {
+                            self.drop_one();
+                            self.part = Part::Ground;
+                            continue;
+                        }
+                        _ => (),
+                    }
+                    match self.part {
+                        Part::Escape => self.after_escape(b, out),
+                        Part::Choice => self.after_choice(b, out),
+                        _ => self.in_csi(b, out),
+                    }
+                    return;
+                }
+                Part::Text { osc } => {
+                    if self.more > 0 {
+                        if (0x80..=0xBF).contains(&b) {
+                            self.more -= 1;
+                            // `C2 9C` is the string terminator in UTF-8.
+                            if b == 0x9C && self.lead == 0xC2 {
+                                self.end_text();
+                            }
+                            return;
+                        }
+                        self.more = 0;
+                    }
+                    match b {
+                        0x1B => self.part = Part::TextEscape,
+                        0x07 if osc => self.end_text(),
+                        0x18 | 0x1A | 0x9C => self.end_text(),
+                        0xC2..=0xF4 => {
+                            self.lead = b;
+                            self.more = more_bytes(b);
+                        }
+                        _ => (),
+                    }
+                    return;
+                }
+                Part::TextEscape => {
+                    if b == b'\\' {
+                        self.end_text();
+                        return;
+                    }
+                    // The string is cut off, and what follows is a new sequence.
+                    self.drop_one();
+                    self.begin(Part::Escape);
+                }
+            }
+        }
+    }
+
+    fn end_text(&mut self) {
+        self.drop_one();
+        self.part = Part::Ground;
+        self.more = 0;
+    }
+
+    fn after_escape(&mut self, b: u8, out: &mut Vec<u8>) {
+        match b {
+            b'[' => self.begin(Part::Csi),
+            b']' => self.begin(Part::Text { osc: true }),
+            // DCS, APC, PM, SOS and the title of Screen.
+            b'P' | b'_' | b'^' | b'X' | b'k' => self.begin(Part::Text { osc: false }),
+            0x20..=0x2F => {
+                self.begin(Part::Choice);
+                self.held.push(b);
+            }
+            _ if ESCAPE_PASSED.contains(&b) => {
+                out.extend([0x1B, b]);
+                self.part = Part::Ground;
+            }
+            _ => {
+                self.drop_one();
+                self.part = Part::Ground;
+            }
+        }
+    }
+
+    fn after_choice(&mut self, b: u8, out: &mut Vec<u8>) {
+        if (0x20..=0x2F).contains(&b) {
+            match self.held.len() < LONGEST_HELD {
+                true => self.held.push(b),
+                false => self.spoiled = true,
+            }
+            return;
+        }
+        // The choice of a character set and the test pattern of a line, nothing else.
+        let good = !self.spoiled
+            && match self.held.as_slice() {
+                b"(" | b")" | b"*" | b"+" => true,
+                b"#" => (b'3'..=b'8').contains(&b),
+                _ => false,
+            };
+        match good {
+            true => {
+                out.push(0x1B);
+                out.extend(&self.held);
+                out.push(b);
+            }
+            false => self.drop_one(),
+        }
+        self.part = Part::Ground;
+    }
+
+    fn in_csi(&mut self, b: u8, out: &mut Vec<u8>) {
+        match b {
+            0x20..=0x3F => {
+                // A parameter after an intermediate, or a marker that is not the first byte, is
+                // judged by `csi_passes`, which lets only the known shapes through.
+                match self.held.len() < LONGEST_HELD {
+                    true => self.held.push(b),
+                    false => self.spoiled = true,
+                }
+            }
+            _ => {
+                match !self.spoiled && csi_passes(&self.held, b) {
+                    true => {
+                        out.extend([0x1B, b'[']);
+                        out.extend(&self.held);
+                        out.push(b);
+                    }
+                    false => self.drop_one(),
+                }
+                self.part = Part::Ground;
+            }
+        }
+    }
+}
+
+/// What a terminal shows for a byte that is not a letter of UTF-8: U+FFFD.
+const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
+
+/// How many bytes follow this lead byte of a letter.
+fn more_bytes(lead: u8) -> u8 {
+    match lead {
+        0xC2..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        _ => 3,
+    }
+}
+
+fn digits(text: &[u8]) -> bool {
+    text.iter()
+        .all(|c| c.is_ascii_digit() || *c == b';' || *c == b':')
+}
+
+/// Whether the control with these bytes between `CSI` and its last byte may pass.
+fn csi_passes(held: &[u8], last: u8) -> bool {
+    if let Some((b'?', rest)) = held.split_first() {
+        let known = |p: &[u8]| {
+            std::str::from_utf8(p)
+                .ok()
+                .and_then(|p| p.parse::<u32>().ok())
+                .is_some_and(|mode| MODES_PASSED.contains(&mode))
+        };
+        return (last == b'h' || last == b'l') && rest.split(|c| *c == b';').all(known);
+    }
+    let end = held
+        .iter()
+        .position(|c| (0x20..=0x2F).contains(c))
+        .unwrap_or(held.len());
+    let (params, inter) = held.split_at(end);
+    if !digits(params) {
+        return false;
+    }
+    match inter {
+        // The shape of the cursor.
+        b" " => last == b'q',
+        b"" => CSI_PASSED.contains(&last),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
