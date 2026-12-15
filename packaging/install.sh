@@ -1,9 +1,9 @@
 #!/bin/sh
-# Installs, updates and removes Sandyard for your own user. Read it before you run it.
+# Installs, updates and removes Sandyard and nono for your own user. Read it before you run it.
 #
-#   sh install.sh               installs or updates from the release page
-#   sh install.sh ARCHIVE       the same from a file or an https address, with ARCHIVE.sha256
-#   sh install.sh --remove      removes Sandyard and keeps your yards; asks first if you have any
+#   sh install.sh                       installs or updates Sandyard and nono from their release pages
+#   sh install.sh ARCHIVE [NONO]        the same from files or https addresses, with ARCHIVE.sha256
+#   sh install.sh --remove              removes Sandyard and keeps your yards; asks first if you have any
 #   sh install.sh --remove --yes        the same without asking
 #
 # It needs no administrator rights and changes no file of your shell. Installing starts nothing
@@ -11,7 +11,7 @@
 # and to take away what `sandyard setup` has installed. SANDYARD_LOOK_SECONDS says how long the
 # look into one yard may take (120). It writes, and later deletes, only these:
 #
-#   ~/.local/lib/sandyard/v.XXXXXXXX/   one folder for each version, marked with a file .sandyard
+#   ~/.local/lib/sandyard/v.XXXXXXXX/   one folder for each version (with nono), marked with .sandyard
 #   ~/.local/lib/sandyard/current       a link to the folder that counts
 #   ~/.local/lib/sandyard/next          the same link, for the moment of an exchange
 #   ~/.local/lib/sandyard/look          while removing: what the look into one yard says
@@ -62,12 +62,29 @@ lock() {
     die "$lib holds files that this script did not make. Move them away first."
 }
 
+# True only for a plain yard folder name (or .tmp-NAME), with nothing that can steer a terminal.
+yard_name_ok() {
+    case ${1#.tmp-} in
+    '' | *[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+}
+
 no_yard_runs() {
     # A run holds the lock of its yard, and so does a command that works on the yard.
     for file in "$data"/yards/*/.lock "$data"/yards/.tmp-*/.lock; do
-        [ -e "$file" ] || continue
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        yard=${file%/.lock}
+        if yard_name_ok "${yard##*/}"; then
+            shown_yard=$yard
+            shown_lock=$file
+        else
+            shown_yard="a folder in $data/yards"
+            shown_lock="in a folder of $data/yards"
+        fi
+        { [ -f "$file" ] && [ ! -L "$file" ]; } ||
+            die "The lock file $shown_lock is not an ordinary file."
         flock -n 8 8<"$file" ||
-            die "A yard is running or in use: ${file%/.lock}. Stop it with 'sandyard stop', then run this again."
+            die "A yard is running or in use: $shown_yard. Stop it with 'sandyard stop', then run this again."
     done
     # And no process may run a program of this installation.
     real=$(cd "$lib" && pwd -P)
@@ -82,36 +99,73 @@ administrator_part() {
         [ -e /etc/apparmor.d/sandyard ] || [ -e /etc/apparmor.d/.sandyard.setup ]
 }
 
+# Copies one file from an https address or a path on this computer into $2.
+fetch() {
+    case $1 in
+    # A server that stops answering does not hold the lock for ever, and a leftover curl after a
+    # killed script does not inherit fd 9.
+    https://*) curl -q --fail --silent --show-error --location --proto '=https' \
+        --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
+        --max-time 600 --max-filesize 67108864 --output "$2" "$1" 9<&- ||
+        die "The download failed. Nothing was changed. $3" ;;
+    *://*) die "Only an https address is accepted." ;;
+    *)
+        [ -f "$1" ] || die "Cannot read $1. Nothing was changed."
+        [ "$(wc -c <"$1")" -le 67108864 ] || die "$1 is larger than 64 MiB. Nothing was changed."
+        cp -- "$1" "$2"
+        ;;
+    esac
+}
+
 # Puts the archive and its checksum file into the new folder.
 get() {
     for end in '' .sha256; do
-        case $1 in
-        # A server that stops answering does not hold the lock for ever.
-        https://*) curl -q --fail --silent --show-error --location --proto '=https' \
-            --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
-            --output "$new/archive$end" "$1$end" ||
-            die "The download failed. Nothing was changed. You can download the archive and its .sha256 file yourself, and give the archive to this script." ;;
-        *://*) die "Only an https address is accepted." ;;
-        *) cp -- "$1$end" "$new/archive$end" ;;
-        esac
+        fetch "$1$end" "$new/archive$end" \
+            "You can download the archive and its .sha256 file yourself, and give the archive to this script."
     done
 }
 
-nono_advice() {
-    # The first place that has a file counts, as in the program.
-    for place in /usr/lib/sandyard/nono "$lib/current/nono" /usr/bin/nono; do
-        [ ! -e "$place" ] || break
-    done
-    if [ -f "$place" ] && [ "$(checksum "$place")" = "$nono_sum" ]; then
-        say "nono $nono_version is there: $place"
-        return
+# Puts the pinned nono program into $new/nono and checks the program's SHA-256 checksum.
+get_nono() {
+    read -r nono_version nono_sum nono_extra <"$new/nono-needed" || :
+    case $nono_version in '' | *[!0-9.]*) nono_sum= ;; esac
+    case $nono_sum in *[!0-9a-f]*) nono_sum= ;; esac
+    { [ ${#nono_sum} = 64 ] && [ -z "${nono_extra-}" ]; } ||
+        die "The archive holds an invalid nono-needed file. Nothing was changed."
+
+    if [ -z "$1" ] && [ -f "$lib/current/nono" ] && [ ! -L "$lib/current/nono" ]; then
+        old_nono=$(checksum "$lib/current/nono")
+        [ "$old_nono" != "$nono_sum" ] || cp -- "$lib/current/nono" "$new/nono"
     fi
-    say "Sandyard needs nono $nono_version. It is not in the archive, and nothing downloads it for you."
-    say "Get nono-v$nono_version-x86_64-unknown-linux-gnu.tar.gz from the official page,"
-    say "https://github.com/nolabs-ai/nono/releases/tag/v$nono_version, unpack it, and compare the"
-    say "checksum of the program nono (not of the archive). 'sha256sum nono' must print"
-    say "  $nono_sum"
-    say "Then run: install -m755 nono '$lib/current/nono'"
+    if [ ! -f "$new/nono" ]; then
+        nono_url=https://github.com/nolabs-ai/nono/releases/download/v$nono_version/nono-v$nono_version-x86_64-unknown-linux-gnu.tar.gz
+        nono_src=${1:-$nono_url}
+        nono_help="You can download nono-v$nono_version-x86_64-unknown-linux-gnu.tar.gz yourself and pass it after the Sandyard archive."
+        case $nono_src in
+        *.tar.gz | *.tgz)
+            fetch "$nono_src" "$new/nono.tar.gz" "$nono_help"
+            nono_list=$(tar -tzf "$new/nono.tar.gz") ||
+                die "The nono archive could not be read. Nothing was changed."
+            nono_member=$(printf '%s\n' "$nono_list" | grep -Ex '(\./)?nono' || :)
+            case $nono_member in
+            nono | ./nono) ;;
+            *) die "The nono archive does not hold one nono entry. Nothing was changed." ;;
+            esac
+            tar --no-wildcards -xzOf "$new/nono.tar.gz" -- "$nono_member" |
+                head -c 67108865 >"$new/nono"
+            rm -- "$new/nono.tar.gz"
+            [ "$(wc -c <"$new/nono")" -le 67108864 ] ||
+                die "nono is larger than 64 MiB. Nothing was changed."
+            ;;
+        *)
+            fetch "$nono_src" "$new/nono" "$nono_help"
+            ;;
+        esac
+    fi
+    nono_got=$(checksum "$new/nono") || nono_got=
+    [ "$nono_got" = "$nono_sum" ] ||
+        die "nono does not have the checksum $nono_sum. Nothing was changed."
+    chmod 755 "$new/nono"
 }
 
 add() {
@@ -154,15 +208,12 @@ add() {
     mkdir "$new/root"
     for name in dev etc home proc root run tmp usr var work; do mkdir "$new/root/$name"; done
     for name in bin lib lib64 sbin; do ln -s "usr/$name" "$new/root/$name"; done
-    # Your nono stays, if it is still the right one.
-    read -r nono_version nono_sum <"$new/nono-needed"
-    if [ -f "$lib/current/nono" ] && [ "$(checksum "$lib/current/nono")" = "$nono_sum" ]; then
-        cp -- "$lib/current/nono" "$new/nono"
-        chmod 755 "$new/nono"
-    fi
+    # Download or keep the pinned nono program, checked by its SHA-256 checksum.
+    get_nono "$2"
+    no_yard_runs
 
     # The exchange is one rename. Before it the old version counts, after it the new one, and
-    # the two programs always come from the same folder.
+    # the programs always come from the same folder.
     sync -f "$new"
     rm -f -- "$lib/next"
     ln -s "${new##*/}" "$lib/next"
@@ -173,6 +224,7 @@ add() {
         die "$link does not lead to the new program. It is in $target, which you can start."
 
     say "Sandyard is installed in $lib."
+    say "nono $nono_version is checked and installed beside it."
     [ -z "$previous" ] || say "Your yards, settings and logs are as before."
     case ":$PATH:" in
     *":${link%/*}:"*) ;;
@@ -181,7 +233,6 @@ add() {
     found=$(command -v sandyard || :)
     [ -z "$found" ] || [ "$found" = "$link" ] ||
         say "Your shell finds another program first: $found"
-    nono_advice
     if grep -qx 'ID=ubuntu' /etc/os-release; then
         say "Then run 'sandyard setup', also after every update. It asks for your password."
     fi
@@ -231,18 +282,16 @@ show_yards() {
         yard=${yard%/}
         name=${yard##*/}
         rest=${name#.tmp-}
-        case $rest in
-        # No name of a yard, so nothing of it goes to the terminal or to the program.
-        *[!A-Za-z0-9._-]*) say "A folder that is no yard of Sandyard." ;;
-        "$name")
+        if ! yard_name_ok "$name"; then
+            # No name of a yard, so nothing of it goes to the terminal or to the program.
+            say "A folder that is no yard of Sandyard."
+        elif [ "$rest" = "$name" ]; then
             say "$name:"
             look "$name"
-            ;;
-        *)
+        else
             say "$rest: a rest of a yard, from a command that did not finish. It can hold a sign-in."
             say "  'sandyard delete --yard $rest' deletes it."
-            ;;
-        esac
+        fi
     done
 }
 
@@ -324,7 +373,7 @@ main() {
     target=$lib/current/sandyard
     data=${XDG_DATA_HOME:-$HOME/.local/share}/sandyard
     yes=
-    usage="Usage: sh install.sh [ARCHIVE | --remove [--yes]]"
+    usage="Usage: sh install.sh [ARCHIVE [NONO] | --remove [--yes]]"
     case ${1-} in
     --remove)
         if [ "${2-}" = --yes ]; then
@@ -336,10 +385,16 @@ main() {
         ;;
     -*) die "$usage" ;;
     *)
-        [ $# -le 1 ] || die "$usage"
+        [ $# -le 2 ] || die "$usage"
         [ $# != 0 ] || set -- "$release"
         [ -n "$1" ] || die "The name of the archive is empty. $usage"
-        add "$1"
+        if [ $# = 2 ]; then
+            case $2 in
+            -*) die "$usage" ;;
+            '') die "The name of the nono archive is empty. $usage" ;;
+            esac
+        fi
+        add "$1" "${2-}"
         ;;
     esac
 }

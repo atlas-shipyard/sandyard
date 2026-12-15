@@ -38,13 +38,7 @@ fn options(text: &str) -> BTreeSet<&str> {
 fn the_page_of_commands_has_each_command_and_option() {
     let page = page("commands.md");
     let help_text = help(&["--help"]);
-    let commands: Vec<&str> = help_text
-        .lines()
-        .skip_while(|line| *line != "Commands:")
-        .skip(1)
-        .take_while(|line| !line.is_empty())
-        .map(|line| line.split_whitespace().next().unwrap())
-        .collect();
+    let commands = commands_of(&help_text);
     let parts: Vec<(&str, &str)> = page
         .split("\n## sandyard ")
         .skip(1)
@@ -57,11 +51,44 @@ fn the_page_of_commands_has_each_command_and_option() {
     );
     for (command, part) in parts {
         if command != "help" {
-            let help_text = help(&[command, "--help"]);
+            let mut help_text = help(&[command, "--help"]);
+            // `sandyard key add` has options of its own, and its page is the page of `key`.
+            let more: Vec<String> = commands_of(&help_text)
+                .into_iter()
+                .filter(|c| *c != "help")
+                .map(str::to_owned)
+                .collect();
+            for sub in more {
+                help_text += &help(&[command, &sub, "--help"]);
+            }
             // Other commands, such as `sandyard delete --dry-run`, are examples of the same part.
             assert_eq!(options(part), options(&help_text), "{command}");
         }
     }
+}
+
+#[test]
+fn the_page_of_commands_names_every_agent_that_run_takes() {
+    let help_text = help(&["run", "--help"]);
+    let (_, values) = help_text.split_once("[possible values: ").unwrap();
+    let values: Vec<&str> = values.split(']').next().unwrap().split(", ").collect();
+    assert!(values.len() >= 4, "{values:?}");
+    let listed: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();
+    assert!(
+        page("commands.md").contains(&format!("(possible values: {})", listed.join(", "))),
+        "{listed:?}"
+    );
+}
+
+/// The names under `Commands:` in the help of a command.
+fn commands_of(help_text: &str) -> Vec<&str> {
+    help_text
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect()
 }
 
 #[test]

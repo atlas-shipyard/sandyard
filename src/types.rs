@@ -16,6 +16,11 @@ use crate::report::Shown;
 
 pub const REFUSAL_EXIT_CODE: i32 = 1;
 
+/// The exit code of a command, or a part of one, that the command line already has but whose code
+/// is not there yet ([`RefusalKind::NotBuilt`]). It is not the code of any other refusal, so that
+/// nobody can take "not built yet" for a protection that said no.
+pub const NOT_BUILT_EXIT_CODE: i32 = 69;
+
 pub const DEFAULT_MEMORY_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_PROCESSES: u32 = 256;
 pub const DEFAULT_CPU_QUOTA_PERCENT: u32 = 150;
@@ -102,6 +107,12 @@ pub enum RefusalKind {
     OutputFailed,
     SetupFailed,
     LogLimitExceeded,
+    /// The command or option exists, but its code is not there yet. Nothing was done.
+    NotBuilt,
+    /// `exec`, `shell`, `attach`, `publish` or `unpublish` found no running yard.
+    YardStopped,
+    /// A name below `sandyard.internal` that is no route of this run.
+    RouteUnknown,
     InternalError,
 }
 
@@ -138,6 +149,9 @@ impl RefusalKind {
             Self::OutputFailed => "output-failed",
             Self::SetupFailed => "setup-failed",
             Self::LogLimitExceeded => "log-limit-exceeded",
+            Self::NotBuilt => "not-built",
+            Self::YardStopped => "yard-stopped",
+            Self::RouteUnknown => "route-unknown",
             Self::InternalError => "internal-error",
         }
     }
@@ -177,6 +191,15 @@ impl Refusal {
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
+    }
+
+    /// For what the command line has and the program does not have yet. `what` names it, for
+    /// example "`sandyard ls`". It does nothing, and it never looks as if it had worked.
+    pub fn not_built(what: &str) -> Self {
+        Self::new(
+            RefusalKind::NotBuilt,
+            format!("{what} is not built yet. Nothing was done."),
+        )
     }
 }
 
@@ -434,6 +457,8 @@ impl<'de> Deserialize<'de> for YardId {
 pub enum PresetKind {
     Claude,
     Codex,
+    Grok,
+    Omp,
 }
 
 impl PresetKind {
@@ -441,6 +466,8 @@ impl PresetKind {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Omp => "omp",
         }
     }
 }
@@ -663,6 +690,14 @@ pub struct RunRequest {
     /// See [`SupervisorStartSpec::resolve`].
     pub resolve: bool,
     pub resolve_command: String,
+    /// `--live`: only the filter decides about names, so that `allow` works while the yard runs.
+    pub live: bool,
+    /// `--read-only`: folders that the yard shows and cannot change, as the owner typed them.
+    pub read_only: Vec<PathBuf>,
+    /// `-e`: variables as typed, `NAME=VALUE`. Nothing has checked them yet.
+    pub env: Vec<String>,
+    /// `--detach-keys`: the keys that leave the terminal of an interactive run, as typed.
+    pub detach_keys: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1233,6 +1268,73 @@ pub enum LogEvent {
     /// The error of Sandyard itself that ended the yard. The end has only its reason. The text can
     /// hold anything, so it must be escaped like a name.
     Problem { time: Timestamp, message: String },
+    /// `allow` on a yard that runs with `--live`, once the new list is in force.
+    ServerAllowed {
+        time: Timestamp,
+        host: String,
+        port: u16,
+    },
+    /// `deny`, once the new list is in force. `cut` is how many open connections it ended.
+    ServerDenied {
+        time: Timestamp,
+        host: String,
+        port: u16,
+        cut: u64,
+    },
+    /// A request on a key route: either the route process put in the key, or it refused the
+    /// request before sending anything. Only the name of the key, the server and the pattern of the
+    /// path; never the key, the query or any header. `reason` is only for a refusal.
+    KeyUsed {
+        time: Timestamp,
+        decision: ConnectionDecision,
+        key: String,
+        host: String,
+        path: String,
+        reason: Option<String>,
+    },
+    /// A push through the Git route. It has the commits, never the pack. The commits and
+    /// the reference come from the yard, so they are escaped like any other name. `forced` is
+    /// for an allowed update that is not a fast-forward. `reason` is only for a refusal.
+    Push {
+        time: Timestamp,
+        decision: ConnectionDecision,
+        repository: String,
+        reference: String,
+        old_commit: String,
+        new_commit: String,
+        forced: bool,
+        reason: Option<String>,
+    },
+    /// A request for a pull request through the gateway. `number` is only for one that opened.
+    PullRequest {
+        time: Timestamp,
+        decision: ConnectionDecision,
+        repository: String,
+        branch: String,
+        number: Option<u64>,
+        reason: Option<String>,
+    },
+    /// `publish`: a port of the yard on a port of this computer's loopback address.
+    Published {
+        time: Timestamp,
+        host_port: u16,
+        yard_port: u16,
+    },
+    Unpublished {
+        time: Timestamp,
+        host_port: u16,
+        yard_port: u16,
+    },
+    /// A command of `exec` or `shell` that ended in the yard. Never its words.
+    Exec {
+        time: Timestamp,
+        shell: bool,
+        exit_code: Option<i32>,
+    },
+    /// A terminal took the session.
+    Attached { time: Timestamp },
+    /// The terminal left the session, and the run goes on.
+    Detached { time: Timestamp },
     End {
         time: Timestamp,
         reason: EndReason,
@@ -1560,6 +1662,63 @@ pub struct FilterRoleArgs {
     pub spec_path: PathBuf,
     pub handoff_fd: i32,
     pub event_fd: i32,
+}
+
+/// What `internal-route` gets, as `internal-filter` gets its arguments. The route process never
+/// has a secret in its arguments or its environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteRoleArgs {
+    pub spec_path: PathBuf,
+    /// The end of the private socket pair on which the filter hands over connections.
+    pub handoff_fd: i32,
+    pub event_fd: i32,
+}
+
+/// What `sandyard key add` binds a key to. The key itself is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBinding {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// The header that carries the key, as typed.
+    pub header: String,
+    /// Empty means every method that the route allows for the service.
+    pub methods: Vec<String>,
+    /// The beginnings of the paths that the key is for.
+    pub paths: Vec<String>,
+}
+
+/// `[HOST_PORT:]PORT` of `publish` and `unpublish`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishSpec {
+    /// The port on this computer's loopback address. Without it, the program picks a free one.
+    pub host_port: Option<u16>,
+    /// The port of the server inside the yard.
+    pub yard_port: u16,
+}
+
+impl std::str::FromStr for PublishSpec {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let port = |word: &str| match word.parse::<u16>() {
+            Ok(n) if n > 0 && word.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+            _ => Err(format!(
+                "`{}` is not a port from 1 to 65535",
+                escape_control_chars(word, false)
+            )),
+        };
+        match text.split_once(':') {
+            Some((host, yard)) => Ok(Self {
+                host_port: Some(port(host)?),
+                yard_port: port(yard)?,
+            }),
+            None => Ok(Self {
+                host_port: None,
+                yard_port: port(text)?,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

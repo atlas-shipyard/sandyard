@@ -34,6 +34,9 @@ Sandyard refuses when it cannot keep a protection or would lose your work. Each 
 | `output-failed` | The terminal, file or pipe did not take everything that had to be shown. | Run the command again, and let it write to the end. |
 | `setup-failed` | `sandyard setup` could not finish. | Repair what the message names, run `sandyard setup` again, and use `sandyard check` to see if this computer is ready. |
 | `log-limit-exceeded` | The log of this run reached its size limit, so the run ended. | Start the agent again. The new run gets a new log. |
+| `not-built` | The command or the option is already in the command line of this version, but its code is not there yet. Nothing was done. The exit code is 69, which no other refusal has. | Wait for a version that has it. |
+| `yard-stopped` | `exec`, `shell`, `attach`, `publish` or `unpublish` found no running yard. | Start the yard with `sandyard run`, or name the one that runs with `--yard`. |
+| `route-unknown` | A name below `sandyard.internal`, or a port on it, is no route of this run. It stands in `sandyard log` as the reason of a refused connection, and `allow` does not help, because these names can never be allowed. | Use the address that the run's own instructions name. |
 | `internal-error` | Sandyard hit an unexpected problem of its own. | Try again. `sandyard check` says whether every protection works. |
 | `not-running` | `sandyard stop` found no such run, or the yard does not run. | There is nothing to stop. While a yard starts for the first time, use `--run` with the name from its first message. |
 | `no-log` | This run or this yard has no log yet. | The first run writes one. Without `--run`, `sandyard log` shows the newest run of this project. |

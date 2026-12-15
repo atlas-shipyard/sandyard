@@ -252,7 +252,18 @@ impl LogWriter {
                 }
                 line += &tail;
             }
-            LogEvent::Start { .. } | LogEvent::Problem { .. } => (),
+            LogEvent::Start { .. }
+            | LogEvent::Problem { .. }
+            | LogEvent::ServerAllowed { .. }
+            | LogEvent::ServerDenied { .. }
+            | LogEvent::KeyUsed { .. }
+            | LogEvent::Push { .. }
+            | LogEvent::PullRequest { .. }
+            | LogEvent::Published { .. }
+            | LogEvent::Unpublished { .. }
+            | LogEvent::Exec { .. }
+            | LogEvent::Attached { .. }
+            | LogEvent::Detached { .. } => (),
             LogEvent::End { .. } => limit = DEFAULT_LOG_MAX_BYTES,
             // Nobody sends this event, because nothing reliable knows of blocked files. A path
             // must not get into the log by accident.
@@ -310,6 +321,49 @@ fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
         }
         LogEvent::FileBlock { path, .. } => vec![other(path)],
         LogEvent::Problem { message, .. } => vec![other(message)],
+        LogEvent::ServerAllowed { host, .. } | LogEvent::ServerDenied { host, .. } => {
+            vec![(host, DEFAULT_LOG_NAME_MAX_CHARS)]
+        }
+        LogEvent::KeyUsed {
+            key,
+            host,
+            path,
+            reason,
+            ..
+        } => {
+            let mut items = vec![other(key), (host, DEFAULT_LOG_NAME_MAX_CHARS), other(path)];
+            items.extend(reason.iter_mut().map(other));
+            items
+        }
+        // The commits, the reference and the reason come from the yard, so every one of them is a
+        // text like any other.
+        LogEvent::Push {
+            repository,
+            reference,
+            old_commit,
+            new_commit,
+            reason,
+            ..
+        } => [repository, reference, old_commit, new_commit]
+            .into_iter()
+            .chain(reason.iter_mut())
+            .map(other)
+            .collect(),
+        LogEvent::PullRequest {
+            repository,
+            branch,
+            reason,
+            ..
+        } => [repository, branch]
+            .into_iter()
+            .chain(reason.iter_mut())
+            .map(other)
+            .collect(),
+        LogEvent::Published { .. }
+        | LogEvent::Unpublished { .. }
+        | LogEvent::Exec { .. }
+        | LogEvent::Attached { .. }
+        | LogEvent::Detached { .. } => Vec::new(),
         LogEvent::End { nono_audit, .. } => match nono_audit {
             NonoAuditStatus::Intact => Vec::new(),
             NonoAuditStatus::Tampered { detail }
@@ -590,6 +644,100 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             format!("{time}{what}{numbers}")
         }
         LogEvent::Problem { time, message } => format!("{time}  error  {message}\n"),
+        LogEvent::ServerAllowed { time, host, port } => {
+            format!("{time}  allow  {host}, port {port}, while the yard runs.\n")
+        }
+        LogEvent::ServerDenied {
+            time,
+            host,
+            port,
+            cut,
+        } => format!("{time}  deny   {host}, port {port}. {cut} open connections ended.\n"),
+        LogEvent::KeyUsed {
+            time,
+            decision,
+            key,
+            host,
+            path,
+            reason,
+        } => {
+            let what = match decision {
+                ConnectionDecision::Allowed => format!("{key} put in"),
+                ConnectionDecision::Blocked => format!("REFUSED {key}"),
+            };
+            let why = reason
+                .as_ref()
+                .map_or(String::new(), |r| format!(" Why: {r}."));
+            format!("{time}  key    {what} for {host}, path {path}.{why}\n")
+        }
+        LogEvent::Push {
+            time,
+            decision,
+            repository,
+            reference,
+            old_commit,
+            new_commit,
+            forced,
+            reason,
+        } => {
+            let what = match (decision, forced) {
+                (ConnectionDecision::Allowed, false) => "allowed",
+                (ConnectionDecision::Allowed, true) => "allowed, forced",
+                (ConnectionDecision::Blocked, _) => "REFUSED",
+            };
+            let why = reason
+                .as_ref()
+                .map_or(String::new(), |r| format!(" Why: {r}."));
+            format!(
+                "{time}  push   {what}: {repository}, {reference}, from {old_commit} to \
+                 {new_commit}.{why}\n"
+            )
+        }
+        LogEvent::PullRequest {
+            time,
+            decision,
+            repository,
+            branch,
+            number,
+            reason,
+        } => {
+            let what = match decision {
+                ConnectionDecision::Allowed => "opened",
+                ConnectionDecision::Blocked => "REFUSED",
+            };
+            let number = number.map_or(String::new(), |n| format!(", number {n}"));
+            let why = reason
+                .as_ref()
+                .map_or(String::new(), |r| format!(" Why: {r}."));
+            format!("{time}  pull   {what}: {repository}, branch {branch}{number}.{why}\n")
+        }
+        LogEvent::Published {
+            time,
+            host_port,
+            yard_port,
+        } => format!(
+            "{time}  publish    Port {yard_port} of the yard on port {host_port} of this computer.\n"
+        ),
+        LogEvent::Unpublished {
+            time,
+            host_port,
+            yard_port,
+        } => format!(
+            "{time}  unpublish  Port {yard_port} of the yard no longer on port {host_port}.\n"
+        ),
+        LogEvent::Exec {
+            time,
+            shell,
+            exit_code,
+        } => {
+            let what = if *shell { "A shell" } else { "A command" };
+            let code = exit_code.map_or(String::new(), |c| format!(", exit code {c}"));
+            format!("{time}  exec   {what} of the owner ended in the yard{code}.\n")
+        }
+        LogEvent::Attached { time } => format!("{time}  attach A terminal took the session.\n"),
+        LogEvent::Detached { time } => {
+            format!("{time}  detach The terminal left, and the run goes on.\n")
+        }
         LogEvent::End {
             time,
             reason: EndReason::StartRefused,

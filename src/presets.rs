@@ -1,4 +1,5 @@
-//! Built-in agent presets (`claude` and `codex`) and sign-in presence checks.
+//! Built-in agent presets (`claude` and `codex`; `grok` and `omp` refuse until they are
+//! built) and sign-in presence checks.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -18,6 +19,8 @@ use crate::wall::{SYSTEM_BIN_DIRS, system_places};
 
 pub mod claude;
 pub mod codex;
+pub mod grok;
+pub mod omp;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Setting {
@@ -49,6 +52,9 @@ pub fn get_preset(kind: PresetKind) -> SandyardResult<PresetSpec> {
     match kind {
         PresetKind::Claude => claude::preset(),
         PresetKind::Codex => codex::preset(),
+        // These refuse until they are built, so that no agent starts without its protections.
+        PresetKind::Grok => grok::preset(),
+        PresetKind::Omp => omp::preset(),
     }
 }
 
@@ -59,6 +65,7 @@ pub fn accepted_for_the_owner(kind: PresetKind) -> Option<&'static str> {
         // Codex still asks the owner to open the folder in restricted mode.
         // The preset neither trusts the folder nor accepts a warning.
         PresetKind::Codex => None,
+        PresetKind::Grok | PresetKind::Omp => None,
     }
 }
 

@@ -1,6 +1,6 @@
 //! `packaging/archive.sh` and `packaging/install.sh`, always in a throwaway home below `target/`.
 //!
-//! The two tests that need administrator rights, a fresh user account or a small disk of their own
+//! The tests that need administrator rights, a fresh user account or a small disk of their own
 //! run only with `SANDYARD_DISPOSABLE_INSTALL=1`, on a machine that may be thrown away. They say
 //! SKIPPED otherwise. `ci.yml` sets it.
 
@@ -12,7 +12,10 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{PoisonError, RwLock, RwLockReadGuard},
+    sync::{
+        Arc, PoisonError, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -105,14 +108,31 @@ impl Home {
         command.arg(script("install.sh"));
         command
     }
+    fn fake_nono(&self) -> PathBuf {
+        let archive = self.base().join("fake-nono.tar.gz");
+        if !archive.exists() {
+            let bin = self.base().join("fake-nono-bin");
+            executable(&bin, "#!/bin/sh\necho nono >>\"$HOME/started\"\n");
+            pack_nono_archive(&archive, &bin, "nono");
+        }
+        archive
+    }
+    fn fake_nono_sha256(&self) -> String {
+        let _ = self.fake_nono();
+        sha256(&self.base().join("fake-nono-bin"))
+    }
     fn install(&self, from: impl AsRef<std::ffi::OsStr>) -> Output {
-        self.installer().arg(from).output().unwrap()
+        self.installer()
+            .arg(from)
+            .arg(self.fake_nono())
+            .output()
+            .unwrap()
     }
     fn remove(&self) -> Output {
         self.installer().arg("--remove").output().unwrap()
     }
 
-    /// The version that counts. Both programs, the empty root and the rest must belong to it.
+    /// The version that counts. All three programs, the empty root and the rest must belong to it.
     fn version(&self) -> Option<String> {
         let current = self.lib().join("current");
         current.symlink_metadata().ok()?;
@@ -124,12 +144,10 @@ impl Home {
             .to_owned();
         assert_eq!(read("sandyard-wall"), fake("sandyard-wall", &version));
         assert_eq!(read("sandyard"), fake("sandyard", &version));
-        for name in ["sandyard", "sandyard-wall"] {
-            let mode = fs::metadata(current.join(name))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o7777, 0o755);
+        for name in ["sandyard", "sandyard-wall", "nono"] {
+            let meta = current.join(name).symlink_metadata().unwrap();
+            assert!(meta.is_file(), "{name} must be an ordinary file");
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o755, "{name}");
         }
         for name in [
             "LICENSE",
@@ -139,6 +157,9 @@ impl Home {
         ] {
             assert!(current.join(name).is_file(), "{name}");
         }
+        let needed = read("nono-needed");
+        let expected_nono_sha = needed.split_whitespace().nth(1).unwrap();
+        assert_eq!(sha256(&current.join("nono")), expected_nono_sha);
         open_root_dir(&current.join("root")).unwrap();
         Some(version)
     }
@@ -220,10 +241,72 @@ fn pack(out: &Path, programs: &Path) -> PathBuf {
     out.join(ARCHIVE)
 }
 
-/// The archive of a version with fake programs.
+fn pack_nono_archive(archive: &Path, nono_bin: &Path, member: &str) {
+    let stage = tempfile::tempdir_in(archive.parent().unwrap()).unwrap();
+    let target = stage.path().join("nono");
+    fs::copy(nono_bin, &target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+    ok(Command::new("/usr/bin/tar")
+        .current_dir(stage.path())
+        .arg("-czf")
+        .arg(archive)
+        .arg(member)
+        .output()
+        .unwrap());
+}
+
+fn real_nono_binary() -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let path = target.join("nono/nono");
+    assert!(
+        path.is_file(),
+        "put nono {NONO_REQUIRED_VERSION} at {path:?}, see the CI file"
+    );
+    assert_eq!(sha256(&path), NONO_BINARY_SHA256);
+    path
+}
+
+fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
+    let stage = tempfile::tempdir_in(archive.parent().unwrap()).unwrap();
+    ok(Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(stage.path())
+        .output()
+        .unwrap());
+    fs::write(
+        stage.path().join("nono-needed"),
+        format!("{nono_version} {nono_sum}\n"),
+    )
+    .unwrap();
+    ok(Command::new("/usr/bin/tar")
+        .current_dir(stage.path())
+        .arg("-czf")
+        .arg(archive)
+        .args([
+            "LICENSE",
+            "README.md",
+            "THIRD-PARTY-LICENSES.txt",
+            "nono-needed",
+            "sandyard",
+            "sandyard-wall",
+        ])
+        .output()
+        .unwrap());
+    fs::write(
+        checksum_file(archive),
+        format!("{}  {ARCHIVE}\n", sha256(archive)),
+    )
+    .unwrap();
+}
+
+/// The archive of a version with fake programs and a matching stand-in nono checksum.
 fn release(home: &Home, version: &str) -> PathBuf {
     let out = home.base().join(format!("release-{version}"));
-    pack(&out, &programs(&home.base(), version))
+    let archive = pack(&out, &programs(&home.base(), version));
+    rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, &home.fake_nono_sha256());
+    archive
 }
 
 fn sha256(file: &Path) -> String {
@@ -321,12 +404,51 @@ fn installs_for_one_user_with_the_real_programs() {
         fs::copy(path, built.join(name)).unwrap();
     }
     let archive = pack(&home.base().join("out"), &built);
+    let real_nono = real_nono_binary();
+    // Build a nono release archive that also carries an extra file, as upstream releases may.
+    let nono_stage = home.base().join("nono-upstream");
+    fs::create_dir(&nono_stage).unwrap();
+    fs::copy(&real_nono, nono_stage.join("nono")).unwrap();
+    fs::write(nono_stage.join("README-UPSTREAM.txt"), "extra file\n").unwrap();
+    let nono_archive = home.base().join("nono-upstream.tar.gz");
+    ok(Command::new("/usr/bin/tar")
+        .current_dir(&nono_stage)
+        .arg("-czf")
+        .arg(&nono_archive)
+        .args(["nono", "README-UPSTREAM.txt"])
+        .output()
+        .unwrap());
+    let nono_bytes = fs::read(&nono_archive).unwrap();
+    let nono_path = format!(
+        "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+    );
+    let mirror = Mirror::new(&home, vec![entry(nono_path, &nono_bytes)]);
+
     for name in [".profile", ".bashrc", ".zshrc"] {
         fs::write(home.home().join(name), "the owner's\n").unwrap();
     }
-    let said = ok(home.install(&archive));
+    let said = ok(home
+        .installer()
+        .arg(&archive)
+        .env("PATH", mirror.path())
+        .output()
+        .unwrap());
 
-    // The program is found through both links, with the helper beside it.
+    // Verify the exact official nono download URL was requested over HTTPS.
+    let asked = mirror.asked();
+    assert_eq!(asked.lines().count(), 1, "{asked}");
+    let expected_url = format!(
+        "https://github.com/nolabs-ai/nono/releases/download/v{NONO_REQUIRED_VERSION}/\
+         nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+    );
+    assert!(asked.contains(&expected_url), "{asked}");
+    assert!(
+        asked.contains("--proto =https --proto-redir =https"),
+        "{asked}"
+    );
+    mirror.clear_asked();
+
+    // The program is found through both links, with the helper and checked nono beside it.
     let version = ok(home.command(home.link()).arg("--version").output().unwrap());
     assert!(version.starts_with("sandyard "), "{version}");
     let installed = fs::canonicalize(home.link()).unwrap();
@@ -336,6 +458,19 @@ fn installs_for_one_user_with_the_real_programs() {
         fs::read(folder.join("sandyard-wall")).unwrap(),
         fs::read(env!("CARGO_BIN_EXE_sandyard-wall")).unwrap()
     );
+    assert_eq!(
+        fs::read(folder.join("nono")).unwrap(),
+        fs::read(&real_nono).unwrap()
+    );
+    assert_eq!(
+        fs::metadata(folder.join("nono"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+    assert!(!folder.join("README-UPSTREAM.txt").exists());
     open_root_dir(&folder.join("root")).unwrap();
 
     let bin = home.home().join(".local/bin");
@@ -343,14 +478,14 @@ fn installs_for_one_user_with_the_real_programs() {
         said.contains(&format!("Add {} to your PATH.", bin.display())),
         "{said}"
     );
-    for part in [
-        format!("Sandyard needs nono {NONO_REQUIRED_VERSION}."),
-        format!("https://github.com/nolabs-ai/nono/releases/tag/v{NONO_REQUIRED_VERSION}"),
-        NONO_BINARY_SHA256.to_owned(),
-        format!("install -m755 nono '{}/current/nono'", home.lib().display()),
-    ] {
-        assert!(said.contains(&part), "{part}: {said}");
-    }
+    assert!(
+        said.contains(&format!(
+            "nono {NONO_REQUIRED_VERSION} is checked and installed beside it."
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("needs nono"), "{said}");
+    assert!(!said.contains("nothing downloads it"), "{said}");
     let ubuntu = fs::read_to_string("/etc/os-release")
         .unwrap()
         .lines()
@@ -368,8 +503,9 @@ fn installs_for_one_user_with_the_real_programs() {
         assert_eq!(content, "the owner's\n");
     }
 
-    // With the folder in PATH there is nothing to say about it.
-    let path = format!("{}:{SYSTEM_PATH}", bin.display());
+    // With the folder in PATH there is nothing to say about it, and the verified nono is reused
+    // without fetching it again.
+    let path = format!("{}:{}", bin.display(), mirror.path());
     let said = ok(home
         .installer()
         .arg(&archive)
@@ -380,6 +516,10 @@ fn installs_for_one_user_with_the_real_programs() {
     assert!(
         said.contains("Your yards, settings and logs are as before."),
         "{said}"
+    );
+    assert!(
+        mirror.asked().is_empty(),
+        "nono should be reused when current/nono already matches nono-needed"
     );
 }
 
@@ -550,69 +690,123 @@ fn a_foreign_archive_is_refused() {
 fn your_nono_stays_only_while_it_is_the_right_one() {
     let _guard = without_setup();
     let home = Home::new();
-    // An archive that asks for a stand-in of nono, because the real one is not on every computer.
-    let asked = home.base().join("nono");
-    fs::write(&asked, "stand-in of nono\n").unwrap();
-    let stage = home.base().join("stage");
-    fs::create_dir(&stage).unwrap();
-    let good = release(&home, "one");
-    ok(Command::new("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(&good)
-        .arg("-C")
-        .arg(&stage)
-        .output()
-        .unwrap());
-    fs::write(
-        stage.join("nono-needed"),
-        format!("9.9.9 {}\n", sha256(&asked)),
-    )
-    .unwrap();
-    let archive = home.base().join("asks.tar.gz");
-    ok(Command::new("/usr/bin/tar")
-        .current_dir(&stage)
-        .arg("-czf")
-        .arg(&archive)
-        .args([
-            "LICENSE",
-            "README.md",
-            "THIRD-PARTY-LICENSES.txt",
-            "nono-needed",
-            "sandyard",
-            "sandyard-wall",
-        ])
-        .output()
-        .unwrap());
-    fs::write(checksum_file(&archive), sha256(&archive)).unwrap();
+    // Two distinct stand-ins of nono so the test verifies reuse vs replacement on upgrade.
+    let nono_one = home.base().join("nono-one");
+    fs::write(&nono_one, "stand-in of nono 9.9.9\n").unwrap();
+    let nono_one_tar = home.base().join("nono-9.9.9.tar.gz");
+    pack_nono_archive(&nono_one_tar, &nono_one, "nono");
 
-    ok(home.install(&archive));
+    let nono_two = home.base().join("nono-two");
+    fs::write(&nono_two, "stand-in of nono 9.9.10\n").unwrap();
+    let nono_two_tar = home.base().join("nono-9.9.10.tar.gz");
+    pack_nono_archive(&nono_two_tar, &nono_two, "./nono");
+
+    let archive_one = release(&home, "one");
+    rewrite_nono_needed(&archive_one, "9.9.9", &sha256(&nono_one));
+    let archive_two = release(&home, "two");
+    rewrite_nono_needed(&archive_two, "9.9.10", &sha256(&nono_two));
+
+    let bytes_one = fs::read(&nono_one_tar).unwrap();
+    let bytes_two = fs::read(&nono_two_tar).unwrap();
+    let mirror = Mirror::new(
+        &home,
+        vec![
+            entry(
+                "/v9.9.9/nono-v9.9.9-x86_64-unknown-linux-gnu.tar.gz",
+                &bytes_one,
+            ),
+            entry(
+                "/v9.9.10/nono-v9.9.10-x86_64-unknown-linux-gnu.tar.gz",
+                &bytes_two,
+            ),
+        ],
+    );
+    let run_install = |arc: &Path| {
+        home.installer()
+            .arg(arc)
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap()
+    };
+
+    let said = ok(run_install(&archive_one));
     let beside = home.lib().join("current/nono");
-    fs::copy(&asked, &beside).unwrap();
-    let said = ok(home.install(&archive));
-    assert_eq!(fs::read(&beside).unwrap(), fs::read(&asked).unwrap());
-    assert!(!said.contains("needs nono"), "{said}");
-    // /usr/lib/sandyard comes first, as in the program.
-    if !Path::new("/usr/lib/sandyard/nono").exists() {
-        assert!(said.contains("nono 9.9.9 is there: "), "{said}");
-    }
-    // The next release wants another one.
-    let said = ok(home.install(&good));
-    assert!(!beside.exists());
+    assert_eq!(fs::read(&beside).unwrap(), fs::read(&nono_one).unwrap());
     assert!(
-        said.contains(&format!("needs nono {NONO_REQUIRED_VERSION}")),
+        said.contains("nono 9.9.9 is checked and installed beside it."),
         "{said}"
     );
+    assert_eq!(mirror.asked().lines().count(), 1);
+
+    // Reinstalling a release that needs the same nono keeps it without fetching again.
+    let said = ok(run_install(&archive_one));
+    assert_eq!(fs::read(&beside).unwrap(), fs::read(&nono_one).unwrap());
+    assert!(
+        said.contains("nono 9.9.9 is checked and installed beside it."),
+        "{said}"
+    );
+    assert_eq!(mirror.asked().lines().count(), 1);
+
+    // An explicit NONO argument is checked rather than silently skipped in favour of current/nono.
+    refused(
+        home.installer()
+            .arg(&archive_one)
+            .arg(&nono_two_tar)
+            .output()
+            .unwrap(),
+        "nono does not have the checksum",
+    );
+    assert_eq!(fs::read(&beside).unwrap(), fs::read(&nono_one).unwrap());
+
+    // The next release wants another nono version: the old one is replaced by the newly checked one.
+    let said = ok(run_install(&archive_two));
+    assert_eq!(fs::read(&beside).unwrap(), fs::read(&nono_two).unwrap());
+    assert!(
+        said.contains("nono 9.9.10 is checked and installed beside it."),
+        "{said}"
+    );
+    assert_eq!(mirror.asked().lines().count(), 2);
+}
+
+struct Server {
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Answers on this computer only. `claimed` is the length that the answer promises.
-fn serve(files: Vec<(&'static str, Vec<u8>, usize)>) -> String {
+fn serve(files: Vec<(String, Vec<u8>, usize)>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || {
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
             let mut request = [0; 4096];
-            let read = stream.read(&mut request).unwrap();
+            let read = stream.read(&mut request).unwrap_or(0);
+            if read == 0 {
+                continue;
+            }
             let request = text(&request[..read]);
             let path = request.split_whitespace().nth(1).unwrap_or("");
             let answer = match files.iter().find(|f| f.0 == path) {
@@ -628,7 +822,134 @@ fn serve(files: Vec<(&'static str, Vec<u8>, usize)>) -> String {
             let _ = stream.write_all(&answer);
         }
     });
-    address
+    Server {
+        addr,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn entry(path: impl Into<String>, body: &[u8]) -> (String, Vec<u8>, usize) {
+    (path.into(), body.to_vec(), body.len())
+}
+
+/// Serves `files` (or forwards to `url`) on loopback HTTP behind one shared `curl`/`wget` stand-in.
+struct Mirror {
+    server: Option<Server>,
+    url: String,
+    path: String,
+    mode_file: PathBuf,
+    asked_file: PathBuf,
+}
+
+impl Mirror {
+    fn new(home: &Home, files: Vec<(String, Vec<u8>, usize)>) -> Self {
+        Self::in_folder(&home.base().join("mirror"), files)
+    }
+
+    fn pointing_to(home: &Home, url: String) -> Self {
+        Self::build(&home.base().join("mirror"), None, url)
+    }
+
+    fn in_folder(folder: &Path, files: Vec<(String, Vec<u8>, usize)>) -> Self {
+        let server = serve(files);
+        let url = server.url();
+        Self::build(folder, Some(server), url)
+    }
+
+    fn build(folder: &Path, server: Option<Server>, url: String) -> Self {
+        fs::create_dir_all(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = folder.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode_file = folder.join("mode");
+        fs::write(&mode_file, "direct - -\n").unwrap();
+        fs::set_permissions(&mode_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let asked_file = folder.join("asked");
+        fs::write(&asked_file, "").unwrap();
+        fs::set_permissions(&asked_file, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let curl = format!(
+            r#"#!/bin/sh
+[ -z "${{CURL_PID_FILE-}}" ] || echo "$$" >"$CURL_PID_FILE"
+read -r kind rel_prefix nono_prefix <"{mode}" || :
+if [ "$kind" = forbid ]; then
+    echo "unexpected curl: $*" >>"$HOME/unexpected-fetch"
+    exit 99
+fi
+[ "${{rel_prefix:--}}" != - ] || rel_prefix=
+[ "${{nono_prefix:--}}" != - ] || nono_prefix=
+echo "$*" >>"{asked}"
+for arg; do
+    shift
+    case $arg in
+    =https) arg='=http' ;;
+    https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh)
+        arg="{url}/install.sh" ;;
+    https://github.com/atlas-shipyard/sandyard/releases/latest/download/*)
+        arg="{url}$rel_prefix/${{arg#https://github.com/atlas-shipyard/sandyard/releases/latest/download/}}" ;;
+    https://github.com/nolabs-ai/nono/releases/download/*)
+        arg="{url}$nono_prefix/${{arg#https://github.com/nolabs-ai/nono/releases/download/}}" ;;
+    https://release.test/*)
+        arg="{url}/${{arg#https://release.test/}}" ;;
+    https://nono.test/*)
+        arg="{url}/${{arg#https://nono.test/}}" ;;
+    https://*) exit 7 ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec /usr/bin/curl --noproxy '*' "$@"
+"#,
+            mode = mode_file.display(),
+            asked = asked_file.display(),
+        );
+        executable(&bin.join("curl"), &curl);
+        executable(
+            &bin.join("wget"),
+            "#!/bin/sh\necho \"unexpected wget: $*\" >>\"$HOME/unexpected-fetch\"; exit 99\n",
+        );
+        let path = format!("{}:{SYSTEM_PATH}", bin.display());
+        Self {
+            server,
+            url,
+            path,
+            mode_file,
+            asked_file,
+        }
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn url(&self) -> String {
+        let _ = &self.server;
+        self.url.clone()
+    }
+    fn asked(&self) -> String {
+        fs::read_to_string(&self.asked_file).unwrap()
+    }
+    fn clear_asked(&self) {
+        fs::write(&self.asked_file, "").unwrap();
+    }
+    fn route(&self, rel_prefix: &str, nono_prefix: &str) {
+        let rel = if rel_prefix.is_empty() {
+            "-"
+        } else {
+            rel_prefix
+        };
+        let nono = if nono_prefix.is_empty() {
+            "-"
+        } else {
+            nono_prefix
+        };
+        fs::write(&self.mode_file, format!("route {rel} {nono}\n")).unwrap();
+        fs::set_permissions(&self.mode_file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fn forbid(&self) {
+        fs::write(&self.mode_file, "forbid - -\n").unwrap();
+        fs::set_permissions(&self.mode_file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }
 
 #[test]
@@ -639,38 +960,25 @@ fn a_download_that_breaks_off_leaves_the_old_version() {
     let bytes = fs::read(&archive).unwrap();
     let sum = fs::read(checksum_file(&archive)).unwrap();
     let half = bytes[..bytes.len() / 2].to_vec();
-    let address = serve(vec![
-        ("/cut", half.clone(), bytes.len()),
-        ("/cut.sha256", sum.clone(), sum.len()),
-        ("/short", half.clone(), half.len()),
-        ("/short.sha256", sum.clone(), sum.len()),
-        ("/no-sum", bytes.clone(), bytes.len()),
-        ("/whole", bytes.clone(), bytes.len()),
-        ("/whole.sha256", sum.clone(), sum.len()),
-    ]);
-    // Instead of curl: it notes what the script asks for. https://release.test/ is the server of
-    // the test, which the real curl then asks with plain http.
-    let path = home.stand_in(
-        "curl",
-        r#"echo "$*" >>"$HOME/asked"
-for arg; do
-    shift
-    case $arg in
-    =https) arg='=http' ;;
-    https://release.test/*) arg="$SERVER/${arg#https://release.test/}" ;;
-    https://*) exit 7 ;;
-    esac
-    set -- "$@" "$arg"
-done
-exec /usr/bin/curl --noproxy '*' "$@""#,
+    let mirror = Mirror::new(
+        &home,
+        vec![
+            ("/cut".to_owned(), half.clone(), bytes.len()),
+            entry("/cut.sha256", &sum),
+            entry("/short", &half),
+            entry("/short.sha256", &sum),
+            entry("/no-sum", &bytes),
+            entry("/whole", &bytes),
+            entry("/whole.sha256", &sum),
+        ],
     );
+    let address = mirror.url();
     let download = |args: &[&str]| {
-        let mut command = home.installer();
-        command
+        home.installer()
             .args(args)
-            .env("PATH", &path)
-            .env("SERVER", &address);
-        command.output().unwrap()
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap()
     };
     for (name, reason) in [
         ("cut", "The download failed."),
@@ -695,21 +1003,264 @@ exec /usr/bin/curl --noproxy '*' "$@""#,
     refused(download(&[""]), "The name of the archive is empty.");
     assert_eq!(home.version().as_deref(), Some("old"));
     // Only no argument at all asks the release page.
-    let asked = || fs::read_to_string(home.home().join("asked")).unwrap();
-    assert!(!asked().contains("github.com"));
+    assert!(!mirror.asked().contains("github.com"));
     refused(download(&[]), "The download failed.");
     let release = "https://github.com/atlas-shipyard/sandyard/releases/latest/download/";
-    assert!(asked().contains(release), "{}", asked());
+    assert!(mirror.asked().contains(release), "{}", mirror.asked());
     ok(download(&["https://release.test/whole"]));
     assert_eq!(home.version().as_deref(), Some("new"));
-    for line in asked().lines() {
+    for line in mirror.asked().lines() {
         for part in [
             "--proto =https --proto-redir =https",
             "--connect-timeout 30 --speed-limit 1000 --speed-time 60",
+            "--max-time 600 --max-filesize 67108864",
         ] {
             assert!(line.contains(part), "{part}: {line}");
         }
     }
+}
+
+#[test]
+fn oversized_downloads_and_orphaned_curl_do_not_bypass_or_block() {
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+    let good_new = release(&home, "new");
+
+    // Build a valid Sandyard archive slightly larger than 64 MiB (using stored gzip blocks) so
+    // that removing `--max-filesize 67108864` would download and install it.
+    let stage = home.base().join("oversize-stage");
+    fs::create_dir(&stage).unwrap();
+    ok(Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(&good_new)
+        .arg("-C")
+        .arg(&stage)
+        .output()
+        .unwrap());
+    File::options()
+        .write(true)
+        .open(stage.join("README.md"))
+        .unwrap()
+        .set_len(67_108_864)
+        .unwrap();
+    let oversize_tar = home.base().join("oversize.tar.gz");
+    let make_stored_gz = r#"
+import gzip, shutil, subprocess, sys
+stage, out = sys.argv[1], sys.argv[2]
+names = ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt", "nono-needed", "sandyard", "sandyard-wall"]
+proc = subprocess.Popen(["/usr/bin/tar", "-C", stage, "-cf", "-", *names], stdout=subprocess.PIPE)
+with gzip.open(out, "wb", compresslevel=0) as gz:
+    shutil.copyfileobj(proc.stdout, gz, length=1024 * 1024)
+assert proc.wait() == 0
+"#;
+    ok(Command::new("python3")
+        .args(["-c", make_stored_gz])
+        .args([&stage, &oversize_tar])
+        .output()
+        .unwrap());
+    let oversize_len = oversize_tar.metadata().unwrap().len();
+    assert!(oversize_len > 67_108_864, "{oversize_len}");
+    let oversize_sum = format!("{}  {ARCHIVE}\n", sha256(&oversize_tar)).into_bytes();
+    fs::write(checksum_file(&oversize_tar), &oversize_sum).unwrap();
+
+    // Local file > 64 MiB is refused before copying.
+    refused(home.install(&oversize_tar), "is larger than 64 MiB");
+    assert_eq!(home.version().as_deref(), Some("old"));
+
+    // Stream the >64 MiB archive over HTTP (both with and without Content-Length), alongside the
+    // normal-sized control archive.
+    let good_bytes = fs::read(&good_new).unwrap();
+    let good_sum = fs::read(checksum_file(&good_new)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let oversize_for_srv = oversize_tar.clone();
+    let srv_handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut req = [0; 4096];
+            let n = stream.read(&mut req).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req_text = text(&req[..n]);
+            let path = req_text.split_whitespace().nth(1).unwrap_or("");
+            match path {
+                "/big-len" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {oversize_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(head.as_bytes()).is_ok() {
+                        let mut f = File::open(&oversize_for_srv).unwrap();
+                        let _ = std::io::copy(&mut f, &mut stream);
+                    }
+                }
+                "/big-stream" => {
+                    let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(head).is_ok() {
+                        let mut f = File::open(&oversize_for_srv).unwrap();
+                        let _ = std::io::copy(&mut f, &mut stream);
+                    }
+                }
+                "/big-len.sha256" | "/big-stream.sha256" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        oversize_sum.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&oversize_sum);
+                }
+                "/good" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        good_bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&good_bytes);
+                }
+                "/good.sha256" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        good_sum.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&good_sum);
+                }
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+    let _stream_server = Server {
+        addr,
+        stop,
+        handle: Some(srv_handle),
+    };
+
+    let stream_mirror = Mirror::pointing_to(&home, format!("http://{addr}"));
+    let fake_nono = home.fake_nono();
+    for url in [
+        "https://release.test/big-len",
+        "https://release.test/big-stream",
+    ] {
+        let out = home
+            .installer()
+            .arg(url)
+            .arg(&fake_nono)
+            .env("PATH", stream_mirror.path())
+            .output()
+            .unwrap();
+        refused(out, "The download failed.");
+        assert_eq!(home.version().as_deref(), Some("old"), "{url}");
+        assert_eq!(home.folders(), 1, "{url}");
+    }
+    // Positive control: the normal-sized archive from the same server installs.
+    ok(home
+        .installer()
+        .arg("https://release.test/good")
+        .arg(&fake_nono)
+        .env("PATH", stream_mirror.path())
+        .output()
+        .unwrap());
+    assert_eq!(home.version().as_deref(), Some("new"));
+
+    // Now verify that if an installer is killed mid-download, its leftover curl child does not
+    // inherit fd 9 and therefore does not block the next installer run.
+    let home2 = Home::new();
+    ok(home2.install(release(&home2, "old")));
+    let next_release = release(&home2, "new");
+
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled_addr = stalled.local_addr().unwrap();
+    let connected = Arc::new(AtomicBool::new(false));
+    let connected_flag = Arc::clone(&connected);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let stalled_thread = thread::spawn(move || {
+        if let Ok((mut sock, _)) = stalled.accept() {
+            let mut buf = [0; 1024];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\nx");
+            let _ = sock.flush();
+            connected_flag.store(true, Ordering::SeqCst);
+            let _ = release_rx.recv();
+        }
+    });
+
+    let pid_file = home2.base().join("curl.pid");
+    let stalled_mirror = Mirror::pointing_to(&home2, format!("http://{stalled_addr}"));
+
+    struct LeftoverCurlGuard {
+        pid: Option<String>,
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for LeftoverCurlGuard {
+        fn drop(&mut self) {
+            self.release_tx.take();
+            if let Some(pid) = self.pid.take()
+                && Path::new("/proc").join(&pid).exists()
+            {
+                let _ = Command::new("/usr/bin/kill").args(["-KILL", &pid]).status();
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let mut guard = LeftoverCurlGuard {
+        pid: None,
+        release_tx: Some(release_tx),
+        thread: Some(stalled_thread),
+    };
+
+    let mut killed = home2
+        .installer()
+        .arg("https://release.test/stalled")
+        .env("PATH", stalled_mirror.path())
+        .env("CURL_PID_FILE", &pid_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait("curl to connect and stall", || {
+        connected.load(Ordering::SeqCst)
+            && fs::read_to_string(&pid_file)
+                .unwrap_or_default()
+                .ends_with('\n')
+    });
+    let curl_pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+    assert_ne!(curl_pid, killed.id().to_string());
+    guard.pid = Some(curl_pid.clone());
+
+    // Kill only the installer shell; the curl child remains alive on the stalled socket.
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(
+        Path::new("/proc").join(&curl_pid).exists(),
+        "orphaned curl should still be alive"
+    );
+
+    // While the orphaned curl is still running, the next install acquires the lock and succeeds.
+    ok(home2.install(&next_release));
+    assert_eq!(home2.version().as_deref(), Some("new"));
+    assert!(
+        Path::new("/proc").join(&curl_pid).exists(),
+        "orphaned curl should still have been alive during the second install"
+    );
+
+    // Close the stalled socket so curl exits cleanly.
+    guard.release_tx.take();
+    wait("orphaned curl to exit", || {
+        !Path::new("/proc").join(&curl_pid).exists()
+    });
+    guard.pid = None;
 }
 
 /// The commands through which the script changes something or reads the archive.
@@ -770,11 +1321,15 @@ fn after_a_kill_or_a_failed_command_the_old_or_the_new_version_is_whole() {
             }
             let steps = home.base().join("steps");
             // The shell gives its own number to the script, so that only the script is killed.
-            let output = home
-                .command("/bin/sh")
+            let mut command = home.command("/bin/sh");
+            command
                 .args(["-c", "SCRIPT=$$; export SCRIPT; exec /bin/sh \"$@\"", "sh"])
                 .arg(script("install.sh"))
-                .arg(&new)
+                .arg(&new);
+            if !update {
+                command.arg(releases.fake_nono());
+            }
+            let output = command
                 .envs([("PATH", path.as_str()), ("HOW", how)])
                 .env("AT", at.to_string())
                 .env("STEPS", &steps)
@@ -901,6 +1456,198 @@ fn nothing_changes_while_a_yard_runs() {
         .output()
         .unwrap());
     assert!(!home.lib().exists());
+}
+
+#[test]
+fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
+    let _guard = without_setup();
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+    let new = release(&home, "new");
+    let fake_nono = home.fake_nono();
+    let yards = home.data().join("yards");
+
+    let timed_install = || {
+        home.command("/usr/bin/timeout")
+            .args(["5", "/bin/sh"])
+            .arg(script("install.sh"))
+            .arg(&new)
+            .arg(&fake_nono)
+            .output()
+            .unwrap()
+    };
+    let timed_remove = || {
+        home.command("/usr/bin/timeout")
+            .args(["5", "/bin/sh"])
+            .arg(script("install.sh"))
+            .args(["--remove", "--yes"])
+            .output()
+            .unwrap()
+    };
+
+    // A FIFO or symlink named `.lock` must be refused immediately without hanging in open().
+    let fifo_yard = yards.join("fifo-1");
+    fs::create_dir_all(&fifo_yard).unwrap();
+    let fifo_lock = fifo_yard.join(".lock");
+    ok(Command::new("/usr/bin/mkfifo")
+        .arg(&fifo_lock)
+        .output()
+        .unwrap());
+    let expected_fifo = format!(
+        "The lock file {} is not an ordinary file.",
+        fifo_lock.display()
+    );
+    refused(timed_install(), &expected_fifo);
+    refused(timed_remove(), &expected_fifo);
+    assert_eq!(home.version().as_deref(), Some("old"));
+    fs::remove_dir_all(&fifo_yard).unwrap();
+
+    let link_yard = yards.join("link-1");
+    fs::create_dir_all(&link_yard).unwrap();
+    let target_file = home.base().join("lock-target");
+    fs::write(&target_file, "").unwrap();
+    let link_lock = link_yard.join(".lock");
+    symlink(&target_file, &link_lock).unwrap();
+    let expected_link = format!(
+        "The lock file {} is not an ordinary file.",
+        link_lock.display()
+    );
+    refused(timed_install(), &expected_link);
+    refused(timed_remove(), &expected_link);
+    assert_eq!(home.version().as_deref(), Some("old"));
+    fs::remove_dir_all(&link_yard).unwrap();
+
+    // Yard folder names containing terminal escape sequences are never printed raw in either
+    // refusal message.
+    let assert_clean_output = |out: &Output| {
+        let combined = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        for forbidden in ["\x1b", "\x07", "\u{9b}", "TITLE"] {
+            assert!(
+                !combined.contains(forbidden),
+                "control sequence {forbidden:?} leaked in output: {combined:?}"
+            );
+        }
+    };
+    for bad_name in ["y\x1b]0;TITLE\x07\x1b[31mred", ".tmp-y\u{9b}31m"] {
+        let bad_yard = yards.join(bad_name);
+        fs::create_dir_all(&bad_yard).unwrap();
+        let bad_lock = bad_yard.join(".lock");
+
+        ok(Command::new("/usr/bin/mkfifo")
+            .arg(&bad_lock)
+            .output()
+            .unwrap());
+        let expected_bad_lock = format!(
+            "The lock file in a folder of {} is not an ordinary file.",
+            yards.display()
+        );
+        for out in [timed_install(), timed_remove()] {
+            assert_clean_output(&out);
+            refused(out, &expected_bad_lock);
+        }
+        fs::remove_file(&bad_lock).unwrap();
+
+        let locked = File::create(&bad_lock).unwrap();
+        locked.lock().unwrap();
+        let expected_busy = format!(
+            "A yard is running or in use: a folder in {}.",
+            yards.display()
+        );
+        for out in [timed_install(), timed_remove()] {
+            assert_clean_output(&out);
+            refused(out, &expected_busy);
+        }
+        locked.unlock().unwrap();
+        fs::remove_dir_all(&bad_yard).unwrap();
+    }
+
+    // Positive control: once the bad locks are gone, updating succeeds.
+    ok(home.install(&new));
+    assert_eq!(home.version().as_deref(), Some("new"));
+}
+
+#[test]
+fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+
+    let yard = home.data().join("yards/claude-1");
+    fs::create_dir_all(&yard).unwrap();
+    let lock_path = yard.join(".lock");
+    File::create(&lock_path).unwrap();
+
+    // Prepare an update that needs a different nono so `get_nono` fetches over HTTPS after the
+    // first `no_yard_runs` check has already passed.
+    let nono_two = home.base().join("nono-two");
+    fs::write(&nono_two, "stand-in of nono 9.9.10\n").unwrap();
+    let nono_two_tar = home.base().join("nono-9.9.10.tar.gz");
+    pack_nono_archive(&nono_two_tar, &nono_two, "nono");
+    let nono_two_bytes = fs::read(&nono_two_tar).unwrap();
+
+    let new_arc = release(&home, "new");
+    rewrite_nono_needed(&new_arc, "9.9.10", &sha256(&nono_two));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let lock_on_fetch = Arc::new(AtomicBool::new(true));
+    let lock_flag = Arc::clone(&lock_on_fetch);
+    let held_lock: Arc<std::sync::Mutex<Option<File>>> = Arc::new(std::sync::Mutex::new(None));
+    let held_slot = Arc::clone(&held_lock);
+    let lock_for_srv = lock_path.clone();
+
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut req = [0; 2048];
+            if stream.read(&mut req).unwrap_or(0) == 0 {
+                continue;
+            }
+            if lock_flag.load(Ordering::SeqCst) {
+                let file = File::open(&lock_for_srv).unwrap();
+                file.lock().unwrap();
+                *held_slot.lock().unwrap() = Some(file);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                nono_two_bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&nono_two_bytes);
+        }
+    });
+    let _server = Server {
+        addr,
+        stop,
+        handle: Some(handle),
+    };
+
+    let mirror = Mirror::pointing_to(&home, format!("http://{addr}"));
+    let run_update = || {
+        home.installer()
+            .arg(&new_arc)
+            .arg("https://nono.test/nono.tar.gz")
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap()
+    };
+
+    refused(
+        run_update(),
+        &format!("A yard is running or in use: {}.", yard.display()),
+    );
+    assert_eq!(home.version().as_deref(), Some("old"));
+    assert_eq!(home.folders(), 1);
+
+    // Positive control: once the yard releases its lock, the exact same update succeeds.
+    lock_on_fetch.store(false, Ordering::SeqCst);
+    held_lock.lock().unwrap().take();
+    ok(run_update());
+    assert_eq!(home.version().as_deref(), Some("new"));
 }
 
 /// The answers of the fake `sandyard delete --dry-run`, by the name of the yard.
@@ -1310,6 +2057,7 @@ fn nobody_else_can_write_into_the_installation() {
         .args(["-c", "umask 000; exec /bin/sh \"$@\"", "sh"])
         .arg(script("install.sh"))
         .arg(&archive)
+        .arg(home.fake_nono())
         .output()
         .unwrap());
 
@@ -1321,7 +2069,7 @@ fn nobody_else_can_write_into_the_installation() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
-        let is_program = info.is_file() && matches!(name, "sandyard" | "sandyard-wall");
+        let is_program = info.is_file() && matches!(name, "sandyard" | "sandyard-wall" | "nono");
         programs += usize::from(is_program);
         let wanted = if info.is_dir() || is_program {
             0o755
@@ -1333,7 +2081,7 @@ fn nobody_else_can_write_into_the_installation() {
             todo.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
         }
     }
-    assert_eq!(programs, 2);
+    assert_eq!(programs, 3);
 }
 
 #[test]
@@ -1688,6 +2436,529 @@ assert mod.choose_licence("(MIT OR Apache-2.0) AND Unicode-3.0") == "(MIT OR Apa
         .unwrap());
 }
 
+#[test]
+fn a_tampered_nono_download_is_refused_and_changes_nothing() {
+    let real_nono = real_nono_binary();
+    let real_nono_bytes = fs::read(&real_nono).unwrap();
+
+    // Build a valid nono .tar.gz with the real nono 0.83.0 binary.
+    let scratch = Home::new();
+    let valid_nono_tar = scratch.base().join("valid-nono.tar.gz");
+    pack_nono_archive(&valid_nono_tar, &real_nono, "nono");
+    let valid_tar_bytes = fs::read(&valid_nono_tar).unwrap();
+
+    // A second .tar.gz with different gzip compression, ./nono and an extra file: different
+    // archive SHA-256, identical program SHA-256.
+    let alt_stage = scratch.base().join("alt-stage");
+    fs::create_dir(&alt_stage).unwrap();
+    fs::copy(&real_nono, alt_stage.join("nono")).unwrap();
+    fs::write(alt_stage.join("EXTRA"), "upstream notice\n").unwrap();
+    let alt_nono_tar = scratch.base().join("alt-nono.tar.gz");
+    ok(Command::new("/bin/sh")
+        .current_dir(&alt_stage)
+        .arg("-c")
+        .arg("tar -cf - ./nono EXTRA | gzip -1 -n > \"$1\"")
+        .arg("sh")
+        .arg(&alt_nono_tar)
+        .output()
+        .unwrap());
+    let alt_tar_bytes = fs::read(&alt_nono_tar).unwrap();
+    assert_ne!(sha256(&valid_nono_tar), sha256(&alt_nono_tar));
+
+    // Tampered variants of the .tar.gz and of the nono binary inside it.
+    let mut flipped_tar = valid_tar_bytes.clone();
+    let tar_mid = flipped_tar.len() / 2;
+    flipped_tar[tar_mid] ^= 1;
+    let half_tar = valid_tar_bytes[..valid_tar_bytes.len() / 2].to_vec();
+
+    let make_nono_tar_from_bytes = |name: &str, bytes: &[u8]| -> Vec<u8> {
+        let bin = scratch.base().join(format!("{name}-bin"));
+        let tar = scratch.base().join(format!("{name}.tar.gz"));
+        fs::write(&bin, bytes).unwrap();
+        pack_nono_archive(&tar, &bin, "nono");
+        fs::read(&tar).unwrap()
+    };
+    let mut flipped_bin = real_nono_bytes.clone();
+    let bin_mid = flipped_bin.len() / 2;
+    flipped_bin[bin_mid] ^= 1;
+    let flipped_bin_tar = make_nono_tar_from_bytes("flipped-bin", &flipped_bin);
+    let short_bin_tar =
+        make_nono_tar_from_bytes("short-bin", &real_nono_bytes[..real_nono_bytes.len() - 1]);
+    let mut long_bin = real_nono_bytes.clone();
+    long_bin.push(0);
+    let long_bin_tar = make_nono_tar_from_bytes("long-bin", &long_bin);
+
+    // Malicious tar archive layouts for nono.tar.gz.
+    let victim = scratch.base().join("victim");
+    fs::write(&victim, "untouched").unwrap();
+    let custom_tar = |label: &str, setup: &dyn Fn(&Path), args: &[&str]| -> Vec<u8> {
+        let stage = scratch.base().join(format!("mal-{label}"));
+        fs::create_dir(&stage).unwrap();
+        setup(&stage);
+        let out = scratch.base().join(format!("mal-{label}.tar.gz"));
+        ok(Command::new("/usr/bin/tar")
+            .current_dir(&stage)
+            .args(["-P", "-czf"])
+            .arg(&out)
+            .args(args)
+            .output()
+            .unwrap());
+        fs::read(&out).unwrap()
+    };
+    let symlink_tar = custom_tar(
+        "symlink",
+        &|stage| symlink(&victim, stage.join("nono")).unwrap(),
+        &["nono"],
+    );
+    let hardlink_tar = custom_tar(
+        "hardlink",
+        &|stage| {
+            fs::write(stage.join("other"), &real_nono_bytes).unwrap();
+            fs::hard_link(stage.join("other"), stage.join("nono")).unwrap();
+        },
+        &["other", "nono"],
+    );
+    let folder_tar = custom_tar(
+        "folder",
+        &|stage| fs::create_dir(stage.join("nono")).unwrap(),
+        &["nono"],
+    );
+    let twice_tar = custom_tar(
+        "twice",
+        &|stage| fs::write(stage.join("nono"), &real_nono_bytes).unwrap(),
+        &["--hard-dereference", "nono", "nono"],
+    );
+    let both_spellings_tar = {
+        let stage = scratch.base().join("mal-both-spellings");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("nono"), &real_nono_bytes).unwrap();
+        let tar_plain = scratch.base().join("mal-both.tar");
+        ok(Command::new("/usr/bin/tar")
+            .current_dir(&stage)
+            .arg("-cf")
+            .arg(&tar_plain)
+            .arg("nono")
+            .output()
+            .unwrap());
+        ok(Command::new("/usr/bin/tar")
+            .current_dir(&stage)
+            .arg("-rf")
+            .arg(&tar_plain)
+            .arg("./nono")
+            .output()
+            .unwrap());
+        ok_bytes(
+            Command::new("/usr/bin/gzip")
+                .args(["-c", "-n"])
+                .arg(&tar_plain)
+                .output()
+                .unwrap(),
+        )
+    };
+    let missing_tar = custom_tar(
+        "missing",
+        &|stage| fs::write(stage.join("not-nono"), b"other").unwrap(),
+        &["not-nono"],
+    );
+    let fifo_tar = custom_tar(
+        "fifo",
+        &|stage| {
+            ok(Command::new("/usr/bin/mkfifo")
+                .arg(stage.join("nono"))
+                .output()
+                .unwrap());
+        },
+        &["nono"],
+    );
+    let traversal_tar = custom_tar(
+        "traversal",
+        &|stage| {
+            fs::write(stage.join("nono"), &flipped_bin).unwrap();
+            fs::write(stage.parent().unwrap().join("planted"), b"evil").unwrap();
+        },
+        &["../planted", "nono"],
+    );
+
+    // Build a Sandyard archive asking for the real nono 0.83.0 binary checksum, plus a second
+    // archive for testing updates from an older nono version.
+    let new_archive = pack(
+        &scratch.base().join("real-new"),
+        &programs(&scratch.base(), "new"),
+    );
+    let new_archive_bytes = fs::read(&new_archive).unwrap();
+    let new_archive_sum = fs::read(checksum_file(&new_archive)).unwrap();
+
+    let mirror = Mirror::new(
+        &scratch,
+        vec![
+            entry("/sandyard-x86_64-linux.tar.gz", &new_archive_bytes),
+            entry("/sandyard-x86_64-linux.tar.gz.sha256", &new_archive_sum),
+            entry(
+                format!(
+                    "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                ),
+                &valid_tar_bytes,
+            ),
+            entry("/alt.tar.gz", &alt_tar_bytes),
+            entry("/flipped-tar.tar.gz", &flipped_tar),
+            (
+                "/cut-tar.tar.gz".to_owned(),
+                half_tar.clone(),
+                valid_tar_bytes.len(),
+            ),
+            entry("/short-tar.tar.gz", &half_tar),
+            entry("/flipped-bin.tar.gz", &flipped_bin_tar),
+            entry("/short-bin.tar.gz", &short_bin_tar),
+            entry("/long-bin.tar.gz", &long_bin_tar),
+            entry("/symlink.tar.gz", &symlink_tar),
+            entry("/hardlink.tar.gz", &hardlink_tar),
+            entry("/fifo.tar.gz", &fifo_tar),
+            entry("/folder.tar.gz", &folder_tar),
+            entry("/twice.tar.gz", &twice_tar),
+            entry("/both.tar.gz", &both_spellings_tar),
+            entry("/missing.tar.gz", &missing_tar),
+            entry("/traversal.tar.gz", &traversal_tar),
+        ],
+    );
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "https://nono.test/flipped-tar.tar.gz",
+            "The nono archive could not",
+        ),
+        ("https://nono.test/cut-tar.tar.gz", "The download failed."),
+        (
+            "https://nono.test/short-tar.tar.gz",
+            "The nono archive could not",
+        ),
+        (
+            "https://nono.test/flipped-bin.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/short-bin.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/long-bin.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/symlink.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/hardlink.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/fifo.tar.gz",
+            "nono does not have the checksum",
+        ),
+        (
+            "https://nono.test/folder.tar.gz",
+            "does not hold one nono entry",
+        ),
+        (
+            "https://nono.test/twice.tar.gz",
+            "does not hold one nono entry",
+        ),
+        (
+            "https://nono.test/both.tar.gz",
+            "does not hold one nono entry",
+        ),
+        (
+            "https://nono.test/missing.tar.gz",
+            "does not hold one nono entry",
+        ),
+        (
+            "https://nono.test/traversal.tar.gz",
+            "nono does not have the checksum",
+        ),
+        ("http://nono.test/alt.tar.gz", "Only an https address"),
+        ("ftp://nono.test/alt.tar.gz", "Only an https address"),
+        ("", "The name of the nono archive is empty."),
+        ("-x", "Usage: "),
+    ];
+
+    // 1. Fresh install: every tampered nono download refuses and leaves nothing installed.
+    let fresh = Home::new();
+    for &(nono_arg, expected_reason) in cases {
+        let output = fresh
+            .installer()
+            .arg(&new_archive)
+            .arg(nono_arg)
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap();
+        refused(output, expected_reason);
+        assert!(fresh.version().is_none(), "{nono_arg}");
+        assert!(!fresh.link().exists(), "{nono_arg}");
+        if fresh.lib().exists() {
+            assert_eq!(fresh.folders(), 0, "{nono_arg}");
+        }
+        assert!(!fresh.started(), "{nono_arg}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    // Local tampered raw nono binary file passed directly is also refused.
+    let bad_local_nono = scratch.base().join("bad-local-nono");
+    fs::write(&bad_local_nono, &flipped_bin).unwrap();
+    refused(
+        fresh
+            .installer()
+            .arg(&new_archive)
+            .arg(&bad_local_nono)
+            .output()
+            .unwrap(),
+        "nono does not have the checksum",
+    );
+    assert!(fresh.version().is_none());
+
+    // Trap proof: nono-needed holds the unpacked program's SHA-256, not the .tar.gz archive's.
+    let wrong_pin_archive = scratch.base().join("wrong-pin.tar.gz");
+    fs::copy(&new_archive, &wrong_pin_archive).unwrap();
+    fs::copy(
+        checksum_file(&new_archive),
+        checksum_file(&wrong_pin_archive),
+    )
+    .unwrap();
+    rewrite_nono_needed(
+        &wrong_pin_archive,
+        NONO_REQUIRED_VERSION,
+        &sha256(&valid_nono_tar),
+    );
+    refused(
+        fresh
+            .installer()
+            .arg(&wrong_pin_archive)
+            .arg(&valid_nono_tar)
+            .output()
+            .unwrap(),
+        "nono does not have the checksum",
+    );
+    assert!(fresh.version().is_none());
+
+    // Malformed nono-needed contents inside a forged Sandyard archive are refused.
+    for bad_needed in [
+        "0.83.0/../../evil 1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3",
+        "0.83.0 short",
+        "0.83.0 ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        "0.83.0 1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3 extra",
+    ] {
+        let bad_arc = scratch.base().join("bad-needed.tar.gz");
+        fs::copy(&new_archive, &bad_arc).unwrap();
+        let parts: Vec<&str> = bad_needed.splitn(2, ' ').collect();
+        rewrite_nono_needed(&bad_arc, parts[0], parts[1]);
+        refused(
+            fresh
+                .installer()
+                .arg(&bad_arc)
+                .arg(&valid_nono_tar)
+                .output()
+                .unwrap(),
+            "invalid nono-needed",
+        );
+        assert!(fresh.version().is_none());
+    }
+
+    // Positive control on fresh home: zero-argument `sh install.sh` downloads both Sandyard and
+    // nono, verifies both, and starts nothing downloaded.
+    ok(fresh
+        .installer()
+        .env("PATH", mirror.path())
+        .output()
+        .unwrap());
+    assert_eq!(fresh.version().as_deref(), Some("new"));
+    assert_eq!(
+        sha256(&fresh.lib().join("current/nono")),
+        NONO_BINARY_SHA256
+    );
+    assert!(!fresh.started());
+
+    // 2. Update of an existing installation: every tampered nono download keeps "old" untouched.
+    let existing = Home::new();
+    ok(existing.install(release(&existing, "old")));
+    let old_nono_sha = existing.fake_nono_sha256();
+    for &(nono_arg, expected_reason) in cases {
+        let output = existing
+            .installer()
+            .arg(&new_archive)
+            .arg(nono_arg)
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap();
+        refused(output, expected_reason);
+        assert_eq!(existing.version().as_deref(), Some("old"), "{nono_arg}");
+        assert_eq!(
+            sha256(&existing.lib().join("current/nono")),
+            old_nono_sha,
+            "{nono_arg}"
+        );
+        assert_eq!(existing.folders(), 1, "{nono_arg}");
+        assert!(!existing.started(), "{nono_arg}");
+    }
+
+    // Positive control on update: the alternate .tar.gz (different archive hash, valid program
+    // hash) installs and upgrades both Sandyard and nono atomically.
+    ok(existing
+        .installer()
+        .arg(&new_archive)
+        .arg("https://nono.test/alt.tar.gz")
+        .env("PATH", mirror.path())
+        .output()
+        .unwrap());
+    assert_eq!(existing.version().as_deref(), Some("new"));
+    assert_eq!(
+        sha256(&existing.lib().join("current/nono")),
+        NONO_BINARY_SHA256
+    );
+    assert!(!existing.started());
+}
+
+fn ok_bytes(output: Output) -> Vec<u8> {
+    assert!(output.status.success(), "{output:?}");
+    output.stdout
+}
+
+#[test]
+fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
+    let _guard = without_setup();
+    // 1. Source check: Sandyard's Rust code never downloads nono, pixi, or releases.
+    let mut stack = vec![Path::new(SOURCE).join("src")];
+    let mut rust_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let code = fs::read_to_string(&path).unwrap();
+                for forbidden in [
+                    "releases/download",
+                    "releases/latest/download",
+                    "/usr/bin/curl",
+                    "Command::new(\"curl\")",
+                    "Command::new(\"wget\")",
+                ] {
+                    assert!(
+                        !code.contains(forbidden),
+                        "{path:?} must not contain download logic ({forbidden})"
+                    );
+                }
+                rust_files += 1;
+            }
+        }
+    }
+    assert!(rust_files > 20);
+
+    if has_administrator_part() {
+        println!("SKIPPED: `/usr/lib/sandyard` exists on this machine; disposable test checks it");
+        return;
+    }
+
+    // 2. Runtime check: no Sandyard command invokes curl or wget, even when nono is damaged or
+    // missing, and one changed byte in nono stops both `check` and `run`.
+    let home = Home::new();
+    let built = home.base().join("built");
+    fs::create_dir(&built).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_sandyard"), built.join("sandyard")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_sandyard-wall"),
+        built.join("sandyard-wall"),
+    )
+    .unwrap();
+    let archive = pack(&home.base().join("out"), &built);
+    let real_nono = real_nono_binary();
+    ok(home
+        .installer()
+        .arg(&archive)
+        .arg(&real_nono)
+        .output()
+        .unwrap());
+
+    let _ = home.stand_in("curl", "echo curl >>\"$HOME/fetched\"; exit 99");
+    let trap_path = home.stand_in("wget", "echo wget >>\"$HOME/fetched\"; exit 99");
+
+    let shop = home.base().join("shop");
+    fs::create_dir(&shop).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ][..],
+    ] {
+        ok(home
+            .command("/usr/bin/git")
+            .current_dir(&shop)
+            .args(args)
+            .output()
+            .unwrap());
+    }
+
+    let run_sandyard = |args: &[&str]| -> Output {
+        home.command(home.link())
+            .current_dir(&shop)
+            .env("PATH", &trap_path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    ok(run_sandyard(&["--version"]));
+    ok(run_sandyard(&["allow", "--global", "docs.example"]));
+    refused(run_sandyard(&["log"]), "There is no yard for the project");
+
+    // Flip one byte in the installed nono binary.
+    let installed_nono = home.lib().join("current/nono");
+    let mut damaged = fs::read(&installed_nono).unwrap();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 1;
+    fs::write(&installed_nono, &damaged).unwrap();
+
+    let marker = home.base().join("should-not-run");
+    let check_out = run_sandyard(&["check"]);
+    assert!(!check_out.status.success(), "{check_out:?}");
+    let check_text = format!("{}{}", text(&check_out.stdout), text(&check_out.stderr));
+    assert!(check_text.contains("nono: failed"), "{check_text}");
+    assert!(check_text.contains("its checksum is"), "{check_text}");
+
+    let run_damaged = run_sandyard(&["run", "--", "/usr/bin/touch", marker.to_str().unwrap()]);
+    refused(run_damaged, "missing-protection");
+    assert!(!marker.exists());
+
+    // Remove nono completely: Sandyard still never tries to download it.
+    fs::remove_file(&installed_nono).unwrap();
+    let check_missing = run_sandyard(&["check"]);
+    assert!(!check_missing.status.success(), "{check_missing:?}");
+    let missing_text = format!(
+        "{}{}",
+        text(&check_missing.stdout),
+        text(&check_missing.stderr)
+    );
+    assert!(
+        missing_text.contains("nono is not installed"),
+        "{missing_text}"
+    );
+    refused(
+        run_sandyard(&["run", "--", "/usr/bin/touch", marker.to_str().unwrap()]),
+        "missing-protection",
+    );
+    assert!(!marker.exists());
+    assert!(
+        !home.home().join("fetched").exists(),
+        "Sandyard itself attempted a download"
+    );
+}
+
 // ------------------------------------------------------------------ on a throwaway machine only
 
 fn disposable() -> bool {
@@ -1713,18 +2984,11 @@ impl Drop for Mounted {
     }
 }
 
-#[test]
-fn a_full_disk_leaves_the_old_version() {
-    if !disposable() {
-        return;
-    }
-    let home = Home::new();
-    // The programs are on a small disk of their own.
-    let disk = home.home().join(".local/lib");
-    fs::create_dir_all(&disk).unwrap();
+fn mount_tmpfs(disk: &Path, size: &str) -> Mounted {
+    fs::create_dir_all(disk).unwrap();
     // SAFETY: Neither call takes a pointer or can fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let options = format!("size=1m,mode=755,uid={uid},gid={gid}");
+    let options = format!("size={size},mode=755,uid={uid},gid={gid}");
     ok(sudo(&[
         "/usr/bin/mount",
         "-t",
@@ -1734,7 +2998,18 @@ fn a_full_disk_leaves_the_old_version() {
         "tmpfs",
         disk.to_str().unwrap(),
     ]));
-    let _mounted = Mounted(disk.clone());
+    Mounted(disk.to_path_buf())
+}
+
+#[test]
+fn a_full_disk_leaves_the_old_version() {
+    if !disposable() {
+        return;
+    }
+    let home = Home::new();
+    // The programs are on a small disk of their own.
+    let disk = home.home().join(".local/lib");
+    let _mounted = mount_tmpfs(&disk, "1m");
     ok(home.install(release(&home, "old")));
 
     // One archive does not fit, the other one only fits until it is unpacked.
@@ -1754,6 +3029,7 @@ fn a_full_disk_leaves_the_old_version() {
             .unwrap();
         program.write_all(&filling).unwrap();
         let archive = pack(&home.base().join(label), &programs);
+        rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, &home.fake_nono_sha256());
         let output = home.install(&archive);
         assert!(!output.status.success(), "{label}: {output:?}");
         let said = text(&output.stderr);
@@ -1769,6 +3045,84 @@ fn a_full_disk_leaves_the_old_version() {
         disk.to_str().unwrap(),
     ]));
     ok(home.install(home.base().join("zeros").join(ARCHIVE)));
+}
+
+#[test]
+fn an_oversized_nono_archive_member_stops_at_64_mib() {
+    if !disposable() {
+        return;
+    }
+    let home = Home::new();
+    // A 160 MiB tmpfs easily holds 64 MiB + 1 byte, while a 2 GiB unpacked member would fill it.
+    let disk = home.home().join(".local/lib");
+    let _mounted = mount_tmpfs(&disk, "160m");
+    ok(home.install(release(&home, "old")));
+
+    // Stream-generate a ~2 MiB .tar.gz holding a 2 GiB `nono` member below `target/`, without
+    // writing 2 GiB uncompressed to disk.
+    let bomb_tar = home.base().join("bomb-nono.tar.gz");
+    let make_bomb = r#"
+import gzip, io, sys, tarfile
+size = 2 * 1024 * 1024 * 1024
+class Zeros(io.RawIOBase):
+    def __init__(self, left):
+        self.left = left
+    def readinto(self, b):
+        n = min(len(b), self.left)
+        b[:n] = b"\0" * n
+        self.left -= n
+        return n
+with gzip.open(sys.argv[1], "wb", compresslevel=6) as gz:
+    with tarfile.open(mode="w|", fileobj=gz) as tf:
+        info = tarfile.TarInfo("nono")
+        info.size = size
+        info.mode = 0o755
+        tf.addfile(info, Zeros(size))
+"#;
+    ok(Command::new("python3")
+        .args(["-c", make_bomb])
+        .arg(&bomb_tar)
+        .output()
+        .unwrap());
+    let bomb_bytes = fs::read(&bomb_tar).unwrap();
+    assert!(bomb_bytes.len() < 8 << 20, "{}", bomb_bytes.len());
+
+    let nono_two = home.base().join("nono-two");
+    fs::write(&nono_two, "stand-in of nono 9.9.10\n").unwrap();
+    let good_nono_tar = home.base().join("good-nono.tar.gz");
+    pack_nono_archive(&good_nono_tar, &nono_two, "nono");
+    let good_nono_bytes = fs::read(&good_nono_tar).unwrap();
+
+    let new_arc = release(&home, "new");
+    rewrite_nono_needed(&new_arc, "9.9.10", &sha256(&nono_two));
+    let mirror = Mirror::new(
+        &home,
+        vec![
+            entry("/bomb.tar.gz", &bomb_bytes),
+            entry("/good.tar.gz", &good_nono_bytes),
+        ],
+    );
+
+    let out = home
+        .installer()
+        .arg(&new_arc)
+        .arg("https://nono.test/bomb.tar.gz")
+        .env("PATH", mirror.path())
+        .output()
+        .unwrap();
+    refused(out, "nono is larger than 64 MiB");
+    assert_eq!(home.version().as_deref(), Some("old"));
+    assert_eq!(home.folders(), 1);
+
+    // Positive control: a normal nono archive installs cleanly on the same 160 MiB disk.
+    ok(home
+        .installer()
+        .arg(&new_arc)
+        .arg("https://nono.test/good.tar.gz")
+        .env("PATH", mirror.path())
+        .output()
+        .unwrap());
+    assert_eq!(home.version().as_deref(), Some("new"));
 }
 
 const USER: &str = "sandyard-fresh";
@@ -1799,15 +3153,19 @@ impl Account {
         Self { uid, share }
     }
 
-    /// A shell line of this user, with nothing of ours.
+    /// A shell line of this user, with nothing of ours and no Rust on PATH.
     fn command(&self, line: &str) -> Command {
         let mut command = Command::new("/usr/bin/sudo");
+        let shim_bin = self.share.join("bin");
         command
             .current_dir("/")
             .stdin(Stdio::null())
             .args(["-n", "-u", USER, "--", "/usr/bin/env", "-i"])
             .arg(format!("HOME=/home/{USER}"))
-            .arg(format!("PATH=/home/{USER}/.local/bin:{SYSTEM_PATH}"))
+            .arg(format!(
+                "PATH={}:/home/{USER}/.local/bin:{SYSTEM_PATH}",
+                shim_bin.display()
+            ))
             .arg(format!("XDG_RUNTIME_DIR=/run/user/{}", self.uid))
             .args(["/bin/sh", "-c", line]);
         command
@@ -1839,6 +3197,22 @@ impl Drop for Account {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        if Path::new("/etc/apparmor.d/sandyard").exists() {
+            sudo(&[
+                "/usr/sbin/apparmor_parser",
+                "-R",
+                "/etc/apparmor.d/sandyard",
+            ]);
+        }
+        sudo(&[
+            "/usr/bin/rm",
+            "-rf",
+            "/usr/lib/sandyard",
+            "/usr/lib/.sandyard.setup",
+            "/usr/lib/.nono-test-backup",
+            "/etc/apparmor.d/sandyard",
+            "/etc/apparmor.d/.sandyard.setup",
+        ]);
         let _ = fs::remove_dir_all(&self.share);
     }
 }
@@ -1851,7 +3225,9 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The whole way on Ubuntu: install, set up, run a yard, remove.
+/// The whole way on Ubuntu without Rust: one-command install of Sandyard and nono, tamper
+/// refusals, setup, check, run, no-fetch verification, running-yard refusal, update keeping a
+/// yard's sign-in/settings/logs, and clean removal.
 #[test]
 fn a_fresh_user_installs_runs_a_yard_and_removes() {
     if !disposable() {
@@ -1871,41 +3247,172 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
         folder.join("sandyard-wall"),
     )
     .unwrap();
-    let archive = pack(&built.base().join("out"), &folder);
-    let share = |from: &Path, name: &str| {
-        let to = user.share.join(name);
-        fs::copy(from, &to).unwrap();
-        fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
-        to.to_str().unwrap().to_owned()
+    let archive_v1 = pack(&built.base().join("out-v1"), &folder);
+    let archive_v2 = {
+        let out_v2 = built.base().join("out-v2");
+        ok(Command::new("/bin/sh")
+            .arg(script("archive.sh"))
+            .args([&out_v2, &folder])
+            .env("SOURCE_DATE_EPOCH", "1700000100")
+            .output()
+            .unwrap());
+        out_v2.join(ARCHIVE)
     };
-    let installer = share(&script("install.sh"), "install.sh");
-    let checksum = share(&checksum_file(&archive), &format!("{ARCHIVE}.sha256"));
-    let archive = share(&archive, ARCHIVE);
-    let nono = share(&Path::new(SOURCE).join("target/nono/nono"), "nono");
-    assert!(checksum.starts_with(&archive));
+    assert_ne!(sha256(&archive_v1), sha256(&archive_v2));
 
-    refused(sudo(&["/bin/sh", &installer, "--remove"]), "without sudo");
-    let install = format!("sh {installer} {archive}");
-    let remove = format!("sh {installer} --remove");
-    let said = ok(user.run(&install));
-    assert!(said.contains("needs nono"), "{said}");
+    let real_nono = real_nono_binary();
+    let nono_tar = built.base().join("nono.tar.gz");
+    pack_nono_archive(&nono_tar, &real_nono, "nono");
+
+    // Prepare tampered copies (1 byte flipped in archive, and 1 byte flipped in nono).
+    let mut bad_archive_bytes = fs::read(&archive_v1).unwrap();
+    let arc_mid = bad_archive_bytes.len() / 2;
+    bad_archive_bytes[arc_mid] ^= 1;
+
+    let mut bad_nono_bin_bytes = fs::read(&real_nono).unwrap();
+    let nono_mid = bad_nono_bin_bytes.len() / 2;
+    bad_nono_bin_bytes[nono_mid] ^= 1;
+    let bad_nono_bin = built.base().join("bad-nono-bin");
+    fs::write(&bad_nono_bin, &bad_nono_bin_bytes).unwrap();
+    let bad_nono_tar = built.base().join("bad-nono.tar.gz");
+    pack_nono_archive(&bad_nono_tar, &bad_nono_bin, "nono");
+
+    let installer_bytes = fs::read(script("install.sh")).unwrap();
+    let v1_bytes = fs::read(&archive_v1).unwrap();
+    let v1_sum = fs::read(checksum_file(&archive_v1)).unwrap();
+    let v2_bytes = fs::read(&archive_v2).unwrap();
+    let v2_sum = fs::read(checksum_file(&archive_v2)).unwrap();
+    let nono_tar_bytes = fs::read(&nono_tar).unwrap();
+    let bad_nono_tar_bytes = fs::read(&bad_nono_tar).unwrap();
+
+    let mirror = Mirror::in_folder(
+        &user.share,
+        vec![
+            entry("/install.sh", &installer_bytes),
+            entry("/v1/sandyard-x86_64-linux.tar.gz", &v1_bytes),
+            entry("/v1/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
+            entry("/v2/sandyard-x86_64-linux.tar.gz", &v2_bytes),
+            entry("/v2/sandyard-x86_64-linux.tar.gz.sha256", &v2_sum),
+            entry("/bad-arc/sandyard-x86_64-linux.tar.gz", &bad_archive_bytes),
+            entry("/bad-arc/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
+            entry(
+                format!(
+                    "/nono-good/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                ),
+                &nono_tar_bytes,
+            ),
+            entry(
+                format!(
+                    "/nono-bad/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                ),
+                &bad_nono_tar_bytes,
+            ),
+        ],
+    );
+    mirror.route("/v1", "/nono-good");
+
+    // Clean machine checks: no Rust on PATH, required system packages present.
+    assert!(!user.run("command -v cargo").status.success());
+    assert!(!user.run("command -v rustc").status.success());
+    ok(user.run("command -v bwrap && command -v git && command -v curl"));
+
+    let shared_installer = user.share.join("install.sh");
+    fs::copy(script("install.sh"), &shared_installer).unwrap();
+    fs::set_permissions(&shared_installer, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(
+        sudo(&["/bin/sh", shared_installer.to_str().unwrap(), "--remove"]),
+        "without sudo",
+    );
+
+    let one_command = "curl --proto '=https' --tlsv1.2 -fsSL \
+        https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
+        -o ~/install.sh && sh ~/install.sh";
+    let install = "sh ~/install.sh";
+    let remove = "sh ~/install.sh --remove";
+
+    // F98 on clean home: one changed byte in the archive, and separately in nono, changes nothing.
+    mirror.route("/bad-arc", "/nono-good");
+    refused(user.run(one_command), "does not have the checksum");
+    ok(user.run("test ! -e ~/.local/bin/sandyard -a ! -e ~/.local/lib/sandyard/current"));
+
+    mirror.route("/v1", "/nono-bad");
+    refused(user.run(install), "nono does not have the checksum");
+    ok(user.run("test ! -e ~/.local/bin/sandyard -a ! -e ~/.local/lib/sandyard/current"));
+
+    // F97: one documented command installs both Sandyard and nono 0.83.0 without Rust.
+    mirror.route("/v1", "/nono-good");
+    let said = ok(user.run(one_command));
+    assert!(
+        said.contains(&format!(
+            "nono {NONO_REQUIRED_VERSION} is checked and installed beside it."
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("needs nono"), "{said}");
     assert!(said.contains("'sandyard setup'"), "{said}");
-    ok(user.run(&format!(
-        "install -m755 {nono} ~/.local/lib/sandyard/current/nono"
-    )));
+    ok(user.run("test -x ~/.local/lib/sandyard/current/nono"));
+
     assert!(!user.run("sandyard check").status.success());
     user.may_administer(true);
     ok(user.run("sandyard setup"));
+    user.may_administer(false);
     ok(user.run("sandyard check"));
 
     let git = "git -c user.name=Test -c user.email=test@example.invalid";
     ok(user.run(&format!(
         "git init -q -b main ~/shop && cd ~/shop && {git} commit -q --allow-empty -m base"
     )));
+    ok(user.run("cd ~/shop && sandyard run --memory 256M -- /usr/bin/true"));
+
+    // F23: no command except the installer fetches anything, and one changed byte of nono stops start.
+    mirror.forbid();
+    ok(user.run("sandyard check"));
+    ok(user.run("cd ~/shop && sandyard run --memory 256M -- /usr/bin/true"));
+
+    ok(sudo(&[
+        "/usr/bin/cp",
+        "/usr/lib/sandyard/nono",
+        "/usr/lib/.nono-test-backup",
+    ]));
+    let mut tampered_sys_nono = fs::read("/usr/lib/sandyard/nono").unwrap();
+    tampered_sys_nono[nono_mid] ^= 1;
+    let tampered_tmp = built.base().join("tampered-sys-nono");
+    fs::write(&tampered_tmp, &tampered_sys_nono).unwrap();
+    ok(sudo(&[
+        "/usr/bin/install",
+        "-m755",
+        tampered_tmp.to_str().unwrap(),
+        "/usr/lib/sandyard/nono",
+    ]));
+    let bad_check = user.run("sandyard check");
+    assert!(!bad_check.status.success(), "{bad_check:?}");
+    let bad_check_out = format!("{}{}", text(&bad_check.stdout), text(&bad_check.stderr));
+    assert!(bad_check_out.contains("nono: failed"), "{bad_check_out}");
+    assert!(bad_check_out.contains("its checksum is"), "{bad_check_out}");
+    refused(
+        user.run("cd ~/shop && sandyard run --memory 256M -- /usr/bin/touch ~/shop/should-not-run"),
+        "is not nono 0.83.0: its checksum is",
+    );
+    ok(user.run("test ! -e ~/shop/should-not-run -a ! -e ~/unexpected-fetch"));
+    ok(sudo(&[
+        "/usr/bin/mv",
+        "-f",
+        "/usr/lib/.nono-test-backup",
+        "/usr/lib/sandyard/nono",
+    ]));
+    ok(user.run("sandyard check"));
+
+    // Custom config.toml settings, plus a running yard with a sign-in and an unlanded commit.
+    let custom_config =
+        "allowed_servers = [\"docs.example:443\"]\n\n[limits]\nmemory = \"512MB\"\n";
+    ok(user.run(&format!(
+        "mkdir -p ~/.config/sandyard && printf '%s' '{custom_config}' > ~/.config/sandyard/config.toml"
+    )));
     let mut yard = user
         .command(&format!(
             "cd ~/shop && exec sandyard run -- /bin/sh -c \
-             '{git} commit -q --allow-empty -m agent && exec /usr/bin/sleep 300'"
+             'mkdir -p ~/.claude && printf \"signin-marker-kept\\n\" > ~/.claude/.credentials.json \
+              && {git} commit -q --allow-empty -m agent && exec /usr/bin/sleep 300'"
         ))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1919,27 +3426,74 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
             .unwrap();
         pgrep.status.success()
     });
+    mirror.route("/v2", "/nono-good");
     let everything = "test -x ~/.local/bin/sandyard -a -x /usr/lib/sandyard/sandyard-wall \
                       -a -f /etc/apparmor.d/sandyard";
-    for line in [&remove, &install] {
+    for line in [remove, install] {
         refused(user.run(line), "A yard is running or in use: ");
         ok(user.run(everything));
     }
     ok(user.run("cd ~/shop && sandyard stop"));
     yard.wait_with_output().unwrap();
 
+    // Snapshot sign-in, custom settings and run logs before updating to v2.
+    let signin_before =
+        ok(user.run("cat ~/.local/share/sandyard/yards/yard-1/home/.claude/.credentials.json"));
+    assert_eq!(signin_before, "signin-marker-kept\n");
+    let config_before = ok(user.run("cat ~/.config/sandyard/config.toml"));
+    assert_eq!(config_before, custom_config);
+    let logs_before = ok(user.run("ls -1 ~/.local/state/sandyard/logs/*.jsonl"));
+    assert!(!logs_before.trim().is_empty());
+    let first_log = logs_before.lines().next().unwrap().trim().to_owned();
+    let log_content_before = ok(user.run(&format!("cat '{first_log}'")));
+
+    // F98 update: update to v2 and verify yard sign-in, custom config.toml and logs stay intact.
+    let update_said = ok(user.run(install));
+    assert!(
+        update_said.contains("Your yards, settings and logs are as before."),
+        "{update_said}"
+    );
+    user.may_administer(true);
+    ok(user.run("sandyard setup"));
+    user.may_administer(false);
+    assert_eq!(
+        ok(user.run("cat ~/.local/share/sandyard/yards/yard-1/home/.claude/.credentials.json")),
+        signin_before
+    );
+    assert_eq!(
+        ok(user.run("cat ~/.config/sandyard/config.toml")),
+        config_before
+    );
+    assert_eq!(
+        ok(user.run(&format!("cat '{first_log}'"))),
+        log_content_before
+    );
+    let post_update =
+        user.run("cd ~/shop && sandyard run -- /bin/sh -c 'cat ~/.claude/.credentials.json'");
+    assert!(post_update.status.success(), "{post_update:?}");
+    assert_eq!(text(&post_update.stdout), "signin-marker-kept\n");
+    let post_update_err = text(&post_update.stderr);
+    assert!(
+        post_update_err.contains("512 MiB of memory"),
+        "{post_update_err}"
+    );
+    assert!(
+        post_update_err.contains("docs.example"),
+        "{post_update_err}"
+    );
+
     // The removal shows the work, and goes on only with a yes.
-    let output = user.run(&remove);
+    let output = user.run(remove);
     let said = text(&output.stdout);
     refused(output, "Nothing was removed. Without a terminal");
-    let yard = about(&said, "yard-1").join("\n");
+    let yard_info = about(&said, "yard-1").join("\n");
     let project = format!("  Project: \"/home/{USER}/shop\"");
-    assert!(yard.contains(&project), "{said}");
+    assert!(yard_info.contains(&project), "{said}");
     assert!(
-        yard.contains("sandyard: refused: unlanded-commits"),
+        yard_info.contains("sandyard: refused: unlanded-commits"),
         "{said}"
     );
-    assert!(yard.contains("1 commit not landed"), "{said}");
+    assert!(yard_info.contains("1 commit not landed"), "{said}");
     assert!(!said.contains("Could not find out"), "{said}");
     ok(user.run(everything));
     // From a terminal, where the look with the real program runs beside the script.
@@ -2001,17 +3555,192 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     };
     gone();
 
-    // Installing again brings everything back.
-    ok(user.run(&install));
-    ok(user.run(&format!(
-        "install -m755 {nono} ~/.local/lib/sandyard/current/nono && sandyard setup"
-    )));
+    // Installing again brings everything back in one command (plus setup on Ubuntu).
+    ok(user.run(install));
+    ok(user.run("sandyard setup"));
     refused(
         user.run("cd ~/shop && sandyard delete --dry-run"),
         "1 commit not landed",
     );
     ok(user.run("cd ~/shop && sandyard delete --force"));
-    let said = ok(user.run(&remove));
+    let said = ok(user.run(remove));
     assert!(!said.contains("Your yards"), "{said}");
     gone();
+}
+
+/// Clean empty-home verification on Arch or Omarchy without Rust on PATH and without `sudo`.
+/// Run on Arch once no other yards are active on the host:
+///   cargo test --test install -- --ignored --exact --nocapture \
+///     arch_empty_home_without_rust_installs_checks_and_runs_a_yard
+#[test]
+#[ignore = "starts real systemd user services on Arch; run when no other host yards are running"]
+fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
+    let os_release = fs::read_to_string("/etc/os-release").unwrap();
+    assert!(
+        os_release
+            .lines()
+            .any(|l| matches!(l, "ID=arch" | "ID=omarchy")),
+        "this test is for Arch or Omarchy: {os_release}"
+    );
+    assert!(
+        !has_administrator_part(),
+        "/usr/lib/sandyard or /etc/apparmor.d/sandyard exists on this Arch host"
+    );
+
+    let home = Home::new();
+    let built = home.base().join("built");
+    fs::create_dir(&built).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_sandyard"), built.join("sandyard")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_sandyard-wall"),
+        built.join("sandyard-wall"),
+    )
+    .unwrap();
+    let archive_v1 = pack(&home.base().join("out-v1"), &built);
+    let archive_v2 = {
+        let out_v2 = home.base().join("out-v2");
+        ok(Command::new("/bin/sh")
+            .arg(script("archive.sh"))
+            .args([&out_v2, &folder_copy(&built, &home.base().join("built2"))])
+            .env("SOURCE_DATE_EPOCH", "1700000100")
+            .output()
+            .unwrap());
+        out_v2.join(ARCHIVE)
+    };
+
+    let real_nono = real_nono_binary();
+    let nono_tar = home.base().join("nono.tar.gz");
+    pack_nono_archive(&nono_tar, &real_nono, "nono");
+
+    let installer_bytes = fs::read(script("install.sh")).unwrap();
+    let v1_bytes = fs::read(&archive_v1).unwrap();
+    let v1_sum = fs::read(checksum_file(&archive_v1)).unwrap();
+    let v2_bytes = fs::read(&archive_v2).unwrap();
+    let v2_sum = fs::read(checksum_file(&archive_v2)).unwrap();
+    let nono_tar_bytes = fs::read(&nono_tar).unwrap();
+
+    let mirror = Mirror::new(
+        &home,
+        vec![
+            entry("/install.sh", &installer_bytes),
+            entry("/v1/sandyard-x86_64-linux.tar.gz", &v1_bytes),
+            entry("/v1/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
+            entry("/v2/sandyard-x86_64-linux.tar.gz", &v2_bytes),
+            entry("/v2/sandyard-x86_64-linux.tar.gz.sha256", &v2_sum),
+            entry(
+                format!(
+                    "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                ),
+                &nono_tar_bytes,
+            ),
+        ],
+    );
+    mirror.route("/v1", "");
+
+    // SAFETY: getuid takes no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime_dir = format!("/run/user/{uid}");
+    let full_path = format!(
+        "{}:{}",
+        home.home().join(".local/bin").display(),
+        mirror.path()
+    );
+    struct ArchCleanup {
+        home: PathBuf,
+        base: PathBuf,
+        path: String,
+        runtime_dir: String,
+    }
+    impl Drop for ArchCleanup {
+        fn drop(&mut self) {
+            if !self.home.join(".local/bin/sandyard").exists() {
+                return;
+            }
+            let run = |line: &str| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.env_clear()
+                    .current_dir(&self.base)
+                    .env("HOME", &self.home)
+                    .env("PATH", &self.path)
+                    .env("XDG_RUNTIME_DIR", &self.runtime_dir);
+                for name in ["CONFIG", "DATA", "STATE", "CACHE"] {
+                    cmd.env(
+                        format!("XDG_{name}_HOME"),
+                        self.home.join("xdg").join(name.to_lowercase()),
+                    );
+                }
+                let _ = cmd.args(["-c", line]).output();
+            };
+            if self.home.join("shop").exists() {
+                run("cd \"$HOME/shop\" && sandyard stop");
+                run("cd \"$HOME/shop\" && sandyard delete --force");
+            }
+            if self.home.join("install.sh").exists() {
+                run("sh \"$HOME/install.sh\" --remove --yes");
+            }
+        }
+    }
+    let _cleanup = ArchCleanup {
+        home: home.home(),
+        base: home.base(),
+        path: full_path.clone(),
+        runtime_dir: runtime_dir.clone(),
+    };
+    let run_arch = |line: &str| -> Output {
+        let mut cmd = home.command("/bin/sh");
+        cmd.env("PATH", &full_path)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .args(["-c", line]);
+        cmd.output().unwrap()
+    };
+
+    assert!(!run_arch("command -v cargo").status.success());
+    assert!(!run_arch("command -v rustc").status.success());
+    ok(run_arch(
+        "curl --proto '=https' --tlsv1.2 -fsSL \
+         https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
+         -o \"$HOME/install.sh\" && sh \"$HOME/install.sh\"",
+    ));
+
+    mirror.forbid();
+    ok(run_arch("sandyard check"));
+    let git = "git -c user.name=Test -c user.email=test@example.invalid";
+    ok(run_arch(&format!(
+        "git init -q -b main \"$HOME/shop\" && cd \"$HOME/shop\" \
+         && {git} commit -q --allow-empty -m base \
+         && sandyard run --memory 256M -- /usr/bin/true"
+    )));
+    ok(run_arch(
+        "mkdir -p \"$XDG_CONFIG_HOME/sandyard\" \
+         && printf 'allowed_servers = [\"docs.example:443\"]\\n' > \"$XDG_CONFIG_HOME/sandyard/config.toml\" \
+         && cd \"$HOME/shop\" \
+         && sandyard run --memory 256M -- /bin/sh -c 'mkdir -p ~/.claude && printf \"arch-signin\\n\" > ~/.claude/.credentials.json'",
+    ));
+    assert!(!home.home().join("unexpected-fetch").exists());
+
+    // Update preserves yard sign-in, custom settings and logs.
+    mirror.route("/v2", "");
+    let updated = ok(run_arch("sh \"$HOME/install.sh\""));
+    assert!(
+        updated.contains("Your yards, settings and logs are as before."),
+        "{updated}"
+    );
+    let kept = ok(run_arch(
+        "cd \"$HOME/shop\" && sandyard run --memory 256M -- /bin/sh -c 'cat ~/.claude/.credentials.json'",
+    ));
+    assert_eq!(kept, "arch-signin\n");
+
+    // Clean up throwaway yard and installation completely.
+    ok(run_arch("cd \"$HOME/shop\" && sandyard delete --force"));
+    ok(run_arch("sh \"$HOME/install.sh\" --remove --yes"));
+    assert!(!home.lib().exists());
+    assert!(!home.link().exists());
+}
+
+fn folder_copy(from: &Path, to: &Path) -> PathBuf {
+    fs::create_dir_all(to).unwrap();
+    for name in ["sandyard", "sandyard-wall"] {
+        fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+    to.to_path_buf()
 }

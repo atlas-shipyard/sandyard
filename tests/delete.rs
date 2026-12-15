@@ -1023,9 +1023,15 @@ fn work_in_any_copy_refuses_through_both_walls() {
         (
             "an older stash",
             &|| {
+                // A fixed time, so that both stash commits get the same time whatever the clock does.
                 for text in ["first\n", "second\n"] {
                     put(copy, "kept.txt", text);
-                    git(&["stash", "push", "-q"]);
+                    let output = run(p
+                        .plain(copy)
+                        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+                        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
+                        .args(["stash", "push", "-q"]));
+                    assert!(output.status.success(), "git stash push: {output:?}");
                 }
             },
             unlanded,

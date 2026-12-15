@@ -10,13 +10,18 @@ publish = false
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
 
 [dev-dependencies]
+jsonschema = { version = "0.66.1", default-features = false }
 tempfile = "3"
 
 # Every start computes the checksum of nono, and without this it takes ten times longer. Our own code
@@ -29,3 +34,9 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 all = "warn"
+
+# The TLS client (`rustls-native-certs` and `tokio-rustls`) is for the route process, which is not
+# built yet. They are in here now, so that building it changes neither `Cargo.toml` nor
+# `Cargo.lock`. Take this line away when the last of them is used.
+[lints.cargo]
+unused_dependencies = "allow"

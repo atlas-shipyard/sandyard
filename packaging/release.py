@@ -30,6 +30,8 @@ import tomllib
 
 ARCHIVE_NAME = "sandyard-x86_64-linux.tar.gz"
 CHECKSUM_NAME = f"{ARCHIVE_NAME}.sha256"
+INSTALL_SCRIPT_NAME = "install.sh"
+INSTALL_CHECKSUM_NAME = f"{INSTALL_SCRIPT_NAME}.sha256"
 PAGE_NAME = "release-v0.1.md"
 EXPECTED_ARCHIVE_MEMBERS = (
     "LICENSE",
@@ -637,6 +639,7 @@ def render_page(
     auto: AutoResults,
     person: PersonResults,
     not_tested: list[str],
+    install_sha256: str | None = None,
 ) -> str:
     passed_count = len(requirements) - len(not_tested)
     person_machines: list[str] = []
@@ -719,6 +722,14 @@ def render_page(
                 shown = f"Not tested: {row.seen}"
             lines.append(f"| {md_cell(req.text)} | {md_cell(row.result)} | {md_cell(shown)} |")
 
+    checksum_rows = [
+        f"| `{ARCHIVE_NAME}` | `{built.archive_sha256}` |",
+        f"| `sandyard` | `{built.sandyard_sha256}` |",
+        f"| `sandyard-wall` | `{built.sandyard_wall_sha256}` |",
+    ]
+    if install_sha256 is not None:
+        checksum_rows.append(f"| `{INSTALL_SCRIPT_NAME}` | `{install_sha256}` |")
+
     lines.extend(
         [
             "",
@@ -728,11 +739,9 @@ def render_page(
             "",
             "| File | SHA-256 |",
             "| --- | --- |",
-            f"| `{ARCHIVE_NAME}` | `{built.archive_sha256}` |",
-            f"| `sandyard` | `{built.sandyard_sha256}` |",
-            f"| `sandyard-wall` | `{built.sandyard_wall_sha256}` |",
+            *checksum_rows,
             "",
-            f"Required `nono` binary (`v{built.nono_version}`, downloaded separately): "
+            f"Required `nono` binary (`v{built.nono_version}`, downloaded and verified by `install.sh`): "
             f"`{built.nono_sha256}`.",
             "",
             "## Known limits",
@@ -807,8 +816,9 @@ def write_release_dir(
     repo: Path,
     built: BuiltArchive,
     page_text: str,
+    install_sha256: str,
 ) -> None:
-    install_src = repo / "packaging" / "install.sh"
+    install_src = repo / "packaging" / INSTALL_SCRIPT_NAME
     if not install_src.is_file():
         raise ReleaseError(f"install.sh not found: {install_src}")
 
@@ -817,11 +827,21 @@ def write_release_dir(
     try:
         (stage / ARCHIVE_NAME).write_bytes(built.archive_bytes)
         (stage / CHECKSUM_NAME).write_bytes(built.checksum_bytes)
-        shutil.copy2(install_src, stage / "install.sh")
+        shutil.copy2(install_src, stage / INSTALL_SCRIPT_NAME)
+        (stage / INSTALL_CHECKSUM_NAME).write_text(
+            f"{install_sha256}  {INSTALL_SCRIPT_NAME}\n",
+            encoding="utf-8",
+        )
         (stage / PAGE_NAME).write_text(page_text, encoding="utf-8")
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        for name in (ARCHIVE_NAME, CHECKSUM_NAME, "install.sh", PAGE_NAME):
+        for name in (
+            ARCHIVE_NAME,
+            CHECKSUM_NAME,
+            INSTALL_SCRIPT_NAME,
+            INSTALL_CHECKSUM_NAME,
+            PAGE_NAME,
+        ):
             os.replace(stage / name, out_dir / name)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -850,6 +870,11 @@ def run_release(
     requirements = load_requirements(table_path)
     auto = parse_auto_results(auto_path)
     person = parse_person_results(person_path)
+    install_src = repo / "packaging" / INSTALL_SCRIPT_NAME
+    if not install_src.is_file():
+        raise ReleaseError(f"install.sh not found: {install_src}")
+    install_sha256 = sha256_bytes(install_src.read_bytes())
+
     built = build_archive_twice(repo, commit)
     not_tested = validate_results(requirements, built, auto, person)
     page_text = render_page(
@@ -860,15 +885,17 @@ def run_release(
         auto=auto,
         person=person,
         not_tested=not_tested,
+        install_sha256=install_sha256,
     )
     privacy_problems = check_no_private_words(page_text, forbidden=forbidden)
     if privacy_problems:
         raise ReleaseError(privacy_problems)
 
-    write_release_dir(out_dir, repo, built, page_text)
+    write_release_dir(out_dir, repo, built, page_text, install_sha256)
     print(f"Wrote {out_dir / ARCHIVE_NAME}")
     print(f"Wrote {out_dir / CHECKSUM_NAME}")
-    print(f"Wrote {out_dir / 'install.sh'}")
+    print(f"Wrote {out_dir / INSTALL_SCRIPT_NAME}")
+    print(f"Wrote {out_dir / INSTALL_CHECKSUM_NAME}")
     print(f"Wrote {out_dir / PAGE_NAME}")
     if not_tested:
         print(

@@ -1207,13 +1207,18 @@ fn screen() -> SandyardResult<BufWriter<File>> {
     Ok(BufWriter::new(out))
 }
 
-/// Implements the `sandyard diff` CLI command and records the reviewed commit for `land`.
+/// Implements the `sandyard diff` CLI command and records the reviewed commit for `land`. With
+/// `json`, the report is meant as data, which is not built yet: it refuses, and shows nothing.
 pub fn run_diff_command(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
+    json: bool,
 ) -> SandyardResult<ReviewReport> {
     use crate::yards;
+    if json {
+        return Err(Refusal::not_built("`sandyard diff --json`"));
+    }
     let mut out = screen()?;
     let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
     let layout = yards::find_existing_yard(paths, &project, None, yard)?;
@@ -1350,4 +1355,15 @@ pub fn show_and_record(
     meta.places_left_behind = report.left_behind.len() + report.other_branch_count;
     crate::yards::write_copy_metadata(meta_file, &meta)?;
     Ok(report)
+}
+
+/// Take this test away when `diff --json` is built (along with its line in `cli::refuse_unbuilt`).
+#[cfg(test)]
+mod tests {
+    use crate::cli::assert_not_built;
+
+    #[test]
+    fn diff_json_says_that_it_is_not_built() {
+        assert_not_built(&["diff", "--json"], "`sandyard diff --json`");
+    }
 }

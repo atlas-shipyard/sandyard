@@ -17,8 +17,11 @@ version = 2
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
+    "BSD-3-Clause", # subtle, under rustls
+    "ISC",          # ring, rustls-webpki, untrusted: the TLS client
     "MIT",
     "Unicode-3.0",
+    "Zlib",         # foldhash, only under jsonschema, a test-only crate
 ]
 
 [bans]
