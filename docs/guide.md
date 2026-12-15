@@ -93,7 +93,7 @@ A yard does not protect you against everything:
 - Other programs that you run can reach into this yard.
 ```
 
-If your agent binary is installed under your home folder (for example in `~/.local/bin` or a version manager folder), Sandyard tells you the exact `tool_dirs = [...]` line to add at the top of `~/.config/sandyard/config.toml` so the yard mounts that folder read-only.
+If your agent binary is installed under your home folder (for example in `~/.local/bin`), Sandyard tells you the exact `tool_dirs = [...]` line to add at the top of `~/.config/sandyard/config.toml` so the yard mounts that folder read-only. If a version manager such as mise starts your agent, Sandyard tells you how to find the folder of the real program, and you add that folder to `tool_dirs` yourself.
 
 ## 4. Sign in inside the yard
 

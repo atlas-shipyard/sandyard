@@ -225,6 +225,14 @@ class TheHome(Case):
         self.assertIn("another test uses this home", out)
         self.assertTrue(os.path.exists(home.path(home_.MARK)))
 
+    def test_a_missing_sandyard_is_named(self):
+        home = self.home()
+        write(home.top, {"tools/companion/agents.json": "{}"})
+        for words in (["sign-in", "claude"], ["real-work"], ["start"]):
+            out = self.command(run, ["--home", home.top, *words], self.path("owner"))
+            self.assertIn("there is no program " + home.path("bin/sandyard"), out)
+            self.assertIn("--sandyard FILE " + words[0], out)
+
     def test_planting_never_replaces_a_file_and_taking_away_never_removes_one(self):
         home = self.home()
         key = home_.SECRETS["key"]

@@ -14,7 +14,7 @@ Sandyard refuses when it cannot keep a protection or would lose your work. Each 
 | `github-login-found` | A GitHub login or token was found in the yard's home, in the copy, or in a project file. | Remove the login from outside the yard, and revoke it on GitHub. |
 | `own-addresses-unavailable` | Sandyard could not read this computer's own network addresses, so no connection is opened. | Check that this computer's network interfaces can be read, then try again. |
 | `address-refused` | The server's name points at an address a yard cannot use, such as one in a private network. | Use a name that points at ordinary internet addresses, or check the network size of the interface the message names. |
-| `network-blocked` | The name lookup failed, timed out, was refused because too many run, or the name is not valid. | Check that this computer can look the name up, then try again. |
+| `network-blocked` | One connection was refused. The run goes on. `sandyard log` names the exact reason: `lookup-failed`, `lookup-timeout`, `lookup-busy`, `unclear-request` or `bad-name`. | For the three `lookup-` reasons, check that this computer can look the name up, then try again. |
 | `doorway-invalid` | The way from the yard to the allowed servers could not be opened as planned. | Try again when the computer is less busy. `sandyard check` says whether every protection works. |
 | `limits-not-enforced` | The system does not enforce the limits Sandyard needs, for example a cgroup controller is switched off. | Follow the systemd advice in the message, and try again when the computer is less busy. |
 | `shared-limit-exceeded` | All yards together would use more memory than they may. | End another yard, or give this one less memory with `--memory`. |
@@ -35,3 +35,12 @@ Sandyard refuses when it cannot keep a protection or would lose your work. Each 
 | `setup-failed` | `sandyard setup` could not finish. | Repair what the message names, run `sandyard setup` again, and use `sandyard check` to see if this computer is ready. |
 | `log-limit-exceeded` | The log of this run reached its size limit, so the run ended. | Start the agent again. The new run gets a new log. |
 | `internal-error` | Sandyard hit an unexpected problem of its own. | Try again. `sandyard check` says whether every protection works. |
+| `not-running` | `sandyard stop` found no such run, or the yard does not run. | There is nothing to stop. While a yard starts for the first time, use `--run` with the name from its first message. |
+| `no-log` | This run or this yard has no log yet. | The first run writes one. Without `--run`, `sandyard log` shows the newest run of this project. |
+| `interrupted-landing` | An earlier `sandyard land` was interrupted, or Git stopped in the middle of it. Your branch is still the old one. | Follow the message, then run `sandyard land` again. |
+| `work-unknown` | The yard can hold work that is nowhere else, and Sandyard cannot find out. `sandyard delete` deleted nothing. | Follow the message, for example bring a moved project back first. |
+| `not-all-deleted` | A part of a yard could not be deleted. It can still hold a copy of the agent's sign-in. | The message names what is left, and the command that removes it. |
+| `disk-reserve-unknown` | The free space of the disk could not be read, so the command was not started. | Look at this disk. `sandyard check` tries to read the same. |
+| `stopped` | The run was stopped before the command started. | Start it again when you are ready. |
+| `terminal-closed` | The terminal was closed before the command started. | Start it again. With `--unattended` a run does not need its terminal. |
+| `time-limit` | The time of the run was over before the command started. | Give the run more time, for example with `--time-limit 2h`. |

@@ -80,7 +80,37 @@ fn the_page_of_refusals_has_each_code_once() {
         .lines()
         .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
         .collect();
-    assert_eq!(rows, codes);
+    // These are written where the refusal is made, and not in the list of the kinds.
+    let others = [
+        ("not-running", include_str!("../src/supervisor.rs")),
+        ("no-log", include_str!("../src/log.rs")),
+        ("interrupted-landing", include_str!("../src/land.rs")),
+        ("work-unknown", include_str!("../src/delete.rs")),
+        ("not-all-deleted", include_str!("../src/delete.rs")),
+        ("disk-reserve-unknown", include_str!("../src/supervisor.rs")),
+        ("stopped", include_str!("../src/supervisor.rs")),
+        ("terminal-closed", include_str!("../src/supervisor.rs")),
+        ("time-limit", include_str!("../src/supervisor.rs")),
+    ];
+    for (code, source) in others {
+        assert!(source.contains(&format!("\"{code}\"")), "{code}");
+    }
+    let all: Vec<&str> = codes
+        .into_iter()
+        .chain(others.map(|(code, _)| code))
+        .collect();
+    // These stand in the log only. The row of `network-blocked` names them.
+    for (code, source) in [
+        ("lookup-failed", include_str!("../src/address.rs")),
+        ("lookup-timeout", include_str!("../src/address.rs")),
+        ("lookup-busy", include_str!("../src/address.rs")),
+        ("unclear-request", include_str!("../src/filter.rs")),
+        ("bad-name", include_str!("../src/filter.rs")),
+    ] {
+        assert!(source.contains(&format!("\"{code}\"")), "{code}");
+        assert!(page.contains(&format!("`{code}`")), "{code}");
+    }
+    assert_eq!(rows, all);
 }
 
 #[test]

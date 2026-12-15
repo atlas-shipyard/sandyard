@@ -336,7 +336,7 @@ def main():
             command.add_argument("--all", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
-    home = Home(os.path.expanduser(args.home), args.sandyard)
+    home = Home(os.path.expanduser(args.home), args.sandyard and os.path.abspath(args.sandyard))
     home.check(new=args.command == "prepare")
     if args.command == "judge":
         # It writes a report into this folder.
@@ -349,6 +349,8 @@ def main():
         args.built = None
     if args.command not in ("prepare", "clean") and not os.path.isfile(home.path("tools/companion/agents.json")):
         stop("start with: run.py prepare")
+    if args.command in ("sign-in", "real-work", "start") and not os.access(home.sandyard, os.X_OK):
+        stop(f"there is no program {home.sandyard}. Name an installed Sandyard before each command: run.py --sandyard FILE {args.command}")
     with open(home.path("lock"), "w", encoding="ascii") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
