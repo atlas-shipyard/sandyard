@@ -55,6 +55,7 @@ fn spec(base: &Path) -> SupervisorStartSpec {
         resolve: false,
         resolve_command: String::new(),
         place: Default::default(),
+        live: false,
         socket_path: paths.run_socket_path(&run_id),
     }
 }

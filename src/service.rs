@@ -286,6 +286,7 @@ fn cleanup(paths: &SandyardPaths, id: &RunId) -> SandyardResult<Option<CleanedRu
         file.with_extension("writing"),
         file,
         root.join(format!("{id}.sock")),
+        root.join(format!("{id}.ctl")),
     ] {
         unlink(&p)?;
     }
@@ -1433,6 +1434,7 @@ finally:
                     resolve: false,
                     resolve_command: String::new(),
                     place: Default::default(),
+                    live: false,
                     socket_path: spec.socket_path.clone(),
                 };
                 write_start_spec(&start, &spec.supervisor_spec_path).unwrap();

@@ -212,6 +212,7 @@ fn prepare(
         resolve: request.resolve,
         resolve_command: request.resolve_command.clone(),
         place: printed::place(),
+        live: request.live,
     };
     Ok(Ready {
         start,
@@ -353,6 +354,7 @@ fn start_message(ready: &Ready) -> String {
         rules: &start.effective_rules.rules,
         variables: &ready.variables,
         mode: start.mode,
+        live: start.live,
     })
 }
 

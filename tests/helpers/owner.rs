@@ -64,7 +64,29 @@ impl Owner {
         let mut command = self.sandyard();
         command.args(["run", "--memory", "512M", "--max-processes", "128"]);
         command.args(["--cpus", "1.5", "--time-limit", "120s"]);
-        command.args(words).stdin(Stdio::null());
+        // Only scripts mentioning `git` get the export prologue: `sandyard run` echoes its
+        // `-- <command>` argument verbatim in `--resolve` refusal hints (checked for non-Git
+        // probes such as `owner.script("echo started")` in `tests/update.rs`).
+        if let Some(pos) = words.iter().position(|w| *w == "--")
+            && let [
+                shell @ ("/bin/sh" | "sh"),
+                flag @ ("-c" | "-ec" | "-euc"),
+                script,
+                rest @ ..,
+            ] = &words[pos + 1..]
+            && script.contains("git")
+        {
+            command.args(&words[..=pos]);
+            command.args([
+                *shell,
+                *flag,
+                &super::git::with_no_auto_maintenance_sh(script),
+            ]);
+            command.args(rest);
+        } else {
+            command.args(words);
+        }
+        command.stdin(Stdio::null());
         command
     }
 

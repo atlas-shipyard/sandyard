@@ -13,13 +13,14 @@ use sha2::{Digest, Sha256};
 use toml::{Spanned, Table, Value};
 
 use crate::cli::{parse_byte_size, parse_cpus, parse_duration_secs};
+use crate::escape::escape_untrusted;
 use crate::folders::{
     anchor, at, child, ensure_private_dir, error, only_ours, owned, pinned, private, refuse,
     trusted,
 };
 use crate::types::{
-    AllowedServer, EffectiveRules, PresetSpec, Refusal, RefusalKind, Rules, RunOverrides,
-    SandyardPaths, SandyardResult, YardId,
+    AllowedServer, DEFAULT_LOG_NAME_MAX_CHARS, EffectiveRules, PresetSpec, Refusal, RefusalKind,
+    Rules, RunOverrides, SandyardPaths, SandyardResult, YardId, YardLayout,
 };
 
 /// Smallest allowed per-yard memory limit (256 MiB).
@@ -128,8 +129,44 @@ pub fn allow_server(rules_file: &Path, target: &str) -> SandyardResult<AllowedSe
     let server = validate_server_target(target)?;
     let dir = open_dir(rules_file, false, true).map_err(at(rules_file))?;
     let dir = dir.ok_or_else(|| internal("The folder of the rules is missing."))?;
-    write_allowed(&dir, rules_file, &server, None, || Ok(()))?;
+    write_allowed(&dir, rules_file, &server, None, None, || Ok(()))?;
     Ok(server)
+}
+
+/// Atomically removes a validated server entry from the global `config_file` if it is present.
+/// A missing `config_file` changes nothing and returns `(server, false)`.
+pub fn deny_global_server(
+    config_file: &Path,
+    target: &str,
+) -> SandyardResult<(AllowedServer, bool)> {
+    let server = validate_server_target(target)?;
+    let Some(dir) = open_dir(config_file, false, false).map_err(at(config_file))? else {
+        return Ok((server, false));
+    };
+    let changed = write_denied(&dir, config_file, &server, None, None, || Ok(()))?;
+    Ok((server, changed))
+}
+
+/// Loads `allowed_servers` from the global `config.toml` (empty when absent).
+pub(crate) fn load_global_allowed_servers(
+    paths: &SandyardPaths,
+) -> SandyardResult<Vec<AllowedServer>> {
+    let mut global_rules = Rules::default();
+    load_file(&mut global_rules, &paths.config_file, false)?;
+    Ok(global_rules.allowed_servers)
+}
+
+/// Atomically removes `server` from a yard's `rules.toml` inside the opened yard folder `dir`,
+/// creating a narrower per-yard `allowed_servers` list when `inherited` contains `server`.
+/// Returns whether `file` was created or modified.
+pub(crate) fn write_denied_yard(
+    yard: &YardId,
+    dir: &File,
+    file: &Path,
+    server: &AllowedServer,
+    inherited: &[AllowedServer],
+) -> SandyardResult<bool> {
+    write_denied(dir, file, server, Some(inherited), Some(yard), || Ok(()))
 }
 
 /// Implements the `sandyard allow` CLI command.
@@ -140,21 +177,42 @@ pub fn run_allow_command(
     yard: Option<&YardId>,
     global: bool,
 ) -> SandyardResult<AllowedServer> {
+    write_allowed_server(paths, target, project, yard, global).map(|(server, _)| server)
+}
+
+/// Writes `target` into the rules of one yard of the project, or into `config.toml` with
+/// `global`, and returns the yard whose rules it has written (none with `global`). The file is
+/// written before any running yard hears of it, so a yard that starts in between reads it.
+pub(crate) fn write_allowed_server(
+    paths: &SandyardPaths,
+    target: &str,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    global: bool,
+) -> SandyardResult<(AllowedServer, Option<YardLayout>)> {
     if global {
         if yard.is_some() || project.is_some() {
             bad!("--global cannot be combined with --yard or --project.");
         }
-        return allow_server(&paths.config_file, target);
+        return allow_server(&paths.config_file, target).map(|server| (server, None));
     }
     let server = validate_server_target(target)?;
     let project = crate::yards::identify_project(project.unwrap_or(Path::new(".")))?;
     let mut global_rules = Rules::default();
     load_file(&mut global_rules, &paths.config_file, false)?;
     let inherited = Some(&global_rules.allowed_servers[..]);
-    crate::yards::edit_existing_yard(paths, &project, yard, |dir, layout| {
-        write_allowed(dir, &layout.yard_rules_file, &server, inherited, || Ok(()))
+    let layout = crate::yards::edit_existing_yard(paths, &project, yard, |dir, layout| {
+        write_allowed(
+            dir,
+            &layout.yard_rules_file,
+            &server,
+            inherited,
+            Some(&layout.yard_id),
+            || Ok(()),
+        )?;
+        Ok(layout.clone())
     })?;
-    Ok(server)
+    Ok((server, Some(layout)))
 }
 
 /// Computes the lowercase hex SHA-256 checksum over the effective rules.
@@ -181,10 +239,10 @@ struct RawDoc {
     shared: Option<Table>,
 }
 
-/// Where a file has its server list: the list with its brackets, and the last entry.
+/// Where a file has its server list: the list with its brackets, and every entry with its span.
 struct ListPlace {
     list: Range<usize>,
-    last: Option<Range<usize>>,
+    entries: Vec<(Range<usize>, AllowedServer)>,
 }
 
 /// Puts the settings of one file over `rules` and checks the result.
@@ -201,14 +259,19 @@ fn apply_toml(rules: &mut Rules, text: &str, is_yard: bool) -> SandyardResult<Op
     }
     let mut place = None;
     if let Some(list) = raw.allowed_servers {
+        let list_span = list.span();
+        let mut entries = Vec::with_capacity(list.get_ref().len());
+        let mut parsed = Vec::with_capacity(list.get_ref().len());
+        for entry in list.get_ref() {
+            let server = validate_server_target(entry.get_ref())?;
+            entries.push((entry.span(), server.clone()));
+            parsed.push(server);
+        }
         place = Some(ListPlace {
-            list: list.span(),
-            last: list.get_ref().last().map(Spanned::span),
+            list: list_span,
+            entries,
         });
-        let entries = list.get_ref().iter();
-        rules.allowed_servers = entries
-            .map(|entry| validate_server_target(entry.get_ref()))
-            .collect::<Result<_, _>>()?;
+        rules.allowed_servers = parsed;
     }
     for entry in raw.own_addresses.into_iter().flatten() {
         let Ok(ip) = entry.parse::<IpAddr>() else {
@@ -405,7 +468,8 @@ fn add_server(
     let new = quote(server);
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = text.to_owned();
-    if let Some(ListPlace { list, last }) = place {
+    if let Some(ListPlace { list, entries }) = place {
+        let last = entries.last().map(|(span, _)| span.clone());
         let close = list.end - 1;
         let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
         let line = line_start(close);
@@ -443,6 +507,135 @@ fn add_server(
     Ok((out, is_new_list))
 }
 
+/// Finds the byte offset of the first comma outside `#` comments within `text[range]`.
+fn find_comma_outside_comments(text: &str, range: Range<usize>) -> Option<usize> {
+    let slice = &text[range.clone()];
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b',' => return Some(range.start + i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Removes `server` from the rules in `text`, preserving comments and every other setting.
+/// Returns `(new_text, changed, is_new_list)`.
+fn remove_server(
+    text: &str,
+    server: &AllowedServer,
+    inherited: Option<&[AllowedServer]>,
+) -> SandyardResult<(String, bool, bool)> {
+    let is_yard = inherited.is_some();
+    let mut old = Rules::default();
+    let place = apply_toml(&mut old, text, is_yard)?;
+    let quote = |s: &AllowedServer| format!("\"{}\"", s.to_string().trim_end_matches(":443"));
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+
+    if place.is_none() {
+        let Some(inherited) = inherited else {
+            return Ok((text.to_owned(), false, false));
+        };
+        if !inherited.contains(server) {
+            return Ok((text.to_owned(), false, false));
+        }
+        old.allowed_servers = inherited.iter().filter(|&s| s != server).cloned().collect();
+        canonicalize(&mut old);
+        let mut out = text.to_owned();
+        let top = if text.starts_with('\u{feff}') { 3 } else { 0 };
+        let all: Vec<_> = old.allowed_servers.iter().map(quote).collect();
+        let line = format!("allowed_servers = [{}]{newline}", all.join(", "));
+        out.insert_str(top, &line);
+        check_edit(text, &out, &old.allowed_servers, is_yard)?;
+        return Ok((out, true, true));
+    }
+
+    if !old.allowed_servers.contains(server) {
+        return Ok((text.to_owned(), false, false));
+    }
+    old.allowed_servers.retain(|s| s != server);
+    canonicalize(&mut old);
+
+    let mut out = text.to_owned();
+    loop {
+        let mut current = Rules::default();
+        let Some(ListPlace { list, entries }) = apply_toml(&mut current, &out, is_yard)? else {
+            break;
+        };
+        let Some(idx) = entries.iter().position(|(_, s)| s == server) else {
+            break;
+        };
+        let (s, e) = (entries[idx].0.start, entries[idx].0.end);
+        let is_hspace = |b: u8| b == b' ' || b == b'\t';
+        let line_start = out[..s].rfind('\n').map_or(0, |i| i + 1);
+        let line_nl = out[e..].find('\n').map(|off| e + off);
+        let only_indent_before =
+            line_start > list.start && out[line_start..s].bytes().all(is_hspace);
+        let dedicated_line = only_indent_before
+            && line_nl.is_some_and(|nl| {
+                if nl >= list.end - 1 {
+                    return false;
+                }
+                let tail = out[e..nl].strip_suffix('\r').unwrap_or(&out[e..nl]);
+                let tail = tail.trim_start_matches([' ', '\t']);
+                let tail = tail.strip_prefix(',').unwrap_or(tail);
+                let tail = tail.trim_start_matches([' ', '\t']);
+                tail.is_empty() || tail.starts_with('#')
+            });
+
+        if dedicated_line {
+            let nl = line_nl.expect("checked Some");
+            out.replace_range(line_start..=nl, "");
+            continue;
+        }
+
+        let after_bound = entries
+            .get(idx + 1)
+            .map_or(list.end - 1, |(span, _)| span.start);
+        if let Some(comma) = find_comma_outside_comments(&out, e..after_bound) {
+            let mut end_remove = comma + 1;
+            while end_remove < after_bound && is_hspace(out.as_bytes()[end_remove]) {
+                end_remove += 1;
+            }
+            if !out[e..comma].contains('#') {
+                out.replace_range(s..end_remove, "");
+            } else {
+                out.replace_range(comma..end_remove, "");
+                out.replace_range(s..e, "");
+            }
+        } else if idx > 0 {
+            let prev_end = entries[idx - 1].0.end;
+            if let Some(comma) = find_comma_outside_comments(&out, prev_end..s)
+                && !out[comma..s].contains('#')
+            {
+                out.replace_range(comma..e, "");
+            } else {
+                let mut start_remove = s;
+                while start_remove > prev_end && is_hspace(out.as_bytes()[start_remove - 1]) {
+                    start_remove -= 1;
+                }
+                out.replace_range(start_remove..e, "");
+            }
+        } else if out[list.start + 1..s].bytes().all(is_hspace)
+            && out[e..list.end - 1].bytes().all(is_hspace)
+        {
+            out.replace_range((list.start + 1)..(list.end - 1), "");
+        } else {
+            out.replace_range(s..e, "");
+        }
+    }
+
+    check_edit(text, &out, &old.allowed_servers, is_yard)?;
+    Ok((out, true, false))
+}
+
 /// The new text must have exactly `servers`, and every other setting as it stood before.
 /// The documents are compared and not the rules, because in a yard a missing setting and one
 /// with the built-in value are two different things.
@@ -461,10 +654,20 @@ fn check_edit(
     };
     if rules.allowed_servers != servers || others(old)? != others(new)? {
         return Err(internal(
-            "The server could not be added. The rules file is unchanged.",
+            "The server list could not be updated. The rules file is unchanged.",
         ));
     }
     Ok(())
+}
+
+fn yard_note_subject(yard: Option<&YardId>) -> String {
+    match yard {
+        Some(id) => format!(
+            "yard {}",
+            escape_untrusted(id.as_str().as_bytes(), DEFAULT_LOG_NAME_MAX_CHARS)
+        ),
+        None => "this yard".to_owned(),
+    }
 }
 
 /// Replaces `file`, which lies in the opened folder `dir`, with a version that also allows `server`. `after_half` runs when half of
@@ -474,6 +677,7 @@ fn write_allowed(
     file: &Path,
     server: &AllowedServer,
     inherited: Option<&[AllowedServer]>,
+    yard: Option<&YardId>,
     after_half: impl FnOnce() -> std::io::Result<()>,
 ) -> SandyardResult<()> {
     let is_yard = inherited.is_some();
@@ -521,9 +725,78 @@ fn write_allowed(
         eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
     }
     if is_yard && is_new_list {
-        eprintln!("sandyard: note: this yard now has its own allowed_servers list.");
+        eprintln!(
+            "sandyard: note: {} now has its own allowed_servers list, so a later `sandyard allow --global` will not add servers to it.",
+            yard_note_subject(yard)
+        );
     }
     Ok(())
+}
+
+/// Replaces `file`, which lies in the opened folder `dir`, with a version that denies `server`.
+/// When neither `file` nor `inherited` lists `server`, `file` is left untouched after validation.
+/// Returns whether `file` was created or modified.
+fn write_denied(
+    dir: &File,
+    file: &Path,
+    server: &AllowedServer,
+    inherited: Option<&[AllowedServer]>,
+    yard: Option<&YardId>,
+    after_half: impl FnOnce() -> std::io::Result<()>,
+) -> SandyardResult<bool> {
+    let is_yard = inherited.is_some();
+    let dir = File::open(pinned(dir)).map_err(error)?;
+    dir.lock().map_err(error)?;
+
+    let name = file.file_name().unwrap_or_default();
+    let mut temp_name = OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(".tmp");
+    let temp = pinned(&dir).join(temp_name);
+    if let Err(e) = fs::remove_file(&temp)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(at(file)(error(e)));
+    }
+    let old = read_rules(&dir, file, is_yard).map_err(at(file))?;
+    if !is_yard && old.is_none() {
+        return Ok(false);
+    }
+    let (new, changed, is_new_list) = remove_server(&old.unwrap_or_default(), server, inherited)
+        .map_err(|e| e.with_hint(format!("Correct {file:?}.")))?;
+    if !changed {
+        return Ok(false);
+    }
+
+    let replace = || {
+        let mut options = OpenOptions::new();
+        let mut f = options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        f.set_permissions(Permissions::from_mode(0o600))?;
+        let (first, second) = new.as_bytes().split_at(new.len() / 2);
+        f.write_all(first)?;
+        after_half()?;
+        f.write_all(second)?;
+        f.sync_all()?;
+        fs::rename(&temp, pinned(&dir).join(name))
+    };
+    if let Err(e) = replace() {
+        let _ = fs::remove_file(&temp);
+        return Err(internal(format!("{file:?} is unchanged: {e}")));
+    }
+    if let Err(e) = dir.sync_all() {
+        eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
+    }
+    if is_yard && is_new_list {
+        eprintln!(
+            "sandyard: note: {} now has its own allowed_servers list, so a later `sandyard allow --global` will not add servers to it.",
+            yard_note_subject(yard)
+        );
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -544,7 +817,7 @@ mod unit_tests {
         let target = std::env::var(HELPER_ENV_TARGET).expect("target env var");
         let server = validate_server_target(&target).expect("valid target");
         let dir = File::open(Path::new(&rules_path).parent().unwrap()).unwrap();
-        let _ = write_allowed(&dir, Path::new(&rules_path), &server, None, || {
+        let _ = write_allowed(&dir, Path::new(&rules_path), &server, None, None, || {
             println!("MIDWRITE_READY");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
@@ -591,7 +864,7 @@ mod unit_tests {
         let temp_file = tmp.path().join(".rules.toml.tmp");
         let server = validate_server_target("aborted.example.com").unwrap();
         let dir = File::open(tmp.path()).unwrap();
-        let err = write_allowed(&dir, &rules_path, &server, None, || {
+        let err = write_allowed(&dir, &rules_path, &server, None, None, || {
             assert!(!fs::read(&temp_file).expect("read partial").is_empty());
             Err(std::io::Error::other("simulated abort"))
         })
@@ -673,6 +946,82 @@ mod unit_tests {
                     port: 443,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn remove_server_preserves_comments_other_settings_and_narrows_inherited_lists() {
+        let a = validate_server_target("a.example").unwrap();
+        let b = validate_server_target("b.example").unwrap();
+        let c = validate_server_target("c.example:8443").unwrap();
+
+        // Inline single, first, middle, last, and duplicate spellings.
+        let (out, changed, new_list) =
+            remove_server("allowed_servers = [\"a.example\"]\n", &a, None).unwrap();
+        assert_eq!(
+            (out.as_str(), changed, new_list),
+            ("allowed_servers = []\n", true, false)
+        );
+
+        let (out, changed, _) = remove_server(
+            "allowed_servers = [\"A.EXAMPLE.\", \"b.example\", \"a.example:443\"]\n",
+            &a,
+            None,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(out, "allowed_servers = [\"b.example\"]\n");
+
+        let (out, changed, _) = remove_server(
+            "allowed_servers = [\"a.example\", \"b.example\", \"c.example:8443\"]\n",
+            &b,
+            None,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            out,
+            "allowed_servers = [\"a.example\", \"c.example:8443\"]\n"
+        );
+
+        // Multi-line with comments and other tables preserved byte-for-byte.
+        let doc = "\
+# Global comment
+allowed_servers = [
+  # Keep comment
+  \"a.example\", # note a
+  \"b.example\", # note b
+  \"c.example:8443\" # no trailing comma
+]
+tool_dirs = [\"/opt/tools\"]
+
+[limits]
+memory = \"3GB\"
+";
+        let (without_c, changed, _) = remove_server(doc, &c, None).unwrap();
+        assert!(changed);
+        assert!(without_c.contains("# Global comment"));
+        assert!(without_c.contains("# Keep comment"));
+        assert!(without_c.contains("# note b"));
+        assert!(!without_c.contains("c.example"));
+        assert!(without_c.contains("memory = \"3GB\""));
+
+        // Yard without its own list narrows from inherited global servers when needed.
+        let yard_only_limits = "[limits]\nmemory = \"512MB\"\n";
+        let inherited = [a.clone(), b.clone()];
+        let (unchanged, changed, new_list) =
+            remove_server(yard_only_limits, &c, Some(&inherited)).unwrap();
+        assert_eq!(
+            (unchanged.as_str(), changed, new_list),
+            (yard_only_limits, false, false)
+        );
+
+        let (narrowed, changed, new_list) =
+            remove_server(yard_only_limits, &a, Some(&inherited)).unwrap();
+        assert!(changed && new_list);
+        assert_eq!(
+            narrowed,
+            "allowed_servers = [\"b.example\"]\n[limits]\nmemory = \"512MB\"\n"
         );
     }
 }

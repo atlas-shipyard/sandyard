@@ -238,10 +238,7 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     );
 
     // Positive control: running Git in the copy DOES trigger the trap.
-    let _ = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(&copy_dir)
+    let _ = helpers::git::git_command(&copy_dir)
         .args(["status", "--porcelain"])
         .output()
         .unwrap();

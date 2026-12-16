@@ -66,9 +66,14 @@ pub struct LogWriter {
 /// The numbers of one line, and where they stand in the file.
 #[derive(Debug)]
 struct Line {
+    host: String,
+    port: u16,
     time_ms: u64,
     at: u64,
     numbers: Numbers,
+    /// Set when `allow` or `deny` changes this server so later decisions start a new line below
+    /// that change while an already-open connection's end (`count == 0`) still adds its bytes.
+    after_change: bool,
 }
 
 /// Bytes sent, bytes received, and the count.
@@ -127,6 +132,15 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
         count,
     } = &event
     else {
+        if let LogEvent::ServerAllowed { host, port, .. }
+        | LogEvent::ServerDenied { host, port, .. } = &event
+        {
+            for line in writer.lines.values_mut() {
+                if line.host == *host && line.port == *port {
+                    line.after_change = true;
+                }
+            }
+        }
         return writer.append(&event).map(drop);
     };
     // Who decided, why, and to which address belongs to a decision. The end of an allowed
@@ -139,7 +153,7 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
     let key = format!("{source:?} {decision:?} {port} {address:?} {rule:?} {host}");
     let (time_ms, numbers) = (time.unix_ms(), [*bytes_sent, *bytes_received, *count]);
     if let Some(line) = writer.lines.get_mut(&key)
-        && (*count == 0 || time_ms.abs_diff(line.time_ms) < WINDOW_MS)
+        && (*count == 0 || (!line.after_change && time_ms.abs_diff(line.time_ms) < WINDOW_MS))
     {
         for (sum, more) in line.numbers.iter_mut().zip(numbers) {
             *sum = sum.saturating_add(more);
@@ -148,11 +162,15 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
         let written = writer.file.write_all_at(text.as_bytes(), line.at);
         return written.map_err(failed("write the log"));
     }
+    let (line_host, line_port) = (host.clone(), *port);
     let at = writer.append(&event)?;
     let line = Line {
+        host: line_host,
+        port: line_port,
         time_ms,
         at,
         numbers,
+        after_change: false,
     };
     writer.lines.insert(key, line);
     Ok(())
@@ -561,13 +579,35 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
 
 /// The log in words. Every text in it is escaped already.
 pub fn show(log: &RunLog) -> String {
-    let servers = log.events.iter().find_map(|event| match event {
-        LogEvent::Start {
-            allowed_servers, ..
-        } => Some(&allowed_servers[..]),
-        _ => None,
-    });
-    let mut out: String = log.events.iter().map(|e| words(e, servers)).collect();
+    let mut servers: Option<Vec<AllowedServer>> = None;
+    let mut out = String::new();
+    for event in &log.events {
+        match event {
+            LogEvent::Start {
+                allowed_servers, ..
+            } => {
+                servers = Some(allowed_servers.clone());
+            }
+            LogEvent::ServerAllowed { host, port, .. } => {
+                if let Some(list) = &mut servers {
+                    let added = AllowedServer {
+                        host: host.clone(),
+                        port: *port,
+                    };
+                    if !list.contains(&added) {
+                        list.push(added);
+                    }
+                }
+            }
+            LogEvent::ServerDenied { host, port, .. } => {
+                if let Some(list) = &mut servers {
+                    list.retain(|s| !(s.host == *host && s.port == *port));
+                }
+            }
+            _ => (),
+        }
+        out += &words(event, servers.as_deref());
+    }
     if !matches!(log.events.last(), Some(LogEvent::End { .. })) {
         out += "This log has no last line. The run goes on, or it was killed.\n";
     }
@@ -652,7 +692,14 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             host,
             port,
             cut,
-        } => format!("{time}  deny   {host}, port {port}. {cut} open connections ended.\n"),
+        } => {
+            let noun = if *cut == 1 {
+                "connection"
+            } else {
+                "connections"
+            };
+            format!("{time}  deny   {host}, port {port}. {cut} open {noun} ended.\n")
+        }
         LogEvent::KeyUsed {
             time,
             decision,
@@ -766,5 +813,148 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             format!("{time}  end    {reason}{code}\n  record of nono: {record}{detail}\n")
         }
         LogEvent::FileBlock { .. } => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::YardLimits;
+
+    #[test]
+    fn server_denied_splits_dedup_window_keeps_cut_bytes_and_updates_shown_hints() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run_id = RunId::new("run-deny-log").unwrap();
+        let mut writer = open_run_log(&paths, &run_id).unwrap();
+
+        let shop = AllowedServer {
+            host: "shop.example".to_owned(),
+            port: 443,
+        };
+        record_event(
+            &mut writer,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                run_id: run_id.clone(),
+                yard: YardId::new("yard-1").unwrap(),
+                preset: None,
+                version: "0.2.0".to_owned(),
+                allowed_servers: vec![shop],
+                limits: YardLimits::default(),
+                rules_checksum: "0".repeat(64),
+            },
+        )
+        .unwrap();
+
+        // Pre-deny connection decision + later blocked decision before deny.
+        record_event(
+            &mut writer,
+            LogEvent::Connection {
+                time: Timestamp::from_unix_ms(1_100),
+                source: EventSource::Filter,
+                host: "shop.example".to_owned(),
+                port: 443,
+                decision: ConnectionDecision::Allowed,
+                rule: "on-list".to_owned(),
+                address: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                count: 1,
+            },
+        )
+        .unwrap();
+
+        record_event(
+            &mut writer,
+            LogEvent::ServerDenied {
+                time: Timestamp::from_unix_ms(1_500),
+                host: "shop.example".to_owned(),
+                port: 443,
+                cut: 1,
+            },
+        )
+        .unwrap();
+
+        // End of the cut connection (`count == 0`) still updates the pre-deny Allowed line.
+        record_event(
+            &mut writer,
+            LogEvent::Connection {
+                time: Timestamp::from_unix_ms(1_510),
+                source: EventSource::Filter,
+                host: "shop.example".to_owned(),
+                port: 443,
+                decision: ConnectionDecision::Allowed,
+                rule: "denied".to_owned(),
+                address: None,
+                bytes_sent: 120,
+                bytes_received: 4096,
+                count: 0,
+            },
+        )
+        .unwrap();
+
+        // New blocked connection after deny stands after ServerDenied, and nono's echo gets the
+        // `sandyard allow` hint because `show()` knows `shop.example` was removed from the list.
+        for source in [EventSource::Filter, EventSource::Nono] {
+            record_event(
+                &mut writer,
+                LogEvent::Connection {
+                    time: Timestamp::from_unix_ms(1_600),
+                    source,
+                    host: "shop.example".to_owned(),
+                    port: 443,
+                    decision: ConnectionDecision::Blocked,
+                    rule: if source == EventSource::Nono {
+                        "nono".to_owned()
+                    } else {
+                        "not-on-list".to_owned()
+                    },
+                    address: None,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    count: 1,
+                },
+            )
+            .unwrap();
+        }
+
+        let log = read_run_log(&paths.run_log_path(&run_id)).unwrap();
+        assert!(log.problems.is_empty(), "{:?}", log.problems);
+        assert_eq!(log.events.len(), 5);
+        assert!(matches!(
+            &log.events[1],
+            LogEvent::Connection {
+                decision: ConnectionDecision::Allowed,
+                bytes_sent: 120,
+                bytes_received: 4096,
+                count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &log.events[2],
+            LogEvent::ServerDenied {
+                host,
+                port: 443,
+                cut: 1,
+                ..
+            } if host == "shop.example"
+        ));
+
+        let shown = show(&log);
+        assert!(
+            shown.contains("  deny   shop.example, port 443. 1 open connection ended.\n"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("On the list, but refused."),
+            "post-deny nono block must know the server is off the list:\n{shown}"
+        );
+        assert!(
+            shown.contains("To allow it from the next start: sandyard allow shop.example"),
+            "{shown}"
+        );
     }
 }

@@ -10,7 +10,6 @@ use std::{
         unix::{fs::symlink, net::UnixStream},
     },
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -49,10 +48,7 @@ pub struct Yard {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(dir)
+    let out = crate::helpers::git::git_command(dir)
         .args(args)
         .output()
         .unwrap();
@@ -132,7 +128,8 @@ impl Yard {
 
     /// Runs a shell script in the yard that must succeed.
     pub fn sh(&self, script: &str) -> String {
-        text(self.start(&["/bin/sh", "-euc", script]))
+        let full = crate::helpers::git::with_no_auto_maintenance_sh(script);
+        text(self.start(&["/bin/sh", "-euc", &full]))
     }
 }
 

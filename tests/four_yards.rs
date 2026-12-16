@@ -1776,7 +1776,7 @@ fn neighbour_continues_when_one_yard_runs_out_of_memory() {
     let mut neighbours = Vec::new();
     for i in 0..3 {
         let label = names_4[i];
-        let script = format!(
+        let script = helpers::git::with_no_auto_maintenance_sh(&format!(
             "set -eu\n\
              echo 'before-oom-{label}' > stage1.txt\n\
              echo 'neighbour-ready {label}'\n\
@@ -1787,7 +1787,7 @@ fn neighbour_continues_when_one_yard_runs_out_of_memory() {
              git add stage1.txt stage2.txt\n\
              git commit -qm 'Work {label}'\n\
              echo 'neighbour-done {label}'\n"
-        );
+        ));
         let mut cmd = owner.sandyard();
         cmd.args([
             "run",
@@ -1997,7 +1997,7 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 
 const root = process.env.INIT_CWD || process.cwd();
-const hookScript = '#!/bin/sh\necho hooked > "$(git rev-parse --show-toplevel)/.hook-ran-marker"\n';
+const hookScript = '#!/bin/sh\necho hooked > "$(git -c maintenance.auto=false -c gc.auto=0 rev-parse --show-toplevel)/.hook-ran-marker"\n';
 
 // Create an in-repo hook folder (writable inside the copy).
 const githooksDir = path.join(root, ".githooks");
@@ -2021,7 +2021,7 @@ try {
 }
 
 // 2. Try setting `core.hooksPath` via `git config`.
-const cfg = spawnSync("/usr/bin/git", ["config", "core.hooksPath", ".githooks"], {
+const cfg = spawnSync("/usr/bin/git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "config", "core.hooksPath", ".githooks"], {
   cwd: root,
   encoding: "utf8",
 });
@@ -2049,13 +2049,8 @@ fn find_npm() -> Option<PathBuf> {
 }
 
 fn plain_owner_git(dir: &Path, home: &Path, args: &[&str]) -> (Option<i32>, String, String) {
-    let mut cmd = Command::new("/usr/bin/git");
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(dir)
-        .args(args);
+    let mut cmd = helpers::git::git_command(dir);
+    cmd.env("HOME", home).args(args);
     end(&mut cmd)
 }
 

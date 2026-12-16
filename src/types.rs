@@ -1159,6 +1159,10 @@ pub struct SupervisorStartSpec {
     /// For the other commands that a message of the supervisor names.
     #[serde(default)]
     pub place: crate::printed::Place,
+    /// `--live`: nono's list of names is open, Sandyard's filter decides alone, and `allow` opens
+    /// a name while the yard runs. Each start says it again; nothing keeps it for the next one.
+    #[serde(default)]
+    pub live: bool,
 }
 
 /// Control messages sent from the supervisor back to the launcher (framed by `src/terminal.rs`).

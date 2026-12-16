@@ -82,11 +82,9 @@ pub fn skipped(reason: &str) {
     writeln!(std::io::stdout(), "SKIPPED {test}: {reason}").unwrap();
 }
 
-/// Git without any settings of the owner of this computer.
+/// Git without any settings of the owner of this computer, and without background maintenance.
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let mut git = Command::new("/usr/bin/git");
-    git.env_clear().env("GIT_CONFIG_NOSYSTEM", "1");
-    let out = git.current_dir(dir).args(args).output().unwrap();
+    let out = super::git::git_command(dir).args(args).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "git {args:?}: {err}");
     String::from_utf8(out.stdout).unwrap()
@@ -295,6 +293,7 @@ fn launch(plan: &Plan) -> SandyardResult<RunOutcome> {
         resolve: plan.resolve,
         resolve_command: String::new(),
         place: Default::default(),
+        live: false,
         socket_path: paths.run_socket_path(&run_id),
         paths,
     };
@@ -450,7 +449,12 @@ impl Lab {
         Plan {
             run: format!("test-{}-{number}", std::process::id()),
             yard: None,
-            command: ["/bin/sh", "-c", script].map(str::to_owned).into(),
+            command: [
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                super::git::with_no_auto_maintenance_sh(script),
+            ]
+            .into(),
             servers: Vec::new(),
             tools: Vec::new(),
             preset: None,

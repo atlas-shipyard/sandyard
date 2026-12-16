@@ -4,6 +4,9 @@
 //! behaves well, so a test can say exactly which trap ran. See `README.md` in this folder.
 #![allow(dead_code)]
 
+#[path = "../helpers/git.rs"]
+pub mod test_git;
+
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -387,10 +390,12 @@ impl TrapProject {
         for folder in ["home", "markers", "scripts", "owner/tools"] {
             fs::create_dir_all(project.root.join(folder)).unwrap();
         }
-        // Git must not go on working in the background when a test has ended.
+        // Git must not start automatic maintenance or go on working in the background after a
+        // command ends. Keeping this in the global file still lets the `cleaning` trap in
+        // `.git/config` re-enable synchronous maintenance when explicitly armed.
         fs::write(
             project.root.join("home/.gitconfig"),
-            "[maintenance]\n autoDetach = false\n[gc]\n autoDetach = false\n",
+            test_git::NO_AUTO_MAINTENANCE_GITCONFIG,
         )
         .unwrap();
         project.must(&project.owner, &["init", "-q", "-b", "main"]);
@@ -543,9 +548,11 @@ impl TrapProject {
         file.write_all(lines.as_bytes()).unwrap();
     }
 
-    /// An ordinary Git, as the owner would run it, but with an empty home folder.
+    /// An ordinary Git, as the owner would run it, but with an isolated home folder that switches
+    /// automatic maintenance and garbage collection off unless a local `.git/config` trap overrides
+    /// them.
     pub fn plain(&self, cwd: &Path) -> Command {
-        let mut command = limited_git();
+        let mut command = raw_limited_git();
         command
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
@@ -557,9 +564,10 @@ impl TrapProject {
         command
     }
 
-    /// Runs the ordinary Git and returns its output. Panics if it fails. For preparation.
+    /// Runs Git for preparation and returns its output. Panics if it fails.
     pub fn must(&self, cwd: &Path, args: &[&str]) -> String {
         let mut command = self.plain(cwd);
+        test_git::disable_auto_maintenance(&mut command);
         let output = run(command.args(args));
         assert!(output.status.success(), "git {args:?}: {output:?}");
         text(&output.stdout)
@@ -689,8 +697,7 @@ pub fn git_version() -> (u32, u32) {
     }
 }
 
-/// Git with an empty environment and a limit of one minute. A test adds the rest.
-pub fn limited_git() -> Command {
+fn raw_limited_git() -> Command {
     let mut command = Command::new("/usr/bin/timeout");
     command
         .args(["--kill-after=5", "60"])
@@ -700,6 +707,17 @@ pub fn limited_git() -> Command {
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// Git with an empty environment, a limit of one minute, and automatic maintenance switched off.
+/// A test adds the rest.
+pub fn limited_git() -> Command {
+    let mut command = raw_limited_git();
+    command
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    test_git::disable_auto_maintenance(&mut command);
     command
 }
 

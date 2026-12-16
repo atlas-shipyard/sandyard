@@ -297,10 +297,7 @@ fn first_clone_is_removed_on_low_disk() {
     fs::write(project.join("large"), blob).unwrap();
     git(&project, &["add", "large"]);
     let oid = git(&project, &["rev-parse", ":large"]);
-    let mut index = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(&project)
+    let mut index = helpers::git::git_command(&project)
         .args(["update-index", "--index-info"])
         .stdin(std::process::Stdio::piped())
         .spawn()

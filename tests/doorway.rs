@@ -1553,16 +1553,17 @@ fn ordinary_work_goes_on() {
     if !can_start() {
         return;
     }
-    let script = "
-export HOME=/home/yard NODE_NO_WARNINGS=1
+    let script = helpers::git::with_no_auto_maintenance_sh(
+        "export HOME=/home/yard NODE_NO_WARNINGS=1
 echo two > file; git add file; git commit -qm second; git log --format=%s
 python3 -I -c 'import ssl, sqlite3, subprocess; subprocess.run([\"echo\", \"python\"])'
 node -e 'console.log(require(\"child_process\").execSync(\"echo node\").toString().trim())'
 echo 'int puts(const char *); int main(void) { puts(\"built\"); return 0; }' > tool.c
 printf 'tool: tool.c\n\tcc -o tool tool.c\n' > Makefile
-make -s; ./tool";
+make -s; ./tool",
+    );
     let yard = Yard::new();
-    let (mut wall, _filter) = start(&yard, &[], &["/bin/sh", "-euc", script]);
+    let (mut wall, _filter) = start(&yard, &[], &["/bin/sh", "-euc", &script]);
     assert_eq!(wall.done(), "second\nfirst\npython\nnode\nbuilt\n");
 }
 

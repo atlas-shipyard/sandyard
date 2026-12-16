@@ -42,7 +42,7 @@ FAKE_ARCHIVE_SH = textwrap.dedent(
     cp bin/sandyard bin/sandyard-wall "$stage/"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=$(git log -1 --format=%ct)
+    time=$(git -c maintenance.auto=false -c gc.auto=0 log -1 --format=%ct)
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -66,7 +66,7 @@ NON_REPRODUCIBLE_ARCHIVE_SH = textwrap.dedent(
     printf '# built-in=%s\\n' "$PWD" >>"$stage/sandyard"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=$(git log -1 --format=%ct)
+    time=$(git -c maintenance.auto=false -c gc.auto=0 log -1 --format=%ct)
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -93,7 +93,14 @@ def git(cwd: Path, *args: str) -> None:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
-    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
 
 
 def make_fixture_repo(base: Path, *, archive_sh: str = FAKE_ARCHIVE_SH) -> Path:
@@ -841,6 +848,14 @@ class ReleaseScriptTests(unittest.TestCase):
         changelog_lines = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(changelog_lines), 25)
         self.assertTrue(any("0.1.0 (not released)" in line for line in changelog_lines))
+
+    def test_git_env_disables_auto_maintenance_and_auto_gc(self) -> None:
+        env = release.git_env()
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "maintenance.auto")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "false")
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "gc.auto")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], "0")
 
 
 if __name__ == "__main__":

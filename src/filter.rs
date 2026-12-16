@@ -17,22 +17,27 @@
 //! **Memory.** One connection needs two buffers of [`BUFFER`] bytes, at most [`MAX_HELD`]
 //! bytes that are held back, and what the kernel queues. All of it counts as the yard's.
 
-use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, sink};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream, unix::pipe};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -40,10 +45,12 @@ use crate::address::{
     LOOKUP_LIMIT, check_looked_up, host_own_addresses, lookup_host_blocking, recheck_before_connect,
 };
 use crate::doorway::{accept_doorway, receive_and_verify_doorway};
-use crate::rules::{is_listed, validate_server_target};
+use crate::presets::get_preset;
+use crate::rules::{load_effective_rules, validate_server_target};
 use crate::types::{
-    ConnectionDecision, EventSource, FilterRoleArgs, FilterSpec, FirstBytesVerdict, LogEvent,
-    Refusal, RefusalKind, SandyardResult, Timestamp,
+    AllowedServer, ConnectionDecision, EventSource, FilterRoleArgs, FilterSpec, FirstBytesVerdict,
+    LogEvent, PresetKind, PresetSpec, Refusal, RefusalKind, RunOverrides, SandyardPaths,
+    SandyardResult, Timestamp,
 };
 
 /// Connections at the same moment. The next one gets 503 at once.
@@ -72,11 +79,75 @@ const EVENT_QUEUE: usize = 1024;
 const FLUSH_TIME: Duration = Duration::from_secs(1);
 const STOP_TIME: Duration = Duration::from_secs(3);
 const READY_TIME: Duration = Duration::from_secs(10);
+const CONTROL_TIME: Duration = Duration::from_secs(5);
+const CUT_TIME: Duration = Duration::from_secs(1);
+const RULES_WATCH_TIME: Duration = Duration::from_millis(100);
+const MAX_CONTROL_FRAME: usize = 8 * 1024;
 const MAX_SPEC: u64 = 1024 * 1024;
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const READY: &str = "ready\n";
-const STOP: u8 = b's';
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum FilterCommand {
+    Allow {
+        server: AllowedServer,
+    },
+    Deny {
+        server: AllowedServer,
+    },
+    WatchRules {
+        paths: SandyardPaths,
+        staging_dir: Option<PathBuf>,
+        yard_dir: PathBuf,
+        preset: Option<PresetKind>,
+        overrides: RunOverrides,
+    },
+    Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum FilterReply {
+    Ok { cut: u64 },
+    Refused { refusal: Refusal },
+}
+
+fn encode_control_frame(value: &impl Serialize) -> SandyardResult<Vec<u8>> {
+    let payload = serde_json::to_vec(value)
+        .map_err(|e| internal("Could not encode filter control frame", e))?;
+    if payload.is_empty() || payload.len() > MAX_CONTROL_FRAME {
+        return Err(internal(
+            "Filter control frame length is out of bounds",
+            payload.len(),
+        ));
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+fn read_control_reply(stream: &mut StdUnixStream) -> SandyardResult<FilterReply> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| internal("The filter did not acknowledge the change", e))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_CONTROL_FRAME {
+        return Err(internal(
+            "The filter sent an invalid control acknowledgement length",
+            len,
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .map_err(|e| internal("The filter acknowledgement ended early", e))?;
+    serde_json::from_slice(&payload)
+        .map_err(|e| internal("The filter sent an unreadable acknowledgement", e))
+}
 
 // ---------------------------------------------------------------------------
 // The supervisor's side
@@ -106,18 +177,78 @@ impl FilterHandle {
 
     /// Waits for the filter to verify the doorway socket and signal "ready". Call it once.
     pub fn wait_ready(&mut self) -> SandyardResult<()> {
-        let mut line = String::new();
         self.control
             .set_read_timeout(Some(READY_TIME))
-            .and_then(|()| {
-                BufReader::new((&self.control).take(MAX_REQUEST as u64)).read_line(&mut line)
-            })
             .map_err(|e| internal("The filter did not become ready", e))?;
+        let mut line = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        while line.len() < MAX_REQUEST {
+            match self.control.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(internal("The filter did not become ready", e)),
+            }
+        }
+        let line = String::from_utf8_lossy(&line);
         if line == READY {
             return Ok(());
         }
         Err(serde_json::from_str(&line)
             .unwrap_or_else(|_| internal("The filter ended before it was ready", line)))
+    }
+
+    /// Adds `server` to the running filter's in-memory list and waits until it is in force.
+    pub fn allow_server(&mut self, server: &AllowedServer) -> SandyardResult<()> {
+        let validated = validate_server_target(&server.to_string())?;
+        let _ = self.exchange(&FilterCommand::Allow { server: validated })?;
+        Ok(())
+    }
+
+    /// Removes `server` from the running filter's in-memory list, cuts every open connection to
+    /// it, and returns how many open connections were ended.
+    pub fn deny_server(&mut self, server: &AllowedServer) -> SandyardResult<u64> {
+        let validated = validate_server_target(&server.to_string())?;
+        self.exchange(&FilterCommand::Deny { server: validated })
+    }
+
+    /// Arms the filter to check the rules files on disk before each new connection decision and
+    /// periodically, so a slow, starting, or `SIGSTOP`ped yard still applies a `deny` and cuts open
+    /// connections even if `RUN.ctl` timed out.
+    pub fn watch_rules(
+        &mut self,
+        paths: &SandyardPaths,
+        staging_dir: Option<PathBuf>,
+        yard_dir: PathBuf,
+        preset: Option<PresetKind>,
+        overrides: RunOverrides,
+    ) -> SandyardResult<()> {
+        let _ = self.exchange(&FilterCommand::WatchRules {
+            paths: paths.clone(),
+            staging_dir,
+            yard_dir,
+            preset,
+            overrides,
+        })?;
+        Ok(())
+    }
+
+    fn exchange(&mut self, command: &FilterCommand) -> SandyardResult<u64> {
+        let frame = encode_control_frame(command)?;
+        self.control
+            .set_write_timeout(Some(CONTROL_TIME))
+            .and_then(|()| self.control.set_read_timeout(Some(CONTROL_TIME)))
+            .and_then(|()| self.control.write_all(&frame))
+            .map_err(|e| internal("Could not send the change to the filter", e))?;
+        match read_control_reply(&mut self.control)? {
+            FilterReply::Ok { cut } => Ok(cut),
+            FilterReply::Refused { refusal } => Err(refusal),
+        }
     }
 
     /// Non-blocking status check.
@@ -139,7 +270,13 @@ impl FilterHandle {
     /// So read the events at the same time, on another thread, until their pipe ends. Or the
     /// last ones are lost.
     pub fn stop(&mut self) -> SandyardResult<()> {
-        let _ = self.control.write_all(&[STOP]);
+        if let Ok(frame) = encode_control_frame(&FilterCommand::Stop) {
+            let _ = self.control.set_write_timeout(Some(STOP_TIME));
+            let _ = self.control.set_read_timeout(Some(STOP_TIME));
+            if self.control.write_all(&frame).is_ok() {
+                let _ = read_control_reply(&mut self.control);
+            }
+        }
         let deadline = std::time::Instant::now() + STOP_TIME;
         while self.try_wait()?.is_none() {
             if std::time::Instant::now() >= deadline {
@@ -293,11 +430,14 @@ fn prepare(
     let events = pipe::Sender::from_owned_fd(take_fd(args.event_fd)?).map_err(failed)?;
     // Without this computer's own addresses the yard must not start.
     host_own_addresses(&spec.extra_own_addresses)?;
+    let allowed: HashSet<AllowedServer> = spec.allowed_servers.iter().cloned().collect();
     let filter = Filter {
         request_time: Duration::from_millis(spec.request_timeout_ms).min(REQUEST_TIME),
         lookup_time: Duration::from_millis(spec.dns_timeout_ms).min(LOOKUP_LIMIT),
         lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
         in_flight: Arc::new(Mutex::new(HashMap::new())),
+        state: Arc::new(Mutex::new(ServerState::new(allowed))),
+        rules_watch: AsyncMutex::new(None),
         spec,
     };
     Ok((filter, listener, events, handoff))
@@ -316,12 +456,124 @@ fn take_fd(fd: RawFd) -> SandyardResult<OwnedFd> {
 type LookupKey = (String, u16);
 type LookupWaiters = Vec<oneshot::Sender<SandyardResult<Vec<IpAddr>>>>;
 
+type FileStamp = Option<(u64, u64, i64, i64, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+}
+
+struct RulesWatch {
+    paths: SandyardPaths,
+    staging_dir: Option<PathBuf>,
+    yard_dir: PathBuf,
+    preset: Option<PresetSpec>,
+    overrides: RunOverrides,
+    stamps: [FileStamp; 3],
+}
+
+impl RulesWatch {
+    fn current_stamps(&self) -> [FileStamp; 3] {
+        let stage_rules = self
+            .staging_dir
+            .as_ref()
+            .and_then(|d| file_stamp(&d.join("rules.toml")));
+        [
+            file_stamp(&self.paths.config_file),
+            stage_rules,
+            file_stamp(&self.yard_dir.join("rules.toml")),
+        ]
+    }
+
+    fn active_rules_file(&self) -> PathBuf {
+        if let Some(stage) = &self.staging_dir
+            && stage.symlink_metadata().is_ok()
+        {
+            return stage.join("rules.toml");
+        }
+        self.yard_dir.join("rules.toml")
+    }
+
+    fn load_allowed(&self) -> SandyardResult<HashSet<AllowedServer>> {
+        let rules_file = self.active_rules_file();
+        let effective = load_effective_rules(
+            &self.paths,
+            Some(&rules_file),
+            self.preset.as_ref(),
+            &self.overrides,
+        )?;
+        Ok(effective.rules.allowed_servers.into_iter().collect())
+    }
+}
+
+struct CutEntry {
+    cancel: watch::Sender<bool>,
+    opened: Arc<AtomicBool>,
+    done: oneshot::Receiver<()>,
+}
+
+struct ServerState {
+    allowed: HashSet<AllowedServer>,
+    next_id: u64,
+    active: HashMap<AllowedServer, HashMap<u64, CutEntry>>,
+    unreported_disk_cuts: HashMap<AllowedServer, u64>,
+}
+
+impl ServerState {
+    fn new(allowed: HashSet<AllowedServer>) -> Self {
+        Self {
+            allowed,
+            next_id: 0,
+            active: HashMap::new(),
+            unreported_disk_cuts: HashMap::new(),
+        }
+    }
+}
+
+/// Tracks one connection that has passed the server-list check, removing it from the open
+/// connections table and signalling completion when dropped.
+struct ActiveConnection {
+    state: Arc<Mutex<ServerState>>,
+    server: AllowedServer,
+    id: u64,
+    opened: Arc<AtomicBool>,
+    cancel: watch::Receiver<bool>,
+    _done: oneshot::Sender<()>,
+}
+
+impl ActiveConnection {
+    fn mark_open(&self) {
+        self.opened.store(true, Ordering::Release);
+    }
+
+    fn cancel(&self) -> watch::Receiver<bool> {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = if let Some(entries) = state.active.get_mut(&self.server) {
+            entries.remove(&self.id);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            state.active.remove(&self.server);
+        }
+    }
+}
+
 struct Filter {
     spec: FilterSpec,
     request_time: Duration,
     lookup_time: Duration,
     lookups: Arc<Semaphore>,
     in_flight: Arc<Mutex<HashMap<LookupKey, LookupWaiters>>>,
+    state: Arc<Mutex<ServerState>>,
+    rules_watch: AsyncMutex<Option<RulesWatch>>,
 }
 
 /// Removes an in-flight lookup entry if its thread ends unexpectedly.
@@ -362,22 +614,21 @@ impl Filter {
         self,
         listener: TcpListener,
         events: pipe::Sender,
-        mut control: UnixStream,
+        control: UnixStream,
     ) -> SandyardResult<()> {
+        let filter = Arc::new(self);
         let (queue, waiting) = mpsc::channel(EVENT_QUEUE);
         let mut parts = JoinSet::new();
-        parts.spawn(async move {
-            match control.read_u8().await {
-                Ok(STOP) => End::StopOrdered,
-                _ => End::Broken, // The supervisor is gone.
-            }
-        });
+        parts.spawn(Arc::clone(&filter).handle_control(control));
         parts.spawn(write_events(events, waiting));
-        let accepting = parts.spawn(Arc::new(self).accept(listener, queue));
+        let watching = tokio::spawn(Arc::clone(&filter).watch_rules_loop());
+        let accepting = parts.spawn(filter.accept(listener, queue));
         if !matches!(parts.join_next().await, Some(Ok(End::StopOrdered))) {
             // Returning ends the process, and with it every connection.
+            watching.abort();
             return Err(internal("The filter ended", "the supervisor is gone"));
         }
+        watching.abort();
         accepting.abort();
         let _ = timeout(FLUSH_TIME, async {
             while !matches!(
@@ -387,6 +638,230 @@ impl Filter {
         })
         .await;
         Ok(())
+    }
+
+    async fn handle_control(self: Arc<Self>, mut control: UnixStream) -> End {
+        loop {
+            let mut len_buf = [0u8; 4];
+            if control.read_exact(&mut len_buf).await.is_err() {
+                return End::Broken; // The supervisor is gone.
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_CONTROL_FRAME {
+                return End::Broken;
+            }
+            let mut payload = vec![0u8; len];
+            if control.read_exact(&mut payload).await.is_err() {
+                return End::Broken;
+            }
+            let Ok(command) = serde_json::from_slice::<FilterCommand>(&payload) else {
+                return End::Broken;
+            };
+            match command {
+                FilterCommand::Allow { server } => {
+                    let reply = match validate_server_target(&server.to_string()) {
+                        Ok(validated) => {
+                            self.allow_live(validated);
+                            FilterReply::Ok { cut: 0 }
+                        }
+                        Err(refusal) => FilterReply::Refused { refusal },
+                    };
+                    let Ok(frame) = encode_control_frame(&reply) else {
+                        return End::Broken;
+                    };
+                    if control.write_all(&frame).await.is_err() {
+                        return End::Broken;
+                    }
+                }
+                FilterCommand::Deny { server } => {
+                    let reply = match validate_server_target(&server.to_string()) {
+                        Ok(validated) => {
+                            let live_cut = self.deny_live(&validated).await;
+                            let disk_cut = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .unreported_disk_cuts
+                                .remove(&validated)
+                                .unwrap_or(0);
+                            FilterReply::Ok {
+                                cut: live_cut + disk_cut,
+                            }
+                        }
+                        Err(refusal) => FilterReply::Refused { refusal },
+                    };
+                    let Ok(frame) = encode_control_frame(&reply) else {
+                        return End::Broken;
+                    };
+                    if control.write_all(&frame).await.is_err() {
+                        return End::Broken;
+                    }
+                }
+                FilterCommand::WatchRules {
+                    paths,
+                    staging_dir,
+                    yard_dir,
+                    preset,
+                    overrides,
+                } => {
+                    let reply = match preset.map(get_preset).transpose() {
+                        Ok(preset) => {
+                            *self.rules_watch.lock().await = Some(RulesWatch {
+                                paths,
+                                staging_dir,
+                                yard_dir,
+                                preset,
+                                overrides,
+                                stamps: [None, None, None],
+                            });
+                            self.sync_rules_watch_inner(true).await;
+                            FilterReply::Ok { cut: 0 }
+                        }
+                        Err(refusal) => FilterReply::Refused { refusal },
+                    };
+                    let Ok(frame) = encode_control_frame(&reply) else {
+                        return End::Broken;
+                    };
+                    if control.write_all(&frame).await.is_err() {
+                        return End::Broken;
+                    }
+                }
+                FilterCommand::Stop => {
+                    if let Ok(frame) = encode_control_frame(&FilterReply::Ok { cut: 0 }) {
+                        let _ = control.write_all(&frame).await;
+                    }
+                    return End::StopOrdered;
+                }
+            }
+        }
+    }
+
+    fn allow_live(&self, server: AllowedServer) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.unreported_disk_cuts.remove(&server);
+        state.allowed.insert(server);
+    }
+
+    async fn watch_rules_loop(self: Arc<Self>) {
+        loop {
+            sleep(RULES_WATCH_TIME).await;
+            self.sync_rules_watch().await;
+        }
+    }
+
+    async fn sync_rules_watch(&self) {
+        self.sync_rules_watch_inner(false).await;
+    }
+
+    async fn sync_rules_watch_inner(&self, force: bool) {
+        let mut guard = self.rules_watch.lock().await;
+        let Some(watch) = guard.as_mut() else {
+            return;
+        };
+        let stamps = watch.current_stamps();
+        if !force && stamps == watch.stamps {
+            return;
+        }
+        let Ok(disk_allowed) = watch.load_allowed() else {
+            watch.stamps = stamps;
+            return;
+        };
+        watch.stamps = stamps;
+
+        let dones = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let removed: Vec<AllowedServer> = state
+                .allowed
+                .iter()
+                .filter(|s| !disk_allowed.contains(*s))
+                .cloned()
+                .collect();
+            if removed.is_empty() {
+                return;
+            }
+            let mut dones = Vec::new();
+            for server in removed {
+                state.allowed.remove(&server);
+                let victims = state.active.remove(&server).unwrap_or_default();
+                let mut cut = 0u64;
+                for (_, entry) in victims {
+                    if entry.opened.load(Ordering::Acquire) {
+                        cut += 1;
+                    }
+                    let _ = entry.cancel.send(true);
+                    dones.push(entry.done);
+                }
+                if cut > 0 {
+                    *state.unreported_disk_cuts.entry(server).or_insert(0) += cut;
+                }
+            }
+            dones
+        };
+
+        if !dones.is_empty() {
+            let _ = timeout(CUT_TIME, async {
+                for done in dones {
+                    let _ = done.await;
+                }
+            })
+            .await;
+        }
+    }
+
+    async fn deny_live(&self, server: &AllowedServer) -> u64 {
+        let victims = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.allowed.remove(server);
+            state.active.remove(server).unwrap_or_default()
+        };
+        let mut cut = 0u64;
+        let mut dones = Vec::with_capacity(victims.len());
+        for (_, entry) in victims {
+            if entry.opened.load(Ordering::Acquire) {
+                cut += 1;
+            }
+            let _ = entry.cancel.send(true);
+            dones.push(entry.done);
+        }
+        let _ = timeout(CUT_TIME, async {
+            for done in dones {
+                let _ = done.await;
+            }
+        })
+        .await;
+        cut
+    }
+
+    fn admit_listed(&self, host: &str, port: u16) -> Option<ActiveConnection> {
+        let server = AllowedServer {
+            host: host.to_owned(),
+            port,
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.allowed.contains(&server) {
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = oneshot::channel();
+        let opened = Arc::new(AtomicBool::new(false));
+        state.active.entry(server.clone()).or_default().insert(
+            id,
+            CutEntry {
+                cancel: cancel_tx,
+                opened: Arc::clone(&opened),
+                done: done_rx,
+            },
+        );
+        Some(ActiveConnection {
+            state: Arc::clone(&self.state),
+            server,
+            id,
+            opened,
+            cancel: cancel_rx,
+            _done: done_tx,
+        })
     }
 
     async fn accept(self: Arc<Self>, listener: TcpListener, events: mpsc::Sender<LogEvent>) -> End {
@@ -421,7 +896,7 @@ impl Filter {
         mut report: Report,
         _slot: OwnedSemaphorePermit,
     ) {
-        let (server, held) = match self.steps(&mut yard, &mut report).await {
+        let (server, held, active) = match self.steps(&mut yard, &mut report).await {
             Ok(passed) => passed,
             Err(Stop(status, rule)) => {
                 report.refused(&rule);
@@ -441,19 +916,24 @@ impl Filter {
             }
         };
         report.allowed();
-        match tunnel(yard, server, held, &report).await {
+        active.mark_open();
+        let cancel = active.cancel();
+        let result = tunnel(yard, server, held, &report, cancel).await;
+        drop(active);
+        match result {
             Ok(()) => report.ended("closed"),
-            Err(Stop(_, rule)) if rule == LOST => report.ended(LOST),
+            Err(Stop(_, rule)) if rule == LOST || rule == DENIED => report.ended(&rule),
             Err(Stop(_, rule)) => report.refused(&rule),
         }
     }
 
-    /// The six steps. Returns the server and, on port 443, the first bytes for it.
+    /// The six steps. Returns the server, on port 443 the first bytes for it, and the active
+    /// table registration watching for live `deny`.
     async fn steps(
         &self,
         yard: &mut TcpStream,
         report: &mut Report,
-    ) -> Result<(TcpStream, Option<Vec<u8>>), Stop> {
+    ) -> Result<(TcpStream, Option<Vec<u8>>, ActiveConnection), Stop> {
         let refused = |r: Refusal| Stop("403 Forbidden", r.code);
 
         // 1. Read the request.
@@ -469,30 +949,47 @@ impl Filter {
         let host = check_name(&name).map_err(refused)?;
         report.target(&host, port);
 
-        // 3. Check the list.
+        // 3. Re-check disk rules if changed, then check the list and register in the active table
+        // under the same lock.
         if port == 80 {
             return Err(Stop("403 Forbidden", PLAIN_HTTP.to_owned()));
         }
-        if !is_listed(&self.spec.allowed_servers, &host, port) {
-            return Err(Stop("403 Forbidden", "not-on-list".to_owned()));
-        }
+        self.sync_rules_watch().await;
+        let Some(active) = self.admit_listed(&host, port) else {
+            return Err(Stop("403 Forbidden", NOT_ON_LIST.to_owned()));
+        };
+        let mut cancel = active.cancel();
 
         // 4. Look up once, and check every address.
-        let addresses = self.look_up(&host, port).await.map_err(refused)?;
+        let addresses = race_cancel(self.look_up(&host, port), &mut cancel)
+            .await
+            .ok_or_else(|| Stop("403 Forbidden", NOT_ON_LIST.to_owned()))?
+            .map_err(refused)?;
 
         // 5. Answer, and on port 443 read the first bytes.
-        let answered = yard.write_all(ESTABLISHED).await;
+        let answered = race_cancel(yard.write_all(ESTABLISHED), &mut cancel)
+            .await
+            .ok_or_else(|| Stop("403 Forbidden", NOT_ON_LIST.to_owned()))?;
         answered.map_err(|_| Stop::closed(LOST))?;
         let held = match port {
-            443 => Some(first_bytes(yard, port).await?),
+            443 => Some(
+                race_cancel(first_bytes(yard, port), &mut cancel)
+                    .await
+                    .ok_or_else(|| Stop::closed(NOT_ON_LIST))??,
+            ),
             _ => None,
         };
 
         // 6. Connect to a checked address.
-        let reached = timeout(CONNECT_TIME_ALL, self.connect(&addresses, report)).await;
+        let reached = race_cancel(
+            timeout(CONNECT_TIME_ALL, self.connect(&addresses, report)),
+            &mut cancel,
+        )
+        .await
+        .ok_or_else(|| Stop::closed(NOT_ON_LIST))?;
         let server = reached.unwrap_or_else(|_| Err(Stop::closed("connect-timeout")))?;
         let _ = (yard.set_nodelay(true), server.set_nodelay(true));
-        Ok((server, held))
+        Ok((server, held, active))
     }
 
     async fn look_up(&self, host: &str, port: u16) -> SandyardResult<Vec<SocketAddr>> {
@@ -615,31 +1112,47 @@ fn keep_alive(socket: TcpSocket) -> io::Result<TcpSocket> {
     Ok(socket)
 }
 
-/// Passes bytes in both directions until both have ended. The end of one direction is passed
-/// on, and the other one goes on. There is no time limit: an agent may wait for hours.
+/// Passes bytes in both directions until both have ended, or until a live `deny` cuts the
+/// connection by shutting down both sockets. The end of one direction is passed on, and the
+/// other one goes on. There is no time limit: an agent may wait for hours.
 async fn tunnel(
-    yard: TcpStream,
-    server: TcpStream,
+    mut yard: TcpStream,
+    mut server: TcpStream,
     held: Option<Vec<u8>>,
     report: &Report,
+    mut cancel: watch::Receiver<bool>,
 ) -> Result<(), Stop> {
     let port = report.port;
-    let (mut from_yard, to_yard) = yard.into_split();
-    let (from_server, to_server) = server.into_split();
     let (sent, received) = (report.sent.clone(), report.received.clone());
-    let mut ways = JoinSet::new();
-    ways.spawn(async move {
-        let held = match held {
-            Some(checked) => checked,
-            None => first_bytes(&mut from_yard, port).await?,
+    let (mut cancel_a, cancel_b) = (cancel.clone(), cancel.clone());
+    let outcome = {
+        let (mut from_yard, to_yard) = yard.split();
+        let (from_server, to_server) = server.split();
+        let yard_to_server = async {
+            let held = match held {
+                Some(checked) => checked,
+                None => race_cancel(first_bytes(&mut from_yard, port), &mut cancel_a)
+                    .await
+                    .ok_or_else(|| Stop::closed(DENIED))??,
+            };
+            pass(held, from_yard, to_server, &sent, cancel_a).await
         };
-        pass(held, from_yard, to_server, &sent).await
-    });
-    ways.spawn(async move { pass(Vec::new(), from_server, to_yard, &received).await });
-    while let Some(way) = ways.join_next().await {
-        way.unwrap_or_else(|_| Err(Stop::closed(LOST)))?;
+        let server_to_yard = pass(Vec::new(), from_server, to_yard, &received, cancel_b);
+        race_cancel(try_both(yard_to_server, server_to_yard), &mut cancel).await
+    };
+    match outcome {
+        Some(Ok(())) => Ok(()),
+        Some(Err(stop)) if stop.1 != DENIED => Err(stop),
+        _ => {
+            if let Ok(yard_std) = yard.into_std() {
+                let _ = yard_std.shutdown(Shutdown::Both);
+            }
+            if let Ok(server_std) = server.into_std() {
+                let _ = server_std.shutdown(Shutdown::Both);
+            }
+            Err(Stop::closed(DENIED))
+        }
     }
-    Ok(())
 }
 
 async fn pass(
@@ -647,20 +1160,87 @@ async fn pass(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     count: &AtomicU64,
+    mut cancel: watch::Receiver<bool>,
 ) -> Result<(), Stop> {
     let lost = |_| Stop::closed(LOST);
-    to.write_all(&first).await.map_err(lost)?;
-    count.fetch_add(first.len() as u64, Ordering::Relaxed);
+    if !first.is_empty() {
+        race_cancel(to.write_all(&first), &mut cancel)
+            .await
+            .ok_or_else(|| Stop::closed(DENIED))?
+            .map_err(lost)?;
+        count.fetch_add(first.len() as u64, Ordering::Relaxed);
+    }
     drop(first);
     let mut buffer = vec![0; BUFFER];
     loop {
-        let size = from.read(&mut buffer).await.map_err(lost)?;
+        let size = race_cancel(from.read(&mut buffer), &mut cancel)
+            .await
+            .ok_or_else(|| Stop::closed(DENIED))?
+            .map_err(lost)?;
         if size == 0 {
-            return Ok(()); // Dropping `to` passes the end on.
+            let _ = to.shutdown().await;
+            return Ok(());
         }
-        to.write_all(&buffer[..size]).await.map_err(lost)?;
+        race_cancel(to.write_all(&buffer[..size]), &mut cancel)
+            .await
+            .ok_or_else(|| Stop::closed(DENIED))?
+            .map_err(lost)?;
         count.fetch_add(size as u64, Ordering::Relaxed);
     }
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow_and_update() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+async fn race_cancel<T>(
+    work: impl Future<Output = T>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    let mut work = pin!(work);
+    let mut cancelled = pin!(wait_cancelled(cancel));
+    poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            Poll::Ready(None)
+        } else if let Poll::Ready(out) = work.as_mut().poll(cx) {
+            Poll::Ready(Some(out))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn try_both<E>(
+    a: impl Future<Output = Result<(), E>>,
+    b: impl Future<Output = Result<(), E>>,
+) -> Result<(), E> {
+    let (mut a, mut b) = (pin!(a), pin!(b));
+    let (mut a_done, mut b_done) = (false, false);
+    poll_fn(|cx| {
+        if !a_done && let Poll::Ready(res) = a.as_mut().poll(cx) {
+            res?;
+            a_done = true;
+        }
+        if !b_done && let Poll::Ready(res) = b.as_mut().poll(cx) {
+            res?;
+            b_done = true;
+        }
+        if a_done && b_done {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +1347,8 @@ async fn write_events(mut pipe: pipe::Sender, mut events: mpsc::Receiver<LogEven
 // ---------------------------------------------------------------------------
 
 const LOST: &str = "connection-lost";
+const DENIED: &str = "denied";
+const NOT_ON_LIST: &str = "not-on-list";
 const STOPPED: &str = "filter-stopped";
 const PLAIN_HTTP: &str = "plain-http";
 const NOT_TLS: &str = "not-tls";
@@ -1027,4 +1609,112 @@ fn check(result: libc::c_int) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folders::ensure_private_dir;
+    use crate::rules::run_allow_command;
+    use crate::types::RunId;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rules_watch_cuts_open_connections_and_reports_disk_cuts_once() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        run_allow_command(&paths, "cut.example", None, None, true).unwrap();
+        run_allow_command(&paths, "keep.example:2222", None, None, true).unwrap();
+        let yard_dir = paths.yards_dir.join("watch-yard");
+        ensure_private_dir(&yard_dir).unwrap();
+
+        let cut_server = AllowedServer {
+            host: "cut.example".to_owned(),
+            port: 443,
+        };
+        let keep_server = AllowedServer {
+            host: "keep.example".to_owned(),
+            port: 2222,
+        };
+        let allowed: HashSet<AllowedServer> = [cut_server.clone(), keep_server.clone()]
+            .into_iter()
+            .collect();
+        let filter = Filter {
+            spec: FilterSpec {
+                run_id: RunId::new("run-filter-watch-test").unwrap(),
+                helper_pid: 1,
+                allowed_servers: vec![cut_server.clone(), keep_server.clone()],
+                extra_own_addresses: Vec::new(),
+                request_timeout_ms: 5_000,
+                dns_timeout_ms: 5_000,
+            },
+            request_time: REQUEST_TIME,
+            lookup_time: LOOKUP_LIMIT,
+            lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(ServerState::new(allowed))),
+            rules_watch: AsyncMutex::new(Some(RulesWatch {
+                paths,
+                staging_dir: None,
+                yard_dir: yard_dir.clone(),
+                preset: None,
+                overrides: RunOverrides::default(),
+                stamps: [None, None, None],
+            })),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+
+            // Open one active connection to `cut.example:443` and one to `keep.example:2222`.
+            let open_cut = filter.admit_listed("cut.example", 443).unwrap();
+            open_cut.mark_open();
+            let cut_cancel = open_cut.cancel();
+            assert!(!*cut_cancel.borrow());
+
+            let open_keep = filter.admit_listed("keep.example", 2222).unwrap();
+            open_keep.mark_open();
+            let keep_cancel = open_keep.cancel();
+
+            // Drop `open_cut` promptly once cancelled so `sync_rules_watch` sees it exit cleanly.
+            let drop_handle = tokio::spawn(async move {
+                let mut rx = open_cut.cancel();
+                let _ = rx.changed().await;
+                drop(open_cut);
+            });
+
+            // Atomically write a narrower per-yard `rules.toml` removing `cut.example:443`.
+            let tmp_rules = yard_dir.join(".rules.toml.tmp");
+            let final_rules = yard_dir.join("rules.toml");
+            std::fs::write(&tmp_rules, "allowed_servers = [\"keep.example:2222\"]\n").unwrap();
+            std::fs::set_permissions(&tmp_rules, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp_rules, &final_rules).unwrap();
+
+            filter.sync_rules_watch().await;
+            drop_handle.await.unwrap();
+
+            // `cut.example` was cancelled and is now refused, while `keep.example` is untouched.
+            assert!(*cut_cancel.borrow());
+            assert!(filter.admit_listed("cut.example", 443).is_none());
+            assert!(!*keep_cancel.borrow());
+            assert!(filter.admit_listed("keep.example", 2222).is_some());
+
+            // The 1 disk-triggered cut is preserved so `Supervisor`'s `ServerDenied` logs `cut: 1`.
+            let live_cut = filter.deny_live(&cut_server).await;
+            let disk_cut = filter
+                .state
+                .lock()
+                .unwrap()
+                .unreported_disk_cuts
+                .remove(&cut_server)
+                .unwrap_or(0);
+            assert_eq!(live_cut + disk_cut, 1);
+            drop(open_keep);
+        });
+    }
 }

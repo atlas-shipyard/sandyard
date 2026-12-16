@@ -7,6 +7,9 @@
 //! - Absence of secrets from environment variables, command line, logs, errors, debug strings, and
 //!   non-secret state files
 
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, Permissions};
 use std::io::Cursor;
@@ -227,13 +230,8 @@ fn init_git_project(root: &Path, remote_url: Option<&str>) -> PathBuf {
     fs::create_dir_all(&fake_home).unwrap();
 
     let run_git = |args: &[&str]| {
-        let out = Command::new("/usr/bin/git")
-            .env_clear()
-            .env("PATH", "/usr/bin")
+        let out = test_git::git_command(&repo)
             .env("HOME", &fake_home)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(&repo)
             .args(args)
             .output()
             .expect("run git");

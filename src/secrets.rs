@@ -15,9 +15,11 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,13 +39,22 @@ pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Maximum on-disk envelope size (Base64 expansion + `systemd-creds` header + store header).
 const MAX_ENVELOPE_BYTES: u64 = 192 * 1024;
 
-/// Timeout for `systemd-creds --user` subprocess calls so a wedged varlink socket cannot hang.
-const SYSTEMD_CREDS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for each `systemd-creds --user` subprocess attempt (covers queued TPM2 contention).
+const SYSTEMD_CREDS_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Fast timeout for querying `systemd-creds --version` without touching TPM2.
+const SYSTEMD_CREDS_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum attempts for busy/slow `systemd-creds --user` calls (for example, parallel callers
+/// contending on TPM2 or `io.systemd.Credentials`).
+const MAX_CREDS_ATTEMPTS: usize = 3;
+
+const SYSTEMD_CREDS_VARLINK_SOCKET: &str = "/run/systemd/io.systemd.Credentials";
+const BACKEND_MARKER_FILE: &str = ".backend";
+const BACKEND_PIN_SYSTEMD_CREDS_USER: &[u8] = b"systemd-creds-user\n";
 
 const HEADER_SYSTEMD_CREDS: &[u8] = b"sandyard-secret-v1:systemd-creds\n";
 const HEADER_RAW: &[u8] = b"sandyard-secret-v1:raw\n";
-const PROBE_NAME: &str = "sandyard-probe";
-const PROBE_BYTES: &[u8] = b"sandyard-creds-probe";
 
 /// How a stored secret was written on host disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +414,29 @@ pub fn list_scoped(paths: &SandyardPaths, scope: SecretScope) -> SandyardResult<
         .collect())
 }
 
+/// Test-only entry point allowing tests to exercise the system-binary / varlink-socket policy
+/// branch without modifying host `/usr/bin/systemd-creds` or `/run/systemd/io.systemd.Credentials`.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn store_secret_with_policy_paths(
+    paths: &SandyardPaths,
+    name: &str,
+    secret: &[u8],
+    creds_bin: &Path,
+    is_system_binary: bool,
+    varlink_socket: &Path,
+) -> SandyardResult<StorageMode> {
+    store_secret_inner_with(
+        paths,
+        name,
+        secret,
+        creds_bin,
+        is_system_binary,
+        varlink_socket,
+        || Ok(()),
+    )
+}
+
 /// Test-only entry point that uses `creds_bin` for `systemd-creds --user`. Release builds cannot
 /// call this and always use `/usr/bin/systemd-creds` via [`store_secret`].
 #[cfg(any(test, debug_assertions))]
@@ -426,6 +460,35 @@ pub fn read_secret_with_creds_bin(
     creds_bin: &Path,
 ) -> SandyardResult<SecretBytes> {
     read_secret_inner(paths, name, creds_bin)
+}
+
+/// Test-only scoped entry point that uses `creds_bin` for `systemd-creds --user`. Release builds
+/// cannot call this and always use `/usr/bin/systemd-creds` via [`store_scoped`].
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn store_scoped_with_creds_bin(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+    secret: &[u8],
+    creds_bin: &Path,
+) -> SandyardResult<StorageMode> {
+    let full = scoped_name(scope, name)?;
+    store_secret_with_creds_bin(paths, &full, secret, creds_bin)
+}
+
+/// Test-only scoped entry point that uses `creds_bin` for `systemd-creds --user`. Release builds
+/// cannot call this and always use `/usr/bin/systemd-creds` via [`read_scoped`].
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn read_scoped_with_creds_bin(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+    creds_bin: &Path,
+) -> SandyardResult<SecretBytes> {
+    let full = scoped_name(scope, name)?;
+    read_secret_with_creds_bin(paths, &full, creds_bin)
 }
 
 fn read_secret_inner(
@@ -460,12 +523,14 @@ fn read_secret_inner(
     }
 
     let result = if let Some(ciphertext) = raw.strip_prefix(HEADER_SYSTEMD_CREDS) {
-        let decrypted = systemd_creds_decrypt(creds_bin, name, ciphertext).map_err(|reason| {
-            at(&file_path)(refuse(format!(
-                "encrypted secret `{}` could not be decrypted ({reason})",
-                escape_control_chars(name, false)
-            )))
-        })?;
+        let decrypted =
+            systemd_creds_decrypt_with_retry(creds_bin, name, ciphertext).map_err(|err| {
+                at(&file_path)(refuse(format!(
+                    "encrypted secret `{}` could not be decrypted ({})",
+                    escape_control_chars(name, false),
+                    err.reason(),
+                )))
+            })?;
         if decrypted.is_empty() || decrypted.len() > MAX_SECRET_BYTES {
             return Err(at(&file_path)(refuse(
                 "decrypted secret has an invalid length",
@@ -504,6 +569,26 @@ fn store_secret_inner(
     creds_bin: &Path,
     after_half: impl FnOnce() -> io::Result<()>,
 ) -> SandyardResult<StorageMode> {
+    store_secret_inner_with(
+        paths,
+        name,
+        secret,
+        creds_bin,
+        creds_bin == Path::new(SYSTEMD_CREDS_BIN),
+        Path::new(SYSTEMD_CREDS_VARLINK_SOCKET),
+        after_half,
+    )
+}
+
+fn store_secret_inner_with(
+    paths: &SandyardPaths,
+    name: &str,
+    secret: &[u8],
+    creds_bin: &Path,
+    is_system_binary: bool,
+    varlink_socket: &Path,
+    after_half: impl FnOnce() -> io::Result<()>,
+) -> SandyardResult<StorageMode> {
     make_process_non_dumpable()?;
     validate_secret_name(name)?;
     if secret.is_empty() {
@@ -520,75 +605,299 @@ fn store_secret_inner(
     }
 
     let (dir_path, dir) = ensure_secrets_dir(paths)?;
-    let (mode, mut envelope) = build_envelope(creds_bin, name, secret)?;
-    let write_res = write_atomic(&dir, &dir_path, name, &envelope, after_half);
+    private(&dir).map_err(at(&dir_path))?;
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_lock(&lock_file, "the folder of secrets")?;
+
+    let store_pinned = check_store_pinned_systemd_creds(&dir, &dir_path)?;
+    let (mode, mut envelope) = build_envelope_with(
+        creds_bin,
+        is_system_binary,
+        varlink_socket,
+        name,
+        secret,
+        store_pinned,
+    )?;
+    let write_res = write_atomic_locked(&dir, &dir_path, name, &envelope, after_half);
     zero_slice(&mut envelope);
     write_res?;
+    if mode == StorageMode::SystemdCredsUser && !store_pinned {
+        write_atomic_locked(
+            &dir,
+            &dir_path,
+            BACKEND_MARKER_FILE,
+            BACKEND_PIN_SYSTEMD_CREDS_USER,
+            || Ok(()),
+        )?;
+    }
+    let _ = lock_file.sync_all();
     Ok(mode)
 }
 
-fn build_envelope(
+fn check_store_pinned_systemd_creds(dir: &File, dir_path: &Path) -> SandyardResult<bool> {
+    let marker_path = dir_path.join(BACKEND_MARKER_FILE);
+    if let Some(marker) = optional(dir, BACKEND_MARKER_FILE).map_err(at(&marker_path))? {
+        regular(&marker).map_err(at(&marker_path))?;
+        let mut raw = Vec::new();
+        File::open(pinned(&marker))
+            .map_err(error)
+            .map_err(at(&marker_path))?
+            .take(64)
+            .read_to_end(&mut raw)
+            .map_err(error)
+            .map_err(at(&marker_path))?;
+        if raw.as_slice() == BACKEND_PIN_SYSTEMD_CREDS_USER {
+            return Ok(true);
+        }
+        return Err(at(&marker_path)(refuse(
+            "secret store backend marker is invalid",
+        )));
+    }
+
+    for entry_name in names(dir).map_err(at(dir_path))? {
+        if entry_name.starts_with('.') {
+            continue;
+        }
+        let file_path = dir_path.join(&entry_name);
+        let entry = child(dir, Path::new(&entry_name))
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        regular(&entry).map_err(at(&file_path))?;
+        let mut head = Vec::new();
+        File::open(pinned(&entry))
+            .map_err(error)
+            .map_err(at(&file_path))?
+            .take(HEADER_SYSTEMD_CREDS.len() as u64)
+            .read_to_end(&mut head)
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        if head.as_slice() == HEADER_SYSTEMD_CREDS {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn raw_envelope(secret: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_RAW.len() + secret.len());
+    out.extend_from_slice(HEADER_RAW);
+    out.extend_from_slice(secret);
+    out
+}
+
+fn systemd_creds_varlink_present(socket_path: &Path) -> bool {
+    fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+fn systemd_creds_major_version(creds_bin: &Path) -> Option<u32> {
+    let out = run_creds_subprocess(
+        creds_bin,
+        &["--version"],
+        &[],
+        SYSTEMD_CREDS_VERSION_TIMEOUT,
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&out);
+    let rest = text.trim_start().strip_prefix("systemd ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok()
+}
+
+fn creds_refusal(action: &str, detail: &str, store_pinned: bool, varlink_present: bool) -> Refusal {
+    let context = if store_pinned {
+        " This secret store is already pinned to `systemd-creds --user` encryption."
+    } else if varlink_present {
+        " This host provides `/run/systemd/io.systemd.Credentials` (`systemd-creds --user`)."
+    } else {
+        ""
+    };
+    Refusal::new(
+        RefusalKind::MissingProtection,
+        format!(
+            "`systemd-creds --user` could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy.{context} No key was stored, and Sandyard never falls back to an unencrypted file."
+        ),
+    )
+    .with_hint(
+        "Wait and try again once TPM2 is free, or inspect `systemd-analyze has-tpm2`, `systemctl status systemd-creds.socket`, and `journalctl -u 'systemd-creds@*'`. On a computer without `systemd-creds --user`, Sandyard keeps keys in a private file that only you can read.",
+    )
+}
+
+fn build_envelope_with(
     creds_bin: &Path,
+    is_system_binary: bool,
+    varlink_socket: &Path,
     name: &str,
     secret: &[u8],
+    store_pinned: bool,
 ) -> SandyardResult<(StorageMode, Vec<u8>)> {
-    if systemd_creds_user_available(creds_bin) {
-        let ciphertext = systemd_creds_encrypt(creds_bin, name, secret).map_err(|reason| {
-            Refusal::new(
-                RefusalKind::InternalError,
+    let executable =
+        fs::symlink_metadata(creds_bin).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0));
+    if !executable {
+        if store_pinned {
+            return Err(Refusal::new(
+                RefusalKind::MissingProtection,
                 format!(
-                    "`systemd-creds --user` passed its probe but failed to encrypt ({reason})."
+                    "This secret store is pinned to `systemd-creds --user`, but `{}` is missing or not executable. No key was stored, and Sandyard refuses to fall back to an unencrypted file.",
+                    creds_bin.display()
                 ),
             )
-        })?;
-        // Verify roundtrip decryption before committing so an unreadable blob can never be saved.
-        let roundtrip = systemd_creds_decrypt(creds_bin, name, &ciphertext).map_err(|reason| {
-            Refusal::new(
-                RefusalKind::InternalError,
-                format!("`systemd-creds --user` failed roundtrip verification ({reason})."),
-            )
-        })?;
-        if roundtrip.as_bytes() != secret {
+            .with_hint(format!(
+                "Restore `{}` or inspect permissions before adding keys to this pinned store.",
+                creds_bin.display()
+            )));
+        }
+        return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
+    }
+
+    if is_system_binary
+        && let Some(major) = systemd_creds_major_version(creds_bin)
+        && major < 256
+    {
+        if store_pinned {
             return Err(Refusal::new(
-                RefusalKind::InternalError,
-                "`systemd-creds --user` roundtrip verification did not return the same bytes.",
+                RefusalKind::MissingProtection,
+                format!(
+                    "This secret store is pinned to `systemd-creds --user`, which requires systemd 256 or newer (found systemd {major}). No key was stored, and Sandyard refuses to fall back to an unencrypted file."
+                ),
             ));
         }
-        let mut out = Vec::with_capacity(HEADER_SYSTEMD_CREDS.len() + ciphertext.len());
-        out.extend_from_slice(HEADER_SYSTEMD_CREDS);
-        out.extend_from_slice(&ciphertext);
-        Ok((StorageMode::SystemdCredsUser, out))
-    } else {
-        let mut out = Vec::with_capacity(HEADER_RAW.len() + secret.len());
-        out.extend_from_slice(HEADER_RAW);
-        out.extend_from_slice(secret);
-        Ok((StorageMode::PrivateFile, out))
+        return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
+    }
+
+    // Never silently fall back to plaintext when the store is already pinned, when a test explicitly
+    // provided `creds_bin`, or when `/run/systemd/io.systemd.Credentials` is present on the host.
+    let varlink_present = systemd_creds_varlink_present(varlink_socket);
+    let require_creds = store_pinned || !is_system_binary || varlink_present;
+
+    let ciphertext = match systemd_creds_encrypt_with_retry(creds_bin, name, secret, require_creds)
+    {
+        Ok(ct) => ct,
+        Err(CredsCallError::UnsupportedUserOption) if !store_pinned => {
+            return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
+        }
+        Err(CredsCallError::Failed(_)) if !require_creds => {
+            return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
+        }
+        Err(err) => {
+            return Err(creds_refusal(
+                "encrypt the key",
+                err.reason(),
+                store_pinned,
+                varlink_present,
+            ));
+        }
+    };
+
+    // Verify roundtrip decryption before committing so an unreadable blob can never be saved.
+    let roundtrip =
+        systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext).map_err(|err| {
+            creds_refusal(
+                "verify roundtrip decryption",
+                err.reason(),
+                store_pinned,
+                varlink_present,
+            )
+        })?;
+    if roundtrip.as_bytes() != secret {
+        return Err(Refusal::new(
+            RefusalKind::InternalError,
+            "`systemd-creds --user` roundtrip verification did not return the same bytes.",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(HEADER_SYSTEMD_CREDS.len() + ciphertext.len());
+    out.extend_from_slice(HEADER_SYSTEMD_CREDS);
+    out.extend_from_slice(&ciphertext);
+    Ok((StorageMode::SystemdCredsUser, out))
+}
+
+enum CredsCallError {
+    TimedOut,
+    UnsupportedUserOption,
+    Failed(String),
+}
+
+impl CredsCallError {
+    fn reason(&self) -> &str {
+        match self {
+            Self::TimedOut => "timed out",
+            Self::UnsupportedUserOption => "--user option is unsupported",
+            Self::Failed(msg) => msg.as_str(),
+        }
     }
 }
 
-/// Probes whether `creds_bin --user` can encrypt and decrypt a harmless marker without `sudo` or
-/// password prompts. Never passes any real secret.
-fn systemd_creds_user_available(creds_bin: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(creds_bin) else {
-        return false;
+fn backoff_for_attempt(attempt: usize) -> Duration {
+    let pid_mix = u64::from(std::process::id() % 11);
+    let base_ms = match attempt {
+        0 => 150,
+        1 => 400,
+        _ => 750,
     };
-    if !meta.is_file() || (meta.mode() & 0o111 == 0) {
-        return false;
-    }
-    let Ok(encrypted) = systemd_creds_encrypt(creds_bin, PROBE_NAME, PROBE_BYTES) else {
-        return false;
-    };
-    let Ok(decrypted) = systemd_creds_decrypt(creds_bin, PROBE_NAME, &encrypted) else {
-        return false;
-    };
-    decrypted.as_bytes() == PROBE_BYTES
+    Duration::from_millis(base_ms + pid_mix * 60)
 }
 
-fn systemd_creds_encrypt(
+fn systemd_creds_encrypt_with_retry(
     creds_bin: &Path,
     name: &str,
     plaintext: &[u8],
-) -> Result<Vec<u8>, String> {
+    retry_on_failure: bool,
+) -> Result<Vec<u8>, CredsCallError> {
+    let mut last_err = CredsCallError::Failed("not attempted".to_owned());
+    for attempt in 0..MAX_CREDS_ATTEMPTS {
+        match systemd_creds_encrypt_with_timeout(creds_bin, name, plaintext, SYSTEMD_CREDS_TIMEOUT)
+        {
+            Ok(ct) => return Ok(ct),
+            Err(CredsCallError::UnsupportedUserOption) => {
+                return Err(CredsCallError::UnsupportedUserOption);
+            }
+            Err(CredsCallError::Failed(msg)) if !retry_on_failure => {
+                return Err(CredsCallError::Failed(msg));
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < MAX_CREDS_ATTEMPTS {
+                    thread::sleep(backoff_for_attempt(attempt));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn systemd_creds_decrypt_with_retry(
+    creds_bin: &Path,
+    name: &str,
+    ciphertext: &[u8],
+) -> Result<SecretBytes, CredsCallError> {
+    let mut last_err = CredsCallError::Failed("not attempted".to_owned());
+    for attempt in 0..MAX_CREDS_ATTEMPTS {
+        match systemd_creds_decrypt_with_timeout(creds_bin, name, ciphertext, SYSTEMD_CREDS_TIMEOUT)
+        {
+            Ok(pt) => return Ok(pt),
+            Err(CredsCallError::UnsupportedUserOption) => {
+                return Err(CredsCallError::UnsupportedUserOption);
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < MAX_CREDS_ATTEMPTS {
+                    thread::sleep(backoff_for_attempt(attempt));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn systemd_creds_encrypt_with_timeout(
+    creds_bin: &Path,
+    name: &str,
+    plaintext: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, CredsCallError> {
     let name_arg = format!("--name={name}");
     let out = run_creds_subprocess(
         creds_bin,
@@ -601,18 +910,20 @@ fn systemd_creds_encrypt(
             "-",
         ],
         plaintext,
+        timeout,
     )?;
     if out.is_empty() {
-        return Err("empty encrypted output".to_owned());
+        return Err(CredsCallError::Failed("empty encrypted output".to_owned()));
     }
     Ok(out)
 }
 
-fn systemd_creds_decrypt(
+fn systemd_creds_decrypt_with_timeout(
     creds_bin: &Path,
     name: &str,
     ciphertext: &[u8],
-) -> Result<SecretBytes, String> {
+    timeout: Duration,
+) -> Result<SecretBytes, CredsCallError> {
     let name_arg = format!("--name={name}");
     let out = run_creds_subprocess(
         creds_bin,
@@ -627,88 +938,158 @@ fn systemd_creds_decrypt(
             "-",
         ],
         ciphertext,
+        timeout,
     )?;
     Ok(SecretBytes::new(out))
 }
 
+struct ZeroVec(Vec<u8>);
+
+impl ZeroVec {
+    fn take(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroVec {
+    fn drop(&mut self) {
+        zero_slice(&mut self.0);
+    }
+}
+
+fn first_stderr_line(err_head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(err_head);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let truncated: String = line.chars().take(200).collect();
+    Some(escape_control_chars(&truncated, false))
+}
+
 /// Runs `creds_bin` with a cleared environment and pipes `input` over stdin so no secret ever
-/// appears in `argv`, environment variables, or temporary files. Never echoes stdout or stderr
-/// into returned error strings.
-fn run_creds_subprocess(creds_bin: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+/// appears in `argv`, environment variables, or temporary files. Never echoes stdout into returned
+/// error strings, and escapes at most the first stderr diagnostic line when `creds_bin` fails.
+fn run_creds_subprocess(
+    creds_bin: &Path,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, CredsCallError> {
     let mut cmd = Command::new(creds_bin);
     cmd.env_clear()
         .env("PATH", "/usr/bin")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         cmd.env("XDG_RUNTIME_DIR", runtime);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CredsCallError::Failed(format!("spawn failed: {e}")))?;
 
-    let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
-    let stdout = child.stdout.take().ok_or("missing child stdout")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CredsCallError::Failed("missing child stdin".to_owned()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CredsCallError::Failed("missing child stdout".to_owned()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CredsCallError::Failed("missing child stderr".to_owned()))?;
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_reader = Arc::clone(&timed_out);
 
     // Drain stdout on a helper thread while writing stdin so payloads larger than the OS pipe
-    // buffer (64 KiB) can never deadlock.
-    let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        stdout.take(MAX_ENVELOPE_BYTES + 1).read_to_end(&mut buf)?;
-        Ok(buf)
+    // buffer (64 KiB) can never deadlock. `ZeroVec` guarantees partial plaintext bytes are zeroed
+    // even if a timeout detaches this thread before it finishes.
+    let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = ZeroVec(Vec::new());
+        stdout
+            .take(MAX_ENVELOPE_BYTES + 1)
+            .read_to_end(&mut buf.0)?;
+        if timed_out_reader.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        Ok(buf.take())
+    });
+    let stderr_reader = thread::spawn(move || -> Vec<u8> {
+        let mut stderr = stderr;
+        let mut head = Vec::new();
+        let _ = stderr.by_ref().take(512).read_to_end(&mut head);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        head
     });
 
     let write_res = stdin.write_all(input);
     drop(stdin);
 
-    let deadline = Instant::now() + SYSTEMD_CREDS_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
+                timed_out.store(true, Ordering::Release);
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Ok(Ok(mut partial)) = reader.join() {
-                    zero_slice(&mut partial);
-                }
-                return Err("timed out".to_owned());
+                // Do not `join` reader threads here: if a child spawned a descendant that kept
+                // stdio open, joining would block past the timeout.
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(CredsCallError::TimedOut);
             }
             Err(e) => {
+                timed_out.store(true, Ordering::Release);
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Ok(Ok(mut partial)) = reader.join() {
-                    zero_slice(&mut partial);
-                }
-                return Err(format!("wait failed: {e}"));
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(CredsCallError::Failed(format!("wait failed: {e}")));
             }
         }
     };
 
-    let mut out = reader
+    let mut out = stdout_reader
         .join()
-        .map_err(|_| "stdout reader panicked".to_owned())?
-        .map_err(|e| format!("stdout read failed: {e}"))?;
+        .map_err(|_| CredsCallError::Failed("stdout reader panicked".to_owned()))?
+        .map_err(|e| CredsCallError::Failed(format!("stdout read failed: {e}")))?;
+    let err_head = stderr_reader.join().unwrap_or_default();
 
     if let Err(e) = write_res {
         zero_slice(&mut out);
-        return Err(format!("stdin write failed: {e}"));
+        return Err(CredsCallError::Failed(format!("stdin write failed: {e}")));
     }
     if !status.success() {
         zero_slice(&mut out);
-        return Err(match status.code() {
+        let err_lower = String::from_utf8_lossy(&err_head).to_ascii_lowercase();
+        if (err_lower.contains("unrecognized option") || err_lower.contains("unknown option"))
+            && err_lower.contains("--user")
+        {
+            return Err(CredsCallError::UnsupportedUserOption);
+        }
+        let status_msg = match status.code() {
             Some(code) => format!("exited with status {code}"),
             None => "terminated by signal".to_owned(),
-        });
+        };
+        return Err(CredsCallError::Failed(match first_stderr_line(&err_head) {
+            Some(line) => format!("{status_msg}: {line}"),
+            None => status_msg,
+        }));
     }
     if out.len() as u64 > MAX_ENVELOPE_BYTES {
         zero_slice(&mut out);
-        return Err("output exceeded size limit".to_owned());
+        return Err(CredsCallError::Failed(
+            "output exceeded size limit".to_owned(),
+        ));
     }
     Ok(out)
 }
 
-fn write_atomic(
+fn write_atomic_locked(
     dir: &File,
     dir_path: &Path,
     name: &str,
@@ -716,10 +1097,6 @@ fn write_atomic(
     after_half: impl FnOnce() -> io::Result<()>,
 ) -> SandyardResult<()> {
     private(dir).map_err(at(dir_path))?;
-    let lock_file = File::open(pinned(dir))
-        .map_err(error)
-        .map_err(at(dir_path))?;
-    wait_lock(&lock_file, "the folder of secrets")?;
 
     // If an existing destination entry is present, refuse to overwrite a directory or symlink.
     let file_path = dir_path.join(name);
@@ -781,7 +1158,6 @@ fn write_atomic(
             format!("{file_path:?} is unchanged: {e}"),
         ));
     }
-    let _ = lock_file.sync_all();
     Ok(())
 }
 
@@ -968,5 +1344,170 @@ mod tests {
 
         assert!(remove_secret(&paths, "alpha").unwrap());
         assert!(!remove_secret(&paths, "alpha").unwrap());
+    }
+
+    #[test]
+    fn refuses_plaintext_fallback_when_system_binary_fails_with_varlink_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let (tmp, paths) = test_paths();
+        let sock_path = tmp.path().join("io.systemd.Credentials");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let fail_bin = tmp.path().join("system-creds-fail");
+        fs::write(
+            &fail_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 262 (arch)\"; exit 0; fi\necho \"Failed to encrypt: io.systemd.System\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_bin, Permissions::from_mode(0o700)).unwrap();
+
+        let err = store_secret_with_policy_paths(
+            &paths,
+            "api-key.policy",
+            b"must-not-fall-back-to-plaintext",
+            &fail_bin,
+            true,
+            &sock_path,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            !err.message.contains("Hint:"),
+            "hint must live in Refusal::hint, not message: {}",
+            err.message
+        );
+        for needle in [
+            "3 tries",
+            "TPM2 chip",
+            "This host provides `/run/systemd/io.systemd.Credentials`",
+            "Failed to encrypt: io.systemd.System",
+            "No key was stored",
+        ] {
+            assert!(
+                err.message.contains(needle),
+                "refusal message missing {needle:?}: {}",
+                err.message
+            );
+        }
+        let hint = err.hint.as_deref().expect("refusal must set Refusal::hint");
+        for needle in [
+            "systemd-analyze has-tpm2",
+            "systemctl status systemd-creds.socket",
+            "journalctl -u 'systemd-creds@*'",
+            "On a computer without `systemd-creds --user`, Sandyard keeps keys in a private file that only you can read.",
+        ] {
+            assert!(
+                hint.contains(needle),
+                "refusal hint missing {needle:?}: {hint}"
+            );
+        }
+        let rendered = err.to_string();
+        assert!(rendered.contains("systemd-analyze has-tpm2"));
+        assert!(
+            !secret_exists(&paths, "api-key.policy").unwrap(),
+            "failed encryption with socket present must leave zero secrets stored"
+        );
+
+        // Positive control: without the varlink socket on an unpinned store, non-timeout failure
+        // falls back cleanly to the `0600` private file.
+        let missing_sock = tmp.path().join("absent.Credentials");
+        let mode = store_secret_with_policy_paths(
+            &paths,
+            "api-key.nosock",
+            b"private-file-ok",
+            &fail_bin,
+            true,
+            &missing_sock,
+        )
+        .unwrap();
+        assert_eq!(mode, StorageMode::PrivateFile);
+    }
+
+    #[test]
+    fn creds_refusal_reports_only_found_state_and_uses_hint_field() {
+        let (tmp, paths) = test_paths();
+        let missing_sock = tmp.path().join("absent.Credentials");
+        let fail_bin = tmp.path().join("creds-fail");
+        fs::write(&fail_bin, "#!/bin/sh\necho \"busy\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_bin, Permissions::from_mode(0o700)).unwrap();
+
+        // Unpinned store with no varlink socket present: must NOT falsely claim the host provides
+        // `/run/systemd/io.systemd.Credentials`, and must put guidance in `Refusal::hint`.
+        let err = store_secret_with_policy_paths(
+            &paths,
+            "api-key.nosock-required",
+            b"must-refuse",
+            &fail_bin,
+            false,
+            &missing_sock,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(
+            !err.message.contains("This host provides"),
+            "must not claim host provides socket when absent: {}",
+            err.message
+        );
+        assert!(!err.message.contains("Hint:"));
+        let hint = err.hint.as_deref().expect("hint must be populated");
+        assert!(hint.contains("private file that only you can read"));
+
+        // Pinned store refusal with missing binary also puts guidance in `Refusal::hint`.
+        let missing_bin = tmp.path().join("missing-systemd-creds");
+        let pinned_missing = build_envelope_with(
+            &missing_bin,
+            true,
+            &missing_sock,
+            "api-key.pinned",
+            b"secret",
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(pinned_missing.kind, RefusalKind::MissingProtection);
+        assert!(!pinned_missing.message.contains("Hint:"));
+        assert!(
+            pinned_missing
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.starts_with("Restore `"))
+        );
+
+        // Pinned store failure names pinning rather than host socket presence.
+        let pinned_err = creds_refusal("encrypt the key", "timed out", true, false);
+        assert!(pinned_err.message.contains("already pinned"));
+        assert!(!pinned_err.message.contains("This host provides"));
+        assert!(!pinned_err.message.contains("Hint:"));
+        assert!(pinned_err.hint.is_some());
+    }
+
+    #[test]
+    fn uses_private_file_when_system_binary_version_is_below_256() {
+        use std::os::unix::net::UnixListener;
+
+        let (tmp, paths) = test_paths();
+        let sock_path = tmp.path().join("io.systemd.Credentials");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Exit 1 without mentioning `--user` as unrecognized so only the `< 256` version check
+        // selects `PrivateFile` cleanly instead of retrying and refusing.
+        let v255_bin = tmp.path().join("system-creds-255");
+        fs::write(
+            &v255_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 255 (255.4-1ubuntu8)\"; exit 0; fi\necho \"generic error\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&v255_bin, Permissions::from_mode(0o700)).unwrap();
+
+        let mode = store_secret_with_policy_paths(
+            &paths,
+            "api-key.u24",
+            b"ubuntu-2404-key",
+            &v255_bin,
+            true,
+            &sock_path,
+        )
+        .unwrap();
+        assert_eq!(mode, StorageMode::PrivateFile);
     }
 }

@@ -26,6 +26,17 @@ pub const LIMITS_OF_A_YARD: [&str; 3] = [
     "Flaws in Linux. The yard is no separate computer, and a flaw in the kernel can open it.",
 ];
 
+/// The start of a yard started with `--live` says this, so that the owner knows that one check
+/// on names is gone.
+pub const LIVE_YARD: &str = "This yard runs with --live: only Sandyard's filter checks the names \
+    of servers, and `allow` opens a name at once. nono's list is open here, so nono does not check \
+    them a second time; it still keeps its walls around files, programs and local sockets, and \
+    its record.\n";
+/// Every other start.
+pub const ORDINARY_YARD: &str = "Both nono and Sandyard's filter check each name, and nono reads \
+    its list only at the start, so `allow` works from the next start. To add names while a yard \
+    runs, start it with --live; then only the filter checks them.\n";
+
 pub fn warning(message: &str) -> String {
     format!("sandyard: warning: {message}\n")
 }
@@ -90,6 +101,8 @@ pub struct Start<'a> {
     pub rules: &'a Rules,
     pub variables: &'a [String],
     pub mode: RunMode,
+    /// `--live`: only Sandyard's filter checks names, and `allow` works while the yard runs.
+    pub live: bool,
 }
 
 pub fn start(start: &Start) -> String {
@@ -122,7 +135,14 @@ pub fn start(start: &Start) -> String {
         [] => "No server is on the list, so the yard reaches none.".to_owned(),
         all => format!("Servers on the list: {}.", all.join(", ")),
     };
-    let _ = writeln!(text, " To add one: {}", here("sandyard allow NAME"));
+    let allow = here("sandyard allow NAME");
+    if start.live {
+        let _ = writeln!(text, " To add one at once: {allow}");
+        text += LIVE_YARD;
+    } else {
+        let _ = writeln!(text, " To add one: {allow}");
+        text += ORDINARY_YARD;
+    }
     let github = |s: &AllowedServer| s.host == "github.com" || s.host.ends_with(".github.com");
     if rules.allowed_servers.iter().any(github) {
         text += "GitHub is on the list, so the agent can send data there.\n";
@@ -410,6 +430,89 @@ pub fn allowed(server: &AllowedServer) -> String {
     format!("Allowed from the next start: {server}\n")
 }
 
+/// What the running yards have done with one `allow`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AllowedNow {
+    /// The yard whose rules were written; none for `--global`.
+    pub yard: Option<YardId>,
+    /// Running `--live` yards where the name is open now.
+    pub open: usize,
+    /// Running yards without `--live`, where nono's list holds until their next start.
+    pub next_start: usize,
+    /// Running `--live` yards with a list of their own, which `--global` does not change.
+    pub own_list: usize,
+}
+
+fn yards(n: usize) -> String {
+    match n {
+        1 => "1 running yard".to_owned(),
+        n => format!("{n} running yards"),
+    }
+}
+
+/// The answer of `sandyard allow`.
+pub fn allowed_now(server: &AllowedServer, now: &AllowedNow) -> String {
+    let mut text = match (&now.yard, now.open) {
+        (Some(yard), 1..) => format!(
+            "Allowed: {server}. It is open now in yard {yard}, which runs with --live, and stays on \
+             the list for later starts.\n"
+        ),
+        (None, 1..) => format!(
+            "Allowed: {server}. It is open now in {} with --live, and stays on the list for later \
+             starts.\n",
+            yards(now.open)
+        ),
+        (_, 0) => allowed(server),
+    };
+    match (&now.yard, now.next_start) {
+        (_, 0) => (),
+        (Some(yard), _) => {
+            let _ = writeln!(
+                text,
+                "Yard {yard} runs without --live, so {server} stays refused there until it \
+                 starts again: both nono and Sandyard's filter check each name, and nono reads \
+                 its list only at the start."
+            );
+        }
+        (None, n) => {
+            let _ = writeln!(
+                text,
+                "{} without --live keep{} {server} refused until {} again: nono reads its \
+                 list only at the start.",
+                yards(n),
+                if n == 1 { "s" } else { "" },
+                if n == 1 { "it starts" } else { "they start" },
+            );
+        }
+    }
+    if now.own_list > 0 {
+        let _ = writeln!(
+            text,
+            "{} with --live {} a list of {} own, so {server} stays closed there.",
+            yards(now.own_list),
+            if now.own_list == 1 { "has" } else { "have" },
+            if now.own_list == 1 { "its" } else { "their" },
+        );
+    }
+    text
+}
+
+/// The rules are written, but a running yard did not say what it did.
+pub fn allow_not_confirmed(server: &AllowedServer, now: &AllowedNow, which: &str) -> String {
+    let open = match now.open {
+        0 => String::new(),
+        n => format!(" It is open now in {} with --live.", yards(n)),
+    };
+    format!(
+        "Allowed from the next start: {server}.{open} Whether it is open now could not be \
+         confirmed in: {which}."
+    )
+}
+
+pub const ALLOW_NOT_CONFIRMED_HINT: &str = "The rules on disk name the server, so every next start \
+    allows it. To open it now in a yard that runs with --live, run the same `sandyard allow` again; \
+    if the yard stays unresponsive, stop it with `sandyard stop`.";
+
 pub const STOPPED: &str = "The run has ended.\n";
 
 #[cfg(test)]
@@ -548,6 +651,107 @@ mod tests {
         assert!(!said(RunMode::Unattended, &run_end).contains("blocked  "));
     }
 
+    /// F5, F12 and F13: the start says which kind the yard is, and that a `--live` one relies on
+    /// Sandyard's filter alone for names.
+    #[test]
+    fn the_start_says_who_checks_names_and_when_allow_works() {
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let message = |live| {
+            start(&Start {
+                run: &RunId::new("run").unwrap(),
+                yard: &YardId::new("yard-1").unwrap(),
+                is_first: false,
+                project: &project,
+                copy: None,
+                admitted: vec![],
+                preset: None,
+                other_program: None,
+                has_sign_in: true,
+                rules: &Rules::default(),
+                variables: &[],
+                mode: RunMode::Interactive,
+                live,
+            })
+        };
+        let live = message(true);
+        assert!(
+            live.contains(" To add one at once: sandyard allow NAME\n"),
+            "{live}"
+        );
+        assert!(live.contains(LIVE_YARD), "{live}");
+        assert!(
+            live.contains("only Sandyard's filter checks the names"),
+            "{live}"
+        );
+        assert!(!live.contains(ORDINARY_YARD), "{live}");
+        let ordinary = message(false);
+        assert!(
+            ordinary.contains(" To add one: sandyard allow NAME\n"),
+            "{ordinary}"
+        );
+        assert!(ordinary.contains(ORDINARY_YARD), "{ordinary}");
+        assert!(ordinary.contains("Both nono and Sandyard's filter check each name"));
+        assert!(!ordinary.contains(LIVE_YARD), "{ordinary}");
+    }
+
+    #[test]
+    fn allow_says_where_the_name_is_open_now() {
+        let server = AllowedServer {
+            host: "shop.example".into(),
+            port: 443,
+        };
+        let yard = Some(YardId::new("yard-1").unwrap());
+        let now = |yard: &Option<YardId>, open, next_start, own_list| AllowedNow {
+            yard: yard.clone(),
+            open,
+            next_start,
+            own_list,
+        };
+        assert_eq!(
+            allowed_now(&server, &now(&yard, 0, 0, 0)),
+            "Allowed from the next start: shop.example:443\n"
+        );
+        assert_eq!(
+            allowed_now(&server, &now(&yard, 1, 0, 0)),
+            "Allowed: shop.example:443. It is open now in yard yard-1, which runs with --live, \
+             and stays on the list for later starts.\n"
+        );
+        let ordinary = allowed_now(&server, &now(&yard, 0, 1, 0));
+        assert!(
+            ordinary.starts_with("Allowed from the next start: shop.example:443\n")
+                && ordinary.contains(
+                    "Yard yard-1 runs without --live, so shop.example:443 stays \
+                    refused there until it starts again"
+                ),
+            "{ordinary}"
+        );
+        let global = allowed_now(&server, &now(&None, 2, 1, 1));
+        for part in [
+            "It is open now in 2 running yards with --live",
+            "1 running yard without --live keeps shop.example:443 refused until it starts again",
+            "1 running yard with --live has a list of its own, so shop.example:443 stays closed",
+        ] {
+            assert!(global.contains(part), "{part}: {global}");
+        }
+        let unsure = allow_not_confirmed(&server, &now(&None, 1, 0, 0), "yard yard-2 (gone)");
+        assert!(unsure.starts_with("Allowed from the next start: shop.example:443."));
+        assert!(
+            unsure.contains("open now in 1 running yard with --live"),
+            "{unsure}"
+        );
+        assert!(
+            unsure.ends_with("confirmed in: yard yard-2 (gone)."),
+            "{unsure}"
+        );
+    }
+
     #[test]
     fn codex_explains_device_sign_in_only_before_the_first_sign_in() {
         let preset = crate::presets::codex::preset().unwrap();
@@ -572,6 +776,7 @@ mod tests {
                 rules: &Rules::default(),
                 variables: &[],
                 mode: RunMode::Interactive,
+                live: false,
             })
         };
         let text = message(false);
@@ -618,6 +823,7 @@ mod tests {
                 rules: &rules,
                 variables: &["HOME".to_owned()],
                 mode: RunMode::Interactive,
+                live: false,
             })
         };
         let warning = "GitHub is on the list, so the agent can send data there.\n";

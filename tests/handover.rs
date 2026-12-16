@@ -463,9 +463,7 @@ fn measure_handover() {
         let layout = yards::finalize_staging_yard(&stage).unwrap();
         // The normal end-to-end test covers initial copying. Here prepare
         // independent local objects without timing a scan of all old commits.
-        let clone = Command::new("/usr/bin/git")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        let clone = helpers_git::test_git::git_command(&root)
             .env("HOME", &root)
             .args([
                 "clone",
@@ -481,11 +479,8 @@ fn measure_handover() {
             .unwrap();
         assert!(clone.status.success(), "{clone:?}");
         let git = |args: &[&str]| {
-            let output = Command::new("/usr/bin/git")
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
+            let output = helpers_git::test_git::git_command(&layout.copy_dir)
                 .env("HOME", &root)
-                .current_dir(&layout.copy_dir)
                 .args([
                     "-c",
                     "user.name=Trial",

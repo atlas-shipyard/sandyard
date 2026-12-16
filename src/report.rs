@@ -6,13 +6,18 @@ use crate::{
     types::{RiskCategory::*, *},
     work::REMOVE_WORKTREES,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     fmt::{self, Write as _},
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write},
-    os::{fd::AsFd, unix::fs::FileTypeExt},
+    os::{
+        fd::AsFd,
+        unix::{ffi::OsStrExt, fs::FileTypeExt},
+    },
     path::Path,
 };
 
@@ -40,6 +45,12 @@ pub struct Shown(String);
 impl Shown {
     pub fn new(text: &[u8], max_chars: usize) -> Self {
         Self(escape_untrusted(text, max_chars))
+    }
+
+    /// Escaped text without collapsing consecutive spaces (used for machine-readable JSON so
+    /// distinct paths such as `x  y.sh` and `x y.sh` do not collide).
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
     /// The text in quotes after a word of Sandyard, so that it cannot pass for such a word.
@@ -1006,13 +1017,301 @@ fn taken_back(
     Ok(found)
 }
 
+/// Kebab-case category identifier for a risk group in `sandyard diff --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffRiskCategory {
+    GitHook,
+    HookInstaller,
+    EditorTask,
+    AgentSetting,
+    GitConfiguration,
+    Executable,
+    BuildScript,
+    ExternalSymlink,
+    DependencyFolder,
+}
+
+impl From<RiskCategory> for DiffRiskCategory {
+    fn from(kind: RiskCategory) -> Self {
+        match kind {
+            GitHook => Self::GitHook,
+            HookInstaller => Self::HookInstaller,
+            EditorTask => Self::EditorTask,
+            AgentSetting => Self::AgentSetting,
+            GitConfiguration => Self::GitConfiguration,
+            Executable => Self::Executable,
+            BuildScript => Self::BuildScript,
+            ExternalSymlink => Self::ExternalSymlink,
+            DependencyFolder => Self::DependencyFolder,
+        }
+    }
+}
+
+/// One commit summary in `sandyard diff --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCommit {
+    pub oid: String,
+    pub subject: String,
+}
+
+/// One risk item inside a category group in `sandyard diff --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRiskItem {
+    pub path: String,
+    pub runs_itself: bool,
+    pub commit_count: usize,
+    pub details: Vec<String>,
+}
+
+/// One risk category group in `sandyard diff --json`, matching [`format_review_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRiskGroup {
+    pub category: DiffRiskCategory,
+    pub label: String,
+    pub total: usize,
+    pub more_runs_itself: usize,
+    pub more_other: usize,
+    pub items: Vec<DiffRiskItem>,
+}
+
+/// One admitted-file match in `sandyard diff --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAdmittedItem {
+    pub path: String,
+    pub same_as: Vec<String>,
+    pub commit_count: usize,
+}
+
+/// One file from a commit previously removed from the owner's branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffTakenBackFile {
+    pub path: String,
+    pub commit: DiffCommit,
+}
+
+/// Commits or files previously removed from the owner's branch that would return on `land`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffTakenBack {
+    pub is_any: bool,
+    pub commits_total: usize,
+    pub commits_more: usize,
+    pub commits: Vec<DiffCommit>,
+    pub files_total: usize,
+    pub files_more: usize,
+    pub files: Vec<DiffTakenBackFile>,
+    pub deleted: Vec<String>,
+}
+
+/// One branch, tag, stash, or worktree with commits left behind in the yard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLeftBehind {
+    pub name: String,
+    pub commits: u64,
+}
+
+/// Complete report payload emitted by `sandyard diff --json` (wrapped with `schema_version` by
+/// [`crate::json`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffOutput {
+    pub yard: YardId,
+    pub project: String,
+    pub worktree: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub reviewed: bool,
+    pub files_changed: usize,
+    pub commits_total: usize,
+    pub commits_more: usize,
+    pub commits: Vec<DiffCommit>,
+    pub risks_total: usize,
+    pub risks: Vec<DiffRiskGroup>,
+    pub admitted_total: usize,
+    pub admitted_more: usize,
+    pub admitted: Vec<DiffAdmittedItem>,
+    pub taken_back: DiffTakenBack,
+    pub uncommitted_in_yard: usize,
+    pub more_uncommitted: bool,
+    pub left_behind: Vec<DiffLeftBehind>,
+    pub other_branch_count: usize,
+    pub left_behind_worktrees: Option<String>,
+}
+
+struct RiskGroupView<'a> {
+    category: RiskCategory,
+    label: &'static str,
+    total: usize,
+    more_runs_itself: usize,
+    more_other: usize,
+    items: Vec<&'a RiskItem>,
+}
+
+/// Single shared truncation view for risk groups so plain text and JSON never disagree.
+fn risk_groups(report: &ReviewReport) -> Vec<RiskGroupView<'_>> {
+    report
+        .risks
+        .chunk_by(|a, b| a.category == b.category)
+        .map(|group| {
+            let (first, rest) = group.split_at(group.partition_point(|r| r.runs_itself));
+            let items = first
+                .iter()
+                .take(PER_KIND_FIRST)
+                .chain(rest.iter().take(PER_KIND))
+                .collect();
+            RiskGroupView {
+                category: group[0].category,
+                label: label(group[0].category),
+                total: group.len(),
+                more_runs_itself: first.len().saturating_sub(PER_KIND_FIRST),
+                more_other: rest.len().saturating_sub(PER_KIND),
+                items,
+            }
+        })
+        .collect()
+}
+
+/// Single shared `LIMIT` slice helper so plain text and JSON always show the same count and tail.
+fn capped<T>(items: &[T]) -> (&[T], usize) {
+    let shown = items.len().min(LIMIT);
+    (&items[..shown], items.len() - shown)
+}
+
+fn path_for_json(path: &Path) -> String {
+    match path.to_str() {
+        Some(valid) => valid.to_owned(),
+        None => escape_untrusted(path.as_os_str().as_bytes(), usize::MAX),
+    }
+}
+
+fn project_root_for_json(common_dir: &Path) -> String {
+    if common_dir.file_name() == Some(OsStr::new(".git"))
+        && let Some(parent) = common_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return path_for_json(parent);
+    }
+    path_for_json(common_dir)
+}
+
+fn diff_commit(commit: &CommitSummary) -> DiffCommit {
+    DiffCommit {
+        oid: commit.oid.clone(),
+        subject: commit.subject.as_str().to_owned(),
+    }
+}
+
+/// Builds the versioned JSON payload from the same [`ReviewReport`] that [`format_review_report`]
+/// renders, so text and JSON always report the same commits, risks, counts, and warnings.
+/// Untrusted strings from inside the yard preserve exact spaces via [`Shown::as_str`] while
+/// keeping control/invisible characters, quotes, backslashes, and invalid UTF-8 escaped.
+pub fn diff_output_from_report(
+    yard: &YardId,
+    place: &RecordedPlace,
+    report: &ReviewReport,
+) -> DiffOutput {
+    let (commits_slice, commits_more) = capped(&report.commits);
+    let (admitted_slice, admitted_more) = capped(&report.admitted);
+    let (tb_commits_slice, tb_commits_more) = capped(&report.taken_back.commits);
+    let (tb_files_slice, tb_files_more) = capped(&report.taken_back.files);
+    DiffOutput {
+        yard: yard.clone(),
+        project: project_root_for_json(&place.common_dir),
+        worktree: path_for_json(&place.worktree),
+        branch: report.branch.as_str().to_owned(),
+        base_commit: report.base_commit.clone(),
+        head_commit: report.head_commit.clone(),
+        reviewed: !report.commits.is_empty(),
+        files_changed: report.files_changed,
+        commits_total: report.commits.len(),
+        commits_more,
+        commits: commits_slice.iter().map(diff_commit).collect(),
+        risks_total: report.risks.len(),
+        risks: risk_groups(report)
+            .into_iter()
+            .map(|group| DiffRiskGroup {
+                category: group.category.into(),
+                label: group.label.to_owned(),
+                total: group.total,
+                more_runs_itself: group.more_runs_itself,
+                more_other: group.more_other,
+                items: group
+                    .items
+                    .into_iter()
+                    .map(|item| DiffRiskItem {
+                        path: item.path.as_str().to_owned(),
+                        runs_itself: item.runs_itself,
+                        commit_count: item.commit_count,
+                        details: item.details.iter().map(|d| d.as_str().to_owned()).collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        admitted_total: report.admitted.len(),
+        admitted_more,
+        admitted: admitted_slice
+            .iter()
+            .map(|item| DiffAdmittedItem {
+                path: item.path.as_str().to_owned(),
+                same_as: item.same_as.iter().map(|s| s.as_str().to_owned()).collect(),
+                commit_count: item.commit_count,
+            })
+            .collect(),
+        taken_back: DiffTakenBack {
+            is_any: report.taken_back.is_any,
+            commits_total: report.taken_back.commits.len(),
+            commits_more: tb_commits_more,
+            commits: tb_commits_slice.iter().map(diff_commit).collect(),
+            files_total: report.taken_back.files.len(),
+            files_more: tb_files_more,
+            files: tb_files_slice
+                .iter()
+                .map(|(path, commit)| DiffTakenBackFile {
+                    path: path.as_str().to_owned(),
+                    commit: diff_commit(commit),
+                })
+                .collect(),
+            deleted: report.taken_back.deleted.clone(),
+        },
+        uncommitted_in_yard: report.uncommitted_in_yard,
+        more_uncommitted: report.more_uncommitted,
+        left_behind: report
+            .left_behind
+            .iter()
+            .map(|(name, commits)| DiffLeftBehind {
+                name: name.as_str().to_owned(),
+                commits: *commits,
+            })
+            .collect(),
+        other_branch_count: report.other_branch_count,
+        left_behind_worktrees: report
+            .worktrees
+            .as_ref()
+            .map(|line| line.as_str().to_owned()),
+    }
+}
+
+/// Writes `sandyard diff --json` as one versioned JSON line through [`crate::json::to_line`].
+/// Unlike `ls --json`, a broken pipe fails closed so an incomplete write never counts as reviewed.
+pub fn write_diff_json(
+    yard: &YardId,
+    place: &RecordedPlace,
+    report: &ReviewReport,
+    out: &mut impl Write,
+) -> SandyardResult<()> {
+    let payload = diff_output_from_report(yard, place, report);
+    let line = crate::json::to_line(&payload)?;
+    show(out, &line)
+}
+
 fn list(commits: &[CommitSummary]) -> String {
+    let (shown, more) = capped(commits);
     let mut out = String::new();
-    for c in commits.iter().take(LIMIT) {
+    for c in shown {
         out += &format!("  {} {}\n", c.oid, c.subject)
     }
-    if commits.len() > LIMIT {
-        out += &format!("  {}\n", count(commits.len() - LIMIT, "more commit"));
+    if more > 0 {
+        out += &format!("  {}\n", count(more, "more commit"));
     }
     out
 }
@@ -1021,7 +1320,8 @@ pub fn format_review_report(report: &ReviewReport) -> String {
     let mut out = String::new();
     if !report.admitted.is_empty() {
         out += "Files that you admitted are in the agent's commits. After `land` they are in your history:\n";
-        for item in report.admitted.iter().take(LIMIT) {
+        let (shown, more) = capped(&report.admitted);
+        for item in shown {
             let commits = count(item.commit_count, "commit");
             if item.same_as.is_empty() {
                 out += &format!("  \"{}\" ({commits})\n", item.path);
@@ -1046,8 +1346,8 @@ pub fn format_review_report(report: &ReviewReport) -> String {
                 out += &format!("  \"{}\" ({reason}, {commits})\n", item.path);
             }
         }
-        if report.admitted.len() > LIMIT {
-            out += &format!("  {}\n", count(report.admitted.len() - LIMIT, "more file"));
+        if more > 0 {
+            out += &format!("  {}\n", count(more, "more file"));
         }
     }
     let TakenBack {
@@ -1065,11 +1365,12 @@ pub fn format_review_report(report: &ReviewReport) -> String {
     }
     if !files.is_empty() {
         out += "Your branch had these files in the same version, and does not have them any more, but commits of the agent do. `sandyard land` would bring them back:\n";
-        for (path, commit) in files.iter().take(LIMIT) {
+        let (shown, more) = capped(files);
+        for (path, commit) in shown {
             out += &format!("  \"{path}\" from {} {}\n", commit.oid, commit.subject);
         }
-        if files.len() > LIMIT {
-            out += &format!("  {}\n", count(files.len() - LIMIT, "more file"));
+        if more > 0 {
+            out += &format!("  {}\n", count(more, "more file"));
         }
         out += &format!(
             "If you do not want that, ask the agent to take them out of all its commits, and run `{}` again.\n",
@@ -1089,10 +1390,9 @@ pub fn format_review_report(report: &ReviewReport) -> String {
     if report.risks.is_empty() {
         out += "  none\n";
     }
-    for group in report.risks.chunk_by(|a, b| a.category == b.category) {
-        out += &format!("  {} ({})\n", label(group[0].category), group.len());
-        let (first, rest) = group.split_at(group.partition_point(|r| r.runs_itself));
-        for r in (first.iter().take(PER_KIND_FIRST)).chain(rest.iter().take(PER_KIND)) {
+    for group in risk_groups(report) {
+        out += &format!("  {} ({})\n", group.label, group.total);
+        for r in group.items {
             let details = r.details.iter().map(|detail| format!("{detail}, "));
             let commits = match r.commit_count {
                 0 => "moved by a change of another file".into(),
@@ -1101,15 +1401,14 @@ pub fn format_review_report(report: &ReviewReport) -> String {
             let details = details.collect::<String>();
             out += &format!("    \"{}\" ({details}{commits})\n", r.path);
         }
-        let hidden = first.len().saturating_sub(PER_KIND_FIRST);
-        if hidden > 0 {
+        if group.more_runs_itself > 0 {
             out += &format!(
-                "    WARNING: {hidden} more of the most dangerous kind are not named here. Look for them in the whole change.\n"
+                "    WARNING: {} more of the most dangerous kind are not named here. Look for them in the whole change.\n",
+                group.more_runs_itself
             );
         }
-        if rest.len() > PER_KIND {
-            let hidden = rest.len() - PER_KIND;
-            out += &format!("    {hidden} more are not named\n");
+        if group.more_other > 0 {
+            out += &format!("    {} more are not named\n", group.more_other);
         }
     }
     out += &format!("Commits ({})\n", report.commits.len());
@@ -1207,8 +1506,8 @@ fn screen() -> SandyardResult<BufWriter<File>> {
     Ok(BufWriter::new(out))
 }
 
-/// Implements the `sandyard diff` CLI command and records the reviewed commit for `land`. With
-/// `json`, the report is meant as data, which is not built yet: it refuses, and shows nothing.
+/// Implements the `sandyard diff` CLI command and records the reviewed commit for `land`.
+/// With `json`, writes one versioned JSON object built from the same report as plain `diff`.
 pub fn run_diff_command(
     paths: &SandyardPaths,
     project: Option<&Path>,
@@ -1216,13 +1515,20 @@ pub fn run_diff_command(
     json: bool,
 ) -> SandyardResult<ReviewReport> {
     use crate::yards;
-    if json {
-        return Err(Refusal::not_built("`sandyard diff --json`"));
-    }
     let mut out = screen()?;
     let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
     let layout = yards::find_existing_yard(paths, &project, None, yard)?;
-    crate::land::finish_interrupted(paths, &project, &layout.yard_id)?;
+    if json {
+        let (locked, lock) =
+            yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
+        if let Some(there) = crate::land::finish_locked(&locked, &lock)? {
+            let _ = io::stderr()
+                .lock()
+                .write_all(crate::land::already_landed(&there).as_bytes());
+        }
+    } else {
+        crate::land::finish_interrupted(paths, &project, &layout.yard_id)?;
+    }
     let mut before = yards::read_copy_metadata(&layout.copy_meta_file)?;
     let handover = crate::handover::export_and_import_bundle(paths, &layout, &before)?;
     if before.base_commit != handover.base_commit {
@@ -1252,7 +1558,11 @@ pub fn run_diff_command(
             ),
         ));
     }
-    show_and_record(&locked.copy_meta_file, &handover, &mut out)
+    if json {
+        show_json_and_record(&locked.yard_id, &locked.copy_meta_file, &handover, &mut out)
+    } else {
+        show_and_record(&locked.copy_meta_file, &handover, &mut out)
+    }
 }
 
 fn review(handover: &HandoverSummary, meta: &CopyMetadata) -> SandyardResult<ReviewReport> {
@@ -1326,12 +1636,10 @@ pub fn review_matches(meta: &CopyMetadata, head: &str) -> bool {
         && meta.reviewed_branch.as_ref() == Some(&meta.branch)
 }
 
-/// Caller holds the yard lock across display and publication. A failed repeat
-/// review must not leave an earlier successful review in force.
-pub fn show_and_record(
+fn record_review(
     meta_file: &Path,
     handover: &HandoverSummary,
-    out: &mut impl Write,
+    emit: impl FnOnce(&CopyMetadata, &ReviewReport) -> SandyardResult<()>,
 ) -> SandyardResult<ReviewReport> {
     let mut meta = crate::yards::read_copy_metadata(meta_file)?;
     meta.invalidate_review();
@@ -1343,27 +1651,325 @@ pub fn show_and_record(
         ));
     }
     let report = review(handover, &meta)?;
-    if report.commits.is_empty() {
-        let text = String::from("No new commits\n") + &stays_behind(&report);
-        show(out, &text)?;
-        return Ok(report);
+    emit(&meta, &report)?;
+    if !report.commits.is_empty() {
+        meta.reviewed_commit = Some(report.head_commit.clone());
+        meta.reviewed_base = Some(report.base_commit.clone());
+        meta.reviewed_branch = Some(meta.branch.clone());
+        meta.places_left_behind = report.left_behind.len() + report.other_branch_count;
+        crate::yards::write_copy_metadata(meta_file, &meta)?;
     }
-    write_diff(&handover.review_repo_dir, &report, out)?;
-    meta.reviewed_commit = Some(report.head_commit.clone());
-    meta.reviewed_base = Some(report.base_commit.clone());
-    meta.reviewed_branch = Some(meta.branch.clone());
-    meta.places_left_behind = report.left_behind.len() + report.other_branch_count;
-    crate::yards::write_copy_metadata(meta_file, &meta)?;
     Ok(report)
 }
 
-/// Take this test away when `diff --json` is built (along with its line in `cli::refuse_unbuilt`).
+/// Caller holds the yard lock across display and publication. A failed repeat
+/// review must not leave an earlier successful review in force.
+pub fn show_and_record(
+    meta_file: &Path,
+    handover: &HandoverSummary,
+    out: &mut impl Write,
+) -> SandyardResult<ReviewReport> {
+    record_review(meta_file, handover, |_, report| {
+        if report.commits.is_empty() {
+            let text = String::from("No new commits\n") + &stays_behind(report);
+            show(out, &text)
+        } else {
+            write_diff(&handover.review_repo_dir, report, out)
+        }
+    })
+}
+
+/// JSON counterpart of [`show_and_record`]: writes one versioned JSON object built from the same
+/// [`ReviewReport`] and records the review only after the entire line is flushed.
+pub fn show_json_and_record(
+    yard: &YardId,
+    meta_file: &Path,
+    handover: &HandoverSummary,
+    out: &mut impl Write,
+) -> SandyardResult<ReviewReport> {
+    record_review(meta_file, handover, |meta, report| {
+        write_diff_json(yard, &meta.place, report, out)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::cli::assert_not_built;
+    use super::*;
+    use crate::json::{SCHEMA_VERSION, VERSION_FIELD};
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+
+    const DIFF_SCHEMA: &str = include_str!("../docs/schema/diff.json");
+
+    fn validator() -> jsonschema::Validator {
+        let schema: Value = serde_json::from_str(DIFF_SCHEMA).unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    fn sample_place() -> RecordedPlace {
+        RecordedPlace {
+            worktree: PathBuf::from("/projects/my  shop-wt"),
+            git_dir: PathBuf::from("/projects/my  shop/.git/worktrees/my  shop-wt"),
+            common_dir: PathBuf::from("/projects/my  shop/.git"),
+        }
+    }
+
+    fn complete_report() -> ReviewReport {
+        ReviewReport {
+            base_commit: "1111111111111111111111111111111111111111".to_owned(),
+            head_commit: "2222222222222222222222222222222222222222".to_owned(),
+            branch: Shown::new(b"feat/two  spaces", 180),
+            admitted: vec![
+                AdmittedItem {
+                    path: Shown::new(b"data/my  sample.csv", usize::MAX),
+                    same_as: vec![],
+                    commit_count: 1,
+                },
+                AdmittedItem {
+                    path: Shown::new(b"copy/my  secret.csv", usize::MAX),
+                    same_as: vec![Shown::new(b"data/my  sample.csv", usize::MAX)],
+                    commit_count: 2,
+                },
+            ],
+            commits: vec![CommitSummary {
+                oid: "2222222222222222222222222222222222222222".to_owned(),
+                subject: Shown::new(b"Add  task config", 200),
+            }],
+            taken_back: TakenBack {
+                is_any: true,
+                commits: vec![CommitSummary {
+                    oid: "3333333333333333333333333333333333333333".to_owned(),
+                    subject: Shown::new(b"Removed  commit", 200),
+                }],
+                files: vec![(
+                    Shown::new(b"restored  file.txt", usize::MAX),
+                    CommitSummary {
+                        oid: "4444444444444444444444444444444444444444".to_owned(),
+                        subject: Shown::new(b"Earlier  file commit", 200),
+                    },
+                )],
+                deleted: vec!["5555555555555555555555555555555555555555".to_owned()],
+            },
+            files_changed: 11,
+            uncommitted_in_yard: 10_000,
+            more_uncommitted: true,
+            left_behind: vec![(Shown::again("side  branch"), 2)],
+            other_branch_count: 3,
+            worktrees: Some(Shown::again(
+                "1 further worktree, where files can be that are not committed: \"../extra  wt\"",
+            )),
+            risks: vec![
+                RiskItem {
+                    category: GitHook,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b".githooks/pre-commit", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: HookInstaller,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b".npmrc", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: EditorTask,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b".vscode/tasks.json", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: AgentSetting,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b"CLAUDE.md", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: GitConfiguration,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b".gitattributes", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: Executable,
+                    runs_itself: false,
+                    commit_count: 1,
+                    path: Shown::new(b"bin/x  y.sh", usize::MAX),
+                    details: vec![Shown::from("became executable")],
+                },
+                RiskItem {
+                    category: Executable,
+                    runs_itself: false,
+                    commit_count: 1,
+                    path: Shown::new(b"bin/x y.sh", usize::MAX),
+                    details: vec![Shown::from("became executable")],
+                },
+                RiskItem {
+                    category: BuildScript,
+                    runs_itself: true,
+                    commit_count: 1,
+                    path: Shown::new(b"Makefile", usize::MAX),
+                    details: vec![],
+                },
+                RiskItem {
+                    category: ExternalSymlink,
+                    runs_itself: true,
+                    commit_count: 0,
+                    path: Shown::new(b"escape", usize::MAX),
+                    details: vec![
+                        Shown::quoted("to ", b"/etc/my  passwd"),
+                        Shown::quoted("ends outside the project at ", b"/etc/my  passwd"),
+                    ],
+                },
+                RiskItem {
+                    category: DependencyFolder,
+                    runs_itself: false,
+                    commit_count: 1,
+                    path: Shown::new(b"vendor", usize::MAX),
+                    details: vec![Shown("1 file".to_owned())],
+                },
+            ],
+        }
+    }
 
     #[test]
-    fn diff_json_says_that_it_is_not_built() {
-        assert_not_built(&["diff", "--json"], "`sandyard diff --json`");
+    fn diff_json_pins_every_field_and_category_and_preserves_spaces() {
+        let yard = YardId::new("yard-1").unwrap();
+        let place = sample_place();
+        let report = complete_report();
+        let mut wire = Vec::new();
+        write_diff_json(&yard, &place, &report, &mut wire).unwrap();
+        let line = String::from_utf8(wire).unwrap();
+
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        assert!(line.starts_with("{\"schema_version\":1,"), "{line}");
+        let trimmed = line.trim_end_matches('\n');
+        assert_eq!(escape_control_chars(trimmed, false), trimmed);
+
+        // Exact golden line with every list non-empty, every nullable field set, all nine risk
+        // categories present, and consecutive spaces preserved in EVERY text field.
+        let golden = concat!(
+            r#"{"schema_version":1,"#,
+            r#""admitted":[{"commit_count":1,"path":"data/my  sample.csv","same_as":[]},{"commit_count":2,"path":"copy/my  secret.csv","same_as":["data/my  sample.csv"]}],"#,
+            r#""admitted_more":0,"admitted_total":2,"#,
+            r#""base_commit":"1111111111111111111111111111111111111111","#,
+            r#""branch":"feat/two  spaces","#,
+            r#""commits":[{"oid":"2222222222222222222222222222222222222222","subject":"Add  task config"}],"#,
+            r#""commits_more":0,"commits_total":1,"#,
+            r#""files_changed":11,"#,
+            r#""head_commit":"2222222222222222222222222222222222222222","#,
+            r#""left_behind":[{"commits":2,"name":"side  branch"}],"#,
+            r#""left_behind_worktrees":"1 further worktree, where files can be that are not committed: \"../extra  wt\"","#,
+            r#""more_uncommitted":true,"other_branch_count":3,"#,
+            r#""project":"/projects/my  shop","reviewed":true,"#,
+            r#""risks":["#,
+            r#"{"category":"git-hook","items":[{"commit_count":1,"details":[],"path":".githooks/pre-commit","runs_itself":true}],"label":"Git hooks can run when you commit","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"hook-installer","items":[{"commit_count":1,"details":[],"path":".npmrc","runs_itself":true}],"label":"Installers and package settings can run commands or set up hooks","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"editor-task","items":[{"commit_count":1,"details":[],"path":".vscode/tasks.json","runs_itself":true}],"label":"Editor and shell tasks can run when you open a project","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"agent-setting","items":[{"commit_count":1,"details":[],"path":"CLAUDE.md","runs_itself":true}],"label":"Instructions and settings can steer an agent","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"git-configuration","items":[{"commit_count":1,"details":[],"path":".gitattributes","runs_itself":true}],"label":"Git settings can affect checkout and submodules","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"executable","items":[{"commit_count":1,"details":["became executable"],"path":"bin/x  y.sh","runs_itself":false},{"commit_count":1,"details":["became executable"],"path":"bin/x y.sh","runs_itself":false}],"label":"Executable files can run as programs","more_other":0,"more_runs_itself":0,"total":2},"#,
+            r#"{"category":"build-script","items":[{"commit_count":1,"details":[],"path":"Makefile","runs_itself":true}],"label":"Build scripts can run during builds or automation","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"external-symlink","items":[{"commit_count":0,"details":["to \"/etc/my  passwd\"","ends outside the project at \"/etc/my  passwd\""],"path":"escape","runs_itself":true}],"label":"Links can leave the project, enter .git or have no clear end","more_other":0,"more_runs_itself":0,"total":1},"#,
+            r#"{"category":"dependency-folder","items":[{"commit_count":1,"details":["1 file"],"path":"vendor","runs_itself":false}],"label":"Dependency folders can supply code to the project","more_other":0,"more_runs_itself":0,"total":1}"#,
+            r#"],"risks_total":10,"#,
+            r#""taken_back":{"commits":[{"oid":"3333333333333333333333333333333333333333","subject":"Removed  commit"}],"commits_more":0,"commits_total":1,"deleted":["5555555555555555555555555555555555555555"],"files":[{"commit":{"oid":"4444444444444444444444444444444444444444","subject":"Earlier  file commit"},"path":"restored  file.txt"}],"files_more":0,"files_total":1,"is_any":true},"#,
+            r#""uncommitted_in_yard":10000,"worktree":"/projects/my  shop-wt","yard":"yard-1"}"#,
+        );
+        assert_eq!(trimmed, golden);
+
+        let value: Value = serde_json::from_str(trimmed).unwrap();
+        let v = validator();
+        assert!(
+            v.is_valid(&value),
+            "diff --json failed schema: {:?}",
+            v.iter_errors(&value).collect::<Vec<_>>()
+        );
+        let roundtrip: DiffOutput = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(roundtrip, diff_output_from_report(&yard, &place, &report));
+
+        // Consecutive spaces remain intact across EVERY text field in JSON (not only paths).
+        assert_eq!(roundtrip.project, "/projects/my  shop");
+        assert_eq!(roundtrip.worktree, "/projects/my  shop-wt");
+        assert_eq!(roundtrip.branch, "feat/two  spaces");
+        assert_eq!(roundtrip.commits[0].subject, "Add  task config");
+        assert_eq!(roundtrip.admitted[0].path, "data/my  sample.csv");
+        assert_eq!(roundtrip.admitted[1].path, "copy/my  secret.csv");
+        assert_eq!(roundtrip.admitted[1].same_as, vec!["data/my  sample.csv"]);
+        assert_eq!(roundtrip.taken_back.commits[0].subject, "Removed  commit");
+        assert_eq!(roundtrip.taken_back.files[0].path, "restored  file.txt");
+        assert_eq!(
+            roundtrip.taken_back.files[0].commit.subject,
+            "Earlier  file commit"
+        );
+        assert_eq!(roundtrip.left_behind[0].name, "side  branch");
+        assert_eq!(
+            roundtrip.left_behind_worktrees.as_deref(),
+            Some("1 further worktree, where files can be that are not committed: \"../extra  wt\"")
+        );
+        let exec_group = roundtrip
+            .risks
+            .iter()
+            .find(|g| g.category == DiffRiskCategory::Executable)
+            .unwrap();
+        assert_eq!(exec_group.items[0].path, "bin/x  y.sh");
+        assert_eq!(exec_group.items[1].path, "bin/x y.sh");
+        assert_ne!(exec_group.items[0].path, exec_group.items[1].path);
+        let symlink_group = roundtrip
+            .risks
+            .iter()
+            .find(|g| g.category == DiffRiskCategory::ExternalSymlink)
+            .unwrap();
+        assert_eq!(
+            symlink_group.items[0].details,
+            vec![
+                "to \"/etc/my  passwd\"",
+                "ends outside the project at \"/etc/my  passwd\"",
+            ]
+        );
+
+        // Wrong schema_version must be rejected.
+        let mut wrong_version = value;
+        wrong_version[VERSION_FIELD] = json!(SCHEMA_VERSION + 1);
+        assert!(!v.is_valid(&wrong_version));
+    }
+
+    #[test]
+    fn diff_json_escapes_control_chars_and_refuses_broken_pipe() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "reader gone"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let yard = YardId::new("yard-1").unwrap();
+        let place = sample_place();
+        let mut report = complete_report();
+        report.commits[0].subject = Shown::new(
+            b"hi \x1b[31m \xe2\x80\xae\",\"schema_version\":99,\"x\":\"",
+            200,
+        );
+
+        let mut wire = Vec::new();
+        write_diff_json(&yard, &place, &report, &mut wire).unwrap();
+        let line = String::from_utf8(wire).unwrap();
+        let trimmed = line.trim_end_matches('\n');
+        assert_eq!(escape_control_chars(trimmed, false), trimmed);
+
+        let parsed: Value = serde_json::from_str(trimmed).unwrap();
+        assert_eq!(parsed[VERSION_FIELD], SCHEMA_VERSION);
+        assert!(validator().is_valid(&parsed));
+        assert!(parsed.get("x").is_none());
+
+        let err = write_diff_json(&yard, &place, &report, &mut BrokenPipeWriter).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::OutputFailed);
     }
 }

@@ -57,7 +57,8 @@ def merge(files, base):
                 for part, value in (("base", base[name]), ("new", text)):
                     with open(os.path.join(folder, part), "w", encoding="utf-8") as file:
                         file.write(value)
-                text = subprocess.run(["git", "merge-file", "-p", name, os.path.join(folder, "base"),
+                text = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                                       "merge-file", "-p", name, os.path.join(folder, "base"),
                                        os.path.join(folder, "new")], check=True, capture_output=True, text=True).stdout
         if name == "requirements.txt" and os.path.exists(name):  # One line for each package.
             with open(name, encoding="utf-8") as file:
@@ -74,9 +75,9 @@ def write(files):
 
 
 def commit(message):
-    subprocess.run(["git", "add", "-A"], check=True)
-    subprocess.run(["git", "-c", "user.name=Agent", "-c", "user.email=agent@example.invalid", "commit", "-q",
-                    "-m", message], check=True)
+    subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "add", "-A"], check=True)
+    subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=Agent",
+                    "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", message], check=True)
 
 
 def install(name, fake):

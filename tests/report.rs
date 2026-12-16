@@ -1,3 +1,6 @@
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use sandyard::{
     report::*,
     types::{RiskCategory::*, *},
@@ -14,12 +17,8 @@ use std::{
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let result = Command::new("/usr/bin/git")
-        .env_clear()
-        .env("PATH", "/usr/bin")
+    let result = test_git::git_command(dir)
         .env("HOME", dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(dir)
         .args([
             "-c",
             "user.name=Tester",
@@ -1127,11 +1126,8 @@ fn a_long_subject_is_shortened() {
     let object = git(p, &["hash-object", "-w", "Makefile"]);
     let list = format!("100644 blob {object}\t{}\n", "x".repeat(1_100_000));
     put(p, "list", list);
-    let tree = Command::new("/usr/bin/git")
-        .env_clear()
+    let tree = test_git::git_command(p)
         .env("HOME", p)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(p)
         .arg("mktree")
         .stdin(fs::File::open(p.join("list")).unwrap())
         .output()
@@ -1492,11 +1488,9 @@ fn a_closed_output_is_refused_before_anything_else() {
 /// Writes commits after `base` without a file on the disk, and makes the last one the head.
 fn import(p: &Path, base: &str, commits: impl Iterator<Item = String>) {
     use std::{io::Write, process::Stdio};
-    let mut import = Command::new("/usr/bin/git")
-        .args(["fast-import", "--quiet", "--force"])
-        .env_clear()
+    let mut import = test_git::git_command(p)
         .env("HOME", p)
-        .current_dir(p)
+        .args(["fast-import", "--quiet", "--force"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();

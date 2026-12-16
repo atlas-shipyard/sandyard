@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod cgroup;
 pub mod failpoints;
+pub mod git;
 mod launch;
 pub mod names;
 mod observer;

@@ -26,6 +26,26 @@ const ABOVE: &str = "\
 These connections were blocked. Only the owner of this computer can allow one, outside of this \
 yard.\n\n";
 const MORE: &str = "There may be more. The owner sees all of them with: sandyard log\n";
+/// The agent of a `--live` yard reads this first, also before anything was blocked.
+const LIVE: &str = "\
+This yard runs with --live: only Sandyard's filter checks the names of servers here, and a name \
+that the owner allows opens at once, while the yard runs.\n";
+
+/// When `sandyard allow` lets a name through in the yard that a hint is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Moment {
+    /// Every yard but a running `--live` one: nono reads its list once, at the start.
+    #[default]
+    NextStart,
+    /// A running `--live` yard, where the filter alone decides and takes the change at once.
+    AtOnce,
+}
+
+impl Moment {
+    pub fn of_run(live: bool) -> Self {
+        if live { Self::AtOnce } else { Self::NextStart }
+    }
+}
 
 /// nono refuses the first two whatever the list says. The others mean this computer, and the
 /// filter never connects to it.
@@ -111,21 +131,37 @@ pub(crate) fn same_server(a: &BlockedHint, b: &BlockedHint) -> bool {
     a.port == b.port && name(a) == name(b)
 }
 
+/// Whether a hint is about `server`, also when the yard has spelled its name differently.
+pub(crate) fn is_about(hint: &BlockedHint, server: &AllowedServer) -> bool {
+    let named = validate_server_target(&format!("{}:{}", hint.host, hint.port));
+    named.is_ok_and(|named| &named == server)
+}
+
 /// The lines for the owner. The agent reads the same ones, without the place of the project.
+/// `allow` works from the next start, as in every yard that does not run with `--live`.
 pub fn format_owner_hint(hint: &BlockedHint) -> String {
-    hint_for_owner(hint, "")
+    format_owner_hint_at(hint, Moment::NextStart)
+}
+
+/// The same for a yard where `allow` works at `moment`.
+pub fn format_owner_hint_at(hint: &BlockedHint, moment: Moment) -> String {
+    hint_for_owner_at(hint, "", moment)
 }
 
 /// `by` says who has refused, for the log, which has the decisions of both.
 pub(crate) fn hint_for_owner(hint: &BlockedHint, by: &str) -> String {
+    hint_for_owner_at(hint, by, Moment::NextStart)
+}
+
+fn hint_for_owner_at(hint: &BlockedHint, by: &str, moment: Moment) -> String {
     let mut hint = hint.clone();
     if !hint.allow_command.is_empty() {
         hint.allow_command = here(&hint.allow_command);
     }
-    hint_lines(&hint, by)
+    hint_lines(&hint, by, moment)
 }
 
-fn hint_lines(hint: &BlockedHint, by: &str) -> String {
+fn hint_lines(hint: &BlockedHint, by: &str, moment: Moment) -> String {
     let BlockedHint {
         host,
         port,
@@ -134,7 +170,11 @@ fn hint_lines(hint: &BlockedHint, by: &str) -> String {
     } = hint;
     let mut text = format!("  blocked  {host}, port {port}{by}. {reason}\n");
     if !allow_command.is_empty() {
-        text += &format!("           To allow it from the next start: {allow_command}\n");
+        let when = match moment {
+            Moment::NextStart => "from the next start",
+            Moment::AtOnce => "at once, while this --live yard runs",
+        };
+        text += &format!("           To allow it {when}: {allow_command}\n");
     }
     text
 }
@@ -144,10 +184,23 @@ fn hint_lines(hint: &BlockedHint, by: &str) -> String {
 /// The file is replaced as a whole, so nobody ever reads half of it. The yard must therefore
 /// show the folder of `path`: a mount of the file alone would go on showing the old one.
 pub fn write_agent_blocked_file(path: &Path, hints: &[BlockedHint]) -> SandyardResult<()> {
-    let mut text = if hints.is_empty() { NOTHING } else { ABOVE }.to_owned();
+    write_agent_blocked_file_at(path, hints, Moment::NextStart)
+}
+
+/// The same for a yard where `allow` works at `moment`.
+pub fn write_agent_blocked_file_at(
+    path: &Path,
+    hints: &[BlockedHint],
+    moment: Moment,
+) -> SandyardResult<()> {
+    let mut text = match moment {
+        Moment::AtOnce => LIVE.to_owned(),
+        Moment::NextStart => String::new(),
+    };
+    text += if hints.is_empty() { NOTHING } else { ABOVE };
     let mut more = hints.len() >= MAX_HINTS;
     for hint in hints {
-        let lines = hint_lines(hint, "");
+        let lines = hint_lines(hint, "", moment);
         if text.len() + lines.len() + MORE.len() > MAX_BLOCKED_FILE_BYTES {
             more = true;
             break;

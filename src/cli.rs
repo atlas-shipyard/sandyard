@@ -16,8 +16,7 @@ use crate::types::{
 };
 use crate::{
     admit, attach, check, checkpoint, control, delete, filter, follow, keys, land, log, ls,
-    printed, publish, push, report, routes, rules, run, service, session, setup, starter,
-    supervisor,
+    printed, publish, push, report, routes, run, service, session, setup, starter, supervisor,
 };
 
 /// Runs a coding agent in a yard: a closed place with its own copy of your project.
@@ -121,7 +120,7 @@ pub enum Command {
     /// Check every protection that a yard needs on this computer.
     Check,
 
-    /// Let a yard reach one more server, from its next start.
+    /// Let a yard reach one more server, from its next start, or at once in a running live yard.
     Allow {
         /// The server as NAME or NAME:PORT. Without a port it is 443, and 80 is always refused.
         #[arg(value_name = "SERVER")]
@@ -446,29 +445,22 @@ impl Command {
 /// is built, its line goes from here.
 fn refuse_unbuilt(command: &Command) -> SandyardResult<()> {
     let unbuilt = |what: &str| Err(Refusal::not_built(what));
-    match command {
-        Command::Run {
-            live,
-            read_only,
-            env,
-            detach_keys,
-            ..
-        } => {
-            if *live {
-                return unbuilt("`sandyard run --live`");
-            }
-            if !read_only.is_empty() {
-                return unbuilt("`sandyard run --read-only`");
-            }
-            if !env.is_empty() {
-                return unbuilt("`sandyard run -e`");
-            }
-            if detach_keys.is_some() {
-                return unbuilt("`sandyard run --detach-keys`");
-            }
+    if let Command::Run {
+        read_only,
+        env,
+        detach_keys,
+        ..
+    } = command
+    {
+        if !read_only.is_empty() {
+            return unbuilt("`sandyard run --read-only`");
         }
-        Command::Diff { json: true, .. } => return unbuilt("`sandyard diff --json`"),
-        _ => (),
+        if !env.is_empty() {
+            return unbuilt("`sandyard run -e`");
+        }
+        if detach_keys.is_some() {
+            return unbuilt("`sandyard run --detach-keys`");
+        }
     }
     Ok(())
 }
@@ -695,9 +687,7 @@ pub fn dispatch_result(
             global,
             place,
         } => {
-            let (project, yard) = (place.project.as_deref(), place.yard.as_ref());
-            let server = rules::run_allow_command(paths, &target, project, yard, global)?;
-            say(&run::texts::allowed(&server));
+            control::run_allow_command(paths, &target, global, place.project(), place.yard())?;
             Ok(0)
         }
         Command::Deny {
@@ -1290,11 +1280,7 @@ mod tests {
     fn every_option_that_is_not_built_says_so() {
         for (words, what) in [
             (
-                &["run", "--live", "--", "true"][..],
-                "`sandyard run --live`",
-            ),
-            (
-                &["run", "--read-only", "/a", "--", "true"],
+                &["run", "--read-only", "/a", "--", "true"][..],
                 "`sandyard run --read-only`",
             ),
             (&["run", "-e", "A=b", "--", "true"], "`sandyard run -e`"),

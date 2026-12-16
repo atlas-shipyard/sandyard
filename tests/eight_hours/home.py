@@ -39,9 +39,15 @@ def git(folder, *words, **more):
     """Git without any settings of a person, and without what a project could switch on."""
     env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_AUTHOR_DATE": DATE, "GIT_COMMITTER_DATE": DATE, "GIT_OPTIONAL_LOCKS": "0"}
-    quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0"]
-    out = subprocess.run(["/usr/bin/git", *quiet, *words], cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                         capture_output=True, text=True, errors="replace", **more)
+    quiet = [
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+    ]
+    out = subprocess.run(
+        ["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *quiet, *words],
+        cwd=folder, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, errors="replace", **more,
+    )
     if out.returncode:
         raise RuntimeError(f"git {words[0]} failed: {out.stderr[-300:]}")
     return out.stdout.strip()

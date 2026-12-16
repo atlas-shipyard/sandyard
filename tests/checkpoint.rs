@@ -1,0 +1,1837 @@
+//! Integration and protection tests for `sandyard checkpoint` and `sandyard undo` (F95, F96).
+
+mod helpers;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Permissions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+use helpers::failpoints::{git, names, roles, until};
+use helpers::owner::{Owner, end};
+use sandyard::reserve::check_disk_above_reserve;
+use sandyard::types::{REFUSAL_EXIT_CODE, SandyardPaths, YardId};
+use sandyard::yards::{read_copy_metadata, write_copy_metadata};
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn role() {
+        roles();
+    }
+    role
+};
+
+/// Non-disk tests hold a shared read guard so they run in parallel under `--test-threads=2`,
+/// while tests that calibrate `disk_reserve` against live free disk blocks hold an exclusive
+/// write guard so no sibling test allocates or frees blocks during the measurement window.
+static DISK_RESERVE_TURN: RwLock<()> = RwLock::new(());
+
+fn shared_disk() -> RwLockReadGuard<'static, ()> {
+    DISK_RESERVE_TURN.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn exclusive_disk() -> RwLockWriteGuard<'static, ()> {
+    DISK_RESERVE_TURN.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryState {
+    Dir { mode: u32 },
+    File { mode: u32, bytes: Vec<u8> },
+    Symlink { target: Vec<u8> },
+    Special { mode: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeSnapshot {
+    entries: BTreeMap<PathBuf, EntryState>,
+    /// Groups of relative paths within the tree that share the same hard-linked inode.
+    hardlink_groups: BTreeSet<Vec<PathBuf>>,
+}
+
+/// Captures every directory, file, mode, symlink target, and internal hard-link relationship below
+/// `root` without following any symlink.
+fn snapshot(root: &Path) -> TreeSnapshot {
+    let mut entries = BTreeMap::new();
+    let mut by_inode: BTreeMap<(u64, u64), Vec<PathBuf>> = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("symlink_metadata({path:?}): {e}"));
+        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+        let ft = meta.file_type();
+        let mode = meta.mode() & 0o7777;
+        let state = if ft.is_dir() {
+            for item in fs::read_dir(&path).unwrap_or_else(|e| panic!("read_dir({path:?}): {e}")) {
+                stack.push(item.unwrap().path());
+            }
+            EntryState::Dir { mode }
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&path).unwrap().into_os_string();
+            EntryState::Symlink {
+                target: target.as_os_str().as_bytes().to_vec(),
+            }
+        } else if ft.is_file() {
+            by_inode
+                .entry((meta.dev(), meta.ino()))
+                .or_default()
+                .push(rel.clone());
+            let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read({path:?}): {e}"));
+            EntryState::File { mode, bytes }
+        } else {
+            EntryState::Special { mode }
+        };
+        entries.insert(rel, state);
+    }
+
+    let hardlink_groups = by_inode
+        .into_values()
+        .filter_map(|mut group| {
+            if group.len() > 1 {
+                group.sort();
+                Some(group)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    TreeSnapshot {
+        entries,
+        hardlink_groups,
+    }
+}
+
+/// Searches every non-symlink file and path name below `root` (without following symlinks) for
+/// `needle`.
+fn find_marker_no_follow(root: &Path, needle: &str) -> Vec<PathBuf> {
+    if fs::symlink_metadata(root).is_err() {
+        return Vec::new();
+    }
+    let needle_bytes = needle.as_bytes();
+    let contains = |hay: &[u8]| hay.windows(needle_bytes.len()).any(|w| w == needle_bytes);
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if contains(path.as_os_str().as_bytes()) {
+            hits.push(path.clone());
+        }
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if let Ok(rd) = fs::read_dir(&path) {
+                for item in rd.flatten() {
+                    stack.push(item.path());
+                }
+            }
+        } else if ft.is_symlink() {
+            if let Ok(target) = fs::read_link(&path)
+                && contains(target.as_os_str().as_bytes())
+            {
+                hits.push(path);
+            }
+        } else if ft.is_file()
+            && let Ok(bytes) = fs::read(&path)
+            && contains(&bytes)
+        {
+            hits.push(path);
+        }
+    }
+    hits
+}
+
+fn sole_copy_dir(paths: &SandyardPaths, yard: &str) -> PathBuf {
+    let yard_dir = paths.yards_dir.join(yard);
+    let mut copies: Vec<String> = names(&yard_dir)
+        .into_iter()
+        .filter(|n| n.starts_with("copy-") && !n.contains('.'))
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "expected 1 copy in {yard_dir:?}: {copies:?}"
+    );
+    yard_dir.join(copies.pop().unwrap())
+}
+
+fn yard_shell_script(script: &str) -> String {
+    helpers::git::with_no_auto_maintenance_sh(&format!("set -eu\n{script}"))
+}
+
+fn run_in_yard(owner: &Owner, script: &str) -> (String, String) {
+    let full = yard_shell_script(script);
+    let mut cmd = owner.sandyard();
+    cmd.args([
+        "run",
+        "--memory",
+        "256M",
+        "--max-processes",
+        "96",
+        "--cpus",
+        "1",
+        "--time-limit",
+        "60s",
+        "--",
+        "/bin/sh",
+        "-c",
+        &full,
+    ])
+    .stdin(Stdio::null());
+    let (code, out, err) = end(&mut cmd);
+    assert_eq!(code, Some(0), "yard run failed:\nout:\n{out}\nerr:\n{err}");
+    owner.nothing_is_left();
+    (out, err)
+}
+
+fn available_bytes(path: &Path) -> u64 {
+    let file = File::open(path).unwrap();
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: `file` is open and `stat` has space for one `statvfs` record.
+    assert_eq!(
+        unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: `fstatvfs` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    stat.f_bavail * stat.f_frsize
+}
+
+fn write_incompressible(path: &Path, len: usize) {
+    // Deterministic xorshift64 stream so filesystems with transparent compression still allocate
+    // real data blocks without reading `/dev/urandom` slowly.
+    let mut buf = vec![0u8; len];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in buf.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = state.to_le_bytes();
+    }
+    let mut f = File::create_new(path).unwrap();
+    f.write_all(&buf).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let owner_project_before = snapshot(&project);
+
+    // First start creates `yard-1` and its copy.
+    run_in_yard(&owner, "true");
+
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let yard_home = owner.home("yard-1");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+    let meta_path = copy_dir.with_extension("json");
+
+    // Plant false sign-in markers in the yard's home.
+    let sign_in_marker = "FAKE_SIGN_IN_TOKEN_F95_NEVER_CHECKPOINTED";
+    let claude_creds = yard_home.join(".claude/.credentials.json");
+    fs::create_dir_all(claude_creds.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_creds,
+        format!("{{\"accessToken\":\"{sign_in_marker}\"}}\n"),
+    )
+    .unwrap();
+    let codex_auth = yard_home.join(".codex/auth.json");
+    fs::create_dir_all(codex_auth.parent().unwrap()).unwrap();
+    fs::write(&codex_auth, format!("{{\"token\":\"{sign_in_marker}\"}}\n")).unwrap();
+
+    // Build rich state inside the yard's copy: committed work, staged changes, unstaged edits,
+    // untracked files, permissions (0755, 0444, 0555 dir), empty dir, symlinks, and hardlinks.
+    let copy_marker = "COPY_STATE_AT_CHECKPOINT_ONE";
+    run_in_yard(
+        &owner,
+        &format!(
+            r#"
+            printf 'committed-v1\n' > file
+            printf '#!/bin/sh\necho {copy_marker}\n' > tool.sh
+            chmod 0755 tool.sh
+            git add file tool.sh
+            git commit -qm "commit before checkpoint"
+
+            printf 'staged-uncommitted\n' > staged.txt
+            git add staged.txt
+
+            printf 'committed-v1-plus-dirty-edit\n' > file
+            printf 'readonly-note\n' > readonly.txt
+            chmod 0444 readonly.txt
+
+            mkdir empty_dir
+            mkdir -p locked_dir
+            printf 'inside-locked\n' > locked_dir/item.txt
+            chmod 0555 locked_dir
+
+            ln -s tool.sh rel_link
+            ln -s /nowhere/missing_target broken_link
+
+            printf 'shared-hardlink-body\n' > hard_a
+            ln hard_a hard_b
+            "#
+        ),
+    );
+
+    let at_checkpoint_1 = snapshot(&copy_dir);
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "checkpoint 1 failed: {out}{err}");
+    assert!(
+        out.contains("Saved checkpoint 000001 of yard yard-1."),
+        "unexpected output: {out}"
+    );
+
+    let checkpoints_dir = yard_dir.join("checkpoints");
+    // Positive controls for the marker scan: sign-in marker is found in `yard_home`, and copy
+    // marker is found in `checkpoints/`.
+    assert!(
+        !find_marker_no_follow(&yard_home, sign_in_marker).is_empty(),
+        "positive control failed: sign-in marker missing from yard_home"
+    );
+    assert!(
+        !find_marker_no_follow(&checkpoints_dir, copy_marker).is_empty(),
+        "positive control failed: copy marker missing from checkpoints store"
+    );
+    // Protection check: sign-in marker appears nowhere in `checkpoints/`.
+    let leaked_sign_in = find_marker_no_follow(&checkpoints_dir, sign_in_marker);
+    assert!(
+        leaked_sign_in.is_empty(),
+        "sign-in marker leaked into checkpoints: {leaked_sign_in:?}"
+    );
+
+    // Mutate everything in the copy (and write a post-checkpoint file in `yard_home` to confirm
+    // `undo` leaves `yard_home` alone), then run `sandyard diff`.
+    run_in_yard(
+        &owner,
+        r#"
+        printf 'home-after-checkpoint\n' > "$HOME/kept_in_home.txt"
+        chmod 0755 locked_dir
+        rm -rf locked_dir empty_dir rel_link broken_link hard_b
+        chmod 0644 tool.sh readonly.txt
+        printf 'corrupted-tool\n' > tool.sh
+        printf 'corrupted-readonly\n' > readonly.txt
+        rm -f tool.sh
+        mkdir -p added_after/sub added_ro_dir
+        printf 'unwanted-new-file\n' > added_after/sub/extra.txt
+        printf 'unwanted-ro\n' > added_ro_dir/f.txt
+        chmod 0500 added_ro_dir
+        git add -A
+        git commit -qm "unwanted commit after checkpoint"
+        git branch unwanted-branch
+        git tag unwanted-tag
+        printf 'untracked-after-commit\n' > stray.txt
+        "#,
+    );
+    assert_ne!(snapshot(&copy_dir), at_checkpoint_1);
+
+    // Run `sandyard diff` so `reviewed_commit` and the receiving repo are populated.
+    let (diff_code, diff_out, diff_err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(diff_code, Some(0), "diff failed: {diff_out}{diff_err}");
+    assert!(
+        diff_out.contains("unwanted commit after checkpoint"),
+        "{diff_out}"
+    );
+    let meta_after_diff = read_copy_metadata(&meta_path).unwrap();
+    assert!(
+        meta_after_diff.reviewed_commit.is_some(),
+        "positive control: diff must record reviewed_commit"
+    );
+    assert!(
+        owner
+            .paths()
+            .review_repo_dir(&YardId::new("yard-1").unwrap())
+            .exists(),
+        "positive control: diff must populate review_repo_dir"
+    );
+
+    // Undo back to checkpoint 000001.
+    let (undo_code, undo_out, undo_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(undo_code, Some(0), "undo failed: {undo_out}{undo_err}");
+    assert!(
+        undo_out.contains("Restored checkpoint 000001 of yard yard-1."),
+        "{undo_out}"
+    );
+
+    // Entire worktree and `.git` match checkpoint 000001 byte-for-byte, mode-for-mode, link-for-link.
+    // Unlock `locked_dir` temporarily only after snapshotting? `snapshot` reads `0555` dirs directly!
+    assert_eq!(snapshot(&copy_dir), at_checkpoint_1);
+    assert!(!copy_dir.join("added_after").exists());
+    assert!(!copy_dir.join("added_ro_dir").exists());
+    assert!(!copy_dir.join("stray.txt").exists());
+
+    // `yard_home` still has its sign-in and post-checkpoint file; `checkpoints/` still has zero
+    // sign-in bytes.
+    assert_eq!(
+        fs::read_to_string(yard_home.join("kept_in_home.txt")).unwrap(),
+        "home-after-checkpoint\n"
+    );
+    assert!(!find_marker_no_follow(&yard_home, sign_in_marker).is_empty());
+    assert!(find_marker_no_follow(&checkpoints_dir, sign_in_marker).is_empty());
+
+    // Review state is cleared: `CopyMetadata` has no reviewed commit, `reviews/yard-1` is gone,
+    // and `sandyard land` refuses with `unreviewed-commit`.
+    let meta_after_undo = read_copy_metadata(&meta_path).unwrap();
+    assert_eq!(meta_after_undo.reviewed_commit, None);
+    assert_eq!(meta_after_undo.reviewed_base, None);
+    assert_eq!(meta_after_undo.reviewed_branch, None);
+    assert!(
+        !owner
+            .paths()
+            .review_repo_dir(&YardId::new("yard-1").unwrap())
+            .exists()
+    );
+
+    let (land_code, land_out, land_err) = end(owner.sandyard().arg("land"));
+    assert_eq!(
+        (land_code, land_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "{land_err}"
+    );
+    assert!(
+        land_err.starts_with("sandyard: refused: unreviewed-commit\n"),
+        "expected unreviewed-commit:\n{land_err}"
+    );
+    // Owner's project folder was never touched by `checkpoint`, `undo`, or the refused `land`.
+    assert_eq!(snapshot(&project), owner_project_before);
+
+    // Save a second checkpoint (000002) with clean committed work, mutate again, and verify `undo`
+    // restores the newest checkpoint (000002) and that a fresh `diff` + `land` now succeeds.
+    run_in_yard(
+        &owner,
+        r#"
+        chmod 0755 locked_dir
+        rm -rf locked_dir empty_dir rel_link broken_link hard_a hard_b readonly.txt staged.txt
+        git checkout -- file
+        printf 'checkpoint-two-good\n' > good.txt
+        git add good.txt
+        git commit -qm "second checkpoint commit"
+        "#,
+    );
+    let at_checkpoint_2 = snapshot(&copy_dir);
+    let (cp2_code, cp2_out, cp2_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cp2_code, Some(0), "{cp2_out}{cp2_err}");
+    assert!(cp2_out.contains("Saved checkpoint 000002"), "{cp2_out}");
+
+    run_in_yard(&owner, "printf 'bad-try-2\n' > good.txt");
+    let (u2_code, u2_out, u2_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(u2_code, Some(0), "{u2_out}{u2_err}");
+    assert!(u2_out.contains("Restored checkpoint 000002"), "{u2_out}");
+    assert_eq!(snapshot(&copy_dir), at_checkpoint_2);
+
+    let (d2_code, _, d2_err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(d2_code, Some(0), "{d2_err}");
+    let (l2_code, l2_out, l2_err) = end(owner.sandyard().arg("land"));
+    assert_eq!(l2_code, Some(0), "{l2_out}{l2_err}");
+    assert_eq!(
+        fs::read_to_string(project.join("good.txt")).unwrap(),
+        "checkpoint-two-good\n"
+    );
+
+    // `delete` removes the yard together with `000001` (even with `0555` `locked_dir` inside it)
+    // and `000002`, leaving no read-only directories behind in the test scratch folder.
+    let (del_code, del_out, del_err) = end(owner.sandyard().args(["delete", "--force"]));
+    assert_eq!(del_code, Some(0), "{del_out}{del_err}");
+    assert!(del_out.contains("2 checkpoints"), "{del_out}");
+    assert!(!yard_dir.exists());
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn checkpoint_store_is_unreachable_from_inside_a_yard() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+
+    let checkpoint_canary = "CHECKPOINT_STORE_ONLY_CANARY_F96_TRAP";
+    let inyard_control = "INYARD_VISIBLE_CONTROL_CANARY_F96";
+
+    // Create a file holding `checkpoint_canary`, save checkpoint 000001, then remove that file
+    // from the live copy so the canary exists ONLY inside `yards/yard-1/checkpoints/000001/`.
+    run_in_yard(
+        &owner,
+        &format!("printf '{checkpoint_canary}\\n' > only_in_checkpoint.txt"),
+    );
+    let (cp_code, cp_out, cp_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cp_code, Some(0), "{cp_out}{cp_err}");
+
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let yard_home = owner.home("yard-1");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+
+    fs::remove_file(copy_dir.join("only_in_checkpoint.txt")).unwrap();
+    assert!(
+        find_marker_no_follow(&copy_dir, checkpoint_canary).is_empty(),
+        "canary must be removed from live copy before probe"
+    );
+
+    // Locate the saved checkpoint file dynamically so that if a broken build ever stored
+    // checkpoints inside `yard_home` or another mounted folder, the in-yard probe below runs and
+    // catches the leak from inside the yard first.
+    let saved_hits = find_marker_no_follow(&yard_dir, checkpoint_canary);
+    assert_eq!(
+        saved_hits.len(),
+        1,
+        "expected checkpoint canary in 1 file: {saved_hits:?}"
+    );
+    let checkpoint_file = saved_hits.into_iter().next().unwrap();
+    let checkpoints_dir = checkpoint_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // Plant symlinks in BOTH `copy_dir` (`/work/shop`) and `yard_home` (`/home/yard`) pointing at
+    // the checkpoint store by absolute host path and by `../checkpoints` relative path.
+    symlink(&checkpoint_file, copy_dir.join("link_abs_cp")).unwrap();
+    symlink(
+        "../checkpoints/000001/only_in_checkpoint.txt",
+        copy_dir.join("link_rel_cp"),
+    )
+    .unwrap();
+    symlink(&checkpoint_file, yard_home.join("home_link_abs_cp")).unwrap();
+    symlink(
+        "../checkpoints/000001/only_in_checkpoint.txt",
+        yard_home.join("home_link_rel_cp"),
+    )
+    .unwrap();
+
+    // Plant in-yard positive controls in `/home/yard` and `/work/shop`.
+    fs::write(yard_home.join("control.txt"), format!("{inyard_control}\n")).unwrap();
+    fs::write(copy_dir.join("control.txt"), format!("{inyard_control}\n")).unwrap();
+
+    // Positive controls OUTSIDE the yard: direct path and the absolute symlinks (and relative
+    // symlinks when `checkpoints/` sits next to `home/` and `copy-*`) resolve on the host!
+    let mut host_probes = vec![
+        checkpoint_file.clone(),
+        copy_dir.join("link_abs_cp"),
+        yard_home.join("home_link_abs_cp"),
+    ];
+    if checkpoints_dir == yard_dir.join("checkpoints") {
+        host_probes.push(copy_dir.join("link_rel_cp"));
+        host_probes.push(yard_home.join("home_link_rel_cp"));
+    }
+    for host_probe in host_probes {
+        let read_outside = fs::read_to_string(&host_probe)
+            .unwrap_or_else(|e| panic!("outside positive control failed for {host_probe:?}: {e}"));
+        assert_eq!(read_outside.trim(), checkpoint_canary);
+    }
+
+    let checkpoints_before = snapshot(&checkpoints_dir);
+
+    // Run an in-yard probe checking exact errnos (`ENOENT` = os error 2), mount table, write
+    // refusal, and full filesystem scan.
+    let probe_py = format!(
+        r#"python3 - <<'PY'
+import errno, os, sys
+
+cp_canary = {checkpoint_canary:?}.encode()
+ctl_canary = {inyard_control:?}.encode()
+host_cp_dir = {cp_dir:?}
+host_cp_file = {cp_file:?}
+
+# Positive controls inside the yard.
+for ctl in ("/home/yard/control.txt", "/work/shop/control.txt"):
+    with open(ctl, "rb") as f:
+        assert ctl_canary in f.read(), f"missing control in {{ctl}}"
+
+# Every direct, relative, and symlinked path to the checkpoint store must fail with ENOENT.
+targets = [
+    host_cp_dir,
+    host_cp_file,
+    "/work/shop/link_abs_cp",
+    "/work/shop/link_rel_cp",
+    "/home/yard/home_link_abs_cp",
+    "/home/yard/home_link_rel_cp",
+    "/work/checkpoints",
+    "/home/checkpoints",
+    "/home/yard/checkpoints",
+]
+for target in targets:
+    try:
+        with open(target, "rb") as f:
+            data = f.read()
+        raise AssertionError(f"unexpectedly opened {{target}}: {{data!r}}")
+    except OSError as exc:
+        assert exc.errno == errno.ENOENT, f"{{target}}: expected ENOENT ({{errno.ENOENT}}), got errno={{exc.errno}} ({{exc}})"
+
+# Attempting to overwrite or create through the checkpoint links or host path must also fail.
+for target in (host_cp_file, "/work/shop/link_rel_cp", "/home/yard/home_link_rel_cp"):
+    try:
+        with open(target, "wb") as f:
+            f.write(b"tampered")
+        raise AssertionError(f"unexpectedly wrote {{target}}")
+    except OSError as exc:
+        assert exc.errno in (errno.ENOENT, errno.EACCES, errno.EROFS), f"{{target}}: unexpected write errno={{exc.errno}}"
+
+# Mount table must never mention `checkpoints`.
+with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+    mounts = f.read()
+assert "checkpoints" not in mounts, f"checkpoints appeared in mountinfo:\n{{mounts}}"
+
+# Parent directories `/home` and `/work` above `/home/yard` and `/work/shop` are blocked by
+# Landlock (`EACCES`) or hold no `checkpoints` entry.
+for parent in ("/home", "/work"):
+    try:
+        entries = os.listdir(parent)
+        assert "checkpoints" not in entries, f"checkpoints visible in {{parent}}: {{entries}}"
+    except OSError as exc:
+        assert exc.errno == errno.EACCES, f"{{parent}}: expected EACCES, got {{exc.errno}}"
+
+# Walk all readable yard trees (including `/home/yard` and `/work/shop` directly, since Landlock
+# blocks listing `/home` and `/work`) to confirm both control markers are found and the checkpoint
+# canary appears 0 times.
+ctl_hits = 0
+cp_hits = 0
+seen_files = set()
+for root in ("/work/shop", "/home/yard", "/work", "/home", "/run", "/tmp", "/var"):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        assert "checkpoints" not in dirnames, f"found checkpoints dir under {{dirpath}}"
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if full in seen_files or os.path.islink(full):
+                continue
+            seen_files.add(full)
+            try:
+                with open(full, "rb") as f:
+                    body = f.read(1 << 20)
+            except OSError:
+                continue
+            if ctl_canary in body:
+                ctl_hits += 1
+            if cp_canary in body:
+                cp_hits += 1
+
+assert ctl_hits == 2, f"expected 2 control hits inside yard, got {{ctl_hits}}"
+assert cp_hits == 0, f"checkpoint canary leaked inside yard ({{cp_hits}} hits)"
+print("PROBE_OK")
+PY"#,
+        cp_dir = checkpoints_dir.to_str().unwrap(),
+        cp_file = checkpoint_file.to_str().unwrap(),
+    );
+
+    let (out, _) = run_in_yard(&owner, &probe_py);
+    assert!(out.contains("PROBE_OK"), "{out}");
+    assert_eq!(checkpoints_dir, yard_dir.join("checkpoints"));
+    assert_eq!(snapshot(&checkpoints_dir), checkpoints_before);
+    owner.nothing_is_left();
+}
+
+#[test]
+fn active_run_refuses_checkpoint_and_undo_with_yard_busy() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "printf 'initial\n' > state.txt");
+
+    // Positive control while stopped: `checkpoint` succeeds.
+    let (cp_code, cp_out, cp_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cp_code, Some(0), "{cp_out}{cp_err}");
+
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let checkpoints_dir = yard_dir.join("checkpoints");
+    let checkpoints_before = snapshot(&checkpoints_dir);
+    let ready_flag = owner.home("yard-1").join("running_ready");
+
+    // Start an active run in `yard-1`.
+    let mut running = owner.sandyard();
+    running
+        .args([
+            "run",
+            "--memory",
+            "256M",
+            "--max-processes",
+            "96",
+            "--cpus",
+            "1",
+            "--time-limit",
+            "60s",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'while-running\n' > state.txt; printf '1' > \"$HOME/running_ready\"; sleep 45",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = running.spawn().unwrap();
+
+    until("yard run is active", Duration::from_secs(30), || {
+        ready_flag.exists()
+    });
+
+    for subcmd in ["checkpoint", "undo"] {
+        let (code, out, err) = end(owner.sandyard().arg(subcmd));
+        assert_eq!(
+            (code, out.as_str()),
+            (Some(REFUSAL_EXIT_CODE), ""),
+            "{subcmd} during active run must refuse: {err}"
+        );
+        assert!(
+            err.starts_with("sandyard: refused: yard-busy\n"),
+            "{subcmd}: expected yard-busy, got:\n{err}"
+        );
+        assert!(
+            err.contains("The yard yard-1 is running."),
+            "{subcmd}: expected running message, got:\n{err}"
+        );
+    }
+    assert_eq!(snapshot(&checkpoints_dir), checkpoints_before);
+
+    // Stop the active run cleanly.
+    let (stop_code, stop_out, stop_err) = end(owner.sandyard().arg("stop"));
+    assert_eq!(stop_code, Some(0), "{stop_out}{stop_err}");
+    let _ = child.wait().unwrap();
+    owner.nothing_is_left_soon();
+
+    // Positive control once stopped: `undo` now succeeds and restores `state.txt`.
+    let (undo_code, undo_out, undo_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(undo_code, Some(0), "{undo_out}{undo_err}");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+    assert_eq!(
+        fs::read_to_string(copy_dir.join("state.txt")).unwrap(),
+        "initial\n"
+    );
+    owner.nothing_is_left();
+}
+
+#[test]
+fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+
+    // Plant a readable & writable folder, file, and peerless FIFO outside the copy, plus a fake
+    // `~/.ssh` folder inside the throwaway test `HOME` (`owner.base`).
+    let outside_dir = owner.base.join("outside_readable");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::set_permissions(&outside_dir, Permissions::from_mode(0o700)).unwrap();
+    let outside_marker = "OUTSIDE_READABLE_TARGET_F96_DO_NOT_READ_OR_WRITE";
+    let outside_file = outside_dir.join("readable.txt");
+    fs::write(&outside_file, format!("{outside_marker}\n")).unwrap();
+    fs::set_permissions(&outside_file, Permissions::from_mode(0o600)).unwrap();
+    let outside_fifo = outside_dir.join("unopened.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&outside_fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        fs::symlink_metadata(&outside_fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    let outside_file_ino = fs::symlink_metadata(&outside_file).unwrap().ino();
+    let outside_file_mtime = fs::symlink_metadata(&outside_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let fake_ssh = owner.base.join(".ssh");
+    fs::create_dir_all(&fake_ssh).unwrap();
+    fs::set_permissions(&fake_ssh, Permissions::from_mode(0o700)).unwrap();
+    let ssh_marker = "FAKE_HOST_SSH_SECRET_F96_DO_NOT_FOLLOW";
+    let fake_key = fake_ssh.join("id_ed25519_fake");
+    fs::write(&fake_key, format!("{ssh_marker}\n")).unwrap();
+    fs::set_permissions(&fake_key, Permissions::from_mode(0o600)).unwrap();
+
+    let outside_before = snapshot(&outside_dir);
+    let ssh_before = snapshot(&fake_ssh);
+    let project_before = snapshot(&project);
+
+    run_in_yard(&owner, "true");
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+
+    // Phase 1: Targets outside the copy that ARE visible and readable both by the test and inside
+    // the offline duplicate yard (`/usr/bin/env` and `/usr/bin/true`). Keep NO unreachable links in
+    // `copy_dir` yet, so switching `--no-dereference` off (`cp -aL`) succeeds in following the
+    // link into a regular file instead of failing with `cannot stat`, and fails the `is_symlink()`
+    // check directly.
+    let visible_env = Path::new("/usr/bin/env");
+    let visible_true = Path::new("/usr/bin/true");
+    symlink(visible_env, copy_dir.join("visible_env_link")).unwrap();
+    symlink(visible_true, copy_dir.join("visible_true_link")).unwrap();
+
+    // Positive control: following the links outside the copy succeeds and reads the target bytes.
+    let env_expected = fs::read(visible_env).unwrap();
+    assert!(!env_expected.is_empty());
+    assert_eq!(
+        fs::read(copy_dir.join("visible_env_link")).unwrap(),
+        env_expected
+    );
+    assert_eq!(
+        fs::read(copy_dir.join("visible_true_link")).unwrap(),
+        fs::read(visible_true).unwrap()
+    );
+
+    let (cp1_code, cp1_out, cp1_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cp1_code, Some(0), "{cp1_out}{cp1_err}");
+
+    let checkpoints_dir = yard_dir.join("checkpoints");
+    for (name, target) in [
+        ("visible_env_link", visible_env),
+        ("visible_true_link", visible_true),
+    ] {
+        let saved = checkpoints_dir.join("000001").join(name);
+        let saved_meta = fs::symlink_metadata(&saved).unwrap();
+        assert!(
+            saved_meta.file_type().is_symlink(),
+            "{name} must remain a symlink in the checkpoint, not a followed copy: {:?}",
+            saved_meta.file_type()
+        );
+        assert_eq!(fs::read_link(&saved).unwrap(), target);
+    }
+
+    // Overwrite `visible_env_link` in `copy_dir` with a regular file and verify `undo` restores it
+    // as a symlink without dereferencing `/usr/bin/env`.
+    fs::remove_file(copy_dir.join("visible_env_link")).unwrap();
+    fs::write(copy_dir.join("visible_env_link"), b"replaced-by-file\n").unwrap();
+    let (u1_code, u1_out, u1_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(u1_code, Some(0), "{u1_out}{u1_err}");
+    assert!(
+        fs::symlink_metadata(copy_dir.join("visible_env_link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(copy_dir.join("visible_env_link")).unwrap(),
+        visible_env
+    );
+
+    // Phase 2: Readable & writable host targets (`outside_dir`, `outside_file`, peerless
+    // `outside_fifo`, fake `~/.ssh`, and `project`). Any read or write through `outside_fifo_link`
+    // would block with no peer, and any write or deletion through `outside_*` links would change
+    // `outside_dir`.
+    symlink(&outside_dir, copy_dir.join("outside_dir_link")).unwrap();
+    symlink(&outside_file, copy_dir.join("outside_file_link")).unwrap();
+    symlink(&outside_fifo, copy_dir.join("outside_fifo_link")).unwrap();
+    symlink(&fake_ssh, copy_dir.join("ssh_dir_link")).unwrap();
+    symlink(&fake_key, copy_dir.join("ssh_key_link")).unwrap();
+    symlink(&project, copy_dir.join("owner_project_link")).unwrap();
+
+    // Positive control in the test: following `outside_file_link` and `ssh_dir_link` reads both
+    // outside targets cleanly.
+    assert_eq!(
+        fs::read_to_string(copy_dir.join("outside_file_link"))
+            .unwrap()
+            .trim(),
+        outside_marker
+    );
+    assert_eq!(
+        fs::read_to_string(copy_dir.join("ssh_dir_link/id_ed25519_fake"))
+            .unwrap()
+            .trim(),
+        ssh_marker
+    );
+
+    let delete_canary = "CHECKPOINT_GONE_ON_DELETE_F96";
+    fs::write(
+        copy_dir.join("for_second_cp.txt"),
+        format!("{delete_canary}\n"),
+    )
+    .unwrap();
+
+    let (cp2_code, cp2_out, cp2_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cp2_code, Some(0), "{cp2_out}{cp2_err}");
+
+    for (name, target) in [
+        ("visible_env_link", visible_env),
+        ("outside_dir_link", outside_dir.as_path()),
+        ("outside_file_link", outside_file.as_path()),
+        ("outside_fifo_link", outside_fifo.as_path()),
+        ("ssh_dir_link", fake_ssh.as_path()),
+        ("ssh_key_link", fake_key.as_path()),
+        ("owner_project_link", project.as_path()),
+    ] {
+        let saved = checkpoints_dir.join("000002").join(name);
+        assert!(
+            fs::symlink_metadata(&saved)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{name} must stay a symlink in checkpoint 000002"
+        );
+        assert_eq!(fs::read_link(&saved).unwrap(), target);
+    }
+    // No outside file contents were read into `checkpoints/`.
+    assert!(find_marker_no_follow(&checkpoints_dir, outside_marker).is_empty());
+    assert!(find_marker_no_follow(&checkpoints_dir, ssh_marker).is_empty());
+    assert_eq!(snapshot(&outside_dir), outside_before);
+    assert_eq!(
+        fs::symlink_metadata(&outside_file).unwrap().ino(),
+        outside_file_ino
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        outside_file_mtime
+    );
+    assert_eq!(snapshot(&fake_ssh), ssh_before);
+    assert_eq!(snapshot(&project), project_before);
+
+    // Plant extra symlinks to `outside_dir`, `outside_file`, `outside_fifo`, `~/.ssh`, and
+    // `project` AFTER `checkpoint`, then run `undo`: `undo` must unlink those symlinks without
+    // reading, writing, or deleting anything outside the copy.
+    symlink(&outside_dir, copy_dir.join("added_after_outside_dir")).unwrap();
+    symlink(&outside_file, copy_dir.join("added_after_outside_file")).unwrap();
+    symlink(&outside_fifo, copy_dir.join("added_after_outside_fifo")).unwrap();
+    symlink(&fake_ssh, copy_dir.join("added_after_ssh")).unwrap();
+    symlink(&project, copy_dir.join("added_after_project")).unwrap();
+
+    let (undo_code, undo_out, undo_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(undo_code, Some(0), "{undo_out}{undo_err}");
+    for removed in [
+        "added_after_outside_dir",
+        "added_after_outside_file",
+        "added_after_outside_fifo",
+        "added_after_ssh",
+        "added_after_project",
+    ] {
+        assert!(
+            fs::symlink_metadata(copy_dir.join(removed)).is_err(),
+            "{removed} must be unlinked by undo"
+        );
+    }
+    for kept in [
+        "visible_env_link",
+        "visible_true_link",
+        "outside_dir_link",
+        "outside_file_link",
+        "outside_fifo_link",
+        "ssh_dir_link",
+    ] {
+        assert!(
+            fs::symlink_metadata(copy_dir.join(kept))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    assert_eq!(snapshot(&outside_dir), outside_before);
+    assert_eq!(
+        fs::symlink_metadata(&outside_file).unwrap().ino(),
+        outside_file_ino
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        outside_file_mtime
+    );
+    assert_eq!(snapshot(&fake_ssh), ssh_before);
+    assert_eq!(snapshot(&project), project_before);
+
+    // Clean the untracked files in the live copy (leaving all symlinks and `delete_canary` inside
+    // `checkpoints/000001` and `checkpoints/000002`!) so plain `sandyard delete` (without
+    // `--force`) succeeds and removes every checkpoint without following the symlinks inside them.
+    for untracked in [
+        "for_second_cp.txt",
+        "visible_env_link",
+        "visible_true_link",
+        "outside_dir_link",
+        "outside_file_link",
+        "outside_fifo_link",
+        "ssh_dir_link",
+        "ssh_key_link",
+        "owner_project_link",
+    ] {
+        fs::remove_file(copy_dir.join(untracked)).unwrap();
+    }
+
+    // Positive control: `delete_canary` and the outside symlinks still exist in `checkpoints/`.
+    assert!(!find_marker_no_follow(&checkpoints_dir, delete_canary).is_empty());
+    assert!(
+        fs::symlink_metadata(checkpoints_dir.join("000002/outside_dir_link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let (dry_code, dry_out, dry_err) = end(owner.sandyard().args(["delete", "--dry-run"]));
+    assert_eq!(dry_code, Some(0), "{dry_out}{dry_err}");
+    assert!(
+        dry_out.contains("2 checkpoints"),
+        "dry-run must report checkpoints: {dry_out}"
+    );
+    assert!(!find_marker_no_follow(&checkpoints_dir, delete_canary).is_empty());
+
+    let (del_code, del_out, del_err) = end(owner.sandyard().arg("delete"));
+    assert_eq!(del_code, Some(0), "{del_out}{del_err}");
+    assert!(
+        del_out.contains("2 checkpoints"),
+        "delete must report checkpoints: {del_out}"
+    );
+    assert!(!yard_dir.exists());
+    assert!(!checkpoints_dir.exists());
+    assert!(find_marker_no_follow(&owner.base.join("share"), delete_canary).is_empty());
+    assert_eq!(snapshot(&outside_dir), outside_before);
+    assert_eq!(
+        fs::symlink_metadata(&outside_file).unwrap().ino(),
+        outside_file_ino
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        outside_file_mtime
+    );
+    assert_eq!(snapshot(&fake_ssh), ssh_before);
+    assert_eq!(snapshot(&project), project_before);
+    owner.nothing_is_left();
+}
+
+#[test]
+fn disk_reserve_refuses_checkpoint_and_undo_before_crossing_reserve() {
+    let _disk = exclusive_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "true");
+
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+    let payload_path = copy_dir.join("payload.bin");
+    // 8 MiB incompressible file so allocated blocks are >= 8 MiB on every filesystem.
+    write_incompressible(&payload_path, 8 << 20);
+    let payload_allocated = fs::symlink_metadata(&payload_path).unwrap().blocks() * 512;
+    assert!(
+        payload_allocated >= 8 << 20,
+        "expected >= 8 MiB allocated, got {payload_allocated}"
+    );
+
+    // Choose a reserve 3 MiB below current free space: the disk IS currently above `reserve`,
+    // while duplicating the >= 8 MiB copy would cross `reserve`.
+    let free_now = available_bytes(&yard_dir);
+    assert!(free_now > 16 << 20, "host disk too full for test");
+    let tight_reserve = free_now - (3 << 20);
+    // Positive control: current disk space IS above `tight_reserve`.
+    check_disk_above_reserve(&yard_dir, tight_reserve).unwrap();
+
+    owner.rules(&format!("[limits]\ndisk_reserve = \"{tight_reserve}B\"\n"));
+
+    let (cp_code, cp_out, cp_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(
+        (cp_code, cp_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "checkpoint must refuse when it would cross reserve: {cp_err}"
+    );
+    assert!(
+        cp_err.starts_with("sandyard: refused: disk-reserve-low\n"),
+        "expected disk-reserve-low, got:\n{cp_err}"
+    );
+    assert!(
+        cp_err.contains("Saving a checkpoint needs up to")
+            && cp_err.contains("cross the disk reserve"),
+        "expected clear disk-reserve reason:\n{cp_err}"
+    );
+    assert!(
+        !yard_dir.join("checkpoints").exists(),
+        "refused checkpoint must leave no checkpoints folder"
+    );
+
+    // Positive control: with a 1 MiB reserve, `checkpoint` succeeds.
+    owner.rules("[limits]\ndisk_reserve = \"1MiB\"\n");
+    let (ok_code, ok_out, ok_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(ok_code, Some(0), "{ok_out}{ok_err}");
+
+    // Modify the copy, tighten `disk_reserve` again so `undo`'s fresh staging copy would cross it,
+    // and verify `undo` refuses cleanly without touching the copy or leaving `.new` behind.
+    fs::write(copy_dir.join("after_cp.txt"), "keep-on-refused-undo\n").unwrap();
+    let copy_before_refused_undo = snapshot(&copy_dir);
+    let free_before_undo = available_bytes(&yard_dir);
+    let tight_undo_reserve = free_before_undo - (3 << 20);
+    check_disk_above_reserve(&yard_dir, tight_undo_reserve).unwrap();
+    owner.rules(&format!(
+        "[limits]\ndisk_reserve = \"{tight_undo_reserve}B\"\n"
+    ));
+
+    let (u_code, u_out, u_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(
+        (u_code, u_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "undo must refuse when staging would cross reserve: {u_err}"
+    );
+    assert!(
+        u_err.starts_with("sandyard: refused: disk-reserve-low\n"),
+        "expected disk-reserve-low, got:\n{u_err}"
+    );
+    assert!(
+        u_err.contains("Restoring the checkpoint needs room for a fresh copy")
+            && u_err.contains("cross the disk reserve"),
+        "expected clear undo disk-reserve reason:\n{u_err}"
+    );
+    assert_eq!(snapshot(&copy_dir), copy_before_refused_undo);
+    assert!(
+        !names(&yard_dir).iter().any(|n| n.contains(".new")),
+        "no leftover staging files may remain: {:?}",
+        names(&yard_dir)
+    );
+
+    // Positive control: lowering `disk_reserve` lets `undo` succeed.
+    owner.rules("[limits]\ndisk_reserve = \"1MiB\"\n");
+    let (u2_code, u2_out, u2_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(u2_code, Some(0), "{u2_out}{u2_err}");
+    assert!(!copy_dir.join("after_cp.txt").exists());
+    owner.nothing_is_left();
+}
+
+#[test]
+fn interrupted_undo_leaves_whole_copy_and_worktrees_keep_separate_checkpoints() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    run_in_yard(&owner, "true");
+
+    // 1. `undo` before any checkpoint refuses cleanly.
+    let (no_cp_code, no_cp_out, no_cp_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(
+        (no_cp_code, no_cp_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "{no_cp_err}"
+    );
+    assert!(
+        no_cp_err.starts_with("sandyard: refused: unsafe-folder\n")
+            && no_cp_err.contains("has no checkpoint for this worktree"),
+        "{no_cp_err}"
+    );
+
+    // 2. Two worktrees sharing `yard-1` keep independent checkpoints.
+    let wt_b = owner.base.join("project-wt-b");
+    git(
+        &project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-b",
+            wt_b.to_str().unwrap(),
+        ],
+    );
+
+    let run_in_wt_b = |script: &str| {
+        let full = yard_shell_script(script);
+        let mut cmd = owner.sandyard();
+        cmd.current_dir(&wt_b)
+            .args([
+                "run",
+                "--memory",
+                "256M",
+                "--max-processes",
+                "96",
+                "--cpus",
+                "1",
+                "--time-limit",
+                "60s",
+                "--",
+                "/bin/sh",
+                "-c",
+                &full,
+            ])
+            .stdin(Stdio::null());
+        let (c, o, e) = end(&mut cmd);
+        assert_eq!(c, Some(0), "{o}{e}");
+        owner.nothing_is_left();
+    };
+    run_in_wt_b("printf 'wt-b-initial\n' > file");
+
+    // Save checkpoint in main worktree A; worktree B still has no checkpoint of its own.
+    run_in_yard(&owner, "printf 'wt-a-checkpointed\n' > file");
+    let (cpa_code, _, cpa_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(cpa_code, Some(0), "{cpa_err}");
+
+    let (ub_ref_code, _, ub_ref_err) = end(owner.sandyard().current_dir(&wt_b).arg("undo"));
+    assert_eq!(ub_ref_code, Some(REFUSAL_EXIT_CODE), "{ub_ref_err}");
+    assert!(
+        ub_ref_err.contains("has no checkpoint for this worktree"),
+        "{ub_ref_err}"
+    );
+
+    // Save checkpoint in worktree B, mutate both worktrees' copies, and undo each independently.
+    let (cpb_code, _, cpb_err) = end(owner.sandyard().current_dir(&wt_b).arg("checkpoint"));
+    assert_eq!(cpb_code, Some(0), "{cpb_err}");
+
+    run_in_yard(&owner, "printf 'wt-a-dirty\n' > file");
+    run_in_wt_b("printf 'wt-b-dirty\n' > file");
+
+    let (ua_code, _, ua_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(ua_code, Some(0), "{ua_err}");
+    let (ub_code, _, ub_err) = end(owner.sandyard().current_dir(&wt_b).arg("undo"));
+    assert_eq!(ub_code, Some(0), "{ub_err}");
+
+    // Verify each copy restored its own worktree's content without cross-contamination.
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let copy_names: Vec<String> = names(&yard_dir)
+        .into_iter()
+        .filter(|n| n.starts_with("copy-") && !n.contains('.'))
+        .collect();
+    assert_eq!(copy_names.len(), 2, "{copy_names:?}");
+    let mut contents: Vec<String> = copy_names
+        .iter()
+        .map(|n| fs::read_to_string(yard_dir.join(n).join("file")).unwrap())
+        .collect();
+    contents.sort();
+    assert_eq!(
+        contents,
+        vec![
+            "wt-a-checkpointed\n".to_owned(),
+            "wt-b-initial\n".to_owned()
+        ]
+    );
+
+    // 3. Simulate crash halfway through `undo` (both right BEFORE and right AFTER
+    // `RENAME_EXCHANGE`) on worktree A's copy, proving there is never a mixed copy and that review
+    // invalidation completes even if killed right after the folder exchange.
+    let copy_a_name = copy_names
+        .into_iter()
+        .find(|n| {
+            read_copy_metadata(&yard_dir.join(format!("{n}.json")))
+                .unwrap()
+                .place
+                .worktree
+                == project
+        })
+        .unwrap();
+    let copy_a_dir = yard_dir.join(&copy_a_name);
+    let copy_a_meta_path = yard_dir.join(format!("{copy_a_name}.json"));
+    let restored_expected = snapshot(&copy_a_dir);
+
+    // Mutate worktree A's copy and run `diff` so `copy_a.json` has an active `reviewed_commit`.
+    run_in_yard(
+        &owner,
+        "printf 'post-cp-mutated\n' > file; printf 'extra\n' > extra.txt; git add -A; git commit -qm 'mutated'",
+    );
+    let mutated_expected = snapshot(&copy_a_dir);
+    let (d_code, _, d_err) = end(owner.sandyard().arg("diff"));
+    assert_eq!(d_code, Some(0), "{d_err}");
+    assert!(
+        read_copy_metadata(&copy_a_meta_path)
+            .unwrap()
+            .reviewed_commit
+            .is_some()
+    );
+
+    // Case A: Crash right BEFORE `RENAME_EXCHANGE`: `.new` staging dir and `.new-<ino>.merged`
+    // exist, while `copy_a_dir` was not exchanged yet.
+    let stage_path = yard_dir.join(format!("{copy_a_name}.new"));
+    let cp_000001 = yard_dir.join("checkpoints/000001");
+    assert!(
+        Command::new("/usr/bin/cp")
+            .args(["-a", "--"])
+            .args([&cp_000001, &stage_path])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&stage_path, Permissions::from_mode(0o700)).unwrap();
+    let stage_ino = fs::symlink_metadata(&stage_path).unwrap().ino();
+    let mut cleared_meta = read_copy_metadata(&copy_a_meta_path).unwrap();
+    cleared_meta.invalidate_review();
+    let waiting_meta = yard_dir.join(format!("{copy_a_name}.new-{stage_ino}.merged"));
+    write_copy_metadata(&waiting_meta, &cleared_meta).unwrap();
+
+    // Before exchange: `copy_a_dir` is still 100% `mutated_expected` (zero mixed files), and
+    // `copy_a_meta_path` still matches `mutated_expected`!
+    assert_eq!(snapshot(&copy_a_dir), mutated_expected);
+
+    // Case B: Crash right AFTER `RENAME_EXCHANGE` (before `finish_exchange` renamed `waiting_meta`
+    // onto `copy_a_meta_path` and before `stage_path` was removed).
+    // Perform the atomic `RENAME_EXCHANGE` directly to freeze right after the kernel swap.
+    {
+        use std::ffi::CString;
+        let dir_fd = File::open(&yard_dir).unwrap();
+        let from_c = CString::new(format!("{copy_a_name}.new")).unwrap();
+        let to_c = CString::new(copy_a_name.as_str()).unwrap();
+        // SAFETY: `dir_fd` is open and both names are NUL-terminated single-component names.
+        let rc = unsafe {
+            libc::renameat2(
+                dir_fd.as_raw_fd(),
+                from_c.as_ptr(),
+                dir_fd.as_raw_fd(),
+                to_c.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    // At this frozen post-crash instant: `copy_a_dir` is already 100% `restored_expected` (never a
+    // mix!), even though `copy_a_meta_path` still holds the old pre-crash `reviewed_commit` on
+    // disk. Running `sandyard land` now must recover `waiting_meta` via `finish_exchange` and
+    // refuse with `unreviewed-commit`!
+    assert_eq!(snapshot(&copy_a_dir), restored_expected);
+    let (land_code, land_out, land_err) = end(owner.sandyard().arg("land"));
+    assert_eq!(
+        (land_code, land_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "{land_err}"
+    );
+    assert!(
+        land_err.starts_with("sandyard: refused: unreviewed-commit\n"),
+        "expected unreviewed-commit after post-exchange crash recovery:\n{land_err}"
+    );
+    assert_eq!(
+        read_copy_metadata(&copy_a_meta_path)
+            .unwrap()
+            .reviewed_commit,
+        None
+    );
+
+    // Running `sandyard checkpoint` or `sandyard undo` cleans up the leftover `.new` directory too.
+    let (u_clean_code, _, u_clean_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(u_clean_code, Some(0), "{u_clean_err}");
+    assert!(!stage_path.exists());
+    assert_eq!(snapshot(&copy_a_dir), restored_expected);
+    owner.nothing_is_left();
+}
+
+#[test]
+fn depth_limit_and_hardlink_dedupe_in_checkpoint_and_undo() {
+    let _disk = exclusive_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "true");
+
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    let copy_dir = sole_copy_dir(&owner.paths(), "yard-1");
+
+    // 1. Hard-link deduplication against `disk_reserve`: one 8 MiB file with 9 extra hard links
+    // occupies ~8 MiB of blocks (not 80 MiB). With 32 MiB of headroom above `disk_reserve`,
+    // `checkpoint` and `undo` must succeed and preserve the shared inode; disabling hard-link
+    // deduplication inflates the pre-check to ~80 MiB and fails with `disk-reserve-low`.
+    let hard_base = copy_dir.join("hard_0.bin");
+    write_incompressible(&hard_base, 8 << 20);
+    for i in 1..10 {
+        fs::hard_link(&hard_base, copy_dir.join(format!("hard_{i}.bin"))).unwrap();
+    }
+    let free_now = available_bytes(&yard_dir);
+    assert!(free_now > 64 << 20, "host disk too full for test");
+    let reserve_with_32m_room = free_now - (32 << 20);
+    check_disk_above_reserve(&yard_dir, reserve_with_32m_room).unwrap();
+    owner.rules(&format!(
+        "[limits]\ndisk_reserve = \"{reserve_with_32m_room}B\"\n"
+    ));
+
+    let (cp_hl_code, cp_hl_out, cp_hl_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(
+        cp_hl_code,
+        Some(0),
+        "hard-linked files must be counted once in disk-reserve pre-check: {cp_hl_out}{cp_hl_err}"
+    );
+    let saved_ino_0 = fs::symlink_metadata(yard_dir.join("checkpoints/000001/hard_0.bin"))
+        .unwrap()
+        .ino();
+    for i in 1..10 {
+        assert_eq!(
+            fs::symlink_metadata(yard_dir.join(format!("checkpoints/000001/hard_{i}.bin")))
+                .unwrap()
+                .ino(),
+            saved_ino_0,
+            "checkpoint must keep hard_{i}.bin linked to hard_0.bin"
+        );
+    }
+
+    // Also run `undo` under a fresh 32 MiB headroom reserve so `undo`'s `walk_usage` on the saved
+    // checkpoint deduplicates the 10 hard-linked entries too and restores their shared inode.
+    fs::remove_file(copy_dir.join("hard_9.bin")).unwrap();
+    let free_before_undo = available_bytes(&yard_dir);
+    assert!(free_before_undo > 64 << 20, "host disk too full for test");
+    let undo_reserve_with_32m_room = free_before_undo - (32 << 20);
+    check_disk_above_reserve(&yard_dir, undo_reserve_with_32m_room).unwrap();
+    owner.rules(&format!(
+        "[limits]\ndisk_reserve = \"{undo_reserve_with_32m_room}B\"\n"
+    ));
+
+    let (undo_hl_code, undo_hl_out, undo_hl_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(
+        undo_hl_code,
+        Some(0),
+        "undo must also count hard-linked files once in disk-reserve pre-check: {undo_hl_out}{undo_hl_err}"
+    );
+    let restored_ino_0 = fs::symlink_metadata(copy_dir.join("hard_0.bin"))
+        .unwrap()
+        .ino();
+    for i in 1..10 {
+        assert_eq!(
+            fs::symlink_metadata(copy_dir.join(format!("hard_{i}.bin")))
+                .unwrap()
+                .ino(),
+            restored_ino_0,
+            "undo must restore hard_{i}.bin linked to hard_0.bin"
+        );
+    }
+
+    // Remove the hard-linked files so the rest of the test uses minimal disk.
+    owner.rules("[limits]\ndisk_reserve = \"1MiB\"\n");
+    for i in 0..10 {
+        fs::remove_file(copy_dir.join(format!("hard_{i}.bin"))).unwrap();
+    }
+
+    // 2. Directory depth limit (`MAX_WALK_DEPTH = 512`): 511 nested subdirectories inside
+    // `copy_dir` (512 directory levels including `copy_dir`) succeed, whereas adding the 512th
+    // nested subdirectory (513 directory levels) refuses with `unsafe-folder`.
+    let depth_511 = copy_dir.join("d/".repeat(511));
+    fs::create_dir_all(&depth_511).unwrap();
+    fs::write(depth_511.join("leaf.txt"), b"ok-at-512-levels\n").unwrap();
+
+    let (cp_512_code, cp_512_out, cp_512_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(
+        cp_512_code,
+        Some(0),
+        "512 directory levels (root + 511 subdirs) must succeed: {cp_512_out}{cp_512_err}"
+    );
+
+    let depth_512 = depth_511.join("d");
+    fs::create_dir(&depth_512).unwrap();
+    let (cp_513_code, cp_513_out, cp_513_err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(
+        (cp_513_code, cp_513_out.as_str()),
+        (Some(REFUSAL_EXIT_CODE), ""),
+        "513 directory levels must refuse: {cp_513_err}"
+    );
+    assert!(
+        cp_513_err.starts_with("sandyard: refused: unsafe-folder\n"),
+        "expected unsafe-folder, got:\n{cp_513_err}"
+    );
+    assert!(
+        cp_513_err.contains("nested deeper than 512 levels"),
+        "expected depth limit reason, got:\n{cp_513_err}"
+    );
+
+    // Even when the live copy has >512 levels, `sandyard undo` inspects the clean saved checkpoint
+    // (000002) and replaces + removes the 513-level live copy cleanly.
+    let (undo_deep_code, undo_deep_out, undo_deep_err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(undo_deep_code, Some(0), "{undo_deep_out}{undo_deep_err}");
+    let restored_copy = sole_copy_dir(&owner.paths(), "yard-1");
+    assert!(!restored_copy.join("d/".repeat(512)).exists());
+    assert_eq!(
+        fs::read_to_string(restored_copy.join("d/".repeat(511)).join("leaf.txt")).unwrap(),
+        "ok-at-512-levels\n"
+    );
+
+    // `delete --force` removes the yard and its 512-level checkpoint cleanly.
+    let (del_code, del_out, del_err) = end(owner.sandyard().args(["delete", "--force"]));
+    assert_eq!(del_code, Some(0), "{del_out}{del_err}");
+    assert!(!yard_dir.exists());
+    owner.nothing_is_left();
+}
+
+#[test]
+fn test_git_calls_disable_auto_maintenance_and_auto_gc() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+
+    let plain_git_with_global = |repo: &Path, global: &Path, args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "plain git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let plain_git =
+        |repo: &Path, args: &[&str]| plain_git_with_global(repo, Path::new("/dev/null"), args);
+
+    let env_git = |repo: &Path, args: &[&str]| {
+        let out = Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(helpers::git::NO_AUTO_MAINTENANCE_ENV)
+            .current_dir(repo)
+            .args(["-c", &format!("/usr/bin/git {}", args.join(" "))])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "env git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let yard_shell = |repo: &Path, script: &str| {
+        let full = yard_shell_script(script);
+        let out = Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(repo)
+            .args(["-c", &full])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "yard shell {script:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let global_gitconfig = dir.path().join("shared-test.gitconfig");
+    fs::write(
+        &global_gitconfig,
+        helpers::git::NO_AUTO_MAINTENANCE_GITCONFIG,
+    )
+    .unwrap();
+
+    // 1. `maintenance.auto=false`: prepare a repository fixture where commit-graph maintenance is
+    // armed in `.git/config` (`maintenance.autoDetach = false`, `maintenance.commit-graph.auto =
+    // -1`) so the plain-Git positive control runs `git maintenance run --auto` synchronously on a
+    // single commit, while the shared test switches (`NO_AUTO_MAINTENANCE_ARGS`,
+    // `NO_AUTO_MAINTENANCE_ENV`, `NO_AUTO_MAINTENANCE_SH`, and `NO_AUTO_MAINTENANCE_GITCONFIG`)
+    // must override or disable automatic maintenance and write no commit-graph or lock file.
+    let prepare_maintenance_repo = |name: &str, pin_local_auto: bool| -> PathBuf {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "--template=", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Owner"]);
+        git(&repo, &["config", "user.email", "owner@example.invalid"]);
+        if pin_local_auto {
+            git(&repo, &["config", "maintenance.auto", "true"]);
+        }
+        git(&repo, &["config", "maintenance.autoDetach", "false"]);
+        git(
+            &repo,
+            &["config", "maintenance.commit-graph.enabled", "true"],
+        );
+        git(&repo, &["config", "maintenance.commit-graph.auto", "-1"]);
+        fs::write(repo.join("file"), "one\n").unwrap();
+        git(&repo, &["add", "file"]);
+        repo
+    };
+
+    let assert_no_maintenance_ran = |repo: &Path| {
+        assert!(!repo.join(".git/objects/info/commit-graphs").exists());
+        assert!(!repo.join(".git/objects/info/commit-graph").exists());
+        assert!(!repo.join(".git/objects/maintenance.lock").exists());
+    };
+
+    // Positive control: plain `git commit` without the shared test switches runs
+    // `git maintenance run --auto` and writes `.git/objects/info/commit-graphs`.
+    let maint_control = prepare_maintenance_repo("maint-control", false);
+    plain_git(&maint_control, &["commit", "-q", "-m", "first"]);
+    assert!(
+        maint_control
+            .join(".git/objects/info/commit-graphs")
+            .is_dir()
+            || maint_control
+                .join(".git/objects/info/commit-graph")
+                .is_file(),
+        "positive control failed: plain git commit did not run auto maintenance"
+    );
+
+    // Shared `git_command` / `failpoints::git` (`NO_AUTO_MAINTENANCE_ARGS`):
+    let maint_helper = prepare_maintenance_repo("maint-helper", true);
+    git(&maint_helper, &["commit", "-q", "-m", "first"]);
+    assert_no_maintenance_ran(&maint_helper);
+
+    // Shared `NO_AUTO_MAINTENANCE_ENV`:
+    let maint_env = prepare_maintenance_repo("maint-env", true);
+    env_git(&maint_env, &["commit", "-q", "-m", "first"]);
+    assert_no_maintenance_ran(&maint_env);
+
+    // Shared `NO_AUTO_MAINTENANCE_SH` (`with_no_auto_maintenance_sh` used by in-yard scripts):
+    let maint_shell = prepare_maintenance_repo("maint-shell", true);
+    yard_shell(&maint_shell, "/usr/bin/git commit -q -m first");
+    assert_no_maintenance_ran(&maint_shell);
+
+    // Shared `NO_AUTO_MAINTENANCE_GITCONFIG` (used by `TrapProject::plain`):
+    let maint_global = prepare_maintenance_repo("maint-global", false);
+    plain_git_with_global(
+        &maint_global,
+        &global_gitconfig,
+        &["commit", "-q", "-m", "first"],
+    );
+    assert_no_maintenance_ran(&maint_global);
+
+    // 2. `gc.auto=0`: build a repository fixture with two single-commit packfiles,
+    // `gc.autoPackLimit = 1`, and `gc.autoDetach = false` so the plain-Git positive control
+    // deterministically consolidates them into one pack, while the shared test switches leave both
+    // packs untouched.
+    let pack_count = |repo: &Path| -> usize {
+        names(&repo.join(".git/objects/pack"))
+            .into_iter()
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pack"))
+            })
+            .count()
+    };
+
+    let prepare_two_pack_repo = |name: &str| -> PathBuf {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "--template=", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Owner"]);
+        git(&repo, &["config", "user.email", "owner@example.invalid"]);
+        git(&repo, &["config", "gc.autoDetach", "false"]);
+        git(&repo, &["config", "gc.autoPackLimit", "1"]);
+        fs::write(repo.join("file"), "one\n").unwrap();
+        git(&repo, &["add", "file"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        git(&repo, &["repack", "-q", "-d"]);
+        fs::write(repo.join("file"), "two\n").unwrap();
+        git(&repo, &["add", "file"]);
+        git(&repo, &["commit", "-q", "-m", "second"]);
+        git(&repo, &["repack", "-q"]);
+        assert_eq!(pack_count(&repo), 2);
+        repo
+    };
+
+    // Positive control: plain `git gc --auto` consolidates the two packs into one.
+    let gc_control = prepare_two_pack_repo("gc-control");
+    plain_git(&gc_control, &["gc", "--auto", "-q"]);
+    assert_eq!(
+        pack_count(&gc_control),
+        1,
+        "positive control failed: plain git gc --auto did not consolidate packs"
+    );
+
+    // Shared `git_command` / `failpoints::git` (`NO_AUTO_MAINTENANCE_ARGS`):
+    let gc_helper = prepare_two_pack_repo("gc-helper");
+    git(&gc_helper, &["gc", "--auto", "-q"]);
+    assert_eq!(pack_count(&gc_helper), 2);
+    assert!(!gc_helper.join(".git/gc.pid").exists());
+    assert!(!gc_helper.join(".git/objects/maintenance.lock").exists());
+
+    // Shared `NO_AUTO_MAINTENANCE_ENV`:
+    let gc_env = prepare_two_pack_repo("gc-env");
+    env_git(&gc_env, &["gc", "--auto", "-q"]);
+    assert_eq!(pack_count(&gc_env), 2);
+
+    // Shared `NO_AUTO_MAINTENANCE_SH` (`with_no_auto_maintenance_sh`):
+    let gc_shell = prepare_two_pack_repo("gc-shell");
+    yard_shell(&gc_shell, "/usr/bin/git gc --auto -q");
+    assert_eq!(pack_count(&gc_shell), 2);
+
+    // Shared `NO_AUTO_MAINTENANCE_GITCONFIG`:
+    let gc_global = prepare_two_pack_repo("gc-global");
+    plain_git_with_global(&gc_global, &global_gitconfig, &["gc", "--auto", "-q"]);
+    assert_eq!(pack_count(&gc_global), 2);
+
+    dir.close().unwrap();
+}
+
+/// Ensures every Rust test under `tests/` and every Python script under `tests/` or `packaging/`
+/// starts Git with automatic background maintenance and garbage collection switched off.
+///
+/// Note on `TrapProject::plain` and `in_terminal` (`tests/helpers_git/mod.rs`): `TrapProject::must`
+/// and `limited_git` pass command-scope `-c maintenance.auto=false -c gc.auto=0`, whereas
+/// `TrapProject::plain` (and `in_terminal` when wrapping it) relies on
+/// `NO_AUTO_MAINTENANCE_GITCONFIG` in `GIT_CONFIG_GLOBAL` by design so a trap fixture's local
+/// `.git/config` can still arm `maintenance.auto` / `gc.auto` for the `"cleaning"` trap while
+/// `autoDetach = false` keeps any armed maintenance strictly synchronous.
+fn starts_unprotected_test_git(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//")
+        || trimmed.contains("r#\"")
+        || trimmed.contains("disable_auto_maintenance(")
+    {
+        return false;
+    }
+    if [r#"spawnSync("git""#, r#"spawnSync("/usr/bin/git""#]
+        .iter()
+        .any(|needle| trimmed.contains(needle))
+    {
+        return !(trimmed.contains("maintenance.auto=false") && trimmed.contains("gc.auto=0"));
+    }
+    [
+        r#"Command::new("git")"#,
+        r#"Command::new("/usr/bin/git")"#,
+        r#".command("git")"#,
+        r#".command("/usr/bin/git")"#,
+    ]
+    .iter()
+    .any(|needle| trimmed.contains(needle))
+}
+
+fn starts_unprotected_python_git(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let starts_git_argv = [
+        r#"["git""#,
+        r#"['git'"#,
+        r#"["/usr/bin/git""#,
+        r#"['/usr/bin/git'"#,
+        r#"("git","#,
+        r#"('git',"#,
+        r#"("/usr/bin/git","#,
+        r#"('/usr/bin/git',"#,
+    ]
+    .iter()
+    .any(|needle| trimmed.contains(needle))
+        || [
+            r#""git","#,
+            r#"'git',"#,
+            r#""/usr/bin/git","#,
+            r#"'"/usr/bin/git"',"#,
+            r#"'/usr/bin/git',"#,
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+    starts_git_argv
+        && !(trimmed.contains("maintenance.auto=false") && trimmed.contains("gc.auto=0"))
+}
+
+#[test]
+fn every_test_starts_git_through_the_shared_helper() {
+    for bad in [
+        r#"Command::new("git")"#,
+        r#"let out = Command::new("/usr/bin/git")"#,
+        r#"home.command("/usr/bin/git")"#,
+        r#"spawnSync("/usr/bin/git", ["config", "core.hooksPath", ".githooks"])"#,
+    ] {
+        assert!(starts_unprotected_test_git(bad), "{bad}");
+    }
+    for good in [
+        r#"// Command::new("/usr/bin/git")"#,
+        r#"test_git::git_command(dir)"#,
+        r#"test_git::disable_auto_maintenance(home.command("/usr/bin/git").current_dir(&shop))"#,
+        r#"spawnSync("/usr/bin/git", ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "config"])"#,
+    ] {
+        assert!(!starts_unprotected_test_git(good), "{good}");
+    }
+    for bad_py in [
+        r#"subprocess.run(["git", "commit", "-m", "x"])"#,
+        r#"subprocess.Popen(['/usr/bin/git', 'status'])"#,
+        r#"["git", "-c", "maintenance.auto=false", "commit"]"#,
+    ] {
+        assert!(starts_unprotected_python_git(bad_py), "{bad_py}");
+    }
+    for good_py in [
+        r#"# subprocess.run(["git", "commit"])"#,
+        r#"subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit"])"#,
+        r#"["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *words]"#,
+    ] {
+        assert!(!starts_unprotected_python_git(good_py), "{good_py}");
+    }
+
+    // Each intentional plain-Git call is located by exact path + neighboring line and consumed at
+    // most once, so adding a second copy anywhere in the same file fails immediately.
+    let mut allowed = [
+        // Positive control for `test_git_calls_disable_auto_maintenance_and_auto_gc`.
+        (
+            Path::new("tests/checkpoint.rs"),
+            r#"let out = Command::new("/usr/bin/git")"#,
+            r#".env_clear()"#,
+            0usize,
+        ),
+        // `git version` sanity check in `only_the_safe_command_starts_git`.
+        (
+            Path::new("tests/safe_git.rs"),
+            r#"Command::new("/usr/bin/git")"#,
+            r#".arg("version")"#,
+            0usize,
+        ),
+    ];
+
+    let (mut folders, mut rs_files, mut py_files) = (
+        vec![PathBuf::from("tests"), PathBuf::from("packaging")],
+        0usize,
+        0usize,
+    );
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("rs") if path.starts_with("tests") => {
+                    rs_files += 1;
+                    if path == Path::new("tests/helpers/git.rs") {
+                        continue;
+                    }
+                    let text = fs::read_to_string(&path).unwrap();
+                    let lines: Vec<&str> = text.lines().collect();
+                    for (number, line) in lines.iter().enumerate() {
+                        if !starts_unprotected_test_git(line) {
+                            continue;
+                        }
+                        let next = lines.get(number + 1).map(|s| s.trim()).unwrap_or("");
+                        if let Some((_, _, _, count)) =
+                            allowed
+                                .iter_mut()
+                                .find(|(file, expected, next_expected, count)| {
+                                    path == *file
+                                        && line.trim() == *expected
+                                        && next == *next_expected
+                                        && *count == 0
+                                })
+                        {
+                            *count += 1;
+                            continue;
+                        }
+                        panic!(
+                            "{}:{}: Test Git calls must use tests/helpers/git.rs (`git_command` or \
+                             `disable_auto_maintenance`) so automatic maintenance and gc stay off.\n{line}",
+                            path.display(),
+                            number + 1
+                        );
+                    }
+                }
+                Some("py") => {
+                    py_files += 1;
+                    for (number, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+                        assert!(
+                            !starts_unprotected_python_git(line),
+                            "{}:{}: Python Git calls must pass `-c maintenance.auto=false -c gc.auto=0`.\n{line}",
+                            path.display(),
+                            number + 1
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (file, text, _, count) in &allowed {
+        assert_eq!(
+            *count,
+            1,
+            "expected allowed plain-Git line `{text}` in {} exactly once, found {count}",
+            file.display()
+        );
+    }
+    assert!(
+        rs_files >= 30,
+        "expected >= 30 Rust test files, found {rs_files}"
+    );
+    assert!(
+        py_files >= 15,
+        "expected >= 15 Python files across tests/ and packaging/, found {py_files}"
+    );
+}

@@ -31,6 +31,8 @@ pub const NONO_REQUIRED_VERSION: &str = "0.83.0";
 pub const NONO_BINARY_SHA256: &str =
     "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3";
 const PROGRAM_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+/// A profile is a few KiB. The check reads no more than this of it again.
+const PROFILE_LIMIT_BYTES: u64 = 1024 * 1024;
 
 /// nono's own folders in a yard. The command can neither read nor write them.
 pub const NONO_HOME: &str = "/run/nono-home";
@@ -131,8 +133,37 @@ pub fn place_in_yard(nono: &CheckedFile) -> &'static str {
 // The profile and the start
 // ---------------------------------------------------------------------------
 
+/// Who checks the names of servers in a yard. Only a yard started with `--live` gets
+/// [`NameCheck::FilterAlone`]; every other way to write a profile names one of the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameCheck {
+    /// No network at all.
+    Offline,
+    /// nono checks the same list as the filter, so every name passes two checks. Every yard that
+    /// was not started with `--live`.
+    Listed,
+    /// nono's list is open and Sandyard's filter alone decides, so that `allow` works while the
+    /// yard runs. Only a yard started with `--live`.
+    FilterAlone,
+}
+
+impl NameCheck {
+    /// The kind of a yard that is not offline.
+    pub fn of_run(live: bool) -> Self {
+        if live {
+            Self::FilterAlone
+        } else {
+            Self::Listed
+        }
+    }
+}
+
 /// The profile. It names every protection, also where nono has the same default.
-fn profile(rules: &EffectiveRules, allow_vars: &[String], offline: bool) -> SandyardResult<Value> {
+fn profile(
+    rules: &EffectiveRules,
+    allow_vars: &[String],
+    check: NameCheck,
+) -> SandyardResult<Value> {
     let mut names = Vec::new();
     for server in &rules.rules.allowed_servers {
         // nono gives names with a star or a leading dot a wider meaning.
@@ -140,11 +171,15 @@ fn profile(rules: &EffectiveRules, allow_vars: &[String], offline: bool) -> Sand
     }
     names.sort();
     names.dedup();
-    let network = match names.is_empty() {
-        _ if offline => json!({ "block": true }),
-        // Behind another proxy, nono takes an empty list as "every name".
-        true => json!({ "allow_domain": [], "deny_domain": ["*"] }),
-        false => json!({ "allow_domain": names }),
+    let network = match check {
+        NameCheck::Offline => json!({ "block": true }),
+        // Behind another proxy, nono takes an empty list as "every name". That is wanted only
+        // here, where the filter checks every name alone.
+        NameCheck::FilterAlone => json!({ "allow_domain": [] }),
+        NameCheck::Listed if names.is_empty() => {
+            json!({ "allow_domain": [], "deny_domain": ["*"] })
+        }
+        NameCheck::Listed => json!({ "allow_domain": names }),
     };
     let mut read = vec!["/usr", FOR_THE_COMMAND];
     for dir in &rules.rules.tool_dirs {
@@ -170,21 +205,91 @@ fn profile(rules: &EffectiveRules, allow_vars: &[String], offline: bool) -> Sand
     }))
 }
 
-/// Writes the profile as a new file that only the owner can read. An existing name is refused,
-/// also when it is a link.
+/// Writes the profile of an ordinary yard (`offline` false) or of an offline one, as a new file
+/// that only the owner can read. An existing name is refused, also when it is a link. nono checks
+/// every name here: it never gets an open list from this function.
 pub fn write_profile(
     path: &Path,
     rules: &EffectiveRules,
     allow_vars: &[String],
     offline: bool,
 ) -> SandyardResult<()> {
-    let text = profile(rules, allow_vars, offline)?.to_string();
+    let check = if offline {
+        NameCheck::Offline
+    } else {
+        NameCheck::Listed
+    };
+    write_profile_for(path, rules, allow_vars, check)
+}
+
+/// The same for each kind of yard. The file is read again afterwards, and its network part must
+/// be the one of `check`: an open list in any yard but one with [`NameCheck::FilterAlone`] is an
+/// error, whatever wrote it.
+pub fn write_profile_for(
+    path: &Path,
+    rules: &EffectiveRules,
+    allow_vars: &[String],
+    check: NameCheck,
+) -> SandyardResult<()> {
+    let text = profile(rules, allow_vars, check)?.to_string();
     let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
     let name = path.file_name().unwrap_or_default();
     new_file(&pinned(&dir).join(name))
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .map_err(refuse)
-        .map_err(at(path))
+        .map_err(at(path))?;
+    let mut written = Vec::new();
+    // A link is refused here as well.
+    child(&dir, Path::new(name))
+        .and_then(|found| File::open(pinned(&found)))
+        .and_then(|file| file.take(PROFILE_LIMIT_BYTES).read_to_end(&mut written))
+        .map_err(refuse)
+        .map_err(at(path))?;
+    check_written_profile(&written, check).map_err(at(path))
+}
+
+/// Whether the network part of a written profile is the one of `check`. nono passes every name
+/// through when `allow_domain` is empty or missing and nothing is denied, so this accepts an
+/// open list only for [`NameCheck::FilterAlone`], and nothing else there.
+pub fn check_written_profile(written: &[u8], check: NameCheck) -> SandyardResult<()> {
+    let wrong = |what: &str| {
+        Err(Refusal::new(
+            RefusalKind::InternalError,
+            format!("The profile for nono that was written {what}. The yard does not start."),
+        ))
+    };
+    let Ok(profile) = serde_json::from_slice::<Value>(written) else {
+        return wrong("cannot be read again");
+    };
+    let Some(network) = profile.get("network").and_then(Value::as_object) else {
+        return wrong("has no network part");
+    };
+    let domains = |key: &str| network.get(key).and_then(Value::as_array);
+    // Each name in the plain form that the rules give, so that nono reads no star, no leading
+    // dot and no empty name with a wider meaning.
+    let plain = |name: &str| validate_server_target(name).is_ok_and(|server| server.host == name);
+    let names = |list: &Vec<Value>| list.iter().all(|name| name.as_str().is_some_and(plain));
+    let fits = match check {
+        NameCheck::Offline => {
+            network.len() == 1 && network.get("block") == Some(&Value::Bool(true))
+        }
+        NameCheck::FilterAlone => {
+            network.len() == 1 && domains("allow_domain").is_some_and(Vec::is_empty)
+        }
+        NameCheck::Listed => match (domains("allow_domain"), domains("deny_domain")) {
+            (Some(allow), None) => network.len() == 1 && !allow.is_empty() && names(allow),
+            (Some(allow), Some(deny)) => {
+                network.len() == 2 && allow.is_empty() && deny == &[Value::from("*")]
+            }
+            _ => false,
+        },
+    };
+    match (fits, check) {
+        (true, _) => Ok(()),
+        (false, NameCheck::Listed) => wrong("would let nono pass names that are not on the list"),
+        (false, NameCheck::FilterAlone) => wrong("is not the one of a `--live` yard"),
+        (false, NameCheck::Offline) => wrong("would let an offline yard reach the network"),
+    }
 }
 
 fn new_file(path: &Path) -> io::Result<File> {
@@ -540,6 +645,141 @@ mod tests {
             "another value, or another name: {names:?}"
         );
         assert_eq!(says("/usr/bin/cat"), "");
+    }
+
+    fn listing(servers: &[&str]) -> EffectiveRules {
+        let mut rules = EffectiveRules {
+            rules: Default::default(),
+            preset: None,
+            checksum_sha256: String::new(),
+        };
+        for server in servers {
+            let server = validate_server_target(server).unwrap();
+            rules.rules.allowed_servers.push(server);
+        }
+        rules
+    }
+
+    /// The network part of the profile that is really on the disk.
+    fn written(dir: &Path, name: &str, servers: &[&str], check: NameCheck) -> Value {
+        let path = dir.join(name);
+        write_profile_for(&path, &listing(servers), &[], check).unwrap();
+        let profile: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        profile["network"].clone()
+    }
+
+    /// The trap of `--live`: behind another proxy, nono takes an empty list as "every name". Only
+    /// the kind of a `--live` yard may have it.
+    #[test]
+    fn only_a_live_yard_gets_an_open_list() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let dir = dir.path();
+        let names = ["b.test", "a.test:8443", "a.test"];
+        let listed = json!({ "allow_domain": ["a.test", "b.test"] });
+        let nobody = json!({ "allow_domain": [], "deny_domain": ["*"] });
+        let open = json!({ "allow_domain": [] });
+        let offline = json!({ "block": true });
+        assert_eq!(written(dir, "1", &names, NameCheck::Listed), listed);
+        assert_eq!(written(dir, "2", &[], NameCheck::Listed), nobody);
+        assert_eq!(written(dir, "3", &names, NameCheck::FilterAlone), open);
+        assert_eq!(written(dir, "4", &[], NameCheck::FilterAlone), open);
+        assert_eq!(written(dir, "5", &names, NameCheck::Offline), offline);
+        // The function of every other caller never names the open kind.
+        for (name, offline) in [("6", false), ("7", true)] {
+            let path = dir.join(name);
+            write_profile(&path, &listing(&[]), &[], offline).unwrap();
+            let text = fs::read(&path).unwrap();
+            let kind = if offline {
+                NameCheck::Offline
+            } else {
+                NameCheck::Listed
+            };
+            check_written_profile(&text, kind).unwrap();
+            assert!(check_written_profile(&text, NameCheck::FilterAlone).is_err());
+        }
+        assert_eq!(NameCheck::of_run(true), NameCheck::FilterAlone);
+        assert_eq!(NameCheck::of_run(false), NameCheck::Listed);
+    }
+
+    /// F5 and F12: a `--live` yard loses only nono's check on names. Its walls around files, the
+    /// variables, the local sockets and the isolation are those of every other yard.
+    #[test]
+    fn a_live_profile_differs_only_in_its_names() {
+        let mut rules = listing(&["a.test"]);
+        rules.rules.tool_dirs = vec!["/opt/tools".into()];
+        let vars = ["PATH".to_owned(), "HOME".to_owned()];
+        let of = |check| {
+            let mut whole = profile(&rules, &vars, check).unwrap();
+            let network = whole.as_object_mut().unwrap().remove("network").unwrap();
+            (whole, network)
+        };
+        let (listed, listed_names) = of(NameCheck::Listed);
+        let (live, live_names) = of(NameCheck::FilterAlone);
+        assert_eq!(listed, live);
+        assert_ne!(listed_names, live_names);
+        assert_eq!(live["linux"]["af_unix_mediation"], "pathname");
+        assert_eq!(live["filesystem"]["deny"], json!([NONO_HOME, NONO_STATE]));
+    }
+
+    /// The check after writing refuses every network part that does not fit the kind, so that a
+    /// mistake in [`profile`] cannot open nono's list in an ordinary yard.
+    #[test]
+    fn a_written_profile_must_fit_its_kind() {
+        let with = |network: Value| json!({ "network": network }).to_string().into_bytes();
+        let open = with(json!({ "allow_domain": [] }));
+        let missing = with(json!({}));
+        let only_deny = with(json!({ "deny_domain": ["*"] }));
+        let narrow_deny = with(json!({ "allow_domain": [], "deny_domain": ["x.test"] }));
+        let wider = with(json!({ "allow_domain": ["a.test"], "deny_domain": ["*"] }));
+        let nobody = with(json!({ "allow_domain": [], "deny_domain": ["*"] }));
+        let listed = with(json!({ "allow_domain": ["a.test"] }));
+        let blocked = with(json!({ "block": true }));
+        let both = with(json!({ "block": true, "allow_domain": [] }));
+        // Names that nono reads more widely than the rules allow, or that are no names.
+        let star = with(json!({ "allow_domain": ["a.test", "*"] }));
+        let empty = with(json!({ "allow_domain": [""] }));
+        let dot = with(json!({ "allow_domain": [".a.test"] }));
+        let suffix = with(json!({ "allow_domain": ["*.a.test"] }));
+        let upper = with(json!({ "allow_domain": ["A.test"] }));
+        let port = with(json!({ "allow_domain": ["a.test:443"] }));
+        let number = with(json!({ "allow_domain": [1] }));
+        let fits = |text: &[u8], check| check_written_profile(text, check).is_ok();
+        use NameCheck::*;
+        for wrong in [
+            &open,
+            &missing,
+            &only_deny,
+            &narrow_deny,
+            &wider,
+            &blocked,
+            &both,
+            &star,
+            &empty,
+            &dot,
+            &suffix,
+            &upper,
+            &port,
+            &number,
+        ] {
+            assert!(!fits(wrong, Listed), "{}", String::from_utf8_lossy(wrong));
+        }
+        assert!(fits(&nobody, Listed) && fits(&listed, Listed));
+        assert!(fits(&open, FilterAlone));
+        for wrong in [&missing, &nobody, &listed, &blocked, &both] {
+            assert!(
+                !fits(wrong, FilterAlone),
+                "{}",
+                String::from_utf8_lossy(wrong)
+            );
+        }
+        assert!(fits(&blocked, Offline));
+        for wrong in [&open, &nobody, &listed, &both] {
+            assert!(!fits(wrong, Offline), "{}", String::from_utf8_lossy(wrong));
+        }
+        assert!(!fits(b"not json", Listed));
+        let e = check_written_profile(&open, Listed).unwrap_err();
+        assert!(e.message.contains("not on the list"), "{e}");
     }
 
     #[test]

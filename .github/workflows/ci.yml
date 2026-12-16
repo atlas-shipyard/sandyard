@@ -229,7 +229,13 @@ jobs:
             sleep 1
           done
           systemctl --user show -p Version
-          cargo test --all-targets -- --show-output
+          cargo test --all-targets -- --show-output 2>&1 | tee target/run-tests.log
+          # The small yards of tests/live.rs run only here, so here they must have run.
+          for test in in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
+            in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked; do
+            grep -qx "test $test \.\.\. ok" target/run-tests.log || { echo "$test did not pass"; exit 1; }
+            if grep "SKIPPED $test" target/run-tests.log; then exit 1; fi
+          done
 
       # The main step runs all other tests of the filter. This one adds the test with nono in front.
       - name: Run the filter behind nono
@@ -468,7 +474,9 @@ jobs:
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
             sleep 1
           done
-          cargo test --no-fail-fast --test supervisor --test run --test unattended --test complete --test leftovers --test log --test ls --test hints --test budget --test reserve --test update -- --test-threads=2 --show-output 2>&1 | tee target/log
+          cargo test --no-fail-fast --test supervisor --test run --test unattended --test complete --test leftovers --test log --test follow --test ls --test orca --test hints --test budget --test reserve --test update --test control --test checkpoint --test live -- --test-threads=2 --show-output \
+            --skip in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
+            --skip in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
           export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
           cargo test --test codex -- --ignored --exact --show-output codex_welcome_screen_and_stop 2>&1 | tee target/log
@@ -822,16 +830,19 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
+          export GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0=maintenance.auto GIT_CONFIG_VALUE_0=false \
+            GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
           mkdir -p target/measure
           cd target/measure
-          git clone -q --single-branch --no-tags https://github.com/django/django.git django &
+          git -c maintenance.auto=false -c gc.auto=0 clone -q --single-branch --no-tags https://github.com/django/django.git django &
           django=$!
-          git clone -q --single-branch --no-tags https://github.com/git/git.git git &
+          git -c maintenance.auto=false -c gc.auto=0 clone -q --single-branch --no-tags https://github.com/git/git.git git &
           git=$!
-          git init -q -b main large
-          git -C large -c user.name=Trial -c user.email=test@example.invalid commit --allow-empty -qm base
-          git init -q -b main history
-          python3 - <<'PY' | git -C history fast-import --quiet
+          git -c maintenance.auto=false -c gc.auto=0 init -q -b main large
+          git -c maintenance.auto=false -c gc.auto=0 -C large -c user.name=Trial -c user.email=test@example.invalid commit --allow-empty -qm base
+          git -c maintenance.auto=false -c gc.auto=0 init -q -b main history
+          python3 - <<'PY' | git -c maintenance.auto=false -c gc.auto=0 -C history fast-import --quiet
           print('blob\nmark :1\ndata 1\nx')
           for i in range(100000):
               print(f'commit refs/heads/main\ncommitter Test <t@example.invalid> {1700000000+i} +0000\ndata 1\nx')
@@ -840,10 +851,10 @@ jobs:
                       print(f'M 100644 :1 file-{n}')
               print()
           PY
-          git -C history reset --hard -q
+          git -c maintenance.auto=false -c gc.auto=0 -C history reset --hard -q
           wait "$django"
           wait "$git"
-          for repo in django git history; do echo "$repo $(git -C "$repo" rev-list --count HEAD) commits"; done
+          for repo in django git history; do echo "$repo $(git -c maintenance.auto=false -c gc.auto=0 -C "$repo" rev-list --count HEAD) commits"; done
 
       - name: Verify offline export and import
         run: |

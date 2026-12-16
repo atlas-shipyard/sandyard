@@ -62,7 +62,7 @@ if [ "$(printf '%s\n' GLIBC_2.39 "$newest" | sort -V | tail -n 1)" != GLIBC_2.39
 fi
 
 # Sorted names, the time of the commit, owner 0, and no name or time in the gzip header.
-time=${SOURCE_DATE_EPOCH:-$(git -C "$source" log -1 --format=%ct)}
+time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" log -1 --format=%ct)}
 (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
     -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
 name=sandyard-x86_64-linux.tar.gz

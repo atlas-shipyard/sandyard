@@ -4,6 +4,9 @@
 //! run only with `SANDYARD_DISPOSABLE_INSTALL=1`, on a machine that may be thrown away. They say
 //! SKIPPED otherwise. `ci.yml` sets it.
 
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -2896,12 +2899,12 @@ fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
             "base",
         ][..],
     ] {
-        ok(home
-            .command("/usr/bin/git")
-            .current_dir(&shop)
-            .args(args)
-            .output()
-            .unwrap());
+        ok(
+            test_git::disable_auto_maintenance(home.command("/usr/bin/git").current_dir(&shop))
+                .args(args)
+                .output()
+                .unwrap(),
+        );
     }
 
     let run_sandyard = |args: &[&str]| -> Output {
@@ -3358,9 +3361,10 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     user.may_administer(false);
     ok(user.run("sandyard check"));
 
-    let git = "git -c user.name=Test -c user.email=test@example.invalid";
+    let git = "git -c maintenance.auto=false -c gc.auto=0 \
+               -c user.name=Test -c user.email=test@example.invalid";
     ok(user.run(&format!(
-        "git init -q -b main ~/shop && cd ~/shop && {git} commit -q --allow-empty -m base"
+        "{git} init -q -b main ~/shop && cd ~/shop && {git} commit -q --allow-empty -m base"
     )));
     ok(user.run("cd ~/shop && sandyard run --memory 256M -- /usr/bin/true"));
 
@@ -3704,9 +3708,10 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
 
     mirror.forbid();
     ok(run_arch("sandyard check"));
-    let git = "git -c user.name=Test -c user.email=test@example.invalid";
+    let git = "git -c maintenance.auto=false -c gc.auto=0 \
+               -c user.name=Test -c user.email=test@example.invalid";
     ok(run_arch(&format!(
-        "git init -q -b main \"$HOME/shop\" && cd \"$HOME/shop\" \
+        "{git} init -q -b main \"$HOME/shop\" && cd \"$HOME/shop\" \
          && {git} commit -q --allow-empty -m base \
          && sandyard run --memory 256M -- /usr/bin/true"
     )));

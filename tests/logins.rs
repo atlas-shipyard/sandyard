@@ -1,4 +1,8 @@
 //! The search for GitHub logins before each start. Every login in here is invented.
+
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use sandyard::{folders::*, logins::check_no_github_logins, types::*};
 use std::{
     ffi::{CString, OsStr},
@@ -9,7 +13,6 @@ use std::{
         net::UnixListener,
     },
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -289,9 +292,7 @@ fn ordinary_files_do_not_stop_the_start() {
 
 /// Runs Git for the tests without any settings of the owner.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let mut git = Command::new("/usr/bin/git");
-    git.env_clear().env("GIT_CONFIG_NOSYSTEM", "1");
-    git.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(dir);
+    let mut git = test_git::git_command(dir);
     for setting in [
         "user.name=Test",
         "user.email=test@example.invalid",

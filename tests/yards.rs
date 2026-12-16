@@ -1,3 +1,6 @@
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use sandyard::{folders::ensure_private_dir, types::*, yards::*};
 use std::{
     fs,
@@ -15,9 +18,7 @@ static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn git(root: &Path, args: &[&str]) {
     assert!(
-        Command::new("/usr/bin/git")
-            .env_clear()
-            .current_dir(root)
+        test_git::git_command(root)
             .args([
                 "-c",
                 "user.name=Test",

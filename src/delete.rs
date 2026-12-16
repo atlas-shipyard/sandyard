@@ -126,15 +126,16 @@ pub fn run_delete_command(
     }
     let sign_ins = sign_ins(&layout);
     let copies = count(view.held.len() as u64, "copy", "copies");
+    let checkpoints = checkpoints(&layout);
     if dry_run {
         let resolved = yards::resolved(paths)?;
         let name = Path::new(layout.yard_id.as_str());
         check_removal(&anchor(&resolved.yards_dir)?, name)
             .map_err(|e| would_stay(&layout.yard_id, &e))?;
         say(&format!(
-            "`sandyard delete` would delete the yard {}, with {copies}, {sign_ins}, the rules of \
-             the yard and everything else in the agent's home.\n{}Nothing was deleted or \
-             changed.\n",
+            "`sandyard delete` would delete the yard {}, with {copies}, {sign_ins}{checkpoints}, \
+             the rules of the yard and everything else in the agent's home.\n{}Nothing was \
+             deleted or changed.\n",
             layout.yard_id,
             match view.describe() {
                 text if text.is_empty() => text,
@@ -145,8 +146,9 @@ pub fn run_delete_command(
     }
     remove(paths, &project, &layout, lock)?;
     say(&format!(
-        "Deleted the yard {}, with {copies}, {sign_ins}, the rules of the yard and everything \
-         else in the agent's home.\n{}The log stays. To see it: sandyard log --yard {0}\n",
+        "Deleted the yard {}, with {copies}, {sign_ins}{checkpoints}, the rules of the yard and \
+         everything else in the agent's home.\n{}The log stays. To see it: sandyard log --yard \
+         {0}\n",
         layout.yard_id,
         match view.describe() {
             text if text.is_empty() => text,
@@ -433,6 +435,15 @@ fn sign_ins(layout: &YardLayout) -> String {
     match found.is_empty() {
         true => "no sign-in".into(),
         false => found.join(", "),
+    }
+}
+
+/// Counts checkpoints in `yard_dir/checkpoints` without letting a broken folder block `--force`.
+fn checkpoints(layout: &YardLayout) -> String {
+    match crate::checkpoint::checkpoint_count(layout) {
+        Ok(0) => String::new(),
+        Ok(n) => format!(", {}", count(n, "checkpoint", "checkpoints")),
+        Err(_) => ", maybe checkpoints".into(),
     }
 }
 

@@ -794,6 +794,230 @@ pub fn lock_existing_yard(
     }
 }
 
+/// Summary of an existing or actively starting yard matched for a live control command.
+#[derive(Debug, Clone)]
+pub(crate) struct MatchedYard {
+    pub yard_id: YardId,
+    /// Current directory on disk (either `.tmp-NAME` while staging or `NAME` once finalized).
+    pub active_dir: PathBuf,
+    /// Finalized directory path (`yards/NAME`), checked if staging finishes concurrently.
+    pub yard_dir: PathBuf,
+    pub preset: Option<PresetKind>,
+    /// Outcome of updating this yard's `rules.toml` (`Ok(true)` if the file changed).
+    pub changed_rules: SandyardResult<bool>,
+}
+
+fn dir_is_locked(dir: &File) -> SandyardResult<bool> {
+    let Some(lock) = optional(dir, ".lock")? else {
+        return Ok(false);
+    };
+    regular(&lock)?;
+    match File::open(pinned(&lock)).map_err(error)?.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(error(e)),
+    }
+}
+
+fn missing_yard_refusal(project: &ProjectIdentity, explicit: Option<&YardId>) -> Refusal {
+    let name = explicit.map_or("yard".into(), |yard| format!("yard {yard}"));
+    refuse(format!(
+        "There is no {name} for the project {:?}.",
+        project.worktree_root
+    ))
+    .with_hint(format!(
+        "`{}` makes a yard. For another project, go to its folder or use `--project`.",
+        in_project("sandyard run claude")
+    ))
+}
+
+/// Runs `edit` in the opened folder of every yard of `project` (or only `explicit` when given),
+/// including any actively locked `.tmp-NAME` staging yard of `project`, while holding the catalog
+/// lock so no yard can be renamed or deleted mid-edit. Per-yard rule errors are recorded on each
+/// [`MatchedYard`] so one damaged yard file never prevents updating and cutting the others.
+pub(crate) fn edit_matching_yards(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    explicit: Option<&YardId>,
+    seen: &std::collections::HashSet<YardId>,
+    require_any: bool,
+    mut edit: impl FnMut(&YardId, &File, &Path) -> SandyardResult<bool>,
+) -> SandyardResult<Vec<MatchedYard>> {
+    let mut run = || {
+        let paths = resolved(paths)?;
+        if !paths.yards_dir.try_exists().map_err(error)? {
+            return if require_any {
+                Err(missing_yard_refusal(project, explicit))
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        let root_path = trusted(&paths.yards_dir)?;
+        let root = anchor(&root_path)?;
+        private(&root)?;
+        let _lock = catalog(root.try_clone().map_err(error)?)?;
+
+        let mut found = candidates(&root, &paths, project, None, explicit, false)?;
+        for name in names(&root)? {
+            let Some(raw_id) = name.strip_prefix(".tmp-") else {
+                continue;
+            };
+            let Ok(id) = YardId::new(raw_id) else {
+                continue;
+            };
+            if explicit.is_some_and(|want| want != &id) {
+                continue;
+            };
+            if found.iter().any(|c| c.layout.yard_id == id) {
+                continue;
+            }
+            let stage_path = paths.yards_dir.join(&name);
+            let dir = match child(&root, Path::new(&name)) {
+                Ok(d) => d,
+                Err(_) if explicit.is_none() => continue,
+                Err(e) => return Err(at(&stage_path)(error(e))),
+            };
+            if !dir_is_locked(&dir).unwrap_or(false) {
+                continue;
+            }
+            let info = match identity(&dir) {
+                Ok(i) => i,
+                Err(_) if explicit.is_none() => continue,
+                Err(e) => return Err(at(&stage_path)(e)),
+            };
+            if info.project_id != project.project_id {
+                if explicit.is_some() {
+                    return Err(refuse(format!(
+                        "The yard {id} belongs to another project or another agent: {:?} ({}).",
+                        info.project,
+                        agent(info.preset)
+                    ))
+                    .with_hint(
+                        "Run the command in that project, or choose another name with `--yard`.",
+                    ));
+                }
+                continue;
+            }
+            found.push(Candidate {
+                layout: layout(&paths, project, id, true)?,
+                identity: info,
+                dir,
+                has_copy: false,
+            });
+        }
+
+        found.sort_by(|a, b| a.layout.yard_id.as_str().cmp(b.layout.yard_id.as_str()));
+        if found.is_empty() && require_any {
+            return Err(missing_yard_refusal(project, explicit));
+        }
+
+        let mut out = Vec::new();
+        for candidate in found {
+            if seen.contains(&candidate.layout.yard_id) {
+                continue;
+            }
+            let active_dir = candidate
+                .layout
+                .staging_dir
+                .clone()
+                .unwrap_or_else(|| candidate.layout.yard_dir.clone());
+            let changed_rules = private(&candidate.dir)
+                .map_err(at(&active_dir))
+                .and_then(|_| {
+                    edit(
+                        &candidate.layout.yard_id,
+                        &candidate.dir,
+                        &candidate.layout.yard_rules_file,
+                    )
+                });
+            out.push(MatchedYard {
+                yard_id: candidate.layout.yard_id,
+                active_dir,
+                yard_dir: candidate.layout.yard_dir,
+                preset: candidate.identity.preset,
+                changed_rules,
+            });
+        }
+        Ok(out)
+    };
+    run().map_err(at(&paths.yards_dir))
+}
+
+/// Runs `edit` in the opened folder of every finalized or actively locked staging yard across all
+/// projects (used by `sandyard deny --global` so per-yard `rules.toml` files cannot restore a
+/// globally denied server on later starts).
+pub(crate) fn edit_all_yards(
+    paths: &SandyardPaths,
+    seen: &std::collections::HashSet<YardId>,
+    mut edit: impl FnMut(&YardId, &File, &Path) -> SandyardResult<bool>,
+) -> SandyardResult<Vec<MatchedYard>> {
+    let mut run = || {
+        let paths = resolved(paths)?;
+        if !paths.yards_dir.try_exists().map_err(error)? {
+            return Ok(Vec::new());
+        }
+        let root_path = trusted(&paths.yards_dir)?;
+        let root = anchor(&root_path)?;
+        private(&root)?;
+        let _lock = catalog(root.try_clone().map_err(error)?)?;
+
+        let mut entries = Vec::new();
+        for name in names(&root)? {
+            if let Some(raw_id) = name.strip_prefix(".tmp-") {
+                let Ok(id) = YardId::new(raw_id) else {
+                    continue;
+                };
+                if seen.contains(&id) {
+                    continue;
+                }
+                let Ok(dir) = child(&root, Path::new(&name)) else {
+                    continue;
+                };
+                if !dir_is_locked(&dir).unwrap_or(false) {
+                    continue;
+                }
+                let preset = identity(&dir).ok().and_then(|i| i.preset);
+                let active_dir = paths.yards_dir.join(&name);
+                let yard_dir = paths.yard_dir(&id);
+                entries.push((id, active_dir, yard_dir, preset, dir));
+            } else if let Ok(id) = YardId::new(&name) {
+                if seen.contains(&id) {
+                    continue;
+                }
+                let Ok(dir) = child(&root, Path::new(&name)) else {
+                    continue;
+                };
+                let Ok(info) = identity(&dir) else {
+                    continue;
+                };
+                let yard_dir = paths.yard_dir(&id);
+                entries.push((id, yard_dir.clone(), yard_dir, info.preset, dir));
+            }
+        }
+        entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+        let mut out = Vec::with_capacity(entries.len());
+        for (yard_id, active_dir, yard_dir, preset, dir) in entries {
+            if out.iter().any(|m: &MatchedYard| m.yard_id == yard_id) {
+                continue;
+            }
+            let rules_file = active_dir.join("rules.toml");
+            let changed_rules = private(&dir)
+                .map_err(at(&active_dir))
+                .and_then(|_| edit(&yard_id, &dir, &rules_file));
+            out.push(MatchedYard {
+                yard_id,
+                active_dir,
+                yard_dir,
+                preset,
+                changed_rules,
+            });
+        }
+        Ok(out)
+    };
+    run().map_err(at(&paths.yards_dir))
+}
+
 /// Runs a short edit in the opened folder of an existing yard, also while the yard runs.
 /// Publication and deletion take the same lock, so the name cannot change during the edit.
 pub fn edit_existing_yard<T>(

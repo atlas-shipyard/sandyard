@@ -54,13 +54,10 @@ fn home() -> &'static Path {
 
 /// An ordinary Git without any settings, for preparation and for the agent's work.
 fn plain(cwd: &Path) -> Command {
+    // `limited_git` disables `maintenance.auto` and `gc.auto` so a commit never starts background
+    // work in `.git` while a test compares the folder.
     let mut git = limited_git();
-    // Without this, a commit starts work in the background, which makes and removes a file in
-    // `.git` while a test compares the folder.
-    git.args(["-c", "maintenance.auto=false"]);
-    git.current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("HOME", "/nonexistent");
+    git.current_dir(cwd);
     git
 }
 

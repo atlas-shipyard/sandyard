@@ -44,8 +44,10 @@ def say(**what):
 
 
 def git(*words):
-    out = subprocess.run(["/usr/bin/git", "--no-optional-locks", "-C", COPY, *words], capture_output=True,
-                         text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+    out = subprocess.run(
+        ["/usr/bin/git", "--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", COPY, *words],
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60,
+    )
     return out.stdout.strip() if out.returncode == 0 else ""
 
 

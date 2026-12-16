@@ -1,0 +1,724 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sandyard log --follow --json",
+  "description": "One event line emitted by `sandyard log --follow --json`.",
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "exit_code": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        }
+      ]
+    },
+    "name_text": {
+      "type": "string",
+      "maxLength": 140,
+      "pattern": "^[^\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u070f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff\uD80D\uDC30-\uD80D\uDC3F\uD82F\uDCA0-\uD82F\uDCA3\uD834\uDD73-\uD834\uDD7A\uDB40\uDC00-\uDB43\uDFFF]*$"
+    },
+    "other_text": {
+      "type": "string",
+      "maxLength": 340,
+      "pattern": "^[^\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u070f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff\uD80D\uDC30-\uD80D\uDC3F\uD82F\uDCA0-\uD82F\uDCA3\uD834\uDD73-\uD834\uDD7A\uDB40\uDC00-\uDB43\uDFFF]*$"
+    },
+    "nullable_other_text": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/other_text"
+        }
+      ]
+    },
+    "ip_address": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "format": "ipv4",
+          "maxLength": 15,
+          "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$"
+        },
+        {
+          "type": "string",
+          "format": "ipv6",
+          "maxLength": 45,
+          "pattern": "^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*$"
+        }
+      ]
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "allowed",
+        "blocked"
+      ]
+    },
+    "allowed_server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port"
+      ],
+      "properties": {
+        "host": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/other_text"
+            },
+            {
+              "minLength": 1
+            }
+          ]
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "memory_bytes",
+        "max_processes",
+        "cpu_quota_percent",
+        "runtime_limit_secs",
+        "tmpfs_size_bytes"
+      ],
+      "properties": {
+        "memory_bytes": {
+          "$ref": "#/$defs/u64"
+        },
+        "max_processes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "cpu_quota_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 102400
+        },
+        "runtime_limit_secs": {
+          "$ref": "#/$defs/u64"
+        },
+        "tmpfs_size_bytes": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "nono_audit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "intact"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "detail"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "tampered",
+                "truncated",
+                "unavailable"
+              ]
+            },
+            "detail": {
+              "$ref": "#/$defs/other_text"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "run_id",
+        "yard",
+        "preset",
+        "version",
+        "allowed_servers",
+        "limits",
+        "rules_checksum"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "start"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "run_id": {
+          "$ref": "#/$defs/id"
+        },
+        "yard": {
+          "$ref": "#/$defs/id"
+        },
+        "preset": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "claude",
+            "codex",
+            "grok",
+            "omp",
+            null
+          ]
+        },
+        "version": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/other_text"
+            },
+            {
+              "minLength": 1
+            }
+          ]
+        },
+        "allowed_servers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/allowed_server"
+          }
+        },
+        "limits": {
+          "$ref": "#/$defs/limits"
+        },
+        "rules_checksum": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "source",
+        "host",
+        "port",
+        "decision",
+        "rule",
+        "address",
+        "bytes_sent",
+        "bytes_received",
+        "count"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "connection"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "filter",
+            "nono",
+            "supervisor"
+          ]
+        },
+        "host": {
+          "$ref": "#/$defs/name_text"
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "rule": {
+          "$ref": "#/$defs/name_text"
+        },
+        "address": {
+          "$ref": "#/$defs/ip_address"
+        },
+        "bytes_sent": {
+          "$ref": "#/$defs/u64"
+        },
+        "bytes_received": {
+          "$ref": "#/$defs/u64"
+        },
+        "count": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "message"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "problem"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "message": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "message"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "notice"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "message": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "host",
+        "port"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "server_allowed"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "host": {
+          "$ref": "#/$defs/name_text"
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "host",
+        "port",
+        "cut"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "server_denied"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "host": {
+          "$ref": "#/$defs/name_text"
+        },
+        "port": {
+          "$ref": "#/$defs/port"
+        },
+        "cut": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "decision",
+        "key",
+        "host",
+        "path",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "key_used"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "key": {
+          "$ref": "#/$defs/other_text"
+        },
+        "host": {
+          "$ref": "#/$defs/name_text"
+        },
+        "path": {
+          "$ref": "#/$defs/other_text"
+        },
+        "reason": {
+          "$ref": "#/$defs/nullable_other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "decision",
+        "repository",
+        "reference",
+        "old_commit",
+        "new_commit",
+        "forced",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "push"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "repository": {
+          "$ref": "#/$defs/other_text"
+        },
+        "reference": {
+          "$ref": "#/$defs/other_text"
+        },
+        "old_commit": {
+          "$ref": "#/$defs/other_text"
+        },
+        "new_commit": {
+          "$ref": "#/$defs/other_text"
+        },
+        "forced": {
+          "type": "boolean"
+        },
+        "reason": {
+          "$ref": "#/$defs/nullable_other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "decision",
+        "repository",
+        "branch",
+        "number",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "pull_request"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "repository": {
+          "$ref": "#/$defs/other_text"
+        },
+        "branch": {
+          "$ref": "#/$defs/other_text"
+        },
+        "number": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/u64"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/nullable_other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "host_port",
+        "yard_port"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "published"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "host_port": {
+          "$ref": "#/$defs/port"
+        },
+        "yard_port": {
+          "$ref": "#/$defs/port"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "host_port",
+        "yard_port"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "unpublished"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "host_port": {
+          "$ref": "#/$defs/port"
+        },
+        "yard_port": {
+          "$ref": "#/$defs/port"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "shell",
+        "exit_code"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "exec"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "shell": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "$ref": "#/$defs/exit_code"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "attached"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "detached"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "reason",
+        "exit_code",
+        "nono_audit"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "end"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "command-exited",
+            "stopped-by-owner",
+            "time-limit-exceeded",
+            "memory-limit-exceeded",
+            "disk-reserve-low",
+            "disk-reserve-unknown",
+            "log-limit-exceeded",
+            "filter-died",
+            "wall-died",
+            "nono-died",
+            "terminal-closed",
+            "supervisor-error",
+            "command-not-started",
+            "nono-record-broken",
+            "start-refused"
+          ]
+        },
+        "exit_code": {
+          "$ref": "#/$defs/exit_code"
+        },
+        "nono_audit": {
+          "$ref": "#/$defs/nono_audit"
+        }
+      }
+    }
+  ]
+}

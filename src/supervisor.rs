@@ -11,6 +11,7 @@
 //! - **The first cause of an end counts,** and not what followed from it. See
 //!   [`Supervisor::cause`].
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
@@ -22,6 +23,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::control::{ControlListener, ControlRequest, ControlResponse};
 use crate::copy::create_initial_copy;
 use crate::doorway::{DoorwayProcess, create_handoff_socketpair, programs_dir, spawn_doorway_wall};
 use crate::filter::{FilterHandle, spawn_filter};
@@ -30,17 +32,19 @@ use crate::folders::{
     remove_child, remove_dir_no_follow,
 };
 use crate::hints::{
-    MAX_HINTS, blocked_hint, format_owner_hint, same_server, write_agent_blocked_file,
+    MAX_HINTS, Moment, blocked_hint, format_owner_hint_at, is_about, same_server,
+    write_agent_blocked_file_at,
 };
 use crate::log::{LogWriter, open_run_log, record_event};
 use crate::logins::check_no_github_logins;
 use crate::nono::{
-    FOR_THE_COMMAND, NonoRecord, build_nono_args, locate_and_verify_nono, place_in_yard,
-    write_profile,
+    FOR_THE_COMMAND, NameCheck, NonoRecord, build_nono_args, locate_and_verify_nono, place_in_yard,
+    write_profile_for,
 };
 use crate::nono_words::{PROGRAM, STARTER};
 use crate::printed::{self, here};
 use crate::reserve::{ReserveMonitor, check_disk_above_reserve, start_disk_monitor};
+use crate::rules::{checksum_effective_rules, load_effective_rules, validate_server_target};
 use crate::run::texts::{MORE_TIME, OUTPUT_DROPPED, REST_DROPPED};
 use crate::service::{
     forget_yard_service, read_start_spec, service_result, stop_yard_service, unit_name_for_run,
@@ -52,9 +56,9 @@ use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
     AllowedServer, BlockedHint, CheckedDir, CheckedFile, CheckedHandle, EndReason, EventSource,
     FilterSpec, INSIDE_BLOCKED_HINT_FILE, LogEvent, MountAccess, MountPlan, NonoAuditStatus,
-    Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, SandyardPaths, SandyardResult,
-    SupervisorMessage, SupervisorRoleArgs, SupervisorStartSpec, Timestamp, VerifiedMount,
-    WallInputs, YardId,
+    Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunOverrides, SandyardPaths,
+    SandyardResult, SupervisorMessage, SupervisorRoleArgs, SupervisorStartSpec, Timestamp,
+    VerifiedMount, WallInputs, YardId,
 };
 use crate::update::{NOT_NEEDED, update_copy};
 use crate::wall::{
@@ -62,6 +66,13 @@ use crate::wall::{
     protected_paths_for_run,
 };
 use crate::yards::{YardLock, finalize_staging_yard, find_existing_yard, identify_project};
+
+/// What a run answers over `RUN.ctl` to an `allow` that it does not take at once. `sandyard allow`
+/// tells the owner the reason; nothing else reads these words.
+pub const NOT_LIVE: &str = "not-live";
+pub const NOT_ON_THIS_LIST: &str = "not-on-this-list";
+/// The filter did not confirm a live `allow`, or the log did not take it. The run ends.
+const ALLOW_FAILED: &str = "allow-failed";
 
 /// Below `/run` and not below `/run/sandyard`, which the command can read.
 const INSIDE_PROFILE: &str = "/run/profile.json";
@@ -142,11 +153,16 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
     // Nothing is done in the yard without its lock. It is held until this process ends.
     let lock = session.receive_yard_lock(&base.join(".lock"))?;
     let run_dir = spec.paths.runtime_dir.join(spec.run_id.as_str());
+    let disk_backed = !spec.effective_rules.checksum_sha256.is_empty();
     let supervisor = Supervisor {
         time: own_time_limit(spec.effective_rules.rules.limits.runtime_limit_secs),
         began,
         bell,
         session,
+        control: None,
+        disk_backed,
+        disk_stamps: [None, None, None],
+        recent_disk_denies: HashMap::new(),
         run_dir,
         journal: Journal::default(),
         after,
@@ -163,12 +179,23 @@ fn own_time_limit(secs: u64) -> Duration {
     limit - (limit / 20).min(Duration::from_secs(15))
 }
 
+type FileStamp = Option<(u64, u64, i64, i64, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let m = fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+}
+
 struct Supervisor<'a> {
     spec: SupervisorStartSpec,
     began: Instant,
     time: Duration,
     bell: Bell,
     session: TerminalSession,
+    control: Option<ControlListener>,
+    disk_backed: bool,
+    disk_stamps: [FileStamp; 3],
+    recent_disk_denies: HashMap<AllowedServer, (Instant, u64)>,
     /// In memory and only for this run: the profile, the blocked names and a copy of nono's
     /// record for its check.
     run_dir: PathBuf,
@@ -196,7 +223,7 @@ impl Supervisor<'_> {
         let outcome = match started {
             Ok(mut yard) => {
                 let (reason, exit_code) = self
-                    .keep(&yard)
+                    .keep(&mut yard)
                     .and_then(|()| self.watch(&mut yard))
                     .unwrap_or_else(|e| (self.explain(e), None));
                 RunOutcome::Finished(self.end(yard, reason, exit_code))
@@ -223,6 +250,7 @@ impl Supervisor<'_> {
             RunOutcome::Finished(end) => SupervisorMessage::Ended { end },
             RunOutcome::Refused(refusal) => SupervisorMessage::Refused { refusal },
         };
+        self.control = None;
         let emptied = self.name_run("");
         // The launcher may be gone. The cleanup deletes the folder once more, and an old name in
         // the lock file is expected after a crash.
@@ -306,7 +334,12 @@ impl Supervisor<'_> {
     /// In a yard that already exists, a finished copy stays and the next start uses it; only a new
     /// yard is removed as a whole.
     fn start(&mut self) -> SandyardResult<Yard> {
+        // Bind `RUN.ctl` and publish `run_id` into `.lock` before re-reading the rules on disk, so
+        // any `sandyard deny` that writes the rules file first and then notifies running yards
+        // either lands in the rules file read here or reaches `RUN.ctl`.
+        self.control = Some(ControlListener::bind(&self.spec.paths, &self.spec.run_id)?);
         self.name_run(self.spec.run_id.as_str())?;
+        self.refresh_network_rules()?;
         let rules = &self.spec.effective_rules.rules;
         verify_membership(&rules.limits, Some(&crate::budget::limits(rules)?))?;
         // There is no log yet that could say why the disk refuses the start.
@@ -339,6 +372,8 @@ impl Supervisor<'_> {
         self.prepared(Step::Copy)?;
 
         let nono = locate_and_verify_nono()?;
+        self.handle_pending_control(None)?;
+        self.sync_denied_from_disk(None, false)?;
         let plan = self.plan(&nono)?;
         self.prepared(Step::Folders)?;
 
@@ -348,6 +383,8 @@ impl Supervisor<'_> {
         // with the thread that has started them.
         let mut wall = spawn_doorway_wall(plan, helpers_end, link.take_yard_output()?)?;
         self.prepared(Step::Helper)?;
+        self.handle_pending_control(None)?;
+        self.sync_denied_from_disk(None, false)?;
         let (events, writer) = io::pipe().map_err(failed("make a pipe"))?;
         let mut filter = spawn_filter(&self.filter_spec(wall.pid()), filters_end, writer.into())?;
         if let Err(refusal) = filter.wait_ready() {
@@ -360,6 +397,15 @@ impl Supervisor<'_> {
                 },
                 Ok(()) => refusal,
             });
+        }
+        if self.has_disk_rules() {
+            filter.watch_rules(
+                &self.spec.paths,
+                self.spec.layout.staging_dir.clone(),
+                self.spec.layout.yard_dir.clone(),
+                self.spec.preset.as_ref().map(|p| p.kind),
+                self.limit_overrides(),
+            )?;
         }
         self.prepared(Step::Filter)?;
 
@@ -379,12 +425,15 @@ impl Supervisor<'_> {
             let reason = "Bubblewrap or nono ended before the command started.";
             return Err(internal(reason));
         }
+        let mut events = Events::new(events);
+        self.handle_pending_control(Some((&mut filter, &mut events)))?;
+        self.sync_denied_from_disk(Some(&mut filter), false)?;
         let start = link.start_command(files, START_TIME)?;
         self.journal.errors = errors;
         Ok(Yard {
             wall,
             filter,
-            events: Events::new(events),
+            events,
             record,
             state,
             nono,
@@ -458,7 +507,10 @@ impl Supervisor<'_> {
 
         ensure_private_dir(&self.run_dir)?;
         let names = expected_env_names(preset, false)?;
-        write_profile(&self.run_dir.join(PROFILE), effective_rules, &names, false)?;
+        // nono's list is open only in a yard started with `--live`. The file is checked again
+        // after it is written.
+        let check = NameCheck::of_run(self.spec.live);
+        write_profile_for(&self.run_dir.join(PROFILE), effective_rules, &names, check)?;
         // The yard shows the folder and not the file, because the file is replaced again and
         // again. The starter has its place in the same folder, which needs a name for it.
         let shown = self.run_dir.join(SHOWN);
@@ -466,7 +518,8 @@ impl Supervisor<'_> {
         let inside = [STARTER[0], INSIDE_BLOCKED_HINT_FILE].map(Path::new);
         let [starter, blocked] = inside.map(|p| shown.join(p.file_name().unwrap_or_default()));
         File::create_new(starter).map_err(failed("prepare the folder of the starter"))?;
-        write_agent_blocked_file(&blocked, &[])?;
+        self.journal.moment = Moment::of_run(self.spec.live);
+        write_agent_blocked_file_at(&blocked, &[], self.journal.moment)?;
         self.journal.blocked = blocked;
         let run_file = |name: &str| open_checked_file(&self.run_dir, name.as_ref(), true);
         let mut run_files = vec![
@@ -522,11 +575,15 @@ impl Supervisor<'_> {
 
     /// Step 8. A new yard whose command never began keeps its temporary name, and the cleanup
     /// deletes it. The launcher then hears only the end, and never shows a yard as ready.
-    fn keep(&mut self, yard: &Yard) -> SandyardResult<()> {
+    fn keep(&mut self, yard: &mut Yard) -> SandyardResult<()> {
         self.done(Step::Started)?;
+        self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+        self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
         if yard.start == CommandStart::Running {
-            finalize_staging_yard(&self.spec.layout)?;
+            self.spec.layout = finalize_staging_yard(&self.spec.layout)?;
             self.done(Step::Kept)?;
+            self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+            self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
             // If the launcher is gone, the loop finds out.
             let _ = self.session.send_message(&SupervisorMessage::Ready);
         }
@@ -537,13 +594,309 @@ impl Supervisor<'_> {
     // The running yard
     // -----------------------------------------------------------------------
 
+    fn active_rules_file(&self) -> PathBuf {
+        if let Some(stage) = &self.spec.layout.staging_dir
+            && stage.symlink_metadata().is_ok()
+        {
+            return stage.join("rules.toml");
+        }
+        self.spec.layout.yard_dir.join("rules.toml")
+    }
+
+    fn current_disk_stamps(&self) -> [FileStamp; 3] {
+        let stage_rules = self
+            .spec
+            .layout
+            .staging_dir
+            .as_ref()
+            .and_then(|d| file_stamp(&d.join("rules.toml")));
+        [
+            file_stamp(&self.spec.paths.config_file),
+            stage_rules,
+            file_stamp(&self.spec.layout.yard_dir.join("rules.toml")),
+        ]
+    }
+
+    fn has_disk_rules(&self) -> bool {
+        let rules_file = self.active_rules_file();
+        self.disk_backed
+            || self.spec.paths.config_file.symlink_metadata().is_ok()
+            || rules_file.symlink_metadata().is_ok()
+    }
+
+    fn limit_overrides(&self) -> RunOverrides {
+        let limits = &self.spec.effective_rules.rules.limits;
+        RunOverrides {
+            memory_bytes: Some(limits.memory_bytes),
+            max_processes: Some(limits.max_processes),
+            cpu_quota_percent: Some(limits.cpu_quota_percent),
+            runtime_limit_secs: Some(limits.runtime_limit_secs),
+        }
+    }
+
+    fn load_disk_rules(&self) -> SandyardResult<Option<crate::types::EffectiveRules>> {
+        self.load_disk_rules_with(self.spec.preset.as_ref())
+    }
+
+    /// The rules in the files alone, without the servers that a preset adds at each start.
+    fn load_written_rules(&self) -> SandyardResult<Option<crate::types::EffectiveRules>> {
+        self.load_disk_rules_with(None)
+    }
+
+    fn load_disk_rules_with(
+        &self,
+        preset: Option<&crate::types::PresetSpec>,
+    ) -> SandyardResult<Option<crate::types::EffectiveRules>> {
+        if !self.has_disk_rules() {
+            return Ok(None);
+        }
+        let rules_file = self.active_rules_file();
+        let overrides = self.limit_overrides();
+        load_effective_rules(&self.spec.paths, Some(&rules_file), preset, &overrides).map(Some)
+    }
+
+    /// Reloads `allowed_servers` and `own_addresses` from disk after `RUN.ctl` is bound, keeping
+    /// the cgroup limits already set on this service.
+    fn refresh_network_rules(&mut self) -> SandyardResult<()> {
+        let stamps = self.current_disk_stamps();
+        let Some(refreshed) = self.load_disk_rules()? else {
+            self.disk_stamps = stamps;
+            return Ok(());
+        };
+        self.disk_stamps = stamps;
+        self.spec.effective_rules.rules.allowed_servers = refreshed.rules.allowed_servers;
+        self.spec.effective_rules.rules.own_addresses = refreshed.rules.own_addresses;
+        self.spec.effective_rules.checksum_sha256 =
+            checksum_effective_rules(&self.spec.effective_rules.rules)?;
+        Ok(())
+    }
+
+    /// Re-reads the rules files on disk when their stamps changed and removes any server that was
+    /// denied while a starting, slow, or paused supervisor missed `RUN.ctl`.
+    fn sync_denied_from_disk(
+        &mut self,
+        mut filter: Option<&mut FilterHandle>,
+        running: bool,
+    ) -> SandyardResult<()> {
+        let stamps = self.current_disk_stamps();
+        if stamps == self.disk_stamps {
+            return Ok(());
+        }
+        let refreshed = match self.load_disk_rules() {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.disk_stamps = stamps;
+                return Ok(());
+            }
+            Err(_) if running => {
+                self.disk_stamps = stamps;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        self.disk_stamps = stamps;
+        let removed: Vec<AllowedServer> = self
+            .spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .iter()
+            .filter(|s| !refreshed.rules.allowed_servers.contains(s))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        self.spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .retain(|s| refreshed.rules.allowed_servers.contains(s));
+        self.spec.effective_rules.checksum_sha256 =
+            checksum_effective_rules(&self.spec.effective_rules.rules)?;
+        for server in removed {
+            let cut = match filter.as_deref_mut() {
+                Some(f) => f.deny_server(&server)?,
+                None => 0,
+            };
+            self.recent_disk_denies
+                .insert(server.clone(), (Instant::now(), cut));
+            self.journal.servers.retain(|s| s != &server);
+            if self.journal.file.is_some() {
+                self.journal.add(LogEvent::ServerDenied {
+                    time: Timestamp::now(),
+                    host: server.host,
+                    port: server.port,
+                    cut,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_pending_control(
+        &mut self,
+        mut live: Option<(&mut FilterHandle, &mut Events)>,
+    ) -> SandyardResult<()> {
+        loop {
+            let accepted = match &mut self.control {
+                Some(control) => control.try_accept()?,
+                None => None,
+            };
+            let Some((client, request)) = accepted else {
+                return Ok(());
+            };
+            match request {
+                ControlRequest::Allow { server } => {
+                    let reply = match self.allow_live(&server, live.as_mut().map(|(f, _)| &mut **f))
+                    {
+                        Ok(()) => ControlResponse::Ok { cut: 0 },
+                        Err(refusal) if refusal.code == ALLOW_FAILED => {
+                            client.reply(&ControlResponse::Refused {
+                                refusal: refusal.clone(),
+                            });
+                            return Err(refusal);
+                        }
+                        Err(refusal) => ControlResponse::Refused { refusal },
+                    };
+                    client.reply(&reply);
+                }
+                ControlRequest::Deny { server } => {
+                    let server = match validate_server_target(&server.to_string()) {
+                        Ok(s) => s,
+                        Err(refusal) => {
+                            client.reply(&ControlResponse::Refused { refusal });
+                            continue;
+                        }
+                    };
+                    let was_allowed = self
+                        .spec
+                        .effective_rules
+                        .rules
+                        .allowed_servers
+                        .contains(&server);
+                    let disk_cut = self
+                        .recent_disk_denies
+                        .remove(&server)
+                        .filter(|(at, _)| at.elapsed() <= Duration::from_secs(3))
+                        .map_or(0, |(_, cut)| cut);
+                    let live_cut = if let Some((filter, events)) = live.as_mut() {
+                        let cut = filter.deny_server(&server)?;
+                        let mut ready = [watch(events.pipe.as_ref(), libc::POLLIN)];
+                        if wait(&mut ready, Some(Duration::ZERO), None).is_ok()
+                            && ready[0].revents != 0
+                        {
+                            events.read(&mut self.journal)?;
+                        }
+                        self.spec
+                            .effective_rules
+                            .rules
+                            .allowed_servers
+                            .retain(|s| s != &server);
+                        cut
+                    } else {
+                        self.spec
+                            .effective_rules
+                            .rules
+                            .allowed_servers
+                            .retain(|s| s != &server);
+                        self.spec.effective_rules.checksum_sha256 =
+                            checksum_effective_rules(&self.spec.effective_rules.rules)?;
+                        0
+                    };
+                    let cut = disk_cut + live_cut;
+                    self.journal.servers.retain(|s| s != &server);
+                    let logged = if was_allowed && self.journal.file.is_some() {
+                        self.journal.add(LogEvent::ServerDenied {
+                            time: Timestamp::now(),
+                            host: server.host,
+                            port: server.port,
+                            cut,
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    client.reply(&ControlResponse::Ok { cut });
+                    logged?;
+                }
+            }
+        }
+    }
+
+    /// `allow` from the owner over `RUN.ctl`. Only a run started with `--live` opens a name while
+    /// it runs, and only one that the rules on disk hold for this yard: `allow` writes them
+    /// first. nono's list of this run is open, so the filter's list is the only one to change.
+    /// An ordinary run answers that the name works from its next start, and changes nothing.
+    fn allow_live(
+        &mut self,
+        server: &AllowedServer,
+        filter: Option<&mut FilterHandle>,
+    ) -> SandyardResult<()> {
+        let server = validate_server_target(&server.to_string())?;
+        if !self.spec.live {
+            return Err(Refusal::with_code(
+                RefusalKind::InvalidCommand,
+                NOT_LIVE,
+                "This yard was not started with `--live`, so `allow` takes effect from the next start.",
+            ));
+        }
+        // Only a name in the rules files opens. The servers of a preset do not count here: the
+        // owner may have taken one away with `deny` while this yard runs, and it must stay away
+        // until the next start, whatever else is allowed. A file that cannot be read leaves the
+        // name closed and the yard running, and `allow` says why.
+        let on_disk = match self.load_written_rules()? {
+            Some(rules) => rules.rules.allowed_servers.contains(&server),
+            None => false,
+        };
+        if !on_disk {
+            return Err(Refusal::with_code(
+                RefusalKind::InvalidCommand,
+                NOT_ON_THIS_LIST,
+                format!("{server} is not on the list of this yard, so it stays closed here."),
+            ));
+        }
+        // From here on, an error leaves the filter, the list or the log in an unknown state, so
+        // the run ends.
+        let ends_the_run = |e: Refusal| Refusal {
+            code: ALLOW_FAILED.to_owned(),
+            ..e
+        };
+        if let Some(filter) = filter {
+            filter.allow_server(&server).map_err(ends_the_run)?;
+        }
+        let rules = &mut self.spec.effective_rules;
+        let is_new = !rules.rules.allowed_servers.contains(&server);
+        if is_new {
+            rules.rules.allowed_servers.push(server.clone());
+            rules.checksum_sha256 = checksum_effective_rules(&rules.rules).map_err(ends_the_run)?;
+        }
+        self.journal.opened(&server).map_err(ends_the_run)?;
+        if is_new && self.journal.file.is_some() {
+            let event = LogEvent::ServerAllowed {
+                time: Timestamp::now(),
+                host: server.host,
+                port: server.port,
+            };
+            self.journal.add(event).map_err(ends_the_run)?;
+        }
+        Ok(())
+    }
+
     /// Waits for the first cause of an end. Nothing in here takes long: a flood of names fills
     /// nono's record within a few seconds, and every error in the record ends the yard.
     fn watch(&mut self, yard: &mut Yard) -> SandyardResult<(EndReason, Option<i32>)> {
+        self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+        self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
         let mut next = Instant::now();
         loop {
             let interactive = self.spec.mode == RunMode::Interactive;
-            let mut files = [
+            let control_fd = self.control.as_ref().map(ControlListener::poll_fd);
+            let extra = self
+                .control
+                .as_ref()
+                .map_or(0, ControlListener::pending_len);
+            let mut files = Vec::with_capacity(6 + extra);
+            files.extend([
                 watch(Some(&self.bell.hear), libc::POLLIN),
                 watch(Some(&yard.wall.poll_fd()), libc::POLLIN),
                 watch(Some(&yard.filter.poll_fd()), libc::POLLIN),
@@ -553,23 +906,48 @@ impl Supervisor<'_> {
                     libc::POLLIN,
                 ),
                 watch(yard.events.pipe.as_ref(), libc::POLLIN),
-            ];
-            let left = next.saturating_duration_since(Instant::now());
+                watch(control_fd.as_ref(), libc::POLLIN),
+            ]);
+            if let Some(control) = &self.control {
+                for fd in control.pending_fds() {
+                    files.push(watch(Some(&fd), libc::POLLIN));
+                }
+            }
+            let mut left = next.saturating_duration_since(Instant::now());
+            if let Some(pending_wait) = self
+                .control
+                .as_ref()
+                .and_then(ControlListener::next_timeout)
+            {
+                left = left.min(pending_wait);
+            }
             wait(&mut files, Some(left), None)?;
             let events = files[4].revents != 0;
+            let pending_expired = self
+                .control
+                .as_ref()
+                .and_then(ControlListener::next_timeout)
+                .is_some_and(|d| d.is_zero());
+            let control_ready = files[5..].iter().any(|f| f.revents != 0) || pending_expired;
             if let Some(cause) = self.cause(yard)? {
                 return Ok(cause);
             }
-            if events {
-                yard.events.read(&mut self.journal)?;
+            if control_ready {
+                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
             }
             if Instant::now() >= next {
+                self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
+                if events {
+                    yard.events.read(&mut self.journal)?;
+                }
                 if self.session.has_let_go()? {
                     self.journal.note_dropped(OUTPUT_DROPPED)?;
                 }
                 self.journal.tell_waiting()?;
                 self.journal.add_all(yard.record.drain()?)?;
                 next = Instant::now() + RECORD_TIME;
+            } else if events {
+                yard.events.read(&mut self.journal)?;
             }
         }
     }
@@ -621,6 +999,7 @@ impl Supervisor<'_> {
     /// Ends the processes and the network at once, and then collects what they left to say.
     fn end(&mut self, mut yard: Yard, mut reason: EndReason, exit_code: Option<i32>) -> RunEnd {
         let ended = Instant::now();
+        let _ = self.sync_denied_from_disk(Some(&mut yard.filter), true);
         let _ = yard.wall.stop();
         wait_until_alone(Some(yard.filter.pid()));
         let (filter, events) = (&mut yard.filter, &mut yard.events);
@@ -878,6 +1257,8 @@ struct Journal {
     waiting: Vec<BlockedHint>,
     /// The file with the same hints for the agent.
     blocked: PathBuf,
+    /// When `allow` works in this run.
+    moment: Moment,
     /// Where an unattended run shows a hint at once.
     errors: Option<File>,
 }
@@ -912,10 +1293,25 @@ impl Journal {
         }
         if let Some(mut errors) = self.errors.as_ref() {
             // When nobody takes the output, the hint is still in the log and in the end.
-            let _ = errors.write_all(format_owner_hint(&hint).as_bytes());
+            let _ = errors.write_all(format_owner_hint_at(&hint, self.moment).as_bytes());
         }
         self.hints.push(hint);
-        write_agent_blocked_file(&self.blocked, &self.hints)
+        write_agent_blocked_file_at(&self.blocked, &self.hints, self.moment)
+    }
+
+    /// `allow` has opened `server` in this `--live` run: it is on the list now, and neither the
+    /// owner nor the agent is told any more that it was blocked.
+    fn opened(&mut self, server: &AllowedServer) -> SandyardResult<()> {
+        if !self.servers.contains(server) {
+            self.servers.push(server.clone());
+        }
+        self.waiting.retain(|hint| !is_about(hint, server));
+        let before = self.hints.len();
+        self.hints.retain(|hint| !is_about(hint, server));
+        if self.hints.len() == before {
+            return Ok(());
+        }
+        write_agent_blocked_file_at(&self.blocked, &self.hints, self.moment)
     }
 
     /// Tells what nono has refused, except where the owner knows the server already.
@@ -1281,6 +1677,7 @@ mod tests {
             resolve: false,
             resolve_command: String::new(),
             place: Default::default(),
+            live: false,
             socket_path: paths.run_socket_path(&run_id),
             paths,
             layout,
@@ -1301,6 +1698,10 @@ mod tests {
                 first: None,
             },
             session,
+            control: None,
+            disk_backed: false,
+            disk_stamps: [None, None, None],
+            recent_disk_denies: HashMap::new(),
             run_dir: dir.join("run"),
             journal: Journal::default(),
             after,
@@ -1576,7 +1977,7 @@ mod tests {
         let size = reader.read(&mut buffer).unwrap();
         assert_eq!(
             buffer[..size],
-            *format_owner_hint(&journal.hints[0]).as_bytes()
+            *crate::hints::format_owner_hint(&journal.hints[0]).as_bytes()
         );
         // The reader stops, and the command has filled the pipe.
         let mut full = never_waiting(&errors.into()).unwrap();
@@ -1593,6 +1994,154 @@ mod tests {
         );
         let log = fs::read_to_string(journal.file.unwrap().path).unwrap();
         assert_eq!(log.lines().count(), 200);
+    }
+
+    /// F13: in a `--live` run, the owner and the agent read that `allow` works at once, and a name
+    /// that `allow` has opened is no longer named as blocked. An ordinary run says "from the next
+    /// start".
+    #[test]
+    fn a_live_run_says_at_once_and_forgets_what_allow_opened() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let (mut reader, errors) = io::pipe().unwrap();
+        let mut live = Journal {
+            errors: Some(never_waiting(&errors.into()).unwrap()),
+            moment: Moment::AtOnce,
+            ..journal(dir.path())
+        };
+        write_agent_blocked_file_at(&live.blocked, &[], live.moment).unwrap();
+        let read = |journal: &Journal| fs::read_to_string(&journal.blocked).unwrap();
+        assert!(read(&live).starts_with("This yard runs with --live: only Sandyard's filter"));
+        live.add(blocked(443)).unwrap();
+        live.add(blocked(8443)).unwrap();
+        live.tell_waiting().unwrap();
+        let now = "To allow it at once, while this --live yard runs: sandyard allow shop.example\n";
+        let mut buffer = [0; 1000];
+        let size = reader.read(&mut buffer).unwrap();
+        let told = String::from_utf8_lossy(&buffer[..size]).into_owned();
+        assert!(told.contains(now), "{told}");
+        assert!(!told.contains("from the next start"), "{told}");
+        let file = read(&live);
+        assert!(
+            file.contains(now) && file.contains("shop.example:8443"),
+            "{file}"
+        );
+
+        // `allow` has opened shop.example:443, in another spelling.
+        let opened = AllowedServer {
+            host: "shop.example".to_owned(),
+            port: 443,
+        };
+        live.opened(&opened).unwrap();
+        assert!(live.servers.contains(&opened));
+        assert_eq!(live.hints.len(), 1);
+        let file = read(&live);
+        assert!(!file.contains(now), "{file}");
+        assert!(file.contains("sandyard allow shop.example:8443"), "{file}");
+
+        // The control: an ordinary run says "from the next start" and nothing about `--live`.
+        let other = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let other = other.unwrap();
+        let mut ordinary = journal(other.path());
+        write_agent_blocked_file_at(&ordinary.blocked, &[], ordinary.moment).unwrap();
+        ordinary.add(blocked(443)).unwrap();
+        ordinary.tell_waiting().unwrap();
+        let file = read(&ordinary);
+        assert!(file.contains("To allow it from the next start: sandyard allow shop.example\n"));
+        assert!(!file.contains("--live"), "{file}");
+    }
+
+    /// `allow` through `RUN.ctl` in a `--live` run, without a yard. A name opens only when the
+    /// rules files hold it: a server of the preset that the owner took away does not come back.
+    /// A rules file that cannot be read leaves the name closed and the run going, and an `allow`
+    /// that cannot finish ends the run.
+    #[test]
+    fn a_live_allow_opens_only_written_names_and_ends_the_run_when_it_fails() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        s.spec.live = true;
+        s.spec.preset = Some(crate::presets::get_preset(crate::types::PresetKind::Codex).unwrap());
+        let config = s.spec.paths.config_file.clone();
+        let rules = |text: &str| {
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(&config, text).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        rules("allowed_servers = [\"shop.example\", \"shop.example:8443\"]\n");
+        s.control = Some(ControlListener::bind(&s.spec.paths, &s.spec.run_id).unwrap());
+        s.journal = Journal {
+            moment: Moment::AtOnce,
+            ..journal(dir.path())
+        };
+        write_agent_blocked_file_at(&s.journal.blocked, &[], s.journal.moment).unwrap();
+        s.journal.add(blocked(443)).unwrap();
+        s.journal.add(blocked(8443)).unwrap();
+        s.journal.tell_waiting().unwrap();
+        // Each answer, and whether the run goes on.
+        let allow = |s: &mut Supervisor, target: &str| {
+            let (paths, run) = (s.spec.paths.clone(), s.spec.run_id.clone());
+            let server = validate_server_target(target).unwrap();
+            let client = thread::spawn(move || {
+                let request = ControlRequest::Allow { server };
+                crate::control::send_control_request(&paths, &run, &request).unwrap()
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut goes_on = Ok(());
+            while !client.is_finished() {
+                assert!(Instant::now() < end, "no answer to allow {target}");
+                if let Err(e) = s.handle_pending_control(None) {
+                    goes_on = Err(e);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            (client.join().unwrap(), goes_on)
+        };
+        let refused = |answer: &ControlResponse| match answer {
+            ControlResponse::Refused { refusal } => refusal.clone(),
+            other => panic!("{other:?}"),
+        };
+        let listed = |s: &Supervisor, host: &str, port| {
+            crate::rules::is_listed(&s.spec.effective_rules.rules.allowed_servers, host, port)
+        };
+        let blocked_file = |s: &Supervisor| fs::read_to_string(&s.journal.blocked).unwrap();
+
+        // A server of the preset that no rules file names: the owner took it away with `deny`.
+        let (answer, goes_on) = allow(&mut s, "chatgpt.com");
+        assert_eq!(refused(&answer).code, NOT_ON_THIS_LIST);
+        goes_on.unwrap();
+        assert!(!listed(&s, "chatgpt.com", 443));
+
+        // A rules file that cannot be read: the name stays closed and the run goes on.
+        rules("allowed_servers = [\n");
+        let (answer, goes_on) = allow(&mut s, "shop.example");
+        let refusal = refused(&answer);
+        assert!(![NOT_ON_THIS_LIST, NOT_LIVE, ALLOW_FAILED].contains(&&*refusal.code));
+        goes_on.unwrap();
+        assert!(!listed(&s, "shop.example", 443));
+
+        // The control: a written name opens, and the agent no longer reads that it was blocked.
+        rules("allowed_servers = [\"shop.example\", \"shop.example:8443\"]\n");
+        let now = "To allow it at once, while this --live yard runs: sandyard allow shop.example\n";
+        assert!(blocked_file(&s).contains(now));
+        let (answer, goes_on) = allow(&mut s, "shop.example");
+        assert!(
+            matches!(answer, ControlResponse::Ok { cut: 0 }),
+            "{answer:?}"
+        );
+        goes_on.unwrap();
+        assert!(listed(&s, "shop.example", 443));
+        assert!(!blocked_file(&s).contains(now), "{}", blocked_file(&s));
+
+        // The list of blocked names cannot be written: the `allow` fails and the run ends.
+        let new = s.journal.blocked.with_extension("new");
+        fs::write(&new, "").unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o400)).unwrap();
+        let (answer, goes_on) = allow(&mut s, "shop.example:8443");
+        assert_eq!(refused(&answer).code, ALLOW_FAILED);
+        assert_eq!(goes_on.unwrap_err().code, ALLOW_FAILED);
+        fs::remove_file(&new).unwrap();
     }
 
     /// Nobody knows which of the two is read first.

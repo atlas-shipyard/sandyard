@@ -8,7 +8,7 @@ This page lists every command of `sandyard` and what each one does.
 | --- | --- |
 | `run` | Run an agent, or any command, in a yard |
 | `check` | Check every protection that a yard needs on this computer |
-| `allow` | Let a yard reach one more server, from its next start |
+| `allow` | Let a yard reach one more server, from its next start, or at once in a yard that runs with `--live` |
 | `deny` | Take a server away from every running yard of the project, and from its rules |
 | `admit` | Let the agent have one file that is not committed |
 | `diff` | Show what the agent has committed, with the risks first |
@@ -31,7 +31,7 @@ This page lists every command of `sandyard` and what each one does.
 
 ## sandyard run
 
-Run an agent, or any command, in a yard. The agent is `claude` or `codex`; without an agent, give a command after `--`. The agents `grok` and `omp` are named already, and refuse with `not-built` until their presets are built. The options `--live`, `--read-only`, `-e` and `--detach-keys` are not built yet either: a run that gives one refuses with `not-built` and exit code 69 before anything starts.
+Run an agent, or any command, in a yard. The agent is `claude` or `codex`; without an agent, give a command after `--`. The agents `grok` and `omp` are named already, and refuse with `not-built` until their presets are built. The options `--read-only`, `-e` and `--detach-keys` are not built yet either: a run that gives one refuses with `not-built` and exit code 69 before anything starts.
 
 ```sh
 sandyard run claude
@@ -67,7 +67,7 @@ This command has no options of its own.
 
 ## sandyard allow
 
-Let a yard reach one more server, from its next start.
+Let a yard reach one more server, from its next start. In a running live yard (see the options of `sandyard run`), the server opens at once, within two seconds, and stays on the list for later starts. Any other running yard keeps refusing it until it starts again, because nono there checks the list that it read at the start.
 
 ```sh
 sandyard allow example.com
@@ -113,10 +113,11 @@ sandyard admit data/sample.csv
 
 ## sandyard diff
 
-Show what the agent has committed, with the risks first. The option `--json` is not built yet: it refuses with `not-built` and exit code 69, and does nothing.
+Show what the agent has committed, with the risks first, and record the reviewed commit for `sandyard land`. With `--json`, emit one versioned JSON object on one line built from the same report as plain `sandyard diff`; the JSON shape is given in [docs/schema/diff.json](schema/diff.json), and the Orca worktree flow is described in [Using Sandyard with Orca](orca.md). `sandyard diff --json` counts as the review for `sandyard land` only when it exits with status `0` (because `reviewed: true` is written before the review record is saved to disk), and it omits file contents while capping the commit and risk lists: run plain `sandyard diff` whenever `commits_more` or any `more_*` count is above `0`, or whenever you want to read the full patch before landing.
 
 ```sh
 sandyard diff
+sandyard diff --json
 ```
 
 | Option | What it does |
@@ -154,7 +155,7 @@ sandyard stop
 
 ## sandyard log
 
-Show what a run was allowed to do, and what was blocked. The option `--follow` is not built yet: it refuses with `not-built` and exit code 69, and does nothing.
+Show what a run was allowed to do, and what was blocked. With `--follow`, follow the run's log from a held open file as new lines are appended and stop when its end record arrives (or when the run ends without one); each connection line is printed when first written (before final byte counts are patched in place within the 60-second merge window, and patched counts are not re-emitted). With `--json`, emit one versioned JSON object per line whose shape (events and `--follow` `notice` records) is given in [docs/schema/log.json](schema/log.json).
 
 ```sh
 sandyard log

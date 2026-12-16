@@ -92,6 +92,16 @@ pub(crate) fn run(
     scratch: &Path,
     read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
 ) -> SandyardResult<SafeGitOutput> {
+    run_watched(spec, binary, scratch, || Ok(()), read)
+}
+
+pub(crate) fn run_watched(
+    spec: OfflineYardSpec,
+    binary: &CheckedFile,
+    scratch: &Path,
+    check: impl Fn() -> SandyardResult<()>,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
     service::verify_active_cgroup_limits(&spec.limits)?;
     let programs = doorway::programs_dir()?;
     let root = wall::open_root_dir(&programs.join("root"))?;
@@ -228,7 +238,11 @@ pub(crate) fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(invalid)?;
-    let until = limit(Instant::now() + spec.time_limit, spec.time_limit);
+    let time_until = limit(Instant::now() + spec.time_limit, spec.time_limit);
+    let until = || {
+        time_until()?;
+        check()
+    };
     let stderr = child.stderr.take().unwrap();
     let mut stopped = None;
     let mut stdout = Watched {
@@ -291,12 +305,16 @@ enum Job {
     Report,
     /// Only counts what every copy of the yard holds, for `sandyard delete`.
     Look { seconds: u64 },
+    /// Duplicates one copy of the yard into a new checkpoint folder.
+    Checkpoint,
+    /// Duplicates the newest checkpoint of one copy into a fresh folder and swaps it in.
+    Undo,
 }
 
 impl Job {
     fn limits(self) -> YardLimits {
         match self {
-            Self::Handover => LIMITS,
+            Self::Handover | Self::Checkpoint | Self::Undo => LIMITS,
             Self::Report => Self::Look { seconds: 120 }.limits(),
             Self::Look { seconds } => YardLimits {
                 runtime_limit_secs: seconds,
@@ -349,7 +367,9 @@ pub fn role() -> SandyardResult<()> {
         let limits = request.job.limits();
         service::verify_active_cgroup_limits(&limits)?;
         let project = match request.job {
-            Job::Handover | Job::Report => crate::yards::identify_project(&request.project)?,
+            Job::Handover | Job::Report | Job::Checkpoint | Job::Undo => {
+                crate::yards::identify_project(&request.project)?
+            }
             Job::Look { .. } => crate::yards::identify_project_of(
                 &request.paths,
                 &request.project,
@@ -373,6 +393,22 @@ pub fn role() -> SandyardResult<()> {
                 &request.nono,
             )?),
             Job::Look { .. } => serde_json::to_value(crate::delete::look_locked(
+                &layout,
+                &lock,
+                &limits,
+                &request.nono,
+            )?),
+            Job::Checkpoint => serde_json::to_value(crate::checkpoint::checkpoint_locked(
+                &request.paths,
+                &project,
+                &layout,
+                &lock,
+                &limits,
+                &request.nono,
+            )?),
+            Job::Undo => serde_json::to_value(crate::checkpoint::undo_locked(
+                &request.paths,
+                &project,
                 &layout,
                 &lock,
                 &limits,
@@ -411,6 +447,20 @@ pub(crate) fn look(
     seconds: u64,
 ) -> SandyardResult<Vec<crate::delete::Seen>> {
     call(Job::Look { seconds }, paths, yard, project)
+}
+
+/// Duplicates one copy of the yard into a new checkpoint folder inside the offline service.
+pub(crate) fn checkpoint(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+) -> SandyardResult<String> {
+    call(Job::Checkpoint, paths, yard, project)
+}
+
+/// Duplicates the newest checkpoint of one copy into a fresh folder and swaps it in.
+pub(crate) fn undo(paths: &SandyardPaths, yard: &YardId, project: &Path) -> SandyardResult<String> {
+    call(Job::Undo, paths, yard, project)
 }
 
 fn call<T: serde::de::DeserializeOwned>(
@@ -518,6 +568,12 @@ fn call<T: serde::de::DeserializeOwned>(
                         Job::Look { .. } =>
                             "Sandyard is still looking for work in the yard. Ctrl-C ends this \
                              command, and nothing is lost.",
+                        Job::Checkpoint =>
+                            "Sandyard is still saving the checkpoint. Ctrl-C ends this command, \
+                             and the copy stays as it is.",
+                        Job::Undo =>
+                            "Sandyard is still restoring the checkpoint. Ctrl-C ends this \
+                             command, and the old copy stays as it was.",
                     }
                 );
             }
@@ -542,12 +598,26 @@ fn call<T: serde::de::DeserializeOwned>(
                 e.message
             );
         }
+        if matches!(job, Job::Checkpoint | Job::Undo)
+            && let Ok(project) = crate::yards::identify_project(project)
+            && let Ok((layout, lock)) =
+                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
+            && let Err(e) = crate::checkpoint::cleanup_interrupted(&layout, &lock)
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "Sandyard could not delete the unfinished checkpoint files: {}",
+                e.message
+            );
+        }
         let text = crate::escape::escape_untrusted(&log?, 2048);
         let end = how_it_ended(&ended, &text);
-        return Err(invalid(format!(
-            "The offline yard, in which Git reads the agent's copy, {end}"
-        ))
-        .with_hint(match job {
+        let what = match job {
+            Job::Checkpoint => "The offline yard, which saves the checkpoint,",
+            Job::Undo => "The offline yard, which restores the checkpoint,",
+            _ => "The offline yard, in which Git reads the agent's copy,",
+        };
+        return Err(invalid(format!("{what} {end}")).with_hint(match job {
             // `diff` has more time, and the run is over.
             Job::Report => format!(
                 "To see the work in the yard: {}",

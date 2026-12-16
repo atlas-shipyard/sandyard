@@ -461,7 +461,13 @@ fn ordinary_git_work() {
     assert_eq!(out, format!("2\n{}\n{log}", deleted.unwrap()));
 
     // A second worktree beside the copy would be lost at the end, so it fails at once.
-    let out = yard.start(&["/usr/bin/git", "worktree", "add", "../other-tree"]);
+    let add_outside = [
+        &["/usr/bin/git"][..],
+        &helpers::git::NO_AUTO_MAINTENANCE_ARGS[..],
+        &["worktree", "add", "../other-tree"][..],
+    ]
+    .concat();
+    let out = yard.start(&add_outside);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.code != 0 && err.contains("Read-only file system"),

@@ -1,4 +1,8 @@
 //! End-to-end admission with a private home, project and copy.
+
+#[path = "helpers/git.rs"]
+mod test_git;
+
 use sandyard::{admit::read_admissions, copy::create_initial_copy, types::SandyardPaths, yards};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,15 +13,12 @@ use std::{
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
-        .current_dir(dir)
+    let out = test_git::git_command(dir)
         .args([
             "-c",
             "user.name=Test",
             "-c",
             "user.email=test@example.invalid",
-            "-c",
-            "maintenance.auto=false",
         ])
         .args(args)
         .output()

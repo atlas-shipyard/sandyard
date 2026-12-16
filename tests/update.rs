@@ -95,7 +95,9 @@ fn work(owner: &Owner, script: &str) -> String {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", owner.base.join("no-home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(helpers::git::NO_AUTO_MAINTENANCE_ENV)
         .current_dir(copy(owner))
         .output()
         .unwrap();
@@ -236,7 +238,8 @@ fn shell(owner: &Owner, line: &str) -> Result<String, String> {
     shell.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     shell
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_EDITOR", "true");
+        .env("GIT_EDITOR", "true")
+        .envs(helpers::git::NO_AUTO_MAINTENANCE_ENV);
     let (code, out, err) = end(shell.args(["-c", line]));
     let text = out + &err;
     println!("$ {line}\n{text}");
@@ -1176,11 +1179,7 @@ fn a_hostile_copy_reaches_nothing_outside() {
 
     // The control: the owner's own Git in this folder runs them.
     let plain = || {
-        let _ = Command::new("/usr/bin/git")
-            .env_clear()
-            .current_dir(&inside)
-            .args(["status"])
-            .output();
+        let _ = helpers::git::git_command(&inside).args(["status"]).output();
         let sprung = mark.exists();
         let _ = fs::remove_file(&mark);
         sprung
@@ -1806,9 +1805,7 @@ fn an_old_commit_that_the_owners_git_has_deleted_stops_nothing() {
     commit(&owner, ".claude/new", "1\n");
     git(&project, &["reflog", "expire", "--expire=now", "--all"]);
     git(&project, &["gc", "-q", "--prune=now"]);
-    let gone = Command::new("/usr/bin/git")
-        .env_clear()
-        .current_dir(&project)
+    let gone = helpers::git::git_command(&project)
         .args(["cat-file", "-e", &old])
         .output();
     assert!(!gone.unwrap().status.success(), "the control");

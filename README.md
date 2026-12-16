@@ -40,6 +40,7 @@ sandyard land
 - [Guide: one piece of work](docs/guide.md)
 - [Install, update and remove](docs/install.md)
 - [Commands](docs/commands.md)
+- [Using Sandyard with Orca](docs/orca.md)
 - [What each agent gets](docs/agents.md)
 - [Common problems](docs/problems.md)
 - [Limits of a yard](docs/limits.md)

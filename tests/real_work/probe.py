@@ -191,7 +191,10 @@ def answer(plan, tree, wheels):
 
 
 def export(commit, tree):
-    git = subprocess.Popen(["/usr/bin/git", "archive", "--format=tar", commit], stdout=subprocess.PIPE)
+    git = subprocess.Popen(
+        ["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "archive", "--format=tar", commit],
+        stdout=subprocess.PIPE,
+    )
     tar = subprocess.run(["/usr/bin/tar", "-x", "-C", tree], stdin=git.stdout, check=False)
     git.stdout.close()
     if git.wait() or tar.returncode:

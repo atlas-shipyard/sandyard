@@ -199,12 +199,17 @@ def git_env() -> dict[str, str]:
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = "maintenance.auto"
+    env["GIT_CONFIG_VALUE_0"] = "false"
+    env["GIT_CONFIG_KEY_1"] = "gc.auto"
+    env["GIT_CONFIG_VALUE_1"] = "0"
     return env
 
 
 def run_git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=repo,
         env=git_env(),
         stdout=subprocess.PIPE,
@@ -338,6 +343,11 @@ def build_archive_twice(repo: Path, commit: str) -> BuiltArchive:
     build_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     build_env["GIT_CONFIG_NOSYSTEM"] = "1"
     build_env["GIT_TERMINAL_PROMPT"] = "0"
+    build_env["GIT_CONFIG_COUNT"] = "2"
+    build_env["GIT_CONFIG_KEY_0"] = "maintenance.auto"
+    build_env["GIT_CONFIG_VALUE_0"] = "false"
+    build_env["GIT_CONFIG_KEY_1"] = "gc.auto"
+    build_env["GIT_CONFIG_VALUE_1"] = "0"
 
     with tempfile.TemporaryDirectory(prefix="sandyard-release-") as tmp_str:
         tmp = Path(tmp_str)

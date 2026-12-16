@@ -1067,9 +1067,7 @@ const PACKAGE: &str = "tiny @ https://shop.example/tiny-1.0-py3-none-any.whl \
 
 /// What the script does: the first time it signs in, repairs the bug and waits. Then it installs a
 /// package, unless it is told to go on without one, and tests.
-const AGENT: &str = r#"#!/bin/sh
-set -eu
-case "$0" in
+const AGENT_BODY: &str = r#"case "$0" in
 *claude) account=~/.claude/.credentials.json ;;
 *) account=~/.codex/auth.json ;;
 esac
@@ -1137,7 +1135,13 @@ fn one_life((agent, account): (&str, &str)) {
     fs::write(project.join("own notes"), "mine\n").unwrap();
     fs::write(project.join(".env"), "planted\n").unwrap();
     let before = head(&project);
-    let program = owner.program(&format!("tools/{agent}"), AGENT);
+    let program = owner.program(
+        &format!("tools/{agent}"),
+        &format!(
+            "#!/bin/sh\nset -eu\n{}\n{AGENT_BODY}",
+            helpers::git::NO_AUTO_MAINTENANCE_SH
+        ),
+    );
     let tools = program.parent().unwrap();
     owner.rules(&format!("tool_dirs = [{tools:?}]\n"));
     sandyard(&owner, &["check"]);
