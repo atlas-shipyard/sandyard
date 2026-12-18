@@ -12,7 +12,7 @@ Open a terminal in your Orca worktree and start an agent or a command with one c
 sandyard run claude
 ```
 
-You can also run Codex (`sandyard run codex`) or any plain command after `--` (`sandyard run -- npm test`), or point to the worktree from another folder with `--project`:
+You can also run Codex (`sandyard run codex`), Grok Build (`sandyard run grok`), OMP (`sandyard run omp`), or any plain command after `--` (`sandyard run -- npm test`), or point to the worktree from another folder with `--project`:
 
 ```sh
 sandyard run --project /path/to/worktree claude

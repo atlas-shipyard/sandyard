@@ -18,7 +18,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,7 +46,7 @@ use crate::types::{
 use crate::update::finish_exchange;
 use crate::yards::{self, YardLock};
 
-const CHECKPOINTS_DIR: &str = "checkpoints";
+pub(crate) const CHECKPOINTS_DIR: &str = "checkpoints";
 const SCRATCH_DIR: &str = ".scratch";
 const MAX_NOTE_BYTES: u64 = 256 << 10;
 const FREE_ENTRIES: u64 = 4096;
@@ -306,17 +306,20 @@ pub(crate) fn undo_locked(
     }
 }
 
-/// Counts finished checkpoints across all copies of `layout`, for `sandyard delete`.
-pub(crate) fn checkpoint_count(layout: &YardLayout) -> SandyardResult<u64> {
+/// Count across all copies and the recorded worktree of the newest checkpoint, if any.
+pub(crate) fn checkpoint_summary(layout: &YardLayout) -> SandyardResult<Option<(u64, PathBuf)>> {
     let yard_fd = anchor(&layout.yard_dir)?;
     private(&yard_fd).map_err(at(&layout.yard_dir))?;
     let Some(checkpoints_fd) = yards::optional(&yard_fd, CHECKPOINTS_DIR)? else {
-        return Ok(0);
+        return Ok(None);
     };
     let checkpoints_path = layout.yard_dir.join(CHECKPOINTS_DIR);
     private(&checkpoints_fd).map_err(at(&checkpoints_path))?;
-    let entries = list_checkpoints_lenient(&checkpoints_fd)?;
-    Ok(entries)
+    let mut entries = list_checkpoints(&checkpoints_fd, &checkpoints_path)?;
+    let count = entries.len() as u64;
+    Ok(entries
+        .pop()
+        .map(|entry| (count, entry.note.meta.place.worktree)))
 }
 
 /// Removes unfinished `.tmp-*` / `.scratch` checkpoint files and any leftover `copy-*.new*`
@@ -510,18 +513,6 @@ fn list_checkpoints(
         out.push(StoredCheckpoint { id, note });
     }
     Ok(out)
-}
-
-/// Counts pairs `(ID, ID.json)` without failing `delete` when an agent or interrupted command left
-/// unreadable or partial files inside `checkpoints/` (which `delete` removes anyway).
-fn list_checkpoints_lenient(checkpoints_fd: &File) -> SandyardResult<u64> {
-    let names = yards::names(checkpoints_fd)?;
-    let set: HashSet<&str> = names.iter().map(String::as_str).collect();
-    let count = names
-        .iter()
-        .filter(|name| parse_id(name).is_some() && set.contains(format!("{name}.json").as_str()))
-        .count();
-    Ok(count as u64)
 }
 
 fn newest_checkpoint(
@@ -1161,7 +1152,7 @@ mod tests {
 
         cleanup_interrupted(&layout, &lock).unwrap();
 
-        assert_eq!(checkpoint_count(&layout).unwrap(), 1);
+        assert_eq!(checkpoint_summary(&layout).unwrap().unwrap().0, 1);
         assert!(cp.join("000001/file.txt").exists());
         assert!(cp.join("000001.json").exists());
         assert!(!cp.join(".tmp-000002").exists());

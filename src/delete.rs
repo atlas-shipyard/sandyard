@@ -111,10 +111,6 @@ pub fn run_delete_command(
         false => offline::look(paths, &layout.yard_id, &project.worktree_root, seconds),
     };
     let view = View { held, seen };
-    if let Some(refusal) = view.refusal(&layout.yard_id, dry_run).filter(|_| !force) {
-        return Err(refusal);
-    }
-
     let (layout, lock) = yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
     let now = Stamp::of(&lock)?;
     if now.file != before.file || (now != before && !force) {
@@ -126,7 +122,23 @@ pub fn run_delete_command(
     }
     let sign_ins = sign_ins(&layout);
     let copies = count(view.held.len() as u64, "copy", "copies");
-    let checkpoints = checkpoints(&layout);
+    // Undo replaces a copy, so never recommend it while that copy may hold unique work.
+    if !force && let Some(mut refusal) = view.refusal(&layout.yard_id, dry_run) {
+        match crate::checkpoint::checkpoint_summary(&layout) {
+            Ok(None) => {}
+            Ok(Some((n, _))) => {
+                let saved = count(n, "checkpoint", "checkpoints");
+                refusal.message += &format!(" The yard also holds {saved}.");
+            }
+            Err(_) => refusal.message += " Sandyard cannot count the checkpoints in this yard.",
+        }
+        if dry_run {
+            refusal.message += "\nNothing was changed.";
+        }
+        return Err(refusal);
+    }
+    let checkpoints = checkpoints(&layout, force, dry_run)?;
+
     if dry_run {
         let resolved = yards::resolved(paths)?;
         let name = Path::new(layout.yard_id.as_str());
@@ -305,13 +317,13 @@ impl View {
             let why = "can hold work that is nowhere else, and Sandyard cannot find out";
             (RefusalKind::UnlandedCommits, "work-unknown", why)
         };
-        let (first, last) = match dry_run {
-            false => ("Nothing was deleted", ""),
-            true => ("`sandyard delete` would refuse", "\nNothing was changed."),
+        let first = match dry_run {
+            false => "Nothing was deleted",
+            true => "`sandyard delete` would refuse",
         };
         let message = format!(
             "{first}, because the yard {yard} {why}.\n{}\
-             With the yard also go the agent's sign-in, its home and the rules of the yard.{last}",
+             With the yard also go the agent's sign-in, its home and the rules of the yard.",
             self.describe()
         );
         let mut hint = String::new();
@@ -439,12 +451,50 @@ fn sign_ins(layout: &YardLayout) -> String {
 }
 
 /// Counts checkpoints in `yard_dir/checkpoints` without letting a broken folder block `--force`.
-fn checkpoints(layout: &YardLayout) -> String {
-    match crate::checkpoint::checkpoint_count(layout) {
-        Ok(0) => String::new(),
-        Ok(n) => format!(", {}", count(n, "checkpoint", "checkpoints")),
-        Err(_) => ", maybe checkpoints".into(),
-    }
+fn checkpoints(layout: &YardLayout, force: bool, dry_run: bool) -> SandyardResult<String> {
+    let yard = &layout.yard_id;
+    let (code, why, advice) = match crate::checkpoint::checkpoint_summary(layout) {
+        Ok(None) => return Ok(String::new()),
+        Ok(Some((n, worktree))) => {
+            let saved = count(n, "checkpoint", "checkpoints");
+            if force {
+                return Ok(format!(", {saved}"));
+            }
+            (
+                "uncommitted-work",
+                format!(
+                    "The yard {yard} holds {saved} that may contain the only copy of your work."
+                ),
+                format!(
+                    "To restore the newest checkpoint, go to the project folder whose copy was \
+                     saved (recorded as {worktree:?}). Running `sandyard undo --yard {yard}` there \
+                     replaces this worktree's copy with its newest saved state. The checkpoint stays saved."
+                ),
+            )
+        }
+        Err(_) if force => return Ok(", maybe checkpoints".into()),
+        Err(e) => {
+            let store = layout.yard_dir.join(crate::checkpoint::CHECKPOINTS_DIR);
+            (
+                "work-unknown",
+                format!(
+                    "Sandyard cannot count the checkpoints in {store:?}. {}",
+                    reason(&e)
+                ),
+                "Keep a separate copy of any work you need before deleting the yard.".to_owned(),
+            )
+        }
+    };
+    let message = if dry_run {
+        format!("`sandyard delete` would refuse. {why}\nNothing was changed.")
+    } else {
+        format!("Nothing was deleted. {why}")
+    };
+    let hint = format!(
+        "{advice} Only `{}` deletes the entire yard with its checkpoints.",
+        here_for("sandyard delete --force", yard)
+    );
+    Err(Refusal::with_code(RefusalKind::UncommittedWork, code, message).with_hint(hint))
 }
 
 // ------------------------------------------------------------------ the deletion

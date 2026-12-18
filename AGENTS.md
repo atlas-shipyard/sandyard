@@ -64,6 +64,7 @@ All parts of Sandyard compile into a single Rust binary (`src/main.rs` + library
 - `src/rules.rs` — Global and per-yard TOML rule loading, validation, checksums, and `sandyard allow`.
 - `src/yards.rs`, `src/folders.rs` — Project/worktree identification, yard locking, atomic staging, and `openat2`-checked directory/file handles.
 - `src/nono.rs`, `src/nono_words.rs` — Pinned `nono` 0.83.0 binary SHA-256 verification, strict profile generation, and audit verification.
+- `src/conda.rs` — Pinned `pixi` 0.87.0 binary SHA-256 verification and yard environment/PATH settings.
 - `src/address.rs`, `src/filter.rs`, `src/doorway.rs` — Host address enumeration, SSRF/private IP refusal, CONNECT filter with plain-HTTP refusal, and private-network doorway handoff.
 - `src/wall.rs`, `src/starter.rs`, `src/terminal.rs` — Bubblewrap outer wall, protected file mounts/placeholders, FD/env closing starter, and private PTY/pipe I/O.
 - `src/service.rs`, `src/supervisor.rs`, `src/unattended.rs` — Transient systemd user service, cgroup limit verification, cleanup role, supervisor lifecycle, and unattended/linger handling.

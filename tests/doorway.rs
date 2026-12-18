@@ -65,9 +65,12 @@ fn run_file(dir: &Path, name: &str, target: &str) -> VerifiedMount {
 /// The finished plan, put together like the supervisor will do it. nono itself allows `names`.
 fn plan(yard: &Yard, names: &[&str], command: &[&str]) -> MountPlan {
     // It stands for the starter, which is a part of its own: it only starts the command.
-    fs::write(yard.base.join("starter"), "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
-    let executable = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(yard.base.join("starter"), executable).unwrap();
+    let starter = yard.base.join("starter");
+    let src = starter.with_extension("src");
+    fs::write(&src, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    helpers::install(&src, &starter);
+    fs::remove_file(&src).unwrap();
 
     let mut rules = EffectiveRules {
         rules: Rules::default(),
@@ -1091,8 +1094,11 @@ fn the_probe_starts_a_yard_and_notices_what_is_missing() {
     // Other programs in the place of the helper.
     let reason_of = |program: &str| {
         let place = empty.join("sandyard-wall");
-        fs::write(&place, program).unwrap();
-        fs::set_permissions(&place, fs::Permissions::from_mode(0o700)).unwrap();
+        let src = place.with_extension("src");
+        fs::write(&src, program).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+        helpers::install(&src, &place);
+        fs::remove_file(&src).unwrap();
         match probe_in(&empty).status {
             ProbeStatus::Fail { reason, .. } => reason,
             other => panic!("{other:?}"),
@@ -1454,11 +1460,31 @@ fn the_keys_of_the_owner_are_out_of_reach() {
     // It holds for everything in the yard, from bubblewrap on.
     let (wall, _filter) = start(&yard, &[], &["/usr/bin/sleep", "60"]);
     let pid = wall.process.pid();
-    until("the yard runs", || descendants(pid).len() > 2);
+    let is_sleep = |p: u32| {
+        fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|n| n.starts_with(b"/usr/bin/sleep\0"))
+    };
+    until("the yard runs", || {
+        descendants(pid).iter().any(|p| is_sleep(*p))
+    });
+    let mut saw_sleep = false;
+    let mut checked = 0usize;
     for process in [vec![pid], descendants(pid)].concat() {
-        let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+        let status = match fs::read_to_string(format!("/proc/{process}/status")) {
+            Ok(status) => status,
+            // A short-lived startup child of nono can exit between listing descendants and reading /proc.
+            Err(e) if e.kind() == ErrorKind::NotFound && process != pid => continue,
+            Err(e) => panic!("/proc/{process}/status: {e}"),
+        };
         assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
+        checked += 1;
+        if is_sleep(process) {
+            saw_sleep = true;
+        }
     }
+    assert!(
+        saw_sleep && checked >= 4,
+        "checked {checked} processes, saw_sleep={saw_sleep}"
+    );
 
     let (ring, name) = (planted.ring, planted.name.clone());
     drop(planted);

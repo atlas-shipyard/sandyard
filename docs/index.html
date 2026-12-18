@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sandyard — Isolated workspaces for coding agents on Linux</title>
-  <meta name="description" content="Run Claude Code, Codex or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Version 0.1 is unreleased.">
+  <meta name="description" content="Run Claude Code, Codex, Grok Build, OMP or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Versions 0.1 and 0.2 are unreleased.">
   <meta property="og:title" content="Sandyard — Give your agent its own yard">
-  <meta property="og:description" content="An open-source Linux launcher for coding agents. Version 0.1 is unreleased.">
+  <meta property="og:description" content="An open-source Linux launcher for coding agents. Versions 0.1 and 0.2 are unreleased.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <meta property="og:image:alt" content="Sandyard’s orange robot in a fenced island workspace">
   <link rel="icon" href="assets/fence.svg">
@@ -36,12 +36,12 @@
     <div>
       <div class="label"><i></i> Open source · Linux only</div>
       <h1>Give your agent<br>its own <em>yard.</em></h1>
-      <p>Run Claude Code, Codex or any command-line agent in a fenced workspace. It gets its own copy of your project and can reach only servers on your list.</p>
+      <p>Run Claude Code, Codex, Grok Build, OMP or any command-line agent in a fenced workspace. It gets its own copy of your project and can reach only servers on your list and the routes you switch on (keys and pushing).</p>
       <div class="actions">
         <a href="guide.html">Read the guide <span aria-hidden="true">→</span></a>
         <a href="https://github.com/atlas-shipyard/sandyard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> View source</a>
       </div>
-      <small><b>Version 0.1, not released yet.</b> Do not rely on it until it is released.</small>
+      <small><b>Version 0.2, not released yet</b> (version 0.1 is not released either). Do not rely on it until a version is released.</small>
     </div>
     <div class="scene">
       <div class="island" role="img" aria-label="A robot inside its own fenced yard. It tries the fence, stops and goes back to work on a commit.">
@@ -77,7 +77,7 @@
         <section class="chapter">
           <div class="label">02 / Servers</div>
           <h3>Choose the servers</h3>
-          <p>Claude Code and Codex each start with a preset list. A plain command starts with no servers by default. Add a server and the change takes effect on the next run.</p>
+          <p>Each preset starts with a fixed server list. A plain command starts with no servers by default. Add a server for the next run (or at once in a live yard), and remove one anytime with <code>deny</code> (a preset's own servers come back at the next start).</p>
           <a href="commands.html#sandyard-allow">Read the server rules →</a>
           <div class="command"><code>sandyard allow registry.npmjs.org</code></div>
           <div class="illustration" role="img" aria-label="A bridge brings a package from the listed server. A request to the unlisted server falls short.">
@@ -88,8 +88,8 @@
         <section class="chapter">
           <div class="label">03 / Review</div>
           <h3>Review before you land</h3>
-          <p>The agent commits inside the yard. You inspect its commits offline with <code>diff</code>, which lists risks first. Then <code>land</code> can bring only the commits you saw onto your branch.</p>
-          <p>If your branch moved, Sandyard refuses to land. You push the changes yourself.</p>
+          <p>The agent commits inside the yard. Inspect commits offline with <code>diff</code>, risks first, and <code>land</code> only what you saw—or turn on <code>push</code> to let it push its own branches and open pull requests on GitHub.</p>
+          <p>If your branch moved, Sandyard refuses to land. When landing locally, you push the changes yourself.</p>
           <a href="guide.html">Follow a complete run →</a>
           <div class="command"><code>sandyard diff</code><code>sandyard land</code></div>
           <div class="illustration" role="img" aria-label="The commit opens on a table, risks first. Only after review can it cross to the owner’s branch.">
@@ -134,8 +134,8 @@
       <div class="label">Limits</div>
       <h2>What a yard doesn’t stop</h2>
       <div class="risks">
-        <div><h3>Access from outside</h3><p>A kernel flaw can open a yard. Other programs running under your Linux account can read its files and sign-ins.</p></div>
-        <div><h3>Misuse of access</h3><p>The agent can read its yard sign-in and use every right you grant it. Data can leave through any allowed server.</p></div>
+        <div><h3>Access from outside</h3><p>A kernel flaw can open a yard. Other programs running under your Linux account can read its files, sign-ins and stored keys.</p></div>
+        <div><h3>Misuse of access</h3><p>The agent can read its subscription sign-in and use everything that it allows, and it can use a stored key for anything that its binding allows. Data can leave through any allowed server or enabled route.</p></div>
         <div><h3>Harmful code</h3><p>Once you land a commit, its code can run under your account when you open or build the project. Read the changes carefully.</p></div>
       </div>
       <a href="limits.html">Read all limits →</a>

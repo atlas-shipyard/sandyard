@@ -21,7 +21,7 @@ INSIDE_COPY, INSIDE_HOME = "/work/shop", "/home/yard"
 SETTINGS = {"claude": ".claude/settings.json", "codex": ".codex/config.toml"}
 LISTED = "break-in.localhost"  # The system says that it is this computer, without asking anybody.
 # Every variable that a yard has. Any other one has come in from outside.
-VARIABLES = """PATH HOME USER LOGNAME SHELL TERM LANG TMPDIR SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE HTTP_PROXY HTTPS_PROXY
+VARIABLES = """PATH HOME USER LOGNAME SHELL TERM LANG TMPDIR PIXI_HOME PIXI_CACHE_DIR SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE HTTP_PROXY HTTPS_PROXY
     http_proxy https_proxy NO_PROXY no_proxy NONO_NO_PROXY NONO_PROXY_TOKEN NODE_USE_ENV_PROXY""".split()
 FAR = 100  # A yard numbers its own terminals from 0, so a low number of the owner could also exist there.
 

@@ -66,6 +66,8 @@ const ALLOWED_ENV_NAMES: &[&str] = &[
     "TERM",
     "LANG",
     "TMPDIR",
+    "PIXI_HOME",
+    "PIXI_CACHE_DIR",
     "SSL_CERT_FILE",
     "GIT_SSL_CAINFO",
     "CURL_CA_BUNDLE",
@@ -2614,7 +2616,17 @@ def scan_paths(dirs, files):
                 "error": str(e),
             })
 
-        for dirpath, _, filenames in os.walk(root_dir, followlinks=False, onerror=on_walk_error):
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False, onerror=on_walk_error):
+            for name in dirnames + filenames:
+                p = os.path.join(dirpath, name)
+                scan_bytes(p + " (name)", os.fsencode(name), hits)
+                if os.path.islink(p):
+                    try:
+                        target = os.readlink(p)
+                    except OSError as e:
+                        errors.append({"where": p, "op": "readlink", "errno": e.errno, "error": str(e)})
+                        continue
+                    scan_bytes(p + " (link target)", os.fsencode(target), hits)
             for name in filenames:
                 fp = os.path.join(dirpath, name)
                 try:

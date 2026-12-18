@@ -88,14 +88,20 @@ fn a_program_from_a_tool_folder_runs_and_cannot_be_changed() {
     fs::create_dir_all(&dir).unwrap();
     let program = dir.join("claude");
     let script = "#!/bin/sh\necho \"tool $1\"; touch \"$0\"; echo more >> \"$0\"\nexit 7\n";
-    fs::write(&program, script).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let src = program.with_extension("src");
+    fs::write(&src, script).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, &program);
+    fs::remove_file(&src).unwrap();
     // Outside, the same program can change itself.
     let outside = Command::new(&program).arg("outside").output().unwrap();
     assert_eq!(outside.status.code(), Some(7), "{outside:?}");
     assert_eq!(outside.stderr, b"");
     assert!(fs::read_to_string(&program).unwrap().ends_with("more\n"));
-    fs::write(&program, script).unwrap();
+    fs::write(&src, script).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, &program);
+    fs::remove_file(&src).unwrap();
 
     let mut plan = lab.plan("");
     plan.command = vec![program.to_str().unwrap().to_owned(), "inside".to_owned()];
@@ -533,6 +539,30 @@ fn the_files_of_the_preset_are_locked() {
 }
 
 #[test]
+fn supervisor_calls_preset_start_check_hook() {
+    let Some(lab) = Lab::new() else { return };
+    let mut plan = lab.plan("echo started");
+    plan.preset = Some(PresetKind::Claude);
+    let marker = lab.paths().config_file.with_file_name("test-start-check");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, "supervisor-start-check-probe\n").unwrap();
+    let mut run = lab.start(&plan);
+    let refusal = run.refused();
+    assert_eq!(refusal.kind, RefusalKind::InvalidRules, "{refusal}");
+    assert!(
+        refusal.message.contains("supervisor-start-check-probe"),
+        "Supervisor::plan did not call check_preset_start: {refusal}"
+    );
+    // Positive control: removing the marker allows the preset run to start and succeed.
+    fs::remove_file(&marker).unwrap();
+    let mut ok_plan = lab.plan("echo started");
+    ok_plan.preset = Some(PresetKind::Claude);
+    let mut ok_run = lab.start(&ok_plan);
+    assert_eq!(ok_run.finished().exit_code, Some(0), "{}", ok_run.err());
+    assert_eq!(ok_run.out().trim(), "started");
+}
+
+#[test]
 fn a_limit_that_is_not_the_wanted_one_refuses_the_start() {
     let Some(lab) = Lab::new() else { return };
     lab.fail("more memory");
@@ -609,6 +639,287 @@ fn a_killed_command_is_the_end_of_the_command() {
         (end.reason, end.exit_code),
         (EndReason::CommandExited, Some(137))
     );
+}
+
+#[test]
+fn a_killed_starter_ends_the_yard_fail_closed_with_one_record() {
+    let Some(lab) = Lab::new() else { return };
+    let plan = lab.plan(
+        "setsid sleep 600 </dev/null >/dev/null 2>&1 & echo ready; kill -KILL $PPID; sleep 600",
+    );
+    let began = std::time::Instant::now();
+    let mut run = lab.start(&plan);
+    let end = run.finished();
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::SupervisorError, None)
+    );
+    assert_eq!(end.nono_audit, NonoAuditStatus::Intact);
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    let events = run.events();
+    assert!(matches!(
+        events.last(),
+        Some(LogEvent::End {
+            reason: EndReason::SupervisorError,
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_stopped_starter_at_spawn_ends_the_yard_fail_closed_and_keeps_work() {
+    let Some(lab) = Lab::new() else { return };
+
+    // 1. The command runs, writes into `/home/yard`, makes a blocked connection recorded by nono,
+    //    and stops `internal-starter` with `SIGSTOP` in the hook before `drop(ready)`. Once
+    //    `started` has been read, the timeout must end the run fail-closed as `SupervisorError`
+    //    (never `StartRefused` / "The command has not run.", and never `Running`), keep the new
+    //    yard with what the command wrote, and drain/check nono's record.
+    lab.fail("starter stop-after-spawn");
+    let script = format!(
+        "echo ran > /home/yard/ran\n\
+         /usr/bin/python3 -I - <<'PY'\n{ASK}\nprint(ask('forbidden.example'))\nPY\n\
+         echo ready > /home/yard/.tmp/ran\n\
+         exec sleep 600"
+    );
+    let began = std::time::Instant::now();
+    let mut run = lab.start(&lab.plan(&script));
+    let end = run.finished();
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::SupervisorError, None)
+    );
+    assert!(run.out().contains("403"), "{}", run.out());
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    let yards = lab.yards();
+    assert_eq!(yards.len(), 1, "{yards:?}");
+    let kept_yard = yards[0].clone();
+    assert_eq!(
+        fs::read_to_string(lab.paths().yards_dir.join(&kept_yard).join("home/ran")).unwrap(),
+        "ran\n"
+    );
+    let events = run.events();
+    assert!(
+        blocked(&events).contains(&"forbidden.example"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, LogEvent::Problem { message, .. } if message.contains("in time"))),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(LogEvent::End {
+            reason: EndReason::SupervisorError,
+            exit_code: None,
+            ..
+        })
+    ));
+    let log_out = lab.sandyard().arg("log").output().unwrap();
+    assert!(log_out.status.success(), "{log_out:?}");
+    let shown_log = String::from_utf8(log_out.stdout).unwrap();
+    assert!(shown_log.contains("supervisor-error"), "{shown_log}");
+    assert!(
+        !shown_log.contains("The command has not run."),
+        "{shown_log}"
+    );
+
+    // 2. Control: stopping the starter after `ready` has closed and resuming it later finishes
+    //    normally with `CommandExited(0)` and an intact nono record.
+    lab.fail("");
+    let mut plan = lab.plan(
+        "sleep 0.2; kill -STOP $PPID; echo thawed > /home/yard/thawed; sleep 0.2; kill -CONT $PPID",
+    );
+    plan.yard = Some(kept_yard.clone());
+    let mut run = lab.start(&plan);
+    let end = run.finished();
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::CommandExited, Some(0))
+    );
+    assert_eq!(end.nono_audit, NonoAuditStatus::Intact);
+    assert_eq!(
+        fs::read_to_string(lab.paths().yards_dir.join(&kept_yard).join("home/thawed")).unwrap(),
+        "thawed\n"
+    );
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+}
+
+#[test]
+fn an_error_during_control_sync_in_keep_still_keeps_a_new_yard() {
+    let Some(lab) = Lab::new() else { return };
+    assert!(
+        lab.sandyard()
+            .args(["allow", "--global", "shop.example"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    lab.fail("hold Started");
+    let mut plan =
+        lab.plan("echo ran > /home/yard/ran && touch /home/yard/cmd_started && exec sleep 600");
+    plan.servers = vec!["shop.example".to_owned()];
+    let mut run = lab.start(&plan);
+
+    until("command runs while held at Started", GONE, || {
+        if run.launcher.try_wait().unwrap().is_some() {
+            panic!("run ended early: {}", run.err());
+        }
+        lab.yards().iter().any(|y| {
+            y.starts_with(".tmp-")
+                && lab
+                    .paths()
+                    .yards_dir
+                    .join(y)
+                    .join("home/cmd_started")
+                    .exists()
+        })
+    });
+    fs::write(&lab.paths().config_file, "allowed_servers = []\n").unwrap();
+    kill(run.process("internal-filter"));
+    lab.release();
+
+    let end = run.finished();
+    assert!(!lab.hold_ran_out());
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::SupervisorError, None)
+    );
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    let yards = lab.yards();
+    assert_eq!(yards.len(), 1, "{yards:?}");
+    assert!(!yards[0].starts_with('.'), "{yards:?}");
+    assert_eq!(
+        fs::read_to_string(lab.paths().yards_dir.join(&yards[0]).join("home/ran")).unwrap(),
+        "ran\n"
+    );
+}
+
+#[test]
+fn a_starter_that_dies_or_fails_around_command_spawn_records_the_truth() {
+    let Some(lab) = Lab::new() else { return };
+
+    // 1. The race seam made certain: the command runs and writes into `/home/yard`, and the starter
+    //    is killed at once in the hook after `spawn_child_in_own_session` returns (where `started`
+    //    used to be written). The record must say the run finished with `SupervisorError` (never
+    //    `StartRefused`) and keep the yard with what the command wrote.
+    lab.fail("starter kill-after-spawn");
+    let plan =
+        lab.plan("echo ran > /home/yard/ran && echo ready > /home/yard/.tmp/ran && exec sleep 600");
+    let mut run = lab.start(&plan);
+    let end = run.finished();
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::SupervisorError, None)
+    );
+    assert_eq!(end.nono_audit, NonoAuditStatus::Intact);
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    let yards = lab.yards();
+    assert_eq!(yards.len(), 1, "{yards:?}");
+    let first_yard = &yards[0];
+    assert_eq!(
+        fs::read_to_string(lab.paths().yards_dir.join(first_yard).join("home/ran")).unwrap(),
+        "ran\n"
+    );
+    let events = run.events();
+    assert!(matches!(
+        events.last(),
+        Some(LogEvent::End {
+            reason: EndReason::SupervisorError,
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+            ..
+        })
+    ));
+    fs::remove_dir_all(lab.paths().yards_dir.join(first_yard)).unwrap();
+    assert_eq!(lab.yards(), [""; 0]);
+
+    // 2. The starter dies between writing `started` and spawning the command: an ended run with
+    //    `SupervisorError` and verified `nono` record, and the command has not run.
+    lab.fail("starter kill-before-spawn");
+    let plan = lab.plan("echo never > /home/yard/never");
+    let mut run = lab.start(&plan);
+    let end = run.finished();
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::SupervisorError, None)
+    );
+    assert_eq!(end.nono_audit, NonoAuditStatus::Intact);
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    let yards = lab.yards();
+    assert_eq!(yards.len(), 1, "{yards:?}");
+    assert!(
+        !lab.paths()
+            .yards_dir
+            .join(&yards[0])
+            .join("home/never")
+            .exists()
+    );
+    fs::remove_dir_all(lab.paths().yards_dir.join(&yards[0])).unwrap();
+    assert_eq!(lab.yards(), [""; 0]);
+
+    // 3. The process could not be created at all (`Err((_, refusal))` before `execve`): the owner
+    //    still gets a truthful refusal (`StartRefused`) instead of `Running` followed by a death,
+    //    and no new yard is kept.
+    lab.fail("starter fail-spawn");
+    let plan = lab.plan("echo never > /home/yard/never");
+    let mut run = lab.start(&plan);
+    let refusal = run.refused();
+    assert_eq!(refusal.kind, RefusalKind::InternalError);
+    assert!(
+        refusal
+            .message
+            .contains("Could not prepare the child session: planted spawn failure."),
+        "{refusal}"
+    );
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    assert_eq!(lab.yards(), [""; 0]);
+    let events = run.events();
+    assert!(matches!(
+        events.last(),
+        Some(LogEvent::End {
+            reason: EndReason::StartRefused,
+            exit_code: None,
+            ..
+        })
+    ));
+
+    // 4. Positive control through the full supervisor: a command that does not exist (127) and one
+    //    without execute permission (126) still finish with `CommandNotStarted` and the same text,
+    //    and leave no new yard behind.
+    lab.fail("");
+    for (cmd, code) in [("no-such-command-in-yard", 127), ("/etc/passwd", 126)] {
+        let mut plan = lab.plan("true");
+        plan.command = vec![cmd.to_owned()];
+        let mut run = lab.start(&plan);
+        let end = run.finished();
+        assert_eq!(
+            (end.reason, end.exit_code),
+            (EndReason::CommandNotStarted, Some(code))
+        );
+        assert!(
+            run.err()
+                .contains(&format!("sandyard: could not start {cmd:?}:")),
+            "{}",
+            run.err()
+        );
+        run.vanishes(&[]);
+        assert_eq!(lab.yards(), [""; 0]);
+    }
 }
 
 #[test]
@@ -742,4 +1053,57 @@ fn a_slow_terminal_still_gets_the_rest_and_the_reason_after_stop() {
     println!("{} bytes came", seen.len());
     assert!(seen.len() > 65536);
     run.vanishes(&[]);
+}
+
+#[test]
+fn ordinary_starts_tool_folders_read_only_folders_and_every_preset_start() {
+    let Some(owner) = helpers::owner::Owner::new() else {
+        return;
+    };
+
+    // 1. Ordinary start.
+    let (code, out, err) = helpers::owner::end(&mut owner.script("pwd && cat file"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, "/work/shop\none\n");
+
+    // 2. Yard with `tool_dirs` and `--read-only` folders.
+    let ro_dir = owner.base.join("shared-docs");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("guide"), "shared-guide\n").unwrap();
+    let tool = owner.program(
+        "tools/show-guide",
+        "#!/bin/sh\ncat /var/ro/shared-docs/guide\n",
+    );
+    let tools_dir = tool.parent().unwrap().to_owned();
+    owner.rules(&format!("tool_dirs = [{tools_dir:?}]\n"));
+    let (code, out, err) = helpers::owner::end(&mut owner.run(&[
+        "--read-only",
+        ro_dir.to_str().unwrap(),
+        "--",
+        tool.to_str().unwrap(),
+    ]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, "shared-guide\n");
+
+    // 3. Every built preset starts cleanly through the post-mount check.
+    for kind in [
+        PresetKind::Claude,
+        PresetKind::Codex,
+        PresetKind::Grok,
+        PresetKind::Omp,
+    ] {
+        let preset = get_preset(kind).unwrap();
+        let bin_name = &preset.command[0];
+        let marker = format!("preset-{}-ok", kind.as_str());
+        owner.program(
+            &format!("tools/{bin_name}"),
+            &format!("#!/bin/sh\necho {marker}\n"),
+        );
+        let mut window = Window::new(40, 120);
+        let mut launcher = window.start(&mut owner.run(&[kind.as_str()]));
+        window.read_to(&format!("{marker}\r\n"));
+        assert_eq!(launcher.end().code(), Some(0), "{kind}");
+    }
+
+    owner.nothing_is_left();
 }

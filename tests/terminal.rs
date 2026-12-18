@@ -310,7 +310,10 @@ fn a_supervisor_that_is_lost_before_the_start_is_a_refusal() {
     drop(session);
     assert!(launcher.end().success());
     let refusal = place.outcome().unwrap_err();
-    assert!(refusal.message.contains("before the command started"));
+    assert_eq!(
+        refusal.message,
+        "The yard ended before it confirmed the start. The command may have run."
+    );
 }
 
 /// The launcher stops as with Ctrl-Z in the shell, and never goes on.
@@ -421,7 +424,139 @@ fn only_one_program_with_the_right_lock_gets_in() {
         let got = stranger.read(&mut [0; 8]);
         assert!(!matches!(got, Ok(1..)), "a stranger got an answer");
     }
-    assert!(UnixStream::connect(&socket).is_err(), "a second launcher");
+    // After the lock handoff, the run socket stays open, but a second lock handoff is refused
+    // without taking the lock or sending any byte back, and the first holder keeps the lock.
+    let mut second = visit();
+    second
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    send_file(&second, &hello, &File::open(place.lock()).unwrap());
+    assert_eq!(
+        second.read(&mut [0; 8]).unwrap(),
+        0,
+        "a second launcher got an answer"
+    );
+    let other_yard = place.base.join("other-yard");
+    sandyard::folders::ensure_private_dir(&other_yard).unwrap();
+    let other_lock = try_lock_yard(&other_yard).unwrap();
+    assert!(
+        handoff_yard_lock(&place.socket(), other_lock).is_err(),
+        "a second lock handoff succeeded"
+    );
+    assert!(
+        try_lock_yard(&other_yard).is_ok(),
+        "the supervisor kept a second lock"
+    );
+    assert_eq!(
+        try_lock_yard(&place.yard()).unwrap_err().kind,
+        RefusalKind::YardBusy,
+        "the first holder lost the lock"
+    );
+    let request_frame = |json: &[u8]| {
+        let mut raw = vec![9u8];
+        raw.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        raw.extend_from_slice(json);
+        raw
+    };
+    for bad in [
+        vec![99, 0, 0, 0, 0],
+        vec![2, 0, 0, 0, 1, b'x'],
+        vec![9, 0, 0, 0, 0],
+        request_frame(b"{"),
+        request_frame(br#"{"op":"unknown"}"#),
+        request_frame(br#"{"op":"open_exec","command":[],"has_tty":false}"#),
+        request_frame(br#"{"op":"open_port","port":0}"#),
+        request_frame(br#"{"op":"open_port","port":8080,"extra":1}"#),
+    ] {
+        let mut late = visit();
+        late.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = late.write_all(&bad);
+        assert_eq!(
+            late.read(&mut [0; 8]).unwrap_or(0),
+            0,
+            "a malformed post-handoff caller got an answer"
+        );
+    }
+    let mut with_fd = visit();
+    with_fd
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    send_file(
+        &with_fd,
+        &request_frame(br#"{"op":"open_port","port":8080}"#),
+        &File::open("/dev/null").unwrap(),
+    );
+    assert_eq!(
+        with_fd.read(&mut [0; 8]).unwrap_or(0),
+        0,
+        "a request with an unexpected descriptor got an answer"
+    );
+    let exec_ch = open_exec_session(&place.socket(), &["true".to_owned()], false, false).unwrap();
+    assert_eq!(
+        run_exec_collect(exec_ch, b"").unwrap_err().kind,
+        RefusalKind::YardStopped
+    );
+    assert_eq!(
+        open_port_stream(&place.socket(), 8080).unwrap_err().kind,
+        RefusalKind::YardStopped
+    );
+
+    // Once post-handoff requests are enabled, a caller running under the owner's UID inside
+    // another user namespace must still be dropped with 0 bytes and never forwarded, whereas the
+    // same request from the owner's own user namespace is forwarded.
+    session.enable_requests().unwrap();
+    let valid_open_port = request_frame(br#"{"op":"open_port","port":8080}"#);
+    let valid_hex: String = valid_open_port.iter().map(|b| format!("{b:02x}")).collect();
+    let userns_caller = r#"
+import os, socket, sys
+
+sock_path, frame_hex = sys.argv[1], sys.argv[2]
+os.unshare(os.CLONE_NEWUSER)
+dir_fd = os.open(os.path.dirname(sock_path), os.O_RDONLY)
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(2.0)
+s.connect(f"/proc/self/fd/{dir_fd}/{os.path.basename(sock_path)}")
+os.close(dir_fd)
+try:
+    s.sendall(bytes.fromhex(frame_hex))
+    data = s.recv(64)
+    state = f"RECV:{len(data)}"
+except (BrokenPipeError, ConnectionResetError):
+    state = "RECV:0"
+except TimeoutError:
+    state = "HELD_OPEN"
+s.close()
+print(state)
+"#;
+    let ns_out = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", userns_caller])
+        .arg(place.socket())
+        .arg(&valid_hex)
+        .output()
+        .unwrap();
+    assert!(
+        ns_out.status.success(),
+        "userns caller failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&ns_out.stdout),
+        String::from_utf8_lossy(&ns_out.stderr)
+    );
+    assert!(
+        session.try_recv_request().is_none(),
+        "a post-handoff caller from another user namespace reached the supervisor"
+    );
+    assert_eq!(String::from_utf8_lossy(&ns_out.stdout).trim(), "RECV:0");
+
+    // Positive control: the exact same valid request from the owner's own user namespace arrives.
+    let mut own_caller = visit();
+    own_caller.write_all(&valid_open_port).unwrap();
+    until("owner post-handoff request arrives", || {
+        matches!(
+            session.try_recv_request().map(|r| r.request),
+            Some(RunSocketRequest::OpenPort { port: 8080 })
+        )
+    });
+    drop(own_caller);
+
     assert!(session.receive_yard_lock(&place.lock()).is_err());
 }
 

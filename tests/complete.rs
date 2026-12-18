@@ -351,8 +351,17 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         let mut newer = fs::read(&shipped).unwrap();
         newer.push(0);
         fs::rename(&shipped, owner.base.join("saved")).unwrap();
-        fs::copy(owner.base.join("saved"), &shipped).unwrap();
-        fs::write(&shipped, newer).unwrap();
+        let src = shipped.with_extension("src");
+        fs::write(&src, &newer).unwrap();
+        fs::set_permissions(
+            &src,
+            fs::metadata(owner.base.join("saved"))
+                .unwrap()
+                .permissions(),
+        )
+        .unwrap();
+        helpers::install(&src, &shipped);
+        fs::remove_file(&src).unwrap();
         let reason = "The installed wall helper does not match this version of Sandyard.";
         refuses_behind(&plain, missing, reason);
         no_other_command(&plain, reason);
@@ -396,10 +405,13 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
 
         // One byte more, in the right place and with the right name.
         let changed = bin.join("nono");
-        fs::copy(target.join("nono"), &changed).unwrap();
-        let mut file = File::options().append(true).open(&changed).unwrap();
+        let src = changed.with_extension("src");
+        fs::copy(target.join("nono"), &src).unwrap();
+        let mut file = File::options().append(true).open(&src).unwrap();
         file.write_all(b"x").unwrap();
         drop(file);
+        helpers::install(&src, &changed);
+        fs::remove_file(&src).unwrap();
         refuses_behind(&plain, "nono", "is not nono 0.83.0: its checksum is ");
         fs::remove_file(&changed).unwrap();
         fs::hard_link(target.join("nono"), &changed).unwrap();

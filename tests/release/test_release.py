@@ -26,6 +26,7 @@ SPEC.loader.exec_module(release)
 PRETEND_SANDYARD = b"#!/bin/sh\necho pretend-sandyard\n# GLIBC_2.39\n"
 PRETEND_WALL = b"#!/bin/sh\necho pretend-wall\n# GLIBC_2.39\n"
 PRETEND_NONO_SHA = "1" * 64
+PRETEND_PIXI_SHA = "2" * 64
 SANDYARD_SHA = hashlib.sha256(PRETEND_SANDYARD).hexdigest()
 WALL_SHA = hashlib.sha256(PRETEND_WALL).hexdigest()
 OTHER_SHA = "0" * 64
@@ -38,13 +39,13 @@ FAKE_ARCHIVE_SH = textwrap.dedent(
     mkdir -p "$out"
     stage=$(mktemp -d "$out/stage.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed "$stage/"
+    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
     cp bin/sandyard bin/sandyard-wall "$stage/"
-    chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed"
+    chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
     time=$(git -c maintenance.auto=false -c gc.auto=0 log -1 --format=%ct)
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
-        -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
+        -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
     gzip -n -9 <"$stage/archive.tar" >"$stage/$name"
     (cd "$stage" && sha256sum "$name" >"$name.sha256")
@@ -61,14 +62,14 @@ NON_REPRODUCIBLE_ARCHIVE_SH = textwrap.dedent(
     mkdir -p "$out"
     stage=$(mktemp -d "$out/stage.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed "$stage/"
+    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
     cp bin/sandyard bin/sandyard-wall "$stage/"
     printf '# built-in=%s\\n' "$PWD" >>"$stage/sandyard"
-    chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed"
+    chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
     time=$(git -c maintenance.auto=false -c gc.auto=0 log -1 --format=%ct)
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
-        -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
+        -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
     gzip -n -9 <"$stage/archive.tar" >"$stage/$name"
     (cd "$stage" && sha256sum "$name" >"$name.sha256")
@@ -113,6 +114,7 @@ def make_fixture_repo(base: Path, *, archive_sh: str = FAKE_ARCHIVE_SH) -> Path:
     (repo / "README.md").write_text("# Sandyard\n", encoding="utf-8")
     (repo / "THIRD-PARTY-LICENSES.txt").write_text("MIT\n", encoding="utf-8")
     (repo / "nono-needed").write_text(f"0.83.0 {PRETEND_NONO_SHA}\n", encoding="utf-8")
+    (repo / "pixi-needed").write_text(f"0.87.0 {PRETEND_PIXI_SHA}\n", encoding="utf-8")
     (repo / "bin" / "sandyard").write_bytes(PRETEND_SANDYARD)
     (repo / "bin" / "sandyard-wall").write_bytes(PRETEND_WALL)
     (repo / "packaging" / "archive.sh").write_text(archive_sh, encoding="utf-8")
@@ -314,7 +316,7 @@ class ReleaseScriptTests(unittest.TestCase):
         )
 
         page = page_path.read_text(encoding="utf-8")
-        self.assertIn("# Sandyard 0.1\n", page)
+        self.assertIn("# Sandyard 0.2\n", page)
         self.assertNotIn("rehearsal", page.lower())
         self.assertIn("Auto req one", page)
         self.assertIn("`foo::test_one`, `foo::test_two`", page)
@@ -324,6 +326,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn(SANDYARD_SHA, page)
         self.assertIn(WALL_SHA, page)
         self.assertIn(PRETEND_NONO_SHA, page)
+        self.assertIn(PRETEND_PIXI_SHA, page)
         self.assertIn("limits.md#1-a-mistake-in-the-linux-kernel", page)
         self.assertNotIn("renewal of the sign-in: not tested", page)
 
@@ -846,7 +849,21 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertIn(frag, anchors, f"Missing anchor #{frag} in docs/limits.md")
 
         changelog_lines = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(changelog_lines), 25)
+        sections: list[list[str]] = []
+        for line in changelog_lines:
+            if line.startswith("## "):
+                sections.append([line])
+            elif sections:
+                sections[-1].append(line)
+        self.assertTrue(sections, "CHANGELOG.md has no version sections")
+        for section in sections:
+            while section and not section[-1].strip():
+                section.pop()
+            self.assertLessEqual(
+                len(section),
+                25,
+                f"CHANGELOG section too long ({len(section)} > 25): {section[0]}",
+            )
         self.assertTrue(any("0.1.0 (not released)" in line for line in changelog_lines))
 
     def test_git_env_disables_auto_maintenance_and_auto_gc(self) -> None:

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Run every v0.1 requirement check against the installed Sandyard binaries."""
+"""Check the installed programs on a disposable Ubuntu machine.
+
+Prepare the checked nono, pixi, Claude Code, Codex, Grok and OMP files under target as in ci.yml.
+The isolated nono and preset tests need the same test profiles as in that job.
+"""
 
 from __future__ import annotations
 
@@ -89,6 +93,8 @@ def build_tests() -> tuple[dict[str, Path], Path]:
         target = msg.get("target", {})
         if "test" in target.get("kind", []):
             bins[target["name"]] = p
+        if "lib" in target.get("kind", []) and msg.get("profile", {}).get("test", False):
+            bins["lib"] = p
         if ("bin" in target.get("kind", []) and target.get("name") == "sandyard"
                 and not msg.get("profile", {}).get("test", False)):
             debug_dir = p.parent
@@ -160,7 +166,21 @@ def find_nono() -> Path:
     raise RuntimeError("nono 0.83.0 binary not found")
 
 
-def install_from_archive(archive: Path | None = None) -> tuple[Path, Path, Path]:
+def find_pixi() -> Path:
+    for cand in [
+        ROOT / "target" / "pixi" / "pixi",
+        Path("/usr/lib/sandyard/pixi"),
+        Path("/usr/bin/pixi"),
+    ]:
+        if cand.is_file():
+            return cand
+    found = shutil.which("pixi")
+    if found:
+        return Path(found)
+    raise RuntimeError("pixi 0.87.0 binary not found")
+
+
+def install_from_archive(archive: Path | None = None) -> tuple[Path, Path, Path, Path]:
     if archive is None:
         archive_dir = ROOT / "target" / "release-archive"
         if archive_dir.exists():
@@ -172,10 +192,14 @@ def install_from_archive(archive: Path | None = None) -> tuple[Path, Path, Path]
     sandyard = current / "sandyard"
     wall = current / "sandyard-wall"
     nono_dst = current / "nono"
+    pixi_dst = current / "pixi"
     if not nono_dst.exists():
         shutil.copy2(find_nono(), nono_dst)
         nono_dst.chmod(0o755)
-    return sandyard, wall, nono_dst
+    if not pixi_dst.exists():
+        shutil.copy2(find_pixi(), pixi_dst)
+        pixi_dst.chmod(0o755)
+    return sandyard, wall, nono_dst, pixi_dst
 
 
 def place_and_verify(src_s: Path, src_w: Path, debug_dir: Path) -> tuple[str, str]:
@@ -212,7 +236,7 @@ $in ip addr add 51.15.20.30/32 dev lo
 $in ip addr add 2a01:e0a:1:2::30/128 dev lo nodad
 sudo ip route add 51.15.20.30 via 10.77.0.2
 sudo ip -6 route add 2a01:e0a:1:2::30 via fd77::2
-echo '51.15.20.30 shop.example api.anthropic.com platform.claude.com auth.openai.com chatgpt.com' | sudo tee -a /etc/hosts >/dev/null
+echo '51.15.20.30 shop.example api.anthropic.com platform.claude.com api.openai.com auth.openai.com chatgpt.com api.x.ai auth.x.ai accounts.x.ai cli-chat-proxy.grok.com github.com ssh.github.com' | sudo tee -a /etc/hosts >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=shop.example -days 1 \
   -keyout target/release-key.pem -out target/release-cert.pem 2>/dev/null
 cat > target/release-server.py <<'END'
@@ -280,7 +304,11 @@ def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Pat
         return False, err
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
-    if "door" in tags:
+    if "nono_rule" in tags or (exe.name.startswith("omp-") and name == "locks"):
+        # As in ci.yml, these fixtures run Bubblewrap directly. Their small
+        # mount plans are not the full plans accepted by the installed helper.
+        env.pop("SANDYARD_TEST_DOOR", None)
+    elif "door" in tags:
         env["SANDYARD_TEST_DOOR"] = "/usr/lib/sandyard/sandyard-wall"
     if "outside" in tags:
         env["SANDYARD_TEST_OUTSIDE"] = "1"
@@ -290,6 +318,16 @@ def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Pat
         env["SANDYARD_CHECK_TRIAL"] = "normal"
     if "before_setup" in tags:
         env["SANDYARD_DISPOSABLE_SETUP"] = "1"
+    if "install" in tags:
+        env["SANDYARD_DISPOSABLE_INSTALL"] = "1"
+    if exe.name.startswith("claude-"):
+        env["SANDYARD_TEST_CLAUDE"] = str(ROOT / "target/claude-code/package/claude")
+    if exe.name.startswith("codex-"):
+        env["SANDYARD_TEST_CODEX"] = str(ROOT / "target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex")
+    if exe.name.startswith("grok-"):
+        env["SANDYARD_TEST_GROK"] = str(ROOT / "target/grok/bin/grok")
+    if exe.name.startswith("omp-"):
+        env["SANDYARD_TEST_OMP"] = str(ROOT / "target/omp/bin/omp")
     tiocsti_before = None
     if "tiocsti" in tags:
         tiocsti_before = run(["sysctl", "-n", "dev.tty.legacy_tiocsti"], capture=True).stdout.strip()
@@ -321,7 +359,7 @@ def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Pat
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Check every v0.1 requirement against installed Sandyard.")
+    ap = argparse.ArgumentParser(description="Check every requirement against installed Sandyard.")
     ap.add_argument("--list", action="store_true", help="Check that every named test exists and exit.")
     ap.add_argument("--table", type=Path, default=TABLE, help="Path to requirements table.")
     ap.add_argument("--archive", type=Path, default=None,
@@ -352,9 +390,70 @@ def main() -> int:
 
     args.out.unlink(missing_ok=True)
     (ROOT / "target" / "tmp").mkdir(parents=True, exist_ok=True)
-    sandyard, wall, nono = install_from_archive(args.archive)
+    programs = install_from_archive(args.archive)
+    # Keep Cargo's binaries intact (they can be hard links into deps). Only the
+    # local API fixtures and echo routes need the debug-only server overrides.
+    with tempfile.TemporaryDirectory(dir=debug_dir) as saved:
+        originals = Path(saved)
+        try:
+            for name in ("sandyard", "sandyard-wall"):
+                (debug_dir / name).rename(originals / name)
+            return check_installed(args, rows, bins, debug_dir, originals, programs)
+        finally:
+            for name in ("sandyard", "sandyard-wall"):
+                original = originals / name
+                if original.exists():
+                    original.replace(debug_dir / name)
+
+
+def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str]]],
+                    bins: dict[str, Path], debug_dir: Path, originals: Path,
+                    programs: tuple[Path, Path, Path, Path]) -> int:
+    sandyard, wall, nono, pixi = programs
     sum_s, sum_w = place_and_verify(sandyard, wall, debug_dir)
     shutil.copy2(nono, debug_dir / "nono")
+    shutil.copy2(pixi, debug_dir / "pixi")
+
+    # Tests of nono alone, preset mounts and staged failures use their own
+    # harnesses. Owner::with_patience also runs the test executable so it can
+    # set a launcher timeout that the installed program does not expose.
+    checked: dict[tuple[str, frozenset[str]], tuple[bool, str]] = {}
+    fixture_sum = sha256(originals / "sandyard")
+
+    def check(item: str, tags: set[str]) -> tuple[bool, str]:
+        if item.startswith("live::in_an_ordinary_yard_"):
+            tags = {"nono_rule"}
+        key = item, frozenset(tags)
+        if key in checked:
+            return checked[key]
+        crate, name, ign = parse_test(item)
+        # Routed::start spawns internal-route even for isolated echo tests.
+        # Only a test build understands RouteKind::Text.
+        fixture = (crate in {"keyroute", "push_guard", "push_pr"}
+                   or item in {"omp::real_omp[ignored]",
+                               "claude::claude_code_uses_key_route_and_never_sends_sign_in_token[ignored]",
+                               "codex::codex_uses_key_route_and_never_sends_sign_in_token[ignored]",
+                               "grok::grok_with_a_key_or_a_sign_in[ignored]",
+                               "routes::behind_nono_a_route_answers_and_plain_http_stays_refused[ignored]",
+                               "routes::a_test_route_works_from_the_yard_and_an_unknown_one_is_refused",
+                               "routes::a_route_of_the_run_is_handed_over_and_every_other_plain_request_is_refused",
+                               "routes::a_route_fails_closed_and_a_bound_server_is_never_reached_directly"})
+        if fixture:
+            print(f"  Test build for local server: {item}", flush=True)
+            if verify_checksums(debug_dir, sum_s, sum_w):
+                return False, "installed binary changed before fixture"
+            installed = debug_dir / "sandyard"
+            saved = originals / "installed"
+            installed.rename(saved)
+            try:
+                installed.hardlink_to(originals / "sandyard")
+                checked[key] = run_one_test(bins[crate], name, ign, tags, debug_dir,
+                                            fixture_sum, sum_w)
+            finally:
+                saved.replace(installed)
+        else:
+            checked[key] = run_one_test(bins[crate], name, ign, tags, debug_dir, sum_s, sum_w)
+        return checked[key]
 
     results: list[tuple[str, str, str, float]] = []
     structured: dict[str, dict[str, object]] = {}
@@ -381,8 +480,7 @@ def main() -> int:
         t0 = time.monotonic()
         ok, msg = True, "passed"
         for item in [t.strip() for t in tests_str.split(",") if t.strip()]:
-            crate, name, ign = parse_test(item)
-            ok, msg = run_one_test(bins[crate], name, ign, tags, debug_dir, sum_s, sum_w)
+            ok, msg = check(item, tags)
             if not ok:
                 break
         elapsed = time.monotonic() - t0
@@ -416,8 +514,7 @@ def main() -> int:
             t0 = time.monotonic()
             ok, msg = True, "passed"
             for item in [t.strip() for t in tests_str.split(",") if t.strip()]:
-                crate, name, ign = parse_test(item)
-                ok, msg = run_one_test(bins[crate], name, ign, tags, debug_dir, sum_s, sum_w)
+                ok, msg = check(item, tags)
                 if not ok:
                     break
             elapsed = time.monotonic() - t0

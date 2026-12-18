@@ -127,12 +127,12 @@ const RULES: &[(RiskCategory, u8, &str)] = &[
     (
         AgentSetting,
         0,
-        ".agents .claude .codex .cursor .gemini .grok .kiro .opencode .windsurf .continue .roo .clinerules .mcp.json agents.md agents.override.md claude.md claude.local.md gemini.md qwen.md .cursorrules .windsurfrules copilot-instructions.md .github/instructions .github/hooks *.instructions.md opencode.json opencode.jsonc .roorules* .aider.conf.yml",
+        ".omp .agent mcp.json .agents .claude .codex .cursor .gemini .grok .kiro .opencode .windsurf .continue .roo .clinerules .mcp.json agents.md agents.override.md claude.md claude.local.md gemini.md qwen.md .cursorrules .windsurfrules copilot-instructions.md .github/instructions .github/hooks *.instructions.md opencode.json opencode.jsonc .roorules* .aider.conf.yml",
     ),
     (
         EditorTask,
         0,
-        ".vscode .idea .zed .direnv .config/direnv .config/mise .mise .devcontainer .vscode/tasks.json .vscode/settings.json .vscode/launch.json .vscode/mcp.json .idea/workspace.xml .idea/runconfigurations/* .zed/tasks.json .zed/settings.json .config/direnv/direnvrc .config/mise/config.toml .mise/config.toml .envrc .mise.toml mise.toml .mise.local.toml mise.local.toml .tool-versions .devcontainer.json devcontainer.json .nvim.lua .nvimrc .exrc .dir-locals.el *.code-workspace",
+        ".vscode .idea .zed .direnv .config/direnv .config/mise .mise .devcontainer .vscode/tasks.json .vscode/settings.json .vscode/launch.json .vscode/mcp.json .idea/workspace.xml .idea/runconfigurations/* .zed/tasks.json .zed/settings.json .config/direnv/direnvrc .config/mise/config.toml .mise/config.toml .envrc .mise.toml mise.toml pixi.toml .mise.local.toml mise.local.toml .tool-versions .devcontainer.json devcontainer.json .nvim.lua .nvimrc .exrc .dir-locals.el *.code-workspace",
     ),
     (
         BuildScript,
@@ -153,7 +153,7 @@ const RULES: &[(RiskCategory, u8, &str)] = &[
     (
         DependencyFolder,
         1,
-        "node_modules vendor .venv venv bower_components",
+        "node_modules vendor .venv venv bower_components .pixi",
     ),
 ];
 
@@ -1472,8 +1472,16 @@ pub fn write_diff(repo: &Path, report: &ReviewReport, out: &mut impl Write) -> S
                     if i > 0 {
                         out.write_all(b"\t").map_err(broken)?;
                     }
-                    let part = Shown::new(part, usize::MAX);
-                    out.write_all(part.0.as_bytes()).map_err(broken)?;
+                    // The quote stays as it is, but a backslash still becomes `\\`:
+                    // otherwise a real invisible character shown as `\u{202e}` could
+                    // not be told from the same letters typed in the file.
+                    for (j, piece) in part.split(|&b| b == b'"').enumerate() {
+                        if j > 0 {
+                            out.write_all(b"\"").map_err(broken)?;
+                        }
+                        let piece = Shown::new(piece, usize::MAX);
+                        out.write_all(piece.0.as_bytes()).map_err(broken)?;
+                    }
                 }
                 if end {
                     out.write_all(b"\n").map_err(broken)?;
@@ -1700,6 +1708,30 @@ mod tests {
     use std::path::PathBuf;
 
     const DIFF_SCHEMA: &str = include_str!("../docs/schema/diff.json");
+
+    #[test]
+    fn omp_agent_settings_are_risks() {
+        for name in [".omp/config.yml", ".agent/hooks/tool", "mcp.json"] {
+            let mut changes = Changes::default();
+            changes
+                .inspect(
+                    1,
+                    1,
+                    b"000000 100644 000000 abcdef A",
+                    name.as_bytes(),
+                    &HashSet::new(),
+                    false,
+                )
+                .unwrap();
+            assert!(
+                changes.risks.contains_key(&(
+                    RiskCategory::AgentSetting,
+                    Shown::new(name.as_bytes(), usize::MAX)
+                )),
+                "{name}"
+            );
+        }
+    }
 
     fn validator() -> jsonschema::Validator {
         let schema: Value = serde_json::from_str(DIFF_SCHEMA).unwrap();

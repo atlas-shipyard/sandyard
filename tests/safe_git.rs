@@ -946,6 +946,18 @@ fn every_number_shows_its_own_object() {
     assert_eq!(ask(), real);
     git(&["replace", "-d", "main"]);
 
+    // A file that gives a commit other parents, here none at all.
+    let count = ["rev-list", "--count", "HEAD"];
+    let safe_count = || text(&SafeGit::owner(&place).args(count).read().unwrap());
+    let all = safe_count();
+    let grafts = project.owner.join(".git/info/grafts");
+    fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+    fs::write(&grafts, format!("{}\n", git(&["rev-parse", "HEAD"]).trim())).unwrap();
+    assert_eq!(git(&count).trim(), "1");
+    assert_ne!(all.trim(), "1");
+    assert_eq!(safe_count(), all);
+    fs::remove_file(&grafts).unwrap();
+
     // A list of commits that says something else than the commits: the last one has no parent.
     git(&["commit-graph", "write", "--reachable"]);
     let number = |i: usize| u8::from_str_radix(&real[i..i + 2], 16).unwrap();
@@ -956,7 +968,6 @@ fn every_number_shows_its_own_object() {
     content[parent..parent + 4].copy_from_slice(&0x7000_0000_u32.to_be_bytes());
     fs::remove_file(&file).unwrap();
     fs::write(&file, content).unwrap();
-    let count = ["rev-list", "--count", "HEAD"];
     let forged = git(&count);
     println!("plain Git {:?} counts {forged}", git_version());
     if git_version() != (2, 43) {
@@ -1131,6 +1142,16 @@ fn only_the_safe_command_starts_git() {
     // The name of a probe, which is shown and never started.
     let known = [
         ("types.rs", r#"Self::Git => "git","#),
+        // The names of Git's services over HTTP, which the Git route of a yard passes on to
+        // GitHub. It starts no program.
+        (
+            "guard.rs",
+            r#"const UPLOAD_PACK: &str = "git-upload-pack";"#,
+        ),
+        (
+            "guard.rs",
+            r#"const RECEIVE_PACK: &str = "git-receive-pack";"#,
+        ),
         // The name of a folder in the yard that the wall closes. It starts no program.
         (
             "wall.rs",

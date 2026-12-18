@@ -1,8 +1,8 @@
 #!/bin/sh
-# Installs, updates and removes Sandyard and nono for your own user. Read it before you run it.
+# Installs, updates and removes Sandyard, nono and pixi for your own user. Read it before you run it.
 #
-#   sh install.sh                       installs or updates Sandyard and nono from their release pages
-#   sh install.sh ARCHIVE [NONO]        the same from files or https addresses, with ARCHIVE.sha256
+#   sh install.sh                       installs or updates Sandyard, nono and pixi from their release pages
+#   sh install.sh ARCHIVE [NONO [PIXI]] the same from files or https addresses, with ARCHIVE.sha256
 #   sh install.sh --remove              removes Sandyard and keeps your yards; asks first if you have any
 #   sh install.sh --remove --yes        the same without asking
 #
@@ -11,7 +11,7 @@
 # and to take away what `sandyard setup` has installed. SANDYARD_LOOK_SECONDS says how long the
 # look into one yard may take (120). It writes, and later deletes, only these:
 #
-#   ~/.local/lib/sandyard/v.XXXXXXXX/   one folder for each version (with nono), marked with .sandyard
+#   ~/.local/lib/sandyard/v.XXXXXXXX/   one folder for each version (with nono and pixi), marked with .sandyard
 #   ~/.local/lib/sandyard/current       a link to the folder that counts
 #   ~/.local/lib/sandyard/next          the same link, for the moment of an exchange
 #   ~/.local/lib/sandyard/look          while removing: what the look into one yard says
@@ -25,6 +25,7 @@ contents='LICENSE
 README.md
 THIRD-PARTY-LICENSES.txt
 nono-needed
+pixi-needed
 sandyard
 sandyard-wall'
 
@@ -101,17 +102,19 @@ administrator_part() {
 
 # Copies one file from an https address or a path on this computer into $2.
 fetch() {
+    max_bytes=${4:-67108864}
+    max_mib=$((max_bytes / 1048576))
     case $1 in
     # A server that stops answering does not hold the lock for ever, and a leftover curl after a
     # killed script does not inherit fd 9.
     https://*) curl -q --fail --silent --show-error --location --proto '=https' \
         --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
-        --max-time 600 --max-filesize 67108864 --output "$2" "$1" 9<&- ||
+        --max-time 600 --max-filesize "$max_bytes" --output "$2" "$1" 9<&- ||
         die "The download failed. Nothing was changed. $3" ;;
     *://*) die "Only an https address is accepted." ;;
     *)
         [ -f "$1" ] || die "Cannot read $1. Nothing was changed."
-        [ "$(wc -c <"$1")" -le 67108864 ] || die "$1 is larger than 64 MiB. Nothing was changed."
+        [ "$(wc -c <"$1")" -le "$max_bytes" ] || die "$1 is larger than $max_mib MiB. Nothing was changed."
         cp -- "$1" "$2"
         ;;
     esac
@@ -125,47 +128,67 @@ get() {
     done
 }
 
-# Puts the pinned nono program into $new/nono and checks the program's SHA-256 checksum.
-get_nono() {
-    read -r nono_version nono_sum nono_extra <"$new/nono-needed" || :
-    case $nono_version in '' | *[!0-9.]*) nono_sum= ;; esac
-    case $nono_sum in *[!0-9a-f]*) nono_sum= ;; esac
-    { [ ${#nono_sum} = 64 ] && [ -z "${nono_extra-}" ]; } ||
-        die "The archive holds an invalid nono-needed file. Nothing was changed."
+# Puts a pinned external program ($1: nono or pixi) into $new/$1 and checks its SHA-256 checksum.
+get_pinned() {
+    tool=$1
+    src_override=$2
+    max_bytes=$3
+    max_mib=$((max_bytes / 1048576))
+    read -r tool_version tool_sum tool_extra <"$new/$tool-needed" || :
+    case $tool_version in '' | *[!0-9.]*) tool_sum= ;; esac
+    case $tool_sum in *[!0-9a-f]*) tool_sum= ;; esac
+    { [ ${#tool_sum} = 64 ] && [ -z "${tool_extra-}" ]; } ||
+        die "The archive holds an invalid $tool-needed file. Nothing was changed."
 
-    if [ -z "$1" ] && [ -f "$lib/current/nono" ] && [ ! -L "$lib/current/nono" ]; then
-        old_nono=$(checksum "$lib/current/nono")
-        [ "$old_nono" != "$nono_sum" ] || cp -- "$lib/current/nono" "$new/nono"
+    if [ -z "$src_override" ] && [ -f "$lib/current/$tool" ] && [ ! -L "$lib/current/$tool" ]; then
+        old_sum=$(checksum "$lib/current/$tool")
+        [ "$old_sum" != "$tool_sum" ] || cp -- "$lib/current/$tool" "$new/$tool"
     fi
-    if [ ! -f "$new/nono" ]; then
-        nono_url=https://github.com/nolabs-ai/nono/releases/download/v$nono_version/nono-v$nono_version-x86_64-unknown-linux-gnu.tar.gz
-        nono_src=${1:-$nono_url}
-        nono_help="You can download nono-v$nono_version-x86_64-unknown-linux-gnu.tar.gz yourself and pass it after the Sandyard archive."
-        case $nono_src in
+    if [ ! -f "$new/$tool" ]; then
+        case $tool in
+        nono)
+            archive_name="nono-v$tool_version-x86_64-unknown-linux-gnu.tar.gz"
+            tool_url="https://github.com/nolabs-ai/nono/releases/download/v$tool_version/$archive_name"
+            after_arg="after the Sandyard archive"
+            ;;
+        pixi)
+            archive_name="pixi-x86_64-unknown-linux-musl.tar.gz"
+            tool_url="https://github.com/prefix-dev/pixi/releases/download/v$tool_version/$archive_name"
+            after_arg="after the Sandyard and nono archives"
+            ;;
+        *) die "Unknown pinned tool $tool." ;;
+        esac
+        tool_src=${src_override:-$tool_url}
+        tool_help="You can download $archive_name yourself and pass it $after_arg."
+        case $tool_src in
         *.tar.gz | *.tgz)
-            fetch "$nono_src" "$new/nono.tar.gz" "$nono_help"
-            nono_list=$(tar -tzf "$new/nono.tar.gz") ||
-                die "The nono archive could not be read. Nothing was changed."
-            nono_member=$(printf '%s\n' "$nono_list" | grep -Ex '(\./)?nono' || :)
-            case $nono_member in
-            nono | ./nono) ;;
-            *) die "The nono archive does not hold one nono entry. Nothing was changed." ;;
+            fetch "$tool_src" "$new/$tool.tar.gz" "$tool_help" "$max_bytes"
+            tool_list=$(tar -tzf "$new/$tool.tar.gz") ||
+                die "The $tool archive could not be read. Nothing was changed."
+            tool_member=$(printf '%s\n' "$tool_list" | grep -Ex "(\./)?$tool" || :)
+            case $tool_member in
+            "$tool" | "./$tool") ;;
+            *) die "The $tool archive does not hold one $tool entry. Nothing was changed." ;;
             esac
-            tar --no-wildcards -xzOf "$new/nono.tar.gz" -- "$nono_member" |
-                head -c 67108865 >"$new/nono"
-            rm -- "$new/nono.tar.gz"
-            [ "$(wc -c <"$new/nono")" -le 67108864 ] ||
-                die "nono is larger than 64 MiB. Nothing was changed."
+            tar --no-wildcards -xzOf "$new/$tool.tar.gz" -- "$tool_member" |
+                head -c "$((max_bytes + 1))" >"$new/$tool"
+            rm -- "$new/$tool.tar.gz"
+            [ "$(wc -c <"$new/$tool")" -le "$max_bytes" ] ||
+                die "$tool is larger than $max_mib MiB. Nothing was changed."
             ;;
         *)
-            fetch "$nono_src" "$new/nono" "$nono_help"
+            fetch "$tool_src" "$new/$tool" "$tool_help" "$max_bytes"
             ;;
         esac
     fi
-    nono_got=$(checksum "$new/nono") || nono_got=
-    [ "$nono_got" = "$nono_sum" ] ||
-        die "nono does not have the checksum $nono_sum. Nothing was changed."
-    chmod 755 "$new/nono"
+    tool_got=$(checksum "$new/$tool") || tool_got=
+    [ "$tool_got" = "$tool_sum" ] ||
+        die "$tool does not have the checksum $tool_sum. Nothing was changed."
+    chmod 755 "$new/$tool"
+    case $tool in
+    nono) nono_version=$tool_version ;;
+    pixi) pixi_version=$tool_version ;;
+    esac
 }
 
 add() {
@@ -203,13 +226,14 @@ add() {
     tar -xzf "$new/archive" -C "$new" --no-same-owner --no-same-permissions
     rm -- "$new/archive" "$new/archive.sha256"
     chmod 755 "$new" "$new/sandyard" "$new/sandyard-wall"
-    chmod 644 "$new/LICENSE" "$new/README.md" "$new/THIRD-PARTY-LICENSES.txt" "$new/nono-needed"
+    chmod 644 "$new/LICENSE" "$new/README.md" "$new/THIRD-PARTY-LICENSES.txt" "$new/nono-needed" "$new/pixi-needed"
     # The empty folder that becomes the root of every yard. Sandyard refuses one that differs.
     mkdir "$new/root"
     for name in dev etc home proc root run tmp usr var work; do mkdir "$new/root/$name"; done
     for name in bin lib lib64 sbin; do ln -s "usr/$name" "$new/root/$name"; done
-    # Download or keep the pinned nono program, checked by its SHA-256 checksum.
-    get_nono "$2"
+    # Download or keep the pinned nono and pixi programs, checked by their SHA-256 checksums.
+    get_pinned nono "$2" 67108864
+    get_pinned pixi "$3" 134217728
     no_yard_runs
 
     # The exchange is one rename. Before it the old version counts, after it the new one, and
@@ -225,6 +249,7 @@ add() {
 
     say "Sandyard is installed in $lib."
     say "nono $nono_version is checked and installed beside it."
+    say "pixi $pixi_version is checked and installed beside it."
     [ -z "$previous" ] || say "Your yards, settings and logs are as before."
     case ":$PATH:" in
     *":${link%/*}:"*) ;;
@@ -351,7 +376,7 @@ Without administrator rights, ask an administrator to install Sandyard for their
         ! ours "$old" || drop "$old"
     done
     rmdir -- "$lib" 2>/dev/null || :
-    say "Sandyard is removed, with a nono beside it. Your settings and logs stay."
+    say "Sandyard is removed, with nono and pixi beside it. Your settings and logs stay."
     [ ! -L "$link" ] || say "The link $link stays, because it does not lead into $lib."
     [ -z "$yards_left" ] || say "Your yards stay in $data/yards."
     if [ -d "$lib" ]; then
@@ -373,7 +398,7 @@ main() {
     target=$lib/current/sandyard
     data=${XDG_DATA_HOME:-$HOME/.local/share}/sandyard
     yes=
-    usage="Usage: sh install.sh [ARCHIVE [NONO] | --remove [--yes]]"
+    usage="Usage: sh install.sh [ARCHIVE [NONO [PIXI]] | --remove [--yes]]"
     case ${1-} in
     --remove)
         if [ "${2-}" = --yes ]; then
@@ -385,16 +410,22 @@ main() {
         ;;
     -*) die "$usage" ;;
     *)
-        [ $# -le 2 ] || die "$usage"
+        [ $# -le 3 ] || die "$usage"
         [ $# != 0 ] || set -- "$release"
         [ -n "$1" ] || die "The name of the archive is empty. $usage"
-        if [ $# = 2 ]; then
+        if [ $# -ge 2 ]; then
             case $2 in
             -*) die "$usage" ;;
             '') die "The name of the nono archive is empty. $usage" ;;
             esac
         fi
-        add "$1" "${2-}"
+        if [ $# = 3 ]; then
+            case $3 in
+            -*) die "$usage" ;;
+            '') die "The name of the pixi archive is empty. $usage" ;;
+            esac
+        fi
+        add "$1" "${2-}" "${3-}"
         ;;
     esac
 }

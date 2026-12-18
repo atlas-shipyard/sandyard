@@ -820,6 +820,7 @@ fn with_walls(case: &Case) -> bool {
     let root = &case.project.root;
     for (from, name) in [
         ("target/nono/nono", "nono"),
+        ("target/pixi/pixi", "pixi"),
         (env!("CARGO_BIN_EXE_sandyard"), "sandyard"),
         (env!("CARGO_BIN_EXE_sandyard-wall"), "sandyard-wall"),
     ] {

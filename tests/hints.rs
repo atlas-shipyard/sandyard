@@ -67,6 +67,35 @@ fn an_unlisted_name_gives_the_exact_command() {
     assert_eq!(blocked_hint(&nameless, &[]), None);
 }
 
+/// With pushing on, GitHub's SSH servers are closed through the key-route list. The hint says
+/// that it is Git over SSH, closed because of pushing, and that no `allow` opens it.
+#[test]
+fn closed_ssh_to_github_is_named_as_such() {
+    for (host, port) in [
+        ("github.com", 22),
+        ("ssh.github.com", 443),
+        ("ssh.github.com", 22),
+    ] {
+        let hint = hint(host, port, "key-route-only");
+        assert_eq!(hint.allow_command, "", "{host}:{port}");
+        assert!(
+            hint.reason
+                .starts_with("Git over SSH to GitHub is closed while pushing is on"),
+            "{hint:?}"
+        );
+        assert!(hint.reason.contains("Git route"), "{hint:?}");
+    }
+    // The control: another server of a key route keeps its own words, and GitHub over HTTPS is
+    // not named as SSH.
+    for (host, port) in [("api.example", 443), ("github.com", 443)] {
+        let hint = hint(host, port, "key-route-only");
+        assert_eq!(
+            hint.reason,
+            "This server is reached only through its key route, never directly."
+        );
+    }
+}
+
 #[test]
 fn a_name_that_is_no_server_name_gives_no_command() {
     let long = format!("{}.example", "a.".repeat(60));

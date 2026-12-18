@@ -1,5 +1,5 @@
-//! Built-in agent presets (`claude` and `codex`; `grok` and `omp` refuse until they are
-//! built) and sign-in presence checks.
+//! Built-in agent presets (`claude`, `codex`, `grok` and `omp`) and
+//! sign-in presence checks.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -9,11 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::folders::{anchor, child, error, owned, pinned, refuse};
+use crate::routes::{PresetKeyRoute, RoutePlan};
 use crate::rules::parse_rules_toml;
 use crate::tools::Owner;
 use crate::types::{
-    CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath, ProtectedRoot, Refusal,
-    RefusalKind, SandyardResult, escape_control_chars,
+    AllowedServer, CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath,
+    ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
+    escape_control_chars,
 };
 use crate::wall::{SYSTEM_BIN_DIRS, system_places};
 
@@ -43,7 +45,11 @@ pub(crate) fn setting(path: &ProtectedPath) -> Option<Setting> {
         return None;
     }
     let cleaned = claude::STATE.map(|name| (name, Setting::Cleaned(claude::without_switches)));
-    let mut all = codex::FILES.into_iter().chain(cleaned);
+    let mut all = codex::FILES
+        .into_iter()
+        .chain(grok::FILES)
+        .chain(omp::FILES.iter().copied())
+        .chain(cleaned);
     all.find_map(|(name, setting)| (path.relative_path == Path::new(name)).then_some(setting))
 }
 
@@ -52,7 +58,6 @@ pub fn get_preset(kind: PresetKind) -> SandyardResult<PresetSpec> {
     match kind {
         PresetKind::Claude => claude::preset(),
         PresetKind::Codex => codex::preset(),
-        // These refuse until they are built, so that no agent starts without its protections.
         PresetKind::Grok => grok::preset(),
         PresetKind::Omp => omp::preset(),
     }
@@ -69,11 +74,164 @@ pub fn accepted_for_the_owner(kind: PresetKind) -> Option<&'static str> {
     }
 }
 
+/// The model API server that `kind` uses when a key is bound to it.
+///
+/// When a stored key matches this server, a preset run sets up its key route automatically even
+/// if the server is not in `default_servers` (for example `api.openai.com:443` for Codex), while
+/// keeping direct `CONNECT` to that server closed (`F69`). For Grok this is `api.x.ai:443`.
+pub fn key_server(kind: PresetKind) -> Option<AllowedServer> {
+    let host = match kind {
+        PresetKind::Claude => claude::KEY_HOST,
+        PresetKind::Codex => codex::KEY_HOST,
+        PresetKind::Grok => grok::KEY_HOST,
+        PresetKind::Omp => "api.openai.com",
+    };
+    Some(AllowedServer {
+        host: host.to_owned(),
+        port: 443,
+    })
+}
+
+/// Extra agent-specific environment variables added alongside `SANDYARD_KEY_<NAME>` when a key
+/// route serves `kind`.
+pub fn key_route_env(
+    kind: PresetKind,
+    url: &str,
+    header: &str,
+    placeholder: &str,
+) -> SandyardResult<Vec<(String, String)>> {
+    match kind {
+        PresetKind::Claude => claude::key_route_env(url, header, placeholder),
+        // Codex reads `SANDYARD_KEY_<NAME>` directly via its provider's `env_key` /
+        // `env_http_headers`.
+        PresetKind::Codex => Ok(Vec::new()),
+        PresetKind::Grok => grok::key_route_env(url, header, placeholder),
+        PresetKind::Omp => Ok(Vec::new()),
+    }
+}
+
+/// Applies command-line flags or settings overrides needed by `kind` when a key route serves it.
+pub fn apply_key_route_command(
+    kind: PresetKind,
+    command: &mut Vec<String>,
+    key: &PresetKeyRoute,
+) -> SandyardResult<()> {
+    match kind {
+        PresetKind::Claude => claude::apply_key_route_args(command, &key.url),
+        PresetKind::Codex => {
+            codex::apply_key_route_args(command, &key.url, &key.env_var, &key.header)
+        }
+        // Grok reads the route from `GROK_XAI_API_BASE_URL` and `XAI_API_KEY` alone.
+        PresetKind::Grok | PresetKind::Omp => Ok(()),
+    }
+}
+
+/// Pins this run's ephemeral placeholder into command-line settings inside the supervisor so
+/// project-local settings files cannot unset the credential variable and fall back to a stored
+/// subscription sign-in. Never writes any real key or persists the placeholder on disk.
+pub fn pin_key_route_command(
+    kind: PresetKind,
+    command: &mut [String],
+    key: &PresetKeyRoute,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    match kind {
+        PresetKind::Claude => {
+            claude::pin_key_in_settings(command, &key.url, &key.header, placeholder)
+        }
+        PresetKind::Codex | PresetKind::Grok | PresetKind::Omp => Ok(()),
+    }
+}
+
+/// Prepares yard-local agent state for an active key route (for example, pre-approving Claude
+/// Code's ephemeral `ANTHROPIC_API_KEY` placeholder in the yard's own `.claude.json`).
+pub fn prepare_key_route_home(
+    kind: PresetKind,
+    home: &CheckedDir,
+    key: &PresetKeyRoute,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    match kind {
+        PresetKind::Claude if key.header.eq_ignore_ascii_case("x-api-key") => {
+            claude::approve_api_key_in_yard_home(home, placeholder)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Context passed to a preset's pre-start check hook (used for checks such as refusing when a
+/// stored subscription sign-in would silently win over an active key route).
+#[derive(Debug, Clone, Copy)]
+pub struct PresetStartCheck<'a> {
+    pub paths: &'a SandyardPaths,
+    pub preset: &'a PresetSpec,
+    pub yard_id: &'a YardId,
+    pub yard_home: &'a Path,
+    pub has_sign_in: bool,
+    pub routes: &'a RoutePlan,
+}
+
+/// Hook signature for preset-specific pre-start checks.
+pub type StartCheckHook = fn(&PresetStartCheck<'_>) -> SandyardResult<()>;
+
+/// Returns the pre-start check hook for `kind`.
+pub fn start_check_hook(kind: PresetKind) -> StartCheckHook {
+    match kind {
+        PresetKind::Claude => claude::check_start,
+        PresetKind::Codex => codex::check_start,
+        PresetKind::Grok => grok::check_start,
+        PresetKind::Omp => omp::check_start,
+    }
+}
+
+/// Runs the pre-start check hook for `check.preset.kind`.
+pub fn check_preset_start(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
+    start_check_hook(check.preset.kind)(check)?;
+    #[cfg(any(test, debug_assertions))]
+    test_start_check(check)?;
+    Ok(())
+}
+
+/// Debug-only test hook mirroring `test-routes` and `test-github`: if a `test-start-check` file
+/// exists beside `config.toml`, refuse the preset start with its text so tests can verify that
+/// both the launcher (`prepare`) and the supervisor (`Supervisor::plan`) actually call
+/// [`check_preset_start`]. Compiled out of release builds.
+#[cfg(any(test, debug_assertions))]
+fn test_start_check(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
+    let file = check.paths.config_file.with_file_name("test-start-check");
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not read test-start-check: {e}."),
+            ));
+        }
+    };
+    let reason = text.trim();
+    if reason.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        RefusalKind::InvalidRules,
+        format!(
+            "Test preset start check refused {}: {}.",
+            check.preset.display_name,
+            escape_control_chars(reason, false)
+        ),
+    ))
+}
+
 /// Checks whether the preset's sign-in file already exists inside `yard_home`.
 ///
 /// It asks only for the kind of the file and never opens it. The agent could have put a link
 /// there, which would say something about a file outside the yard, so a link is refused.
 pub fn has_sign_in(preset: &PresetSpec, yard_home: &Path) -> SandyardResult<bool> {
+    // OMP creates the same database with and without a sign-in. Never parse it here.
+    if preset.kind == PresetKind::Omp {
+        return Ok(false);
+    }
     let path = &preset.sign_in_rel_path;
     let stop = |reason: &str| {
         refuse(format!("{:?} {reason}", yard_home.join(path)))

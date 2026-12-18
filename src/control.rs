@@ -15,6 +15,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +58,9 @@ const DENY_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
 const ALLOW_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Passes over matching yards to catch any yard created concurrently while notifying runs.
 const MAX_SYNC_PASSES: usize = 4;
+/// Maximum concurrent `running_in_matched` (`systemctl`) lookups per batch so many stale lock
+/// files cannot exhaust the process file-descriptor limit.
+const MAX_RUNNING_LOOKUP_WORKERS: usize = 8;
 
 /// Framed request sent over `RUN.ctl` from a host Sandyard command to a running supervisor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +559,42 @@ fn running_in_matched(matched: &MatchedYard) -> SandyardResult<Option<RunId>> {
     Ok(None)
 }
 
+fn running_in_batch(batch: &[MatchedYard]) -> Vec<SandyardResult<Option<RunId>>> {
+    if batch.len() <= 1 {
+        return batch.iter().map(running_in_matched).collect();
+    }
+    let workers = batch.len().min(MAX_RUNNING_LOOKUP_WORKERS);
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<SandyardResult<Option<RunId>>>> =
+        (0..batch.len()).map(|_| None).collect();
+    let out = Mutex::new(&mut results);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(matched) = batch.get(idx) else {
+                            break;
+                        };
+                        let res = running_in_matched(matched);
+                        out.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    results
+        .into_iter()
+        .map(|entry| {
+            entry.unwrap_or_else(|| Err(internal("Could not check whether a yard is running.")))
+        })
+        .collect()
+}
+
 fn run_still_holds_yard(matched: Option<&MatchedYard>, run_id: &RunId) -> bool {
     let Some(matched) = matched else {
         return false;
@@ -647,7 +688,8 @@ impl DenyProgress {
         server: &AllowedServer,
     ) -> Vec<(Option<MatchedYard>, RunId)> {
         let mut targets = Vec::new();
-        for matched in batch {
+        let active_runs = running_in_batch(batch);
+        for (matched, active) in batch.iter().zip(active_runs) {
             self.seen_yards.insert(matched.yard_id.clone());
             if let Some(kind) = matched.preset
                 && let Ok(preset) = get_preset(kind)
@@ -673,7 +715,7 @@ impl DenyProgress {
                     .rule_errors
                     .push((matched.yard_id.clone(), err.clone())),
             }
-            match running_in_matched(matched) {
+            match active {
                 Ok(Some(run_id)) => {
                     if self.notified_runs.insert(run_id.clone()) {
                         targets.push((Some(matched.clone()), run_id));
@@ -739,7 +781,7 @@ impl DenyProgress {
         }
     }
 
-    fn finish(self, server: &AllowedServer) -> SandyardResult<()> {
+    fn finish(self, server: &AllowedServer) -> SandyardResult<bool> {
         self.warn_presets(server);
         let presets: Vec<&str> = self.preset_yards.keys().copied().collect();
         let changed_anything = self.rules_changed || !presets.is_empty();
@@ -751,7 +793,7 @@ impl DenyProgress {
                 self.total_cut,
                 &presets,
             );
-            return Ok(());
+            return Ok(true);
         }
         if !self.unconfirmed.is_empty() {
             let other = match (self.runs, self.total_cut) {
@@ -849,6 +891,67 @@ fn say_denied(
     let _ = io::stdout().write_all(line.as_bytes());
 }
 
+/// Writes one note line per route that still reaches `server` after `sandyard deny`: stored key
+/// bindings (by name only, never reading secrets) and the GitHub push route when pushing is on.
+/// Does not affect `deny`'s own success or failure.
+fn say_still_reachable_routes(
+    paths: &SandyardPaths,
+    server: &AllowedServer,
+    project_id: Option<&str>,
+    yard: Option<&YardId>,
+    global: bool,
+    out: &mut impl Write,
+) {
+    match crate::keys::list_key_bindings(paths) {
+        Ok(mut bindings) => {
+            bindings.sort_by(|a, b| a.name.cmp(&b.name));
+            for binding in bindings {
+                if binding.host.eq_ignore_ascii_case(&server.host) && binding.port == server.port {
+                    let name = escape_name(&binding.name);
+                    let _ = writeln!(
+                        out,
+                        "Note: stored key {name} is bound to {server}; yards keep reaching it through the key route until you run `sandyard key rm {name}`."
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            let _ = writeln!(
+                out,
+                "Note: the stored keys could not be checked, so a yard may still reach {server} with a key. See `sandyard key ls`."
+            );
+        }
+    }
+    if server.port == 443 && matches!(server.host.as_str(), "github.com" | "api.github.com") {
+        let pushing = if global {
+            crate::push::github::is_pushing_enabled_anywhere(paths)
+        } else {
+            project_id.is_some_and(|pid| {
+                crate::push::github::is_pushing_enabled_for_project(paths, pid, yard)
+            })
+        };
+        if pushing {
+            let line = if global {
+                format!(
+                    "Note: pushing is on for at least one project; those yards keep pushing through {} until you run `sandyard push off` in each of those projects.",
+                    server.host
+                )
+            } else if let Some(y) = yard {
+                format!(
+                    "Note: pushing is on for yard {y}; it keeps pushing through {} until you run `sandyard push off`.",
+                    server.host
+                )
+            } else {
+                format!(
+                    "Note: pushing is on for this project; yards keep pushing through {} until you run `sandyard push off`.",
+                    server.host
+                )
+            };
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
 /// Takes `target` (`NAME` or `NAME:PORT`) away from the rules, and from every running yard that
 /// the place names, `--live` or not.
 ///
@@ -888,7 +991,10 @@ pub fn run_deny_command(
             }
             progress.notify_parallel(paths, &targets, &server);
         }
-        return progress.finish(&server);
+        if progress.finish(&server)? {
+            say_still_reachable_routes(paths, &server, None, None, true, &mut io::stdout());
+        }
+        return Ok(());
     }
 
     let server = validate_server_target(target)?;
@@ -927,7 +1033,17 @@ pub fn run_deny_command(
         );
     }
 
-    progress.finish(&server)
+    if progress.finish(&server)? {
+        say_still_reachable_routes(
+            paths,
+            &server,
+            Some(&project.project_id),
+            yard,
+            false,
+            &mut io::stdout(),
+        );
+    }
+    Ok(())
 }
 
 /// What one running yard has done with an `allow`.
@@ -1414,17 +1530,35 @@ mod tests {
         assert!(!fillers.is_empty(), "expected listen queue to fill");
 
         let began = Instant::now();
-        let res = send_request_with_timeout(
-            &paths,
-            &run_id,
-            &ControlRequest::Deny {
-                server: AllowedServer {
-                    host: "shop.example".to_owned(),
-                    port: 443,
-                },
+        // Run the attempt on its own thread and wait with a deadline: without `SO_SNDTIMEO` on
+        // the connect, a full listen queue makes `connect()` block forever, and this test would
+        // hang the whole run instead of failing.
+        let paths_client = paths.clone();
+        let run_client = run_id.clone();
+        let request_client = ControlRequest::Deny {
+            server: AllowedServer {
+                host: "shop.example".to_owned(),
+                port: 443,
             },
-            Duration::from_millis(200),
-        );
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = send_request_with_timeout(
+                &paths_client,
+                &run_client,
+                &request_client,
+                Duration::from_millis(200),
+            );
+            let _ = sender.send(res);
+        });
+        let res = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the control connect was not refused in time ({e}): the attempt blocked past \
+                     the 10 s limit against the full listen queue"
+                )
+            });
         assert!(
             matches!(res, Err(SendFailure::TimedOut(_))),
             "expected TimedOut against full listen queue, got {res:?}"
@@ -1435,5 +1569,257 @@ mod tests {
             began.elapsed()
         );
         drop((fillers, srv));
+    }
+
+    fn write_test_key_binding(paths: &SandyardPaths, name: &str, host: &str, port: u16) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let data_dir = paths.yards_dir.parent().unwrap();
+        let keys_dir = data_dir.join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        fs::set_permissions(data_dir, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&keys_dir, Permissions::from_mode(0o700)).unwrap();
+        let binding = crate::types::KeyBinding {
+            name: name.to_owned(),
+            host: host.to_owned(),
+            port,
+            header: "x-api-key".to_owned(),
+            methods: vec!["POST".to_owned()],
+            paths: vec!["/v1/".to_owned()],
+        };
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(keys_dir.join(format!("{name}.json")))
+            .unwrap();
+        f.write_all(&serde_json::to_vec(&binding).unwrap()).unwrap();
+    }
+
+    fn write_test_push_project(paths: &SandyardPaths, project_id: &str, all_yards: bool) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let data_dir = paths.yards_dir.parent().unwrap();
+        let push_dir = data_dir.join("push");
+        let proj_dir = push_dir.join("projects");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::set_permissions(data_dir, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&push_dir, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&proj_dir, Permissions::from_mode(0o700)).unwrap();
+        let cfg = crate::push::github::ProjectPushConfig {
+            project_id: project_id.to_owned(),
+            repository: "Owner/Repo".to_owned(),
+            repository_id: 1,
+            installation_id: 2,
+            app_id: 3,
+            all_yards,
+            enabled_yards: Default::default(),
+            disabled_yards: Default::default(),
+        };
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(proj_dir.join(format!("{project_id}.json")))
+            .unwrap();
+        f.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deny_note_names_bound_key_without_reading_secrets() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        write_test_key_binding(&paths, "model-key", "api.example.com", 443);
+        // No `secrets/` directory exists at all; checking bindings must not touch it.
+        let server = AllowedServer {
+            host: "api.example.com".to_owned(),
+            port: 443,
+        };
+        let mut out = Vec::new();
+        say_still_reachable_routes(&paths, &server, None, None, false, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("model-key"), "{text:?}");
+        assert!(text.contains("sandyard key rm model-key"), "{text:?}");
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+    }
+
+    #[test]
+    fn deny_note_warns_when_pushing_is_on_for_github() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project_id = "ab".repeat(32);
+        write_test_push_project(&paths, &project_id, true);
+        let yard = YardId::new("yard-1").unwrap();
+        for host in ["github.com", "api.github.com"] {
+            let server = AllowedServer {
+                host: host.to_owned(),
+                port: 443,
+            };
+            let mut out = Vec::new();
+            say_still_reachable_routes(&paths, &server, Some(&project_id), None, false, &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("sandyard push off"), "{host}: {text:?}");
+            assert!(text.contains("this project"), "{host}: {text:?}");
+
+            let mut out_yard = Vec::new();
+            say_still_reachable_routes(
+                &paths,
+                &server,
+                Some(&project_id),
+                Some(&yard),
+                false,
+                &mut out_yard,
+            );
+            let text_yard = String::from_utf8(out_yard).unwrap();
+            assert!(text_yard.contains("yard yard-1"), "{host}: {text_yard:?}");
+            assert!(
+                text_yard.contains("sandyard push off"),
+                "{host}: {text_yard:?}"
+            );
+
+            let mut out_global = Vec::new();
+            say_still_reachable_routes(&paths, &server, None, None, true, &mut out_global);
+            let text_global = String::from_utf8(out_global).unwrap();
+            assert!(
+                text_global.contains("at least one project"),
+                "{host}: {text_global:?}"
+            );
+            assert!(
+                text_global.contains("sandyard push off"),
+                "{host}: {text_global:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_note_prints_nothing_when_no_route_reaches_server() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project_id = "cd".repeat(32);
+        write_test_key_binding(&paths, "other-key", "api.other.com", 443);
+        write_test_push_project(&paths, &project_id, false);
+        for (host, port) in [
+            ("registry.npmjs.org", 443),
+            ("api.other.com", 8443),
+            ("github.com", 443),
+            ("api.github.com", 443),
+        ] {
+            let server = AllowedServer {
+                host: host.to_owned(),
+                port,
+            };
+            let mut out = Vec::new();
+            say_still_reachable_routes(&paths, &server, Some(&project_id), None, false, &mut out);
+            assert!(
+                out.is_empty(),
+                "expected no note for {host}:{port}, got {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+
+    #[test]
+    fn deny_note_warns_when_keys_folder_is_unreadable_and_keeps_push_note() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let server = AllowedServer {
+            host: "api.example.com".to_owned(),
+            port: 443,
+        };
+        let github = AllowedServer {
+            host: "github.com".to_owned(),
+            port: 443,
+        };
+        let project_id = "ef".repeat(32);
+
+        // No keys folder at all is not an error and prints nothing.
+        let empty_dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let empty_paths = SandyardPaths::with_base(empty_dir.path());
+        let mut out = Vec::new();
+        say_still_reachable_routes(&empty_paths, &server, None, None, false, &mut out);
+        assert!(
+            out.is_empty(),
+            "expected no note, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let cases: &[(&str, &str, &[u8], u32)] = &[
+            ("damaged-json", "broken-marker.json", b"{not json", 0o600),
+            ("stray-file", "model.json~", b"{}", 0o600),
+            (
+                "wide-mode",
+                "wide-marker.json",
+                br#"{"name":"wide-marker","host":"api.other.com","port":443,"header":"x-api-key","methods":["GET"],"paths":["/v1/"]}"#,
+                0o644,
+            ),
+        ];
+        for &(label, file_name, contents, mode) in cases {
+            let dir =
+                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let paths = SandyardPaths::with_base(dir.path());
+            write_test_key_binding(&paths, "model-key", "api.example.com", 443);
+            write_test_push_project(&paths, &project_id, true);
+            let bad_path = paths
+                .yards_dir
+                .parent()
+                .unwrap()
+                .join("keys")
+                .join(file_name);
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(mode)
+                .open(&bad_path)
+                .unwrap();
+            f.write_all(contents).unwrap();
+            fs::set_permissions(&bad_path, Permissions::from_mode(mode)).unwrap();
+
+            let mut out = Vec::new();
+            say_still_reachable_routes(&paths, &server, None, None, false, &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(
+                text,
+                "Note: the stored keys could not be checked, so a yard may still reach api.example.com:443 with a key. See `sandyard key ls`.\n",
+                "{label}: {text:?}"
+            );
+            assert!(
+                !text.contains("broken-marker")
+                    && !text.contains("model.json~")
+                    && !text.contains("wide-marker")
+                    && !text.contains("not json"),
+                "{label}: leaked bad file detail: {text:?}"
+            );
+            assert!(
+                !paths.yards_dir.parent().unwrap().join("secrets").exists(),
+                "{label}: must not touch secrets/"
+            );
+
+            // The push note below still appears when denying github.com.
+            let mut gh_out = Vec::new();
+            say_still_reachable_routes(
+                &paths,
+                &github,
+                Some(&project_id),
+                None,
+                false,
+                &mut gh_out,
+            );
+            let gh_text = String::from_utf8(gh_out).unwrap();
+            let lines: Vec<&str> = gh_text.lines().collect();
+            assert_eq!(lines.len(), 2, "{label}: {gh_text:?}");
+            assert_eq!(
+                lines[0],
+                "Note: the stored keys could not be checked, so a yard may still reach github.com:443 with a key. See `sandyard key ls`.",
+                "{label}: {gh_text:?}"
+            );
+            assert!(
+                lines[1].contains("sandyard push off"),
+                "{label}: missing push note: {gh_text:?}"
+            );
+        }
     }
 }

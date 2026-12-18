@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page.title | escape }} · Sandyard</title>
-  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.1 is unreleased.">
+  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.2 is unreleased.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <link rel="icon" href="assets/fence.svg">
   <link rel="stylesheet" href="assets/site.css">
@@ -36,6 +36,12 @@
         <a href="install.html">Installation</a>
         <a href="commands.html">Commands</a>
         <a href="agents.html">Agent presets</a>
+        <a href="keys.html">API keys</a>
+        <a href="pushing.html">Pushing to GitHub</a>
+        <a href="looking-in.html">Looking in</a>
+        <a href="going-back.html">Going back</a>
+        <a href="tools.html">Tools with pixi</a>
+        <a href="orca.html">Using with Orca</a>
         <a href="problems.html">Common problems</a>
         <a href="refusals.html">Refusal codes</a>
         <a href="limits.html">Limits of a yard</a>
@@ -57,7 +63,7 @@
   </details>
   {% endif %}
   <main id="main">
-    <div class="label">Sandyard / v0.1 · Unreleased</div>
+    <div class="label">Sandyard / v0.2 · Unreleased</div>
     {{ content
       | replace: '"../SECURITY.md"', '"https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md"'
       | replace: '<table>', '<div class="table" tabindex="0" role="group" aria-label="Scrollable table"><table>'

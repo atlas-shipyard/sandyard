@@ -1,5 +1,5 @@
-#[path = "helpers/git.rs"]
-mod test_git;
+mod helpers;
+use helpers::git as test_git;
 
 use sandyard::{
     report::*,
@@ -383,6 +383,29 @@ fn merge_and_binary_contents_are_visible_and_escaped() {
 }
 
 #[test]
+fn quotes_in_the_patch_stay_as_they_are() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    // A typed `\x1b` and `\"`, a real ESC, and a real U+202E, each on one line.
+    put(
+        p,
+        "quotes",
+        b"say \"hi\"\na typed \\x1b and \\\"\na\x1bb\na\xe2\x80\xaeb\n",
+    );
+    commit(p, "With quotes");
+    let out = full(p, &read(p, &base));
+    // The quotes of the patch are the quotes of the commit.
+    assert!(out.contains("+say \"hi\"\n"), "{out}");
+    // A typed backslash is still doubled, so the escapes below cannot pass for the
+    // same letters typed in the file.
+    assert!(out.contains(r#"+a typed \\x1b and \\""#), "{out}");
+    // A real control or invisible character is still shown as an escape.
+    assert!(out.contains(r"+a\x1bb"), "{out}");
+    assert!(out.contains(r"+a\u{202e}b"), "{out}");
+    assert!(!out.contains(['\x1b', '\u{202e}']), "{out}");
+}
+
+#[test]
 fn five_thousand_risks_are_counted() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         eprintln!("Skipping 5,000 risks outside GitHub Actions");
@@ -632,7 +655,7 @@ fn every_name_in_the_table_is_listed() {
         ),
         (
             EditorTask,
-            ".dir-locals.el .nvim.lua .nvimrc .exrc .zed/tasks.json mise.local.toml .mise.local.toml mise.toml .config/mise/config.toml .config/direnv/direnvrc .devcontainer.json .devcontainer/a x.code-workspace .vscode/a",
+            ".dir-locals.el .nvim.lua .nvimrc .exrc .zed/tasks.json mise.local.toml .mise.local.toml mise.toml pixi.toml .config/mise/config.toml .config/direnv/direnvrc .devcontainer.json .devcontainer/a x.code-workspace .vscode/a",
         ),
         (
             BuildScript,
@@ -1179,8 +1202,11 @@ fn no_setting_changes_or_runs_anything() {
         "#!/bin/sh\necho ran >>'{}'\necho converted\n",
         marker.display()
     );
-    fs::write(&trap, script).unwrap();
-    fs::set_permissions(&trap, fs::Permissions::from_mode(0o700)).unwrap();
+    let src = trap.with_extension("src");
+    fs::write(&src, script).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    helpers::install(&src, &trap);
+    fs::remove_file(&src).unwrap();
     put(p, "file", "content\n");
     git(p, &["add", "file"]);
     git(p, &["commit", "-qm", "change"]);
@@ -1586,13 +1612,13 @@ fn diff_through_both_walls() {
     let layout = yards::finalize_staging_yard(&stage).unwrap();
     sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
     let binary = root.join("sandyard");
-    fs::copy(env!("CARGO_BIN_EXE_sandyard"), &binary).unwrap();
-    fs::copy(
-        env!("CARGO_BIN_EXE_sandyard-wall"),
-        root.join("sandyard-wall"),
-    )
-    .unwrap();
-    fs::copy("target/nono/nono", root.join("nono")).unwrap();
+    helpers::install(Path::new(env!("CARGO_BIN_EXE_sandyard")), &binary);
+    helpers::install(
+        Path::new(env!("CARGO_BIN_EXE_sandyard-wall")),
+        &root.join("sandyard-wall"),
+    );
+    helpers::install(Path::new("target/nono/nono"), &root.join("nono"));
+    helpers::install(Path::new("target/pixi/pixi"), &root.join("pixi"));
     for name in "dev etc home proc root run tmp usr var work".split_whitespace() {
         fs::create_dir_all(root.join("root").join(name)).unwrap();
     }

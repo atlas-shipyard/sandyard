@@ -1,3 +1,5 @@
+mod helpers;
+
 use sandyard::{
     check::check_supported_system,
     types::{ProbeKind, ProbeStatus, REFUSAL_EXIT_CODE},
@@ -212,12 +214,11 @@ fn whole_command() {
     let tmp = base.join("tmp");
     fs::create_dir(&tmp).unwrap();
     let binary = base.join("sandyard");
-    fs::copy(env!("CARGO_BIN_EXE_sandyard"), &binary).unwrap();
-    fs::copy(
-        env!("CARGO_BIN_EXE_sandyard-wall"),
-        base.join("sandyard-wall"),
-    )
-    .unwrap();
+    helpers::install(Path::new(env!("CARGO_BIN_EXE_sandyard")), &binary);
+    helpers::install(
+        Path::new(env!("CARGO_BIN_EXE_sandyard-wall")),
+        &base.join("sandyard-wall"),
+    );
     let root = base.join("root");
     for name in "dev etc home proc root run tmp usr var work".split_whitespace() {
         fs::create_dir_all(root.join(name)).unwrap();
@@ -239,12 +240,14 @@ fn whole_command() {
     symlink(Path::new(&session).join("bus"), runtime.join("bus")).unwrap();
     symlink(Path::new(&session).join("systemd"), runtime.join("systemd")).unwrap();
     let nono = Path::new("target/nono").canonicalize().unwrap();
+    let pixi = Path::new("target/pixi").canonicalize().unwrap();
+    helpers::install(&pixi.join("pixi"), &base.join("pixi"));
     // On Ubuntu the helper is installed, and then Sandyard's folder is that one.
     let lib = Path::new("/usr/lib/sandyard");
     let installed = lib.join("sandyard-wall").exists();
     let beside = if installed { lib } else { base }.join("nono");
     if !beside.exists() {
-        fs::copy(nono.join("nono"), &beside).unwrap();
+        helpers::install(&nono.join("nono"), &beside);
     }
     let command = || {
         let mut cmd = Command::new(&binary);
@@ -287,9 +290,37 @@ fn whole_command() {
             check(&mut cmd, &tmp, &[(Nono, place)]);
             let mut bytes = fs::read(nono.join("nono")).unwrap();
             bytes[0] ^= 1;
-            fs::write(&beside, bytes).unwrap();
-            fs::set_permissions(&beside, fs::Permissions::from_mode(0o700)).unwrap();
+            let src = beside.with_extension("src");
+            fs::write(&src, bytes).unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+            helpers::install(&src, &beside);
+            fs::remove_file(&src).unwrap();
             check(&mut cmd, &tmp, &[(Nono, "its checksum is")]);
+            fs::remove_file(&beside).unwrap();
+
+            // Same for pixi: PATH is ignored, missing or tampered pixi fails the check.
+            helpers::install(&nono.join("nono"), &beside);
+            let pixi_beside = base.join("pixi");
+            fs::remove_file(&pixi_beside).unwrap();
+            let mut pixi_cmd = command();
+            pixi_cmd.env("PATH", format!("{}:/usr/bin", pixi.display()));
+            check(
+                &mut pixi_cmd,
+                &tmp,
+                &[(
+                    Pixi,
+                    "pixi is not installed. It must be one of these files: ",
+                )],
+            );
+            let mut bytes = fs::read(pixi.join("pixi")).unwrap();
+            bytes[0] ^= 1;
+            let src = pixi_beside.with_extension("src");
+            fs::write(&src, bytes).unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+            helpers::install(&src, &pixi_beside);
+            fs::remove_file(&src).unwrap();
+            check(&mut pixi_cmd, &tmp, &[(Pixi, "its checksum is")]);
+            helpers::install(&pixi.join("pixi"), &pixi_beside);
             fs::remove_file(&beside).unwrap();
         }
         "helper" => {
@@ -310,8 +341,9 @@ fn whole_command() {
                 ],
             );
             // Hold the check at the second handoff until the parent's socket closes.
+            let src = helper.with_extension("src");
             fs::write(
-                &helper,
+                &src,
                 r#"#!/usr/bin/python3
 import os, sys
 if '/run/profile.json' in sys.argv:
@@ -323,7 +355,9 @@ sys.exit('planted wall refusal')
 "#,
             )
             .unwrap();
-            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+            helpers::install(&src, &helper);
+            fs::remove_file(&src).unwrap();
             let mut child = command().spawn().unwrap();
             let stale = runtime.join(format!("sandyard/probe-{}", child.id()));
             let until = Instant::now() + Duration::from_secs(5);
@@ -337,11 +371,15 @@ sys.exit('planted wall refusal')
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(base.join("closed").exists());
+            let src = helper.with_extension("src");
             fs::write(
-                &helper,
+                &src,
                 "#!/bin/sh\necho 'planted wall refusal' >&2\nexit 125\n",
             )
             .unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+            helpers::install(&src, &helper);
+            fs::remove_file(&src).unwrap();
             check(
                 &mut command(),
                 &tmp,
@@ -365,7 +403,11 @@ sys.exit('planted wall refusal')
                 }
             });
             // A good end without the handover of the port is no yard.
-            fs::write(&helper, "#!/bin/sh\necho hello >&2\n").unwrap();
+            let src = helper.with_extension("src");
+            fs::write(&src, "#!/bin/sh\necho hello >&2\n").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+            helpers::install(&src, &helper);
+            fs::remove_file(&src).unwrap();
             let hello = "ended before it handed over its port. hello";
             check(&mut command(), &tmp, &[(Bubblewrap, hello), (Nono, hello)]);
             // A reader that has gone away.

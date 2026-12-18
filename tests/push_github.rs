@@ -32,8 +32,8 @@ use sandyard::cli::run_with_args;
 use sandyard::push::github::{
     GitHubEndpoint, PermissionAccess, PushTarget, TOKEN_RENEWAL_AGE, TokenMintRequest,
     check_project_workflows, check_rule_against, load_app_credentials, mint_installation_token,
-    parse_rsa_key_pair, push_target_for_yard, run_push_off, run_push_on_with, sign_app_jwt,
-    store_app_credentials,
+    parse_rsa_key_pair, push_target_for_yard, run_push_off, run_push_on_with,
+    run_push_on_with_stdout, sign_app_jwt, store_app_credentials,
 };
 use sandyard::secrets::{
     SecretBytes, SecretScope, StorageMode, list_scoped, list_secrets, read_scoped, read_secret,
@@ -2440,9 +2440,10 @@ fn push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_sta
     assert!(check_project_workflows(&repo_dir).unwrap().is_empty());
     *bypass_mode.lock().unwrap() = "never";
 
+    let mut clean_stdout = Vec::new();
     let mut clean_stderr = Vec::new();
     let mut empty_in = Cursor::new(Vec::<u8>::new());
-    run_push_on_with(
+    run_push_on_with_stdout(
         &paths,
         Some("777"),
         Some(&key_path),
@@ -2451,9 +2452,16 @@ fn push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_sta
         &endpoint,
         false,
         &mut empty_in,
+        &mut clean_stdout,
         &mut clean_stderr,
     )
     .expect("push on must succeed when ruleset restricts updates and bypass is `never`");
+    let clean_out = String::from_utf8(clean_stdout).unwrap();
+    assert_eq!(
+        clean_out.trim(),
+        "Pushing on: atlas-shipyard/throwaway. A running yard started without pushing, or for another repository or App, needs a new start.",
+        "{clean_out:?}"
+    );
     let clean_text = String::from_utf8(clean_stderr).unwrap();
     assert!(
         !clean_text.contains("sandyard: warning:"),
@@ -2520,9 +2528,10 @@ fn push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_sta
     assert_eq!(id_mints.load(Ordering::SeqCst), id_before + 1);
 
     // Interactive `push on` pressing Enter twice reuses stored App ID (777) and stored private key.
+    let mut reuse_stdout = Vec::new();
     let mut reuse_stderr = Vec::new();
     let mut reuse_in = Cursor::new(b"\n\n".to_vec());
-    run_push_on_with(
+    run_push_on_with_stdout(
         &paths,
         None,
         None,
@@ -2531,9 +2540,16 @@ fn push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_sta
         &endpoint,
         true,
         &mut reuse_in,
+        &mut reuse_stdout,
         &mut reuse_stderr,
     )
     .expect("interactive push on reusing stored App ID and key must succeed");
+    let reuse_out = String::from_utf8(reuse_stdout).unwrap();
+    assert_eq!(
+        reuse_out.trim(),
+        "Pushing on: atlas-shipyard/throwaway, yard yard-1. A running yard started without pushing, or for another repository or App, needs a new start.",
+        "{reuse_out:?}"
+    );
 
     // Disable pushing for `yard-1` only via the CLI (`sandyard push off --project ... --yard yard-1`).
     let (mut out, mut err) = (Vec::new(), Vec::new());

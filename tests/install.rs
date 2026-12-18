@@ -4,8 +4,8 @@
 //! run only with `SANDYARD_DISPOSABLE_INSTALL=1`, on a machine that may be thrown away. They say
 //! SKIPPED otherwise. `ci.yml` sets it.
 
-#[path = "helpers/git.rs"]
-mod test_git;
+mod helpers;
+use helpers::git as test_git;
 
 use std::{
     collections::BTreeSet,
@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use sandyard::conda::{PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION};
 use sandyard::nono::{NONO_BINARY_SHA256, NONO_REQUIRED_VERSION};
 use sandyard::wall::open_root_dir;
 use tempfile::TempDir;
@@ -124,10 +125,24 @@ impl Home {
         let _ = self.fake_nono();
         sha256(&self.base().join("fake-nono-bin"))
     }
+    fn fake_pixi(&self) -> PathBuf {
+        let archive = self.base().join("fake-pixi.tar.gz");
+        if !archive.exists() {
+            let bin = self.base().join("fake-pixi-bin");
+            executable(&bin, "#!/bin/sh\necho pixi >>\"$HOME/started\"\n");
+            pack_pixi_archive(&archive, &bin, "pixi");
+        }
+        archive
+    }
+    fn fake_pixi_sha256(&self) -> String {
+        let _ = self.fake_pixi();
+        sha256(&self.base().join("fake-pixi-bin"))
+    }
     fn install(&self, from: impl AsRef<std::ffi::OsStr>) -> Output {
         self.installer()
             .arg(from)
             .arg(self.fake_nono())
+            .arg(self.fake_pixi())
             .output()
             .unwrap()
     }
@@ -147,7 +162,7 @@ impl Home {
             .to_owned();
         assert_eq!(read("sandyard-wall"), fake("sandyard-wall", &version));
         assert_eq!(read("sandyard"), fake("sandyard", &version));
-        for name in ["sandyard", "sandyard-wall", "nono"] {
+        for name in ["sandyard", "sandyard-wall", "nono", "pixi"] {
             let meta = current.join(name).symlink_metadata().unwrap();
             assert!(meta.is_file(), "{name} must be an ordinary file");
             assert_eq!(meta.permissions().mode() & 0o7777, 0o755, "{name}");
@@ -157,12 +172,16 @@ impl Home {
             "README.md",
             "THIRD-PARTY-LICENSES.txt",
             "nono-needed",
+            "pixi-needed",
         ] {
             assert!(current.join(name).is_file(), "{name}");
         }
         let needed = read("nono-needed");
         let expected_nono_sha = needed.split_whitespace().nth(1).unwrap();
         assert_eq!(sha256(&current.join("nono")), expected_nono_sha);
+        let pixi_needed = read("pixi-needed");
+        let expected_pixi_sha = pixi_needed.split_whitespace().nth(1).unwrap();
+        assert_eq!(sha256(&current.join("pixi")), expected_pixi_sha);
         open_root_dir(&current.join("root")).unwrap();
         Some(version)
     }
@@ -244,10 +263,10 @@ fn pack(out: &Path, programs: &Path) -> PathBuf {
     out.join(ARCHIVE)
 }
 
-fn pack_nono_archive(archive: &Path, nono_bin: &Path, member: &str) {
+fn pack_tool_archive(archive: &Path, tool_bin: &Path, tool_name: &str, member: &str) {
     let stage = tempfile::tempdir_in(archive.parent().unwrap()).unwrap();
-    let target = stage.path().join("nono");
-    fs::copy(nono_bin, &target).unwrap();
+    let target = stage.path().join(tool_name);
+    fs::copy(tool_bin, &target).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
     ok(Command::new("/usr/bin/tar")
         .current_dir(stage.path())
@@ -256,6 +275,14 @@ fn pack_nono_archive(archive: &Path, nono_bin: &Path, member: &str) {
         .arg(member)
         .output()
         .unwrap());
+}
+
+fn pack_nono_archive(archive: &Path, nono_bin: &Path, member: &str) {
+    pack_tool_archive(archive, nono_bin, "nono", member);
+}
+
+fn pack_pixi_archive(archive: &Path, pixi_bin: &Path, member: &str) {
+    pack_tool_archive(archive, pixi_bin, "pixi", member);
 }
 
 fn real_nono_binary() -> PathBuf {
@@ -269,7 +296,18 @@ fn real_nono_binary() -> PathBuf {
     path
 }
 
-fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
+fn real_pixi_binary() -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let path = target.join("pixi/pixi");
+    assert!(
+        path.is_file(),
+        "put pixi {PIXI_REQUIRED_VERSION} at {path:?}, see the CI file"
+    );
+    assert_eq!(sha256(&path), PIXI_BINARY_SHA256);
+    path
+}
+
+fn rewrite_needed(archive: &Path, needed_file: &str, version: &str, sum: &str) {
     let stage = tempfile::tempdir_in(archive.parent().unwrap()).unwrap();
     ok(Command::new("/usr/bin/tar")
         .arg("-xzf")
@@ -278,11 +316,7 @@ fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
         .arg(stage.path())
         .output()
         .unwrap());
-    fs::write(
-        stage.path().join("nono-needed"),
-        format!("{nono_version} {nono_sum}\n"),
-    )
-    .unwrap();
+    fs::write(stage.path().join(needed_file), format!("{version} {sum}\n")).unwrap();
     ok(Command::new("/usr/bin/tar")
         .current_dir(stage.path())
         .arg("-czf")
@@ -292,6 +326,7 @@ fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
             "README.md",
             "THIRD-PARTY-LICENSES.txt",
             "nono-needed",
+            "pixi-needed",
             "sandyard",
             "sandyard-wall",
         ])
@@ -304,11 +339,20 @@ fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
     .unwrap();
 }
 
-/// The archive of a version with fake programs and a matching stand-in nono checksum.
+fn rewrite_nono_needed(archive: &Path, nono_version: &str, nono_sum: &str) {
+    rewrite_needed(archive, "nono-needed", nono_version, nono_sum);
+}
+
+fn rewrite_pixi_needed(archive: &Path, pixi_version: &str, pixi_sum: &str) {
+    rewrite_needed(archive, "pixi-needed", pixi_version, pixi_sum);
+}
+
+/// The archive of a version with fake programs and matching stand-in nono and pixi checksums.
 fn release(home: &Home, version: &str) -> PathBuf {
     let out = home.base().join(format!("release-{version}"));
     let archive = pack(&out, &programs(&home.base(), version));
     rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, &home.fake_nono_sha256());
+    rewrite_pixi_needed(&archive, PIXI_REQUIRED_VERSION, &home.fake_pixi_sha256());
     archive
 }
 
@@ -371,6 +415,7 @@ fn the_same_commit_gives_the_same_archive() {
             "README.md",
             "THIRD-PARTY-LICENSES.txt",
             "nono-needed",
+            "pixi-needed",
             "sandyard",
             "sandyard-wall"
         ]
@@ -378,7 +423,7 @@ fn the_same_commit_gives_the_same_archive() {
     for line in lines {
         assert_eq!((line[1], line[3], line[4]), ("0/0", "2023-11-14", "22:13"));
     }
-    // One source for the version and the checksum of nono.
+    // One source for the version and the checksum of nono and pixi.
     let needed = ok(Command::new("/usr/bin/tar")
         .arg("-xzOf")
         .arg(&second)
@@ -388,6 +433,16 @@ fn the_same_commit_gives_the_same_archive() {
     assert_eq!(
         needed,
         format!("{NONO_REQUIRED_VERSION} {NONO_BINARY_SHA256}\n")
+    );
+    let pixi_needed = ok(Command::new("/usr/bin/tar")
+        .arg("-xzOf")
+        .arg(&second)
+        .arg("pixi-needed")
+        .output()
+        .unwrap());
+    assert_eq!(
+        pixi_needed,
+        format!("{PIXI_REQUIRED_VERSION} {PIXI_BINARY_SHA256}\n")
     );
     // The checksum file names the archive and not a folder of this computer.
     let sum = fs::read_to_string(checksum_file(&second)).unwrap();
@@ -408,6 +463,7 @@ fn installs_for_one_user_with_the_real_programs() {
     }
     let archive = pack(&home.base().join("out"), &built);
     let real_nono = real_nono_binary();
+    let real_pixi = real_pixi_binary();
     // Build a nono release archive that also carries an extra file, as upstream releases may.
     let nono_stage = home.base().join("nono-upstream");
     fs::create_dir(&nono_stage).unwrap();
@@ -425,7 +481,23 @@ fn installs_for_one_user_with_the_real_programs() {
     let nono_path = format!(
         "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
     );
-    let mirror = Mirror::new(&home, vec![entry(nono_path, &nono_bytes)]);
+    let pixi_stage = home.base().join("pixi-upstream");
+    fs::create_dir(&pixi_stage).unwrap();
+    fs::copy(&real_pixi, pixi_stage.join("pixi")).unwrap();
+    let pixi_archive = home.base().join("pixi-upstream.tar.gz");
+    ok(Command::new("/usr/bin/tar")
+        .current_dir(&pixi_stage)
+        .arg("-czf")
+        .arg(&pixi_archive)
+        .args(["pixi"])
+        .output()
+        .unwrap());
+    let pixi_bytes = fs::read(&pixi_archive).unwrap();
+    let pixi_path = format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz");
+    let mirror = Mirror::new(
+        &home,
+        vec![entry(nono_path, &nono_bytes), entry(pixi_path, &pixi_bytes)],
+    );
 
     for name in [".profile", ".bashrc", ".zshrc"] {
         fs::write(home.home().join(name), "the owner's\n").unwrap();
@@ -437,21 +509,26 @@ fn installs_for_one_user_with_the_real_programs() {
         .output()
         .unwrap());
 
-    // Verify the exact official nono download URL was requested over HTTPS.
+    // Verify the exact official nono and pixi download URLs were requested over HTTPS.
     let asked = mirror.asked();
-    assert_eq!(asked.lines().count(), 1, "{asked}");
+    assert_eq!(asked.lines().count(), 2, "{asked}");
     let expected_url = format!(
         "https://github.com/nolabs-ai/nono/releases/download/v{NONO_REQUIRED_VERSION}/\
          nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
     );
+    let expected_pixi_url = format!(
+        "https://github.com/prefix-dev/pixi/releases/download/v{PIXI_REQUIRED_VERSION}/\
+         pixi-x86_64-unknown-linux-musl.tar.gz"
+    );
     assert!(asked.contains(&expected_url), "{asked}");
+    assert!(asked.contains(&expected_pixi_url), "{asked}");
     assert!(
         asked.contains("--proto =https --proto-redir =https"),
         "{asked}"
     );
     mirror.clear_asked();
 
-    // The program is found through both links, with the helper and checked nono beside it.
+    // The program is found through both links, with the helper, nono and pixi beside it.
     let version = ok(home.command(home.link()).arg("--version").output().unwrap());
     assert!(version.starts_with("sandyard "), "{version}");
     let installed = fs::canonicalize(home.link()).unwrap();
@@ -466,13 +543,19 @@ fn installs_for_one_user_with_the_real_programs() {
         fs::read(&real_nono).unwrap()
     );
     assert_eq!(
-        fs::metadata(folder.join("nono"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o755
+        fs::read(folder.join("pixi")).unwrap(),
+        fs::read(&real_pixi).unwrap()
     );
+    for tool in ["nono", "pixi"] {
+        assert_eq!(
+            fs::metadata(folder.join(tool))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755
+        );
+    }
     assert!(!folder.join("README-UPSTREAM.txt").exists());
     open_root_dir(&folder.join("root")).unwrap();
 
@@ -484,6 +567,12 @@ fn installs_for_one_user_with_the_real_programs() {
     assert!(
         said.contains(&format!(
             "nono {NONO_REQUIRED_VERSION} is checked and installed beside it."
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "pixi {PIXI_REQUIRED_VERSION} is checked and installed beside it."
         )),
         "{said}"
     );
@@ -597,6 +686,7 @@ fn a_foreign_archive_is_refused() {
         "README.md",
         "THIRD-PARTY-LICENSES.txt",
         "nono-needed",
+        "pixi-needed",
         "sandyard",
         "sandyard-wall",
     ];
@@ -711,6 +801,7 @@ fn your_nono_stays_only_while_it_is_the_right_one() {
 
     let bytes_one = fs::read(&nono_one_tar).unwrap();
     let bytes_two = fs::read(&nono_two_tar).unwrap();
+    let pixi_bytes = fs::read(home.fake_pixi()).unwrap();
     let mirror = Mirror::new(
         &home,
         vec![
@@ -721,6 +812,10 @@ fn your_nono_stays_only_while_it_is_the_right_one() {
             entry(
                 "/v9.9.10/nono-v9.9.10-x86_64-unknown-linux-gnu.tar.gz",
                 &bytes_two,
+            ),
+            entry(
+                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                &pixi_bytes,
             ),
         ],
     );
@@ -739,16 +834,16 @@ fn your_nono_stays_only_while_it_is_the_right_one() {
         said.contains("nono 9.9.9 is checked and installed beside it."),
         "{said}"
     );
-    assert_eq!(mirror.asked().lines().count(), 1);
+    assert_eq!(mirror.asked().lines().count(), 2);
 
-    // Reinstalling a release that needs the same nono keeps it without fetching again.
+    // Reinstalling a release that needs the same nono and pixi keeps both without fetching again.
     let said = ok(run_install(&archive_one));
     assert_eq!(fs::read(&beside).unwrap(), fs::read(&nono_one).unwrap());
     assert!(
         said.contains("nono 9.9.9 is checked and installed beside it."),
         "{said}"
     );
-    assert_eq!(mirror.asked().lines().count(), 1);
+    assert_eq!(mirror.asked().lines().count(), 2);
 
     // An explicit NONO argument is checked rather than silently skipped in favour of current/nono.
     refused(
@@ -768,7 +863,7 @@ fn your_nono_stays_only_while_it_is_the_right_one() {
         said.contains("nono 9.9.10 is checked and installed beside it."),
         "{said}"
     );
-    assert_eq!(mirror.asked().lines().count(), 2);
+    assert_eq!(mirror.asked().lines().count(), 3);
 }
 
 struct Server {
@@ -867,7 +962,7 @@ impl Mirror {
         fs::create_dir_all(&bin).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let mode_file = folder.join("mode");
-        fs::write(&mode_file, "direct - -\n").unwrap();
+        fs::write(&mode_file, "direct - - -\n").unwrap();
         fs::set_permissions(&mode_file, fs::Permissions::from_mode(0o644)).unwrap();
         let asked_file = folder.join("asked");
         fs::write(&asked_file, "").unwrap();
@@ -876,13 +971,14 @@ impl Mirror {
         let curl = format!(
             r#"#!/bin/sh
 [ -z "${{CURL_PID_FILE-}}" ] || echo "$$" >"$CURL_PID_FILE"
-read -r kind rel_prefix nono_prefix <"{mode}" || :
+read -r kind rel_prefix nono_prefix pixi_prefix <"{mode}" || :
 if [ "$kind" = forbid ]; then
     echo "unexpected curl: $*" >>"$HOME/unexpected-fetch"
     exit 99
 fi
 [ "${{rel_prefix:--}}" != - ] || rel_prefix=
 [ "${{nono_prefix:--}}" != - ] || nono_prefix=
+[ "${{pixi_prefix:--}}" != - ] || pixi_prefix=$nono_prefix
 echo "$*" >>"{asked}"
 for arg; do
     shift
@@ -894,10 +990,14 @@ for arg; do
         arg="{url}$rel_prefix/${{arg#https://github.com/atlas-shipyard/sandyard/releases/latest/download/}}" ;;
     https://github.com/nolabs-ai/nono/releases/download/*)
         arg="{url}$nono_prefix/${{arg#https://github.com/nolabs-ai/nono/releases/download/}}" ;;
+    https://github.com/prefix-dev/pixi/releases/download/*)
+        arg="{url}$pixi_prefix/${{arg#https://github.com/prefix-dev/pixi/releases/download/}}" ;;
     https://release.test/*)
         arg="{url}/${{arg#https://release.test/}}" ;;
     https://nono.test/*)
         arg="{url}/${{arg#https://nono.test/}}" ;;
+    https://pixi.test/*)
+        arg="{url}/${{arg#https://pixi.test/}}" ;;
     https://*) exit 7 ;;
     esac
     set -- "$@" "$arg"
@@ -936,6 +1036,8 @@ exec /usr/bin/curl --noproxy '*' "$@"
         fs::write(&self.asked_file, "").unwrap();
     }
     fn route(&self, rel_prefix: &str, nono_prefix: &str) {
+        let existing = fs::read_to_string(&self.mode_file).unwrap_or_default();
+        let pixi = existing.split_whitespace().nth(3).unwrap_or("-");
         let rel = if rel_prefix.is_empty() {
             "-"
         } else {
@@ -946,11 +1048,31 @@ exec /usr/bin/curl --noproxy '*' "$@"
         } else {
             nono_prefix
         };
-        fs::write(&self.mode_file, format!("route {rel} {nono}\n")).unwrap();
+        fs::write(&self.mode_file, format!("route {rel} {nono} {pixi}\n")).unwrap();
+        fs::set_permissions(&self.mode_file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fn route_pixi(&self, pixi_prefix: &str) {
+        let existing = fs::read_to_string(&self.mode_file).unwrap_or_default();
+        let mut parts = existing.split_whitespace();
+        let _kind = parts.next();
+        let rel = parts.next().unwrap_or("-");
+        let nono = parts.next().unwrap_or("-");
+        let pixi = if pixi_prefix.is_empty() {
+            "-"
+        } else {
+            pixi_prefix
+        };
+        fs::write(&self.mode_file, format!("route {rel} {nono} {pixi}\n")).unwrap();
         fs::set_permissions(&self.mode_file, fs::Permissions::from_mode(0o644)).unwrap();
     }
     fn forbid(&self) {
-        fs::write(&self.mode_file, "forbid - -\n").unwrap();
+        let existing = fs::read_to_string(&self.mode_file).unwrap_or_default();
+        let mut parts = existing.split_whitespace();
+        let _kind = parts.next();
+        let rel = parts.next().unwrap_or("-");
+        let nono = parts.next().unwrap_or("-");
+        let pixi = parts.next().unwrap_or("-");
+        fs::write(&self.mode_file, format!("forbid {rel} {nono} {pixi}\n")).unwrap();
         fs::set_permissions(&self.mode_file, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
@@ -1050,7 +1172,7 @@ fn oversized_downloads_and_orphaned_curl_do_not_bypass_or_block() {
     let make_stored_gz = r#"
 import gzip, shutil, subprocess, sys
 stage, out = sys.argv[1], sys.argv[2]
-names = ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt", "nono-needed", "sandyard", "sandyard-wall"]
+names = ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt", "nono-needed", "pixi-needed", "sandyard", "sandyard-wall"]
 proc = subprocess.Popen(["/usr/bin/tar", "-C", stage, "-cf", "-", *names], stdout=subprocess.PIPE)
 with gzip.open(out, "wb", compresslevel=0) as gz:
     shutil.copyfileobj(proc.stdout, gz, length=1024 * 1024)
@@ -1330,7 +1452,7 @@ fn after_a_kill_or_a_failed_command_the_old_or_the_new_version_is_whole() {
                 .arg(script("install.sh"))
                 .arg(&new);
             if !update {
-                command.arg(releases.fake_nono());
+                command.arg(releases.fake_nono()).arg(releases.fake_pixi());
             }
             let output = command
                 .envs([("PATH", path.as_str()), ("HOW", how)])
@@ -1855,7 +1977,7 @@ fn without_yards_removing_asks_nothing() {
         .unwrap());
     assert_eq!(
         said,
-        "Sandyard is removed, with a nono beside it. Your settings and logs stay.\n"
+        "Sandyard is removed, with nono and pixi beside it. Your settings and logs stay.\n"
     );
     assert!(!home.started() && !home.lib().exists());
     assert!(home.link().symlink_metadata().is_err());
@@ -2040,6 +2162,7 @@ fn nobody_else_can_write_into_the_installation() {
         ("README.md", 0o777),
         ("THIRD-PARTY-LICENSES.txt", 0o666),
         ("nono-needed", 0o666),
+        ("pixi-needed", 0o666),
         ("sandyard", 0o4711),
         ("sandyard-wall", 0o700),
     ];
@@ -2061,6 +2184,7 @@ fn nobody_else_can_write_into_the_installation() {
         .arg(script("install.sh"))
         .arg(&archive)
         .arg(home.fake_nono())
+        .arg(home.fake_pixi())
         .output()
         .unwrap());
 
@@ -2072,7 +2196,8 @@ fn nobody_else_can_write_into_the_installation() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
-        let is_program = info.is_file() && matches!(name, "sandyard" | "sandyard-wall" | "nono");
+        let is_program =
+            info.is_file() && matches!(name, "sandyard" | "sandyard-wall" | "nono" | "pixi");
         programs += usize::from(is_program);
         let wanted = if info.is_dir() || is_program {
             0o755
@@ -2084,7 +2209,7 @@ fn nobody_else_can_write_into_the_installation() {
             todo.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
         }
     }
-    assert_eq!(programs, 3);
+    assert_eq!(programs, 4);
 }
 
 #[test]
@@ -2591,6 +2716,11 @@ fn a_tampered_nono_download_is_refused_and_changes_nothing() {
     let new_archive_bytes = fs::read(&new_archive).unwrap();
     let new_archive_sum = fs::read(checksum_file(&new_archive)).unwrap();
 
+    let real_pixi = real_pixi_binary();
+    let valid_pixi_tar = scratch.base().join("valid-pixi.tar.gz");
+    pack_pixi_archive(&valid_pixi_tar, &real_pixi, "pixi");
+    let valid_pixi_tar_bytes = fs::read(&valid_pixi_tar).unwrap();
+
     let mirror = Mirror::new(
         &scratch,
         vec![
@@ -2601,6 +2731,10 @@ fn a_tampered_nono_download_is_refused_and_changes_nothing() {
                     "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
                 ),
                 &valid_tar_bytes,
+            ),
+            entry(
+                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                &valid_pixi_tar_bytes,
             ),
             entry("/alt.tar.gz", &alt_tar_bytes),
             entry("/flipped-tar.tar.gz", &flipped_tar),
@@ -2819,6 +2953,172 @@ fn a_tampered_nono_download_is_refused_and_changes_nothing() {
     assert!(!existing.started());
 }
 
+/// F98 for `pixi`: one changed byte in the archive, truncated download, symlink, missing entry,
+/// malformed `pixi-needed`, or non-HTTPS address refuses and leaves everything untouched.
+#[test]
+fn tampered_or_malformed_pixi_download_is_refused_without_changing_anything() {
+    let _guard = without_setup();
+    let scratch = Home::new();
+    let real_nono = real_nono_binary();
+    let real_pixi = real_pixi_binary();
+    let real_pixi_bytes = fs::read(&real_pixi).unwrap();
+
+    let valid_nono_tar = scratch.base().join("valid-nono.tar.gz");
+    pack_nono_archive(&valid_nono_tar, &real_nono, "nono");
+    let valid_pixi_tar = scratch.base().join("valid-pixi.tar.gz");
+    pack_pixi_archive(&valid_pixi_tar, &real_pixi, "pixi");
+    let valid_tar_bytes = fs::read(&valid_pixi_tar).unwrap();
+
+    let mut flipped_tar = valid_tar_bytes.clone();
+    let tar_mid = flipped_tar.len() / 2;
+    flipped_tar[tar_mid] ^= 1;
+    let half_tar = valid_tar_bytes[..valid_tar_bytes.len() / 2].to_vec();
+
+    let mut flipped_bin = real_pixi_bytes.clone();
+    let bin_mid = flipped_bin.len() / 2;
+    flipped_bin[bin_mid] ^= 1;
+    let flipped_bin_path = scratch.base().join("flipped-pixi-bin");
+    fs::write(&flipped_bin_path, &flipped_bin).unwrap();
+    let flipped_bin_tar_path = scratch.base().join("flipped-pixi-bin.tar.gz");
+    pack_pixi_archive(&flipped_bin_tar_path, &flipped_bin_path, "pixi");
+    let flipped_bin_tar = fs::read(&flipped_bin_tar_path).unwrap();
+
+    let victim = scratch.base().join("victim");
+    fs::write(&victim, "untouched").unwrap();
+    let custom_tar = |label: &str, setup: &dyn Fn(&Path), args: &[&str]| -> Vec<u8> {
+        let stage = scratch.base().join(format!("mal-pixi-{label}"));
+        fs::create_dir(&stage).unwrap();
+        setup(&stage);
+        let out = scratch.base().join(format!("mal-pixi-{label}.tar.gz"));
+        ok(Command::new("/usr/bin/tar")
+            .current_dir(&stage)
+            .args(["-P", "-czf"])
+            .arg(&out)
+            .args(args)
+            .output()
+            .unwrap());
+        fs::read(&out).unwrap()
+    };
+    let symlink_tar = custom_tar(
+        "symlink",
+        &|stage| symlink(&victim, stage.join("pixi")).unwrap(),
+        &["pixi"],
+    );
+    let missing_tar = custom_tar(
+        "missing",
+        &|stage| fs::write(stage.join("not-pixi"), b"other").unwrap(),
+        &["not-pixi"],
+    );
+
+    let new_archive = pack(
+        &scratch.base().join("real-new"),
+        &programs(&scratch.base(), "new"),
+    );
+
+    let mirror = Mirror::new(
+        &scratch,
+        vec![
+            entry("/flipped-tar.tar.gz", &flipped_tar),
+            (
+                "/cut-tar.tar.gz".to_owned(),
+                half_tar.clone(),
+                valid_tar_bytes.len(),
+            ),
+            entry("/flipped-bin.tar.gz", &flipped_bin_tar),
+            entry("/symlink.tar.gz", &symlink_tar),
+            entry("/missing.tar.gz", &missing_tar),
+        ],
+    );
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "https://pixi.test/flipped-tar.tar.gz",
+            "The pixi archive could not",
+        ),
+        ("https://pixi.test/cut-tar.tar.gz", "The download failed."),
+        (
+            "https://pixi.test/flipped-bin.tar.gz",
+            "pixi does not have the checksum",
+        ),
+        (
+            "https://pixi.test/symlink.tar.gz",
+            "pixi does not have the checksum",
+        ),
+        (
+            "https://pixi.test/missing.tar.gz",
+            "does not hold one pixi entry",
+        ),
+        ("http://pixi.test/alt.tar.gz", "Only an https address"),
+        ("", "The name of the pixi archive is empty."),
+        ("-x", "Usage: "),
+    ];
+
+    let fresh = Home::new();
+    for &(pixi_arg, expected_reason) in cases {
+        let output = fresh
+            .installer()
+            .arg(&new_archive)
+            .arg(&valid_nono_tar)
+            .arg(pixi_arg)
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap();
+        refused(output, expected_reason);
+        assert!(fresh.version().is_none(), "{pixi_arg}");
+        assert!(!fresh.link().exists(), "{pixi_arg}");
+        if fresh.lib().exists() {
+            assert_eq!(fresh.folders(), 0, "{pixi_arg}");
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    // Malformed pixi-needed contents inside a forged Sandyard archive are refused.
+    for bad_needed in [
+        "0.87.0/../../evil 51d801ebdaec6e04d8f3c50bc1d011b3781124314d9847ad46ce84034d9f4723",
+        "0.87.0 short",
+        "0.87.0 51d801ebdaec6e04d8f3c50bc1d011b3781124314d9847ad46ce84034d9f4723 extra",
+    ] {
+        let bad_arc = scratch.base().join("bad-pixi-needed.tar.gz");
+        fs::copy(&new_archive, &bad_arc).unwrap();
+        let parts: Vec<&str> = bad_needed.splitn(2, ' ').collect();
+        rewrite_pixi_needed(&bad_arc, parts[0], parts[1]);
+        refused(
+            fresh
+                .installer()
+                .arg(&bad_arc)
+                .arg(&valid_nono_tar)
+                .arg(&valid_pixi_tar)
+                .output()
+                .unwrap(),
+            "invalid pixi-needed",
+        );
+        assert!(fresh.version().is_none());
+    }
+
+    // Update of an existing installation: tampered pixi keeps "old" untouched.
+    let existing = Home::new();
+    ok(existing.install(release(&existing, "old")));
+    let old_pixi_sha = existing.fake_pixi_sha256();
+    for &(pixi_arg, expected_reason) in cases {
+        let output = existing
+            .installer()
+            .arg(&new_archive)
+            .arg(&valid_nono_tar)
+            .arg(pixi_arg)
+            .env("PATH", mirror.path())
+            .output()
+            .unwrap();
+        refused(output, expected_reason);
+        assert_eq!(existing.version().as_deref(), Some("old"), "{pixi_arg}");
+        assert_eq!(
+            sha256(&existing.lib().join("current/pixi")),
+            old_pixi_sha,
+            "{pixi_arg}"
+        );
+        assert_eq!(existing.folders(), 1, "{pixi_arg}");
+    }
+}
+
 fn ok_bytes(output: Output) -> Vec<u8> {
     assert!(output.status.success(), "{output:?}");
     output.stdout
@@ -2873,10 +3173,12 @@ fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
     .unwrap();
     let archive = pack(&home.base().join("out"), &built);
     let real_nono = real_nono_binary();
+    let real_pixi = real_pixi_binary();
     ok(home
         .installer()
         .arg(&archive)
         .arg(&real_nono)
+        .arg(&real_pixi)
         .output()
         .unwrap());
 
@@ -2960,6 +3262,55 @@ fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
         !home.home().join("fetched").exists(),
         "Sandyard itself attempted a download"
     );
+
+    // Same F23 check for pixi: restore nono, then flip one byte in pixi and remove pixi.
+    fs::copy(&real_nono, &installed_nono).unwrap();
+    fs::set_permissions(&installed_nono, fs::Permissions::from_mode(0o755)).unwrap();
+    let installed_pixi = home.lib().join("current/pixi");
+    let mut damaged_pixi = fs::read(&installed_pixi).unwrap();
+    let pixi_mid = damaged_pixi.len() / 2;
+    damaged_pixi[pixi_mid] ^= 1;
+    fs::write(&installed_pixi, &damaged_pixi).unwrap();
+
+    let check_bad_pixi = run_sandyard(&["check"]);
+    assert!(!check_bad_pixi.status.success(), "{check_bad_pixi:?}");
+    let bad_pixi_text = format!(
+        "{}{}",
+        text(&check_bad_pixi.stdout),
+        text(&check_bad_pixi.stderr)
+    );
+    assert!(bad_pixi_text.contains("pixi: failed"), "{bad_pixi_text}");
+    assert!(bad_pixi_text.contains("its checksum is"), "{bad_pixi_text}");
+    refused(
+        run_sandyard(&["run", "--", "/usr/bin/touch", marker.to_str().unwrap()]),
+        "missing-protection",
+    );
+    assert!(!marker.exists());
+
+    fs::remove_file(&installed_pixi).unwrap();
+    let check_missing_pixi = run_sandyard(&["check"]);
+    assert!(
+        !check_missing_pixi.status.success(),
+        "{check_missing_pixi:?}"
+    );
+    let missing_pixi_text = format!(
+        "{}{}",
+        text(&check_missing_pixi.stdout),
+        text(&check_missing_pixi.stderr)
+    );
+    assert!(
+        missing_pixi_text.contains("pixi is not installed"),
+        "{missing_pixi_text}"
+    );
+    refused(
+        run_sandyard(&["run", "--", "/usr/bin/touch", marker.to_str().unwrap()]),
+        "missing-protection",
+    );
+    assert!(!marker.exists());
+    assert!(
+        !home.home().join("fetched").exists(),
+        "Sandyard itself attempted a download"
+    );
 }
 
 // ------------------------------------------------------------------ on a throwaway machine only
@@ -3033,6 +3384,7 @@ fn a_full_disk_leaves_the_old_version() {
         program.write_all(&filling).unwrap();
         let archive = pack(&home.base().join(label), &programs);
         rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, &home.fake_nono_sha256());
+        rewrite_pixi_needed(&archive, PIXI_REQUIRED_VERSION, &home.fake_pixi_sha256());
         let output = home.install(&archive);
         assert!(!output.status.success(), "{label}: {output:?}");
         let said = text(&output.stderr);
@@ -3266,8 +3618,11 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     let real_nono = real_nono_binary();
     let nono_tar = built.base().join("nono.tar.gz");
     pack_nono_archive(&nono_tar, &real_nono, "nono");
+    let real_pixi = real_pixi_binary();
+    let pixi_tar = built.base().join("pixi.tar.gz");
+    pack_pixi_archive(&pixi_tar, &real_pixi, "pixi");
 
-    // Prepare tampered copies (1 byte flipped in archive, and 1 byte flipped in nono).
+    // Prepare tampered copies (1 byte flipped in archive, in nono, and in pixi).
     let mut bad_archive_bytes = fs::read(&archive_v1).unwrap();
     let arc_mid = bad_archive_bytes.len() / 2;
     bad_archive_bytes[arc_mid] ^= 1;
@@ -3280,6 +3635,14 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     let bad_nono_tar = built.base().join("bad-nono.tar.gz");
     pack_nono_archive(&bad_nono_tar, &bad_nono_bin, "nono");
 
+    let mut bad_pixi_bin_bytes = fs::read(&real_pixi).unwrap();
+    let pixi_mid = bad_pixi_bin_bytes.len() / 2;
+    bad_pixi_bin_bytes[pixi_mid] ^= 1;
+    let bad_pixi_bin = built.base().join("bad-pixi-bin");
+    fs::write(&bad_pixi_bin, &bad_pixi_bin_bytes).unwrap();
+    let bad_pixi_tar = built.base().join("bad-pixi.tar.gz");
+    pack_pixi_archive(&bad_pixi_tar, &bad_pixi_bin, "pixi");
+
     let installer_bytes = fs::read(script("install.sh")).unwrap();
     let v1_bytes = fs::read(&archive_v1).unwrap();
     let v1_sum = fs::read(checksum_file(&archive_v1)).unwrap();
@@ -3287,6 +3650,8 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     let v2_sum = fs::read(checksum_file(&archive_v2)).unwrap();
     let nono_tar_bytes = fs::read(&nono_tar).unwrap();
     let bad_nono_tar_bytes = fs::read(&bad_nono_tar).unwrap();
+    let pixi_tar_bytes = fs::read(&pixi_tar).unwrap();
+    let bad_pixi_tar_bytes = fs::read(&bad_pixi_tar).unwrap();
 
     let mirror = Mirror::in_folder(
         &user.share,
@@ -3310,9 +3675,20 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
                 ),
                 &bad_nono_tar_bytes,
             ),
+            entry(
+                format!(
+                    "/pixi-good/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"
+                ),
+                &pixi_tar_bytes,
+            ),
+            entry(
+                format!("/pixi-bad/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                &bad_pixi_tar_bytes,
+            ),
         ],
     );
     mirror.route("/v1", "/nono-good");
+    mirror.route_pixi("/pixi-good");
 
     // Clean machine checks: no Rust on PATH, required system packages present.
     assert!(!user.run("command -v cargo").status.success());
@@ -3320,7 +3696,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     ok(user.run("command -v bwrap && command -v git && command -v curl"));
 
     let shared_installer = user.share.join("install.sh");
-    fs::copy(script("install.sh"), &shared_installer).unwrap();
+    helpers::install(&script("install.sh"), &shared_installer);
     fs::set_permissions(&shared_installer, fs::Permissions::from_mode(0o755)).unwrap();
     refused(
         sudo(&["/bin/sh", shared_installer.to_str().unwrap(), "--remove"]),
@@ -3333,7 +3709,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     let install = "sh ~/install.sh";
     let remove = "sh ~/install.sh --remove";
 
-    // F98 on clean home: one changed byte in the archive, and separately in nono, changes nothing.
+    // F98 on clean home: one changed byte in the archive, in nono, and in pixi changes nothing.
     mirror.route("/bad-arc", "/nono-good");
     refused(user.run(one_command), "does not have the checksum");
     ok(user.run("test ! -e ~/.local/bin/sandyard -a ! -e ~/.local/lib/sandyard/current"));
@@ -3342,8 +3718,13 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     refused(user.run(install), "nono does not have the checksum");
     ok(user.run("test ! -e ~/.local/bin/sandyard -a ! -e ~/.local/lib/sandyard/current"));
 
-    // F97: one documented command installs both Sandyard and nono 0.83.0 without Rust.
     mirror.route("/v1", "/nono-good");
+    mirror.route_pixi("/pixi-bad");
+    refused(user.run(install), "pixi does not have the checksum");
+    ok(user.run("test ! -e ~/.local/bin/sandyard -a ! -e ~/.local/lib/sandyard/current"));
+
+    // F97: one documented command installs Sandyard, nono 0.83.0 and pixi 0.87.0 without Rust.
+    mirror.route_pixi("/pixi-good");
     let said = ok(user.run(one_command));
     assert!(
         said.contains(&format!(
@@ -3351,9 +3732,17 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
         )),
         "{said}"
     );
+    assert!(
+        said.contains(&format!(
+            "pixi {PIXI_REQUIRED_VERSION} is checked and installed beside it."
+        )),
+        "{said}"
+    );
     assert!(!said.contains("needs nono"), "{said}");
     assert!(said.contains("'sandyard setup'"), "{said}");
-    ok(user.run("test -x ~/.local/lib/sandyard/current/nono"));
+    ok(user.run(
+        "test -x ~/.local/lib/sandyard/current/nono -a -x ~/.local/lib/sandyard/current/pixi",
+    ));
 
     assert!(!user.run("sandyard check").status.success());
     user.may_administer(true);
@@ -3406,6 +3795,32 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     ]));
     ok(user.run("sandyard check"));
 
+    // F23 for pixi: one changed byte in installed pixi stops both check and start.
+    ok(user.run("cp ~/.local/lib/sandyard/current/pixi ~/.pixi-test-backup"));
+    let shared_bad_pixi = user.share.join("tampered-user-pixi");
+    fs::write(&shared_bad_pixi, &bad_pixi_bin_bytes).unwrap();
+    fs::set_permissions(&shared_bad_pixi, fs::Permissions::from_mode(0o755)).unwrap();
+    ok(user.run(&format!(
+        "install -m755 {} ~/.local/lib/sandyard/current/pixi",
+        shared_bad_pixi.display()
+    )));
+    let bad_pixi_check = user.run("sandyard check");
+    assert!(!bad_pixi_check.status.success(), "{bad_pixi_check:?}");
+    let bad_pixi_out = format!(
+        "{}{}",
+        text(&bad_pixi_check.stdout),
+        text(&bad_pixi_check.stderr)
+    );
+    assert!(bad_pixi_out.contains("pixi: failed"), "{bad_pixi_out}");
+    assert!(bad_pixi_out.contains("its checksum is"), "{bad_pixi_out}");
+    refused(
+        user.run("cd ~/shop && sandyard run --memory 256M -- /usr/bin/touch ~/shop/should-not-run"),
+        "is not pixi 0.87.0: its checksum is",
+    );
+    ok(user.run("test ! -e ~/shop/should-not-run -a ! -e ~/unexpected-fetch"));
+    ok(user.run("mv -f ~/.pixi-test-backup ~/.local/lib/sandyard/current/pixi"));
+    ok(user.run("sandyard check"));
+
     // Custom config.toml settings, plus a running yard with a sign-in and an unlanded commit.
     let custom_config =
         "allowed_servers = [\"docs.example:443\"]\n\n[limits]\nmemory = \"512MB\"\n";
@@ -3431,6 +3846,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
         pgrep.status.success()
     });
     mirror.route("/v2", "/nono-good");
+    mirror.route_pixi("/pixi-good");
     let everything = "test -x ~/.local/bin/sandyard -a -x /usr/lib/sandyard/sandyard-wall \
                       -a -f /etc/apparmor.d/sandyard";
     for line in [remove, install] {
@@ -3615,6 +4031,9 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
     let real_nono = real_nono_binary();
     let nono_tar = home.base().join("nono.tar.gz");
     pack_nono_archive(&nono_tar, &real_nono, "nono");
+    let real_pixi = real_pixi_binary();
+    let pixi_tar = home.base().join("pixi.tar.gz");
+    pack_pixi_archive(&pixi_tar, &real_pixi, "pixi");
 
     let installer_bytes = fs::read(script("install.sh")).unwrap();
     let v1_bytes = fs::read(&archive_v1).unwrap();
@@ -3622,6 +4041,7 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
     let v2_bytes = fs::read(&archive_v2).unwrap();
     let v2_sum = fs::read(checksum_file(&archive_v2)).unwrap();
     let nono_tar_bytes = fs::read(&nono_tar).unwrap();
+    let pixi_tar_bytes = fs::read(&pixi_tar).unwrap();
 
     let mirror = Mirror::new(
         &home,
@@ -3636,6 +4056,10 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
                     "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
                 ),
                 &nono_tar_bytes,
+            ),
+            entry(
+                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                &pixi_tar_bytes,
             ),
         ],
     );

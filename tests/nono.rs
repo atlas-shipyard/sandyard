@@ -4,6 +4,8 @@
 //! them start it in [`Yard`], a small copy of the outer wall. Everything that nono writes stays in
 //! that wall or in a folder of the test.
 
+mod helpers;
+
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -156,11 +158,14 @@ fn only_the_unchanged_program_that_nobody_else_can_write_is_accepted() {
 fn the_open_file_stays_the_checked_one_when_the_path_is_exchanged() {
     let dir = folder();
     let path = dir.path().join("nono");
-    fs::copy(program(), &path).unwrap();
+    helpers::install(&program(), &path);
     let checked = verify_nono_binary(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    fs::write(&path, "#!/bin/sh\necho another program\n").unwrap();
-    set_mode(&path, 0o755);
+    let src = path.with_extension("src");
+    fs::write(&src, "#!/bin/sh\necho another program\n").unwrap();
+    set_mode(&src, 0o755);
+    helpers::install(&src, &path);
+    fs::remove_file(&src).unwrap();
     let version = |program: &Path| {
         let output = Command::new(program).arg("--version").output().unwrap();
         String::from_utf8(output.stdout).unwrap()
@@ -188,7 +193,7 @@ fn the_profile_is_exactly_this() {
             "meta": { "name": "sandyard", "version": "1" },
             "filesystem": {
                 "allow": ["/home/yard", "/work", "/tmp", "/dev/shm"],
-                "read": ["/usr", "/run/sandyard", "/home/owner/tools"],
+                "read": ["/usr", "/run/sandyard", "/run/pixi", "/home/owner/tools"],
                 "deny": ["/run/nono-home", "/run/nono-state"],
             },
             "environment": { "allow_vars": ["PATH"] },

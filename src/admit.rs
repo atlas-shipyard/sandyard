@@ -460,7 +460,7 @@ pub fn run_admit_command(
 mod tests {
     use super::*;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     // Only the dedicated child of this test has this variable. No fault injection is
     // compiled into the launcher. Ignore SIGXFSZ there so a short disk write returns EFBIG.
@@ -474,12 +474,15 @@ mod tests {
             panic!("{err}");
         }
         if fault == format!("write-{point}") {
+            let out = Command::new("/usr/bin/prlimit")
+                .args(["--pid", &pid, "--fsize=0"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
             assert!(
-                Command::new("/usr/bin/prlimit")
-                    .args(["--pid", &pid, "--fsize=0"])
-                    .status()
-                    .unwrap()
-                    .success()
+                out.status.success(),
+                "prlimit failed: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }
@@ -526,7 +529,8 @@ mod tests {
         let state = anchor(&root).unwrap();
         let run = |fault: &str, bytes: &[u8]| {
             fs::write(root.join("input"), bytes).unwrap();
-            let status = Command::new("/usr/bin/env")
+            let _guard = crate::yards::FORK_GUARD.read().unwrap();
+            let output = Command::new("/usr/bin/env")
                 .env_clear()
                 .arg("--ignore-signal=XFSZ")
                 .arg(std::env::current_exe().unwrap())
@@ -534,12 +538,25 @@ mod tests {
                 .current_dir(&root)
                 .env("HOME", &root)
                 .env("ADMIT_TEST_FAULT", fault)
-                .status()
+                .stdin(Stdio::null())
+                .output()
                 .unwrap();
+            drop(_guard);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             if fault.starts_with("write-") {
-                assert!(status.success());
+                assert!(
+                    output.status.success(),
+                    "{fault}: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status
+                );
             } else {
-                assert_eq!(status.signal(), Some(libc::SIGKILL));
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGKILL),
+                    "{fault}: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status
+                );
             }
         };
         let retry = |bytes: &[u8]| {

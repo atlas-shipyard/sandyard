@@ -8,21 +8,27 @@
 //! owner. The supervisor carries the bytes in a thread of its own ([`Pump`]), so a launcher that
 //! hangs never holds up the supervisor itself.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::folders::{ensure_private_dir, pinned};
+use serde::{Deserialize, Serialize};
+
+use crate::attach::{DetachDetector, DetachKeys, ReplayBuffer};
+use crate::folders::{ensure_private_dir, optional_anchor, pinned, private};
 use crate::types::{
-    CheckedDir, EndReason, NonoAuditStatus, Refusal, RefusalKind, RunEnd, RunMode, RunOutcome,
-    SandyardResult, SupervisorMessage,
+    CheckedDir, EndReason, NonoAuditStatus, PublishSpec, Refusal, RefusalKind, RunEnd, RunMode,
+    RunOutcome, SandyardResult, SupervisorMessage,
 };
 use crate::yards::YardLock;
 
@@ -54,6 +60,54 @@ const INTRODUCTION: Duration = Duration::from_secs(5);
 /// not possible: until then the run holds its lock and its part of the shared memory, and systemd
 /// gives a stopped run 15 seconds in all.
 pub(crate) const LAST_OUTPUT: Duration = Duration::from_secs(10);
+/// For the end message of an `exec` whose outputs something else still holds.
+const LAST_WORD: Duration = Duration::from_secs(2);
+/// Maximum time a post-handoff connection on `RUN.sock` may take to send its request frame.
+const POST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time a departing terminal socket is kept open while flushing the remainder of a
+/// half-sent frame plus `Detached` or `TakenOver`.
+const CLOSING_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent unfinished post-handoff connections held on `RUN.sock`.
+const MAX_PENDING_POST_CLIENTS: usize = 16;
+/// Maximum unacknowledged input bytes a paced launcher keeps in flight to the supervisor
+/// (`< CHUNK`, so `Pump::to_command` never hits `CHUNK` and `Pump` always polls for `Kind::Detach`).
+const INPUT_WINDOW: usize = 32 * 1024;
+/// Minimum drained input bytes before `Pump` sends an incremental `Kind::InputCredit` frame while
+/// more input still waits in `to_command`. Fast readers still coalesce each `feed()` write into a
+/// single frame.
+const INPUT_CREDIT_STEP: usize = 1024;
+/// How long a detachable TTY launcher waits with zero input credit and no fresh `InputCredit`
+/// frame before resuming `stdin` reads so the detach keys remain reachable. Bytes read while
+/// stalled are kept in [`MAX_STALL_BUFFER`] and delivered in order once credit returns.
+const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum unread input bytes kept locally in a detachable TTY launcher during a stall so pauses
+/// and slow readers never lose pasted input while `stdin` stays polled for the detach keys.
+const MAX_STALL_BUFFER: usize = 4 * 1024 * 1024;
+
+fn stall_buffer_full_notice(secs: u64, bytes: usize) -> String {
+    let unit = if bytes == 1 { "byte" } else { "bytes" };
+    format!(
+        "\r\nsandyard: more than 4 MiB of input is waiting because the program has not read it for {secs} s; {bytes} {unit} were dropped.\r\n"
+    )
+}
+
+fn dropped_on_detach_notice(bytes: usize) -> String {
+    let unit = if bytes == 1 { "byte" } else { "bytes" };
+    format!(
+        "\r\nsandyard: {bytes} {unit} of unread input were dropped because the program had not read it.\r\n"
+    )
+}
+
+fn resumed_reading_notice(reading: bool, credit: usize, dropped: &mut usize) -> Option<String> {
+    if !reading || credit == 0 || *dropped == 0 {
+        return None;
+    }
+    let bytes = std::mem::take(dropped);
+    let unit = if bytes == 1 { "byte" } else { "bytes" };
+    Some(format!(
+        "\r\nsandyard: the program resumed reading ({bytes} {unit} of unread input were dropped).\r\n"
+    ))
+}
 
 fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
     move |e| broken(format!("Could not {what}: {e}."))
@@ -82,9 +136,28 @@ enum Kind {
     Message,
     /// From the launcher: somebody has taken a part of the output since the last time.
     Took,
+    /// From a post-handoff caller on `RUN.sock`: a [`RunSocketRequest`] or attach request as JSON.
+    Request,
+    /// From the supervisor on an `OpenPort` connection: `127.0.0.1:port` is open, raw bytes follow.
+    PortOpened,
+    /// From the launcher: the owner pressed the detach key; leave the run alive.
+    Detach,
+    /// From the supervisor: detach is recorded and the launcher may exit cleanly.
+    Detached,
+    /// From the supervisor to the previous terminal: another `attach` took over this session.
+    TakenOver,
+    /// From the supervisor to an attaching terminal: raw replay stdout bytes (filtered by viewer).
+    ReplayOutput,
+    /// From the supervisor to an attaching terminal: raw replay stderr bytes (filtered by viewer).
+    ReplayErrorOutput,
+    /// From the supervisor to an attaching terminal: end of the replay snapshot; live output follows.
+    ReplayEnd,
+    /// From the supervisor to a detachable TTY launcher: number of additional input bytes (`u32`,
+    /// big-endian) the supervisor has room to accept without stalling `Kind::Detach`.
+    InputCredit,
 }
 
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 18] = [
     Kind::Lock,
     Kind::Taken,
     Kind::Input,
@@ -94,6 +167,15 @@ const KINDS: [Kind; 9] = [
     Kind::ErrorOutput,
     Kind::Message,
     Kind::Took,
+    Kind::Request,
+    Kind::PortOpened,
+    Kind::Detach,
+    Kind::Detached,
+    Kind::TakenOver,
+    Kind::ReplayOutput,
+    Kind::ReplayErrorOutput,
+    Kind::ReplayEnd,
+    Kind::InputCredit,
 ];
 const HEADER: usize = 5;
 
@@ -111,15 +193,156 @@ fn header(head: [u8; HEADER]) -> SandyardResult<(Kind, usize)> {
     let Some(&kind) = KINDS.get(kind as usize) else {
         return Err(broken("The connection carried an unknown message."));
     };
+    if kind == Kind::Request && length == 0 {
+        return Err(broken("The connection carried an empty request."));
+    }
     let limit = match kind {
         Kind::Message => LONGEST_MESSAGE,
-        Kind::Input | Kind::Output | Kind::ErrorOutput => CHUNK,
+        Kind::Input
+        | Kind::Output
+        | Kind::ErrorOutput
+        | Kind::Request
+        | Kind::ReplayOutput
+        | Kind::ReplayErrorOutput => CHUNK,
         Kind::Lock | Kind::Taken | Kind::InputEnd | Kind::Size | Kind::Took => SIZE_BYTES,
+        Kind::InputCredit => 4,
+        Kind::PortOpened | Kind::Detach | Kind::Detached | Kind::TakenOver | Kind::ReplayEnd => 0,
     };
     if length > limit {
         return Err(broken("The connection carried a message that is too long."));
     }
     Ok((kind, length))
+}
+
+/// Post-handoff request accepted on `RUN.sock` once the initial lock handoff has completed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunSocketRequest {
+    /// Run `command` directly in the yard as a child of the starter in its own session.
+    OpenExec {
+        command: Vec<String>,
+        has_tty: bool,
+        #[serde(default)]
+        size: Vec<u8>,
+        #[serde(default)]
+        shell: bool,
+    },
+    /// Connect to `127.0.0.1:port` on the yard's loopback interface.
+    OpenPort { port: u16 },
+    /// Listen on `127.0.0.1` on the host and forward accepted connections to `spec.yard_port` on
+    /// the yard's loopback interface.
+    Publish { spec: PublishSpec },
+    /// Close a published `127.0.0.1` listener of this run and cut its open channels.
+    Unpublish { spec: PublishSpec },
+}
+
+/// Wire-level post-handoff request accepted on `RUN.sock`. `OpenExec`, `OpenPort`, `Publish`,
+/// and `Unpublish` are forwarded to the supervisor as [`RunSocketRequest`]; `Attach` is handled
+/// directly by [`Pump`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum PostClientRequest {
+    OpenExec {
+        command: Vec<String>,
+        has_tty: bool,
+        #[serde(default)]
+        size: Vec<u8>,
+        #[serde(default)]
+        shell: bool,
+    },
+    OpenPort {
+        port: u16,
+    },
+    Publish {
+        spec: PublishSpec,
+    },
+    Unpublish {
+        spec: PublishSpec,
+    },
+    Attach {
+        has_tty: bool,
+        #[serde(default)]
+        size: Vec<u8>,
+        #[serde(default)]
+        paced: bool,
+    },
+}
+
+fn validate_post_client_request(req: &PostClientRequest) -> SandyardResult<()> {
+    match req {
+        PostClientRequest::OpenExec {
+            command,
+            has_tty,
+            size,
+            shell,
+        } => validate_run_socket_request(&RunSocketRequest::OpenExec {
+            command: command.clone(),
+            has_tty: *has_tty,
+            size: size.clone(),
+            shell: *shell,
+        }),
+        PostClientRequest::OpenPort { port } => {
+            validate_run_socket_request(&RunSocketRequest::OpenPort { port: *port })
+        }
+        PostClientRequest::Publish { spec } => {
+            validate_run_socket_request(&RunSocketRequest::Publish { spec: *spec })
+        }
+        PostClientRequest::Unpublish { spec } => {
+            validate_run_socket_request(&RunSocketRequest::Unpublish { spec: *spec })
+        }
+        PostClientRequest::Attach { size, .. } => {
+            if !size.is_empty() && size.len() != SIZE_BYTES {
+                return Err(broken("The terminal size of the request is invalid."));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_run_socket_request(req: &RunSocketRequest) -> SandyardResult<()> {
+    match req {
+        RunSocketRequest::OpenExec { command, size, .. } => {
+            if !size.is_empty() && size.len() != SIZE_BYTES {
+                return Err(broken("The terminal size of the request is invalid."));
+            }
+            let words: Vec<OsString> = command.iter().map(OsString::from).collect();
+            crate::frames::encode_exec_command(&words).map(drop)
+        }
+        RunSocketRequest::OpenPort { port } => {
+            if *port == 0 {
+                return Err(broken("Port 0 cannot be opened."));
+            }
+            Ok(())
+        }
+        RunSocketRequest::Publish { spec } | RunSocketRequest::Unpublish { spec } => {
+            if spec.yard_port == 0 || spec.host_port == Some(0) {
+                return Err(broken("Port 0 cannot be published."));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validated post-handoff connection handed from [`TerminalSession`] to the supervisor.
+#[derive(Debug)]
+pub struct AcceptedRunRequest {
+    pub stream: UnixStream,
+    pub request: RunSocketRequest,
+}
+
+/// Hook for a bounded raw-byte replay buffer attached to the main session's output streams.
+///
+/// Receives raw bytes before any terminal [`OutputFilter`] runs, so a re-attaching viewer can
+/// filter its replay snapshot with a fresh [`OutputFilter`] of its own.
+pub trait ReplayTap: Send + std::fmt::Debug {
+    fn record_output(&mut self, is_stderr: bool, raw_bytes: &[u8]);
+}
+
+/// Lifecycle events emitted by [`TerminalSession`] when a viewer attaches or detaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent {
+    Attached,
+    Detached,
 }
 
 /// What has arrived and is not yet a whole message.
@@ -380,6 +603,48 @@ fn pass_on(mut to: impl Write, waiting: &mut Vec<u8>) -> io::Result<()> {
     }
 }
 
+/// Advances `rem` (bytes still unsent in a partially-sent frame at the front of `buf`, or `0`
+/// when `buf` starts on a frame boundary) past `consumed` bytes about to be drained from `buf`.
+fn advance_frame_boundary(buf: &[u8], mut rem: usize, mut consumed: usize) -> usize {
+    let mut pos = 0;
+    while consumed > 0 {
+        if rem == 0 {
+            if buf.len().saturating_sub(pos) < HEADER {
+                debug_assert!(false, "to_launcher must only hold complete frames");
+                return 0;
+            }
+            let len = u32::from_be_bytes(
+                buf[pos + 1..pos + HEADER]
+                    .try_into()
+                    .expect("checked HEADER bytes"),
+            ) as usize;
+            rem = HEADER + len;
+        }
+        let step = consumed.min(rem);
+        pos += step;
+        rem -= step;
+        consumed -= step;
+    }
+    rem
+}
+
+/// Like [`pass_on`], while keeping `frame_rem` aligned with the partially-sent head frame.
+fn pass_on_tracked(
+    mut to: impl Write,
+    waiting: &mut Vec<u8>,
+    frame_rem: &mut usize,
+) -> io::Result<()> {
+    match to.write(waiting) {
+        Ok(n) => {
+            *frame_rem = advance_frame_boundary(waiting, *frame_rem, n);
+            waiting.drain(..n);
+            Ok(())
+        }
+        Err(e) if later(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The supervisor's side
 // ---------------------------------------------------------------------------
@@ -387,26 +652,33 @@ fn pass_on(mut to: impl Write, waiting: &mut Vec<u8>) -> io::Result<()> {
 /// Supervisor-side I/O and control channel attached to one run's Unix socket.
 ///
 /// **Whoever shows output of the yard to the owner's terminal must pass it through an
-/// [`OutputFilter`] (F82).** `run` does this in [`connect_launcher_channel`]. `attach`, `exec`,
-/// `shell` and the replay buffer must each make their own filter for each stream they show, and
-/// never share one: a replay can start or end inside of a sequence, so it needs a new filter
-/// first and a [`OutputFilter::finish`] at its end, before live output goes on with the filter
-/// of that stream. The bytes that this session and the [`Pump`] carry are raw, because the
-/// replay buffer keeps what the yard printed, and the filter belongs to the one who shows them.
+/// [`OutputFilter`] (F82).** `run` does this in [`connect_launcher_channel`]. `attach`, `exec`
+/// and `shell` must each make their own filter for each stream they show, and never share one
+/// across sessions. Within a single `attach` session, the replayed bytes and the live bytes that
+/// follow are one continuous stream, so each stream keeps one [`OutputFilter`] across `ReplayEnd`
+/// (without calling [`OutputFilter::finish`] there, which would break a UTF-8 character split at
+/// the moment of attach) and calls `finish` only when the stream ends. The bytes that this session
+/// and the [`Pump`] carry are raw, because the replay buffer keeps what the yard printed, and the
+/// filter belongs to the one who shows them.
 ///
 /// The supervisor must receive and verify the [`YardLock`] via [`Self::receive_yard_lock`]
 /// before starting any yard work, and retain that lock until teardown finishes.
 #[derive(Debug)]
 pub struct TerminalSession {
     mode: RunMode,
-    /// Only until the launcher has come.
-    door: Option<(UnixListener, PathBuf, CheckedDir)>,
+    /// Only until the launcher has come; then moved into [`Pump`] so `RUN.sock` stays open.
+    door: Option<UnixListener>,
+    socket_place: Option<(CheckedDir, OsString)>,
     child: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     /// Waits here until the launcher has come, and then moves into its thread.
     pump: Option<Pump>,
     thread: Option<JoinHandle<SandyardResult<()>>>,
     orders: Option<(Sender<Order>, io::PipeWriter)>,
     gone: io::PipeReader,
+    requests_rx: Receiver<AcceptedRunRequest>,
+    requests_wake: io::PipeReader,
+    session_events_tx: Sender<SessionEvent>,
+    session_events_rx: Receiver<SessionEvent>,
 }
 
 impl TerminalSession {
@@ -420,14 +692,80 @@ impl TerminalSession {
         self.gone.as_fd()
     }
 
-    /// Waits for the launcher and takes the lock at `lock_path` from it, then starts to carry
-    /// the input and the output.
+    /// For the supervisor's `poll(2)`: becomes readable when a post-handoff request arrives on
+    /// `RUN.sock`.
+    pub fn request_poll_fd(&self) -> BorrowedFd<'_> {
+        self.requests_wake.as_fd()
+    }
+
+    /// Installs a raw-output replay buffer hook on this session before live output begins.
     ///
-    /// The first program of the owner that brings this lock is the launcher. From then on
-    /// nobody else can connect.
+    /// If output has already been buffered in `early` after the lock handoff and before `Ready`,
+    /// those buffered chunks are replayed into `tap` in exact arrival order so no byte is missed.
+    pub fn set_replay_tap(&mut self, tap: Box<dyn ReplayTap>) -> SandyardResult<()> {
+        if let Some(pump) = &mut self.pump {
+            pump.replay = Some(tap);
+            return Ok(());
+        }
+        let gone = || broken("The session can no longer take a replay hook.");
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        let (reply_tx, reply_rx) = channel();
+        orders
+            .send(Order::SetReplay(tap, reply_tx))
+            .map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))?;
+        reply_rx.recv_timeout(INTRODUCTION).map_err(|_| gone())?
+    }
+
+    /// Enables forwarding of validated post-handoff `open exec` and `open port` requests on
+    /// `RUN.sock` once the yard's command is running.
+    pub fn enable_requests(&mut self) -> SandyardResult<()> {
+        let gone = || broken("The session can no longer accept requests.");
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        orders.send(Order::EnableRequests).map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))
+    }
+
+    /// Closes the post-handoff `RUN.sock` listener and unlinks its socket entry.
+    pub fn close_listener(&mut self) {
+        self.unlink_socket();
+        if let Some((orders, bell)) = &mut self.orders
+            && orders.send(Order::CloseDoor).is_ok()
+        {
+            let _ = bell.write_all(b".");
+        }
+    }
+
+    /// Non-blockingly pops the next validated post-handoff request accepted on `RUN.sock`.
+    pub fn try_recv_request(&mut self) -> Option<AcceptedRunRequest> {
+        let mut scratch = [0u8; 64];
+        while let Ok(1..) = self.requests_wake.read(&mut scratch) {}
+        self.requests_rx.try_recv().ok()
+    }
+
+    /// Records an attach or detach lifecycle event for the supervisor's audit log.
+    pub fn record_session_event(&self, event: SessionEvent) {
+        let _ = self.session_events_tx.send(event);
+    }
+
+    /// Non-blockingly drains any attach/detach session lifecycle events.
+    pub fn drain_session_events(&mut self) -> Vec<SessionEvent> {
+        self.session_events_rx.try_iter().collect()
+    }
+
+    fn unlink_socket(&mut self) {
+        if let Some((dir, name)) = self.socket_place.take() {
+            let _ = fs::remove_file(dir.fd_path().join(name));
+        }
+    }
+
+    /// Waits for the launcher and takes the lock at `lock_path` from it, then starts to carry
+    /// the input and the output while keeping `RUN.sock` open for post-handoff requests.
+    ///
+    /// The first program of the owner that brings this lock is the launcher. Any second lock
+    /// handoff over `RUN.sock` is refused without taking the lock or answering.
     pub fn receive_yard_lock(&mut self, lock_path: &Path) -> SandyardResult<YardLock> {
-        let (Some((door, socket, _dir)), Some(mut pump)) = (self.door.take(), self.pump.take())
-        else {
+        let (Some(door), Some(mut pump)) = (self.door.take(), self.pump.take()) else {
             return Err(broken("The launcher has already been here."));
         };
         let end = Instant::now() + LOCK_TIME;
@@ -435,7 +773,7 @@ impl TerminalSession {
         let (launcher, size, lock) = loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let _ = fs::remove_file(&socket);
+                self.unlink_socket();
                 return Err(last);
             }
             let mut files = [watch(Some(&door), libc::POLLIN)];
@@ -449,7 +787,8 @@ impl TerminalSession {
                 Err(e) => last = e,
             }
         };
-        let _ = fs::remove_file(&socket);
+        door.set_nonblocking(true)
+            .map_err(failed("keep the socket of the run open"))?;
         if pump.held.is_some() {
             resize(&pump.outputs[0].1, &size)?;
         }
@@ -459,6 +798,7 @@ impl TerminalSession {
             .and_then(|()| launcher.set_nonblocking(true))
             .map_err(failed("answer the launcher"))?;
         pump.launcher = Some(launcher);
+        pump.door = Some(door);
         let thread = thread::Builder::new().spawn(move || pump.run());
         self.thread = Some(thread.map_err(failed("make a thread for the input and the output"))?);
         Ok(lock)
@@ -477,6 +817,7 @@ impl TerminalSession {
     /// `ended` is when the end of the yard began, and by now everything in it must have ended. Only
     /// the last message can follow.
     pub(crate) fn finish_output(&mut self, ended: Instant) -> SandyardResult<()> {
+        self.unlink_socket();
         let gone = || broken("The output of the yard did not come to its end.");
         let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
         let (done, all_done) = channel();
@@ -501,6 +842,9 @@ impl TerminalSession {
         let gone = || broken("Nothing can be sent to the launcher any more.");
         let (orders, mut bell) = self.orders.take().ok_or_else(gone)?;
         let last = !matches!(msg, SupervisorMessage::Ready);
+        if last {
+            self.unlink_socket();
+        }
         let order = if last { Order::Last } else { Order::Ready };
         orders.send(order(all)).map_err(|_| gone())?;
         let woken = bell.write_all(b".").map_err(failed("wake the thread"));
@@ -536,15 +880,21 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if let Some((_, socket, _dir)) = &self.door {
-            let _ = fs::remove_file(socket);
+        self.unlink_socket();
+        // Drop any still-held child descriptors and listener before joining the I/O thread so an
+        // early return or panic without `send_message` can never wait on its own open pipe ends.
+        self.child = None;
+        self.door = None;
+        self.orders = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
 /// Checks that this is the launcher of this run.
 fn welcome(launcher: &UnixStream, lock_path: &Path) -> SandyardResult<(Vec<u8>, YardLock)> {
-    check_owner(launcher)?;
+    crate::control::check_peer_owner(launcher)?;
     launcher
         .set_read_timeout(Some(INTRODUCTION))
         .map_err(failed("wait for the launcher"))?;
@@ -574,31 +924,60 @@ pub fn create_supervisor_io(
     // Through the open folder, because the whole path may be too long for a socket.
     let socket = dir.fd_path().join(name);
     let door = UnixListener::bind(&socket).map_err(failed("open the socket of the run"))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .map_err(failed("lock the permissions of the run socket"))?;
 
     let (gone, here) = io::pipe().map_err(failed("make a pipe"))?;
     let (bell, ring) = io::pipe().map_err(failed("make a pipe"))?;
+    let (requests_wake, requests_ring) = io::pipe().map_err(failed("make a pipe"))?;
+    for fd in [requests_wake.as_raw_fd(), requests_ring.as_raw_fd()] {
+        // SAFETY: `fd` is an open pipe descriptor and `F_SETFL` takes a plain integer flag.
+        check(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) })
+            .map_err(failed("configure a pipe"))?;
+    }
     let (orders, inbox) = channel();
+    let (requests_tx, requests_rx) = channel();
+    let (session_events_tx, session_events_rx) = channel();
+    let pump_events_tx = session_events_tx.clone();
     let mut session = TerminalSession {
         mode,
-        door: Some((door, socket, dir)),
+        door: Some(door),
+        socket_place: Some((dir, name.to_os_string())),
         child: None,
         pump: None,
         thread: None,
         orders: Some((orders, ring)),
         gone,
+        requests_rx,
+        requests_wake,
+        session_events_tx,
+        session_events_rx,
     };
     let files = if has_tty { terminal() } else { pipes() };
     let (child, input, outputs, held) = files.map_err(failed("make the input and the output"))?;
     session.child = Some(child);
     session.pump = Some(Pump {
+        mode,
+        detached_mode: mode == RunMode::Unattended,
         orders: Some((inbox, bell)),
+        door: None,
+        pending_clients: Vec::new(),
+        closing_clients: Vec::new(),
+        requests_enabled: false,
+        requests_tx,
+        requests_ring,
+        session_events_tx: pump_events_tx,
+        replay_buffer: ReplayBuffer::with_default_capacity(),
+        replay: None,
         launcher: None,
         here: Some(here),
         incoming: Incoming::default(),
         to_launcher: Vec::new(),
+        to_launcher_rem: 0,
         input: Some(input),
         input_ended: false,
         to_command: Vec::new(),
+        input_credit_pending: 0,
         outputs,
         held,
         ready: false,
@@ -650,6 +1029,29 @@ enum Order {
     /// answer comes when all of the output is taken or dropped.
     Rest(Instant, Sender<()>),
     Last(Vec<u8>),
+    EnableRequests,
+    CloseDoor,
+    SetReplay(Box<dyn ReplayTap>, Sender<SandyardResult<()>>),
+}
+
+#[derive(Debug)]
+struct PendingPostClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    accepted_at: Instant,
+}
+
+#[derive(Debug)]
+struct ClosingClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+enum PostClientStep {
+    Waiting,
+    DropClient,
+    Ready(PostClientRequest),
 }
 
 /// Carries the bytes between the launcher and the command. The bytes are raw: whoever shows them
@@ -658,16 +1060,35 @@ enum Order {
 /// other does not read.
 #[derive(Debug)]
 struct Pump {
+    mode: RunMode,
+    /// True for unattended runs and for interactive runs after a detach or attach takeover, so
+    /// leaving or losing the terminal no longer ends the yard.
+    detached_mode: bool,
     orders: Option<(Receiver<Order>, io::PipeReader)>,
+    door: Option<UnixListener>,
+    pending_clients: Vec<PendingPostClient>,
+    closing_clients: Vec<ClosingClient>,
+    requests_enabled: bool,
+    requests_tx: Sender<AcceptedRunRequest>,
+    requests_ring: io::PipeWriter,
+    session_events_tx: Sender<SessionEvent>,
+    /// Bounded 256 KiB raw-byte replay buffer kept for `sandyard attach` (F83).
+    replay_buffer: ReplayBuffer,
+    replay: Option<Box<dyn ReplayTap>>,
     /// `None` when the launcher is gone. Its output is then read and dropped.
     launcher: Option<UnixStream>,
     /// Closing this tells the supervisor that the launcher is gone.
     here: Option<io::PipeWriter>,
     incoming: Incoming,
     to_launcher: Vec<u8>,
+    /// Unsent bytes remaining in a partially-sent frame at the front of `to_launcher`, or `0`
+    /// when `to_launcher` starts on a frame boundary.
+    to_launcher_rem: usize,
     input: Option<File>,
     input_ended: bool,
     to_command: Vec<u8>,
+    /// Drained or ignored input bytes not yet returned to the current launcher via `InputCredit`.
+    input_credit_pending: usize,
     outputs: Vec<(Kind, File)>,
     /// The inner end of the terminal. As long as it is open, the terminal does not end, also
     /// when the command closes its own for a moment.
@@ -681,7 +1102,7 @@ struct Pump {
     over: bool,
     /// After the yard has ended: until when the launcher may take what is left.
     end: Option<Instant>,
-    /// Only in an unattended run: how long the launcher may take nothing while output waits.
+    /// Only in an unattended or detached run: how long a viewer may take nothing while output waits.
     patience: Option<Duration>,
     /// Since when output waits and the launcher has taken nothing.
     waiting: Option<Instant>,
@@ -734,7 +1155,12 @@ impl Pump {
                 self.let_go();
                 continue;
             }
-            let limit = left.into_iter().chain(patience).min();
+            let limit = left
+                .into_iter()
+                .chain(patience)
+                .chain(self.pending_timeout())
+                .chain(self.closing_timeout())
+                .min();
             self.carry(&mut buffer, limit)?;
         }
     }
@@ -755,12 +1181,23 @@ impl Pump {
         Some(self.patience?.saturating_sub(since.elapsed()))
     }
 
-    /// Goes on as if the launcher were gone, and leaves a mark for the log.
+    /// Goes on as if the launcher were gone, and leaves a mark for the log in unattended mode.
     fn let_go(&mut self) {
-        if let Some(here) = &mut self.here {
-            let _ = here.write_all(b".");
+        if self.mode == RunMode::Unattended {
+            if let Some(here) = &mut self.here {
+                let _ = here.write_all(b".");
+            }
+            self.here = None;
+            if self.held.is_none() {
+                self.input_ended = true;
+            }
         }
-        self.launcher_gone();
+        self.launcher = None;
+        self.to_launcher.clear();
+        self.to_launcher_rem = 0;
+        self.input_credit_pending = 0;
+        self.incoming = Incoming::default();
+        self.waiting = None;
     }
 
     /// Returns false when the supervisor has dropped the session without a last message.
@@ -770,15 +1207,29 @@ impl Pump {
                 Ok(Order::Ready(message)) => {
                     self.say(&message);
                     self.begin();
+                    let initial = INPUT_WINDOW.saturating_sub(self.to_command.len());
+                    self.send_input_credit(initial);
                 }
                 Ok(Order::Rest(ended, done)) => {
+                    self.door = None;
+                    self.pending_clients.clear();
+                    self.poll_closing_clients();
+                    self.closing_clients.clear();
+                    self.requests_enabled = false;
                     self.held = None;
+                    self.input_credit_pending = 0;
                     self.begin();
                     self.rest = Some(done);
                     self.end = Some(rest_until(self.waiting, ended, Instant::now()));
                 }
                 Ok(Order::Last(message)) => {
+                    self.door = None;
+                    self.pending_clients.clear();
+                    self.poll_closing_clients();
+                    self.closing_clients.clear();
+                    self.requests_enabled = false;
                     self.held = None;
+                    self.input_credit_pending = 0;
                     self.begin();
                     self.last = Some(message);
                     self.over = true;
@@ -786,6 +1237,32 @@ impl Pump {
                     let least = Instant::now() + Duration::from_secs(1);
                     let end = self.end.map(|end| end.max(least));
                     self.end = end.or_else(|| Some(Instant::now() + LAST_OUTPUT));
+                }
+                Ok(Order::EnableRequests) => {
+                    if !self.over && self.rest.is_none() {
+                        self.requests_enabled = true;
+                    }
+                }
+                Ok(Order::CloseDoor) => {
+                    self.door = None;
+                    self.pending_clients.clear();
+                    self.requests_enabled = false;
+                }
+                Ok(Order::SetReplay(mut tap, reply)) => {
+                    if self.ready {
+                        let _ = reply.send(Err(broken(
+                            "The replay hook must be installed before live output begins.",
+                        )));
+                    } else {
+                        let mut early_frames = Incoming(self.early.clone());
+                        while let Ok(Some((kind, bytes))) = early_frames.next() {
+                            if matches!(kind, Kind::Output | Kind::ErrorOutput) {
+                                tap.record_output(kind == Kind::ErrorOutput, &bytes);
+                            }
+                        }
+                        self.replay = Some(tap);
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => self.orders = None,
@@ -799,6 +1276,228 @@ impl Pump {
         self.ready = true;
         let early = std::mem::take(&mut self.early);
         self.say(&early);
+    }
+
+    fn pending_timeout(&self) -> Option<Duration> {
+        self.pending_clients
+            .iter()
+            .map(|c| POST_ACCEPT_TIMEOUT.saturating_sub(c.accepted_at.elapsed()))
+            .min()
+    }
+
+    fn closing_timeout(&self) -> Option<Duration> {
+        self.closing_clients
+            .iter()
+            .map(|c| c.deadline.saturating_duration_since(Instant::now()))
+            .min()
+    }
+
+    fn queue_closing(&mut self, stream: UnixStream, mut data: Vec<u8>) {
+        if pass_on(&stream, &mut data).is_err() || data.is_empty() {
+            return;
+        }
+        if self.closing_clients.len() >= MAX_PENDING_POST_CLIENTS {
+            self.closing_clients.remove(0);
+        }
+        self.closing_clients.push(ClosingClient {
+            stream,
+            buf: data,
+            deadline: Instant::now() + CLOSING_CLIENT_TIMEOUT,
+        });
+    }
+
+    fn poll_closing_clients(&mut self) {
+        let now = Instant::now();
+        let mut idx = 0;
+        while idx < self.closing_clients.len() {
+            let client = &mut self.closing_clients[idx];
+            let failed_or_done = pass_on(&client.stream, &mut client.buf).is_err()
+                || client.buf.is_empty()
+                || now >= client.deadline;
+            if failed_or_done {
+                self.closing_clients.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn accept_post_clients(&mut self) {
+        let Some(door) = &self.door else {
+            return;
+        };
+        loop {
+            match door.accept() {
+                Ok((stream, _)) => {
+                    if crate::control::check_peer_owner(&stream).is_err() {
+                        continue;
+                    }
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    if self.pending_clients.len() >= MAX_PENDING_POST_CLIENTS {
+                        self.pending_clients.remove(0);
+                    }
+                    self.pending_clients.push(PendingPostClient {
+                        stream,
+                        buf: Vec::new(),
+                        accepted_at: Instant::now(),
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn poll_post_clients(&mut self) {
+        let mut idx = 0;
+        while idx < self.pending_clients.len() {
+            match step_post_client(&mut self.pending_clients[idx]) {
+                PostClientStep::Waiting => idx += 1,
+                PostClientStep::DropClient => {
+                    self.pending_clients.remove(idx);
+                }
+                PostClientStep::Ready(request) => {
+                    let client = self.pending_clients.remove(idx);
+                    self.dispatch_post_request(client.stream, request);
+                }
+            }
+        }
+    }
+
+    fn dispatch_post_request(&mut self, stream: UnixStream, request: PostClientRequest) {
+        if !self.requests_enabled || self.over || self.rest.is_some() {
+            let refusal = Refusal::new(
+                RefusalKind::YardStopped,
+                "The yard is not accepting new sessions.",
+            );
+            write_refusal_best_effort(&stream.into(), refusal);
+            return;
+        }
+        let forwarded = match request {
+            PostClientRequest::Attach { size, paced, .. } => {
+                if !paced {
+                    let refusal = Refusal::with_code(
+                        RefusalKind::InvalidCommand,
+                        "version-mismatch",
+                        "This attach client does not match the running yard's Sandyard version. Restart the yard or attach with the matching binary.",
+                    );
+                    write_refusal_best_effort(&stream.into(), refusal);
+                    return;
+                }
+                self.handle_attach(stream, &size);
+                return;
+            }
+            PostClientRequest::OpenExec {
+                command,
+                has_tty,
+                size,
+                shell,
+            } => RunSocketRequest::OpenExec {
+                command,
+                has_tty,
+                size,
+                shell,
+            },
+            PostClientRequest::OpenPort { port } => RunSocketRequest::OpenPort { port },
+            PostClientRequest::Publish { spec } => RunSocketRequest::Publish { spec },
+            PostClientRequest::Unpublish { spec } => RunSocketRequest::Unpublish { spec },
+        };
+        match self.requests_tx.send(AcceptedRunRequest {
+            stream,
+            request: forwarded,
+        }) {
+            Ok(()) => {
+                let _ = self.requests_ring.write(b".");
+            }
+            Err(err) => {
+                let refusal =
+                    Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+                write_refusal_best_effort(&err.0.stream.into(), refusal);
+            }
+        }
+    }
+
+    /// Keeps only the unsent tail of an already-started frame (if any) and discards all whole
+    /// later frames queued for the departing launcher.
+    fn take_partial_frame_and_clear(&mut self) -> Vec<u8> {
+        let keep = self.to_launcher_rem.min(self.to_launcher.len());
+        let rest = self.to_launcher[..keep].to_vec();
+        self.to_launcher.clear();
+        self.to_launcher_rem = 0;
+        rest
+    }
+
+    fn handle_attach(&mut self, stream: UnixStream, size: &[u8]) {
+        if let Some(old) = self.launcher.take() {
+            let mut closing = self.take_partial_frame_and_clear();
+            closing.extend(frame(Kind::TakenOver, &[]));
+            self.incoming = Incoming::default();
+            self.waiting = None;
+            self.queue_closing(old, closing);
+        }
+        self.detached_mode = true;
+        if self.patience.is_none() {
+            self.patience = Some(Duration::from_secs(LET_GO_SECS.load(Ordering::Relaxed)));
+        }
+        if self.held.is_some()
+            && size.len() == SIZE_BYTES
+            && let Some(terminal) = self
+                .input
+                .as_ref()
+                .or_else(|| self.outputs.first().map(|(_, f)| f))
+        {
+            let _ = resize(terminal, size);
+        }
+        self.to_launcher.clear();
+        self.to_launcher_rem = 0;
+        self.to_launcher
+            .extend(frame(Kind::Taken, &[self.held.is_some().into()]));
+        let mut ready_msg = Vec::new();
+        if write_supervisor_message(&mut ready_msg, &SupervisorMessage::Ready).is_ok() {
+            self.to_launcher.extend(ready_msg);
+        }
+        let initial_credit = INPUT_WINDOW.saturating_sub(self.to_command.len());
+        self.to_launcher.extend(frame(
+            Kind::InputCredit,
+            &(initial_credit as u32).to_be_bytes(),
+        ));
+        self.input_credit_pending = 0;
+        for (is_stderr, chunk) in self.replay_buffer.snapshot_chunked(CHUNK) {
+            let kind = if is_stderr {
+                Kind::ReplayErrorOutput
+            } else {
+                Kind::ReplayOutput
+            };
+            self.to_launcher.extend(frame(kind, &chunk));
+        }
+        self.to_launcher.extend(frame(Kind::ReplayEnd, &[]));
+        if self.held.is_some() {
+            self.input_ended = false;
+        }
+        self.incoming = Incoming::default();
+        self.waiting = None;
+        self.launcher = Some(stream);
+        let _ = self.session_events_tx.send(SessionEvent::Attached);
+        let _ = self.requests_ring.write(b".");
+    }
+
+    fn detach_current(&mut self) {
+        self.detached_mode = true;
+        if self.patience.is_none() {
+            self.patience = Some(Duration::from_secs(LET_GO_SECS.load(Ordering::Relaxed)));
+        }
+        let mut closing = self.take_partial_frame_and_clear();
+        closing.extend(frame(Kind::Detached, &[]));
+        self.input_credit_pending = 0;
+        self.incoming = Incoming::default();
+        self.waiting = None;
+        let _ = self.session_events_tx.send(SessionEvent::Detached);
+        let _ = self.requests_ring.write(b".");
+        if let Some(old) = self.launcher.take() {
+            self.queue_closing(old, closing);
+        }
     }
 
     fn carry(&mut self, buffer: &mut [u8], limit: Option<Duration>) -> SandyardResult<()> {
@@ -815,20 +1514,51 @@ impl Pump {
             false => self.early.len() < EARLY,
         };
         let output = |i: usize| self.outputs.get(i).map(|(_, f)| f).filter(|_| hear);
-        let mut files = [
+        let mut files =
+            Vec::with_capacity(6 + self.pending_clients.len() + self.closing_clients.len());
+        files.extend([
             watch(self.orders.as_ref().map(|(_, bell)| bell), libc::POLLIN),
             watch(self.launcher.as_ref(), talk),
             watch(input, libc::POLLOUT),
             watch(output(0), libc::POLLIN),
             watch(output(1), libc::POLLIN),
-        ];
+            watch(self.door.as_ref(), libc::POLLIN),
+        ]);
+        let pending_start = files.len();
+        for client in &self.pending_clients {
+            files.push(watch(Some(&client.stream), libc::POLLIN));
+        }
+        let closing_start = files.len();
+        for client in &self.closing_clients {
+            files.push(watch(Some(&client.stream), libc::POLLOUT));
+        }
         wait(&mut files, limit, None)?;
-        let [bell, launcher, input, outputs @ ..] = files.map(|f| f.revents);
+        let bell = files[0].revents;
+        let launcher = files[1].revents;
+        let input = files[2].revents;
+        let outputs = [files[3].revents, files[4].revents];
+        let door_ready = files[5].revents != 0;
+        let post_ready = door_ready
+            || files[pending_start..closing_start]
+                .iter()
+                .any(|f| f.revents != 0)
+            || self.pending_timeout().is_some_and(|d| d.is_zero());
+        let closing_ready = files[closing_start..].iter().any(|f| f.revents != 0)
+            || self.closing_timeout().is_some_and(|d| d.is_zero());
 
         if bell != 0
             && let Some((_, bell)) = &mut self.orders
         {
             let _ = bell.read(&mut [0; 64]);
+        }
+        if door_ready {
+            self.accept_post_clients();
+        }
+        if post_ready {
+            self.poll_post_clients();
+        }
+        if closing_ready {
+            self.poll_closing_clients();
         }
         // From the last to the first, because one that has ended is taken out of the list.
         let ended = |i: usize, all: &mut Self| all.outputs.remove(i);
@@ -840,7 +1570,13 @@ impl Pump {
                 Err(e) if !later(&e) => drop(ended(i, self)),
                 Err(_) => (),
                 Ok(n) => {
-                    let message = frame(*kind, &buffer[..n]);
+                    let message_kind = *kind;
+                    let is_stderr = message_kind == Kind::ErrorOutput;
+                    self.replay_buffer.record_output(is_stderr, &buffer[..n]);
+                    if let Some(replay) = &mut self.replay {
+                        replay.record_output(is_stderr, &buffer[..n]);
+                    }
+                    let message = frame(message_kind, &buffer[..n]);
                     match self.ready {
                         true => self.say(&message),
                         false => self.early.extend(message),
@@ -851,7 +1587,7 @@ impl Pump {
         if launcher & libc::POLLOUT != 0 && !self.to_launcher.is_empty() {
             let to = self.launcher.as_ref().expect("poll named it");
             let before = self.to_launcher.len();
-            if pass_on(to, &mut self.to_launcher).is_err() {
+            if pass_on_tracked(to, &mut self.to_launcher, &mut self.to_launcher_rem).is_err() {
                 self.launcher_gone();
             } else if self.to_launcher.len() < before {
                 self.waiting = None;
@@ -875,15 +1611,37 @@ impl Pump {
         }
     }
 
+    fn send_input_credit(&mut self, bytes: usize) {
+        if bytes > 0 && self.launcher.is_some() && !self.over && self.rest.is_none() {
+            let grant = bytes.min(INPUT_WINDOW) as u32;
+            self.say(&frame(Kind::InputCredit, &grant.to_be_bytes()));
+        }
+    }
+
+    fn credit_input(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.input_credit_pending = self.input_credit_pending.saturating_add(bytes);
+        if self.input_credit_pending >= INPUT_CREDIT_STEP || self.to_command.is_empty() {
+            let grant = std::mem::take(&mut self.input_credit_pending);
+            self.send_input_credit(grant);
+        }
+    }
+
     fn feed(&mut self) {
+        let before = self.to_command.len();
         let ok = match &self.input {
             Some(input) => pass_on(input, &mut self.to_command).is_ok(),
             None => false,
         };
-        if !ok {
+        if ok {
+            self.credit_input(before.saturating_sub(self.to_command.len()));
+        } else {
             // The command has closed its input. It may go on without it.
             self.input = None;
             self.to_command.clear();
+            self.credit_input(before);
         }
     }
 
@@ -904,9 +1662,11 @@ impl Pump {
         loop {
             match self.incoming.next() {
                 Ok(None) => return true,
-                Ok(Some((Kind::Input, bytes))) if !self.input_ended => {
-                    if self.input.is_some() {
+                Ok(Some((Kind::Input, bytes))) => {
+                    if !self.input_ended && self.input.is_some() {
                         self.to_command.extend(bytes);
+                    } else {
+                        self.credit_input(bytes.len());
                     }
                 }
                 Ok(Some((Kind::InputEnd, _))) => self.input_ended = true,
@@ -920,6 +1680,10 @@ impl Pump {
                         return false;
                     }
                 }
+                Ok(Some((Kind::Detach, _))) => {
+                    self.detach_current();
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -927,9 +1691,407 @@ impl Pump {
 
     fn launcher_gone(&mut self) {
         self.launcher = None;
-        self.here = None;
         self.to_launcher.clear();
+        self.to_launcher_rem = 0;
+        self.input_credit_pending = 0;
+        self.incoming = Incoming::default();
+        self.waiting = None;
+        if !self.detached_mode {
+            self.here = None;
+            self.input_ended = true;
+        } else if self.mode == RunMode::Unattended {
+            self.here = None;
+            if self.held.is_none() {
+                self.input_ended = true;
+            }
+        }
+    }
+}
+
+fn step_post_client(client: &mut PendingPostClient) -> PostClientStep {
+    let mut scratch = [0u8; 4096];
+    loop {
+        if let Some(&head) = client.buf.first_chunk::<HEADER>() {
+            let Ok((Kind::Request, length)) = header(head) else {
+                return PostClientStep::DropClient;
+            };
+            let total = HEADER + length;
+            if client.buf.len() > total {
+                return PostClientStep::DropClient;
+            }
+            if client.buf.len() == total {
+                let Ok(req) =
+                    serde_json::from_slice::<PostClientRequest>(&client.buf[HEADER..total])
+                else {
+                    return PostClientStep::DropClient;
+                };
+                if validate_post_client_request(&req).is_err() {
+                    return PostClientStep::DropClient;
+                }
+                return PostClientStep::Ready(req);
+            }
+        }
+        let needed = if let Some(&head) = client.buf.first_chunk::<HEADER>() {
+            match header(head) {
+                Ok((Kind::Request, length)) => HEADER + length,
+                _ => return PostClientStep::DropClient,
+            }
+        } else {
+            HEADER + CHUNK
+        };
+        let to_read = (needed - client.buf.len()).min(scratch.len());
+        match crate::frames::recv_bytes_and_fds(client.stream.as_raw_fd(), &mut scratch[..to_read])
+        {
+            Ok((_, fds)) if !fds.is_empty() => return PostClientStep::DropClient,
+            Ok((0, _)) => return PostClientStep::DropClient,
+            Ok((n, _)) => client.buf.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                return if client.accepted_at.elapsed() >= POST_ACCEPT_TIMEOUT {
+                    PostClientStep::DropClient
+                } else {
+                    PostClientStep::Waiting
+                };
+            }
+            Err(_) => return PostClientStep::DropClient,
+        }
+    }
+}
+
+pub(crate) fn write_port_opened(stream: &OwnedFd) -> io::Result<()> {
+    let bytes = frame(Kind::PortOpened, &[]);
+    // SAFETY: `stream` is an open socket descriptor and `bytes` is a live 5-byte slice.
+    let rc = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if rc == bytes.len() as isize {
+        Ok(())
+    } else if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(ErrorKind::WriteZero.into())
+    }
+}
+
+pub(crate) fn write_refusal_best_effort(stream: &OwnedFd, refusal: Refusal) {
+    let mut bytes = Vec::new();
+    if write_supervisor_message(&mut bytes, &SupervisorMessage::Refused { refusal }).is_ok() {
+        // SAFETY: `stream` is an open socket descriptor and `bytes` is a live slice.
+        let _ = unsafe {
+            libc::send(
+                stream.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+    }
+}
+
+/// Non-blocking supervisor-side I/O relay for one `OpenExec` channel, driven inside the
+/// supervisor's main `ppoll` loop without spawning extra threads.
+pub(crate) struct ExecRelay {
+    client: Option<UnixStream>,
+    has_tty: bool,
+    incoming: Incoming,
+    to_client: Vec<u8>,
+    input: Option<File>,
+    input_ended: bool,
+    to_child: Vec<u8>,
+    outputs: Vec<(Kind, File)>,
+    held: Option<OwnedFd>,
+    ready: bool,
+    early: Vec<u8>,
+    exit_code: Option<i32>,
+    finish_deadline: Option<Instant>,
+    sent_last: bool,
+}
+
+impl ExecRelay {
+    pub(crate) fn new(
+        client: UnixStream,
+        has_tty: bool,
+        size: &[u8],
+    ) -> SandyardResult<(Self, (OwnedFd, OwnedFd, OwnedFd))> {
+        client
+            .set_nonblocking(true)
+            .map_err(failed("configure exec connection"))?;
+        let files = if has_tty { terminal() } else { pipes() };
+        let (child, input, outputs, held) =
+            files.map_err(failed("prepare input and output for exec"))?;
+        if held.is_some() && size.len() == SIZE_BYTES {
+            resize(&outputs[0].1, size)?;
+        }
+        Ok((
+            Self {
+                client: Some(client),
+                has_tty,
+                incoming: Incoming::default(),
+                to_client: Vec::new(),
+                input: Some(input),
+                input_ended: false,
+                to_child: Vec::new(),
+                outputs,
+                held,
+                ready: false,
+                early: Vec::new(),
+                exit_code: None,
+                finish_deadline: None,
+                sent_last: false,
+            },
+            child,
+        ))
+    }
+
+    pub(crate) fn mark_opened(&mut self) {
+        if self.ready || self.sent_last {
+            return;
+        }
+        self.ready = true;
+        let mut ready_msg = Vec::new();
+        if write_supervisor_message(&mut ready_msg, &SupervisorMessage::Ready).is_ok()
+            && self.client.is_some()
+        {
+            self.to_client.extend(ready_msg);
+        }
+        let early = std::mem::take(&mut self.early);
+        if self.client.is_some() {
+            self.to_client.extend(early);
+        }
+    }
+
+    pub(crate) fn mark_open_failed(&mut self, errno: i32) {
+        self.held = None;
+        self.input = None;
+        self.outputs.clear();
+        self.early.clear();
+        let message = if errno == libc::ETIMEDOUT {
+            "The yard did not confirm the start in time. The command may have run.".to_owned()
+        } else {
+            format!(
+                "Could not start the command in the yard: {}.",
+                io::Error::from_raw_os_error(errno)
+            )
+        };
+        let refusal = Refusal::with_code(
+            RefusalKind::InternalError,
+            format!("errno-{errno}"),
+            message,
+        );
+        let mut msg = Vec::new();
+        if write_supervisor_message(&mut msg, &SupervisorMessage::Refused { refusal }).is_ok()
+            && self.client.is_some()
+        {
+            self.to_client.extend(msg);
+        }
+        self.sent_last = true;
+        self.finish_deadline = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    pub(crate) fn mark_exited(&mut self, code: i32) {
+        self.held = None;
+        self.input = None;
+        self.to_child.clear();
+        if !self.ready {
+            self.mark_opened();
+        }
+        self.exit_code = Some(code);
+        self.finish_deadline = Some(Instant::now() + LAST_OUTPUT);
+    }
+
+    pub(crate) fn next_timeout(&self) -> Option<Duration> {
+        self.finish_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn push_poll_fds(&self, files: &mut Vec<libc::pollfd>) -> usize {
+        let start = files.len();
+        let mut talk = 0;
+        if self.to_child.len() < CHUNK && !self.sent_last {
+            talk |= libc::POLLIN;
+        }
+        if !self.to_client.is_empty() {
+            talk |= libc::POLLOUT;
+        }
+        let input = self.input.as_ref().filter(|_| !self.to_child.is_empty());
+        let hear = if self.ready {
+            self.client.is_none() || self.to_client.len() < CHUNK
+        } else {
+            self.early.len() < EARLY
+        };
+        let output = |i: usize| self.outputs.get(i).map(|(_, f)| f).filter(|_| hear);
+        files.extend([
+            watch(self.client.as_ref(), talk),
+            watch(input, libc::POLLOUT),
+            watch(output(0), libc::POLLIN),
+            watch(output(1), libc::POLLIN),
+        ]);
+        start
+    }
+
+    /// Advances non-blocking I/O and returns `true` when this relay has finished completely.
+    pub(crate) fn drive(&mut self, polled: &[libc::pollfd]) -> bool {
+        let mut buffer = [0u8; 16 * 1024];
+        if polled.len() == 4 {
+            let client_ev = polled[0].revents;
+            let input_ev = polled[1].revents;
+            let out_evs = [polled[2].revents, polled[3].revents];
+
+            for i in (0..out_evs.len()).rev().filter(|i| out_evs[*i] != 0) {
+                if i >= self.outputs.len() {
+                    continue;
+                }
+                let (kind, file) = &mut self.outputs[i];
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        self.outputs.remove(i);
+                    }
+                    Err(e) if !later(&e) => {
+                        self.outputs.remove(i);
+                    }
+                    Err(_) => (),
+                    Ok(n) => {
+                        let msg = frame(*kind, &buffer[..n]);
+                        if self.ready {
+                            if self.client.is_some() {
+                                self.to_client.extend(msg);
+                            }
+                        } else {
+                            self.early.extend(msg);
+                        }
+                    }
+                }
+            }
+
+            if client_ev & libc::POLLOUT != 0
+                && !self.to_client.is_empty()
+                && let Some(client) = &self.client
+                && pass_on(client, &mut self.to_client).is_err()
+            {
+                self.drop_client();
+            }
+
+            if client_ev & !libc::POLLOUT != 0 && !self.listen_client(&mut buffer, client_ev) {
+                self.drop_client();
+            }
+
+            if input_ev != 0 {
+                let ok = match &self.input {
+                    Some(input) => pass_on(input, &mut self.to_child).is_ok(),
+                    None => false,
+                };
+                if !ok {
+                    self.input = None;
+                    self.to_child.clear();
+                }
+            }
+        }
+
+        if self.input_ended && self.to_child.is_empty() && self.held.is_none() {
+            self.input = None;
+        }
+
+        // A program that the command has left behind can hold an output open for good. When the
+        // owner has taken all that was read and nothing more waits, all that the command itself
+        // wrote has arrived, so its code still follows.
+        if !self.sent_last
+            && self.exit_code.is_some()
+            && self.finish_deadline.is_some_and(|d| Instant::now() >= d)
+            && self.to_client.is_empty()
+            && (self.outputs.iter_mut()).all(|(_, file)| !matches!(file.read(&mut buffer), Ok(1..)))
+        {
+            self.outputs.clear();
+            self.finish_deadline = Some(Instant::now() + LAST_WORD);
+        }
+
+        if let Some(code) = self.exit_code
+            && self.outputs.is_empty()
+            && !self.sent_last
+        {
+            let end = RunEnd {
+                reason: EndReason::CommandExited,
+                exit_code: Some(code),
+                signal: None,
+                nono_audit: NonoAuditStatus::Intact,
+                log_path: None,
+                blocked_hints: Vec::new(),
+            };
+            let mut msg = Vec::new();
+            if write_supervisor_message(&mut msg, &SupervisorMessage::Ended { end }).is_ok()
+                && self.client.is_some()
+            {
+                self.to_client.extend(msg);
+            }
+            self.sent_last = true;
+        }
+
+        if !self.to_client.is_empty()
+            && let Some(client) = &self.client
+            && pass_on(client, &mut self.to_client).is_err()
+        {
+            self.drop_client();
+        }
+
+        if self.finish_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.drop_client();
+            self.outputs.clear();
+        }
+
+        (self.sent_last && (self.to_client.is_empty() || self.client.is_none()))
+            || (self.exit_code.is_some() && self.client.is_none() && self.outputs.is_empty())
+    }
+
+    fn listen_client(&mut self, buffer: &mut [u8], events: libc::c_short) -> bool {
+        let Some(client) = &self.client else {
+            return true;
+        };
+        if events & libc::POLLIN == 0 {
+            return false;
+        }
+        match crate::frames::recv_bytes_and_fds(client.as_raw_fd(), buffer) {
+            Ok((_, fds)) if !fds.is_empty() => return false,
+            Ok((0, _)) => return false,
+            Ok((n, _)) => self.incoming.0.extend(&buffer[..n]),
+            Err(e) => return later(&e),
+        }
+        loop {
+            match self.incoming.next() {
+                Ok(None) => return true,
+                Ok(Some((Kind::Input, bytes))) if !self.input_ended => {
+                    if self.input.is_some() {
+                        self.to_child.extend(bytes);
+                    }
+                }
+                Ok(Some((Kind::InputEnd, _))) => self.input_ended = true,
+                Ok(Some((Kind::Took, _))) => (),
+                Ok(Some((Kind::Size, size))) => {
+                    if self.held.is_some()
+                        && let Some(terminal) = &self.input
+                        && resize(terminal, &size).is_err()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn drop_client(&mut self) {
+        self.client = None;
+        self.to_client.clear();
         self.input_ended = true;
+        if self.has_tty {
+            // Closing the master PTY end delivers SIGHUP to the interactive child's session.
+            self.held = None;
+            self.input = None;
+            self.outputs.clear();
+        }
     }
 }
 
@@ -937,11 +2099,25 @@ impl Pump {
 // The launcher's side
 // ---------------------------------------------------------------------------
 
-/// The launcher's end of the connection, after the supervisor has taken the lock.
+/// The launcher's end of the connection, after the supervisor has taken the lock or accepted an
+/// attach/exec session.
 #[derive(Debug)]
 pub struct LauncherChannel {
     socket: UnixStream,
     has_tty: bool,
+    yard_has_tty: bool,
+    paced: bool,
+}
+
+/// Outcome of driving a detachable launcher or `attach` terminal channel.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChannelOutcome {
+    /// The run ended normally, stopped, or was refused before starting.
+    Outcome(RunOutcome),
+    /// The owner pressed the detach key; the run continues without this terminal.
+    Detached,
+    /// Another `sandyard attach` took over this session; the run continues without this terminal.
+    TakenOver,
 }
 
 /// Transfers ownership of `yard_lock` to the supervisor over `socket_path` via `SCM_RIGHTS`,
@@ -962,10 +2138,15 @@ pub fn handoff_yard_lock(
         .and_then(|()| (&socket).read_exact(&mut answer))
         .map_err(failed(no_answer))?;
     match Incoming(answer.to_vec()).next()? {
-        Some((Kind::Taken, has_tty)) => Ok(LauncherChannel {
-            socket,
-            has_tty: has_tty == [1],
-        }),
+        Some((Kind::Taken, has_tty)) => {
+            let tty = has_tty == [1];
+            Ok(LauncherChannel {
+                socket,
+                has_tty: tty,
+                yard_has_tty: tty,
+                paced: true,
+            })
+        }
         _ => Err(broken("The supervisor did not take the lock.")),
     }
 }
@@ -1001,10 +2182,34 @@ pub fn connect_launcher_channel(
     channel: LauncherChannel,
     started: impl FnOnce(),
 ) -> SandyardResult<RunOutcome> {
+    match connect_launcher_channel_inner(channel, None, started)? {
+        ChannelOutcome::Outcome(outcome) => Ok(outcome),
+        ChannelOutcome::Detached | ChannelOutcome::TakenOver => Ok(cut(EndReason::TerminalClosed)),
+    }
+}
+
+/// Like [`connect_launcher_channel`], but intercepts `detach_keys` from the owner's terminal
+/// (only when `has_tty` is true and only on bytes read from host `stdin`) and distinguishes a
+/// clean detach or session takeover from a run end.
+pub fn connect_launcher_channel_detachable(
+    channel: LauncherChannel,
+    detach_keys: &DetachKeys,
+    started: impl FnOnce(),
+) -> SandyardResult<ChannelOutcome> {
+    connect_launcher_channel_inner(channel, Some(detach_keys), started)
+}
+
+fn connect_launcher_channel_inner(
+    channel: LauncherChannel,
+    detach_keys: Option<&DetachKeys>,
+    started: impl FnOnce(),
+) -> SandyardResult<ChannelOutcome> {
     let mut started = Some(started);
     let LauncherChannel {
         mut socket,
         has_tty,
+        yard_has_tty,
+        paced,
     } = channel;
     let setup = failed("prepare the connection");
     socket.set_nonblocking(true).map_err(&setup)?;
@@ -1014,21 +2219,59 @@ pub fn connect_launcher_channel(
     let mut errors = own(io::stderr().as_fd())?;
 
     let mut buffer = vec![0; CHUNK];
-    // Nothing that a yard prints reaches the terminal of the owner without these (F82).
+    // Nothing that a yard prints reaches the terminal of the owner without these (F82). Replay
+    // and live output are one continuous stream, so one filter per stream carries across
+    // `ReplayEnd` without calling `finish()` there (which would split a UTF-8 character across
+    // the boundary).
     let (mut clean_output, mut clean_errors) = (OutputFilter::new(), OutputFilter::new());
+    let mut detector = has_tty
+        .then(|| detach_keys.cloned().map(DetachDetector::new))
+        .flatten();
+    let mut detaching: Option<Instant> = None;
     let mut incoming = Incoming::default();
     let mut to_supervisor = Vec::new();
+    // Bounded FIFO queue for bytes read during a stall (up to `MAX_STALL_BUFFER`), plus at most
+    // the 1-byte overshoot when `DetachDetector` flushes a held prefix right as `input_credit`
+    // hits zero. Stays empty (0 capacity) whenever the program keeps up.
+    let mut pending_input: VecDeque<u8> = VecDeque::new();
+    let mut input_credit: usize = 0;
+    let mut stalled_since: Option<Instant> = None;
+    let mut dropped_bytes: usize = 0;
+    let mut warned_input_stuck = false;
     // Only between `Ready` and the end. Until then, Ctrl-C still ends the launcher.
     let mut owners_terminal: Option<OwnersTerminal> = None;
     let mut ready = false;
     let mut reading = false;
     let mut told = Instant::now();
     loop {
+        if let Some(deadline) = detaching
+            && Instant::now() >= deadline
+        {
+            return lost(ready).map(ChannelOutcome::Outcome);
+        }
+        if paced && detaching.is_none() {
+            if let Some(notice) = resumed_reading_notice(reading, input_credit, &mut dropped_bytes)
+            {
+                let _ = show(&mut errors, notice.as_bytes(), &mut || {});
+                warned_input_stuck = false;
+            }
+            flush_pending_input(&mut pending_input, &mut input_credit, &mut to_supervisor);
+            if pending_input.is_empty() && pending_input.capacity() > CHUNK {
+                pending_input.shrink_to(0);
+            }
+            if ready && reading && detector.is_some() {
+                if input_credit == 0 || !pending_input.is_empty() {
+                    stalled_since.get_or_insert_with(Instant::now);
+                } else {
+                    stalled_since = None;
+                }
+            }
+        }
         let mask = owners_terminal.as_ref().map(|t| &t.old_mask);
         // Below, a signal arrives only when no file is ready, and during nonstop output one
         // always is. Here it arrives in every round.
         wait(&mut [], Some(Duration::ZERO), mask)?;
-        if mask.is_some() && RESIZED.swap(false, Ordering::Relaxed) {
+        if detaching.is_none() && mask.is_some() && RESIZED.swap(false, Ordering::Relaxed) {
             to_supervisor.extend(frame(Kind::Size, &size_of_terminal(&output)));
         }
         let talk = if to_supervisor.is_empty() {
@@ -1036,24 +2279,126 @@ pub fn connect_launcher_channel(
         } else {
             libc::POLLIN | libc::POLLOUT
         };
-        let input_now = (reading && to_supervisor.is_empty()).then_some(&input);
+        // Paced channels stop polling stdin while out of credit so the terminal or pipe
+        // backpressures pastes without buffering locally. Only after a detachable TTY has seen
+        // zero credit for `INPUT_STALL_TIMEOUT` does it resume polling stdin to watch for the
+        // detach keys, keeping typed/pasted bytes in `pending_input` (up to `MAX_STALL_BUFFER`)
+        // to deliver in order once credit returns, and dropping only if that buffer fills.
+        let drain_for_detach = paced
+            && detector.is_some()
+            && detaching.is_none()
+            && reading
+            && stalled_since.is_some_and(|t| t.elapsed() >= INPUT_STALL_TIMEOUT);
+        let can_read_input = detaching.is_none()
+            && reading
+            && if paced {
+                (input_credit > 0 && pending_input.is_empty() && to_supervisor.is_empty())
+                    || drain_for_detach
+            } else {
+                to_supervisor.is_empty()
+            };
+        let input_now = can_read_input.then_some(&input);
         let mut files = [watch(Some(&socket), talk), watch(input_now, libc::POLLIN)];
-        wait(&mut files, None, mask)?;
+        let detach_limit = detaching.map(|d| d.saturating_duration_since(Instant::now()));
+        let stall_limit = stalled_since
+            .filter(|_| detector.is_some() && detaching.is_none() && reading && !drain_for_detach)
+            .map(|t| INPUT_STALL_TIMEOUT.saturating_sub(t.elapsed()));
+        let limit = match (detach_limit, stall_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        wait(&mut files, limit, mask)?;
 
         if files[1].revents != 0 {
-            match input.read(&mut buffer) {
+            let max_read = if paced && !drain_for_detach {
+                CHUNK.min(input_credit)
+            } else {
+                CHUNK
+            };
+            match input.read(&mut buffer[..max_read]) {
                 Err(e) if later(&e) => (),
-                Ok(0) | Err(_) if has_tty => return Ok(cut(EndReason::TerminalClosed)),
+                Ok(0) | Err(_) if has_tty => {
+                    return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
+                }
                 Ok(0) | Err(_) => {
                     reading = false;
                     to_supervisor.extend(frame(Kind::InputEnd, &[]));
                 }
-                Ok(n) => to_supervisor.extend(frame(Kind::Input, &buffer[..n])),
+                Ok(n) => {
+                    if let Some(terminal) = &mut owners_terminal {
+                        terminal.paste.record(n, max_read, Instant::now());
+                    }
+                    if let Some(det) = &mut detector {
+                        let (forward, detached) = det.feed(&buffer[..n]);
+                        if !forward.is_empty() {
+                            if paced && drain_for_detach {
+                                let room = MAX_STALL_BUFFER.saturating_sub(pending_input.len());
+                                let keep = forward.len().min(room);
+                                pending_input.extend(&forward[..keep]);
+                                let overflow = forward.len() - keep;
+                                if overflow > 0 {
+                                    dropped_bytes = dropped_bytes.saturating_add(overflow);
+                                    if !warned_input_stuck {
+                                        warned_input_stuck = true;
+                                        let secs = stalled_since
+                                            .map_or(INPUT_STALL_TIMEOUT.as_secs(), |t| {
+                                                t.elapsed().as_secs()
+                                            });
+                                        let notice = stall_buffer_full_notice(secs, dropped_bytes);
+                                        let _ = show(&mut errors, notice.as_bytes(), &mut || {});
+                                    }
+                                }
+                            } else if paced {
+                                let send = forward.len().min(input_credit);
+                                if send > 0 {
+                                    to_supervisor.extend(frame(Kind::Input, &forward[..send]));
+                                    input_credit -= send;
+                                }
+                                if send < forward.len() {
+                                    pending_input.extend(&forward[send..]);
+                                }
+                            } else {
+                                to_supervisor.extend(frame(Kind::Input, &forward));
+                            }
+                        }
+                        if detached {
+                            if paced {
+                                flush_pending_input(
+                                    &mut pending_input,
+                                    &mut input_credit,
+                                    &mut to_supervisor,
+                                );
+                                let total = dropped_bytes.saturating_add(pending_input.len());
+                                pending_input.clear();
+                                pending_input.shrink_to(0);
+                                dropped_bytes = 0;
+                                if total > 0 {
+                                    let notice = dropped_on_detach_notice(total);
+                                    let _ = show(&mut errors, notice.as_bytes(), &mut || {});
+                                }
+                            }
+                            to_supervisor.extend(frame(Kind::Detach, &[]));
+                            reading = false;
+                            detaching = Some(Instant::now() + INTRODUCTION);
+                        }
+                    } else {
+                        to_supervisor.extend(frame(Kind::Input, &buffer[..n]));
+                        if paced {
+                            input_credit = input_credit.saturating_sub(n);
+                        }
+                    }
+                }
             }
         }
         if files[0].revents & libc::POLLOUT != 0 && pass_on(&socket, &mut to_supervisor).is_err() {
-            // The last output and the reason for the end may still wait to be read.
+            // The last output, `Detached`, `TakenOver`, or the reason for the end may still wait
+            // to be read. Preserve any locally buffered count so `Kind::TakenOver` still reports it.
+            if paced {
+                dropped_bytes = dropped_bytes.saturating_add(pending_input.len());
+            }
             to_supervisor.clear();
+            pending_input.clear();
+            pending_input.shrink_to(0);
             reading = false;
         }
         if files[0].revents & !libc::POLLOUT == 0 {
@@ -1061,11 +2406,11 @@ pub fn connect_launcher_channel(
         }
         match socket.read(&mut buffer) {
             Err(e) if later(&e) => continue,
-            Ok(0) | Err(_) => return lost(ready),
+            Ok(0) | Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
             Ok(n) => incoming.0.extend(&buffer[..n]),
         }
         let mut took = || {
-            if told.elapsed() >= SIGN_OF_LIFE {
+            if detaching.is_none() && told.elapsed() >= SIGN_OF_LIFE {
                 told = Instant::now();
                 to_supervisor.extend(frame(Kind::Took, &[]));
                 // If this goes wrong, the next round finds out.
@@ -1075,17 +2420,64 @@ pub fn connect_launcher_channel(
         loop {
             let shown = match incoming.next() {
                 Ok(None) => break,
-                Ok(Some((Kind::Output, bytes))) => {
+                Ok(Some((Kind::Detached, _))) => {
+                    if detaching.is_some() {
+                        return Ok(ChannelOutcome::Detached);
+                    }
+                    return lost(ready).map(ChannelOutcome::Outcome);
+                }
+                Ok(Some((Kind::TakenOver, _))) => {
+                    if paced {
+                        let drained = owners_terminal.as_mut().map_or(0, OwnersTerminal::drain);
+                        let total = dropped_bytes
+                            .saturating_add(pending_input.len())
+                            .saturating_add(drained);
+                        if total > 0 {
+                            let notice = dropped_on_detach_notice(total);
+                            let _ = show(&mut errors, notice.as_bytes(), &mut || {});
+                        }
+                    }
+                    return Ok(ChannelOutcome::TakenOver);
+                }
+                Ok(Some((Kind::InputCredit, bytes))) => {
+                    if paced
+                        && detaching.is_none()
+                        && let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice())
+                    {
+                        let grant = u32::from_be_bytes(raw) as usize;
+                        input_credit = input_credit.saturating_add(grant).min(INPUT_WINDOW);
+                        if grant > 0 {
+                            stalled_since = None;
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(Some((
+                    Kind::ReplayOutput
+                    | Kind::ReplayErrorOutput
+                    | Kind::ReplayEnd
+                    | Kind::Output
+                    | Kind::ErrorOutput,
+                    _,
+                ))) if detaching.is_some() => Ok(()),
+                Ok(Some((Kind::ReplayOutput | Kind::Output, bytes))) => {
                     show(&mut output, &clean_output.filter(&bytes), &mut took)
                 }
-                Ok(Some((Kind::ErrorOutput, bytes))) => {
+                Ok(Some((Kind::ReplayErrorOutput | Kind::ErrorOutput, bytes))) => {
                     show(&mut errors, &clean_errors.filter(&bytes), &mut took)
                 }
+                Ok(Some((Kind::ReplayEnd, _))) => Ok(()),
                 Ok(Some((kind, content))) => match parse(kind, &content) {
                     Ok(SupervisorMessage::Refused { refusal }) => {
-                        return Ok(RunOutcome::Refused(refusal));
+                        return Ok(ChannelOutcome::Outcome(RunOutcome::Refused(refusal)));
                     }
-                    Ok(SupervisorMessage::Ended { end }) => return Ok(RunOutcome::Finished(end)),
+                    Ok(SupervisorMessage::Ended { end }) => {
+                        if detaching.is_none() {
+                            let _ = show(&mut output, &clean_output.finish(), &mut took);
+                            let _ = show(&mut errors, &clean_errors.finish(), &mut took);
+                        }
+                        return Ok(ChannelOutcome::Outcome(RunOutcome::Finished(end)));
+                    }
                     Ok(SupervisorMessage::Ready) => {
                         if let Some(started) = started.take() {
                             started();
@@ -1094,27 +2486,46 @@ pub fn connect_launcher_channel(
                         reading = true;
                         // The command runs, so a terminal that is gone by now is a closed one
                         // and no refusal.
-                        let taken = has_tty.then(OwnersTerminal::take).transpose();
+                        let taken = has_tty
+                            .then(|| OwnersTerminal::take_for(!yard_has_tty))
+                            .transpose();
                         taken.map(|terminal| owners_terminal = terminal)
                     }
-                    Err(_) => return lost(ready),
+                    Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
                 },
-                Err(_) => return lost(ready),
+                Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
             };
             if shown.is_err() {
-                return Ok(cut(EndReason::TerminalClosed));
+                return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
             }
         }
     }
 }
 
-/// The connection broke. Before `Ready`, the command has not run.
+/// Moves as many locally buffered input bytes as `credit` allows into `to_supervisor`, keeping
+/// `Pump::to_command` strictly below `CHUNK` so control frames such as `Kind::Detach` never stall.
+fn flush_pending_input(
+    pending: &mut VecDeque<u8>,
+    credit: &mut usize,
+    to_supervisor: &mut Vec<u8>,
+) {
+    while *credit > 0 && !pending.is_empty() && to_supervisor.len() < CHUNK {
+        let (first, _) = pending.as_slices();
+        let take = (*credit).min(first.len()).min(CHUNK);
+        to_supervisor.extend(frame(Kind::Input, &first[..take]));
+        pending.drain(..take);
+        *credit -= take;
+    }
+}
+
+/// The connection broke. Before `Ready`, the start was not confirmed yet, though the command may
+/// already have run.
 fn lost(ready: bool) -> SandyardResult<RunOutcome> {
     if ready {
         return Ok(cut(EndReason::SupervisorError));
     }
     Err(broken(
-        "The supervisor of the yard ended before the command started, and gave no reason.",
+        "The yard ended before it confirmed the start. The command may have run.",
     ))
 }
 
@@ -1148,6 +2559,308 @@ fn show(to: &mut File, mut bytes: &[u8], took: &mut impl FnMut()) -> SandyardRes
         }
     }
     Ok(())
+}
+
+fn connect_existing_run_socket(socket_path: &Path) -> SandyardResult<UnixStream> {
+    let name = socket_path
+        .file_name()
+        .ok_or_else(|| broken("The socket of the run has no name."))?;
+    let dir_path = socket_path.parent().unwrap_or(Path::new("/"));
+    let Some(dir) = optional_anchor(dir_path)? else {
+        return Err(Refusal::new(
+            RefusalKind::YardStopped,
+            "The yard is not running.",
+        ));
+    };
+    private(&dir)?;
+    let opened = UnixStream::connect(pinned(&dir).join(name));
+    let socket = match opened {
+        Ok(socket) => socket,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            return Err(Refusal::new(
+                RefusalKind::YardStopped,
+                "The yard is not running.",
+            ));
+        }
+        Err(e) => return Err(failed("reach the supervisor of the yard")(e)),
+    };
+    crate::control::check_peer_owner(&socket)?;
+    Ok(socket)
+}
+
+/// Opens a post-handoff `attach` session on `RUN.sock` of a running yard, taking over from any
+/// currently attached terminal and returning a [`LauncherChannel`] carrying replay and live output.
+pub fn open_attach_session(socket_path: &Path, has_tty: bool) -> SandyardResult<LauncherChannel> {
+    let req = PostClientRequest::Attach {
+        has_tty,
+        size: if has_tty {
+            size_of_terminal(&io::stdout()).to_vec()
+        } else {
+            Vec::new()
+        },
+        paced: true,
+    };
+    validate_post_client_request(&req)?;
+    let mut socket = connect_existing_run_socket(socket_path)?;
+    let payload = serde_json::to_vec(&req).map_err(|e| broken(e.to_string()))?;
+    socket
+        .set_write_timeout(Some(MEETING))
+        .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
+        .map_err(failed("send attach request"))?;
+    socket
+        .set_read_timeout(Some(MEETING))
+        .map_err(failed("wait for attach reply"))?;
+    let mut head = [0u8; HEADER];
+    if let Err(e) = socket.read_exact(&mut head) {
+        return Err(
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ) {
+                Refusal::with_code(
+                    RefusalKind::InvalidCommand,
+                    "version-mismatch",
+                    "The yard refused the attach request. If the yard was started by an older Sandyard version, restart it or attach with the matching binary.",
+                )
+            } else {
+                failed("receive attach reply")(e)
+            },
+        );
+    }
+    let (kind, length) = header(head)?;
+    match kind {
+        Kind::Taken if length == 1 => {
+            let mut flag = [0u8; 1];
+            socket
+                .read_exact(&mut flag)
+                .map_err(failed("receive attach handshake"))?;
+            let _ = socket.set_read_timeout(None);
+            let _ = socket.set_write_timeout(None);
+            Ok(LauncherChannel {
+                socket,
+                has_tty,
+                yard_has_tty: flag[0] == 1,
+                paced: true,
+            })
+        }
+        Kind::Message => {
+            let mut body = vec![0u8; length];
+            socket
+                .read_exact(&mut body)
+                .map_err(failed("receive attach refusal"))?;
+            match parse(kind, &body)? {
+                SupervisorMessage::Refused { refusal } => Err(refusal),
+                _ => Err(broken("The supervisor sent an unexpected attach reply.")),
+            }
+        }
+        _ => Err(broken("The supervisor sent an unexpected attach frame.")),
+    }
+}
+
+/// Opens a post-handoff `open exec` session on `RUN.sock` of a running yard, returning a
+/// [`LauncherChannel`] that can be driven with [`connect_launcher_channel`] or
+/// [`run_exec_collect`].
+pub fn open_exec_session(
+    socket_path: &Path,
+    command: &[String],
+    has_tty: bool,
+    shell: bool,
+) -> SandyardResult<LauncherChannel> {
+    let req = RunSocketRequest::OpenExec {
+        command: command.to_vec(),
+        has_tty,
+        size: if has_tty {
+            size_of_terminal(&io::stdout()).to_vec()
+        } else {
+            Vec::new()
+        },
+        shell,
+    };
+    validate_run_socket_request(&req)?;
+    let mut socket = connect_existing_run_socket(socket_path)?;
+    let payload = serde_json::to_vec(&req).map_err(|e| broken(e.to_string()))?;
+    socket
+        .write_all(&frame(Kind::Request, &payload))
+        .map_err(failed("send exec request"))?;
+    Ok(LauncherChannel {
+        socket,
+        has_tty,
+        yard_has_tty: has_tty,
+        paced: false,
+    })
+}
+
+/// Drives an [`open_exec_session`] channel to completion without touching the caller's own
+/// terminal, passing `stdin_data` after `Ready` and returning `(end, filtered_stdout, filtered_stderr)`.
+pub fn run_exec_collect(
+    channel: LauncherChannel,
+    stdin_data: &[u8],
+) -> SandyardResult<(RunEnd, Vec<u8>, Vec<u8>)> {
+    let mut socket = channel.socket;
+    socket
+        .set_nonblocking(true)
+        .map_err(failed("prepare exec connection"))?;
+    let (mut clean_out, mut clean_err) = (OutputFilter::new(), OutputFilter::new());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut incoming = Incoming::default();
+    let mut outbound = Vec::new();
+    let mut sent_input = false;
+    let mut ready = false;
+    let mut buf = vec![0u8; CHUNK];
+
+    loop {
+        if ready && !sent_input {
+            for piece in stdin_data.chunks(CHUNK) {
+                outbound.extend(frame(Kind::Input, piece));
+            }
+            outbound.extend(frame(Kind::InputEnd, &[]));
+            sent_input = true;
+        }
+        let events = if outbound.is_empty() {
+            libc::POLLIN
+        } else {
+            libc::POLLIN | libc::POLLOUT
+        };
+        let mut pfds = [watch(Some(&socket), events)];
+        wait(&mut pfds, Some(MEETING), None)?;
+        if pfds[0].revents == 0 {
+            return Err(broken("Timed out waiting for exec session."));
+        }
+        if pfds[0].revents & libc::POLLOUT != 0 && pass_on(&socket, &mut outbound).is_err() {
+            outbound.clear();
+        }
+        if pfds[0].revents & !libc::POLLOUT == 0 {
+            continue;
+        }
+        match socket.read(&mut buf) {
+            Err(e) if later(&e) => continue,
+            Ok(0) => {
+                let message = if ready {
+                    "The connection to the yard closed before the command finished."
+                } else {
+                    "The yard ended before it confirmed the start. The command may have run."
+                };
+                return Err(Refusal::new(RefusalKind::YardStopped, message));
+            }
+            Err(e) => return Err(failed("read from exec connection")(e)),
+            Ok(n) => incoming.0.extend_from_slice(&buf[..n]),
+        }
+        while let Some((kind, content)) = incoming.next()? {
+            match kind {
+                Kind::Output => clean_out.filter_into(&content, &mut stdout),
+                Kind::ErrorOutput => clean_err.filter_into(&content, &mut stderr),
+                _ => match parse(kind, &content)? {
+                    SupervisorMessage::Ready => ready = true,
+                    SupervisorMessage::Refused { refusal } => return Err(refusal),
+                    SupervisorMessage::Ended { end } => {
+                        stdout.extend(clean_out.finish());
+                        stderr.extend(clean_err.finish());
+                        return Ok((end, stdout, stderr));
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Connects to `127.0.0.1:port` on a running yard's loopback interface over `RUN.sock`, returning
+/// a bidirectional [`UnixStream`] once the starter confirms the port is open inside the yard.
+pub fn open_port_stream(socket_path: &Path, port: u16) -> SandyardResult<UnixStream> {
+    let req = RunSocketRequest::OpenPort { port };
+    validate_run_socket_request(&req)?;
+    let mut socket = connect_existing_run_socket(socket_path)?;
+    let payload = serde_json::to_vec(&req).map_err(|e| broken(e.to_string()))?;
+    socket
+        .set_write_timeout(Some(MEETING))
+        .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
+        .map_err(failed("send port request"))?;
+    socket
+        .set_read_timeout(Some(MEETING))
+        .map_err(failed("wait for port reply"))?;
+    let mut head = [0u8; HEADER];
+    if let Err(e) = socket.read_exact(&mut head) {
+        return Err(if e.kind() == ErrorKind::UnexpectedEof {
+            Refusal::new(RefusalKind::YardStopped, "The yard refused the connection.")
+        } else {
+            failed("receive port reply")(e)
+        });
+    }
+    let (kind, length) = header(head)?;
+    match kind {
+        Kind::PortOpened => {
+            let _ = socket.set_read_timeout(None);
+            let _ = socket.set_write_timeout(None);
+            Ok(socket)
+        }
+        Kind::Message => {
+            let mut body = vec![0u8; length];
+            socket
+                .read_exact(&mut body)
+                .map_err(failed("receive port refusal"))?;
+            match parse(kind, &body)? {
+                SupervisorMessage::Refused { refusal } => Err(refusal),
+                _ => Err(broken("The supervisor sent an unexpected port reply.")),
+            }
+        }
+        _ => Err(broken("The supervisor sent an unexpected port frame.")),
+    }
+}
+
+pub(crate) fn write_run_reply(stream: &OwnedFd, payload: &[u8]) {
+    let bytes = frame(Kind::Output, payload);
+    // SAFETY: `stream` is an open socket descriptor and `bytes` is a live slice.
+    let _ = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+}
+
+/// Sends a validated one-shot post-handoff request on a connected, peer-verified `RUN.sock`
+/// stream and returns the supervisor's reply payload, or its [`Refusal`] when refused or stopped.
+pub(crate) fn call_run_socket(
+    mut socket: UnixStream,
+    req: &RunSocketRequest,
+    timeout: Duration,
+) -> SandyardResult<Vec<u8>> {
+    validate_run_socket_request(req)?;
+    let payload = serde_json::to_vec(req).map_err(|e| broken(e.to_string()))?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
+        .map_err(failed("send request to the yard"))?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(failed("wait for reply from the yard"))?;
+    let mut head = [0u8; HEADER];
+    if let Err(e) = socket.read_exact(&mut head) {
+        return Err(
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ) {
+                Refusal::new(RefusalKind::YardStopped, "The yard refused the connection.")
+            } else {
+                failed("receive reply from the yard")(e)
+            },
+        );
+    }
+    let (kind, length) = header(head)?;
+    let mut body = vec![0u8; length];
+    socket
+        .read_exact(&mut body)
+        .map_err(failed("receive reply body from the yard"))?;
+    match kind {
+        Kind::Output => Ok(body),
+        Kind::Message => match parse(kind, &body)? {
+            SupervisorMessage::Refused { refusal } => Err(refusal),
+            _ => Err(broken("The supervisor sent an unexpected reply.")),
+        },
+        _ => Err(broken("The supervisor sent an unexpected reply frame.")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,16 +3288,38 @@ const SIGNALS: [libc::c_int; 7] = [
     libc::SIGWINCH,
 ];
 
+#[derive(Default)]
+struct PasteActivity {
+    last_input: Option<Instant>,
+}
+
+impl PasteActivity {
+    fn record(&mut self, n: usize, cap: usize, now: Instant) {
+        // Keys, arrows and short terminal replies fit in 64 bytes, but credit can split a larger paste.
+        const SHORT_INPUT: usize = 64;
+        if n > SHORT_INPUT || n == cap {
+            self.last_input = Some(now);
+        }
+    }
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last_input
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(300))
+    }
+}
+
 /// The owner's terminal passes on every key. Dropping this value gives the old terminal back,
 /// and so do `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` and `SIGTSTP`. Any other signal that ends or
 /// stops the launcher leaves the terminal as it is.
 struct OwnersTerminal {
+    paste: PasteActivity,
+    drain_on_exit: Option<libc::termios>,
     old_mask: libc::sigset_t,
     old_actions: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl OwnersTerminal {
-    fn take() -> SandyardResult<Self> {
+    fn take_for(keep_opost: bool) -> SandyardResult<Self> {
         let setup = failed("prepare the terminal");
         // SAFETY: the structures hold only numbers, for which zero is a valid value. All of them
         // are live during their calls. The handler uses only what is made for handlers.
@@ -1593,6 +3328,9 @@ impl OwnersTerminal {
             check(libc::tcgetattr(0, &raw mut before)).map_err(&setup)?;
             let mut raw = before;
             libc::cfmakeraw(&raw mut raw);
+            if keep_opost {
+                raw.c_oflag = before.c_oflag;
+            }
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
             // Never freed, because a signal can come at any time.
@@ -1609,6 +3347,8 @@ impl OwnersTerminal {
             let mut this = Self {
                 old_mask,
                 old_actions: Vec::new(),
+                paste: PasteActivity::default(),
+                drain_on_exit: None,
             };
             for signal in SIGNALS {
                 let mut action: libc::sigaction = std::mem::zeroed();
@@ -1626,13 +3366,65 @@ impl OwnersTerminal {
             }
             RESIZED.store(true, Ordering::Relaxed);
             check(libc::tcsetattr(0, libc::TCSANOW, &raw const raw)).map_err(&setup)?;
+            this.drain_on_exit = Some(raw);
             Ok(this)
         }
+    }
+
+    // A paste can still be blocked on the terminal even after tcflush frees space.
+    // Takeover needs the count before Drop. Other exits drain here through Drop.
+    fn drain(&mut self) -> usize {
+        let Some(mut raw) = self.drain_on_exit.take() else {
+            return 0;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        const QUIET: Duration = Duration::from_millis(100);
+        // A gap between chunks can leave the terminal empty at the first poll.
+        let mut idle = Instant::now();
+        if self.paste.recent(idle) {
+            idle += QUIET;
+        }
+        let mut total = 0usize;
+        let mut buffer = [0u8; 4096];
+        let mut poll = [watch(Some(&io::stdin()), libc::POLLIN)];
+        while Instant::now() < deadline && in_front() {
+            let timeout = idle.min(deadline).saturating_duration_since(Instant::now());
+            if wait(&mut poll, Some(timeout), None).is_err() {
+                break;
+            }
+            if poll[0].revents & libc::POLLIN == 0 {
+                if poll[0].revents != 0 || Instant::now() >= idle {
+                    break;
+                }
+                continue;
+            }
+            if !in_front() {
+                break;
+            }
+            if total == 0 {
+                // VMIN=0 prevents a read from blocking if readiness changes. O_NONBLOCK
+                // would also affect the shell's copy of the file description.
+                raw.c_cc[libc::VMIN] = 0;
+                // SAFETY: raw is live and contains the terminal settings from take_for.
+                if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw const raw) } != 0 {
+                    break;
+                }
+            }
+            // SAFETY: the writable buffer lives for the call and has the given size.
+            let n = unsafe { libc::read(0, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if n <= 0 {
+                break;
+            }
+            total = total.saturating_add(n as usize);
+            idle = Instant::now() + QUIET;
+        }
+        total
     }
 }
 
 impl Drop for OwnersTerminal {
     fn drop(&mut self) {
+        self.drain();
         give_back();
         MODES.store(ptr::null_mut(), Ordering::Release);
         // SAFETY: gives back exactly what `take` has read.
@@ -1739,6 +3531,37 @@ mod tests {
     use crate::yards::try_lock_yard;
 
     #[test]
+    fn only_large_or_credit_limited_reads_start_the_paste_wait() {
+        let mut paste = PasteActivity::default();
+        let start = Instant::now();
+        for n in [1, 2, 3, b"exit\r".len(), 64] {
+            paste.record(n, CHUNK, start);
+            assert!(!paste.recent(start));
+        }
+        for (n, cap) in [(65, CHUNK), (4096, CHUNK), (8, 8)] {
+            let mut paste = PasteActivity::default();
+            paste.record(n, cap, start);
+            let later = start + Duration::from_millis(299);
+            paste.record(1, CHUNK, later);
+            assert!(paste.recent(later));
+            assert!(!paste.recent(start + Duration::from_millis(300)));
+        }
+    }
+
+    #[test]
+    fn credit_after_failed_write_preserves_the_takeover_count() {
+        let mut dropped = 123;
+        assert_eq!(resumed_reading_notice(false, 4096, &mut dropped), None);
+        assert_eq!(dropped, 123);
+        assert!(
+            resumed_reading_notice(true, 4096, &mut dropped)
+                .unwrap()
+                .contains("123 bytes")
+        );
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
     fn messages_arrive_whole_in_any_pieces() {
         let all = [frame(Kind::Input, b"one"), frame(Kind::InputEnd, b"")].concat();
         let mut incoming = Incoming::default();
@@ -1756,6 +3579,7 @@ mod tests {
         for (kind, limit) in [
             (Kind::Lock, 8),
             (Kind::Size, 8),
+            (Kind::InputCredit, 4),
             (Kind::Input, CHUNK),
             (Kind::Output, CHUNK),
             (Kind::Message, LONGEST_MESSAGE),
@@ -1885,11 +3709,16 @@ mod tests {
 
         let mut all = Incoming::default();
         launcher.socket.read_to_end(&mut all.0).unwrap();
-        let (mut output, mut messages) = (0, Vec::new());
+        let (mut output, mut messages, mut saw_last) = (0, Vec::new(), false);
         while let Some((kind, content)) = all.next().unwrap() {
             match kind {
                 Kind::Output => output += content.len(),
-                _ => messages.push(parse(kind, &content).unwrap()),
+                Kind::InputCredit => assert!(!saw_last, "credit frame followed the last message"),
+                _ => {
+                    let msg = parse(kind, &content).unwrap();
+                    saw_last = !matches!(msg, SupervisorMessage::Ready);
+                    messages.push(msg);
+                }
             }
         }
         assert_eq!((output, all.0.len()), (written, 0));
@@ -1910,5 +3739,394 @@ mod tests {
         let (kind, content) = incoming.next().unwrap().unwrap();
         assert_eq!(parse(kind, &content).unwrap(), broken_run());
         parse(Kind::Output, &content).unwrap_err();
+    }
+
+    #[test]
+    fn replay_tap_records_raw_bytes_in_order() {
+        use std::sync::{Arc, Mutex};
+
+        type RecordedChunks = Vec<(bool, Vec<u8>)>;
+
+        #[derive(Debug)]
+        struct Capture(Arc<Mutex<RecordedChunks>>);
+        impl ReplayTap for Capture {
+            fn record_output(&mut self, is_stderr: bool, raw_bytes: &[u8]) {
+                self.0.lock().unwrap().push((is_stderr, raw_bytes.to_vec()));
+            }
+        }
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let socket = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::Unattended, false).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        session
+            .set_replay_tap(Box::new(Capture(seen.clone())))
+            .unwrap();
+        let lock = crate::yards::try_lock_yard(&yard).unwrap();
+        let sock_copy = socket.clone();
+        let launcher = thread::spawn(move || handoff_yard_lock(&sock_copy, lock).unwrap());
+        let _held_lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+        let _launcher = launcher.join().unwrap();
+
+        let (_stdin, stdout, stderr) = session.child_stdio().unwrap();
+        File::from(stdout)
+            .write_all(b"raw\x1b]52;c;cGF5bG9hZA==\x07out\n")
+            .unwrap();
+        File::from(stderr).write_all(b"err\n").unwrap();
+        session.finish_output(Instant::now()).unwrap();
+        session.send_message(&broken_run()).unwrap();
+
+        let recorded = seen.lock().unwrap();
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        for (is_err, chunk) in recorded.iter() {
+            if *is_err {
+                err_bytes.extend_from_slice(chunk);
+            } else {
+                out_bytes.extend_from_slice(chunk);
+            }
+        }
+        assert_eq!(out_bytes, b"raw\x1b]52;c;cGF5bG9hZA==\x07out\n");
+        assert_eq!(err_bytes, b"err\n");
+    }
+
+    #[test]
+    fn post_handoff_exec_and_port_requests_require_enable_and_filter_output() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let socket = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::Unattended, false).unwrap();
+        let lock = crate::yards::try_lock_yard(&yard).unwrap();
+        let sock_copy = socket.clone();
+        let launcher = thread::spawn(move || handoff_yard_lock(&sock_copy, lock).unwrap());
+        let _held_lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+        let _launcher = launcher.join().unwrap();
+
+        // Before `enable_requests()`, post-handoff callers are refused with `YardStopped`.
+        assert_eq!(
+            open_port_stream(&socket, 3000).unwrap_err().kind,
+            RefusalKind::YardStopped
+        );
+
+        session.enable_requests().unwrap();
+        // Wait for the pump thread to process `EnableRequests`.
+        let sock_exec = socket.clone();
+        let exec_client = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let ch = open_exec_session(&sock_exec, &["echo".to_owned()], false, false).unwrap();
+                match run_exec_collect(ch, b"hello\n") {
+                    Err(e) if e.kind == RefusalKind::YardStopped && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    other => return other.unwrap(),
+                }
+            }
+        });
+
+        let mut pfds = [watch(Some(&session.request_poll_fd()), libc::POLLIN)];
+        wait(&mut pfds, Some(Duration::from_secs(5)), None).unwrap();
+        let accepted = session.try_recv_request().expect("accepted exec request");
+        match accepted.request {
+            RunSocketRequest::OpenExec {
+                command,
+                has_tty,
+                shell,
+                ..
+            } => {
+                assert_eq!(command, vec!["echo".to_owned()]);
+                assert!(!has_tty && !shell);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let (mut relay, (child_in, child_out, child_err)) =
+            ExecRelay::new(accepted.stream, false, &[]).unwrap();
+        relay.mark_opened();
+        let child_worker = thread::spawn(move || {
+            let mut got = Vec::new();
+            File::from(child_in).read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"hello\n");
+            // Emit an OSC 52 sequence to verify `run_exec_collect` filters untrusted output.
+            File::from(child_out)
+                .write_all(b"clean\x1b]52;c;ZXY=\x07\n")
+                .unwrap();
+            File::from(child_err)
+                .write_all(b"warn\x1b]0;title\x07\n")
+                .unwrap();
+        });
+        let mut child_done = false;
+        while !exec_client.is_finished() {
+            if child_worker.is_finished() && !child_done {
+                relay.mark_exited(0);
+                child_done = true;
+            }
+            let mut relay_fds = Vec::new();
+            let start = relay.push_poll_fds(&mut relay_fds);
+            wait(&mut relay_fds, Some(Duration::from_millis(20)), None).unwrap();
+            if relay.drive(&relay_fds[start..start + 4]) {
+                break;
+            }
+        }
+        child_worker.join().unwrap();
+        let (end, out, err) = exec_client.join().unwrap();
+        assert_eq!(
+            (end.reason, end.exit_code),
+            (EndReason::CommandExited, Some(0))
+        );
+        assert_eq!(out, b"clean\n");
+        assert_eq!(err, b"warn\n");
+
+        session.close_listener();
+        assert!(!socket.exists());
+        assert_eq!(
+            open_port_stream(&socket, 3000).unwrap_err().kind,
+            RefusalKind::YardStopped
+        );
+    }
+
+    #[test]
+    fn replay_tap_captures_early_output_and_refuses_late_install_after_ready() {
+        type TapLog = Vec<(bool, Vec<u8>)>;
+
+        #[derive(Debug)]
+        struct CollectTap(std::sync::Arc<std::sync::Mutex<TapLog>>);
+        impl ReplayTap for CollectTap {
+            fn record_output(&mut self, is_stderr: bool, raw_bytes: &[u8]) {
+                self.0.lock().unwrap().push((is_stderr, raw_bytes.to_vec()));
+            }
+        }
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let yard_dir = dir.path().join("yard");
+        crate::folders::ensure_private_dir(&yard_dir).unwrap();
+        let lock_path = yard_dir.join(".lock");
+        let lock = crate::yards::try_lock_yard(&yard_dir).unwrap();
+        let socket = dir.path().join("run/RUN.sock");
+
+        let mut session = create_supervisor_io(&socket, RunMode::Unattended, false).unwrap();
+        let (_child_in, child_out, _child_err) = session.child_stdio().unwrap();
+
+        let sock_clone = socket.clone();
+        let launcher_handle = thread::spawn(move || handoff_yard_lock(&sock_clone, lock).unwrap());
+        let _held_lock = session.receive_yard_lock(&lock_path).unwrap();
+        let _launcher = launcher_handle.join().unwrap();
+
+        // Emit early output BEFORE installing the replay tap and BEFORE `Ready`.
+        File::from(child_out).write_all(b"early-chunk\n").unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        session
+            .set_replay_tap(Box::new(CollectTap(recorded.clone())))
+            .unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![(false, b"early-chunk\n".to_vec())]
+        );
+
+        session.record_session_event(SessionEvent::Attached);
+        session.record_session_event(SessionEvent::Detached);
+        assert_eq!(
+            session.drain_session_events(),
+            vec![SessionEvent::Attached, SessionEvent::Detached]
+        );
+
+        // Once `Ready` has flushed live output, installing a new replay tap is refused.
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        assert!(
+            session
+                .set_replay_tap(Box::new(CollectTap(recorded)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dropping_session_without_last_message_never_blocks_on_child_stdio() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let yard_dir = dir.path().join("yard");
+        crate::folders::ensure_private_dir(&yard_dir).unwrap();
+        let lock_path = yard_dir.join(".lock");
+        let lock = crate::yards::try_lock_yard(&yard_dir).unwrap();
+        let socket = dir.path().join("run/RUN.sock");
+
+        let mut session = create_supervisor_io(&socket, RunMode::Interactive, true).unwrap();
+        let sock_clone = socket.clone();
+        let launcher_handle = thread::spawn(move || handoff_yard_lock(&sock_clone, lock).unwrap());
+        let _held_lock = session.receive_yard_lock(&lock_path).unwrap();
+        let _launcher = launcher_handle.join().unwrap();
+
+        // Drop `session` while `child` PTY descriptors are still inside `session` and without
+        // calling `send_message`. `Drop` must finish immediately without hanging on `thread.join()`.
+        let began = Instant::now();
+        drop(session);
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn advance_frame_boundary_keeps_half_sent_frame_and_drops_whole_later_frames() {
+        let f1 = frame(Kind::ReplayOutput, &[b'a'; 100]);
+        let f2 = frame(Kind::ReplayOutput, &[b'b'; 50]);
+        let f3 = frame(Kind::ReplayEnd, &[]);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&f1);
+        buf.extend_from_slice(&f2);
+        buf.extend_from_slice(&f3);
+
+        // Partial write inside header of f1 (2 of 5 header bytes).
+        let rem = advance_frame_boundary(&buf, 0, 2);
+        assert_eq!(rem, f1.len() - 2);
+        let mut sent = buf[..2].to_vec();
+        buf.drain(..2);
+
+        // Next write finishes f1 and writes 20 bytes into f2.
+        let step = rem + 20;
+        let rem = advance_frame_boundary(&buf, rem, step);
+        assert_eq!(rem, f2.len() - 20);
+        sent.extend_from_slice(&buf[..step]);
+        buf.drain(..step);
+
+        // Takeover now keeps only the remainder of f2, drops f3, and appends TakenOver.
+        let mut closing = buf[..rem].to_vec();
+        closing.extend(frame(Kind::TakenOver, &[]));
+        sent.extend_from_slice(&closing);
+
+        let mut parser = Incoming(sent);
+        assert_eq!(
+            parser.next().unwrap(),
+            Some((Kind::ReplayOutput, vec![b'a'; 100]))
+        );
+        assert_eq!(
+            parser.next().unwrap(),
+            Some((Kind::ReplayOutput, vec![b'b'; 50]))
+        );
+        assert_eq!(parser.next().unwrap(), Some((Kind::TakenOver, vec![])));
+        assert_eq!(parser.next().unwrap(), None);
+    }
+
+    /// An attach request omitting `paced: true` (for example from an older binary) is refused with
+    /// a clear version-mismatch message and does not disconnect the current viewer.
+    #[test]
+    fn unpaced_attach_request_is_refused_with_version_mismatch_without_disrupting_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let socket = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::Interactive, true).unwrap();
+        let lock = try_lock_yard(&yard).unwrap();
+        let sock_copy = socket.clone();
+        let launcher_handle = thread::spawn(move || handoff_yard_lock(&sock_copy, lock).unwrap());
+        let _lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+        let _launcher = launcher_handle.join().unwrap();
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        session.enable_requests().unwrap();
+
+        // Wait for the pump thread to process `EnableRequests`, matching the exec test above.
+        let payload = br#"{"op":"attach","has_tty":true,"size":[0,24,0,80,0,0,0,0]}"#;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refusal = loop {
+            let mut old_client = UnixStream::connect(&socket).unwrap();
+            old_client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            old_client
+                .write_all(&frame(Kind::Request, payload))
+                .unwrap();
+            let mut head = [0u8; HEADER];
+            old_client.read_exact(&mut head).unwrap();
+            let (kind, len) = header(head).unwrap();
+            let mut body = vec![0u8; len];
+            old_client.read_exact(&mut body).unwrap();
+            match parse(kind, &body).unwrap() {
+                SupervisorMessage::Refused { refusal }
+                    if refusal.kind == RefusalKind::YardStopped && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                SupervisorMessage::Refused { refusal } => break refusal,
+                other => panic!("expected Refused, got {other:?}"),
+            }
+        };
+        assert_eq!(refusal.code, "version-mismatch", "{refusal:?}");
+        assert!(
+            refusal.message.contains("Sandyard version"),
+            "expected version-mismatch refusal, got: {}",
+            refusal.message
+        );
+        assert!(
+            !session.client_disconnected().unwrap(),
+            "refused unpaced attach must not disrupt the current viewer"
+        );
+        session.send_message(&broken_run()).unwrap();
+    }
+
+    #[test]
+    fn exec_unconfirmed_start_messages_do_not_claim_command_never_ran() {
+        let err = lost(false).unwrap_err();
+        assert_eq!(
+            err.message,
+            "The yard ended before it confirmed the start. The command may have run."
+        );
+
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        let (mut relay, _stdio) = ExecRelay::new(sup_sock, false, &[]).unwrap();
+        relay.mark_open_failed(libc::ETIMEDOUT);
+        let _ = relay.drive(&[]);
+        drop(relay);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let timeout_err = run_exec_collect(ch, b"").unwrap_err();
+        assert_eq!(timeout_err.code, format!("errno-{}", libc::ETIMEDOUT));
+        assert_eq!(
+            timeout_err.message,
+            "The yard did not confirm the start in time. The command may have run."
+        );
+
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        let (mut relay, _stdio) = ExecRelay::new(sup_sock, false, &[]).unwrap();
+        relay.mark_open_failed(libc::EAGAIN);
+        let _ = relay.drive(&[]);
+        drop(relay);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let eagain_err = run_exec_collect(ch, b"").unwrap_err();
+        assert_eq!(eagain_err.code, format!("errno-{}", libc::EAGAIN));
+        assert!(
+            eagain_err
+                .message
+                .starts_with("Could not start the command in the yard: "),
+            "{eagain_err}"
+        );
+
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        drop(sup_sock);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let closed_before_ready = run_exec_collect(ch, b"").unwrap_err();
+        assert_eq!(closed_before_ready.kind, RefusalKind::YardStopped);
+        assert_eq!(
+            closed_before_ready.message,
+            "The yard ended before it confirmed the start. The command may have run."
+        );
     }
 }

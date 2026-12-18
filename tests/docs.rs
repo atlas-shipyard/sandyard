@@ -118,6 +118,81 @@ fn the_page_of_refusals_has_each_code_once() {
         ("stopped", include_str!("../src/supervisor.rs")),
         ("terminal-closed", include_str!("../src/supervisor.rs")),
         ("time-limit", include_str!("../src/supervisor.rs")),
+        ("yard-not-confirmed", include_str!("../src/control.rs")),
+        ("version-mismatch", include_str!("../src/terminal.rs")),
+        ("sign-in-and-key", include_str!("../src/presets/grok.rs")),
+        ("method-not-allowed", include_str!("../src/push/pr.rs")),
+        ("path-not-allowed", include_str!("../src/push/pr.rs")),
+        ("host-not-allowed", include_str!("../src/push/pr.rs")),
+        ("headers-too-large", include_str!("../src/push/pr.rs")),
+        ("invalid-request", include_str!("../src/push/pr.rs")),
+        ("request-timeout", include_str!("../src/push/pr.rs")),
+        (
+            "transfer-encoding-refused",
+            include_str!("../src/push/pr.rs"),
+        ),
+        (
+            "content-encoding-refused",
+            include_str!("../src/push/pr.rs"),
+        ),
+        ("expectation-failed", include_str!("../src/push/pr.rs")),
+        (
+            "content-type-not-allowed",
+            include_str!("../src/push/pr.rs"),
+        ),
+        ("missing-content-length", include_str!("../src/push/pr.rs")),
+        ("body-too-large", include_str!("../src/push/pr.rs")),
+        ("truncated-body", include_str!("../src/push/pr.rs")),
+        ("invalid-json", include_str!("../src/push/pr.rs")),
+        ("duplicate-json-key", include_str!("../src/push/pr.rs")),
+        ("unknown-field", include_str!("../src/push/pr.rs")),
+        ("missing-field", include_str!("../src/push/pr.rs")),
+        ("invalid-title", include_str!("../src/push/pr.rs")),
+        ("invalid-body", include_str!("../src/push/pr.rs")),
+        ("head-owner-mismatch", include_str!("../src/push/pr.rs")),
+        ("invalid-head-branch", include_str!("../src/push/pr.rs")),
+        ("head-branch-not-allowed", include_str!("../src/push/pr.rs")),
+        ("invalid-base-branch", include_str!("../src/push/pr.rs")),
+        ("invalid-repository", include_str!("../src/push/pr.rs")),
+        ("pushing-config-invalid", include_str!("../src/push/pr.rs")),
+        ("pushing-disabled", include_str!("../src/push/pr.rs")),
+        ("repository-mismatch", include_str!("../src/push/pr.rs")),
+        ("app-credentials-missing", include_str!("../src/push/pr.rs")),
+        ("app-id-mismatch", include_str!("../src/push/pr.rs")),
+        (
+            "github-endpoint-unavailable",
+            include_str!("../src/push/pr.rs"),
+        ),
+        ("token-mint-failed", include_str!("../src/push/pr.rs")),
+        ("github-redirect-refused", include_str!("../src/push/pr.rs")),
+        ("github-request-failed", include_str!("../src/push/pr.rs")),
+        ("github-rejected", include_str!("../src/push/pr.rs")),
+        ("github-error", include_str!("../src/push/pr.rs")),
+        (
+            "github-malformed-response",
+            include_str!("../src/push/pr.rs"),
+        ),
+        (
+            "result-unknown-after-post",
+            include_str!("../src/push/pr.rs"),
+        ),
+        (
+            "result-unknown-malformed-201",
+            include_str!("../src/push/pr.rs"),
+        ),
+        ("key-request", include_str!("../src/routes.rs")),
+        ("key-host", include_str!("../src/routes.rs")),
+        ("key-placeholder", include_str!("../src/routes.rs")),
+        ("key-header", include_str!("../src/routes.rs")),
+        ("key-method", include_str!("../src/routes.rs")),
+        ("key-path", include_str!("../src/routes.rs")),
+        ("key-missing", include_str!("../src/routes.rs")),
+        ("key-rebound", include_str!("../src/routes.rs")),
+        ("key-server", include_str!("../src/routes.rs")),
+        ("key-tls", include_str!("../src/routes.rs")),
+        ("key-redirect", include_str!("../src/routes.rs")),
+        ("key-answer", include_str!("../src/routes.rs")),
+        ("key-internal", include_str!("../src/routes.rs")),
     ];
     for (code, source) in others {
         assert!(source.contains(&format!("\"{code}\"")), "{code}");
@@ -143,19 +218,72 @@ fn the_page_of_refusals_has_each_code_once() {
 #[test]
 fn the_page_of_agents_has_each_server_and_locked_place() {
     let page = page("agents.md");
-    let (claude, codex) = page.split_once("\n## Codex\n").unwrap();
-    for (kind, part) in [(PresetKind::Claude, claude), (PresetKind::Codex, codex)] {
+    let (claude, rest) = page.split_once("\n## Codex\n").unwrap();
+    let (codex, grok) = rest.split_once("\n## Grok Build\n").unwrap();
+    let (grok, omp) = grok.split_once("\n## OMP\n").unwrap();
+    let parts = [
+        (PresetKind::Omp, omp),
+        (PresetKind::Claude, claude),
+        (PresetKind::Codex, codex),
+        (PresetKind::Grok, grok),
+    ];
+    for (kind, part) in parts {
         let preset = get_preset(kind).unwrap();
+        // The table of servers names exactly the servers of the preset, in its order.
+        let servers: Vec<&str> = part
+            .split("\n### Servers\n")
+            .nth(1)
+            .unwrap()
+            .split("\n### ")
+            .next()
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+            .collect();
+        let hosts: Vec<&str> = preset.default_servers.iter().map(|s| &*s.host).collect();
+        assert_eq!(servers, hosts, "{kind}");
         for server in &preset.default_servers {
-            assert!(part.contains(&server.host), "{}", server.host);
+            assert_eq!(server.port, 443, "{kind}");
         }
+        // Each locked place stands in its list with its whole path.
+        let locked = part.split("\n### Locked\n").nth(1).unwrap();
+        let locked = locked.split("\n### ").next().unwrap();
         for place in &preset.protected_paths {
+            let path = place.relative_path.to_str().unwrap();
+            let shown = locked
+                .lines()
+                .any(|line| line.starts_with(&format!("- `{path}`")));
             let name = place.relative_path.file_name().unwrap().to_str().unwrap();
-            assert!(part.contains(name), "{name}");
+            // The older parts name some places only in a sentence: files that are restored or
+            // cleaned before each start, and Claude Code's folder `.claude/` above its list.
+            assert!(
+                shown
+                    || (!matches!(kind, PresetKind::Grok | PresetKind::Omp) && part.contains(name)),
+                "{path}"
+            );
         }
         let sign_in = preset.sign_in_rel_path.to_str().unwrap();
-        assert!(part.contains(sign_in), "{sign_in}");
+        assert!(part.contains(&format!("`{sign_in}`")), "{sign_in}");
+        let hint = &preset.blocked_hint_instruction;
+        assert!(hint.contains("/run/sandyard/blocked"), "{kind}");
     }
+    // The list of Grok's locked places has nothing else in it.
+    let locked = grok.split("\n### Locked\n").nth(1).unwrap();
+    let locked = locked.split("\n### ").next().unwrap();
+    let listed: Vec<&str> = locked
+        .lines()
+        .filter_map(|line| line.strip_prefix("- `")?.split('`').next())
+        .collect();
+    let preset = get_preset(PresetKind::Grok).unwrap();
+    let mut places: Vec<&str> = preset
+        .protected_paths
+        .iter()
+        .map(|p| p.relative_path.to_str().unwrap())
+        .collect();
+    let mut listed_sorted = listed.clone();
+    listed_sorted.sort_unstable();
+    places.sort_unstable();
+    assert_eq!(listed_sorted, places);
 }
 
 fn attrs<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
@@ -281,4 +409,33 @@ fn index_html_loads_nothing_from_outside() {
             "URL in <script>"
         );
     }
+}
+
+#[test]
+fn the_page_of_limits_names_what_pixi_does_not_solve() {
+    let text = page("limits.md");
+    let (_, rest) = text
+        .split_once("\n## 15. What `pixi` does not solve\n")
+        .expect("docs/limits.md must have section 15 naming what pixi does not solve");
+    let section = rest.split("\n## ").next().unwrap().to_ascii_lowercase();
+    let items: Vec<&str> = section
+        .lines()
+        .filter(|l| l.starts_with("1. ") || l.starts_with("2. ") || l.starts_with("3. "))
+        .collect();
+    assert_eq!(items.len(), 3, "expected 3 numbered items, got {items:?}");
+    let joined = items.join("\n");
+    assert!(
+        joined.contains("system services")
+            && joined.contains("named")
+            && joined.contains("socket")
+            && joined.contains("postgresql"),
+        "must name system services and programs that talk over named sockets (such as PostgreSQL)"
+    );
+    assert!(joined.contains("docker"), "must name Docker");
+    assert!(
+        joined.contains("conda-forge")
+            && joined.contains("packages")
+            && joined.contains("does not have"),
+        "must name packages that conda-forge does not have"
+    );
 }

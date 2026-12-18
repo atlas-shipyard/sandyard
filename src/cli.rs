@@ -136,7 +136,7 @@ pub enum Command {
 
     /// Take a server away from every running yard of the project, and from its rules.
     Deny {
-        /// The server as NAME or NAME:PORT. Without a port it is 443.
+        /// The server as NAME or NAME:PORT. Without a port it is 443, and 80 is always refused.
         #[arg(value_name = "SERVER")]
         target: String,
 
@@ -440,31 +440,6 @@ impl Command {
     }
 }
 
-/// The options that the command line has and the program does not have yet. They refuse before
-/// anything is done, so that a yard never starts without what the owner asked for. When an option
-/// is built, its line goes from here.
-fn refuse_unbuilt(command: &Command) -> SandyardResult<()> {
-    let unbuilt = |what: &str| Err(Refusal::not_built(what));
-    if let Command::Run {
-        read_only,
-        env,
-        detach_keys,
-        ..
-    } = command
-    {
-        if !read_only.is_empty() {
-            return unbuilt("`sandyard run --read-only`");
-        }
-        if !env.is_empty() {
-            return unbuilt("`sandyard run -e`");
-        }
-        if detach_keys.is_some() {
-            return unbuilt("`sandyard run --detach-keys`");
-        }
-    }
-    Ok(())
-}
-
 /// Parses command-line arguments from the process environment and dispatches them.
 pub fn parse_and_dispatch() -> i32 {
     let mut stdout = io::stdout();
@@ -608,8 +583,6 @@ pub fn dispatch_result(
     paths: &SandyardPaths,
     stderr: &mut impl Write,
 ) -> SandyardResult<i32> {
-    // Before anything is done, also the clean-up below.
-    refuse_unbuilt(&cli.command)?;
     // `run` and `delete` do this themselves, at the right place.
     if let Command::Admit { .. } | Command::Diff { .. } | Command::Land { .. } = cli.command {
         run::clean_up(paths);
@@ -981,33 +954,6 @@ pub fn parse_cpus(cpus: f64) -> SandyardResult<u32> {
     Ok((cpus * 100.0).round() as u32)
 }
 
-/// For the test of a command that is not built yet. It stands in the file of that command, and
-/// goes away with the stub there, so that building a command never changes this file. Runs
-/// `sandyard WORDS` against throwaway paths, and asserts that it did nothing and said "not built"
-/// with [`NOT_BUILT_EXIT_CODE`], and that the message names `what`.
-#[cfg(test)]
-pub(crate) fn assert_not_built(words: &[&str], what: &str) {
-    let dir = tempfile::tempdir().expect("create throwaway dir");
-    let paths = SandyardPaths::with_base(dir.path());
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let argv = ["sandyard"].into_iter().chain(words.iter().copied());
-    let code = run_with_args(argv, &paths, &mut out, &mut err);
-    let (out, err) = (
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    );
-    assert_eq!(code, NOT_BUILT_EXIT_CODE, "{words:?}: {err}");
-    assert!(out.is_empty(), "{words:?}: {out}");
-    let start = "sandyard: refused: not-built\n";
-    assert!(
-        err.starts_with(start) && err.contains("not built yet"),
-        "{words:?}: {err}"
-    );
-    assert!(err.contains(what), "{words:?}: {err}");
-    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-    assert!(left.is_empty(), "{words:?} made {left:?}");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1273,24 +1219,10 @@ mod tests {
         }
     }
 
-    /// The options of `run` that are not built yet refuse before anything is done. The commands
-    /// and options that belong to another file say it there, with [`assert_not_built`]. When an
-    /// option of `run` is built, its line goes from here and from `refuse_unbuilt`.
+    /// The commands and options that are not built yet say it in the file that they belong to,
+    /// with [`assert_not_built`]. `run` has no option of that kind now.
     #[test]
-    fn every_option_that_is_not_built_says_so() {
-        for (words, what) in [
-            (
-                &["run", "--read-only", "/a", "--", "true"][..],
-                "`sandyard run --read-only`",
-            ),
-            (&["run", "-e", "A=b", "--", "true"], "`sandyard run -e`"),
-            (
-                &["run", "--detach-keys", "x", "--", "true"],
-                "`sandyard run --detach-keys`",
-            ),
-        ] {
-            assert_not_built(words, what);
-        }
+    fn a_refusal_is_not_a_command_that_is_not_built() {
         // A real refusal is not "not built", and a real mistake of the command line neither.
         assert_ne!(NOT_BUILT_EXIT_CODE, REFUSAL_EXIT_CODE);
         assert_ne!(NOT_BUILT_EXIT_CODE, 0);

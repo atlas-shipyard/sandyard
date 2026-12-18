@@ -14,6 +14,11 @@
 //! On other ports the server may speak first, so the filter connects before it has read
 //! from the yard, and holds the first bytes back until they cannot be plain HTTP any more.
 //!
+//! **Routes.** A name below `sandyard.internal` is recognised after step 2, before the port-80
+//! and list checks. It is accepted only on port 80 and only when it is a route of this run, and
+//! it is never looked up. The filter answers 200 and hands the connection to the route process
+//! ([`crate::routes`]); everything else on port 80 stays refused.
+//!
 //! **Memory.** One connection needs two buffers of [`BUFFER`] bytes, at most [`MAX_HELD`]
 //! bytes that are held back, and what the kernel queues. All of it counts as the yard's.
 
@@ -35,6 +40,8 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, sink};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream, unix::pipe};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -46,6 +53,7 @@ use crate::address::{
 };
 use crate::doorway::{accept_doorway, receive_and_verify_doorway};
 use crate::presets::get_preset;
+use crate::routes::{ROUTE_PORT, hand_over, is_route_name};
 use crate::rules::{load_effective_rules, validate_server_target};
 use crate::types::{
     AllowedServer, ConnectionDecision, EventSource, FilterRoleArgs, FilterSpec, FirstBytesVerdict,
@@ -205,7 +213,7 @@ impl FilterHandle {
 
     /// Adds `server` to the running filter's in-memory list and waits until it is in force.
     pub fn allow_server(&mut self, server: &AllowedServer) -> SandyardResult<()> {
-        let validated = validate_server_target(&server.to_string())?;
+        let validated = listed_server(server)?;
         let _ = self.exchange(&FilterCommand::Allow { server: validated })?;
         Ok(())
     }
@@ -297,6 +305,33 @@ impl Drop for FilterHandle {
     }
 }
 
+/// The routes of a run, as the filter knows them. The route process itself is behind `link`.
+#[derive(Debug, Default)]
+pub struct FilterRoutes {
+    /// The full route names of this run, for example `git.sandyard.internal`.
+    pub names: Vec<String>,
+    /// Servers that this run reaches only through a key route. The filter refuses them, also
+    /// when the rules or a live `allow` list them.
+    pub bound_servers: Vec<AllowedServer>,
+    /// The filter's end of [`crate::routes::route_link`]. Without it, every route name is
+    /// refused as unknown.
+    pub link: Option<OwnedFd>,
+}
+
+/// What the filter reads at its start: the spec, and its routes. The link to the route process
+/// is an open file, so only its number is here.
+#[derive(Debug, Serialize, Deserialize)]
+struct FilterPlan {
+    #[serde(flatten)]
+    spec: FilterSpec,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    bound_servers: Vec<AllowedServer>,
+    #[serde(default)]
+    route_fd: Option<RawFd>,
+}
+
 /// Spawns the `internal-filter` process for one yard.
 ///
 /// `handoff_fd` is the filter's end of the private pair to the wall helper, and `event_fd` the
@@ -311,6 +346,17 @@ pub fn spawn_filter(
     spawn_filter_program(Path::new("/proc/self/exe"), spec, handoff_fd, event_fd)
 }
 
+/// [`spawn_filter`] for a run with routes.
+pub fn spawn_filter_with_routes(
+    spec: &FilterSpec,
+    routes: FilterRoutes,
+    handoff_fd: OwnedFd,
+    event_fd: OwnedFd,
+) -> SandyardResult<FilterHandle> {
+    let program = Path::new("/proc/self/exe");
+    spawn_filter_routed(program, spec, routes, handoff_fd, event_fd)
+}
+
 /// [`spawn_filter`] with another program file. A test is not the Sandyard program itself.
 #[doc(hidden)]
 pub fn spawn_filter_program(
@@ -319,11 +365,36 @@ pub fn spawn_filter_program(
     handoff_fd: OwnedFd,
     event_fd: OwnedFd,
 ) -> SandyardResult<FilterHandle> {
+    spawn_filter_routed(program, spec, FilterRoutes::default(), handoff_fd, event_fd)
+}
+
+/// [`spawn_filter_program`] for a run with routes.
+#[doc(hidden)]
+pub fn spawn_filter_routed(
+    program: &Path,
+    spec: &FilterSpec,
+    routes: FilterRoutes,
+    handoff_fd: OwnedFd,
+    event_fd: OwnedFd,
+) -> SandyardResult<FilterHandle> {
     let failed = |e: io::Error| internal("The filter could not be started", e);
-    let json = serde_json::to_vec(spec).map_err(|e| failed(e.into()))?;
+    for name in &routes.names {
+        if !is_route_name(name) {
+            return Err(internal("A route of the filter has no route name", name));
+        }
+    }
+    let route_link = routes.link;
+    let plan = FilterPlan {
+        spec: spec.clone(),
+        routes: routes.names,
+        bound_servers: routes.bound_servers,
+        route_fd: route_link.as_ref().map(AsRawFd::as_raw_fd),
+    };
+    let json = serde_json::to_vec(&plan).map_err(|e| failed(e.into()))?;
     let (spec_end, mut spec_writer) = io::pipe().map_err(failed)?;
     let (control, filter_end) = StdUnixStream::pair().map_err(failed)?;
     let given = [handoff_fd.as_raw_fd(), event_fd.as_raw_fd()];
+    let link_fd = route_link.as_ref().map(AsRawFd::as_raw_fd);
     let mut command = Command::new(program);
     command
         .args(["internal-filter", "--spec", "/dev/stdin"])
@@ -347,7 +418,7 @@ pub fn spawn_filter_program(
         command.pre_exec(move || {
             let all = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
             check(libc::close_range(3, libc::c_uint::MAX, all))?;
-            for fd in given {
+            for fd in given.into_iter().chain(link_fd) {
                 check(libc::fcntl(fd, libc::F_SETFD, 0))?;
             }
             Ok(())
@@ -355,7 +426,7 @@ pub fn spawn_filter_program(
     }
     let mut child = command.spawn().map_err(failed)?;
     // Closes this process's copies of everything that the filter now owns.
-    drop((command, handoff_fd, event_fd));
+    drop((command, handoff_fd, event_fd, route_link));
     // SAFETY: the child is not waited for yet, so its number cannot belong to another process.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as RawFd;
     let opened = check(pidfd).and_then(|()| spec_writer.write_all(&json));
@@ -421,8 +492,26 @@ fn prepare(
     std::fs::File::open(&args.spec_path)
         .and_then(|file| file.take(MAX_SPEC).read_to_end(&mut json))
         .map_err(failed)?;
-    let spec: FilterSpec = serde_json::from_slice(&json).map_err(|e| failed(e.into()))?;
+    let plan: FilterPlan = serde_json::from_slice(&json).map_err(|e| failed(e.into()))?;
+    let spec = plan.spec;
     let handoff = StdUnixStream::from(take_fd(args.handoff_fd)?);
+    let route_link = match plan.route_fd {
+        Some(fd) => {
+            let link = StdUnixStream::from(take_fd(fd)?);
+            link.set_nonblocking(true).map_err(failed)?;
+            // SAFETY: `link` owns its descriptor, and the `AsyncFd` owns `link` until the filter
+            // ends, so the number stays open and names the same socket all that time.
+            let registered = unsafe { AsyncFd::register_with_interest(link, Interest::WRITABLE) };
+            Some(registered.map_err(|e| failed(io::Error::other(e.to_string())))?)
+        }
+        None => None,
+    };
+    if plan.routes.iter().any(|name| !is_route_name(name)) {
+        return Err(internal(
+            "The filter was given a route without a route name",
+            "",
+        ));
+    }
     let listener = receive_and_verify_doorway(&handoff, spec.helper_pid)?;
     let listener = (listener.set_nonblocking(true))
         .and_then(|()| TcpListener::from_std(listener))
@@ -439,6 +528,9 @@ fn prepare(
         state: Arc::new(Mutex::new(ServerState::new(allowed))),
         rules_watch: AsyncMutex::new(None),
         spec,
+        routes: plan.routes.into_iter().collect(),
+        bound_servers: plan.bound_servers.into_iter().collect(),
+        route_link,
     };
     Ok((filter, listener, events, handoff))
 }
@@ -568,6 +660,11 @@ impl Drop for ActiveConnection {
 
 struct Filter {
     spec: FilterSpec,
+    /// The route names of this run. Only these pass on port 80, and only to the route process.
+    routes: HashSet<String>,
+    /// Reached only through a key route, never directly.
+    bound_servers: HashSet<AllowedServer>,
+    route_link: Option<AsyncFd<StdUnixStream>>,
     request_time: Duration,
     lookup_time: Duration,
     lookups: Arc<Semaphore>,
@@ -659,7 +756,7 @@ impl Filter {
             };
             match command {
                 FilterCommand::Allow { server } => {
-                    let reply = match validate_server_target(&server.to_string()) {
+                    let reply = match listed_server(&server) {
                         Ok(validated) => {
                             self.allow_live(validated);
                             FilterReply::Ok { cut: 0 }
@@ -896,7 +993,25 @@ impl Filter {
         mut report: Report,
         _slot: OwnedSemaphorePermit,
     ) {
-        let (server, held, active) = match self.steps(&mut yard, &mut report).await {
+        let passed = match self.ask(&mut yard, &mut report).await {
+            // A route name never reaches the port-80 and list checks, and is never looked up.
+            Ok((host, port)) if is_route_name(&host) => {
+                match self.route(&mut yard, &host, port).await {
+                    Ok(route) => {
+                        report.allowed_by(ROUTE);
+                        match route_tunnel(yard, route, &report).await {
+                            Ok(()) => report.ended("closed"),
+                            Err(Stop(_, rule)) => report.ended(&rule),
+                        }
+                        return;
+                    }
+                    Err(stop) => Err(stop),
+                }
+            }
+            Ok((host, port)) => self.steps(&mut yard, &host, port, &mut report).await,
+            Err(stop) => Err(stop),
+        };
+        let (server, held, active) = match passed {
             Ok(passed) => passed,
             Err(Stop(status, rule)) => {
                 report.refused(&rule);
@@ -927,15 +1042,8 @@ impl Filter {
         }
     }
 
-    /// The six steps. Returns the server, on port 443 the first bytes for it, and the active
-    /// table registration watching for live `deny`.
-    async fn steps(
-        &self,
-        yard: &mut TcpStream,
-        report: &mut Report,
-    ) -> Result<(TcpStream, Option<Vec<u8>>, ActiveConnection), Stop> {
-        let refused = |r: Refusal| Stop("403 Forbidden", r.code);
-
+    /// Steps 1 and 2: the request, and the name in it.
+    async fn ask(&self, yard: &mut TcpStream, report: &mut Report) -> Result<(String, u16), Stop> {
         // 1. Read the request.
         let raw = timeout(self.request_time, read_request(yard))
             .await
@@ -946,22 +1054,70 @@ impl Filter {
         report.target(&name, port);
 
         // 2. Check the name.
-        let host = check_name(&name).map_err(refused)?;
+        let host = check_name(&name).map_err(|r| Stop("403 Forbidden", r.code))?;
         report.target(&host, port);
+        Ok((host, port))
+    }
+
+    /// A route name after step 2: only port 80, and only a route of this run. The connection is
+    /// handed to the route process before the yard hears 200, so a yard never gets 200 for a
+    /// route that nobody serves.
+    async fn route(&self, yard: &mut TcpStream, host: &str, port: u16) -> Result<UnixStream, Stop> {
+        if port != ROUTE_PORT || !self.routes.contains(host) {
+            return Err(Stop("403 Forbidden", ROUTE_UNKNOWN.to_owned()));
+        }
+        let gone = |_: io::Error| Stop("503 Service Unavailable", ROUTE_GONE.to_owned());
+        let link =
+            (self.route_link.as_ref()).ok_or_else(|| gone(io::ErrorKind::NotConnected.into()))?;
+        let (ours, theirs) = StdUnixStream::pair().map_err(gone)?;
+        loop {
+            let mut ready = link.writable().await.map_err(gone)?;
+            if let Ok(handed) = ready.try_io(|link| hand_over(link.get_ref(), host, &theirs)) {
+                handed.map_err(gone)?;
+                break;
+            }
+        }
+        drop(theirs);
+        let ours = (ours.set_nonblocking(true))
+            .and_then(|()| UnixStream::from_std(ours))
+            .map_err(gone)?;
+        yard.write_all(ESTABLISHED)
+            .await
+            .map_err(|_| Stop::closed(LOST))?;
+        Ok(ours)
+    }
+
+    /// Steps 3 to 6. Returns the server, on port 443 the first bytes for it, and the active
+    /// table registration watching for live `deny`.
+    async fn steps(
+        &self,
+        yard: &mut TcpStream,
+        host: &str,
+        port: u16,
+        report: &mut Report,
+    ) -> Result<(TcpStream, Option<Vec<u8>>, ActiveConnection), Stop> {
+        let refused = |r: Refusal| Stop("403 Forbidden", r.code);
 
         // 3. Re-check disk rules if changed, then check the list and register in the active table
         // under the same lock.
         if port == 80 {
             return Err(Stop("403 Forbidden", PLAIN_HTTP.to_owned()));
         }
+        let server = AllowedServer {
+            host: host.to_owned(),
+            port,
+        };
+        if self.bound_servers.contains(&server) {
+            return Err(Stop("403 Forbidden", KEY_ROUTE_ONLY.to_owned()));
+        }
         self.sync_rules_watch().await;
-        let Some(active) = self.admit_listed(&host, port) else {
+        let Some(active) = self.admit_listed(host, port) else {
             return Err(Stop("403 Forbidden", NOT_ON_LIST.to_owned()));
         };
         let mut cancel = active.cancel();
 
         // 4. Look up once, and check every address.
-        let addresses = race_cancel(self.look_up(&host, port), &mut cancel)
+        let addresses = race_cancel(self.look_up(host, port), &mut cancel)
             .await
             .ok_or_else(|| Stop("403 Forbidden", NOT_ON_LIST.to_owned()))?
             .map_err(refused)?;
@@ -1155,6 +1311,22 @@ async fn tunnel(
     }
 }
 
+/// Passes bytes between the yard and the route process until both directions have ended. The
+/// route process holds its end only for this connection.
+async fn route_tunnel(
+    mut yard: TcpStream,
+    mut route: UnixStream,
+    report: &Report,
+) -> Result<(), Stop> {
+    // Nothing cuts a route connection but its end, or the end of the filter.
+    let (_keep, never) = watch::channel(false);
+    let (from_yard, to_yard) = yard.split();
+    let (from_route, to_route) = route.split();
+    let up = pass(Vec::new(), from_yard, to_route, &report.sent, never.clone());
+    let down = pass(Vec::new(), from_route, to_yard, &report.received, never);
+    try_both(up, down).await
+}
+
 async fn pass(
     first: Vec<u8>,
     mut from: impl AsyncRead + Unpin,
@@ -1285,7 +1457,11 @@ impl Report {
     }
 
     fn allowed(&mut self) {
-        let event = self.event(ConnectionDecision::Allowed, "on-list", 1);
+        self.allowed_by("on-list");
+    }
+
+    fn allowed_by(&mut self, rule: &str) {
+        let event = self.event(ConnectionDecision::Allowed, rule, 1);
         self.decision.take().map(|room| room.send(event));
     }
 
@@ -1352,6 +1528,14 @@ const NOT_ON_LIST: &str = "not-on-list";
 const STOPPED: &str = "filter-stopped";
 const PLAIN_HTTP: &str = "plain-http";
 const NOT_TLS: &str = "not-tls";
+/// A connection that the filter has handed to the route process.
+const ROUTE: &str = "route";
+/// A name below `sandyard.internal` that is no route of this run, or a route on another port.
+const ROUTE_UNKNOWN: &str = RefusalKind::RouteUnknown.default_code();
+/// The run has routes, but its route process cannot take the connection.
+const ROUTE_GONE: &str = "route-unavailable";
+/// A server that this run reaches only through its key route.
+const KEY_ROUTE_ONLY: &str = "key-route-only";
 
 async fn read_request(yard: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(1024);
@@ -1401,6 +1585,12 @@ fn parse_request(raw: &[u8]) -> SandyardResult<(String, u16)> {
             "The request is not the one form of CONNECT that the filter accepts.",
         )
     })
+}
+
+/// A server that a live `allow` may add: the same check as for the rules, so a route name is
+/// never on the list.
+fn listed_server(server: &AllowedServer) -> SandyardResult<AllowedServer> {
+    crate::rules::validate_listed_server(&server.to_string())
 }
 
 /// The same check as for a name in the rules, so a name cannot mean two things.
@@ -1649,6 +1839,9 @@ mod tests {
                 request_timeout_ms: 5_000,
                 dns_timeout_ms: 5_000,
             },
+            routes: HashSet::new(),
+            bound_servers: HashSet::new(),
+            route_link: None,
             request_time: REQUEST_TIME,
             lookup_time: LOOKUP_LIMIT,
             lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),

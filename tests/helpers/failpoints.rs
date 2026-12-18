@@ -62,6 +62,10 @@ pub struct Plan {
     pub shared: Option<u64>,
     pub reserve: Option<u64>,
     pub resolve: bool,
+    /// What `-e` gave. The launcher of a test does not check it, so a test can show that the
+    /// supervisor does.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 /// Ubuntu starts no yard without its rule, and only the workflow installs one.
@@ -141,7 +145,9 @@ pub fn roles() {
     if !role.starts_with("internal-") && !owner {
         return;
     }
-    if let Ok(secs) = fs::read_to_string(home().join(LET_GO)) {
+    if let Some(h) = env::home_dir()
+        && let Ok(secs) = fs::read_to_string(h.join(LET_GO))
+    {
         let secs = secs.parse().unwrap_or_default();
         sandyard::terminal::LET_GO_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
     }
@@ -150,6 +156,7 @@ pub fn roles() {
     // A panic must not leave a function that C has called: that would end in a crash.
     let code = std::panic::catch_unwind(|| match (role.as_str(), plan) {
         ("internal-supervisor", _) => supervisor(),
+        ("internal-starter", _) => starter(),
         (CLEAN, _) if owner => {
             let sweep = clean_dead_runs(&SandyardPaths::from_env().unwrap()).unwrap();
             assert_eq!(sweep.problems, [""; 0]);
@@ -174,7 +181,20 @@ fn supervisor() -> i32 {
         spec_path: value("--spec=").into(),
     };
     let fail = fs::read_to_string(home().join("fail")).unwrap_or_default();
+    let yard_home = fs::read(&args.spec_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SupervisorStartSpec>(&bytes).ok())
+        .map(|spec| spec.layout.yard_home);
     let outcome = run_with_steps(&args, &mut |step| {
+        if step == Step::Folders
+            && fail.starts_with("starter ")
+            && let Some(yard_home) = &yard_home
+        {
+            fs::write(yard_home.join(".tmp/starter-fail"), &fail).unwrap();
+        }
+        if step == Step::Record && fail == "starter stop-after-spawn" {
+            START_COMMAND_MS.store(1_500, std::sync::atomic::Ordering::Relaxed);
+        }
         if fail == format!("fail {step:?}") {
             return Err(Refusal::new(RefusalKind::InternalError, "a planted error"));
         }
@@ -224,6 +244,24 @@ fn supervisor() -> i32 {
         if fail == format!("wait {step:?}") {
             std::thread::sleep(Duration::from_secs(3));
         }
+        if fail == format!("hold {step:?}") {
+            // The test lifts this hold with [`Lab::release`], so that a `deny` can happen while
+            // the start is still held. It gives up after 20 seconds, so a test that forgets
+            // cannot wedge the supervisor forever; when it gives up, an empty `hold-over` marks
+            // that the hold ended by itself and not by a release, which [`Lab::hold_ran_out`]
+            // tells the test.
+            let release = home().join("release");
+            let end = Instant::now() + Duration::from_secs(20);
+            while !release.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !release.exists() {
+                let _ = fs::write(home().join("hold-over"), "");
+            }
+        }
+        if fail == format!("pause {step:?}") {
+            std::thread::sleep(Duration::from_millis(600));
+        }
         if fail == format!("kill {step:?}") {
             // SAFETY: ends this process only.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
@@ -236,6 +274,81 @@ fn supervisor() -> i32 {
             fs::write(home().join("last-error"), refusal.to_string()).unwrap();
             REFUSAL_EXIT_CODE
         }
+    }
+}
+
+fn starter() -> i32 {
+    let Ok(cli::Cli {
+        command:
+            cli::Command::InternalStarter {
+                expected_env,
+                command,
+            },
+    }) = cli::parse_args(env::args_os())
+    else {
+        return cli::parse_and_dispatch();
+    };
+    let args = StarterRoleArgs {
+        expected_env,
+        command,
+    };
+    let mark = Path::new("/home/yard/.tmp/starter-fail");
+    let before_spawn = || {
+        let Ok(what) = fs::read_to_string(mark) else {
+            return Ok(());
+        };
+        match what.as_str() {
+            "starter kill-before-spawn" => {
+                let _ = fs::remove_file(mark);
+                // SAFETY: ends this starter process only.
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                Ok(())
+            }
+            "starter fail-spawn" => {
+                let _ = fs::remove_file(mark);
+                Err((
+                    libc::EAGAIN,
+                    Refusal::new(
+                        RefusalKind::InternalError,
+                        "Could not prepare the child session: planted spawn failure.",
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        }
+    };
+    let after_spawn = || {
+        let Ok(what) = fs::read_to_string(mark) else {
+            return;
+        };
+        match what.as_str() {
+            "starter kill-after-spawn" => {
+                let _ = fs::remove_file(mark);
+                until(
+                    "the command writes its mark",
+                    Duration::from_secs(5),
+                    || Path::new("/home/yard/.tmp/ran").exists(),
+                );
+                // SAFETY: ends this starter process only.
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            }
+            "starter stop-after-spawn" => {
+                let _ = fs::remove_file(mark);
+                until(
+                    "the command writes its mark",
+                    Duration::from_secs(5),
+                    || Path::new("/home/yard/.tmp/ran").exists(),
+                );
+                // SAFETY: stops this starter process before `drop(ready)`, as an agent sending
+                // `SIGSTOP` does.
+                unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+            }
+            _ => {}
+        }
+    };
+    match sandyard::starter::run_starter_role_with(&args, before_spawn, after_spawn) {
+        Ok(code) => code,
+        Err(refusal) => cli::write_refusal(&refusal, &mut std::io::stderr()),
     }
 }
 
@@ -294,6 +407,8 @@ fn launch(plan: &Plan) -> SandyardResult<RunOutcome> {
         resolve_command: String::new(),
         place: Default::default(),
         live: false,
+        read_only: Vec::new(),
+        env: plan.env.clone(),
         socket_path: paths.run_socket_path(&run_id),
         paths,
     };
@@ -394,6 +509,8 @@ impl Lab {
         // On Ubuntu the workflow has installed it, and then that one counts.
         let nono = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/nono/nono");
         fs::hard_link(nono, bin.join("nono")).unwrap();
+        let pixi = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pixi/pixi");
+        fs::hard_link(pixi, bin.join("pixi")).unwrap();
         empty_root(&bin);
         let real = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("a user session"));
         for name in ["bus", "systemd"] {
@@ -437,10 +554,30 @@ impl Lab {
     }
 
     /// Lets the next supervisors fail (`fail Copy`), die (`kill Copy`), be stopped (`stop Copy`),
-    /// meet a full disk (`fill Copy`, only on a disk made for that)
-    /// or lose a part (`lose nono Checked`) after a step.
+    /// meet a full disk (`fill Copy`, only on a disk made for that), be held after a step until
+    /// [`Lab::release`] (`hold Copy`), or lose a part (`lose nono Checked`) after a step.
     pub fn fail(&self, what: &str) {
+        // An old `release` from an earlier hold would lift the next hold at once, and an old
+        // `hold-over` would say that this hold ran out when it did not.
+        for name in ["release", "hold-over"] {
+            match fs::remove_file(self.base.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("could not remove an old {name} file: {e}"),
+            }
+        }
         fs::write(self.base.join("fail"), what).unwrap();
+    }
+
+    /// Lifts the hold that [`Lab::fail`] planted with `hold <step>`.
+    pub fn release(&self) {
+        fs::write(self.base.join("release"), "").unwrap();
+    }
+
+    /// True when a `hold <step>` gave up after its 20 seconds without a [`Lab::release`], so
+    /// the hold ended by itself and a run from it proves nothing.
+    pub fn hold_ran_out(&self) -> bool {
+        self.base.join("hold-over").exists()
     }
 
     pub fn plan(&self, script: &str) -> Plan {
@@ -465,6 +602,7 @@ impl Lab {
             shared: None,
             reserve: None,
             resolve: false,
+            env: Vec::new(),
         }
     }
 

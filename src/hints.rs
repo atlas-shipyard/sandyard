@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::escape::escape_untrusted;
 use crate::printed::here;
+use crate::routes::{PUSHING_CLOSED, is_route_name};
 use crate::rules::{is_listed, validate_server_target};
 use crate::types::{
     AllowedServer, BlockedHint, ConnectionDecision, DEFAULT_LOG_NAME_MAX_CHARS, LogEvent, Refusal,
@@ -89,6 +90,27 @@ pub(crate) fn hint_for_shown(
         host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
     let mut allow_command = String::new();
     let reason = match (rule, server) {
+        // A route is never allowed: a run has the routes of its plan, and no others. nono writes
+        // down its own refusal of such a name in a yard without `--live`.
+        ("route-unavailable", _) => "This route of the run does not answer now.",
+        _ if is_route_name(host) => {
+            "No route of this run has this name and port. Routes are not allowed with \
+             `sandyard allow`."
+        }
+        ("route-unknown", _) => "No route of this run has this name and port.",
+        // With pushing on, Git over SSH to GitHub is closed for the whole run (F78).
+        ("key-route-only", _)
+            if PUSHING_CLOSED
+                .iter()
+                .any(|(name, closed)| host.eq_ignore_ascii_case(name) && port == *closed) =>
+        {
+            "Git over SSH to GitHub is closed while pushing is on, also when the rules list it. \
+             Git reaches GitHub only over the run's Git route, which `.gitconfig` in the yard \
+             already uses."
+        }
+        ("key-route-only", _) => {
+            "This server is reached only through its key route, never directly."
+        }
         _ if port == 80 => "Port 80 is not encrypted and is never allowed.",
         ("nono" | "not-on-list", None) if is_localhost => "This name is never allowed.",
         ("nono" | "not-on-list", None) => "This is no name of a server that can be allowed.",

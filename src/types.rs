@@ -79,6 +79,7 @@ pub enum RefusalKind {
     /// The command itself is wrong, for example an option that does not exist.
     InvalidCommand,
     NonoVerificationFailed,
+    PixiVerificationFailed,
     UnsafeFolder,
     ProtectedPathOverlap,
     GithubLoginFound,
@@ -124,6 +125,7 @@ impl RefusalKind {
             Self::InvalidRules => "invalid-rules",
             Self::InvalidCommand => "invalid-command",
             Self::NonoVerificationFailed => "nono-verification-failed",
+            Self::PixiVerificationFailed => "pixi-verification-failed",
             Self::UnsafeFolder => "unsafe-folder",
             Self::ProtectedPathOverlap => "protected-path-overlap",
             Self::GithubLoginFound => "github-login-found",
@@ -1163,6 +1165,13 @@ pub struct SupervisorStartSpec {
     /// a name while the yard runs. Each start says it again; nothing keeps it for the next one.
     #[serde(default)]
     pub live: bool,
+    /// `--read-only`: the real paths of the folders that the yard shows and cannot change.
+    #[serde(default)]
+    pub read_only: Vec<PathBuf>,
+    /// `-e`: the variables that the owner gives to the yard, as NAME and VALUE. The launcher has
+    /// checked them, and the supervisor checks each pair again before it uses one.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 /// Control messages sent from the supervisor back to the launcher (framed by `src/terminal.rs`).
@@ -1347,7 +1356,9 @@ pub enum LogEvent {
     },
 }
 
-/// Outcome details recorded ONLY after the starter wrote `started` and the command ran.
+/// Outcome details of a run once the starter wrote `started` (unless it reported a pre-exec
+/// `refused` failure): the command ran, `execve` failed (`CommandNotStarted`), or the starter
+/// died, stopped, or broke after `started` (`SupervisorError`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunEnd {
     pub reason: EndReason,
@@ -1376,6 +1387,7 @@ pub enum ProbeKind {
     Kernel,
     Bubblewrap,
     Nono,
+    Pixi,
     Limits,
     Git,
     OwnAddresses,
@@ -1384,11 +1396,12 @@ pub enum ProbeKind {
 }
 
 impl ProbeKind {
-    pub const ALL_REQUIRED: [Self; 9] = [
+    pub const ALL_REQUIRED: [Self; 10] = [
         Self::System,
         Self::Kernel,
         Self::Bubblewrap,
         Self::Nono,
+        Self::Pixi,
         Self::Limits,
         Self::Git,
         Self::OwnAddresses,
@@ -1402,6 +1415,7 @@ impl ProbeKind {
             Self::Kernel => "kernel",
             Self::Bubblewrap => "bubblewrap",
             Self::Nono => "nono",
+            Self::Pixi => "pixi",
             Self::Limits => "limits",
             Self::Git => "git",
             Self::OwnAddresses => "own-addresses",

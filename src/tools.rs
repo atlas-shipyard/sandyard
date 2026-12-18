@@ -1,4 +1,5 @@
-//! The rule for tool folders: which folders of the owner a yard may show, for reading only.
+//! The rule for tool folders and for the folders of `--read-only`: which folders of the owner a
+//! yard may show, for reading only.
 //!
 //! In the home, a short list says what is allowed, because a list of forbidden names always
 //! misses some. Every other hidden entry of the home counts as a secret place. Some owners keep
@@ -8,12 +9,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::folders::{euid, open_checked_dir, refuse, trusted};
-use crate::types::{CheckedDir, Refusal, SandyardPaths, SandyardResult};
-use crate::wall::check_tool_place;
+use crate::folders::{Position, anchor, euid, open_checked_dir, owned, pinned, refuse, trusted};
+use crate::types::{CheckedDir, ProjectIdentity, Refusal, SandyardPaths, SandyardResult};
+use crate::wall::{check_tool_place, own_folders};
 
 /// The hidden folders of a home that are allowed, with everything below them. The folders above
 /// the last three also hold settings and sign-ins.
@@ -21,6 +22,14 @@ const TOOLS: &str = ".local/bin .local/lib .local/opt .nvm .volta .asdf .bun .de
      .pyenv .proto/tools .cargo/bin .rustup/toolchains";
 /// The same below `~/.local/share` or `XDG_DATA_HOME`. uv keeps its sign-ins beside its tools.
 const DATA: &str = "claude mise fnm nvm pnpm volta uv/tools uv/python";
+/// The places of the system and of running programs, with their sockets and the secrets of
+/// services. `--read-only` shows nothing that is, holds or lies in one of them.
+const SYSTEM: [&str; 13] = [
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/tmp",
+    "/usr", "/var",
+];
+/// The file in `.git/worktrees/NAME` names one folder.
+const MAX_GITDIR_BYTES: u64 = 64 * 1024;
 
 /// The device and the inode, which are the same for every name of a folder.
 type Id = (u64, u64);
@@ -190,6 +199,182 @@ impl Owner {
         open_checked_dir(above, dir.file_name().unwrap_or_default().as_ref())
             .map_err(|e| unfit(e.message))
     }
+}
+
+impl Owner {
+    /// Opens a folder of `--read-only` once, and decides about what is open: by its device and
+    /// inode, and by its place in its file system, which no other name and no mount changes.
+    /// `typed` is the full path as the owner gave it.
+    pub(crate) fn open_read_only(
+        &self,
+        typed: &Path,
+        project: &ProjectIdentity,
+    ) -> SandyardResult<CheckedDir> {
+        const OTHER: &str = "Name a folder that holds only what the agent may read, such as the \
+             folder of another project.";
+        let stop = |reason: String, step: &str| {
+            Err(refuse(format!("The read-only folder {typed:?} {reason}")).with_hint(step))
+        };
+        let unfit = |reason: String| {
+            const STEP: &str = "Name a folder that exists and belongs to you. Nobody else may \
+                 write to it or to a folder above it: chmod go-w takes that right away.";
+            refuse(format!(
+                "The read-only folder {typed:?} cannot be used: {reason}"
+            ))
+            .with_hint(STEP)
+        };
+        let real = fs::canonicalize(typed).map_err(|e| unfit(e.to_string()))?;
+        if real
+            .to_str()
+            .is_none_or(|name| name.chars().any(char::is_control))
+        {
+            return Err(unfit("its name is no plain text".into()));
+        }
+        // The one handle that is checked here, and that the yard gets.
+        let dir = anchor(&real).map_err(|e| unfit(e.message))?;
+        let meta = dir.metadata().map_err(|e| unfit(e.to_string()))?;
+        let own = ids(&real).map_err(|e| unfit(e.to_string()))?;
+        let shown = fs::read_link(pinned(&dir)).map_err(|e| unfit(e.to_string()))?;
+        if shown != real || own[0] != (meta.dev(), meta.ino()) {
+            return Err(unfit("it has been moved just now".into()));
+        }
+        let at = Position::of(&dir).map_err(|e| unfit(e.message))?;
+        let lies = |place: &Path| Position::of_place(place).map_err(|error| unknown(place, error));
+
+        for place in SYSTEM.map(Path::new) {
+            let there = lies(place)?;
+            if at.is_in(&there) || there.is_in(&at) {
+                return stop(
+                    format!("is, holds or lies in {place:?}, a folder of the system"),
+                    OTHER,
+                );
+            }
+        }
+        for (place, real) in &self.mixed {
+            if real.contains(&own[0]) || lies(place)?.is_in(&at) {
+                return stop(
+                    format!("is or holds {place:?}, where keys, sign-ins and settings lie"),
+                    OTHER,
+                );
+            }
+        }
+        let mut sandyard = Vec::new();
+        for place in own_folders(&self.paths) {
+            sandyard.push((lies(&place)?, place));
+        }
+        if let Some((_, place)) = sandyard.iter().find(|(there, _)| at.is_in(there)) {
+            return stop(
+                format!("is or lies in Sandyard's own folder {place:?}"),
+                OTHER,
+            );
+        }
+        for (place, secret) in &self.secrets {
+            let there = lies(place)?;
+            let same = own.contains(&secret[0]) || secret.contains(&own[0]);
+            if same || at.is_in(&there) || there.is_in(&at) {
+                return stop(
+                    format!("is, holds or lies in {place:?}, where keys and sign-ins can lie"),
+                    OTHER,
+                );
+            }
+        }
+        if let Some((_, place)) = sandyard.iter().find(|(there, _)| there.is_in(&at)) {
+            return stop(format!("holds Sandyard's own folder {place:?}"), OTHER);
+        }
+        const UNCOMMITTED: &str = "Files that you have not committed stay out of a yard. Commit \
+             what the agent needs, or bring in one file with `sandyard admit FILE`.";
+        let mut places = Vec::new();
+        for place in project_places(project)? {
+            places.push((lies(&place)?, place));
+        }
+        if let Some((_, place)) = places.iter().find(|(there, _)| at.is_in(there)) {
+            return stop(
+                format!("is or lies in {place:?}, which belongs to this project"),
+                UNCOMMITTED,
+            );
+        }
+        if let Some((_, place)) = places.iter().find(|(there, _)| there.is_in(&at)) {
+            return stop(
+                format!("holds {place:?}, which belongs to this project"),
+                UNCOMMITTED,
+            );
+        }
+
+        // The rules of the tool folders.
+        if let Some(place) = mount_in(&real).map_err(|e| unfit(e.to_string()))? {
+            return stop(
+                format!("is a mount, or has one inside: {place}"),
+                "Unmount it, or choose a folder without a mount.",
+            );
+        }
+        trusted(&real).map_err(|e| unfit(e.message))?;
+        owned(&meta).map_err(|e| unfit(e.message))?;
+        // Words and disk differ only across a link: `..` through real folders changes nothing.
+        if lexical(typed) != real {
+            return stop(
+                format!("is reached through a link, and is really {real:?}"),
+                "Name the real folder, if the agent may read it.",
+            );
+        }
+        Ok(CheckedDir::from_verified(
+            dir.into(),
+            real,
+            meta.dev(),
+            meta.ino(),
+        ))
+    }
+}
+
+/// The path as its words read, without a look at the disk: `a/b/..` is `a`.
+fn lexical(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
+/// Every folder of this project: this worktree, the folder of Git, the main worktree and all
+/// linked ones. Each of them can hold files that are not committed.
+fn project_places(project: &ProjectIdentity) -> SandyardResult<Vec<PathBuf>> {
+    let common = &project.git_common_dir;
+    let mut places = vec![project.worktree_root.clone(), common.clone()];
+    if common.file_name() == Some(OsStr::new(".git")) {
+        places.extend(common.parent().map(Path::to_owned));
+    }
+    let linked = common.join("worktrees");
+    let entries = match fs::read_dir(&linked) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(places),
+        Err(e) => return Err(unknown(&linked, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| unknown(&linked, e))?.path();
+        let file = entry.join("gitdir");
+        let text = match fs::symlink_metadata(&file) {
+            // Another kind of file could make this wait forever.
+            Ok(m) if m.is_file() && m.len() <= MAX_GITDIR_BYTES => {
+                fs::read(&file).map_err(|e| unknown(&file, e))?
+            }
+            Ok(_) => return Err(unknown(&file, ErrorKind::InvalidData.into())),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(unknown(&file, e)),
+        };
+        // It names the `.git` file of the worktree, also relative to its own folder.
+        let named = entry.join(OsStr::from_bytes(text.trim_ascii_end()));
+        let worktree = named.parent().unwrap_or(&named);
+        // A worktree that is gone has nothing to read.
+        if worktree.symlink_metadata().is_ok() {
+            places.push(worktree.to_owned());
+        }
+    }
+    Ok(places)
 }
 
 fn entries(dir: &Path) -> SandyardResult<Vec<PathBuf>> {

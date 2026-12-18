@@ -88,7 +88,7 @@ When `sandyard push on` sees a workflow in `.github/workflows/` that can run on 
    sandyard push on --app-id 123456 --key-file /path/to/downloaded-key.pem
    ```
 
-   Sandyard checks the repository's default-branch rulesets first (including organization rulesets) with a short-lived `administration: read` token before storing anything on disk: every active ruleset that restricts updates on the default branch must answer `current_user_can_bypass: "never"` for the App, and the App never gets `Administration: Read and write`. Only when that check passes does Sandyard store the private key outside every yard in `~/.local/share/sandyard/secrets/` (in an owner-only `0600` file inside a `0700` folder, encrypted with `systemd-creds --user` where that works without `sudo`). Note: a live test against GitHub (verifying that GitHub returns `"never"` when the App is absent from the bypass list and a different value when the App is added to it) must pass before pushing is used from a yard, and live pushing stays off until it passes.
+   Sandyard checks the repository's default-branch rulesets first (including organization rulesets) with a short-lived `administration: read` token before storing anything on disk: every active ruleset that restricts updates on the default branch must answer `current_user_can_bypass: "never"` for the App, and the App never gets `Administration: Read and write`. Only when that check passes does Sandyard store the private key outside every yard in `~/.local/share/sandyard/secrets/` (in an owner-only `0600` file inside a `0700` folder, encrypted with `systemd-creds --user` where that works without `sudo`). Note: this has not been tried against the real GitHub yet. Until it has, do not use pushing on a repository that matters.
 3. Only after `sandyard push on` succeeds without a refusal, delete the `.pem` file from your downloads folder so only Sandyard's secret store holds it. If `sandyard push on` refuses, nothing was stored yet — keep the `.pem` file until `sandyard push on` succeeds.
 4. To switch pushing off again for the project (or for one yard with `--yard NAME`):
 
@@ -96,6 +96,14 @@ When `sandyard push on` sees a workflow in `.github/workflows/` that can run on 
    sandyard push off
    ```
 
-   `sandyard push off` turns pushing off for that project (or yard) while keeping the shared GitHub App key in `~/.local/share/sandyard/secrets/` for any other project that uses the same App.
+   `sandyard push off` turns pushing off for that project (or yard) while keeping the shared GitHub App key in `~/.local/share/sandyard/secrets/` for any other project that uses the same App. See below for what happens to a running yard.
+
+## 7. Switching pushing off and on again
+
+When `sandyard push off` has returned, no new branch, commit, or pull request of that yard reaches GitHub, except a request that had been sent completely before.
+
+Both the Git route and the pull-request route check the stored setting (for the same yard, repository, and GitHub App) before connecting or writing a request to GitHub, again after connecting (for the Git route) and after minting a token, and directly before the pull-request `POST`. For a push whose body is still arriving, the Git route holds back the last piece of the body (and the closing chunk, when chunked) and asks again before sending it; if pushing is off, it closes the incomplete connection to GitHub, logs the push as refused, and returns a plain refusal. Any cached push token is forgotten and revoked at the yard's next Git request (a pull request does not do it, nor does the end of the run) if GitHub answers; otherwise it ends by itself within the hour.
+
+Turning pushing back on with `sandyard push on` for the same repository and App works without a new start. A running yard started without pushing, or for another repository or App, needs a new start.
 
 See [Commands](commands.md#sandyard-push) for the full option list and [When Sandyard refuses](refusals.md) for refusal codes.

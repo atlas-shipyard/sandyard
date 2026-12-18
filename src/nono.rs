@@ -20,6 +20,7 @@ use crate::folders::{
     anchor, at, child, ensure_private_dir, only_ours, pinned, refuse, remove_dir_no_follow, trusted,
 };
 use crate::nono_words::{AFTER_PROFILE, BEFORE_PROFILE, PROGRAM, TO_THE_FILTER};
+use crate::routes::is_route_name;
 use crate::rules::validate_server_target;
 use crate::types::{
     CheckedFile, ConnectionDecision, EffectiveRules, EventSource, LogEvent, NonoAuditStatus,
@@ -64,12 +65,16 @@ pub fn locate_and_verify_nono() -> SandyardResult<CheckedFile> {
 }
 
 /// The first place that has a file counts, right or wrong.
+pub(crate) fn first_existing(places: &[PathBuf]) -> Option<&PathBuf> {
+    places
+        .iter()
+        .find(|path| !matches!(path.symlink_metadata(), Err(e) if not_there(&e)))
+}
+
+/// The first place that has a file counts, right or wrong.
 pub fn locate_verified_nono(places: &[PathBuf]) -> SandyardResult<CheckedFile> {
-    for path in places {
-        match path.symlink_metadata() {
-            Err(e) if not_there(&e) => (),
-            _ => return verify_nono_binary(path),
-        }
+    if let Some(path) = first_existing(places) {
+        return verify_nono_binary(path);
     }
     let names: Vec<_> = places
         .iter()
@@ -84,7 +89,7 @@ pub fn locate_verified_nono(places: &[PathBuf]) -> SandyardResult<CheckedFile> {
 /// Opens the file once, measures it and returns the open file. Whoever mounts or starts this
 /// file gets what was measured, also when somebody exchanges the path afterwards.
 pub fn verify_nono_binary(path: &Path) -> SandyardResult<CheckedFile> {
-    measure(path).map_err(|e| {
+    verify_pinned_binary(path, NONO_BINARY_SHA256, PROGRAM_LIMIT_BYTES).map_err(|e| {
         let reason = e.message;
         wrong(format!(
             "{path:?} is not nono {NONO_REQUIRED_VERSION}: {reason}."
@@ -92,13 +97,19 @@ pub fn verify_nono_binary(path: &Path) -> SandyardResult<CheckedFile> {
     })
 }
 
-fn measure(path: &Path) -> SandyardResult<CheckedFile> {
+/// Opens `path` without following symlinks, checks ownership/permissions and size, hashes it,
+/// verifies `expected_sha256`, and returns the open `CheckedFile` descriptor.
+pub(crate) fn verify_pinned_binary(
+    path: &Path,
+    expected_sha256: &str,
+    limit_bytes: u64,
+) -> SandyardResult<CheckedFile> {
     let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
     // A link is refused here. Nothing is read before the kind of the file is known.
     let found = child(&dir, Path::new(path.file_name().unwrap_or_default()))
         .map_err(|e| refuse(format!("it is a link or cannot be opened ({e})")))?;
     let m = found.metadata().map_err(refuse)?;
-    if !m.is_file() || m.len() > PROGRAM_LIMIT_BYTES {
+    if !m.is_file() || m.len() > limit_bytes {
         return Err(refuse("it is no ordinary file, or too large"));
     }
     if !only_ours(&m, None) {
@@ -106,9 +117,18 @@ fn measure(path: &Path) -> SandyardResult<CheckedFile> {
     }
     let file = File::open(pinned(&found)).map_err(refuse)?;
     let mut hash = Sha256::new();
-    io::copy(&mut (&file).take(PROGRAM_LIMIT_BYTES), &mut hash).map_err(refuse)?;
+    let mut reader = (&file).take(limit_bytes);
+    // Larger chunks avoid thousands of read syscalls on 76 MiB binaries.
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(refuse)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
     let sum = format!("{:x}", hash.finalize());
-    if sum != NONO_BINARY_SHA256 {
+    if sum != expected_sha256 {
         return Err(refuse(format!("its checksum is {sum}")));
     }
     let (dev, ino, links, size) = (m.dev(), m.ino(), m.nlink(), m.len());
@@ -159,15 +179,31 @@ impl NameCheck {
 }
 
 /// The profile. It names every protection, also where nono has the same default.
+///
+/// `shown` are the places of the folders of `--read-only` in the yard, which are read and nothing
+/// else.
+///
+/// `routes` are the route names of the run (below `sandyard.internal`). nono sends plain HTTP to
+/// a listed name on as `CONNECT name:80`, so a route needs its name on nono's list in a yard
+/// without `--live`. Routes are fixed at the start, so this needs no live change.
 fn profile(
     rules: &EffectiveRules,
     allow_vars: &[String],
     check: NameCheck,
+    routes: &[String],
+    shown: &[PathBuf],
 ) -> SandyardResult<Value> {
     let mut names = Vec::new();
     for server in &rules.rules.allowed_servers {
         // nono gives names with a star or a leading dot a wider meaning.
         names.push(validate_server_target(&server.to_string())?.host);
+    }
+    for route in routes {
+        let name = validate_server_target(route)?.host;
+        if !is_route_name(&name) || name != *route {
+            return Err(refuse("a route of the run has no route name"));
+        }
+        names.push(name);
     }
     names.sort();
     names.dedup();
@@ -181,8 +217,8 @@ fn profile(
         }
         NameCheck::Listed => json!({ "allow_domain": names }),
     };
-    let mut read = vec!["/usr", FOR_THE_COMMAND];
-    for dir in &rules.rules.tool_dirs {
+    let mut read = vec!["/usr", FOR_THE_COMMAND, crate::conda::INSIDE_PIXI_DIR];
+    for dir in rules.rules.tool_dirs.iter().chain(shown) {
         read.push(
             dir.to_str()
                 .ok_or_else(|| refuse("a tool folder has no plain name"))
@@ -231,7 +267,20 @@ pub fn write_profile_for(
     allow_vars: &[String],
     check: NameCheck,
 ) -> SandyardResult<()> {
-    let text = profile(rules, allow_vars, check)?.to_string();
+    write_profile_with_routes(path, rules, allow_vars, check, &[], &[])
+}
+
+/// [`write_profile_for`] for a run with routes, whose names go onto nono's list as well, and with
+/// folders of `--read-only`, whose places in the yard go onto its list of what can be read.
+pub fn write_profile_with_routes(
+    path: &Path,
+    rules: &EffectiveRules,
+    allow_vars: &[String],
+    check: NameCheck,
+    routes: &[String],
+    shown: &[PathBuf],
+) -> SandyardResult<()> {
+    let text = profile(rules, allow_vars, check, routes, shown)?.to_string();
     let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
     let name = path.file_name().unwrap_or_default();
     new_file(&pinned(&dir).join(name))
@@ -597,7 +646,45 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_folder_is_read_and_nothing_more() {
+        let shown = [PathBuf::from("/var/ro/lib")];
+        let whole = profile(&listing(&[]), &[], NameCheck::Listed, &[], &shown).unwrap();
+        let files = &whole["filesystem"];
+        assert_eq!(
+            files["read"],
+            json!([
+                "/usr",
+                FOR_THE_COMMAND,
+                crate::conda::INSIDE_PIXI_DIR,
+                "/var/ro/lib"
+            ])
+        );
+        let written = files["allow"].as_array().unwrap();
+        assert!(
+            written
+                .iter()
+                .all(|path| !path.as_str().unwrap().starts_with("/var"))
+        );
+    }
+
+    #[test]
     fn a_program_that_hangs_is_stopped() {
+        // This test starts itself again: another test may store a key, and after that nobody can
+        // open the files of this program through `/proc`.
+        const INNER: &str = "SANDYARD_TEST_HANGS";
+        if std::env::var_os(INNER).is_none() {
+            let again = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "nono::tests::a_program_that_hangs_is_stopped"])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&again.stdout);
+            assert!(
+                said.contains("1 passed") && again.status.success(),
+                "{said}"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let sleep = exchanged("/usr/bin/sleep", "/usr/bin/true");
         let output = run(&sleep, dir.path(), &["30".into()]).unwrap();
@@ -702,6 +789,44 @@ mod tests {
         assert_eq!(NameCheck::of_run(false), NameCheck::Listed);
     }
 
+    /// The routes of a run are on nono's list beside its servers, so that nono sends plain HTTP
+    /// to them on to the filter. A live yard keeps its open list, and an offline one its block.
+    #[test]
+    fn the_routes_of_a_run_are_on_the_list_of_nono() {
+        let rules = listing(&["shop.example"]);
+        let routes = [
+            "git.sandyard.internal".to_owned(),
+            "pulls.sandyard.internal".to_owned(),
+        ];
+        let network = |check| profile(&rules, &[], check, &routes, &[]).unwrap()["network"].clone();
+        let listed = json!({
+            "allow_domain": ["git.sandyard.internal", "pulls.sandyard.internal", "shop.example"]
+        });
+        assert_eq!(network(NameCheck::Listed), listed);
+        assert_eq!(
+            network(NameCheck::FilterAlone),
+            json!({ "allow_domain": [] })
+        );
+        assert_eq!(network(NameCheck::Offline), json!({ "block": true }));
+        // Routes alone are a list too, and never the open one.
+        let only = profile(&listing(&[]), &[], NameCheck::Listed, &routes, &[]).unwrap();
+        let text = only.to_string().into_bytes();
+        check_written_profile(&text, NameCheck::Listed).unwrap();
+        // Only route names, written as the plan writes them.
+        for wrong in [
+            "shop.example",
+            "GIT.sandyard.internal",
+            "*.sandyard.internal",
+            "",
+        ] {
+            let routes = [wrong.to_owned()];
+            assert!(
+                profile(&rules, &[], NameCheck::Listed, &routes, &[]).is_err(),
+                "{wrong}"
+            );
+        }
+    }
+
     /// F5 and F12: a `--live` yard loses only nono's check on names. Its walls around files, the
     /// variables, the local sockets and the isolation are those of every other yard.
     #[test]
@@ -710,7 +835,7 @@ mod tests {
         rules.rules.tool_dirs = vec!["/opt/tools".into()];
         let vars = ["PATH".to_owned(), "HOME".to_owned()];
         let of = |check| {
-            let mut whole = profile(&rules, &vars, check).unwrap();
+            let mut whole = profile(&rules, &vars, check, &[], &[]).unwrap();
             let network = whole.as_object_mut().unwrap().remove("network").unwrap();
             (whole, network)
         };

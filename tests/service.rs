@@ -18,6 +18,8 @@ fn spec(base: &Path) -> SupervisorStartSpec {
     let yard_id = YardId::new("shop-1").unwrap();
     let paths = SandyardPaths::with_base(base);
     SupervisorStartSpec {
+        read_only: Vec::new(),
+        env: Vec::new(),
         run_id: run_id.clone(),
         paths: paths.clone(),
         project: ProjectIdentity {

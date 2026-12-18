@@ -189,7 +189,7 @@ fn client(
 ) -> std::process::Child {
     let binary = root.join("sandyard%$HOME-${HOME}");
     if !binary.exists() {
-        fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+        helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
     }
     let mut client = Command::new(binary)
         .arg("handover-client")
@@ -320,7 +320,7 @@ print('one')
     fs::write(layout.copy_dir.join("kept.txt"), "two\n").unwrap();
     project.clear();
     let binary = root.join("sandyard%$HOME-${HOME}");
-    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
     install_wall(&root);
     let nono = if Path::new("/usr/lib/sandyard/nono").exists() {
         Path::new("/usr/lib/sandyard/nono")
@@ -549,12 +549,12 @@ fn measure_handover() {
 }
 
 fn install_wall(root: &Path) {
-    fs::copy("target/nono/nono", root.join("nono")).unwrap();
-    fs::copy(
-        env!("CARGO_BIN_EXE_sandyard-wall"),
-        root.join("sandyard-wall"),
-    )
-    .unwrap();
+    helpers_git::install::install(Path::new("target/nono/nono"), &root.join("nono"));
+    helpers_git::install::install(Path::new("target/pixi/pixi"), &root.join("pixi"));
+    helpers_git::install::install(
+        Path::new(env!("CARGO_BIN_EXE_sandyard-wall")),
+        &root.join("sandyard-wall"),
+    );
     for name in "dev etc home proc root run tmp usr var work".split_whitespace() {
         fs::create_dir_all(root.join("root").join(name)).unwrap();
     }
@@ -789,7 +789,7 @@ print('alive')
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
     let binary = root.join("offline-runner");
-    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
     if !Path::new("/usr/lib/sandyard/sandyard-wall").exists() {
         install_wall(&root);
     }

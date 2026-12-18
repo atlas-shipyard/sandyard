@@ -93,6 +93,11 @@ impl DoorwayProcess {
         self.pidfd.as_fd()
     }
 
+    /// Drops the supervisor's open handles of the [`MountPlan`].
+    ///
+    /// Call this only after `StartLink::wait_until_checked` has succeeded: keeping every source
+    /// descriptor open until the starter has verified the mounts pins each kernel inode (`i_count >
+    /// 0`), so no filesystem can free and reuse an expected `(dev, ino)` beforehand.
     pub fn release_mount_plan(&mut self) {
         self.mount_plan = None;
     }

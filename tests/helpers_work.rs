@@ -312,7 +312,10 @@ fn marker_and_payload_integrity() {
     fs::write(m, b"corrupt").unwrap();
     assert_ne!(quick().output(&args).code, 0);
     fs::remove_file(&bin).unwrap();
-    fs::write(&bin, b"forged").unwrap();
+    let src = bin.with_extension("src");
+    fs::write(&src, b"forged").unwrap();
+    helpers::install(&src, &bin);
+    fs::remove_file(&src).unwrap();
     fails("probe bytes changed", || {
         quick().run(&args);
     });
@@ -516,8 +519,11 @@ fn user_services() {
     }
     let dir = scratch();
     let script = dir.path().join("systemctl");
-    fs::write(&script, "#!/bin/sh\ncat \"$T02_UNIT_FIXTURE/listing\"\n").unwrap();
-    fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    let src = script.with_extension("src");
+    fs::write(&src, "#!/bin/sh\ncat \"$T02_UNIT_FIXTURE/listing\"\n").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    helpers::install(&src, &script);
+    fs::remove_file(&src).unwrap();
     let path = std::env::join_paths(
         std::iter::once(dir.path().to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),

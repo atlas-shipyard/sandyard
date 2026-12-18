@@ -1,5 +1,8 @@
 //! The rule for tool folders, and the search for the agent's program in them. All homes, keys and
 //! programs here are false and lie in a throwaway folder.
+
+mod helpers;
+
 use sandyard::{
     presets::{find_agent_program, get_preset, passed_over},
     rules::parse_rules_toml,
@@ -581,6 +584,23 @@ fn start(program: &Path, dirs: &[PathBuf]) -> Option<i32> {
     out.status.code()
 }
 
+/// Installs `text` as the runnable program at `path`, with the mode `0o755`, through a staging
+/// file next to it and [`helpers::install`].
+///
+/// The staging name is `path` with `.src` pushed on, as [`helpers::install`] builds `.partial`,
+/// and not `with_extension("src")`, which would cut a name holding a dot, such as
+/// `.../versions/2.1`, down to `.../versions/2.src`.
+fn install_program(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut src = path.as_os_str().to_owned();
+    src.push(".src");
+    let src = PathBuf::from(src);
+    fs::write(&src, text).unwrap();
+    fs::set_permissions(&src, Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, path);
+    fs::remove_file(&src).unwrap();
+}
+
 /// Its name, what makes it, and the folders that it needs.
 type Way = (&'static str, fn(&Lab), &'static [&'static str]);
 
@@ -591,13 +611,17 @@ fn the_yard_must_show_every_part_of_the_way() {
     let ways: [Way; 8] = [
         (
             "a file",
-            |lab| drop(lab.program("bin/fake-agent", SCRIPT)),
+            |lab| {
+                let path = lab.home.join("bin/fake-agent");
+                install_program(&path, SCRIPT);
+            },
             &["bin"],
         ),
         (
             "a link, as Claude Code's own installer makes it",
             |lab| {
-                let real = lab.program(".local/share/claude/versions/2.1", SCRIPT);
+                let real = lab.home.join(".local/share/claude/versions/2.1");
+                install_program(&real, SCRIPT);
                 lab.link("bin/fake-agent", real);
             },
             &[".local/share/claude/versions", "bin"],
@@ -605,7 +629,8 @@ fn the_yard_must_show_every_part_of_the_way() {
         (
             "a relative link, as npm makes it",
             |lab| {
-                lab.program("lib/node_modules/claude/cli", SCRIPT);
+                let cli = lab.home.join("lib/node_modules/claude/cli");
+                install_program(&cli, SCRIPT);
                 lab.link("bin/fake-agent", "../lib/node_modules/claude/cli");
             },
             &["bin", "lib/node_modules/claude"],
@@ -613,7 +638,8 @@ fn the_yard_must_show_every_part_of_the_way() {
         (
             "a hop through a third folder",
             |lab| {
-                let real = lab.program("real/agent", SCRIPT);
+                let real = lab.home.join("real/agent");
+                install_program(&real, SCRIPT);
                 let hop = lab.link("hop/agent", real);
                 lab.link("bin/fake-agent", hop);
             },
@@ -622,7 +648,8 @@ fn the_yard_must_show_every_part_of_the_way() {
         (
             "a link to a folder in the middle",
             |lab| {
-                lab.program("real/agent", SCRIPT);
+                let real = lab.home.join("real/agent");
+                install_program(&real, SCRIPT);
                 let middle = lab.link("shown/versions", lab.home.join("real"));
                 lab.link("bin/fake-agent", middle.join("agent"));
             },
@@ -631,7 +658,8 @@ fn the_yard_must_show_every_part_of_the_way() {
         (
             "`..` after a link, with a false program where the text leads",
             |lab| {
-                lab.program("real/agent", SCRIPT);
+                let real = lab.home.join("real/agent");
+                install_program(&real, SCRIPT);
                 lab.program("shown/agent", "#!/bin/sh\nexit 8\n");
                 let jump = lab.link("shown/jump", lab.dir("real/sub"));
                 lab.link("bin/fake-agent", jump.join("../agent"));
@@ -641,7 +669,8 @@ fn the_yard_must_show_every_part_of_the_way() {
         (
             "`..` out of a folder that is only passed",
             |lab| {
-                lab.program("real/agent", SCRIPT);
+                let real = lab.home.join("real/agent");
+                install_program(&real, SCRIPT);
                 let pass = lab.dir("pass");
                 lab.link("bin/fake-agent", pass.join("../real/agent"));
             },
@@ -652,7 +681,8 @@ fn the_yard_must_show_every_part_of_the_way() {
             |lab| {
                 lab.link("python/python3", "/bin/sh");
                 let first = format!("#!{}/python/python3\nexit 7\n", lab.home.display());
-                lab.program("bin/fake-agent", &first);
+                let path = lab.home.join("bin/fake-agent");
+                install_program(&path, &first);
             },
             &["bin", "python"],
         ),
@@ -706,7 +736,8 @@ fn tool_folders_come_before_the_system_and_in_their_order() {
     let own = lab.program("a/sh", SCRIPT);
     assert_eq!(lab.find_named("sh", &dirs, &[]).unwrap(), own);
     // The `bin` of a tool folder counts too, without any `PATH`, but only after all tool folders.
-    let below = lab.program("package/bin/fake-agent", SCRIPT);
+    let below = lab.home.join("package/bin/fake-agent");
+    install_program(&below, SCRIPT);
     let package = lab.home.join("package");
     let all = [package.clone(), dirs[0].clone()];
     assert_eq!(lab.find(&all, &[]).unwrap(), names[0]);

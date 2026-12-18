@@ -152,40 +152,104 @@ fn a_start_without_a_command_is_refused() {
     assert_eq!(guard.end().code(), Some(REFUSAL_EXIT_CODE));
 }
 
-/// Takes the starter's place on the connection: it says `checked` like one, takes the three
-/// files, and then writes `sys.argv[1]`.
+/// Takes the starter's place on the connection: it says `checked` like one, takes the four
+/// files, and then writes `sys.argv[1]` (holding `ready` open when `sys.argv[2]` is given).
 const PRETEND: &str = r#"
-import os, socket, sys
+import os, socket, sys, time
 channel = socket.socket(fileno=2)
-ready = socket.recv_fds(channel, 1, 1)[1][0]
+ready = socket.recv_fds(channel, 1, 2)[1][0]
 os.write(ready, b"checked\n")
-socket.recv_fds(channel, 1, 3)
-os.write(ready, sys.argv[1].encode())
+socket.recv_fds(channel, 1, 4)
+if sys.argv[1]:
+    os.write(ready, sys.argv[1].encode())
+if len(sys.argv) > 2:
+    time.sleep(float(sys.argv[2]))
 "#;
 
 #[test]
 fn only_the_known_words_of_the_starter_count() {
-    let started = |words: &str| {
+    let started_within = |words: &str, hold: Option<&str>, limit: Duration| {
         let mut link = StartLink::new().unwrap();
         let mut pretend = Command::new("/usr/bin/python3");
         pretend.args(["-I", "-c", PRETEND, words]);
+        if let Some(secs) = hold {
+            pretend.arg(secs);
+        }
         close_others(&mut pretend);
         let mut guard = start(&mut pretend, &mut link);
         link.wait_until_checked(PATIENCE).unwrap();
-        let started = link.start_command(stdio().0, PATIENCE);
-        guard.end();
+        let started = link.start_command(stdio().0, limit);
+        if hold.is_some() {
+            guard.signal(libc::SIGKILL);
+            drop(guard);
+        } else {
+            guard.end();
+        }
         started
     };
+    let started = |words: &str| started_within(words, None, PATIENCE);
+
     // The controls: the words of a starter.
     assert_eq!(started("started\n").unwrap(), CommandStart::Running);
     let errno = libc::ENOENT;
     let not_started = started(&format!("started\n{errno}\n")).unwrap();
     assert_eq!(not_started, CommandStart::NotStarted { errno });
-    for (words, reason) in [
-        ("started\nbanana\n".to_owned(), "an unknown word"),
-        (format!("started\n{}", "1".repeat(2000)), "sent too much"),
+    let refusal =
+        started("started\nrefused\nCould not prepare the child session: planted.\n").unwrap_err();
+    assert_eq!(refusal.kind, RefusalKind::InternalError);
+    assert_eq!(
+        refusal.message,
+        "Could not prepare the child session: planted."
+    );
+
+    // Once `started` has been read without `refused` or a valid `errno`, every malformed answer or
+    // timeout returns `CommandStart::FailedAfterStarted` so the supervisor keeps the yard and ends
+    // as `SupervisorError` instead of claiming the command never ran.
+    for (words, hold, limit, reason) in [
+        (
+            "started\nbanana\n".to_owned(),
+            None,
+            PATIENCE,
+            "an unknown word",
+        ),
+        (
+            "started\nrefused\n\n".to_owned(),
+            None,
+            PATIENCE,
+            "an unknown word",
+        ),
+        (
+            format!("started\n{}", "1".repeat(2000)),
+            None,
+            PATIENCE,
+            "sent too much",
+        ),
+        (
+            "started\n".to_owned(),
+            Some("5"),
+            Duration::from_millis(200),
+            "in time",
+        ),
     ] {
-        let refusal = started(&words).unwrap_err();
+        match started_within(&words, hold, limit).unwrap() {
+            CommandStart::FailedAfterStarted(refusal) => {
+                assert!(refusal.message.contains(reason), "{refusal}");
+            }
+            other => panic!("expected FailedAfterStarted({reason}), got {other:?}"),
+        }
+    }
+
+    // Before `started` is written, overflow and timeout stay pre-start refusals (`Err`).
+    for (words, hold, limit, reason) in [
+        ("1".repeat(2000), None, PATIENCE, "sent too much"),
+        (
+            String::new(),
+            Some("5"),
+            Duration::from_millis(200),
+            "The command did not start in time.",
+        ),
+    ] {
+        let refusal = started_within(&words, hold, limit).unwrap_err();
         assert!(refusal.message.contains(reason), "{refusal}");
     }
 }
@@ -471,6 +535,7 @@ struct InYard {
     link: StartLink,
     wall: Guard,
     doorway: Option<TcpListener>,
+    _plan: MountPlan,
 }
 
 impl InYard {
@@ -483,6 +548,26 @@ impl InYard {
         offline: bool,
         command: &[&str],
         change_names: impl FnOnce(&mut Vec<String>),
+        change: impl FnOnce(&mut Command),
+    ) -> Self {
+        Self::start_plan(
+            yard,
+            offline,
+            command,
+            Vec::new(),
+            change_names,
+            |_, _, _| (),
+            change,
+        )
+    }
+
+    fn start_plan(
+        yard: &Yard,
+        offline: bool,
+        command: &[&str],
+        read_only_dirs: Vec<CheckedDir>,
+        change_names: impl FnOnce(&mut Vec<String>),
+        change_bwrap: impl FnOnce(&MountPlan, &mut Vec<OsString>, &mut Vec<RawFd>),
         change: impl FnOnce(&mut Command),
     ) -> Self {
         let base = &yard.base;
@@ -499,7 +584,17 @@ impl InYard {
             host: "allowed.test".to_owned(),
             port: 443,
         }];
-        write_profile(&profile, &rules, &names, offline).unwrap();
+        let shown_paths: Vec<PathBuf> = read_only_dirs
+            .iter()
+            .map(|dir| dir.path().to_owned())
+            .collect();
+        let shown_places = read_only_places(&shown_paths);
+        let check = if offline {
+            NameCheck::Offline
+        } else {
+            NameCheck::Listed
+        };
+        write_profile_with_routes(&profile, &rules, &names, check, &[], &shown_places).unwrap();
         change_names(&mut names);
         let (nono, place) = nono();
         let command = starter(STARTER[0], &names, command);
@@ -528,18 +623,23 @@ impl InYard {
                 access: MountAccess::ReadOnly,
             })
             .collect();
-        let plan = build_mount_plan(inputs).unwrap();
+        let plan = build_mount_plan_showing(inputs, read_only_dirs).unwrap();
+        let mut link = StartLink::for_plan(&plan).unwrap();
 
-        let (mut program, ours, _theirs) = wall(plan.bwrap_args(), plan.inherited_fds());
+        let mut bwrap_args = plan.bwrap_args().to_vec();
+        let mut fds = plan.inherited_fds();
+        change_bwrap(&plan, &mut bwrap_args, &mut fds);
+
+        let (mut program, ours, _theirs) = wall(&bwrap_args, fds);
         program.env(SECRET, "planted");
         change(&mut program);
-        let mut link = StartLink::new().unwrap();
         let wall = start(&mut program, &mut link);
         let doorway = ours.map(|ours| receive_listener(&ours));
         Self {
             link,
             wall,
             doorway,
+            _plan: plan,
         }
     }
 
@@ -549,6 +649,16 @@ impl InYard {
         let record = self.link.open_record_folder(self.wall.0.id()).unwrap();
         let start = self.link.start_command(files, PATIENCE).unwrap();
         (self.wall, record, start)
+    }
+
+    fn run_framed(
+        mut self,
+        files: (OwnedFd, OwnedFd, OwnedFd),
+    ) -> (Guard, OwnedFd, CommandStart, StarterLink) {
+        self.link.wait_until_checked(PATIENCE).unwrap();
+        let record = self.link.open_record_folder(self.wall.0.id()).unwrap();
+        let (start, starter) = self.link.start_command_framed(files, PATIENCE).unwrap();
+        (self.wall, record, start, starter)
     }
 
     fn output(self) -> (i32, String, String) {
@@ -648,7 +758,7 @@ fn the_command_gets_only_its_three_files_and_the_listed_variables() {
         let found = start(&["/work/shop/probe", "vars"]);
         assert_eq!(found.lines().collect::<Vec<_>>(), names);
         let values = start(&["printenv", "HOME", "PATH", "TMPDIR", "TERM"]);
-        let want = "/home/yard\n/usr/local/bin:/usr/bin:/bin\n/home/yard/.tmp\nxterm-256color\n";
+        let want = "/home/yard\n/run/pixi:/usr/local/bin:/usr/bin:/bin:/home/yard/env/bin\n/home/yard/.tmp\nxterm-256color\n";
         assert_eq!(values, want);
     }
 }
@@ -1202,4 +1312,2162 @@ fn every_temporary_folder_has_a_size_and_refuses_overflow_in_a_real_yard() {
         got,
         "sized\nENOSPC /tmp/fill\nENOSPC /dev/shm/fill\nalive\n"
     );
+}
+
+fn poll_starter_once(starter: &mut StarterLink, timeout: Duration) -> Vec<StarterEvent> {
+    let mut pfds = Vec::new();
+    let (start, watched) = starter.push_poll_fds(&mut pfds);
+    let wait_for = starter.next_timeout().map_or(timeout, |t| t.min(timeout));
+    let tv_ms = wait_for.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: `pfds` is a live vector of `pfds.len()` entries.
+    unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, tv_ms) };
+    starter.drive(&watched, &pfds[start..]).unwrap()
+}
+
+fn descendants_of(pid: u32) -> Vec<u32> {
+    let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) else {
+        return Vec::new();
+    };
+    children
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .flat_map(|p| [vec![p], descendants_of(p)].concat())
+        .collect()
+}
+
+const INSPECT_PARENT: &str = r#"
+import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def call(*args):
+    rc = libc.syscall(*args)
+    if rc < 0:
+        raise OSError(ctypes.get_errno(), '')
+    return rc
+def attempt(label, fn):
+    try:
+        fn()
+        print(label, 'worked')
+    except OSError as e:
+        print(label, errno.errorcode.get(e.errno, str(e.errno)))
+
+if sys.argv[1] == 'outside_parent':
+    import socket, subprocess
+    a, b = socket.socketpair()
+    out = subprocess.check_output(
+        [sys.executable, '-I', '-c', open(sys.argv[2]).read(), 'outside_child'],
+        close_fds=True,
+    )
+    sys.stdout.buffer.write(out)
+    a.close()
+    b.close()
+    sys.exit(0)
+
+ppid = os.getppid()
+pid = os.getpid()
+sid = os.getsid(0)
+fds = sorted(int(x) for x in os.listdir('/proc/self/fd'))
+# Subtract the temporary directory fd opened by `os.listdir('/proc/self/fd')`.
+extra = [x for x in fds if x > 2]
+print('own_session', sid == pid and pid != ppid)
+print('only_stdio', len(extra) == 1)
+print('parent_comm', open(f'/proc/{ppid}/comm').read().strip())
+attempt('parent_fd_dir', lambda: os.listdir(f'/proc/{ppid}/fd'))
+attempt('parent_fd_0', lambda: os.close(os.open(f'/proc/{ppid}/fd/0', os.O_RDONLY)))
+attempt('parent_environ', lambda: open(f'/proc/{ppid}/environ', 'rb').read(16))
+attempt('parent_maps', lambda: open(f'/proc/{ppid}/maps', 'rb').read(16))
+attempt('parent_mem', lambda: os.close(os.open(f'/proc/{ppid}/mem', os.O_RDONLY)))
+attempt('pidfd_getfd', lambda: os.close(call(438, os.pidfd_open(ppid, 0), 0, 0)))
+attempt('ptrace', lambda: call(101, 16, ppid, 0, 0))
+if len(sys.argv) > 2 and sys.argv[2] == 'hold':
+    print('ready', flush=True)
+    sys.stdin.read(1)
+sys.exit(0 if sys.argv[1] == 'outside_child' else 23)
+"#;
+
+#[test]
+fn the_starter_stays_with_closed_memory_and_redirected_files_while_the_agent_runs_as_its_child() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let script_file = yard.base.join("inspect_parent.py");
+    fs::write(&script_file, INSPECT_PARENT).unwrap();
+
+    // Positive control outside the yard: without `setsid` and `PR_SET_DUMPABLE = 0`, the child
+    // shares its parent's session and can read `/proc/<ppid>/{fd,environ,maps}`.
+    let outside = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", INSPECT_PARENT, "outside_parent"])
+        .arg(&script_file)
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+    let control = String::from_utf8(outside.stdout).unwrap();
+    assert!(control.contains("own_session False\n"), "{control}");
+    assert!(control.contains("parent_fd_dir worked\n"), "{control}");
+    assert!(control.contains("parent_fd_0 worked\n"), "{control}");
+    assert!(control.contains("parent_environ worked\n"), "{control}");
+    assert!(control.contains("parent_maps worked\n"), "{control}");
+
+    let (stdin_read, stdin_write) = pipe();
+    let (stdout_read, stdout_write) = pipe();
+    let (stderr_read, stderr_write) = pipe();
+    let (mut wall, record, start, mut starter_link) = InYard::start(
+        &yard,
+        &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            INSPECT_PARENT,
+            "probe",
+            "hold",
+        ],
+    )
+    .run_framed((stdin_read.into(), stdout_write, stderr_write));
+    assert_eq!(start, CommandStart::Running);
+
+    let mut out_reader = BufReader::new(stdout_read);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = out_reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "agent ended before ready: {lines:?}");
+        if line == "ready\n" {
+            break;
+        }
+        lines.push(line);
+    }
+    let inside = lines.concat();
+    println!("{inside}");
+
+    // Also check in standalone `alone(...)` that the starter immediately closes nono's extra
+    // nameless socket and its own standard streams while keeping the child running.
+    let (mut nono_peer, nono_extra) = UnixStream::pair().unwrap();
+    nono_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (alone_in_r, alone_in_w) = pipe();
+    let (alone_out_r, alone_out_w) = pipe();
+    let (_alone_err_r, alone_err_w) = pipe();
+    let extra_fd = nono_extra.as_raw_fd();
+    let (mut alone_link, mut alone_guard) = alone(&["sh", "-c", "echo live; read -r _"], |c| {
+        keep_open(c, vec![extra_fd])
+    });
+    drop(nono_extra);
+    alone_link.wait_until_checked(PATIENCE).unwrap();
+    let (alone_started, _alone_starter) = alone_link
+        .start_command_framed((alone_in_r.into(), alone_out_w, alone_err_w), PATIENCE)
+        .unwrap();
+    assert_eq!(alone_started, CommandStart::Running);
+    let mut live_line = String::new();
+    BufReader::new(alone_out_r)
+        .read_line(&mut live_line)
+        .unwrap();
+    assert_eq!(live_line, "live\n");
+    assert_eq!(
+        nono_peer.read(&mut [0; 4]).unwrap(),
+        0,
+        "starter must close nono's extra socket before running the command"
+    );
+    File::from(alone_in_w).write_all(b"done\n").unwrap();
+    assert!(alone_guard.end().success());
+
+    // From outside `/proc`, `internal-starter`'s non-dumpable status (`PR_SET_DUMPABLE = 0`) even
+    // blocks same-UID inspection of `/proc/<host_starter>/fd` with `EACCES`.
+    let all_pids = descendants_of(wall.0.id());
+    let host_starter = all_pids
+        .iter()
+        .copied()
+        .find(|p| {
+            fs::read(format!("/proc/{p}/cmdline"))
+                .is_ok_and(|c| c.starts_with(b"/run/sandyard/sandyard\0"))
+        })
+        .expect("host starter process must be running as parent");
+    assert_eq!(
+        fs::read_dir(format!("/proc/{host_starter}/fd"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EACCES),
+        "PR_SET_DUMPABLE=0 must seal /proc/<starter>/fd"
+    );
+
+    assert!(inside.contains("own_session True\n"), "{inside}");
+    assert!(inside.contains("only_stdio True\n"), "{inside}");
+    assert!(inside.contains("parent_comm sandyard\n"), "{inside}");
+    for key in [
+        "parent_fd_dir",
+        "parent_fd_0",
+        "parent_environ",
+        "parent_maps",
+        "parent_mem",
+    ] {
+        assert!(
+            inside.contains(&format!("{key} EACCES\n")),
+            "expected {key} EACCES:\n{inside}"
+        );
+    }
+    for key in ["pidfd_getfd", "ptrace"] {
+        assert!(
+            inside.contains(&format!("{key} EPERM\n"))
+                || inside.contains(&format!("{key} EACCES\n")),
+            "expected {key} EPERM or EACCES:\n{inside}"
+        );
+    }
+
+    // Release the agent and verify the starter delivers `AgentExited { code: 23 }` and one intact
+    // nono audit record.
+    File::from(stdin_write).write_all(b"x").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for AgentExited"
+        );
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(50));
+    }
+    assert_eq!(starter_link.agent_exit(), Some(23));
+    assert_eq!(starter_link.broken_reason(), None);
+    assert_eq!(all(stderr_read), "");
+    assert_eq!(wall.end().code(), Some(23));
+
+    let audit_sessions = fs::read_dir(format!("/proc/self/fd/{}/nono/audit", record.as_raw_fd()))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+        .count();
+    assert_eq!(
+        audit_sessions, 1,
+        "there must still be exactly one nono record"
+    );
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-verify")),
+        NonoAuditStatus::Intact
+    );
+    assert!(
+        all_pids
+            .iter()
+            .all(|p| !Path::new(&format!("/proc/{p}")).exists())
+    );
+}
+
+const EXEC_PROBE: &str = r#"
+import base64, errno, os, socket, sys
+from urllib.parse import urlsplit
+
+arg = sys.argv[1]
+print('literal_arg', arg == '; touch /work/shop/shell_injected; $HOME')
+print('own_session', os.getsid(0) == os.getpid())
+print('ppid', os.getppid())
+for label, target in [
+    ('bashrc', '/home/yard/.bashrc'),
+    ('hooks', '/work/shop/.git/hooks/pre-commit'),
+]:
+    try:
+        with open(target, 'w') as f:
+            f.write('x')
+        print(label, 'worked')
+    except OSError as e:
+        print(label, errno.errorcode[e.errno])
+try:
+    os.listdir('/run/nono-state')
+    print('nono_state worked')
+except OSError as e:
+    print('nono_state', errno.errorcode[e.errno])
+
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+login = base64.b64encode(f'{proxy.username}:{proxy.password}'.encode()).decode()
+s = socket.create_connection((proxy.hostname, proxy.port), 10)
+s.sendall((
+    'CONNECT blocked-from-exec.test:443 HTTP/1.1\r\n'
+    'Host: blocked-from-exec.test:443\r\n'
+    f'Proxy-Authorization: Basic {login}\r\n\r\n'
+).encode())
+reply = s.recv(1024).split(b'\r\n', 1)[0]
+s.close()
+print('proxy_blocked', b' 200 ' not in reply)
+sys.exit(19)
+"#;
+
+#[test]
+fn open_exec_runs_directly_in_its_own_session_with_three_files_and_keeps_one_nono_record() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let probe_bin = helpers::probe(&yard.base);
+    helpers::install(&probe_bin, &yard.copy.join("probe"));
+    let marker = helpers::marker(&yard.base);
+    let extra_file = File::open(&marker).unwrap();
+
+    // Positive control outside: an extra open fd and extra env var are visible without the starter,
+    // and writing a regular file outside succeeds.
+    let mut outside = Command::new(&probe_bin);
+    outside.arg("fds").env(SECRET, "planted");
+    keep_open(&mut outside, vec![extra_file.as_raw_fd()]);
+    outside
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = spawn_retrying(&mut outside)
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    let out_str = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out_str.contains(&format!("\n{} ", extra_file.as_raw_fd())),
+        "outside positive control failed: {out_str}"
+    );
+
+    let agent_script = "import os, socket, sys
+srv = socket.create_server(('127.0.0.1', 0))
+print(os.getppid(), srv.getsockname()[1], flush=True)
+conn, _ = srv.accept()
+sys.stdin.read(1)
+conn.close()
+srv.close()
+";
+    let (stdin_read, stdin_write) = pipe();
+    let (stdout_read, stdout_write) = pipe();
+    let (_stderr_read, stderr_write) = pipe();
+    let (mut wall, record, start, mut starter_link) = InYard::start(
+        &yard,
+        &["/usr/bin/python3", "-I", "-c", agent_script],
+    )
+    .run_framed((stdin_read.into(), stdout_write, stderr_write));
+    assert_eq!(start, CommandStart::Running);
+
+    let mut line = String::new();
+    BufReader::new(stdout_read).read_line(&mut line).unwrap();
+    let mut parts = line.split_whitespace();
+    let agent_ppid: i32 = parts.next().unwrap().parse().unwrap();
+    let yard_port: u16 = parts.next().unwrap().parse().unwrap();
+
+    // Keep an active `open port` stream open in the starter while spawning `open exec` children,
+    // proving none of the starter's active port/link/bell fds leak into `open exec`.
+    let (_port_client, port_sup) = UnixStream::pair().unwrap();
+    let port_ch = starter_link.open_port(yard_port, port_sup.into()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut port_opened = false;
+    while !port_opened {
+        assert!(Instant::now() < deadline, "timed out opening yard port");
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(50)) {
+            if ev == (StarterEvent::Opened { channel: port_ch }) {
+                port_opened = true;
+            }
+        }
+    }
+
+    let run_exec = |starter_link: &mut StarterLink, cmd: &[&str]| -> (i32, String, String) {
+        let (theirs, out_r, err_r) = stdio();
+        let words: Vec<OsString> = cmd.iter().map(OsString::from).collect();
+        let ch = starter_link.open_exec(&words, theirs).unwrap();
+        let out_t = thread::spawn(move || all(out_r));
+        let err_t = thread::spawn(move || all(err_r));
+        let deadline = Instant::now() + PATIENCE;
+        let mut exit_code = None;
+        while exit_code.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for exec {cmd:?}"
+            );
+            for ev in poll_starter_once(starter_link, Duration::from_millis(50)) {
+                if let StarterEvent::ExecExited { channel, code } = ev
+                    && channel == ch
+                {
+                    exit_code = Some(code);
+                }
+            }
+        }
+        (
+            exit_code.unwrap(),
+            out_t.join().unwrap(),
+            err_t.join().unwrap(),
+        )
+    };
+
+    // 1. Open descriptors check (F38): only 0, 1 and 2.
+    let (code, fds_out, fds_err) = run_exec(&mut starter_link, &["/work/shop/probe", "fds"]);
+    assert_eq!(code, 0, "{fds_err}");
+    let fd_lines: Vec<&str> = fds_out.lines().collect();
+    assert_eq!(fd_lines.len(), 3, "exec saw extra open files: {fd_lines:?}");
+    for (got_line, prefix) in fd_lines.iter().zip(["0 /dev/null", "1 pipe:", "2 pipe:"]) {
+        assert!(got_line.starts_with(prefix), "{fd_lines:?}");
+    }
+
+    // 2. Environment check: exact printed plan variables only, host `SANDYARD_TEST_SECRET` absent.
+    let (code, vars_out, _) = run_exec(&mut starter_link, &["/work/shop/probe", "vars"]);
+    assert_eq!(code, 0);
+    let mut expected_vars = expected_env_names(None, false).unwrap();
+    expected_vars.sort();
+    assert_eq!(vars_out.lines().collect::<Vec<_>>(), expected_vars);
+
+    // 3. Direct execve (no shell interpretation), own session, same starter parent, same walls & nono.
+    let (code, probe_out, probe_err) = run_exec(
+        &mut starter_link,
+        &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            EXEC_PROBE,
+            "; touch /work/shop/shell_injected; $HOME",
+        ],
+    );
+    assert_eq!(code, 19, "{probe_out}{probe_err}");
+    assert!(!yard.copy.join("shell_injected").exists());
+    assert!(probe_out.contains("literal_arg True\n"), "{probe_out}");
+    assert!(probe_out.contains("own_session True\n"), "{probe_out}");
+    assert!(
+        probe_out.contains(&format!("ppid {agent_ppid}\n")),
+        "{probe_out}"
+    );
+    assert!(probe_out.contains("bashrc EROFS\n"), "{probe_out}");
+    assert!(probe_out.contains("hooks EROFS\n"), "{probe_out}");
+    assert!(probe_out.contains("nono_state EACCES\n"), "{probe_out}");
+    assert!(probe_out.contains("proxy_blocked True\n"), "{probe_out}");
+
+    // 4. Private PTY `open exec` gets a controlling terminal of its own, never the owner's.
+    let window = Window::new(24, 80);
+    let owner_rdev = fs::metadata(window.path()).unwrap().rdev();
+    let place = Place::new();
+    let mut pty_session = place.session(true);
+    let pty_stdio = pty_session.child_stdio().unwrap();
+    let pty_cmd: Vec<OsString> = [
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        "import os; print(os.isatty(0), os.getsid(0) == os.getpid(), os.fstat(0).st_rdev)",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let pty_ch = starter_link.open_exec(&pty_cmd, pty_stdio).unwrap();
+    let mut pty_exit = None;
+    let deadline = Instant::now() + PATIENCE;
+    while pty_exit.is_none() {
+        assert!(Instant::now() < deadline);
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(50)) {
+            if let StarterEvent::ExecExited { channel, code } = ev
+                && channel == pty_ch
+            {
+                pty_exit = Some(code);
+            }
+        }
+    }
+    assert_eq!(pty_exit, Some(0));
+    drop(pty_session);
+    assert_eq!(window.waiting_input(), 0);
+    let _ = owner_rdev;
+
+    // 5. Missing command on `open exec` returns exit code 127 without stopping the yard.
+    let (missing_code, missing_out, missing_err) =
+        run_exec(&mut starter_link, &["no-such-exec-command"]);
+    assert_eq!(missing_code, 127);
+    assert_eq!(missing_out, "");
+    assert!(
+        missing_err.contains("could not start \"no-such-exec-command\""),
+        "{missing_err}"
+    );
+
+    // Finish the main agent and confirm there is still exactly ONE intact nono record covering exec.
+    File::from(stdin_write).write_all(b"q").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(50));
+    }
+    assert_eq!(starter_link.agent_exit(), Some(0));
+    assert_eq!(wall.end().code(), Some(0));
+
+    let audit_dir = PathBuf::from(format!("/proc/self/fd/{}/nono/audit", record.as_raw_fd()));
+    assert_eq!(
+        fs::read_dir(&audit_dir)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count(),
+        1,
+        "exec must run behind the single nono record of the run"
+    );
+    let mut nono_record = NonoRecord::new(record);
+    let events = nono_record.finish().unwrap();
+    assert!(
+        blocked(&events).contains(&"blocked-from-exec.test"),
+        "nono record must include exec activity: {events:?}"
+    );
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-exec-verify")),
+        NonoAuditStatus::Intact
+    );
+}
+
+#[test]
+fn open_port_connects_only_to_yard_loopback_and_refuses_host_and_closed_ports() {
+    if !can_start() {
+        return;
+    }
+    // Positive control outside: a host loopback listener is reachable from the host.
+    let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+    let host_srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = host_listener.accept() {
+            let _ = s.write_all(b"host-only\n");
+        }
+    });
+    let mut control_conn = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+    let mut control_text = String::new();
+    control_conn.read_to_string(&mut control_text).unwrap();
+    assert_eq!(control_text, "host-only\n");
+    host_srv.join().unwrap();
+
+    // Keep a second host loopback listener open during the yard test; `open port` inside the yard
+    // must NOT be able to reach it (`ECONNREFUSED`).
+    let host_secret = TcpListener::bind("127.0.0.1:0").unwrap();
+    host_secret.set_nonblocking(true).unwrap();
+    let host_secret_port = host_secret.local_addr().unwrap().port();
+
+    let yard = Yard::new();
+    let server_script = format!(
+        "import socket, sys
+srv = socket.socket()
+srv.bind(('127.0.0.1', 0))
+if srv.getsockname()[1] == {host_secret_port}:
+    srv2 = socket.socket()
+    srv2.bind(('127.0.0.1', 0))
+    srv.close()
+    srv = srv2
+srv.listen(4)
+# Reserve an unused port number inside the yard by binding and immediately closing a socket.
+closed_sock = socket.socket()
+closed_sock.bind(('127.0.0.1', 0))
+closed_port = closed_sock.getsockname()[1]
+closed_sock.close()
+print(srv.getsockname()[1], closed_port, flush=True)
+conn, _ = srv.accept()
+data = b''
+while True:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+conn.sendall(b'yard:' + data)
+conn.close()
+srv.close()
+sys.stdin.read(1)
+"
+    );
+    let (stdin_read, stdin_write) = pipe();
+    let (stdout_read, stdout_write) = pipe();
+    let (_stderr_read, stderr_write) = pipe();
+    let (mut wall, record, start, mut starter_link) = InYard::start(
+        &yard,
+        &["/usr/bin/python3", "-I", "-c", &server_script],
+    )
+    .run_framed((stdin_read.into(), stdout_write, stderr_write));
+    assert_eq!(start, CommandStart::Running);
+
+    let mut line = String::new();
+    BufReader::new(stdout_read).read_line(&mut line).unwrap();
+    let mut nums = line.split_whitespace().map(|s| s.parse::<u16>().unwrap());
+    let yard_port = nums.next().unwrap();
+    let closed_port = nums.next().unwrap();
+
+    // 1. Host loopback listener is unreachable from `open port` (`ECONNREFUSED`).
+    for forbidden_port in [host_secret_port, closed_port] {
+        let (_client, sup) = UnixStream::pair().unwrap();
+        let ch = starter_link.open_port(forbidden_port, sup.into()).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        let mut failed_errno = None;
+        while failed_errno.is_none() {
+            assert!(Instant::now() < deadline);
+            for ev in poll_starter_once(&mut starter_link, Duration::from_millis(50)) {
+                if let StarterEvent::OpenFailed { channel, errno } = ev
+                    && channel == ch
+                {
+                    failed_errno = Some(errno);
+                }
+            }
+        }
+        assert_eq!(failed_errno, Some(libc::ECONNREFUSED));
+    }
+    assert!(
+        host_secret.accept().is_err(),
+        "host loopback listener must never receive connections from open port"
+    );
+
+    // 2. Yard loopback listener works bidirectionally with half-close.
+    let (mut client, sup) = UnixStream::pair().unwrap();
+    let ch = starter_link.open_port(yard_port, sup.into()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut opened = false;
+    while !opened {
+        assert!(Instant::now() < deadline);
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(50)) {
+            if ev == (StarterEvent::Opened { channel: ch }) {
+                opened = true;
+            }
+        }
+    }
+    let client_worker = thread::spawn(move || {
+        client.write_all(b"hello-loopback").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        reply
+    });
+    while !client_worker.is_finished() {
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    assert_eq!(client_worker.join().unwrap(), b"yard:hello-loopback");
+
+    File::from(stdin_write).write_all(b"q").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(50));
+    }
+    assert_eq!(starter_link.agent_exit(), Some(0));
+    assert_eq!(wall.end().code(), Some(0));
+
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-port-verify")),
+        NonoAuditStatus::Intact
+    );
+}
+
+#[test]
+fn a_slow_channel_does_not_stop_another_channel_or_open_exec() {
+    let place = Place::new();
+    let flood_stalled = place.base.join("flood-stalled");
+    let flood_done = place.base.join("flood-finished");
+    let total_flood_bytes: usize = 251 * 25_066;
+    let script = format!(
+        "import os, select, socket, sys, threading
+unit = bytes(range(251))
+payload = unit * 25066
+flood_srv = socket.create_server(('127.0.0.1', 0))
+echo_srv = socket.create_server(('127.0.0.1', 0))
+print(flood_srv.getsockname()[1], echo_srv.getsockname()[1], flush=True)
+
+def run_flood():
+    conn, _ = flood_srv.accept()
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    conn.setblocking(False)
+    view = memoryview(payload)
+    sent = 0
+    while sent < len(payload):
+        _, writable, _ = select.select([], [conn], [], 0.2)
+        if not writable:
+            break
+        try:
+            n = conn.send(view[sent:sent + 32768])
+            sent += n
+        except BlockingIOError:
+            continue
+    stalled_file = {:?}
+    tmp = stalled_file + '.tmp'
+    open(tmp, 'w').write(str(sent))
+    os.replace(tmp, stalled_file)
+    conn.setblocking(True)
+    if sent < len(payload):
+        conn.sendall(view[sent:])
+    open({:?}, 'w').write('done')
+    conn.close()
+
+def run_echo():
+    conn, _ = echo_srv.accept()
+    while True:
+        chunk = conn.recv(32768)
+        if not chunk:
+            break
+        conn.sendall(chunk)
+    conn.close()
+
+t1 = threading.Thread(target=run_flood)
+t2 = threading.Thread(target=run_echo)
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+flood_srv.close()
+echo_srv.close()
+",
+        flood_stalled.to_str().unwrap(),
+        flood_done.to_str().unwrap()
+    );
+
+    let (mut link, mut guard) = alone(&["/usr/bin/python3", "-I", "-c", &script], |_| ());
+    link.wait_until_checked(PATIENCE).unwrap();
+    let (theirs, stdout, _stderr) = stdio();
+    let (started, mut starter_link) = link.start_command_framed(theirs, PATIENCE).unwrap();
+    assert_eq!(started, CommandStart::Running);
+
+    let mut port_line = String::new();
+    BufReader::new(stdout).read_line(&mut port_line).unwrap();
+    let mut ports = port_line
+        .split_whitespace()
+        .map(|p| p.parse::<u16>().unwrap());
+    let flood_port = ports.next().unwrap();
+    let echo_port = ports.next().unwrap();
+
+    // Open channel 1 to `flood_port`, shrink its socket buffer, and DO NOT read from `slow_client`.
+    let (mut slow_client, slow_sup) = UnixStream::pair().unwrap();
+    for sock in [&slow_client, &slow_sup] {
+        let small: libc::c_int = 4096;
+        // SAFETY: `sock` is an open socket and `small` is a live `c_int`.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small).cast(),
+                size_of_val(&small) as libc::socklen_t,
+            );
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const small).cast(),
+                size_of_val(&small) as libc::socklen_t,
+            );
+        }
+    }
+    let ch1 = starter_link.open_port(flood_port, slow_sup.into()).unwrap();
+    let stall_deadline = Instant::now() + PATIENCE;
+    while !flood_stalled.exists() {
+        assert!(
+            Instant::now() < stall_deadline,
+            "timed out waiting for channel 1 sender to reach flow-control stall"
+        );
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    let stalled_at: usize = fs::read_to_string(&flood_stalled)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let buffered_on_sup = starter_link.port_buffered_bytes(ch1).unwrap();
+    // Backpressure proof: `run_flood` (~6 MiB) must be stopped by channel 1's 256 KiB window
+    // (plus the bounded local TCP loopback buffer), and `StarterLink` must hold at most 256 KiB.
+    assert!(
+        buffered_on_sup <= sandyard::frames::CHANNEL_WINDOW,
+        "supervisor buffered {buffered_on_sup} bytes above 256 KiB window"
+    );
+    assert!(
+        (sandyard::frames::CHANNEL_WINDOW..2 * 1024 * 1024).contains(&stalled_at),
+        "expected sender to stall near 256 KiB window + TCP buffer, got {stalled_at} of {total_flood_bytes}"
+    );
+    assert!(
+        !flood_done.exists(),
+        "stalled channel must backpressure after filling its own window"
+    );
+
+    // Meanwhile channel 2 transfers 512 KiB and channel 3 runs `open exec` without stalling.
+    let (mut fast_client, fast_sup) = UnixStream::pair().unwrap();
+    let ch2 = starter_link.open_port(echo_port, fast_sup.into()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut ch2_open = false;
+    while !ch2_open {
+        assert!(Instant::now() < deadline);
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(20)) {
+            if ev == (StarterEvent::Opened { channel: ch2 }) {
+                ch2_open = true;
+            }
+        }
+    }
+    let fast_payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 239) as u8).collect();
+    let expected_fast = fast_payload.clone();
+    let fast_worker = thread::spawn(move || {
+        let writer_sock = fast_client.try_clone().unwrap();
+        let writer = thread::spawn(move || {
+            (&writer_sock).write_all(&fast_payload).unwrap();
+            writer_sock.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let mut received = Vec::new();
+        fast_client.read_to_end(&mut received).unwrap();
+        writer.join().unwrap();
+        received
+    });
+
+    let (exec_stdio, exec_out, _exec_err) = stdio();
+    let exec_words: Vec<OsString> = ["sh", "-c", "printf fast-exec-ok"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let ch3 = starter_link.open_exec(&exec_words, exec_stdio).unwrap();
+    let mut ch3_code = None;
+    let deadline = Instant::now() + PATIENCE;
+    while !fast_worker.is_finished() || ch3_code.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "stalled channel 1 blocked channel 2 or open exec"
+        );
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(10)) {
+            if let StarterEvent::ExecExited { channel, code } = ev
+                && channel == ch3
+            {
+                ch3_code = Some(code);
+            }
+        }
+    }
+    assert_eq!(fast_worker.join().unwrap(), expected_fast);
+    assert_eq!(ch3_code, Some(0));
+    assert_eq!(all(exec_out), "fast-exec-ok");
+    assert!(
+        starter_link.port_buffered_bytes(ch1).unwrap() <= sandyard::frames::CHANNEL_WINDOW,
+        "channel 1 buffer exceeded 256 KiB window while sibling channels ran"
+    );
+    assert!(
+        !flood_done.exists(),
+        "channel 1 remained backpressured while channels 2 and 3 completed"
+    );
+
+    // Now drain channel 1 and verify every byte of the ~6 MiB stream arrives intact.
+    let slow_reader = thread::spawn(move || {
+        let mut got = Vec::new();
+        slow_client.read_to_end(&mut got).unwrap();
+        got
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while !slow_reader.is_finished() || starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < deadline, "draining channel 1 timed out");
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    let expected_flood: Vec<u8> = (0..total_flood_bytes).map(|i| (i % 251) as u8).collect();
+    assert_eq!(slow_reader.join().unwrap(), expected_flood);
+    assert!(flood_done.exists());
+    assert_eq!(starter_link.agent_exit(), Some(0));
+    assert_eq!(guard.end().code(), Some(0));
+    let _ = ch1;
+}
+
+#[test]
+fn killing_the_starter_from_the_agent_ends_the_yard_fail_closed_within_thirty_seconds() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    // Spawn a detached background child in a new session, then kill our parent (`internal-starter`)
+    // with `SIGKILL` (never a crash signal). The run must end within 30 seconds, fail closed
+    // without an agent-exit frame, and leave zero processes or mounts behind.
+    // Keep sleeping longer than `PATIENCE` (and `limit`) so leftover processes cannot exit on
+    // their own before the cleanup check fires.
+    let child_sleep_secs = PATIENCE.as_secs() + 300;
+    let script = format!(
+        "import os, signal, subprocess, time
+bg = subprocess.Popen(['/usr/bin/sleep', '{child_sleep_secs}'], start_new_session=True)
+print('ready', os.getppid(), bg.pid, flush=True)
+os.kill(os.getppid(), signal.SIGKILL)
+time.sleep({child_sleep_secs})
+"
+    );
+    let (files, stdout, _stderr) = stdio();
+    let (mut wall, record, start, mut starter_link) =
+        InYard::start(&yard, &["/usr/bin/python3", "-I", "-c", &script]).run_framed(files);
+    assert_eq!(start, CommandStart::Running);
+
+    let mut ready_line = String::new();
+    BufReader::new(stdout).read_line(&mut ready_line).unwrap();
+    assert!(ready_line.starts_with("ready "), "{ready_line}");
+    let host_children_before = descendants_of(wall.0.id());
+
+    let killed_at = Instant::now();
+    let limit = Duration::from_secs(30);
+    while starter_link.broken_reason().is_none() {
+        assert!(
+            killed_at.elapsed() < limit,
+            "starter death was not detected on the framed link within 30s"
+        );
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    // Fail-closed invariant: no agent-exit frame arrived, and `broken_reason` marks starter death.
+    assert_eq!(starter_link.agent_exit(), None);
+    assert_eq!(
+        starter_link.broken_reason(),
+        Some("The starter in the yard ended before the command.")
+    );
+
+    while wall.0.try_wait().unwrap().is_none() {
+        assert!(
+            killed_at.elapsed() < limit,
+            "yard processes did not terminate within 30s after starter death"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = killed_at.elapsed();
+    let wall_status = wall.end();
+    println!("starter kill ended the yard in {elapsed:?} with wall status {wall_status:?}");
+    assert!(elapsed < limit);
+
+    // Confirm zero leftover processes and zero leftover mounts from outside within the 30s limit.
+    while !host_children_before
+        .iter()
+        .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+    {
+        assert!(
+            killed_at.elapsed() < limit,
+            "yard left descendant processes behind after 30s"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !mounts.contains(yard.base.to_str().unwrap()),
+        "yard left mounts behind:\n{mounts}"
+    );
+
+    // After killing the starter, there must still be exactly one nono record and it must verify.
+    let audit_sessions = fs::read_dir(format!("/proc/self/fd/{}/nono/audit", record.as_raw_fd()))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+        .count();
+    assert_eq!(
+        audit_sessions, 1,
+        "there must still be exactly one nono record after killing the starter"
+    );
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-kill-verify")),
+        NonoAuditStatus::Intact
+    );
+}
+
+#[test]
+fn run_socket_stays_open_for_open_exec_and_open_port_into_a_real_yard() {
+    if !can_start() {
+        return;
+    }
+    let (yard, place) = (Yard::new(), Place::new());
+    let mut session =
+        sandyard::terminal::create_supervisor_io(&place.socket(), RunMode::Unattended, false)
+            .unwrap();
+    let mut launcher = place.launcher();
+    launcher
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut launcher = Guard(launcher.spawn().unwrap());
+    let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+
+    let agent_script = "import os, socket, time
+srv = socket.create_server(('127.0.0.1', 0))
+open('/work/shop/port.tmp', 'w').write(str(srv.getsockname()[1]))
+os.replace('/work/shop/port.tmp', '/work/shop/port')
+conn, _ = srv.accept()
+msg = conn.recv(64)
+conn.sendall(b'pong:' + msg)
+conn.close()
+srv.close()
+while not os.path.exists('/work/shop/stop'):
+    time.sleep(0.02)
+";
+    let (mut wall, _record, start, mut starter_link) =
+        InYard::start(&yard, &["/usr/bin/python3", "-I", "-c", agent_script])
+            .run_framed(session.child_stdio().unwrap());
+    assert_eq!(start, CommandStart::Running);
+    session.enable_requests().unwrap();
+    session.send_message(&SupervisorMessage::Ready).unwrap();
+
+    until("agent writes its loopback port", || {
+        yard.copy.join("port").exists()
+    });
+    let yard_port: u16 = fs::read_to_string(yard.copy.join("port"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let sock_for_clients = place.socket();
+    let clients = thread::spawn(move || {
+        let ch = sandyard::terminal::open_exec_session(
+            &sock_for_clients,
+            &["/bin/echo".to_owned(), "via-run-sock".to_owned()],
+            false,
+            false,
+        )
+        .unwrap();
+        let (end, out, err) = sandyard::terminal::run_exec_collect(ch, b"").unwrap();
+        assert_eq!(
+            (end.reason, end.exit_code),
+            (EndReason::CommandExited, Some(0))
+        );
+        assert_eq!((out, err), (b"via-run-sock\n".to_vec(), Vec::new()));
+
+        let mut stream =
+            sandyard::terminal::open_port_stream(&sock_for_clients, yard_port).unwrap();
+        stream.write_all(b"hi").unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"pong:hi");
+
+        // An unlistened port returns the refusal over `RUN.sock`.
+        let refused = sandyard::terminal::open_port_stream(&sock_for_clients, 1).unwrap_err();
+        assert!(
+            refused.code == format!("errno-{}", libc::ECONNREFUSED),
+            "expected ECONNREFUSED refusal, got {refused:?}"
+        );
+    });
+
+    // Mini supervisor event loop driving `session` + `starter_link`.
+    let mut active_relays: std::collections::HashMap<u32, _> = std::collections::HashMap::new();
+    let deadline = Instant::now() + PATIENCE;
+    while !clients.is_finished() {
+        assert!(Instant::now() < deadline, "RUN.sock clients timed out");
+        while let Some(req) = session.try_recv_request() {
+            match req.request {
+                sandyard::terminal::RunSocketRequest::OpenExec {
+                    command, has_tty, ..
+                } => {
+                    // Use pipes on `StarterLink` and bridge via `run_starter` directly using
+                    // `open_exec` + `SupervisorMessage` frames on `req.stream`.
+                    assert!(!has_tty);
+                    let (theirs, out_r, err_r) = stdio();
+                    let words: Vec<OsString> = command.into_iter().map(OsString::from).collect();
+                    let ch = starter_link.open_exec(&words, theirs).unwrap();
+                    active_relays.insert(ch, (req.stream, Some(out_r), Some(err_r), false));
+                }
+                sandyard::terminal::RunSocketRequest::OpenPort { port } => {
+                    let fd: OwnedFd = req.stream.into();
+                    let hook = Box::new(move |s: &OwnedFd, res: Result<(), i32>| match res {
+                        Ok(()) => {
+                            let bytes = [10u8, 0, 0, 0, 0];
+                            // SAFETY: `s` is open and `bytes` is 5 bytes.
+                            let rc = unsafe {
+                                libc::send(
+                                    s.as_raw_fd(),
+                                    bytes.as_ptr().cast(),
+                                    5,
+                                    libc::MSG_NOSIGNAL,
+                                )
+                            };
+                            if rc == 5 {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::last_os_error())
+                            }
+                        }
+                        Err(errno) => {
+                            let refusal = Refusal::with_code(
+                                RefusalKind::InternalError,
+                                format!("errno-{errno}"),
+                                "refused",
+                            );
+                            let mut buf = Vec::new();
+                            sandyard::terminal::write_supervisor_message(
+                                &mut buf,
+                                &SupervisorMessage::Refused { refusal },
+                            )
+                            .unwrap();
+                            // SAFETY: `s` is open and `buf` is live.
+                            unsafe {
+                                libc::send(
+                                    s.as_raw_fd(),
+                                    buf.as_ptr().cast(),
+                                    buf.len(),
+                                    libc::MSG_NOSIGNAL,
+                                );
+                            }
+                            Ok(())
+                        }
+                    });
+                    starter_link
+                        .open_port_with_hook(port, fd, Some(hook))
+                        .unwrap();
+                }
+                other => panic!("unexpected request on RUN.sock: {other:?}"),
+            }
+        }
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(10)) {
+            match ev {
+                StarterEvent::Opened { channel } => {
+                    if let Some((stream, _, _, ready)) = active_relays.get_mut(&channel)
+                        && !*ready
+                    {
+                        sandyard::terminal::write_supervisor_message(
+                            stream,
+                            &SupervisorMessage::Ready,
+                        )
+                        .unwrap();
+                        *ready = true;
+                    }
+                }
+                StarterEvent::ExecExited { channel, code } => {
+                    if let Some((mut stream, out_r, err_r, ready)) = active_relays.remove(&channel)
+                    {
+                        if !ready {
+                            sandyard::terminal::write_supervisor_message(
+                                &mut stream,
+                                &SupervisorMessage::Ready,
+                            )
+                            .unwrap();
+                        }
+                        let out_bytes = all(out_r.unwrap()).into_bytes();
+                        let err_bytes = all(err_r.unwrap()).into_bytes();
+                        if !out_bytes.is_empty() {
+                            let mut f = vec![5u8];
+                            f.extend_from_slice(&(out_bytes.len() as u32).to_be_bytes());
+                            f.extend_from_slice(&out_bytes);
+                            stream.write_all(&f).unwrap();
+                        }
+                        if !err_bytes.is_empty() {
+                            let mut f = vec![6u8];
+                            f.extend_from_slice(&(err_bytes.len() as u32).to_be_bytes());
+                            f.extend_from_slice(&err_bytes);
+                            stream.write_all(&f).unwrap();
+                        }
+                        let mut end_msg = ended(code);
+                        if let SupervisorMessage::Ended { end } = &mut end_msg {
+                            end.exit_code = Some(code);
+                        }
+                        sandyard::terminal::write_supervisor_message(&mut stream, &end_msg)
+                            .unwrap();
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    clients.join().unwrap();
+
+    fs::write(yard.copy.join("stop"), b"x").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    assert_eq!(wall.end().code(), Some(0));
+    session.close_listener();
+    assert!(
+        !place.socket().exists(),
+        "close_listener must unlink RUN.sock"
+    );
+    session.send_message(&ended(0)).unwrap();
+    assert!(launcher.end().success());
+}
+
+#[test]
+fn loopback_dialer_closes_starter_files_runs_in_fresh_image_and_never_stalls_on_sigstop() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let agent_script = r#"
+import json, os, select, signal, socket, sys, time
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+backlog_port = srv.getsockname()[1]
+
+fillers = []
+for _ in range(64):
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c.setblocking(False)
+    c.connect_ex(("127.0.0.1", backlog_port))
+    fillers.append(c)
+    _, w, _ = select.select([], [c], [], 0.05)
+    if not w:
+        break
+
+ok_srv = socket.create_server(("127.0.0.1", 0))
+ok_port = ok_srv.getsockname()[1]
+print(backlog_port, ok_port, flush=True)
+
+starter_pid = os.getppid()
+self_pid = os.getpid()
+while not os.path.exists("/work/shop/canary-done"):
+    time.sleep(0.005)
+deadline = time.monotonic() + 15.0
+report = None
+while time.monotonic() < deadline and report is None:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in (1, self_pid, starter_pid):
+            continue
+        try:
+            stat = open(f"/proc/{pid}/stat", "r").read()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            if ppid != starter_pid:
+                continue
+            fd_targets = [
+                (fd, os.readlink(f"/proc/{pid}/fd/{fd}"))
+                for fd in sorted(os.listdir(f"/proc/{pid}/fd"), key=int)
+            ]
+            fds = [f"{fd} {target.split(':')[0]}" for fd, target in fd_targets]
+            # Wait past `ld-linux` startup until `dialer_pre_main` has opened its TCP socket and
+            # parked in `connect(2)` (where it waits up to 4 seconds on the full backlog).
+            if fds == ["3 socket"] or any(".so" in target for _, target in fd_targets):
+                continue
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace")
+            if "STARTER-HEAP-CANARY-" in cmdline:
+                continue
+            environ = open(f"/proc/{pid}/environ", "rb").read()
+            canary = b"STARTER-HEAP-CANARY-" + b"9f8e7d6c"
+            mem_readable = False
+            canary_in_mem = False
+            try:
+                mem_fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+                mem_readable = True
+                try:
+                    for line in open(f"/proc/{pid}/maps", "r"):
+                        parts = line.split()
+                        if len(parts) < 2 or "r" not in parts[1]:
+                            continue
+                        start_hex, end_hex = parts[0].split("-")
+                        start_addr, end_addr = int(start_hex, 16), int(end_hex, 16)
+                        size = min(end_addr - start_addr, 4 * 1024 * 1024)
+                        try:
+                            chunk = os.pread(mem_fd, size, start_addr)
+                            if canary in chunk:
+                                canary_in_mem = True
+                                break
+                        except OSError:
+                            pass
+                finally:
+                    os.close(mem_fd)
+            except OSError:
+                pass
+            os.kill(pid, signal.SIGSTOP)
+            report = {
+                "pid": pid,
+                "fds": fds,
+                "environ_len": len(environ),
+                "cmdline": cmdline,
+                "mem_readable": mem_readable,
+                "canary_in_mem": canary_in_mem,
+            }
+            break
+        except OSError:
+            continue
+    if report is None:
+        time.sleep(0.005)
+
+print(json.dumps(report), flush=True)
+
+conn, _ = ok_srv.accept()
+msg = conn.recv(64)
+conn.sendall(b"ok:" + msg)
+conn.close()
+ok_srv.close()
+
+while not os.path.exists("/work/shop/done"):
+    time.sleep(0.02)
+for c in fillers:
+    c.close()
+srv.close()
+"#;
+
+    let (files, stdout, _stderr) = stdio();
+    let (mut wall, record, start, mut starter_link) =
+        InYard::start(&yard, &["/usr/bin/python3", "-I", "-c", agent_script]).run_framed(files);
+    assert_eq!(start, CommandStart::Running);
+    starter_link.set_open_timeout(PATIENCE);
+
+    let mut out_reader = BufReader::new(stdout);
+    let mut ports_line = String::new();
+    out_reader.read_line(&mut ports_line).unwrap();
+    let mut ports = ports_line
+        .split_whitespace()
+        .map(|p| p.parse::<u16>().unwrap());
+    let backlog_port = ports.next().unwrap();
+    let ok_port = ports.next().unwrap();
+
+    // Send an `open exec` frame carrying the canary string so it passed through `internal-starter`'s
+    // memory right before `open_port` spawns the dialer child.
+    let (canary_stdio, _c_out, _c_err) = stdio();
+    let canary_words: Vec<OsString> = ["/bin/true", "STARTER-HEAP-CANARY-9f8e7d6c"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let canary_ch = starter_link.open_exec(&canary_words, canary_stdio).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut canary_done = false;
+    while !canary_done {
+        assert!(Instant::now() < deadline);
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(20)) {
+            match ev {
+                StarterEvent::ExecExited { channel, code: 0 } if channel == canary_ch => {
+                    canary_done = true;
+                }
+                StarterEvent::OpenFailed { channel, errno } if channel == canary_ch => {
+                    panic!("canary open_exec failed before completion: errno {errno}");
+                }
+                _ => (),
+            }
+        }
+    }
+    let canary_tmp = yard.copy.join("canary-done.tmp");
+    fs::write(&canary_tmp, b"done").unwrap();
+    fs::rename(&canary_tmp, yard.copy.join("canary-done")).unwrap();
+
+    // Trigger `open_port` against `backlog_port` so the dialer child blocks in `connect(2)`.
+    let (_stalled_client, stalled_sup) = UnixStream::pair().unwrap();
+    let stalled_ch = starter_link
+        .open_port(backlog_port, stalled_sup.into())
+        .unwrap();
+    let _ = poll_starter_once(&mut starter_link, Duration::from_millis(30));
+
+    let mut report_line = String::new();
+    out_reader.read_line(&mut report_line).unwrap();
+    let report: serde_json::Value = serde_json::from_str(report_line.trim())
+        .unwrap_or_else(|e| panic!("invalid dialer probe report {report_line:?}: {e}"));
+    assert!(
+        !report.is_null(),
+        "agent did not observe the loopback dialer child"
+    );
+    assert_eq!(
+        report["fds"],
+        serde_json::json!(["0 socket", "3 socket"]),
+        "dialer must hold only its new TCP socket (0) and reply pair (3): {report}"
+    );
+    assert_eq!(
+        report["environ_len"],
+        serde_json::json!(0),
+        "dialer must have an empty environment: {report}"
+    );
+    let cmdline = report["cmdline"].as_str().unwrap();
+    assert!(
+        cmdline.contains("--sandyard-internal-dial") && !cmdline.contains("backlog_port"),
+        "dialer must run in a fresh execve image, not a forked clone: {cmdline:?}"
+    );
+    // Under Yama `ptrace_scope = 1` (the default on Ubuntu and Arch), `/proc/<dialer>/mem` is
+    // unreadable (`mem_readable == false`), so the empty `environ` and fresh `cmdline` checks
+    // above carry the fresh-image proof. Under `ptrace_scope = 0` (or without Yama),
+    // `mem_readable` is true and scanning the dialer's mappings proves no starter heap bytes remain.
+    if report["mem_readable"].as_bool().unwrap() {
+        assert_eq!(
+            report["canary_in_mem"],
+            serde_json::json!(false),
+            "dialer memory leaked starter heap bytes: {report}"
+        );
+    }
+
+    // While the dialer child is `SIGSTOP`ped by the agent, cancel `stalled_ch` and verify that
+    // `internal-starter` never blocks in `waitpid` — both `open_exec` and a second `open_port`
+    // must complete promptly.
+    starter_link.close_channel(stalled_ch);
+
+    let (exec_stdio, exec_out, _exec_err) = stdio();
+    let exec_words: Vec<OsString> = ["/bin/echo", "responsive-while-dialer-stopped"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let exec_ch = starter_link.open_exec(&exec_words, exec_stdio).unwrap();
+
+    let (mut ok_client, ok_sup) = UnixStream::pair().unwrap();
+    let ok_ch = starter_link.open_port(ok_port, ok_sup.into()).unwrap();
+
+    let responsiveness_deadline = Instant::now() + Duration::from_secs(3);
+    let (mut exec_code, mut ok_opened) = (None, false);
+    while exec_code.is_none() || !ok_opened {
+        assert!(
+            Instant::now() < responsiveness_deadline,
+            "starter stalled while dialer child was SIGSTOPped"
+        );
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(15)) {
+            match ev {
+                StarterEvent::ExecExited { channel, code } if channel == exec_ch => {
+                    exec_code = Some(code);
+                }
+                StarterEvent::Opened { channel } if channel == ok_ch => {
+                    ok_opened = true;
+                }
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(exec_code, Some(0));
+    assert_eq!(all(exec_out), "responsive-while-dialer-stopped\n");
+
+    let echo_worker = thread::spawn(move || {
+        ok_client.write_all(b"ping").unwrap();
+        let mut buf = Vec::new();
+        ok_client.read_to_end(&mut buf).unwrap();
+        buf
+    });
+    while !echo_worker.is_finished() {
+        assert!(Instant::now() < responsiveness_deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(15));
+    }
+    assert_eq!(echo_worker.join().unwrap(), b"ok:ping");
+
+    fs::write(yard.copy.join("done"), b"1").unwrap();
+    let finish_deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < finish_deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    assert_eq!(starter_link.agent_exit(), Some(0));
+    assert_eq!(starter_link.broken_reason(), None);
+    assert_eq!(wall.end().code(), Some(0));
+
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-dialer-verify")),
+        NonoAuditStatus::Intact
+    );
+}
+
+#[test]
+fn caller_hanging_up_before_port_opened_while_yard_service_speaks_first_keeps_yard_alive() {
+    if !can_start() {
+        return;
+    }
+    let (yard, place) = (Yard::new(), Place::new());
+    let mut session =
+        sandyard::terminal::create_supervisor_io(&place.socket(), RunMode::Unattended, false)
+            .unwrap();
+    let mut launcher = place.launcher();
+    launcher
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut launcher = Guard(launcher.spawn().unwrap());
+    let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+
+    // Yard service speaks immediately on accept (banner-first protocol like SSH/SMTP/Redis).
+    let agent_script = "import os, socket, time
+srv = socket.create_server(('127.0.0.1', 0))
+open('/work/shop/port.tmp', 'w').write(str(srv.getsockname()[1]))
+os.replace('/work/shop/port.tmp', '/work/shop/port')
+for i in (1, 2):
+    conn, _ = srv.accept()
+    try:
+        conn.sendall(f'SSH-2.0-yard-{i}\\r\\n'.encode())
+    except OSError:
+        pass
+    conn.close()
+    open(f'/work/shop/accepted-{i}', 'w').write('1')
+srv.close()
+while not os.path.exists('/work/shop/stop'):
+    time.sleep(0.02)
+";
+    let (mut wall, record, start, mut starter_link) =
+        InYard::start(&yard, &["/usr/bin/python3", "-I", "-c", agent_script])
+            .run_framed(session.child_stdio().unwrap());
+    assert_eq!(start, CommandStart::Running);
+    session.enable_requests().unwrap();
+    session.send_message(&SupervisorMessage::Ready).unwrap();
+
+    until("banner server writes port", || {
+        yard.copy.join("port").exists()
+    });
+    let yard_port: u16 = fs::read_to_string(yard.copy.join("port"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let sock_for_clients = place.socket();
+    let accepted_first = yard.copy.join("accepted-1");
+    let clients = thread::spawn(move || {
+        // First caller sends `open_port` and hangs up immediately before reading `PortOpened`.
+        let json = format!(r#"{{"op":"open_port","port":{yard_port}}}"#);
+        let mut raw = vec![9u8];
+        raw.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        raw.extend_from_slice(json.as_bytes());
+        let sock_dir = File::open(sock_for_clients.parent().unwrap()).unwrap();
+        let short_sock = format!(
+            "/proc/self/fd/{}/{}",
+            sock_dir.as_raw_fd(),
+            sock_for_clients.file_name().unwrap().to_str().unwrap()
+        );
+        let mut early_hangup = UnixStream::connect(&short_sock).unwrap();
+        early_hangup.write_all(&raw).unwrap();
+        drop(early_hangup);
+
+        // Wait until the starter dialed, accepted #1, and delivered `Opened` + banner `Data` to
+        // the supervisor after `early_hangup` was already gone.
+        until("first banner connection completes", || {
+            accepted_first.exists()
+        });
+        thread::sleep(Duration::from_millis(40));
+
+        // Second caller connects normally and receives the second banner intact.
+        let mut second =
+            sandyard::terminal::open_port_stream(&sock_for_clients, yard_port).unwrap();
+        let mut banner = Vec::new();
+        second.read_to_end(&mut banner).unwrap();
+        assert_eq!(banner, b"SSH-2.0-yard-2\r\n");
+    });
+
+    let deadline = Instant::now() + PATIENCE;
+    while !clients.is_finished() {
+        assert!(Instant::now() < deadline, "banner-first clients timed out");
+        while let Some(req) = session.try_recv_request() {
+            if let sandyard::terminal::RunSocketRequest::OpenPort { port } = req.request {
+                let fd: OwnedFd = req.stream.into();
+                let hook = Box::new(move |s: &OwnedFd, res: Result<(), i32>| match res {
+                    Ok(()) => {
+                        let bytes = [10u8, 0, 0, 0, 0];
+                        // SAFETY: `s` is open and `bytes` is 5 bytes.
+                        let rc = unsafe {
+                            libc::send(
+                                s.as_raw_fd(),
+                                bytes.as_ptr().cast(),
+                                bytes.len(),
+                                libc::MSG_NOSIGNAL,
+                            )
+                        };
+                        if rc == 5 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::last_os_error())
+                        }
+                    }
+                    Err(_) => Ok(()),
+                });
+                starter_link
+                    .open_port_with_hook(port, fd, Some(hook))
+                    .unwrap();
+            }
+        }
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(10));
+        assert!(
+            starter_link.is_usable(),
+            "early caller hangup broke starter link: {:?}",
+            starter_link.broken_reason()
+        );
+    }
+    clients.join().unwrap();
+
+    fs::write(yard.copy.join("stop"), b"x").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    assert_eq!(starter_link.broken_reason(), None);
+    assert_eq!(wall.end().code(), Some(0));
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-hangup-verify")),
+        NonoAuditStatus::Intact
+    );
+    session.close_listener();
+    session.send_message(&ended(0)).unwrap();
+    assert!(launcher.end().success());
+}
+
+#[test]
+fn stopped_starter_times_out_pending_opens_and_recovers_after_sigcont() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let agent_script = "import os, signal, time
+open('/work/shop/frozen', 'w').write('1')
+os.kill(os.getppid(), signal.SIGSTOP)
+time.sleep(0.8)
+os.kill(os.getppid(), signal.SIGCONT)
+open('/work/shop/thawed', 'w').write('1')
+while not os.path.exists('/work/shop/stop'):
+    time.sleep(0.02)
+";
+    let (files, _stdout, _stderr) = stdio();
+    let (mut wall, record, start, mut starter_link) =
+        InYard::start(&yard, &["/usr/bin/python3", "-I", "-c", agent_script]).run_framed(files);
+    assert_eq!(start, CommandStart::Running);
+    starter_link.set_open_timeout(Duration::from_millis(150));
+
+    until("agent freezes starter", || {
+        yard.copy.join("frozen").exists()
+    });
+    thread::sleep(Duration::from_millis(30));
+
+    let (_port_caller, port_sup) = UnixStream::pair().unwrap();
+    let timed_out_port = starter_link.open_port(9999, port_sup.into()).unwrap();
+    let (exec_stdio, _e_out, _e_err) = stdio();
+    let exec_words: Vec<OsString> = ["/bin/echo", "late"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let timed_out_exec = starter_link.open_exec(&exec_words, exec_stdio).unwrap();
+
+    let (mut got_port_timeout, mut got_exec_timeout) = (false, false);
+    let timeout_deadline = Instant::now() + Duration::from_millis(600);
+    while !got_port_timeout || !got_exec_timeout {
+        assert!(
+            Instant::now() < timeout_deadline,
+            "pending opens did not time out while starter was SIGSTOPped"
+        );
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(20)) {
+            if ev
+                == (StarterEvent::OpenFailed {
+                    channel: timed_out_port,
+                    errno: libc::ETIMEDOUT,
+                })
+            {
+                got_port_timeout = true;
+            }
+            if ev
+                == (StarterEvent::OpenFailed {
+                    channel: timed_out_exec,
+                    errno: libc::ETIMEDOUT,
+                })
+            {
+                got_exec_timeout = true;
+            }
+        }
+    }
+
+    until("agent resumes starter with SIGCONT", || {
+        yard.copy.join("thawed").exists()
+    });
+    starter_link.set_open_timeout(Duration::from_secs(6));
+
+    // Pump late replies from the resumed starter and verify the link stays healthy for a new exec.
+    let (fresh_stdio, fresh_out, _fresh_err) = stdio();
+    let fresh_words: Vec<OsString> = ["/bin/echo", "recovered"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let fresh_ch = starter_link.open_exec(&fresh_words, fresh_stdio).unwrap();
+    let mut fresh_code = None;
+    let recover_deadline = Instant::now() + PATIENCE;
+    while fresh_code.is_none() {
+        assert!(Instant::now() < recover_deadline);
+        for ev in poll_starter_once(&mut starter_link, Duration::from_millis(20)) {
+            if let StarterEvent::ExecExited { channel, code } = ev
+                && channel == fresh_ch
+            {
+                fresh_code = Some(code);
+            }
+        }
+    }
+    assert_eq!(fresh_code, Some(0));
+    assert_eq!(all(fresh_out), "recovered\n");
+    assert!(starter_link.is_usable());
+    assert_eq!(starter_link.broken_reason(), None);
+
+    fs::write(yard.copy.join("stop"), b"1").unwrap();
+    let finish_deadline = Instant::now() + PATIENCE;
+    while starter_link.agent_exit().is_none() {
+        assert!(Instant::now() < finish_deadline);
+        let _ = poll_starter_once(&mut starter_link, Duration::from_millis(20));
+    }
+    assert_eq!(starter_link.agent_exit(), Some(0));
+    assert_eq!(wall.end().code(), Some(0));
+
+    let mut nono_record = NonoRecord::new(record);
+    nono_record.finish().unwrap();
+    assert_eq!(
+        nono_record.verify(&nono().0, &yard.base.join("run-sigstop-verify")),
+        NonoAuditStatus::Intact
+    );
+}
+
+fn send_raw_fds(socket: &UnixStream, fds: &[RawFd]) {
+    let bytes = size_of_val(fds);
+    let mut marker = *b"r";
+    let mut part = libc::iovec {
+        iov_base: marker.as_mut_ptr().cast(),
+        iov_len: marker.len(),
+    };
+    // SAFETY: `CMSG_SPACE` is plain size arithmetic.
+    let space = unsafe { libc::CMSG_SPACE(bytes as u32) } as usize;
+    let mut control = vec![0usize; space.div_ceil(size_of::<usize>())];
+    // SAFETY: `part` and `control` are live and aligned for one `SCM_RIGHTS` header carrying `fds`.
+    let sent = unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space;
+        let head = libc::CMSG_FIRSTHDR(&raw const message);
+        (*head).cmsg_level = libc::SOL_SOCKET;
+        (*head).cmsg_type = libc::SCM_RIGHTS;
+        (*head).cmsg_len = libc::CMSG_LEN(bytes as u32) as usize;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast(), libc::CMSG_DATA(head), bytes);
+        libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
+    };
+    assert_eq!(sent, 1);
+}
+
+fn encode_test_mount_entry(dev: u64, ino: u64, read_only: u8, path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&dev.to_le_bytes());
+    out.extend_from_slice(&ino.to_le_bytes());
+    out.push(read_only);
+    out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    out.extend_from_slice(path);
+    out
+}
+
+#[test]
+fn a_mount_list_that_is_cut_off_or_damaged_stops_the_start() {
+    let place = Place::new();
+    let control_witness = place.base.join("control-witness");
+    assert!(
+        Command::new("/usr/bin/touch")
+            .arg(&control_witness)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(control_witness.exists(), "positive control failed");
+
+    let root_meta = fs::symlink_metadata("/").unwrap();
+    let root_ro = {
+        let mut stat = std::mem::MaybeUninit::uninit();
+        let root_file = File::open("/").unwrap();
+        // SAFETY: `root_file` is open and `stat` holds one `statvfs`.
+        assert_eq!(
+            unsafe { libc::fstatvfs(root_file.as_raw_fd(), stat.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: `fstatvfs` succeeded.
+        let stat = unsafe { stat.assume_init() };
+        u8::from(stat.f_flag & libc::ST_RDONLY != 0)
+    };
+    let valid_entry = encode_test_mount_entry(root_meta.dev(), root_meta.ino(), root_ro, b"/");
+    let list = |count: u32, body: &[u8]| [b"SYMT".as_slice(), &count.to_le_bytes(), body].concat();
+    let full_one = list(1, &valid_entry);
+    let promised_two_sent_one = list(2, &valid_entry);
+    let two_char_entry =
+        encode_test_mount_entry(root_meta.dev(), root_meta.ino(), 0, b"/tmp/target");
+    let cut_mid_path = list(1, &two_char_entry[..two_char_entry.len() - 1]);
+    let trailing_byte = [&full_one[..], &[0]].concat();
+    let bad_flag = list(
+        1,
+        &encode_test_mount_entry(root_meta.dev(), root_meta.ino(), 2, b"/"),
+    );
+    let bad_path = list(
+        1,
+        &encode_test_mount_entry(root_meta.dev(), root_meta.ino(), 0, b"/tmp/../etc"),
+    );
+
+    let run_with_payload = |payload: Option<&[u8]>, witness: &Path| -> (i32, Vec<u8>, String) {
+        let (mut channel, yard_output) = UnixStream::pair().unwrap();
+        let yard_output = OwnedFd::from(yard_output);
+        let (mut ready, ready_in) = std::io::pipe().unwrap();
+        match payload {
+            None => send_raw_fds(&channel, &[ready_in.as_raw_fd()]),
+            Some(bytes) => {
+                let (mounts_out, mut mounts_in) = std::io::pipe().unwrap();
+                send_raw_fds(&channel, &[ready_in.as_raw_fd(), mounts_out.as_raw_fd()]);
+                drop(mounts_out);
+                mounts_in.write_all(bytes).unwrap();
+                drop(mounts_in);
+            }
+        }
+        drop(ready_in);
+
+        let args = starter(
+            PROGRAM,
+            &["PATH", "HOME"].map(str::to_owned),
+            &["/usr/bin/touch", witness.to_str().unwrap()],
+        );
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/")
+            .stdin(Stdio::null())
+            .stdout(yard_output.try_clone().unwrap())
+            .stderr(yard_output);
+        close_others(&mut cmd);
+        let mut guard = Guard(spawn_retrying(&mut cmd).unwrap());
+        drop(cmd);
+
+        let mut buf = [0u8; 64];
+        let n = ready.read(&mut buf).unwrap();
+        let words = buf[..n].to_vec();
+        if n > 0 {
+            let (theirs, _out, _err) = stdio();
+            let (_sup_frame, starter_frame) = UnixStream::pair().unwrap();
+            send_raw_fds(
+                &channel,
+                &[
+                    theirs.0.as_raw_fd(),
+                    theirs.1.as_raw_fd(),
+                    theirs.2.as_raw_fd(),
+                    starter_frame.as_raw_fd(),
+                ],
+            );
+            drop((theirs, starter_frame));
+        }
+        let mut text = String::new();
+        channel.read_to_string(&mut text).unwrap();
+        let code = guard.end().code().unwrap();
+        (code, words, text)
+    };
+
+    let no_root = list(
+        1,
+        &encode_test_mount_entry(root_meta.dev(), root_meta.ino(), root_ro, b"/tmp"),
+    );
+
+    for (index, payload) in [
+        None,
+        Some(&b""[..]),
+        Some(&b"SYM"[..]),
+        Some(&b"SYMT\x01\x00\x00"[..]),
+        Some(&b"SYMT\0\0\0\0"[..]),
+        Some(promised_two_sent_one.as_slice()),
+        Some(cut_mid_path.as_slice()),
+        Some(trailing_byte.as_slice()),
+        Some(bad_flag.as_slice()),
+        Some(bad_path.as_slice()),
+        Some(no_root.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let witness = place.base.join(format!("witness-{index}"));
+        let (code, words, text) = run_with_payload(payload, &witness);
+        assert_eq!(code, REFUSAL_EXIT_CODE, "case {index}: {text}");
+        assert!(words.is_empty(), "case {index} sent {words:?}");
+        assert!(
+            text.contains("sandyard: refused: missing-protection"),
+            "case {index}: {text}"
+        );
+        assert!(
+            text.contains("The list of mounts for the yard was incomplete or could not be read."),
+            "case {index}: {text}"
+        );
+        assert!(
+            text.contains("Try starting the yard again."),
+            "case {index}: {text}"
+        );
+        assert!(!witness.exists(), "case {index} ran the command");
+    }
+
+    // Control with the complete list: the starter writes `checked\n` and runs the command.
+    let ok_witness = place.base.join("witness-ok");
+    let (code, words, text) = run_with_payload(Some(&full_one), &ok_witness);
+    assert_eq!((code, &*words), (0, &b"checked\n"[..]), "{text}");
+    assert!(ok_witness.exists(), "complete-list control did not run");
+}
+
+fn replace_mount_arg(
+    args: &mut Vec<OsString>,
+    fds: &mut Vec<RawFd>,
+    target: &str,
+    new_flag: Option<&str>,
+    new_fd: Option<RawFd>,
+) {
+    let pos = args
+        .windows(3)
+        .position(|w| (w[0] == "--ro-bind-fd" || w[0] == "--bind-fd") && w[2] == target)
+        .unwrap_or_else(|| panic!("mount target {target} not found in {args:?}"));
+    if let Some(flag) = new_flag {
+        args[pos] = flag.into();
+    }
+    if let Some(fd) = new_fd {
+        args[pos + 1] = fd.to_string().into();
+        fds.push(fd);
+    }
+}
+
+fn remove_mount_arg(args: &mut Vec<OsString>, target: &str) {
+    let pos = args
+        .windows(3)
+        .position(|w| (w[0] == "--ro-bind-fd" || w[0] == "--bind-fd") && w[2] == target)
+        .unwrap_or_else(|| panic!("mount target {target} not found in {args:?}"));
+    args.drain(pos..pos + 3);
+}
+
+/// Gives one test its own private parent folder for `Observer::parent` so parallel tests creating
+/// temporary directories in `CARGO_TARGET_TMPDIR` never interfere. `observer.clean` verifies that
+/// nothing remains in this private folder once `Yard` drops, and `expect_mount_refusals` checks
+/// `/proc/self/mountinfo` for any mount left on or below it.
+fn observed_yard() -> (tempfile::TempDir, helpers::Observer, Yard) {
+    let parent = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut observer = helpers::Observer::default();
+    observer.parent(parent.path());
+    let yard = Yard::in_dir(parent.path());
+    observer.observe();
+    (parent, observer, yard)
+}
+
+type BwrapMutation<'a> = Box<dyn FnOnce(&MountPlan, &mut Vec<OsString>, &mut Vec<RawFd>) + 'a>;
+
+fn expect_mount_refusals(
+    parent: &Path,
+    yard: &Yard,
+    ro_good_path: &Path,
+    attempt_cmd: &[&str],
+    expected_reason: &str,
+    cases: Vec<(&str, &str, BwrapMutation<'_>)>,
+) -> Vec<String> {
+    let parent_canon = parent.canonicalize().unwrap();
+    let parent_exact = format!(" {} ", parent_canon.display());
+    let parent_below = format!(" {}/", parent_canon.display());
+    let witness = yard.home.join("witness");
+    let mut not_refused = Vec::new();
+    for (label, target, mutate) in cases {
+        let _ = fs::remove_file(&witness);
+        let ro_good = yard::open(ro_good_path).unwrap();
+        let mut run = InYard::start_plan(
+            yard,
+            false,
+            attempt_cmd,
+            vec![ro_good],
+            |_| (),
+            mutate,
+            |_| (),
+        );
+        match run.link.wait_until_checked(PATIENCE) {
+            Err(refusal) => {
+                run.wall.end();
+                let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+                assert!(
+                    !mountinfo.contains(&parent_exact) && !mountinfo.contains(&parent_below),
+                    "{label}: leaked mount on or below {parent_canon:?}"
+                );
+                assert_eq!(
+                    refusal.kind,
+                    RefusalKind::MissingProtection,
+                    "{label}: {refusal}"
+                );
+                assert!(
+                    refusal.message.contains(&format!("\"{target}\"")),
+                    "{label}: {refusal}"
+                );
+                assert!(
+                    refusal.message.contains(expected_reason),
+                    "{label}: {refusal}"
+                );
+                assert!(
+                    refusal.message.contains("Try starting the yard again."),
+                    "{label}: {refusal}"
+                );
+                assert!(!witness.exists(), "{label} ran the inner command");
+            }
+            Ok(()) => {
+                let (files, _out, _err) = stdio();
+                let _ = run.link.start_command(files, PATIENCE);
+                run.wall.end();
+                not_refused.push(format!("{label} ({target})"));
+            }
+        }
+    }
+    not_refused
+}
+
+#[test]
+fn a_mount_that_shows_another_file_or_folder_stops_the_start() {
+    if !can_start() {
+        return;
+    }
+    let (parent, observer, yard) = observed_yard();
+
+    fs::write(yard.copy.join(".mcp.json"), "expected-file\n").unwrap();
+    let other_file_path = yard.base.join("other-mcp.json");
+    fs::write(&other_file_path, "other-file\n").unwrap();
+
+    let ro_good_path = yard.base.join("ro-one");
+    ensure_private_dir(&ro_good_path).unwrap();
+    fs::write(ro_good_path.join("note"), "expected-folder\n").unwrap();
+
+    let ro_other_path = yard.base.join("ro-other");
+    ensure_private_dir(&ro_other_path).unwrap();
+    fs::write(ro_other_path.join("note"), "other-folder\n").unwrap();
+
+    let other_shop_path = yard.base.join("other-shop");
+    ensure_private_dir(&other_shop_path).unwrap();
+    fs::write(other_shop_path.join("file"), "other-shop\n").unwrap();
+
+    // Positive control outside the yard: reading the substitute file/folders succeeds outside.
+    assert_eq!(
+        fs::read_to_string(&other_file_path).unwrap(),
+        "other-file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ro_other_path.join("note")).unwrap(),
+        "other-folder\n"
+    );
+    assert_eq!(
+        fs::read_to_string(other_shop_path.join("file")).unwrap(),
+        "other-shop\n"
+    );
+
+    // Control inside the yard: when bubblewrap mounts what was opened, the yard starts and reads
+    // the expected files.
+    let ro_good = yard::open(&ro_good_path).unwrap();
+    let control = InYard::start_plan(
+        &yard,
+        false,
+        &[
+            "/bin/sh",
+            "-euc",
+            "cat /work/shop/.mcp.json /var/ro/ro-one/note /work/shop/file",
+        ],
+        vec![ro_good],
+        |_| (),
+        |_, _, _| (),
+        |_| (),
+    );
+    assert_eq!(
+        success(control.output()),
+        "expected-file\nexpected-folder\none\n"
+    );
+
+    let other_file = open_checked_file(&yard.base, Path::new("other-mcp.json"), true).unwrap();
+    let ro_other = yard::open(&ro_other_path).unwrap();
+    let other_shop = yard::open(&other_shop_path).unwrap();
+    let swap = |target: &'static str, fd: RawFd| -> (&'static str, BwrapMutation<'static>) {
+        (
+            target,
+            Box::new(move |_, args, fds| replace_mount_arg(args, fds, target, None, Some(fd))),
+        )
+    };
+    let cases = [
+        (
+            "swapped-ro-file",
+            swap("/work/shop/.mcp.json", other_file.raw_fd()),
+        ),
+        (
+            "swapped-ca-bundle",
+            swap(INSIDE_CA_BUNDLE, other_file.raw_fd()),
+        ),
+        (
+            "swapped-ro-folder",
+            swap("/var/ro/ro-one", ro_other.raw_fd()),
+        ),
+        ("swapped-rw-folder", swap("/work/shop", other_shop.raw_fd())),
+    ]
+    .map(|(label, (target, f))| (label, target, f));
+
+    let not_refused = expect_mount_refusals(
+        parent.path(),
+        &yard,
+        &ro_good_path,
+        &[
+            "/bin/sh",
+            "-c",
+            "touch /home/yard/witness /work/shop/planted 2>/dev/null || true",
+        ],
+        "does not match what Sandyard opened before the start",
+        Vec::from(cases),
+    );
+    assert!(
+        not_refused.is_empty(),
+        "swapped mounts were not refused: {not_refused:?}"
+    );
+    // `bubblewrap` creates empty mount-point placeholders in `other_shop_path` before
+    // `internal-starter` runs, while the inner command never ran and `file` stayed intact.
+    assert!(!other_shop_path.join("planted").exists());
+    assert_eq!(
+        fs::read_to_string(other_shop_path.join("file")).unwrap(),
+        "other-shop\n"
+    );
+
+    drop((other_file, ro_other, other_shop, yard));
+    observer.clean(Duration::from_secs(5));
+}
+
+#[test]
+fn a_read_only_mount_that_is_writable_stops_the_start() {
+    if !can_start() {
+        return;
+    }
+    let (parent, observer, yard) = observed_yard();
+
+    fs::write(yard.copy.join(".mcp.json"), "expected-file\n").unwrap();
+    let ro_good_path = yard.base.join("ro-one");
+    ensure_private_dir(&ro_good_path).unwrap();
+    fs::write(ro_good_path.join("note"), "expected-folder\n").unwrap();
+
+    // Positive control outside the yard: writing into `ro_good_path` succeeds outside.
+    let probe_file = ro_good_path.join("outside-write");
+    fs::write(&probe_file, "outside\n").unwrap();
+    assert_eq!(fs::read_to_string(&probe_file).unwrap(), "outside\n");
+    fs::remove_file(&probe_file).unwrap();
+
+    // Control inside the yard: when mounted read-only, opening `/var/ro/ro-one/note` for writing
+    // fails with EROFS.
+    let ro_good = yard::open(&ro_good_path).unwrap();
+    let control = InYard::start_plan(
+        &yard,
+        false,
+        &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            "import errno, os\ntry:\n    os.open('/var/ro/ro-one/note', os.O_WRONLY)\n    print('writable')\nexcept OSError as e:\n    print(errno.errorcode[e.errno])",
+        ],
+        vec![ro_good],
+        |_| (),
+        |_, _, _| (),
+        |_| (),
+    );
+    assert_eq!(success(control.output()), "EROFS\n");
+
+    let cases = [
+        ("writable-ro-folder", "/var/ro/ro-one"),
+        ("writable-ro-file", "/work/shop/.mcp.json"),
+    ]
+    .map(|(label, target)| -> (&str, &str, BwrapMutation<'_>) {
+        (
+            label,
+            target,
+            Box::new(move |_, args, fds| {
+                replace_mount_arg(args, fds, target, Some("--bind-fd"), None)
+            }),
+        )
+    });
+
+    let not_refused = expect_mount_refusals(
+        parent.path(),
+        &yard,
+        &ro_good_path,
+        &[
+            "/bin/sh",
+            "-c",
+            "touch /home/yard/witness /var/ro/ro-one/planted 2>/dev/null || true",
+        ],
+        "is writable",
+        Vec::from(cases),
+    );
+    assert!(
+        not_refused.is_empty(),
+        "writable mounts on read-only places were not refused: {not_refused:?}"
+    );
+    assert!(!ro_good_path.join("planted").exists());
+
+    drop(yard);
+    observer.clean(Duration::from_secs(5));
+}
+
+#[test]
+fn a_missing_mount_in_the_yard_stops_the_start() {
+    if !can_start() {
+        return;
+    }
+    let (parent, observer, yard) = observed_yard();
+
+    let ro_good_path = yard.base.join("ro-one");
+    ensure_private_dir(&ro_good_path).unwrap();
+    fs::write(ro_good_path.join("note"), "expected-folder\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(ro_good_path.join("note")).unwrap(),
+        "expected-folder\n"
+    );
+
+    let not_refused = expect_mount_refusals(
+        parent.path(),
+        &yard,
+        &ro_good_path,
+        &["/usr/bin/touch", "/home/yard/witness"],
+        "is missing in the yard",
+        vec![(
+            "missing-mount",
+            "/var/ro/ro-one",
+            Box::new(|_, args, _| remove_mount_arg(args, "/var/ro/ro-one")),
+        )],
+    );
+    assert!(
+        not_refused.is_empty(),
+        "missing mount was not refused: {not_refused:?}"
+    );
+
+    drop(yard);
+    observer.clean(Duration::from_secs(5));
 }

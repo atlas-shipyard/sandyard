@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crate::control::{ControlListener, ControlRequest, ControlResponse};
 use crate::copy::create_initial_copy;
 use crate::doorway::{DoorwayProcess, create_handoff_socketpair, programs_dir, spawn_doorway_wall};
-use crate::filter::{FilterHandle, spawn_filter};
+use crate::filter::{FilterHandle, FilterRoutes, spawn_filter_with_routes};
 use crate::folders::{
     child, ensure_private_dir, error, mkdir, open_checked_dir, open_checked_file, pinned,
     remove_child, remove_dir_no_follow,
@@ -39,31 +39,43 @@ use crate::log::{LogWriter, open_run_log, record_event};
 use crate::logins::check_no_github_logins;
 use crate::nono::{
     FOR_THE_COMMAND, NameCheck, NonoRecord, build_nono_args, locate_and_verify_nono, place_in_yard,
-    write_profile_for,
+    write_profile_with_routes,
 };
 use crate::nono_words::{PROGRAM, STARTER};
 use crate::printed::{self, here};
+use crate::publish::PublishedListeners;
 use crate::reserve::{ReserveMonitor, check_disk_above_reserve, start_disk_monitor};
-use crate::rules::{checksum_effective_rules, load_effective_rules, validate_server_target};
+use crate::routes::{
+    RouteHandle, RoutePlan, RouteSpec, plan_routes_for_preset, route_link, spawn_route_process,
+};
+use crate::rules::{
+    checksum_effective_rules, load_effective_rules, validate_listed_server, validate_server_target,
+};
+use crate::run::check_variables;
 use crate::run::texts::{MORE_TIME, OUTPUT_DROPPED, REST_DROPPED};
 use crate::service::{
     forget_yard_service, read_start_spec, service_result, stop_yard_service, unit_name_for_run,
     verify_membership,
 };
-use crate::starter::{CommandStart, StartLink, build_clean_env, expected_env_names};
-use crate::terminal::{TerminalSession, create_supervisor_io, wait, watch};
+use crate::starter::{
+    CommandStart, StartLink, StarterEvent, StarterLink, build_plan_env_with, plan_env_names_with,
+};
+use crate::terminal::{
+    AcceptedRunRequest, ExecRelay, RunSocketRequest, SessionEvent, TerminalSession,
+    create_supervisor_io, wait, watch, write_port_opened, write_refusal_best_effort,
+};
 use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
     AllowedServer, BlockedHint, CheckedDir, CheckedFile, CheckedHandle, EndReason, EventSource,
     FilterSpec, INSIDE_BLOCKED_HINT_FILE, LogEvent, MountAccess, MountPlan, NonoAuditStatus,
-    Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunOverrides, SandyardPaths,
-    SandyardResult, SupervisorMessage, SupervisorRoleArgs, SupervisorStartSpec, Timestamp,
-    VerifiedMount, WallInputs, YardId,
+    PublishSpec, Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunOverrides,
+    SandyardPaths, SandyardResult, SupervisorMessage, SupervisorRoleArgs, SupervisorStartSpec,
+    Timestamp, VerifiedMount, WallInputs, YardId,
 };
 use crate::update::{NOT_NEEDED, update_copy};
 use crate::wall::{
-    INSIDE_CA_BUNDLE, build_mount_plan, detect_ca_bundle, open_root_dir, prepare_placeholders,
-    protected_paths_for_run,
+    INSIDE_CA_BUNDLE, build_mount_plan_showing, detect_ca_bundle, open_root_dir,
+    prepare_placeholders_with_git_route, protected_paths_for_run, read_only_places,
 };
 use crate::yards::{YardLock, finalize_staging_yard, find_existing_yard, identify_project};
 
@@ -81,10 +93,29 @@ const PROFILE: &str = "profile.json";
 const SHOWN: &str = "shown";
 /// For each of the two waits for the starter.
 const START_TIME: Duration = Duration::from_secs(30);
+/// Test-build override for the second wait on the starter (`start_command_framed`), in
+/// milliseconds; `0` keeps [`START_TIME`].
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub static START_COMMAND_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn start_command_time() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    {
+        let ms = START_COMMAND_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    START_TIME
+}
 /// How often nono's record is read. A flood fills it within a few seconds.
 const RECORD_TIME: Duration = Duration::from_millis(100);
 /// How long the killed processes of a yard may take to vanish. Usually it is a moment.
 const VANISH_TIME: Duration = Duration::from_secs(5);
+/// Short wait for `wall` to become waitable when the starter link closes, so a concurrent
+/// `bwrap` or `nono` death reports its own cause before starter death fails closed.
+const STARTER_WALL_GRACE: Duration = Duration::from_millis(200);
 const REQUEST_MS: u64 = 5_000;
 const LOOKUP_MS: u64 = 5_000;
 
@@ -111,10 +142,12 @@ pub enum Step {
     /// The starter has found nothing wrong.
     Checked,
     Record,
-    /// The command runs. From here on there are no refusals.
+    /// The starter wrote `started` (without a pre-exec refusal). From here on there are no refusals.
     Started,
     /// The yard has its final name.
     Kept,
+    /// The run name has been cleared in `.lock`, right before closing `RUN.ctl`.
+    ClosingControl,
     /// Everything in the yard has ended, and the launcher knows it.
     Ended,
 }
@@ -168,6 +201,7 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
         after,
         spec,
         lock,
+        routes: RoutePlan::default(),
     };
     supervisor.run()
 }
@@ -202,18 +236,31 @@ struct Supervisor<'a> {
     journal: Journal,
     after: After<'a>,
     lock: YardLock,
+    /// The routes of this run, made at step 4.
+    routes: RoutePlan,
 }
 
-/// A yard whose command has started. Dropping it ends everything in it.
+struct ActiveExec {
+    relay: ExecRelay,
+    shell: bool,
+}
+
+/// A yard whose starter reached `started` without a pre-exec refusal. Dropping it ends everything
+/// in it.
 struct Yard {
     wall: DoorwayProcess,
     filter: FilterHandle,
+    /// The route process, in a run with routes. It ends with the yard.
+    routes: Option<RouteHandle>,
     events: Events,
     record: NonoRecord,
     /// The folder of `record` once more, see [`nono_has_finished`].
     state: File,
     nono: CheckedFile,
     start: CommandStart,
+    starter: StarterLink,
+    execs: HashMap<u32, ActiveExec>,
+    listeners: PublishedListeners,
     _disk: ReserveMonitor,
 }
 
@@ -231,7 +278,7 @@ impl Supervisor<'_> {
             Err(refusal) => {
                 // Whatever had been started was dropped with the error. An order to stop reaches
                 // the parts as well, and then one of them may have failed before it was seen here.
-                wait_until_alone(None);
+                wait_until_alone(&[]);
                 let refusal = self.first_reason(refusal);
                 // Without a log there is no last line. The log gets only the short word for the
                 // cause, because the message can name folders of the owner.
@@ -250,8 +297,12 @@ impl Supervisor<'_> {
             RunOutcome::Finished(end) => SupervisorMessage::Ended { end },
             RunOutcome::Refused(refusal) => SupervisorMessage::Refused { refusal },
         };
-        self.control = None;
+        // Clear the run name in `.lock` before closing `RUN.ctl` so a concurrent `deny` or `allow`
+        // that receives `SocketGone` immediately sees the run has already ended.
         let emptied = self.name_run("");
+        let _ = (self.after)(Step::ClosingControl);
+        self.control = None;
+        self.session.close_listener();
         // The launcher may be gone. The cleanup deletes the folder once more, and an old name in
         // the lock file is expected after a crash.
         let _ = (self.session.send_message(&message), deleted, emptied);
@@ -330,9 +381,13 @@ impl Supervisor<'_> {
     // The start
     // -----------------------------------------------------------------------
 
-    /// Steps 3 to 7. When it returns an error, the command has not run, and nothing runs any more.
-    /// In a yard that already exists, a finished copy stays and the next start uses it; only a new
-    /// yard is removed as a whole.
+    /// Steps 3 to 7. It returns an error only before `started` is read or when the starter reports
+    /// `refused` before `execve`, so on `Err` the command cannot have run (and dropping the parts
+    /// ends everything in the yard). Any failure after `started` without `refused` returns `Ok`
+    /// with [`CommandStart::FailedAfterStarted`] so [`Self::keep`] and [`Self::end`] keep the yard,
+    /// check `nono`'s record, and end as `SupervisorError`. In a yard that already exists, a
+    /// finished copy stays on `Err` and the next start uses it; only a new yard is removed as a
+    /// whole.
     fn start(&mut self) -> SandyardResult<Yard> {
         // Bind `RUN.ctl` and publish `run_id` into `.lock` before re-reading the rules on disk, so
         // any `sandyard deny` that writes the rules file first and then notifies running yards
@@ -365,19 +420,32 @@ impl Supervisor<'_> {
         let mut tell = |news: &str| {
             let _ = (&shown).write_all(format!("sandyard: {news}\n").as_bytes());
         };
-        during_start(Some(watch), || {
-            prepare_copy(&self.spec, &self.run_dir, self.after, &mut tell)
-        })?;
+        let (copy_result, nono_result, pixi_result) = thread::scope(|scope| {
+            let nono_check = scope.spawn(locate_and_verify_nono);
+            let pixi_check = scope.spawn(crate::conda::locate_and_verify_pixi);
+            let copy = during_start(Some(watch), || {
+                prepare_copy(&self.spec, &self.run_dir, self.after, &mut tell)
+            });
+            let nono = nono_check
+                .join()
+                .unwrap_or_else(|_| Err(internal("nono check stopped unexpectedly.")));
+            let pixi = pixi_check
+                .join()
+                .unwrap_or_else(|_| Err(internal("pixi check stopped unexpectedly.")));
+            (copy, nono, pixi)
+        });
         drop(shown);
+        copy_result?;
         self.prepared(Step::Copy)?;
 
-        let nono = locate_and_verify_nono()?;
+        let nono = nono_result?;
+        let pixi = pixi_result?;
         self.handle_pending_control(None)?;
         self.sync_denied_from_disk(None, false)?;
-        let plan = self.plan(&nono)?;
+        let plan = self.plan(&nono, &pixi)?;
         self.prepared(Step::Folders)?;
 
-        let mut link = StartLink::new()?;
+        let mut link = StartLink::for_plan(&plan)?;
         let (filters_end, helpers_end) = create_handoff_socketpair()?;
         // Both must start in this thread, which lives as long as the run: the kernel ends them
         // with the thread that has started them.
@@ -386,7 +454,12 @@ impl Supervisor<'_> {
         self.handle_pending_control(None)?;
         self.sync_denied_from_disk(None, false)?;
         let (events, writer) = io::pipe().map_err(failed("make a pipe"))?;
-        let mut filter = spawn_filter(&self.filter_spec(wall.pid()), filters_end, writer.into())?;
+        // The route process starts first, in this thread as well, so that the filter never has a
+        // route without somebody behind it. Both write their events into the same pipe.
+        let (routes, filter_routes) = self.start_routes(&writer)?;
+        let spec = self.filter_spec(wall.pid());
+        let mut filter =
+            spawn_filter_with_routes(&spec, filter_routes, filters_end, writer.into())?;
         if let Err(refusal) = filter.wait_ready() {
             // The other one may know more, for example that Ubuntu's rule is missing.
             drop(filter);
@@ -409,6 +482,10 @@ impl Supervisor<'_> {
         }
         self.prepared(Step::Filter)?;
 
+        // `wall` holds every `CheckedDir` and `CheckedFile` descriptor of `plan` open until after
+        // `wait_until_checked` returns, pinning each kernel inode so no `(dev, ino)` can be freed
+        // and reused before `internal-starter` finishes comparing the mounted places. Do not move
+        // `release_mount_plan` above `wait_until_checked`.
         link.wait_until_checked(START_TIME)?;
         wall.release_mount_plan();
         self.prepared(Step::Checked)?;
@@ -428,16 +505,20 @@ impl Supervisor<'_> {
         let mut events = Events::new(events);
         self.handle_pending_control(Some((&mut filter, &mut events)))?;
         self.sync_denied_from_disk(Some(&mut filter), false)?;
-        let start = link.start_command(files, START_TIME)?;
+        let (start, starter) = link.start_command_framed(files, start_command_time())?;
         self.journal.errors = errors;
         Ok(Yard {
             wall,
             filter,
+            routes,
             events,
             record,
             state,
             nono,
             start,
+            starter,
+            execs: HashMap::new(),
+            listeners: PublishedListeners::default(),
             _disk: disk,
         })
     }
@@ -484,33 +565,89 @@ impl Supervisor<'_> {
 
     /// Opens and checks every folder, and puts the outer wall, nono, the starter and the command
     /// together. From here on only the open folders count, whatever happens to the paths.
-    fn plan(&mut self, nono: &CheckedFile) -> SandyardResult<MountPlan> {
+    fn plan(&mut self, nono: &CheckedFile, pixi: &CheckedFile) -> SandyardResult<MountPlan> {
         let SupervisorStartSpec {
             layout,
             effective_rules,
             preset,
             paths,
+            project,
+            read_only,
+            env,
             ..
         } = &self.spec;
+        // The launcher has checked these, and the start file could have been edited since.
+        check_variables(env)?;
         let (rules, preset) = (&effective_rules.rules, preset.as_ref());
         let home = open_dir(&layout.yard_home)?;
         let copy = open_dir(&layout.copy_dir)?;
         check_no_github_logins(&home, &copy)?;
+        // Step 4 also checks the rule of a yard with pushing, outside of the yard (F76),
+        // and runs the preset start-check hook (for example F94).
+        let routes = plan_routes_for_preset(
+            paths,
+            &self.spec.project.project_id,
+            &layout.yard_id,
+            rules,
+            preset.map(|p| p.kind),
+        )?;
+        if let Some(preset) = preset {
+            let signed_in = crate::presets::has_sign_in(preset, &layout.yard_home)?;
+            crate::presets::check_preset_start(&crate::presets::PresetStartCheck {
+                paths,
+                preset,
+                yard_id: &layout.yard_id,
+                yard_home: &layout.yard_home,
+                has_sign_in: signed_in,
+                routes: &routes,
+            })?;
+        }
+        self.interruptible(|| routes.check_pushing(paths, crate::push::github::check_rule))?;
         self.interruptible(|| empty_tmp(&home))?;
         let protected = protected_paths_for_run(preset)?;
-        let protected_mounts = prepare_placeholders(&copy, &home, &protected)?;
-        let tool_dirs = if rules.tool_dirs.is_empty() {
-            Vec::new()
+        let git = routes.pushing.as_deref();
+        let protected_mounts = prepare_placeholders_with_git_route(&copy, &home, &protected, git)?;
+        if let (Some(preset), Some(key), Some(placeholder)) =
+            (preset, routes.preset_key(), routes.preset_key_placeholder())
+        {
+            if preset.kind == crate::types::PresetKind::Omp {
+                crate::presets::omp::route(&protected_mounts, key, placeholder)?;
+            }
+            crate::presets::prepare_key_route_home(preset.kind, &home, key, placeholder)?;
+        }
+        let (tool_dirs, shown_dirs) = if rules.tool_dirs.is_empty() && read_only.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            validate_tool_dirs(&rules.tool_dirs, &Owner::from_env(paths)?)?
+            let owner = Owner::from_env(paths)?;
+            // Each folder of `--read-only` is opened here once, and the yard gets that handle.
+            let open = |folder: &PathBuf| owner.open_read_only(folder, project);
+            (
+                validate_tool_dirs(&rules.tool_dirs, &owner)?,
+                read_only.iter().map(open).collect::<SandyardResult<_>>()?,
+            )
         };
 
         ensure_private_dir(&self.run_dir)?;
-        let names = expected_env_names(preset, false)?;
+        // The run's plan: its variables, with those of its routes, are the only ones that nono
+        // lets through and that the starter accepts.
+        let names = plan_env_names_with(preset, false, &routes.variables, env)?;
         // nono's list is open only in a yard started with `--live`. The file is checked again
-        // after it is written.
+        // after it is written. It has the route names, and never a server that only a key route
+        // may reach.
         let check = NameCheck::of_run(self.spec.live);
-        write_profile_for(&self.run_dir.join(PROFILE), effective_rules, &names, check)?;
+        let mut listed = effective_rules.clone();
+        listed.rules.allowed_servers = routes.without_bound(&rules.allowed_servers);
+        let profile = self.run_dir.join(PROFILE);
+        let shown_places = read_only_places(read_only);
+        let route_names = routes.names();
+        write_profile_with_routes(
+            &profile,
+            &listed,
+            &names,
+            check,
+            &route_names,
+            &shown_places,
+        )?;
         // The yard shows the folder and not the file, because the file is replaced again and
         // again. The starter has its place in the same folder, which needs a name for it.
         let shown = self.run_dir.join(SHOWN);
@@ -536,16 +673,37 @@ impl Supervisor<'_> {
             let file = nono.as_fd().try_clone_to_owned().map_err(error)?;
             run_files.push(at_place(checked(file.into(), nono.path())?, place));
         }
+        let pixi_file = pixi.as_fd().try_clone_to_owned().map_err(error)?;
+        run_files.push(at_place(
+            checked(pixi_file.into(), pixi.path())?,
+            crate::conda::INSIDE_PIXI_PATH,
+        ));
 
+        let mut agent_command = self.spec.command.clone();
+        if let (Some(preset), Some(key), Some(placeholder)) =
+            (preset, routes.preset_key(), routes.preset_key_placeholder())
+        {
+            crate::presets::pin_key_route_command(
+                preset.kind,
+                &mut agent_command,
+                key,
+                placeholder,
+            )?;
+        }
+        if preset.is_some_and(|p| p.kind == crate::types::PresetKind::Omp) {
+            // Bun and OMP load dotenv files from the launch directory before
+            // --cwd selects the project. The root of the wall is read-only.
+            agent_command.splice(0..0, ["/usr/bin/env", "-C", "/"].map(str::to_owned));
+        }
         let mut command: Vec<OsString> = STARTER.map(Into::into).into();
         for name in names {
             command.extend(["--expected-env".into(), name.into()]);
         }
         command.push("--".into());
-        command.extend(self.spec.command.iter().map(Into::into));
+        command.extend(agent_command.into_iter().map(Into::into));
         let mut inner_command = vec![place.into()];
         inner_command.extend(build_nono_args(INSIDE_PROFILE.as_ref(), false, &command));
-        build_mount_plan(WallInputs {
+        let inputs = WallInputs {
             root: open_root_dir(&programs_dir()?.join("root"))?,
             yard_home: home,
             copy_dir: copy,
@@ -556,9 +714,46 @@ impl Supervisor<'_> {
             protected,
             paths: paths.clone(),
             tmpfs_size_bytes: rules.limits.tmpfs_size_bytes,
-            env: build_clean_env(INSIDE_CA_BUNDLE.as_ref(), preset, false)?,
+            env: build_plan_env_with(
+                INSIDE_CA_BUNDLE.as_ref(),
+                preset,
+                false,
+                &routes.variables,
+                env,
+            )?,
             inner_command,
+        };
+        build_mount_plan_showing(inputs, shown_dirs).inspect(|_| {
+            // A blocked server is hinted as listed only when the yard may reach it directly.
+            self.journal.servers = routes.without_bound(&self.journal.servers);
+            self.routes = routes;
         })
+    }
+
+    /// Starts the route process of a run with routes, and gives the filter its end of the link.
+    /// A run without routes has neither, and the filter refuses every route name.
+    fn start_routes(
+        &self,
+        events: &io::PipeWriter,
+    ) -> SandyardResult<(Option<RouteHandle>, FilterRoutes)> {
+        let mut filter_routes = FilterRoutes {
+            names: self.routes.names(),
+            bound_servers: self.routes.bound_servers.clone(),
+            link: None,
+        };
+        if self.routes.routes.is_empty() {
+            return Ok((None, filter_routes));
+        }
+        let (filters_end, routes_end) = route_link()?;
+        let spec = RouteSpec {
+            run_id: self.spec.run_id.clone(),
+            routes: self.routes.routes.clone(),
+        };
+        let writer = events.try_clone().map_err(failed("copy a pipe"))?;
+        let program = Path::new("/proc/self/exe");
+        let handle = spawn_route_process(program, &spec, routes_end, writer.into())?;
+        filter_routes.link = Some(filters_end);
+        Ok((Some(handle), filter_routes))
     }
 
     fn filter_spec(&self, helper_pid: u32) -> FilterSpec {
@@ -566,26 +761,43 @@ impl Supervisor<'_> {
         FilterSpec {
             run_id: self.spec.run_id.clone(),
             helper_pid,
-            allowed_servers: rules.allowed_servers.clone(),
+            allowed_servers: self.routes.without_bound(&rules.allowed_servers),
             extra_own_addresses: rules.own_addresses.clone(),
             request_timeout_ms: REQUEST_MS,
             dns_timeout_ms: LOOKUP_MS,
         }
     }
 
-    /// Step 8. A new yard whose command never began keeps its temporary name, and the cleanup
-    /// deletes it. The launcher then hears only the end, and never shows a yard as ready.
+    /// Step 8. A new yard is kept whenever the command may have run ([`CommandStart::Running`] or
+    /// [`CommandStart::FailedAfterStarted`]), before any control or rules sync can fail; only
+    /// [`CommandStart::NotStarted`] leaves its temporary name for cleanup to delete. Only
+    /// [`CommandStart::Running`] shows the yard as ready.
     fn keep(&mut self, yard: &mut Yard) -> SandyardResult<()> {
         self.done(Step::Started)?;
-        self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
-        self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
-        if yard.start == CommandStart::Running {
-            self.spec.layout = finalize_staging_yard(&self.spec.layout)?;
-            self.done(Step::Kept)?;
-            self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
-            self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
-            // If the launcher is gone, the loop finds out.
-            let _ = self.session.send_message(&SupervisorMessage::Ready);
+        match &yard.start {
+            CommandStart::Running => {
+                self.spec.layout = finalize_staging_yard(&self.spec.layout)?;
+                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+                self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
+                self.done(Step::Kept)?;
+                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+                self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
+                let _ = self.session.enable_requests();
+                // If the launcher is gone, the loop finds out.
+                let _ = self.session.send_message(&SupervisorMessage::Ready);
+            }
+            CommandStart::FailedAfterStarted(error) => {
+                self.spec.layout = finalize_staging_yard(&self.spec.layout)?;
+                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+                self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
+                let mut wall_pfd = [watch(Some(&yard.wall.poll_fd()), libc::POLLIN)];
+                let _ = wait(&mut wall_pfd, Some(STARTER_WALL_GRACE), None);
+                return Err(error.clone());
+            }
+            CommandStart::NotStarted { .. } => {
+                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
+                self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
+            }
         }
         Ok(())
     }
@@ -780,14 +992,8 @@ impl Supervisor<'_> {
                         .remove(&server)
                         .filter(|(at, _)| at.elapsed() <= Duration::from_secs(3))
                         .map_or(0, |(_, cut)| cut);
-                    let live_cut = if let Some((filter, events)) = live.as_mut() {
+                    let live_cut = if let Some((filter, _)) = live.as_mut() {
                         let cut = filter.deny_server(&server)?;
-                        let mut ready = [watch(events.pipe.as_ref(), libc::POLLIN)];
-                        if wait(&mut ready, Some(Duration::ZERO), None).is_ok()
-                            && ready[0].revents != 0
-                        {
-                            events.read(&mut self.journal)?;
-                        }
                         self.spec
                             .effective_rules
                             .rules
@@ -818,6 +1024,12 @@ impl Supervisor<'_> {
                     };
                     client.reply(&ControlResponse::Ok { cut });
                     logged?;
+                    if let Some((filter, events)) = live.as_mut() {
+                        // Sync any other disk-denied servers before draining filter events so a
+                        // post-deny `not-on-list` block is never written ahead of `ServerDenied`.
+                        self.sync_denied_from_disk(Some(*filter), true)?;
+                        events.read_if_ready(&mut self.journal)?;
+                    }
                 }
             }
         }
@@ -832,7 +1044,8 @@ impl Supervisor<'_> {
         server: &AllowedServer,
         filter: Option<&mut FilterHandle>,
     ) -> SandyardResult<()> {
-        let server = validate_server_target(&server.to_string())?;
+        // A route name is never on a list, also not live.
+        let server = validate_listed_server(&server.to_string())?;
         if !self.spec.live {
             return Err(Refusal::with_code(
                 RefusalKind::InvalidCommand,
@@ -895,7 +1108,7 @@ impl Supervisor<'_> {
                 .control
                 .as_ref()
                 .map_or(0, ControlListener::pending_len);
-            let mut files = Vec::with_capacity(6 + extra);
+            let mut files = Vec::with_capacity(8 + extra + yard.execs.len() * 4);
             files.extend([
                 watch(Some(&self.bell.hear), libc::POLLIN),
                 watch(Some(&yard.wall.poll_fd()), libc::POLLIN),
@@ -907,12 +1120,24 @@ impl Supervisor<'_> {
                 ),
                 watch(yard.events.pipe.as_ref(), libc::POLLIN),
                 watch(control_fd.as_ref(), libc::POLLIN),
+                watch(Some(&self.session.request_poll_fd()), libc::POLLIN),
             ]);
+            let control_pending_start = files.len();
             if let Some(control) = &self.control {
                 for fd in control.pending_fds() {
                     files.push(watch(Some(&fd), libc::POLLIN));
                 }
             }
+            let control_pending_end = files.len();
+            let (listeners_start, listeners_end) =
+                yard.listeners.push_poll_fds(&mut files, &yard.starter);
+            let (starter_start, starter_watched) = yard.starter.push_poll_fds(&mut files);
+            let starter_end = files.len();
+            let mut exec_slices = Vec::with_capacity(yard.execs.len());
+            for (&ch, exec) in &yard.execs {
+                exec_slices.push((ch, exec.relay.push_poll_fds(&mut files)));
+            }
+
             let mut left = next.saturating_duration_since(Instant::now());
             if let Some(pending_wait) = self
                 .control
@@ -921,6 +1146,15 @@ impl Supervisor<'_> {
             {
                 left = left.min(pending_wait);
             }
+            if let Some(starter_wait) = yard.starter.next_timeout() {
+                left = left.min(starter_wait);
+            }
+            for exec in yard.execs.values() {
+                if let Some(exec_wait) = exec.relay.next_timeout() {
+                    left = left.min(exec_wait);
+                }
+            }
+
             wait(&mut files, Some(left), None)?;
             let events = files[4].revents != 0;
             let pending_expired = self
@@ -928,28 +1162,196 @@ impl Supervisor<'_> {
                 .as_ref()
                 .and_then(ControlListener::next_timeout)
                 .is_some_and(|d| d.is_zero());
-            let control_ready = files[5..].iter().any(|f| f.revents != 0) || pending_expired;
+            let control_ready = files[5].revents != 0
+                || files[control_pending_start..control_pending_end]
+                    .iter()
+                    .any(|f| f.revents != 0)
+                || pending_expired;
+
+            for session_ev in self.session.drain_session_events() {
+                let event = match session_ev {
+                    SessionEvent::Attached => LogEvent::Attached {
+                        time: Timestamp::now(),
+                    },
+                    SessionEvent::Detached => LogEvent::Detached {
+                        time: Timestamp::now(),
+                    },
+                };
+                self.journal.add(event)?;
+            }
+
+            if let Ok(starter_events) = yard
+                .starter
+                .drive(&starter_watched, &files[starter_start..starter_end])
+            {
+                self.handle_starter_events(yard, starter_events)?;
+            }
+
             if let Some(cause) = self.cause(yard)? {
                 return Ok(cause);
             }
+
+            for (ch, slice_start) in exec_slices {
+                let done = yard
+                    .execs
+                    .get_mut(&ch)
+                    .is_some_and(|e| e.relay.drive(&files[slice_start..slice_start + 4]));
+                if done {
+                    yard.execs.remove(&ch);
+                }
+            }
+
+            yard.listeners
+                .drive(&files[listeners_start..listeners_end], &mut yard.starter);
+
+            while let Some(req) = self.session.try_recv_request() {
+                self.handle_run_request(yard, req)?;
+            }
+
             if control_ready {
                 self.handle_pending_control(Some((&mut yard.filter, &mut yard.events)))?;
             }
-            if Instant::now() >= next {
+            if events || Instant::now() >= next {
+                // Sync disk rules before reading filter events so a `not-on-list` block produced
+                // by the filter's disk watcher is never logged ahead of `ServerDenied`.
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
-                if events {
-                    yard.events.read(&mut self.journal)?;
-                }
+            }
+            if events {
+                yard.events.read_if_ready(&mut self.journal)?;
+            }
+            if Instant::now() >= next {
                 if self.session.has_let_go()? {
                     self.journal.note_dropped(OUTPUT_DROPPED)?;
                 }
                 self.journal.tell_waiting()?;
                 self.journal.add_all(yard.record.drain()?)?;
                 next = Instant::now() + RECORD_TIME;
-            } else if events {
-                yard.events.read(&mut self.journal)?;
             }
         }
+    }
+
+    fn handle_starter_events(
+        &mut self,
+        yard: &mut Yard,
+        events: Vec<StarterEvent>,
+    ) -> SandyardResult<()> {
+        for event in events {
+            match event {
+                StarterEvent::Opened { channel } => {
+                    if let Some(exec) = yard.execs.get_mut(&channel) {
+                        exec.relay.mark_opened();
+                    }
+                }
+                StarterEvent::OpenFailed { channel, errno } => {
+                    if let Some(exec) = yard.execs.get_mut(&channel) {
+                        exec.relay.mark_open_failed(errno);
+                    }
+                }
+                StarterEvent::ExecExited { channel, code } => {
+                    let shell = if let Some(exec) = yard.execs.get_mut(&channel) {
+                        exec.relay.mark_exited(code);
+                        exec.shell
+                    } else {
+                        false
+                    };
+                    self.journal.add(LogEvent::Exec {
+                        time: Timestamp::now(),
+                        shell,
+                        exit_code: Some(code),
+                    })?;
+                }
+                StarterEvent::AgentExited { .. } => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_run_request(
+        &mut self,
+        yard: &mut Yard,
+        accepted: AcceptedRunRequest,
+    ) -> SandyardResult<()> {
+        let AcceptedRunRequest { stream, request } = accepted;
+        if !yard.starter.is_usable() {
+            let refusal = Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+            write_refusal_best_effort(&stream.into(), refusal);
+            return Ok(());
+        }
+        match request {
+            RunSocketRequest::OpenExec {
+                command,
+                has_tty,
+                size,
+                shell,
+            } => {
+                let words: Vec<OsString> = command.into_iter().map(OsString::from).collect();
+                let Ok((mut relay, child_stdio)) = ExecRelay::new(stream, has_tty, &size) else {
+                    return Ok(());
+                };
+                match yard.starter.open_exec(&words, child_stdio) {
+                    Ok(channel) => {
+                        yard.execs.insert(channel, ActiveExec { relay, shell });
+                    }
+                    Err(_) => {
+                        relay.mark_open_failed(libc::EIO);
+                        let _ = relay.drive(&[]);
+                    }
+                }
+            }
+            RunSocketRequest::OpenPort { port } => {
+                let fd: OwnedFd = stream.into();
+                let hook = Box::new(move |stream_fd: &OwnedFd, res: Result<(), i32>| match res {
+                    Ok(()) => write_port_opened(stream_fd),
+                    Err(errno) => {
+                        let refusal = Refusal::with_code(
+                            RefusalKind::InternalError,
+                            format!("errno-{errno}"),
+                            format!(
+                                "Could not connect to 127.0.0.1:{port} in the yard: {}.",
+                                io::Error::from_raw_os_error(errno)
+                            ),
+                        );
+                        write_refusal_best_effort(stream_fd, refusal);
+                        Ok(())
+                    }
+                });
+                let _ = yard.starter.open_port_with_hook(port, fd, Some(hook));
+            }
+            RunSocketRequest::Publish { spec } => {
+                let fd: OwnedFd = stream.into();
+                match yard.listeners.publish(spec) {
+                    Ok((published, event)) => {
+                        if let Err(log_err) = self.journal.add(event) {
+                            let undo = PublishSpec {
+                                host_port: Some(published.host_port),
+                                yard_port: published.yard_port,
+                            };
+                            let _ = yard.listeners.unpublish(undo, &mut yard.starter);
+                            write_refusal_best_effort(&fd, log_err.clone());
+                            return Err(log_err);
+                        }
+                        crate::publish::reply_published(&fd, published);
+                    }
+                    Err(refusal) => write_refusal_best_effort(&fd, refusal),
+                }
+            }
+            RunSocketRequest::Unpublish { spec } => {
+                let fd: OwnedFd = stream.into();
+                match yard.listeners.unpublish(spec, &mut yard.starter) {
+                    Ok((removed, events)) => {
+                        for event in events {
+                            if let Err(log_err) = self.journal.add(event) {
+                                write_refusal_best_effort(&fd, log_err.clone());
+                                return Err(log_err);
+                            }
+                        }
+                        crate::publish::reply_unpublished(&fd, &removed);
+                    }
+                    Err(refusal) => write_refusal_best_effort(&fd, refusal),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What ended the yard, if anything did.
@@ -959,10 +1361,28 @@ impl Supervisor<'_> {
     /// at the possible effects first and at their causes last. Whatever caused an end that is seen
     /// here is then seen too, and the cause wins.
     fn cause(&mut self, yard: &mut Yard) -> SandyardResult<Option<(EndReason, Option<i32>)>> {
-        let wall = yard.wall.try_wait()?;
-        let filter = yard.filter.try_wait()?;
-        let terminal_closed = self.terminal_closed()?;
-        let ordered = self.bell.heard();
+        if let Ok(events) = yard.starter.poll_incoming() {
+            self.handle_starter_events(yard, events)?;
+        }
+        let mut wall = yard.wall.try_wait()?;
+        let mut filter = yard.filter.try_wait()?;
+        let mut terminal_closed = self.terminal_closed()?;
+        let mut ordered = self.bell.heard();
+
+        if ordered.is_none()
+            && filter.is_none()
+            && !terminal_closed
+            && wall.is_none()
+            && yard.starter.broken_reason().is_some()
+        {
+            let mut wall_pfd = [watch(Some(&yard.wall.poll_fd()), libc::POLLIN)];
+            let _ = wait(&mut wall_pfd, Some(STARTER_WALL_GRACE), None);
+            wall = yard.wall.try_wait()?;
+            filter = yard.filter.try_wait()?;
+            terminal_closed = self.terminal_closed()?;
+            ordered = self.bell.heard();
+        }
+
         Ok(Some(if let Some(reason) = ordered {
             (reason, None)
         } else if filter.is_some() {
@@ -970,7 +1390,9 @@ impl Supervisor<'_> {
         } else if terminal_closed {
             (EndReason::TerminalClosed, None)
         } else if let Some(status) = wall {
-            end_of_wall(yard, status)
+            end_of_wall(yard, status)?
+        } else if let Some(reason) = yard.starter.broken_reason() {
+            return Err(internal(reason));
         } else if self.began.elapsed() >= self.time {
             (EndReason::TimeLimitExceeded, None)
         } else {
@@ -999,9 +1421,25 @@ impl Supervisor<'_> {
     /// Ends the processes and the network at once, and then collects what they left to say.
     fn end(&mut self, mut yard: Yard, mut reason: EndReason, exit_code: Option<i32>) -> RunEnd {
         let ended = Instant::now();
+        for event in yard.listeners.close_all(&mut yard.starter) {
+            if let Err(e) = self.journal.add(event) {
+                reason = reason_of(&e);
+                break;
+            }
+        }
+        self.session.close_listener();
+        yard.execs.clear();
         let _ = self.sync_denied_from_disk(Some(&mut yard.filter), true);
         let _ = yard.wall.stop();
-        wait_until_alone(Some(yard.filter.pid()));
+        // The filter and the route process stay until the filter is stopped below.
+        let route = yard.routes.as_ref().map(RouteHandle::pid);
+        wait_until_alone(
+            &[Some(yard.filter.pid()), route]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+        );
+        let _ = self.sync_denied_from_disk(Some(&mut yard.filter), true);
         let (filter, events) = (&mut yard.filter, &mut yard.events);
         thread::scope(|scope| {
             // The filter writes its last events while it stops, so somebody must read them.
@@ -1043,19 +1481,54 @@ impl Supervisor<'_> {
     }
 }
 
-/// bubblewrap gives the code of nono on, and nono the one of the command.
-fn end_of_wall(yard: &Yard, status: ExitStatus) -> (EndReason, Option<i32>) {
+/// bubblewrap gives the code of nono on, and nono the one of the starter. When the command was
+/// running, the starter must also have sent its exit frame before closing the link; otherwise the
+/// starter died or broke early and the run fails closed.
+fn end_of_wall(yard: &Yard, status: ExitStatus) -> SandyardResult<(EndReason, Option<i32>)> {
+    classify_wall_end(
+        status,
+        nono_has_finished(&yard.state),
+        yard.start.clone(),
+        yard.starter.broken_reason(),
+        yard.starter.agent_exit(),
+    )
+}
+
+fn classify_wall_end(
+    status: ExitStatus,
+    nono_finished: bool,
+    start: CommandStart,
+    broken_reason: Option<&str>,
+    agent_exit: Option<i32>,
+) -> SandyardResult<(EndReason, Option<i32>)> {
     let Some(code) = status.code() else {
-        return (EndReason::WallDied, None);
+        return Ok((EndReason::WallDied, None));
     };
-    if !nono_has_finished(&yard.state) {
-        return (EndReason::NonoDied, None);
+    if !nono_finished {
+        return Ok((EndReason::NonoDied, None));
     }
-    let reason = match yard.start {
-        CommandStart::Running => EndReason::CommandExited,
-        CommandStart::NotStarted { .. } => EndReason::CommandNotStarted,
+    match start {
+        CommandStart::NotStarted { .. } => Ok((EndReason::CommandNotStarted, Some(code))),
+        CommandStart::FailedAfterStarted(refusal) => Err(refusal),
+        CommandStart::Running => {
+            if let Some(reason) = broken_reason {
+                return Err(internal(reason));
+            }
+            let Some(agent_code) = agent_exit else {
+                return Err(internal(
+                    "The starter in the yard ended before the command.",
+                ));
+            };
+            Ok((EndReason::CommandExited, Some(agent_code)))
+        }
+    }
+}
+
+fn stat_is_live_nono(stat: &str) -> bool {
+    let Some((_, rest)) = stat.split_once(" (nono) ") else {
+        return false;
     };
-    (reason, Some(code))
+    !matches!(rest.as_bytes().first(), None | Some(b'Z' | b'X' | b'x'))
 }
 
 /// nono is a child of the first process of the yard, and that one is the child of bubblewrap. When
@@ -1069,7 +1542,7 @@ fn nono_runs(wall: u32) -> bool {
     let first = children(&wall.to_string());
     children(first.trim()).split_whitespace().any(|pid| {
         let state = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        state.contains(" (nono) ") && !state.contains(" (nono) Z")
+        stat_is_live_nono(&state)
     })
 }
 
@@ -1090,15 +1563,19 @@ fn reason_of(error: &Refusal) -> EndReason {
     }
 }
 
-/// Waits until the service holds nobody but this process and the filter. A killed yard needs a
-/// moment for that, and its output only ends with its last process.
-fn wait_until_alone(filter: Option<u32>) {
+/// Waits until the service holds nobody but this process and the parts named in `parts`: the
+/// filter and the route process. A killed yard needs a moment for that, and its output only ends
+/// with its last process.
+fn wait_until_alone(parts: &[u32]) {
     let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let Some(group) = own.lines().find_map(|line| line.strip_prefix("0::/")) else {
         return;
     };
     let list = Path::new("/sys/fs/cgroup").join(group).join("cgroup.procs");
-    let known = [Some(std::process::id()), filter].map(|p| p.unwrap_or(0).to_string());
+    let known: Vec<String> = (parts.iter().copied())
+        .chain([std::process::id()])
+        .map(|pid| pid.to_string())
+        .collect();
     let end = Instant::now() + VANISH_TIME;
     while Instant::now() < end {
         let found = fs::read_to_string(&list).unwrap_or_default();
@@ -1401,6 +1878,15 @@ impl Events {
         }
     }
 
+    /// Reads once only when the pipe already has data or EOF waiting, so it never blocks.
+    fn read_if_ready(&mut self, journal: &mut Journal) -> SandyardResult<()> {
+        let mut ready = [watch(self.pipe.as_ref(), libc::POLLIN)];
+        if wait(&mut ready, Some(Duration::ZERO), None).is_ok() && ready[0].revents != 0 {
+            self.read(journal)?;
+        }
+        Ok(())
+    }
+
     /// Reads once, so it waits only when there is nothing to read.
     fn read(&mut self, journal: &mut Journal) -> SandyardResult<()> {
         let Some(pipe) = &mut self.pipe else {
@@ -1663,6 +2149,8 @@ mod tests {
         let (layout, lock) = crate::yards::acquire_yard(&paths, &project, None, None).unwrap();
         let run_id = RunId::new("run").unwrap();
         let spec = SupervisorStartSpec {
+            read_only: Vec::new(),
+            env: Vec::new(),
             run_id: run_id.clone(),
             project,
             effective_rules: crate::types::EffectiveRules {
@@ -1707,6 +2195,7 @@ mod tests {
             after,
             spec,
             lock,
+            routes: RoutePlan::default(),
         };
         (supervisor, launcher.join().unwrap().unwrap())
     }
@@ -1796,15 +2285,15 @@ mod tests {
         let tmp = home.join(".tmp");
         fs::create_dir(&tmp).unwrap();
         fs::write(tmp.join("pending"), "").unwrap();
-        // The plan only passes nono on, so any file will do.
+        // The plan only passes nono and pixi on, so any file will do.
         let nono = own_program().unwrap();
         s.bell.ring.write_all(&[STOP]).unwrap();
-        let e = s.plan(&nono).unwrap_err();
+        let e = s.plan(&nono, &nono).unwrap_err();
         assert!(e.message.contains("Startup interrupted."), "{e}");
         assert!(tmp.join("pending").exists());
         // The control: without the order, the same call goes on, at least until it is empty.
         assert_eq!(s.bell.heard(), Some(EndReason::StoppedByOwner));
-        let _ = s.plan(&nono);
+        let _ = s.plan(&nono, &nono);
         assert!(tmp.exists() && !tmp.join("pending").exists());
     }
 
@@ -2302,6 +2791,234 @@ mod tests {
     fn the_supervisor_is_earlier_than_systemd() {
         for (limit, own) in [(30, 28_500), (60, 57_000), (43_200, 43_185_000)] {
             assert_eq!(own_time_limit(limit), Duration::from_millis(own));
+        }
+    }
+
+    #[test]
+    fn wall_end_requires_the_starters_exit_frame_when_the_command_ran() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exited = |code: i32| ExitStatus::from_raw((code & 0xff) << 8);
+        let killed = ExitStatus::from_raw(libc::SIGKILL);
+
+        assert_eq!(
+            classify_wall_end(killed, true, CommandStart::Running, None, Some(0)).unwrap(),
+            (EndReason::WallDied, None)
+        );
+        assert_eq!(
+            classify_wall_end(exited(137), false, CommandStart::Running, None, None).unwrap(),
+            (EndReason::NonoDied, None)
+        );
+        assert_eq!(
+            classify_wall_end(
+                exited(127),
+                true,
+                CommandStart::NotStarted {
+                    errno: libc::ENOENT
+                },
+                None,
+                None,
+            )
+            .unwrap(),
+            (EndReason::CommandNotStarted, Some(127))
+        );
+        // When the command ran and the starter reported its exit code, the run ended cleanly.
+        assert_eq!(
+            classify_wall_end(exited(137), true, CommandStart::Running, None, Some(137)).unwrap(),
+            (EndReason::CommandExited, Some(137))
+        );
+        // When the starter was killed (`nono` still wrote `session.json` and exited 137, but no
+        // agent-exit frame ever came), the supervisor fails closed instead of calling it `CommandExited`.
+        let err = classify_wall_end(exited(137), true, CommandStart::Running, None, None)
+            .expect_err("missing agent-exit frame must fail closed");
+        assert_eq!(reason_of(&err), EndReason::SupervisorError);
+        assert!(
+            err.message
+                .contains("starter in the yard ended before the command")
+        );
+
+        let broken = classify_wall_end(
+            exited(0),
+            true,
+            CommandStart::Running,
+            Some("broken frame"),
+            Some(0),
+        )
+        .expect_err("broken starter link must fail closed");
+        assert_eq!(reason_of(&broken), EndReason::SupervisorError);
+    }
+
+    #[test]
+    fn published_listeners_hook_bridges_loopback_and_cuts_on_unpublish() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::net::UnixStream;
+
+        let (sup_sock, starter_sock) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(sup_sock).unwrap();
+        let mut starter_end = crate::frames::FrameLink::new(starter_sock).unwrap();
+        let mut listeners = PublishedListeners::default();
+
+        assert_eq!(
+            listeners
+                .publish(PublishSpec {
+                    host_port: Some(0),
+                    yard_port: 3000,
+                })
+                .unwrap_err()
+                .kind,
+            RefusalKind::InvalidCommand
+        );
+        let (_, published) = (0..16)
+            .find_map(|_| {
+                let candidate = TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                listeners
+                    .publish(PublishSpec {
+                        host_port: Some(candidate),
+                        yard_port: 3000,
+                    })
+                    .ok()
+            })
+            .expect("bind published loopback port");
+        let host_port = match published {
+            LogEvent::Published {
+                host_port,
+                yard_port: 3000,
+                ..
+            } => host_port,
+            other => panic!("unexpected event: {other:?}"),
+        };
+
+        let mut client = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+        let mut pfds = Vec::new();
+        let (ls_start, ls_end) = listeners.push_poll_fds(&mut pfds, &starter);
+        wait(&mut pfds, Some(Duration::from_secs(2)), None).unwrap();
+        listeners.drive(&pfds[ls_start..ls_end], &mut starter);
+
+        starter_end.read_available().unwrap();
+        let ch = match starter_end.next_frame().unwrap().unwrap() {
+            crate::frames::Frame::OpenPort {
+                channel,
+                port: 3000,
+            } => channel,
+            other => panic!("expected OpenPort frame, got {other:?}"),
+        };
+        starter_end
+            .enqueue(crate::frames::Frame::Opened { channel: ch })
+            .unwrap();
+        starter_end.flush().unwrap();
+
+        let mut drive_fds = Vec::new();
+        let (st_start, watched) = starter.push_poll_fds(&mut drive_fds);
+        wait(&mut drive_fds, Some(Duration::from_secs(2)), None).unwrap();
+        starter.drive(&watched, &drive_fds[st_start..]).unwrap();
+
+        client.write_all(b"ping").unwrap();
+        let mut drive_fds = Vec::new();
+        let (st_start, watched) = starter.push_poll_fds(&mut drive_fds);
+        wait(&mut drive_fds, Some(Duration::from_secs(2)), None).unwrap();
+        starter.drive(&watched, &drive_fds[st_start..]).unwrap();
+
+        starter_end.read_available().unwrap();
+        match starter_end.next_frame().unwrap().unwrap() {
+            crate::frames::Frame::Data { channel, data } => {
+                assert_eq!((channel, data.as_slice()), (ch, &b"ping"[..]));
+            }
+            other => panic!("expected Data frame, got {other:?}"),
+        }
+
+        // Accept a second connection that has NOT received `Opened` yet when `unpublish` runs,
+        // while `Opened` + banner `Data` from the starter are already in flight.
+        let _client2 = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+        let mut pfds = Vec::new();
+        let (ls_start, ls_end) = listeners.push_poll_fds(&mut pfds, &starter);
+        wait(&mut pfds, Some(Duration::from_secs(2)), None).unwrap();
+        listeners.drive(&pfds[ls_start..ls_end], &mut starter);
+
+        starter_end.read_available().unwrap();
+        let ch2 = match starter_end.next_frame().unwrap().unwrap() {
+            crate::frames::Frame::OpenPort {
+                channel,
+                port: 3000,
+            } => channel,
+            other => panic!("expected second OpenPort frame, got {other:?}"),
+        };
+
+        let (removed, mut unpub_events) = listeners
+            .unpublish(
+                PublishSpec {
+                    host_port: Some(host_port),
+                    yard_port: 3000,
+                },
+                &mut starter,
+            )
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].cut, 2);
+        let unpub = unpub_events.pop().unwrap();
+        assert!(matches!(
+            unpub,
+            LogEvent::Unpublished {
+                host_port: hp,
+                yard_port: 3000,
+                ..
+            } if hp == host_port
+        ));
+
+        // Starter had already sent `Opened` + `Data` for `ch2` before seeing `Close`; the link
+        // must absorb them cleanly without breaking.
+        starter_end
+            .enqueue(crate::frames::Frame::Opened { channel: ch2 })
+            .unwrap();
+        starter_end
+            .enqueue(crate::frames::Frame::Data {
+                channel: ch2,
+                data: b"banner".to_vec(),
+            })
+            .unwrap();
+        starter_end
+            .enqueue(crate::frames::Frame::Close { channel: ch2 })
+            .unwrap();
+        starter_end.flush().unwrap();
+
+        starter.poll_incoming().unwrap();
+        assert!(starter.is_usable());
+        assert_eq!(starter.broken_reason(), None);
+
+        starter_end.read_available().unwrap();
+        let mut closed = Vec::new();
+        while let Some(frame) = starter_end.next_frame().unwrap() {
+            if let crate::frames::Frame::Close { channel } = frame {
+                closed.push(channel);
+            }
+        }
+        assert_eq!(closed, vec![ch, ch2]);
+    }
+
+    #[test]
+    fn stat_is_live_nono_rejects_zombie_and_exit_dead() {
+        for live in [
+            "42 (nono) R 1 2 3",
+            "42 (nono) S 1 2 3",
+            "42 (nono) D 1 2 3",
+            "42 (nono) T 1 2 3",
+            "42 (nono) t 1 2 3",
+            "42 (nono) I 1 2 3",
+        ] {
+            assert!(stat_is_live_nono(live), "expected live state: {live}");
+        }
+        for dead in [
+            "42 (nono) Z 1 2 3",
+            "42 (nono) X 1 2 3",
+            "42 (nono) x 1 2 3",
+            "42 (nono) ",
+            "42 (other) S 1 2 3",
+            "",
+        ] {
+            assert!(!stat_is_live_nono(dead), "expected non-live state: {dead}");
         }
     }
 }

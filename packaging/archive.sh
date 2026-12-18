@@ -34,20 +34,24 @@ stage=$(mktemp -d "$out/stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# The program says which nono it needs, and only there.
-code=$(tr '\n' ' ' <"$source/src/nono.rs")
-version=$(printf '%s' "$code" |
-    sed -n 's/.*const NONO_REQUIRED_VERSION: &str = *"\([0-9.]*\)".*/\1/p')
-sum=$(printf '%s' "$code" |
-    sed -n 's/.*const NONO_BINARY_SHA256: &str = *"\([0-9a-f]*\)".*/\1/p')
-if [ -z "$version" ] || [ ${#sum} != 64 ]; then
-    echo "Cannot read the version and checksum of nono from src/nono.rs." >&2
-    exit 1
-fi
-printf '%s %s\n' "$version" "$sum" >"$stage/nono-needed"
+# The program says which nono and pixi it needs, and only there.
+read_pin() {
+    code=$(tr '\n' ' ' <"$1")
+    version=$(printf '%s' "$code" |
+        sed -n "s/.*const $2: &str = *\"\\([0-9.]*\\)\".*/\\1/p")
+    sum=$(printf '%s' "$code" |
+        sed -n "s/.*const $3: &str = *\"\\([0-9a-f]*\\)\".*/\\1/p")
+    if [ -z "$version" ] || [ ${#sum} != 64 ]; then
+        echo "Cannot read the version and checksum from $1." >&2
+        exit 1
+    fi
+    printf '%s %s\n' "$version" "$sum"
+}
+read_pin "$source/src/nono.rs" NONO_REQUIRED_VERSION NONO_BINARY_SHA256 >"$stage/nono-needed"
+read_pin "$source/src/conda.rs" PIXI_REQUIRED_VERSION PIXI_BINARY_SHA256 >"$stage/pixi-needed"
 python3 "$source/packaging/licences.py" "$stage/THIRD-PARTY-LICENSES.txt" "$source"
 cp -- "$source/LICENSE" "$source/README.md" "$programs/sandyard" "$programs/sandyard-wall" "$stage/"
-chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed"
+chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
 chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
 
 # Ubuntu 24.04 has version 2.39 of the C library. A program names the versions that it needs.
@@ -64,7 +68,7 @@ fi
 # Sorted names, the time of the commit, owner 0, and no name or time in the gzip header.
 time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" log -1 --format=%ct)}
 (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
-    -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed sandyard sandyard-wall)
+    -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
 name=sandyard-x86_64-linux.tar.gz
 gzip -n -9 <"$stage/archive.tar" >"$stage/$name"
 (cd "$stage" && sha256sum "$name" >"$name.sha256")

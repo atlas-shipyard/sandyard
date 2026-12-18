@@ -9,6 +9,7 @@ use crate::escape::escape_untrusted;
 use crate::hints::{MAX_HINTS, format_owner_hint};
 use crate::presets::accepted_for_the_owner;
 use crate::printed::{here, in_project};
+use crate::routes::PresetKeyRoute;
 use crate::terminal::{LAST_OUTPUT, LET_GO_SECS};
 use crate::types::{
     AllowedServer, CopyMetadata, EndReason, NonoAuditStatus, PresetSpec, ProjectIdentity, Refusal,
@@ -98,6 +99,14 @@ pub struct Start<'a> {
     /// Why this program is not the one of the owner's shell. Only the first start says it.
     pub other_program: Option<&'a str>,
     pub has_sign_in: bool,
+    /// A stored key route serving this preset's model API host, if one is active.
+    pub preset_key: Option<&'a PresetKeyRoute>,
+    /// All active key routes `(key_name, target_server)` for this run.
+    pub key_routes: &'a [(String, AllowedServer)],
+    /// Whether the GitHub push route (`sandyard push on`) is active for this run.
+    pub push_route: bool,
+    /// Allowed servers after removing any closed by a route (`F69`/`F78`).
+    pub allowed_servers: &'a [AllowedServer],
     pub rules: &'a Rules,
     pub variables: &'a [String],
     pub mode: RunMode,
@@ -130,9 +139,12 @@ pub fn start(start: &Start) -> String {
         443 => s.host.clone(),
         _ => s.to_string(),
     };
-    let servers: Vec<_> = rules.allowed_servers.iter().map(name).collect();
+    let servers: Vec<_> = start.allowed_servers.iter().map(name).collect();
     text += &match &servers[..] {
-        [] => "No server is on the list, so the yard reaches none.".to_owned(),
+        [] if start.key_routes.is_empty() && !start.push_route => {
+            "No server is on the list, so the yard reaches none.".to_owned()
+        }
+        [] => "No server is open for direct connections.".to_owned(),
         all => format!("Servers on the list: {}.", all.join(", ")),
     };
     let allow = here("sandyard allow NAME");
@@ -144,8 +156,59 @@ pub fn start(start: &Start) -> String {
         text += ORDINARY_YARD;
     }
     let github = |s: &AllowedServer| s.host == "github.com" || s.host.ends_with(".github.com");
-    if rules.allowed_servers.iter().any(github) {
+    if start.push_route
+        || start.allowed_servers.iter().any(github)
+        || start.key_routes.iter().any(|(_, s)| github(s))
+    {
         text += "GitHub is on the list, so the agent can send data there.\n";
+    }
+    if start
+        .allowed_servers
+        .iter()
+        .any(|s| s.host == crate::conda::CONDA_SERVER)
+    {
+        text.push_str(CONDA_CHANNEL_NOTE);
+    }
+    let mut preset_key_named = false;
+    for (key_name, server) in start.key_routes {
+        let host = escape_control_chars(&name(server), false);
+        let key_name_escaped = escape_control_chars(key_name, false);
+        let is_preset_key = start.preset_key.is_some_and(|pk| {
+            pk.key_name == *key_name && pk.host == server.host && pk.port == server.port
+        });
+        if is_preset_key && let Some((preset, _)) = start.preset {
+            preset_key_named = true;
+            let _ = writeln!(
+                text,
+                "Key \"{key_name_escaped}\" serves {} for {host} through a key route; direct \
+                 connections to {host} stay closed.",
+                preset.display_name,
+            );
+        } else {
+            let _ = writeln!(
+                text,
+                "Key \"{key_name_escaped}\" serves {host} through a key route; direct connections \
+                 to {host} stay closed.",
+            );
+        }
+    }
+    if !preset_key_named && let (Some((preset, _)), Some(key)) = (start.preset, start.preset_key) {
+        let host = match key.port {
+            443 => key.host.clone(),
+            port => format!("{}:{port}", key.host),
+        };
+        let key_name = escape_control_chars(&key.key_name, false);
+        let host = escape_control_chars(&host, false);
+        let _ = writeln!(
+            text,
+            "Key \"{key_name}\" serves {} for {host} through a key route; direct connections to \
+             {host} stay closed.",
+            preset.display_name,
+        );
+    }
+    if start.push_route {
+        text += "Push route serves github.com for pushing and pull requests; \
+                 direct Git over SSH stays closed.\n";
     }
     let limits = &rules.limits;
     let _ = writeln!(
@@ -164,13 +227,17 @@ pub fn start(start: &Start) -> String {
         let _ = writeln!(text, "{accepted}");
     }
     if let Some((preset, _)) = start.preset
+        && preset.kind != crate::types::PresetKind::Omp
         && !start.has_sign_in
+        && start.preset_key.is_none()
     {
         text += "This yard has no sign-in yet. ";
         if preset.kind == crate::types::PresetKind::Codex {
             text += "Only “Sign in with Device Code” works here. Enable it in the security settings \
-                     of ChatGPT, then choose it on the Codex welcome screen. An API key won’t work \
-                     because the preset leaves its server off the list.\n";
+                     of ChatGPT, then choose it on the Codex welcome screen. An API key typed in \
+                     inside the yard does not work, because the preset leaves its server off the \
+                     list. A key stored outside with `sandyard key add` bound to api.openai.com \
+                     does.\n";
         }
         let _ = writeln!(
             text,
@@ -395,8 +462,11 @@ pub const TRY_AGAIN: &str =
     "Try again. `sandyard check` says whether every protection works on this computer.";
 pub const MORE_TIME: &str = "Give the run more time, for example with --time-limit 2h.";
 
+/// Said after a start that was never confirmed, when the new yard is gone.
+const NEW_YARD_GONE: &str = " A new yard is not kept in this case.";
+
 /// Only systemd knows this cause, because the supervisor was killed and could not give one.
-pub fn ended_before_the_start(refusal: &mut Refusal, reason: EndReason) {
+pub fn ended_before_the_start(refusal: &mut Refusal, reason: EndReason, new_yard_deleted: bool) {
     use EndReason::*;
     let (cause, hint) = match reason {
         // Nobody knows whose memory it was: that of the yard, of all yards or of the computer.
@@ -410,8 +480,21 @@ pub fn ended_before_the_start(refusal: &mut Refusal, reason: EndReason) {
         | DiskReserveUnknown | LogLimitExceeded | NonoRecordBroken | FilterDied | WallDied
         | NonoDied | TerminalClosed | SupervisorError | StartRefused => return,
     };
-    refusal.message = format!("{cause} before the command started.");
+    let kept = if new_yard_deleted { NEW_YARD_GONE } else { "" };
+    refusal.message =
+        format!("{cause} before the yard confirmed the start. The command may have run.{kept}");
     refusal.hint = Some(hint.to_owned());
+}
+
+/// The supervisor was killed, and systemd names no cause that the owner could act on.
+pub fn lost_before_the_start(refusal: &mut Refusal, new_yard_deleted: bool) {
+    if new_yard_deleted
+        && refusal
+            .message
+            .contains("The yard ended before it confirmed the start.")
+    {
+        refusal.message.push_str(NEW_YARD_GONE);
+    }
 }
 
 pub fn not_ended(run: &RunId, why: &str) -> String {
@@ -449,6 +532,9 @@ fn yards(n: usize) -> String {
         n => format!("{n} running yards"),
     }
 }
+
+const CONDA_CHANNEL_NOTE: &str = "Note: conda.anaconda.org holds every channel stored there, \
+    not only conda-forge, and the rule cannot tell them apart.\n";
 
 /// The answer of `sandyard allow`.
 pub fn allowed_now(server: &AllowedServer, now: &AllowedNow) -> String {
@@ -494,6 +580,9 @@ pub fn allowed_now(server: &AllowedServer, now: &AllowedNow) -> String {
             if now.own_list == 1 { "its" } else { "their" },
         );
     }
+    if server.host == crate::conda::CONDA_SERVER {
+        text.push_str(CONDA_CHANNEL_NOTE);
+    }
     text
 }
 
@@ -503,10 +592,15 @@ pub fn allow_not_confirmed(server: &AllowedServer, now: &AllowedNow, which: &str
         0 => String::new(),
         n => format!(" It is open now in {} with --live.", yards(n)),
     };
-    format!(
+    let mut text = format!(
         "Allowed from the next start: {server}.{open} Whether it is open now could not be \
          confirmed in: {which}."
-    )
+    );
+    if server.host == crate::conda::CONDA_SERVER {
+        text.push('\n');
+        text.push_str(CONDA_CHANNEL_NOTE.trim_end());
+    }
+    text
 }
 
 pub const ALLOW_NOT_CONFIRMED_HINT: &str = "The rules on disk name the server, so every next start \
@@ -602,23 +696,51 @@ mod tests {
 
     #[test]
     fn a_start_that_lacked_memory_or_time_says_what_to_do() {
-        for (reason, said, advice) in [
+        for (reason, expected, advice) in [
             (
                 EndReason::MemoryLimitExceeded,
-                "Memory ran out before",
+                "Memory ran out before the yard confirmed the start. The command may have run.",
                 "--memory",
             ),
             (
                 EndReason::TimeLimitExceeded,
-                "time of the run was over",
+                "The time of the run was over before the yard confirmed the start. The command may have run.",
                 "--time-limit",
             ),
             (EndReason::SupervisorError, "lost", ""),
         ] {
-            let mut refusal = Refusal::new(RefusalKind::InternalError, "lost");
-            ended_before_the_start(&mut refusal, reason);
-            assert!(refusal.message.contains(said), "{refusal}");
-            assert!(refusal.hint.unwrap_or_default().contains(advice));
+            for new_yard_deleted in [false, true] {
+                let mut refusal = Refusal::new(RefusalKind::InternalError, "lost");
+                ended_before_the_start(&mut refusal, reason, new_yard_deleted);
+                let want = if expected != "lost" && new_yard_deleted {
+                    format!("{expected} A new yard is not kept in this case.")
+                } else {
+                    expected.to_owned()
+                };
+                assert_eq!(refusal.message, want, "{reason:?} {new_yard_deleted}");
+                assert!(refusal.hint.unwrap_or_default().contains(advice));
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_that_was_lost_says_that_a_new_yard_is_gone() {
+        for (message, new_yard_deleted, want) in [
+            (
+                "The yard ended before it confirmed the start. The command may have run.",
+                true,
+                "The yard ended before it confirmed the start. The command may have run. A new yard is not kept in this case.",
+            ),
+            (
+                "The yard ended before it confirmed the start. The command may have run.",
+                false,
+                "The yard ended before it confirmed the start. The command may have run.",
+            ),
+            ("lost", true, "lost"),
+        ] {
+            let mut refusal = Refusal::new(RefusalKind::InternalError, message);
+            lost_before_the_start(&mut refusal, new_yard_deleted);
+            assert_eq!(refusal.message, want, "{new_yard_deleted}");
         }
     }
 
@@ -674,6 +796,10 @@ mod tests {
                 preset: None,
                 other_program: None,
                 has_sign_in: true,
+                preset_key: None,
+                key_routes: &[],
+                push_route: false,
+                allowed_servers: &[],
                 rules: &Rules::default(),
                 variables: &[],
                 mode: RunMode::Interactive,
@@ -750,12 +876,34 @@ mod tests {
             unsure.ends_with("confirmed in: yard yard-2 (gone)."),
             "{unsure}"
         );
+
+        let conda = AllowedServer {
+            host: crate::conda::CONDA_SERVER.into(),
+            port: 443,
+        };
+        let conda_out = allowed_now(&conda, &now(&yard, 0, 0, 0));
+        assert!(
+            conda_out.contains("holds every channel stored there, not only conda-forge"),
+            "{conda_out}"
+        );
+        assert!(conda_out.contains("cannot tell them apart"), "{conda_out}");
+        assert_eq!(conda_out.lines().count(), 2, "{conda_out}");
     }
 
     #[test]
     fn codex_explains_device_sign_in_only_before_the_first_sign_in() {
         let preset = crate::presets::codex::preset().unwrap();
-        let message = |has_sign_in| {
+        let openai_key = PresetKeyRoute {
+            key_name: "openai".into(),
+            route_name: "openai.key.sandyard.internal".into(),
+            url: "http://openai.key.sandyard.internal".into(),
+            env_var: "SANDYARD_KEY_OPENAI".into(),
+            host: "api.openai.com".into(),
+            port: 443,
+            header: "Authorization".into(),
+        };
+        let message = |has_sign_in, preset_key: Option<&PresetKeyRoute>| {
+            let allowed = preset.default_servers.clone();
             start(&Start {
                 run: &RunId::new("run").unwrap(),
                 yard: &YardId::new("codex-1").unwrap(),
@@ -773,22 +921,111 @@ mod tests {
                 preset: Some((&preset, "codex")),
                 other_program: None,
                 has_sign_in,
+                preset_key,
+                key_routes: &[],
+                push_route: false,
+                allowed_servers: &allowed,
                 rules: &Rules::default(),
                 variables: &[],
                 mode: RunMode::Interactive,
                 live: false,
             })
         };
-        let text = message(false);
+        let text = message(false, None);
         let (_, advice) = text.split_once("This yard has no sign-in yet.").unwrap();
         for words in [
             "Only “Sign in with Device Code”",
             "security settings of ChatGPT",
-            "An API key won’t work because the preset leaves its server off the list.",
+            "An API key typed in inside the yard does not work, because the preset leaves its server off the list.",
+            "A key stored outside with `sandyard key add` bound to api.openai.com does.",
         ] {
             assert!(advice.contains(words), "{text}");
         }
-        assert!(!message(true).contains("Sign in with Device Code"));
+        assert!(!message(true, None).contains("Sign in with Device Code"));
+        let with_key = message(false, Some(&openai_key));
+        assert!(!with_key.contains("This yard has no sign-in yet."));
+        assert!(!with_key.contains("An API key typed in inside the yard"));
+        assert!(
+            with_key.contains(
+                "Key \"openai\" serves Codex for api.openai.com through a key route; \
+                 direct connections to api.openai.com stay closed.\n"
+            ),
+            "{with_key}"
+        );
+        let servers_line = with_key
+            .lines()
+            .find(|line| line.starts_with("Servers on the list: "))
+            .unwrap();
+        assert!(!servers_line.contains("api.openai.com"), "{servers_line}");
+        assert!(servers_line.contains("chatgpt.com"), "{servers_line}");
+
+        let claude = crate::presets::claude::preset().unwrap();
+        let anthropic_key = PresetKeyRoute {
+            key_name: "anthropic".into(),
+            route_name: "anthropic.key.sandyard.internal".into(),
+            url: "http://anthropic.key.sandyard.internal".into(),
+            env_var: "SANDYARD_KEY_ANTHROPIC".into(),
+            host: "api.anthropic.com".into(),
+            port: 443,
+            header: "x-api-key".into(),
+        };
+        let claude_allowed: Vec<_> = claude
+            .default_servers
+            .iter()
+            .filter(|s| s.host != "api.anthropic.com")
+            .cloned()
+            .collect();
+        let claude_text = start(&Start {
+            run: &RunId::new("run").unwrap(),
+            yard: &YardId::new("claude-1").unwrap(),
+            is_first: false,
+            project: &ProjectIdentity {
+                project_id: "id".into(),
+                project_name: "shop".into(),
+                git_common_dir: "/p/.git".into(),
+                worktree_root: "/p".into(),
+                worktree_id: "id".into(),
+                invoked_in_subdir: None,
+            },
+            copy: None,
+            admitted: vec![],
+            preset: Some((&claude, "claude")),
+            other_program: None,
+            has_sign_in: false,
+            preset_key: Some(&anthropic_key),
+            key_routes: &[(
+                "anthropic".into(),
+                AllowedServer {
+                    host: "api.anthropic.com".into(),
+                    port: 443,
+                },
+            )],
+            push_route: false,
+            allowed_servers: &claude_allowed,
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+        });
+        let claude_servers = claude_text
+            .lines()
+            .find(|line| line.starts_with("Servers on the list: "))
+            .unwrap();
+        assert!(
+            !claude_servers.contains("api.anthropic.com"),
+            "{claude_servers}"
+        );
+        assert!(
+            claude_servers.contains("platform.claude.com"),
+            "{claude_servers}"
+        );
+        assert!(
+            claude_text.contains(
+                "Key \"anthropic\" serves Claude Code for api.anthropic.com through a key route; \
+                 direct connections to api.anthropic.com stay closed.\n"
+            ),
+            "{claude_text}"
+        );
     }
 
     #[test]
@@ -820,6 +1057,10 @@ mod tests {
                 preset: None,
                 other_program: Some("Another\x1b[2J one.\nAdvice."),
                 has_sign_in: true,
+                preset_key: None,
+                key_routes: &[],
+                push_route: false,
+                allowed_servers: &rules.allowed_servers,
                 rules: &rules,
                 variables: &["HOME".to_owned()],
                 mode: RunMode::Interactive,
@@ -837,5 +1078,185 @@ mod tests {
         assert!(text.ends_with(&format!("{OTHER_PROGRAMS}\n\n")));
         assert!(!text.contains("Another"));
         assert!(message(true, &[]).contains(".\nAnother\\x1b[2J one.\nAdvice.\n"));
+    }
+
+    #[test]
+    fn start_message_names_non_preset_key_routes_and_keeps_github_warning() {
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let routes = [
+            (
+                "stripe".to_owned(),
+                AllowedServer {
+                    host: "api.stripe.com".into(),
+                    port: 443,
+                },
+            ),
+            (
+                "gh".to_owned(),
+                AllowedServer {
+                    host: "api.github.com".into(),
+                    port: 443,
+                },
+            ),
+        ];
+        let text = start(&Start {
+            run: &RunId::new("run").unwrap(),
+            yard: &YardId::new("yard-1").unwrap(),
+            is_first: false,
+            project: &project,
+            copy: None,
+            admitted: vec![],
+            preset: None,
+            other_program: None,
+            has_sign_in: true,
+            preset_key: None,
+            key_routes: &routes,
+            push_route: false,
+            allowed_servers: &[],
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+        });
+        assert!(
+            !text.contains("No server is on the list, so the yard reaches none."),
+            "{text}"
+        );
+        assert!(
+            text.contains("No server is open for direct connections."),
+            "{text}"
+        );
+        assert!(
+            text.contains("GitHub is on the list, so the agent can send data there.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Key \"stripe\" serves api.stripe.com through a key route; \
+                 direct connections to api.stripe.com stay closed.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Key \"gh\" serves api.github.com through a key route; \
+                 direct connections to api.github.com stay closed.\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn start_message_names_push_route_and_keeps_github_warning() {
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let text = start(&Start {
+            run: &RunId::new("run").unwrap(),
+            yard: &YardId::new("yard-1").unwrap(),
+            is_first: false,
+            project: &project,
+            copy: None,
+            admitted: vec![],
+            preset: None,
+            other_program: None,
+            has_sign_in: true,
+            preset_key: None,
+            key_routes: &[],
+            push_route: true,
+            allowed_servers: &[],
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+        });
+        assert!(
+            !text.contains("No server is on the list, so the yard reaches none."),
+            "{text}"
+        );
+        assert!(
+            text.contains("No server is open for direct connections."),
+            "{text}"
+        );
+        assert!(
+            text.contains("GitHub is on the list, so the agent can send data there.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Push route serves github.com for pushing and pull requests; \
+                 direct Git over SSH stays closed.\n"
+            ),
+            "{text}"
+        );
+
+        let non_conda_text = start(&Start {
+            run: &RunId::new("run").unwrap(),
+            yard: &YardId::new("yard-1").unwrap(),
+            is_first: false,
+            project: &project,
+            copy: None,
+            admitted: vec![],
+            preset: None,
+            other_program: None,
+            has_sign_in: true,
+            preset_key: None,
+            key_routes: &[],
+            push_route: false,
+            allowed_servers: &[
+                AllowedServer {
+                    host: "anaconda.org".into(),
+                    port: 443,
+                },
+                AllowedServer {
+                    host: "xconda.anaconda.org".into(),
+                    port: 443,
+                },
+            ],
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+        });
+        assert!(
+            !non_conda_text.contains(CONDA_CHANNEL_NOTE),
+            "{non_conda_text}"
+        );
+
+        let conda_text = start(&Start {
+            run: &RunId::new("run").unwrap(),
+            yard: &YardId::new("yard-1").unwrap(),
+            is_first: false,
+            project: &project,
+            copy: None,
+            admitted: vec![],
+            preset: None,
+            other_program: None,
+            has_sign_in: true,
+            preset_key: None,
+            key_routes: &[],
+            push_route: false,
+            allowed_servers: &[AllowedServer {
+                host: "conda.anaconda.org".into(),
+                port: 8443,
+            }],
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+        });
+        assert!(conda_text.contains(CONDA_CHANNEL_NOTE), "{conda_text}");
     }
 }

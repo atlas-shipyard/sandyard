@@ -67,6 +67,26 @@ pub(crate) fn pinned(fd: &impl AsRawFd) -> PathBuf {
 
 const BELOW: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;
 
+/// The most calls the strict openat2 call gets in all while the kernel answers `EAGAIN`.
+const SETTLE_ATTEMPTS: usize = 100;
+
+/// Calls the attempt again while the kernel answers `EAGAIN`, without sleeping. Any other
+/// result, good or bad, is returned at once; after the last attempt the error is returned too.
+fn until_settled(mut attempt: impl FnMut() -> io::Result<File>) -> io::Result<File> {
+    let mut result = attempt();
+    for _ in 1..SETTLE_ATTEMPTS {
+        let eagain = result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::EAGAIN));
+        if !eagain {
+            break;
+        }
+        result = attempt();
+    }
+    result
+}
+
 // Only the trusted prefix may cross mounts (including a separately mounted home).
 // O_PATH avoids opening a device or waiting for a writer on a FIFO.
 fn resolve(base: RawFd, path: &Path, flags: i32, restrictions: u64) -> io::Result<File> {
@@ -75,21 +95,28 @@ fn resolve(base: RawFd, path: &Path, flags: i32, restrictions: u64) -> io::Resul
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
     how.resolve = libc::RESOLVE_NO_SYMLINKS | restrictions;
-    // SAFETY: name is NUL terminated and how is live for the indicated size.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            base,
-            name.as_ptr(),
-            &how,
-            size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat2 returned a fresh descriptor which is owned only here.
-    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+    // `EAGAIN`: the kernel could not prove `..` stayed below the folder, something was renamed
+    // or mounted meanwhile; the same strict call is made again, and we refuse if it never settles.
+    // With RESOLVE_CACHED, EAGAIN means something else (the path is not in the cache), so
+    // calling again would be wrong.
+    debug_assert_eq!(restrictions & libc::RESOLVE_CACHED, 0);
+    until_settled(|| {
+        // SAFETY: name is NUL terminated and how is live for the indicated size.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                base,
+                name.as_ptr(),
+                &how,
+                size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat2 returned a fresh descriptor which is owned only here.
+        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+    })
 }
 
 pub(crate) fn optional_anchor(path: &Path) -> SandyardResult<Option<File>> {
@@ -108,6 +135,24 @@ pub(crate) fn anchor(path: &Path) -> SandyardResult<File> {
 
 pub(crate) fn child(dir: &File, path: &Path) -> io::Result<File> {
     resolve(dir.as_raw_fd(), path, 0, BELOW)
+}
+
+pub(crate) fn open_root_no_follow() -> io::Result<File> {
+    resolve(
+        libc::AT_FDCWD,
+        Path::new("/"),
+        libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        libc::RESOLVE_NO_MAGICLINKS,
+    )
+}
+
+pub(crate) fn open_in_root(root: &File, path: &Path) -> io::Result<File> {
+    resolve(
+        root.as_raw_fd(),
+        path,
+        libc::O_NOFOLLOW,
+        libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS,
+    )
 }
 
 /// Decides whether only the owner and root can write to a file or folder. In a folder it is
@@ -338,6 +383,101 @@ fn writable(f: &File, m: &Metadata) -> SandyardResult<()> {
     Ok(())
 }
 
+/// Where a file or folder really lies: its file system, and its path inside that one. Every mount
+/// shows the same position, so a bind mount of a part of a folder still lies in that folder, also
+/// when no folder above the mount has the device and inode of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// The number of the file system, `major:minor`, as the list of mounts has it.
+    disk: Vec<u8>,
+    inner: PathBuf,
+}
+
+impl Position {
+    /// Of an open handle.
+    pub(crate) fn of(f: &File) -> SandyardResult<Self> {
+        let number = f.as_raw_fd();
+        let info = fs::read(format!("/proc/self/fdinfo/{number}")).map_err(error)?;
+        let shown = fs::read_link(pinned(f)).map_err(error)?;
+        let mounts = fs::read("/proc/self/mountinfo").map_err(error)?;
+        position(&info, &shown, &mounts)
+            .ok_or_else(|| refuse(format!("the mount of {shown:?} cannot be found")))
+    }
+
+    /// Of a place that may not exist yet: then what exists of it says where it would be.
+    pub(crate) fn of_place(place: &Path) -> io::Result<Self> {
+        for above in place.ancestors() {
+            let open =
+                fs::canonicalize(above).and_then(|real| resolve(libc::AT_FDCWD, &real, 0, 0));
+            match open {
+                Ok(f) => {
+                    let mut at = Self::of(&f).map_err(|e| io::Error::other(e.message))?;
+                    let rest = place.strip_prefix(above).map_err(io::Error::other)?;
+                    at.inner.extend(rest);
+                    return Ok(at);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    /// Whether this is `other`, or lies in it.
+    pub(crate) fn is_in(&self, other: &Self) -> bool {
+        self.disk == other.disk && self.inner.starts_with(&other.inner)
+    }
+}
+
+/// `info` is what the kernel says of the handle, `shown` the path that it has, and `mounts` the
+/// list of all mounts.
+fn position(info: &[u8], shown: &Path, mounts: &[u8]) -> Option<Position> {
+    let lines = |bytes| <[u8]>::split(bytes, |&b| b == b'\n');
+    let mut info = lines(info);
+    let id = info.find_map(|line| line.strip_prefix(b"mnt_id:"))?;
+    let id = id.trim_ascii();
+    for line in lines(mounts) {
+        let mut words = line.split(|&b| b == b' ');
+        if words.next() != Some(id) {
+            continue;
+        }
+        let disk = words.nth(1)?.to_vec();
+        let (root, point) = (words.next()?, words.next()?);
+        let rest = shown.strip_prefix(unescape(point)).ok()?;
+        let mut inner = unescape(root);
+        inner.extend(rest);
+        return Some(Position { disk, inner });
+    }
+    None
+}
+
+/// The list of mounts writes a space, a tab, a line break and `\` as `\` and three digits.
+fn unescape(word: &[u8]) -> PathBuf {
+    let mut plain = Vec::with_capacity(word.len());
+    let mut rest = word;
+    while let Some((&first, after)) = rest.split_first() {
+        let number = after
+            .get(..3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match number {
+            Some(byte) if first == b'\\' => {
+                plain.push(byte);
+                rest = &after[3..];
+            }
+            _ => {
+                plain.push(first);
+                rest = after;
+            }
+        }
+    }
+    OsStr::from_bytes(&plain).into()
+}
+
 pub(crate) fn inode(f: &File) -> SandyardResult<(u64, u64)> {
     let m = f.metadata().map_err(error)?;
     Ok((m.dev(), m.ino()))
@@ -527,6 +667,38 @@ mod tests {
     }
 
     #[test]
+    fn a_bind_mount_does_not_change_the_position() {
+        let mounts = b"20 1 0:30 /@ / rw shared:1 - btrfs /dev/x rw\n\
+            21 20 0:30 /@home /home rw - btrfs /dev/x rw\n\
+            22 20 0:30 /@home/a/my\\040project/sub /mnt/x\\134y rw - btrfs /dev/x rw\n\
+            23 20 8:1 / /mnt/disk rw - ext4 /dev/y rw\n";
+        let at = |mount: u32, shown: &str| {
+            let info = format!("pos:\t0\nflags:\t012\nmnt_id:\t{mount}\n");
+            position(info.as_bytes(), Path::new(shown), mounts).unwrap()
+        };
+        let project = at(21, "/home/a/my project");
+        // A part of the project, mounted at a place far from it, still lies in it.
+        assert!(at(22, "/mnt/x\\y/deeper").is_in(&project));
+        assert_eq!(at(22, "/mnt/x\\y"), at(21, "/home/a/my project/sub"));
+        assert!(!project.is_in(&at(22, "/mnt/x\\y")) && at(22, "/mnt/x\\y").is_in(&project));
+        // The same path inside another file system is another place.
+        assert!(!at(23, "/mnt/disk/@home/a/my project").is_in(&project));
+        assert!(!at(21, "/home/a/my project-2").is_in(&project));
+        assert!(position(b"mnt_id:\t99\n", Path::new("/"), mounts).is_none());
+    }
+
+    #[test]
+    fn a_missing_place_lies_below_what_exists_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(d.path()).unwrap();
+        let here = Position::of_place(&base).unwrap();
+        let later = Position::of_place(&base.join("not/yet")).unwrap();
+        assert!(later.is_in(&here) && !here.is_in(&later));
+        fs::create_dir_all(base.join("not/yet")).unwrap();
+        assert_eq!(Position::of_place(&base.join("not/yet")).unwrap(), later);
+    }
+
+    #[test]
     fn private_rejects_another_owner_before_checking_mode() {
         let dir = File::open("/usr").unwrap();
         assert_eq!(private(&dir).unwrap_err().message, "unexpected owner");
@@ -630,5 +802,41 @@ mod tests {
         let e = error(io::Error::from_raw_os_error(libc::ENOSYS));
         assert_eq!(e.kind, RefusalKind::MissingProtection);
         assert!(e.message.contains("openat2"));
+    }
+
+    #[test]
+    fn the_same_call_is_made_again_while_the_kernel_says_eagain() {
+        // Two `EAGAIN`, then a file: the file comes back after exactly three calls.
+        let mut calls = 0;
+        let file = until_settled(|| {
+            calls += 1;
+            if calls <= 2 {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            File::open("/usr")
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(file.metadata().unwrap().is_dir());
+        // Always `EAGAIN`: the error comes back after exactly one hundred calls.
+        let mut calls = 0;
+        let error = until_settled(|| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 100);
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+        // Another error, also `EXDEV` for "leaves the folder": back after exactly one call.
+        for code in [libc::ENOENT, libc::EXDEV, libc::ELOOP] {
+            let mut calls = 0;
+            let error = until_settled(|| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
     }
 }

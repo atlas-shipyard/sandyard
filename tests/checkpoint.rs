@@ -940,9 +940,7 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
     assert_eq!(snapshot(&fake_ssh), ssh_before);
     assert_eq!(snapshot(&project), project_before);
 
-    // Clean the untracked files in the live copy (leaving all symlinks and `delete_canary` inside
-    // `checkpoints/000001` and `checkpoints/000002`!) so plain `sandyard delete` (without
-    // `--force`) succeeds and removes every checkpoint without following the symlinks inside them.
+    // Leave the saved checkpoints as the only remaining work.
     for untracked in [
         "for_second_cp.txt",
         "visible_env_link",
@@ -966,15 +964,36 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
             .is_symlink()
     );
 
-    let (dry_code, dry_out, dry_err) = end(owner.sandyard().args(["delete", "--dry-run"]));
-    assert_eq!(dry_code, Some(0), "{dry_out}{dry_err}");
-    assert!(
-        dry_out.contains("2 checkpoints"),
-        "dry-run must report checkpoints: {dry_out}"
+    for args in [&["delete", "--dry-run"][..], &["delete"]] {
+        let (code, out, err) = end(owner.sandyard().args(args));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        for expected in [
+            "refused: uncommitted-work",
+            "2 checkpoints",
+            "sandyard undo",
+            "replaces this worktree's copy",
+            "The checkpoint stays saved.",
+            "sandyard delete --force --yard yard-1",
+        ] {
+            assert!(err.contains(expected), "{out}{err}");
+        }
+        assert!(!copy_dir.join("for_second_cp.txt").exists());
+        assert!(!find_marker_no_follow(&checkpoints_dir, delete_canary).is_empty());
+    }
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        fs::read_to_string(copy_dir.join("for_second_cp.txt"))
+            .unwrap()
+            .trim(),
+        delete_canary
     );
-    assert!(!find_marker_no_follow(&checkpoints_dir, delete_canary).is_empty());
-
-    let (del_code, del_out, del_err) = end(owner.sandyard().arg("delete"));
+    let sibling = owner.paths().yards_dir.join("yard-2");
+    fs::create_dir(&sibling).unwrap();
+    let (del_code, del_out, del_err) = end(owner
+        .sandyard()
+        .args(["delete", "--force", "--yard", "yard-1"]));
+    assert!(sibling.is_dir());
     assert_eq!(del_code, Some(0), "{del_out}{del_err}");
     assert!(
         del_out.contains("2 checkpoints"),
@@ -1675,6 +1694,39 @@ fn starts_unprotected_test_git(line: &str) -> bool {
     .any(|needle| trimmed.contains(needle))
 }
 
+/// True when the line assigns one of the four Git program strings to a variable, for example
+/// `GIT = "git"` or `git_path = '/usr/bin/git'`, so a later call held in that variable escapes
+/// the argv scan below.
+fn assigns_git_to_python_variable(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'=' {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let rest = &line[i..];
+    [
+        r#""git""#,
+        r#"'git'"#,
+        r#""/usr/bin/git""#,
+        r#"'/usr/bin/git'"#,
+    ]
+    .iter()
+    .any(|literal| rest.starts_with(literal))
+}
+
 fn starts_unprotected_python_git(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
@@ -1701,8 +1753,40 @@ fn starts_unprotected_python_git(line: &str) -> bool {
         ]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix));
-    starts_git_argv
+    (starts_git_argv || assigns_git_to_python_variable(trimmed))
         && !(trimmed.contains("maintenance.auto=false") && trimmed.contains("gc.auto=0"))
+}
+
+/// True when a line of a shell script runs plain Git: `git` or `/usr/bin/git` appears
+/// anywhere on the line as a whole word (not part of `github`, `.git`, `foo-git` or
+/// `gitignore`, and never preceded by `.` or by a `-` that does not follow a `:`),
+/// followed by a space, a tab, a `"` or `'` quote, or the end of the line, and the line
+/// lacks both `maintenance.auto=false` and `gc.auto=0`. `#` comment lines are never runs.
+fn starts_unprotected_sh_git(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    if trimmed.contains("maintenance.auto=false") && trimmed.contains("gc.auto=0") {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    for (i, word) in bytes.windows(3).enumerate() {
+        if word == b"git" {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.'
+                    || (bytes[i - 1] == b'-' && !(i >= 2 && bytes[i - 2] == b':')));
+            let after = i + 3;
+            let after_ok =
+                after == bytes.len() || matches!(bytes[after], b' ' | b'\t' | b'"' | b'\'');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[test]
@@ -1727,6 +1811,9 @@ fn every_test_starts_git_through_the_shared_helper() {
         r#"subprocess.run(["git", "commit", "-m", "x"])"#,
         r#"subprocess.Popen(['/usr/bin/git', 'status'])"#,
         r#"["git", "-c", "maintenance.auto=false", "commit"]"#,
+        r#"GIT = "git""#,
+        r#"git_path = '/usr/bin/git'"#,
+        r#"git_bin="/usr/bin/git""#,
     ] {
         assert!(starts_unprotected_python_git(bad_py), "{bad_py}");
     }
@@ -1734,8 +1821,51 @@ fn every_test_starts_git_through_the_shared_helper() {
         r#"# subprocess.run(["git", "commit"])"#,
         r#"subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit"])"#,
         r#"["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *words]"#,
+        r#"# GIT = "git""#,
+        r#"# git_path = '/usr/bin/git'"#,
     ] {
         assert!(!starts_unprotected_python_git(good_py), "{good_py}");
+    }
+    for bad_sh in [
+        "git status",
+        "/usr/bin/git commit -m x",
+        "git -c maintenance.auto=false status",
+        "FOO=1 git gc",
+        "env /usr/bin/git status",
+        // The real archive.sh line with its `-c` flags taken away: Git hides inside `$( )`.
+        r#"time=${SOURCE_DATE_EPOCH:-$(git -C "$source" log -1 --format=%ct)}"#,
+        "cd x && git status",
+        "out=$(git rev-parse HEAD)",
+        "out=`git rev-parse HEAD`",
+        "(git fetch)",
+        "time=1 git log",
+        "env A=1 git status",
+        // A quote right after the word still ends the command.
+        r#"GIT="git""#,
+        r#""git" status"#,
+        r#""/usr/bin/git" status"#,
+        "${CMD:-git status}",
+        "GIT='git'",
+    ] {
+        assert!(starts_unprotected_sh_git(bad_sh), "{bad_sh}");
+    }
+    for good_sh in [
+        "# git status",
+        "git -c maintenance.auto=false -c gc.auto=0 status",
+        "echo started",
+        "FOO=bar ./build.sh",
+        "time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C . log -1)}",
+        // The real archive.sh line, which carries both flags, so the Git inside `$( )` is protected.
+        r#"time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" log -1 --format=%ct)}"#,
+        "echo \"see github.com\"",
+        "rm -rf .git/hooks",
+        // `.` or `-` right before the word is not a command boundary.
+        "rm -rf .git",
+        "[ -d .git ]",
+        "foo-git",
+        "foo-git status",
+    ] {
+        assert!(!starts_unprotected_sh_git(good_sh), "{good_sh}");
     }
 
     // Each intentional plain-Git call is located by exact path + neighboring line and consumed at
@@ -1757,8 +1887,9 @@ fn every_test_starts_git_through_the_shared_helper() {
         ),
     ];
 
-    let (mut folders, mut rs_files, mut py_files) = (
+    let (mut folders, mut rs_files, mut py_files, mut sh_files) = (
         vec![PathBuf::from("tests"), PathBuf::from("packaging")],
+        0usize,
         0usize,
         0usize,
     );
@@ -1814,6 +1945,17 @@ fn every_test_starts_git_through_the_shared_helper() {
                         );
                     }
                 }
+                Some("sh") => {
+                    sh_files += 1;
+                    for (number, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+                        assert!(
+                            !starts_unprotected_sh_git(line),
+                            "{}:{}: Shell Git calls must pass `-c maintenance.auto=false -c gc.auto=0`.\n{line}",
+                            path.display(),
+                            number + 1
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -1834,4 +1976,148 @@ fn every_test_starts_git_through_the_shared_helper() {
         py_files >= 15,
         "expected >= 15 Python files across tests/ and packaging/, found {py_files}"
     );
+    assert!(
+        sh_files >= 3,
+        "expected >= 3 shell files across tests/ and packaging/, found {sh_files}"
+    );
+}
+
+#[test]
+fn unreadable_checkpoint_store_blocks_delete() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "true");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    assert!(store.join("000001").is_dir());
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read_dir(&store).unwrap_err().raw_os_error(),
+        Some(libc::EACCES)
+    );
+    let result = end(owner.sandyard().arg("delete"));
+    if store.exists() {
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(result.0, Some(REFUSAL_EXIT_CODE), "{result:?}");
+    assert!(
+        result.2.contains("refused: work-unknown") && result.2.contains("checkpoints"),
+        "{result:?}"
+    );
+    assert!(result.2.contains(store.to_str().unwrap()), "{result:?}");
+    assert!(!result.2.contains("sandyard undo"), "{result:?}");
+    assert!(store.join("000001").is_dir());
+    owner.nothing_is_left();
+}
+
+#[test]
+fn unlanded_commit_takes_priority_over_checkpoint_on_delete() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "true");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    run_in_yard(
+        &owner,
+        "git checkout -qb after-save; echo later > file; git commit -qam 'work after checkpoint'",
+    );
+
+    for args in [&["delete", "--dry-run"][..], &["delete"]] {
+        let (code, out, err) = end(owner.sandyard().args(args));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        for expected in [
+            "refused: unlanded-commits",
+            "1 commit not landed",
+            "after-save",
+            "1 checkpoint",
+            "sandyard diff",
+            "sandyard land",
+        ] {
+            assert!(err.contains(expected), "missing {expected}: {out}{err}");
+        }
+        if args.contains(&"--dry-run") {
+            assert!(
+                err.find("1 checkpoint").unwrap() < err.find("Nothing was changed.").unwrap(),
+                "{err}"
+            );
+        }
+        assert!(
+            !format!("{out}{err}").contains("sandyard undo"),
+            "{out}{err}"
+        );
+    }
+    let copy = sole_copy_dir(&owner.paths(), "yard-1");
+    assert_eq!(fs::read_to_string(copy.join("file")).unwrap(), "later\n");
+    assert!(
+        owner
+            .paths()
+            .yards_dir
+            .join("yard-1/checkpoints/000001")
+            .is_dir()
+    );
+    owner.nothing_is_left();
+}
+
+#[test]
+fn missing_checkpoint_note_blocks_delete() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "true");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let saved = store.join("000001");
+    let before = snapshot(&saved);
+    fs::remove_file(store.join("000001.json")).unwrap();
+
+    let (code, out, err) = end(owner.sandyard().arg("delete"));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    for expected in [
+        "refused: work-unknown",
+        "Checkpoint metadata file is missing",
+        saved.to_str().unwrap(),
+        "sandyard delete --force --yard yard-1",
+    ] {
+        assert!(err.contains(expected), "missing {expected}: {out}{err}");
+    }
+    assert!(!err.contains("sandyard undo"), "{err}");
+    assert_eq!(snapshot(&saved), before);
+    owner.nothing_is_left();
+}
+
+#[test]
+fn delete_names_the_worktree_that_saved_the_newest_checkpoint() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let other = owner.base.join("other");
+    git(
+        &project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    run_in_yard(&owner, "true");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) =
+        end(owner
+            .sandyard()
+            .args(["delete", "--project", other.to_str().unwrap()]));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(err.contains("refused: uncommitted-work"), "{err}");
+    assert!(err.contains(project.to_str().unwrap()), "{err}");
+    assert!(err.contains("`sandyard undo --yard yard-1`"), "{err}");
+    let (code, out, err) = end(owner
+        .sandyard()
+        .current_dir(&project)
+        .args(["undo", "--yard", "yard-1"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    owner.nothing_is_left();
 }

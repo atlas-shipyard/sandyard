@@ -134,18 +134,9 @@ CAESAR_LONG = "def caesar(text, shift):\n    result = ''\n    for sign in text:\
 ) + "        else:\n            result = result + sign\n    return result\n"
 
 DURATION_LONG = '''def duration_text(seconds):
-    days = 0
-    while seconds >= 86400:
-        seconds = seconds - 86400
-        days = days + 1
-    hours = 0
-    while seconds >= 3600:
-        seconds = seconds - 3600
-        hours = hours + 1
-    minutes = 0
-    while seconds >= 60:
-        seconds = seconds - 60
-        minutes = minutes + 1
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
     result = ''
     if days > 0:
         if result != '':
@@ -243,7 +234,7 @@ def caesar(text, shift):
          'caesar("ABC", 1) returns small letters.', CAESAR_LONG),
 
     Unit("duration", """\
-`duration_text(seconds)` writes a whole number of seconds with days, hours, minutes and seconds, and
+`duration_text(seconds)` writes a whole number of seconds (a non-negative `int`) with days, hours, minutes and seconds, and
 leaves out every part that is zero: 3661 is "1 h 1 min 1 s", 86460 is "1 d 1 min", and 0 is
 "0 s".""", '''\
 def duration_text(seconds):
@@ -319,14 +310,14 @@ import re
 
 
 def parse_size(text):
-    found = re.fullmatch(r"(\\d+)(?:\\.(\\d+))? ?(?:([kmg])(i?))?(b?)", text, re.I | re.A)
+    found = re.fullmatch(r"(\\d+)(?:\\.(\\d+))?(?: ?(?:([kmg])(i?))?(b))?", text, re.I | re.A)
     if not found or (found[3] and not found[5]):
         return None
     factor = (1024 if found[4] else 1000) ** (" kmg".index(found[3].lower()) if found[3] else 0)
     digits = found[2] or ""
     return int(found[1] + digits) * factor // 10 ** len(digits)
 ''', [["10"], ["10 B"], ["7b"], ["1.5 KiB"], ["1 KB"], ["2MB"], ["1.5 gb"], ["0.3 kib"], [""], ["ten"], ["-5"], ["1 XB"],
-      ["1."], ["1 K"]], some(size, 20),
+      ["1."], ["1 K"], ["10 "]], some(size, 20),
          (("1024 if found[4] else 1000", "1024"), ("re.I | re.A", "re.A"),
           (" // 10 ** len(digits)", "")),
          'parse_size("1 KB") returns 1024 and not 1000.'),

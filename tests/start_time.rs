@@ -318,6 +318,21 @@ fn prepare_small_project(owner: &Owner) {
 // Measurement test
 // ---------------------------------------------------------------------------
 
+/// A short release-build run for profiling. Never judge percentiles on this sample.
+#[test]
+#[ignore = "three prepared starts for profiling"]
+fn profile_starts() {
+    let owner = Owner::new().expect("yard environment unavailable");
+    prepare_small_project(&owner);
+    run_yard_once(&owner, &[]);
+    for _ in 0..3 {
+        let before = realtime_ns();
+        let (start, _) = run_yard_once(&owner, &["--yard", "yard-1"]);
+        println!("Prepared start {before} to {} ns", before + start);
+    }
+    owner.nothing_is_left();
+}
+
 /// Measures the time Sandyard adds to a start (and to the whole run including the short report)
 /// across `SANDYARD_START_PAIRS` (default 100) alternating pairs on an ordinary small project,
 /// excluding the initial copy.
@@ -359,8 +374,13 @@ fn measure_start_time() {
     let mut whole_pairs = Vec::with_capacity(pair_count);
 
     for pair in 1..=pair_count {
+        let before = realtime_ns();
         let (direct_start_ns, direct_whole_ns) = run_direct_once();
         let (yard_start_ns, yard_whole_ns) = run_yard_once(&owner, &["--yard", "yard-1"]);
+        // Keep the time window alongside each result for comparison with host activity.
+        let after = realtime_ns();
+        let added = yard_start_ns - direct_start_ns;
+        println!("pair {pair} from {before} to {after} added {added} ns");
         rows.push(Row {
             pair,
             direct_start_ns,

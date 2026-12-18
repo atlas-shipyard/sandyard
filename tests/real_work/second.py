@@ -96,7 +96,7 @@ for power, letter in enumerate("KMG", 1):
 def parse_size(text):
     number = text.rstrip("bBiIkKmMgG")
     unit = text[len(number):].upper()
-    if number.endswith(" "):
+    if unit and number.endswith(" "):
         number = number[:-1]
     whole, point, part = number.partition(".")
     if unit not in UNITS or not whole.isdigit() or (point and not part.isdigit()):

@@ -31,8 +31,8 @@ use crate::folders::{
 use crate::rules::validate_server_target;
 use crate::secrets::{
     MAX_SECRET_BYTES, SecretBytes, SecretScope, StorageMode, list_scoped,
-    make_process_non_dumpable, read_scoped, remove_scoped, secret_exists_scoped, store_scoped,
-    validate_secret_name,
+    make_process_non_dumpable, read_scoped, remove_leftover, remove_scoped, secret_exists_scoped,
+    store_scoped, validate_secret_name,
 };
 use crate::types::{
     KeyBinding, Refusal, RefusalKind, SandyardPaths, SandyardResult, escape_control_chars,
@@ -111,6 +111,7 @@ pub const REFUSED_SIGN_IN_HOSTS: &[(&str, &str)] = &[
     ("chatgpt.com", "Codex subscription service"),
     ("auth.x.ai", "Grok subscription sign-in"),
     ("accounts.x.ai", "Grok subscription sign-in"),
+    ("cli-chat-proxy.grok.com", "Grok subscription service"),
 ];
 
 /// Stores a key read from standard input, never from an option, bound to `binding`.
@@ -619,13 +620,18 @@ fn run_key_rm_inner(
     let _ = list_scoped(paths, SecretScope::ApiKey)?;
     let has_secret = secret_exists_scoped(paths, SecretScope::ApiKey, name)?;
 
+    // The secret goes first, and with it what a stopped `key add` left half written, also when
+    // that is all there is.
+    remove_scoped(paths, SecretScope::ApiKey, name)?;
+    if let (dir_path, Some(dir)) = &keys_dir {
+        remove_leftover(dir, dir_path, &format!(".{name}.json.tmp"))?;
+        remove_leftover(dir, dir_path, &format!(".{name}.pending.tmp"))?;
+    }
+
     if binding_file_name.is_none() && !has_pending && !has_secret {
         return Err(missing_key_refusal(name));
     }
 
-    if has_secret {
-        let _ = remove_scoped(paths, SecretScope::ApiKey, name)?;
-    }
     if let ((dir_path, Some(dir)), Some(file_name)) = (&keys_dir, binding_file_name) {
         let file_path = dir_path.join(&file_name);
         fs::remove_file(pinned(dir).join(&file_name))
@@ -1440,6 +1446,7 @@ fn write_pending_marker(dir: &File, dir_path: &Path, name: &str) -> SandyardResu
             .map_err(at(&marker_path))?;
     }
     let temp_name = format!(".{name}.pending.tmp");
+    remove_leftover(dir, dir_path, &temp_name)?;
     let temp_pinned = pinned(dir).join(&temp_name);
     let dest_pinned = pinned(dir).join(&marker);
     let write_marker = || -> io::Result<()> {
@@ -1565,22 +1572,7 @@ fn write_binding_atomic(
     }
 
     let temp_name = format!(".{file_name}.tmp");
-    let temp_check_path = dir_path.join(&temp_name);
-    if let Some(stale) = optional(dir, &temp_name).map_err(at(&temp_check_path))? {
-        let m = stale
-            .metadata()
-            .map_err(error)
-            .map_err(at(&temp_check_path))?;
-        owned(&m).map_err(at(&temp_check_path))?;
-        if m.is_dir() {
-            return Err(at(&temp_check_path)(refuse(
-                "unexpected directory at staging path",
-            )));
-        }
-        fs::remove_file(pinned(dir).join(&temp_name))
-            .map_err(error)
-            .map_err(at(&temp_check_path))?;
-    }
+    remove_leftover(dir, dir_path, &temp_name)?;
 
     let bytes = serde_json::to_vec_pretty(binding)
         .map_err(|e| Refusal::new(RefusalKind::InternalError, e.to_string()))?;
@@ -2022,5 +2014,36 @@ mod tests {
                 .contains("Removed key `model`")
         );
         assert!(list_key_bindings(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stopped_key_add_leaves_nothing_behind() {
+        let (_tmp, paths) = test_paths();
+        let (dir_path, dir) = ensure_keys_dir(&paths).unwrap();
+
+        // Stopped while the marker was written: the next try is not held up by it.
+        let half_marker = dir_path.join(".model.pending.tmp");
+        fs::write(&half_marker, "mo").unwrap();
+        write_pending_marker(&dir, &dir_path, "model").unwrap();
+        assert!(!half_marker.exists());
+        assert!(dir_path.join(pending_marker_name("model")).exists());
+
+        // Stopped while the key itself was written: the marker is there, the key is not.
+        let nowhere = Path::new("/nonexistent/systemd-creds");
+        store_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "other", b"made-up", nowhere)
+            .unwrap();
+        let secrets = crate::secrets::secrets_dir_path(&paths).unwrap();
+        let half_key = secrets.join(".api-key.model.tmp");
+        fs::write(&half_key, "half of a made-up key").unwrap();
+        run_key_rm_with(&paths, "model", &mut Vec::new()).unwrap();
+        assert!(!half_key.exists());
+        assert!(!dir_path.join(pending_marker_name("model")).exists());
+
+        // Nothing but the half key: there is no key to remove, and the half goes all the same.
+        fs::write(&half_key, "half of a made-up key").unwrap();
+        let err = run_key_rm_with(&paths, "model", &mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind, missing_key_refusal("model").kind);
+        assert!(!half_key.exists());
+        assert!(secrets.join("api-key.other").exists());
     }
 }

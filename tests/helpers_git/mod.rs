@@ -4,6 +4,8 @@
 //! behaves well, so a test can say exactly which trap ran. See `README.md` in this folder.
 #![allow(dead_code)]
 
+#[path = "../helpers/install.rs"]
+pub mod install;
 #[path = "../helpers/git.rs"]
 pub mod test_git;
 

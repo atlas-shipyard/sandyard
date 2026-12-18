@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a verified Sandyard 0.1 release archive and write the release page.
+"""Build a verified Sandyard 0.2 release archive and write the release page.
 
 Never tags, never pushes, and never publishes a GitHub release.
 
@@ -32,12 +32,13 @@ ARCHIVE_NAME = "sandyard-x86_64-linux.tar.gz"
 CHECKSUM_NAME = f"{ARCHIVE_NAME}.sha256"
 INSTALL_SCRIPT_NAME = "install.sh"
 INSTALL_CHECKSUM_NAME = f"{INSTALL_SCRIPT_NAME}.sha256"
-PAGE_NAME = "release-v0.1.md"
+PAGE_NAME = "release-v0.2.md"
 EXPECTED_ARCHIVE_MEMBERS = (
     "LICENSE",
     "README.md",
     "THIRD-PARTY-LICENSES.txt",
     "nono-needed",
+    "pixi-needed",
     "sandyard",
     "sandyard-wall",
 )
@@ -64,22 +65,22 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
     (
         "Other programs of your own account",
         "limits.md#2-other-programs-of-your-own-account",
-        "Other programs running outside a yard under your user account can reach into it.",
+        "Other programs running outside a yard under your user account can reach into it, its gateway, its secret store, and its published loopback ports.",
     ),
     (
         "The agent's sign-in lives inside the yard",
         "limits.md#3-the-agents-sign-in-lives-inside-the-yard",
-        "You sign in inside each yard, so the agent in that yard can read its own sign-in.",
+        "Subscription sign-ins stay inside each yard, where the agent can read them; service-bound API keys and the GitHub App key stay outside every yard.",
     ),
     (
         "Data can leave through an allowed server",
         "limits.md#4-data-can-leave-through-an-allowed-server",
-        "Connections to allowed servers are not decrypted or inspected beyond the opening check.",
+        "The server list does not mean only these sites; allowed CONNECT connections are not decrypted or inspected beyond the opening check.",
     ),
     (
         "A key or login can do all that it allows",
         "limits.md#5-a-key-or-login-can-do-all-that-it-allows",
-        "Any credential granted to an agent keeps all of its permissions on the remote service.",
+        "Any key route or credential granted to a yard can still be misused within everything its binding or account permits.",
     ),
     (
         "Organization rules for Claude Code still apply",
@@ -97,14 +98,44 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
         "64-bit x86_64 Linux only; the network filter inspects only the start of a connection.",
     ),
     (
-        "Accounts tried in version 0.1",
-        "limits.md#9-accounts-tried-in-version-01",
-        "Tried with Claude and ChatGPT subscriptions, not Anthropic Console or API-key sign-ins.",
+        "Accounts and services tested",
+        "limits.md#9-accounts-and-services-tested",
+        "0.1 was tried with Claude and ChatGPT subscriptions; Grok Build and OMP have not been tried with a real account, and 0.2 API-key routes and GitHub pushing were tested only against local stand-ins.",
     ),
     (
         "Starting Sandyard inside another sandbox",
         "limits.md#10-starting-sandyard-inside-another-sandbox",
         "Must start from an ordinary host terminal, not inside another sandbox or container.",
+    ),
+    (
+        "Pushing to GitHub and repository rules",
+        "limits.md#11-pushing-to-github-and-repository-rules",
+        "Tested only with a local stand-in so far; protected branches stay put only when GitHub's active ruleset restricts updates without App bypass.",
+    ),
+    (
+        "Published ports on loopback",
+        "limits.md#12-published-ports-on-loopback",
+        "Any program on this computer (including other users' programs on a shared host) can connect to a published loopback port.",
+    ),
+    (
+        "Read-only folders and `-e` variables",
+        "limits.md#13-read-only-folders-and--e-variables",
+        "The agent reads everything in a `--read-only` folder; `-e` values appear on bubblewrap's command line and are never for secrets.",
+    ),
+    (
+        "Looking in, detaching, and terminal output",
+        "limits.md#14-looking-in-detaching-and-terminal-output",
+        "`exec` and `shell` share the agent's user and trust level; output is filtered even when redirected, and attach replays at most 256 KiB.",
+    ),
+    (
+        "What `pixi` does not solve",
+        "limits.md#15-what-pixi-does-not-solve",
+        "`pixi` does not provide root or system packages, and does not enable system services or named sockets, Docker, or packages absent from conda-forge.",
+    ),
+    (
+        "Checkpoints and live server rules",
+        "limits.md#16-checkpoints-and-live-server-rules",
+        "Checkpoints cover only the project copy of a stopped yard; `sandyard deny` does not close key or push routes, and preset default servers return at the next start.",
     ),
     (
         "Other practical limits",
@@ -160,6 +191,8 @@ class BuiltArchive:
     sandyard_wall_sha256: str
     nono_version: str
     nono_sha256: str
+    pixi_version: str
+    pixi_sha256: str
 
 
 @dataclass(frozen=True)
@@ -324,6 +357,9 @@ def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) ->
     nono_line = members["nono-needed"].decode("utf-8", errors="replace").strip().split()
     if len(nono_line) != 2 or not HEX64_RE.fullmatch(nono_line[1]):
         raise ReleaseError(f"Invalid nono-needed inside archive: {members['nono-needed']!r}")
+    pixi_line = members["pixi-needed"].decode("utf-8", errors="replace").strip().split()
+    if len(pixi_line) != 2 or not HEX64_RE.fullmatch(pixi_line[1]):
+        raise ReleaseError(f"Invalid pixi-needed inside archive: {members['pixi-needed']!r}")
     return BuiltArchive(
         commit=commit,
         archive_bytes=archive_bytes,
@@ -333,6 +369,8 @@ def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) ->
         sandyard_wall_sha256=sha256_bytes(members["sandyard-wall"]),
         nono_version=nono_line[0],
         nono_sha256=nono_line[1],
+        pixi_version=pixi_line[0],
+        pixi_sha256=pixi_line[1],
     )
 
 
@@ -661,30 +699,30 @@ def render_page(
 
     lines: list[str] = []
     if rehearsal:
-        lines.append("# Sandyard 0.1 (rehearsal)")
+        lines.append("# Sandyard 0.2 (rehearsal)")
         lines.append("")
         lines.append(
             "> **Rehearsal only.** This page was produced in rehearsal mode and is not a published release."
         )
     else:
-        lines.append("# Sandyard 0.1")
+        lines.append("# Sandyard 0.2")
 
     lines.extend(
         [
             "",
-            "Sandyard 0.1 is a Linux launcher that runs an autonomous coding agent inside an isolated "
+            "Sandyard 0.2 is a Linux launcher that runs an autonomous coding agent inside an isolated "
             "workspace (a yard) with its own copy of your Git project. "
             "The agent cannot see your home folder or other projects, can reach only the HTTPS servers "
             "on a list you control, and runs under memory, process, CPU, disk-reserve, and time limits "
             "without a virtual machine or a second user account. "
-            "Built-in presets cover Claude Code and Codex, and you review and land the agent's commits "
+            "Built-in presets cover Claude Code, Codex, Grok Build, and OMP, and you review and land the agent's commits "
             "onto your branch yourself with `sandyard diff` and `sandyard land`.",
             "",
             "## Systems",
             "",
             "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, and Ubuntu 24.04 "
-            "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, and pinned `nono` "
-            f"{built.nono_version}).",
+            "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` "
+            f"{built.nono_version}, and pinned `pixi` {built.pixi_version}).",
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{built.commit[:12]}`.",
             f"- **Automated checks run on:** {auto.system} (kernel `{auto.kernel}`) at `{auto.time}`.",
@@ -753,6 +791,9 @@ def render_page(
             "",
             f"Required `nono` binary (`v{built.nono_version}`, downloaded and verified by `install.sh`): "
             f"`{built.nono_sha256}`.",
+            "",
+            f"Required `pixi` binary (`v{built.pixi_version}`, downloaded and verified by `install.sh`): "
+            f"`{built.pixi_sha256}`.",
             "",
             "## Known limits",
             "",
@@ -919,7 +960,7 @@ def run_release(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="packaging/release.py",
-        description="Build the Sandyard 0.1 release archive twice, verify all results, and write target/release/.",
+        description="Build the Sandyard 0.2 release archive twice, verify all results, and write target/release/.",
         epilog=(
             "Exit codes: 0 = everything is shown; 3 = written with one or more 'not tested' person rows; "
             "1 = refused or validation failed (nothing written)."

@@ -1415,6 +1415,8 @@ finally:
                 spec.supervisor_spec_path = paths.run_spec_path(id);
                 spec.socket_path = paths.run_socket_path(id);
                 let start = SupervisorStartSpec {
+                    read_only: Vec::new(),
+                    env: Vec::new(),
                     run_id: id.clone(),
                     paths: paths.clone(),
                     project: project.clone(),

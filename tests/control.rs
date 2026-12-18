@@ -10,8 +10,8 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -56,6 +56,30 @@ impl Drop for ContGuard {
                 libc::kill(self.pid, libc::SIGCONT);
             }
         }
+    }
+}
+
+/// Ends a held run on every way out of the test, also after a failed check.
+struct HeldRun<'a> {
+    lab: &'a Lab,
+    homes: [PathBuf; 2],
+    child: Option<Child>,
+}
+
+impl Drop for HeldRun<'_> {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        // No unwrap here: a panic in a drop during a panic would end the whole test program.
+        // [`Lab::release`] unwraps, so the file is written here directly.
+        let _ = fs::write(self.lab.base.join("release"), "");
+        for home in &self.homes {
+            if home.exists() {
+                let _ = fs::write(home.join("go"), "go\n");
+            }
+        }
+        let _ = child.wait_with_output();
     }
 }
 
@@ -328,6 +352,9 @@ echo \"$shop_rc\" > /home/yard/shop.cut
 new_shop_rc=0
 curl -skS --max-time 5 https://shop.example/page > /home/yard/new_shop.out 2> /home/yard/new_shop.err || new_shop_rc=$?
 echo \"shop=$new_shop_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/finish ]; do
+    sleep 0.02
+done
 ";
 
     let run_1 = owner
@@ -377,6 +404,7 @@ echo \"shop=$new_shop_rc\" > /home/yard/after.status
         "F50 requires open connections to break within 2s, took {cut_elapsed:?}"
     );
 
+    fs::write(owner.home("yard-2").join("finish"), "go\n").unwrap();
     let (code_2, _, err_2) = words(wait(run_2));
     assert_eq!(code_2, Some(0), "{err_2}");
     let (code_1, _, err_1) = words(wait(run_1));
@@ -599,7 +627,8 @@ while_shop_rc=0
 curl -skS --max-time 5 https://shop.example/page > /home/yard/while_shop.out 2> /home/yard/while_shop.err || while_shop_rc=$?
 while_keep_rc=0
 curl -skS --max-time 5 https://chatgpt.com/page > /home/yard/while_keep.out 2> /home/yard/while_keep.err || while_keep_rc=$?
-echo \"shop=$while_shop_rc keep=$while_keep_rc\" > /home/yard/while_stopped.status
+echo \"shop=$while_shop_rc keep=$while_keep_rc\" > /home/yard/while_stopped.status.new
+mv /home/yard/while_stopped.status.new /home/yard/while_stopped.status
 while [ ! -f /home/yard/resumed ]; do
     sleep 0.02
 done
@@ -650,6 +679,9 @@ echo \"$shop_rc\" > /home/yard/shop.cut
 new_shop_rc=0
 curl -skS --max-time 5 https://shop.example/page > /home/yard/new_shop.out 2> /home/yard/new_shop.err || new_shop_rc=$?
 echo \"shop=$new_shop_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/finish ]; do
+    sleep 0.02
+done
 ";
 
     let run_1 = owner
@@ -834,6 +866,7 @@ echo \"shop=$new_shop_rc\" > /home/yard/after.status
     );
     fs::write(owner.home("yard-1").join("resumed"), "go\n").unwrap();
     fs::write(owner.home("yard-2").join("resumed"), "go\n").unwrap();
+    fs::write(owner.home("yard-4").join("finish"), "go\n").unwrap();
 
     for (name, child) in [
         ("yard-4", run_4),
@@ -965,6 +998,9 @@ echo \"$shop_rc\" > /home/yard/shop.cut
 new_rc=0
 curl -skS --max-time 5 https://shop.example/page > /home/yard/new_shop.out 2> /home/yard/new_shop.err || new_rc=$?
 echo \"shop=$new_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/finish ]; do
+    sleep 0.02
+done
 ";
     let run_1 = owner
         .run(&["--yard", "yard-1", "--", "/bin/sh", "-c", stream_script])
@@ -992,6 +1028,7 @@ echo \"shop=$new_rc\" > /home/yard/after.status
     });
     assert!(deny_began.elapsed() < Duration::from_secs(2));
 
+    fs::write(owner.home("yard-1").join("finish"), "go\n").unwrap();
     let (r1_code, _, r1_err) = words(wait(run_1));
     assert_eq!(r1_code, Some(0), "{r1_err}");
     assert!(
@@ -1597,6 +1634,191 @@ curl -skS --max-time 5 https://chatgpt.com/page
 
     until(
         "all held-step run files cleaned up",
+        Duration::from_secs(30),
+        || lab.run_files().is_empty(),
+    );
+}
+
+#[test]
+fn deny_cuts_an_open_download_while_the_start_is_still_held() {
+    if !outside() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+
+    let script = "\
+curl -skN https://shop.example/slow > /home/yard/held.stream 2> /home/yard/held.err &
+pid=$!
+while [ ! -s /home/yard/held.stream ]; do sleep 0.02; done
+touch /home/yard/streaming
+rc=0
+wait \"$pid\" || rc=$?
+echo \"$rc\" > /home/yard/held.cut
+while [ ! -f /home/yard/go ]; do sleep 0.02; done
+curl -skS --max-time 5 https://chatgpt.com/page
+";
+
+    for host in ["shop.example", "chatgpt.com"] {
+        let (code, _, err) = end(lab.sandyard().args(["allow", "--global", host]));
+        assert_eq!(code, Some(0), "{err}");
+    }
+
+    for (idx, step) in [Step::Started, Step::Kept].into_iter().enumerate() {
+        let yard_name = format!("held-cut-{idx}");
+        let stage_dir = lab.paths().yards_dir.join(format!(".tmp-{yard_name}"));
+        let final_dir = lab.paths().yards_dir.join(&yard_name);
+        // While the start is held, the yard may still lie in its stage folder.
+        let held_home = || {
+            if stage_dir.join("home").exists() {
+                stage_dir.join("home")
+            } else {
+                final_dir.join("home")
+            }
+        };
+
+        lab.fail(&format!("hold {step:?}"));
+        let child = lab
+            .sandyard()
+            .args([
+                "run",
+                "--memory",
+                "512M",
+                "--max-processes",
+                "128",
+                "--cpus",
+                "1.5",
+                "--time-limit",
+                "120s",
+                "--yard",
+                &yard_name,
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut held = HeldRun {
+            lab: &lab,
+            homes: [stage_dir.join("home"), final_dir.join("home")],
+            child: Some(child),
+        };
+
+        let mut run_name = String::new();
+        until(
+            "starting yard binds RUN.ctl and writes run name to lock",
+            Duration::from_secs(30),
+            || {
+                let lock_path = if stage_dir.join(".lock").exists() {
+                    stage_dir.join(".lock")
+                } else {
+                    final_dir.join(".lock")
+                };
+                run_name = fs::read_to_string(lock_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                !run_name.is_empty()
+                    && lab
+                        .paths()
+                        .runtime_dir
+                        .join(format!("{run_name}.ctl"))
+                        .exists()
+            },
+        );
+
+        until(
+            "the yard opens its download",
+            Duration::from_secs(30),
+            || held_home().join("streaming").exists(),
+        );
+        assert!(
+            !held_home().join("held.cut").exists(),
+            "{step:?}: the download ended before the deny"
+        );
+
+        let (deny_code, _deny_out, deny_err) =
+            end(lab
+                .sandyard()
+                .args(["deny", "--yard", &yard_name, "shop.example"]));
+        // While the start is held the supervisor cannot answer, so the deny must end with code 1.
+        // A 0 would be wrong here: the hold would be over, and the run would prove nothing about
+        // a deny against a held start.
+        assert_eq!(
+            deny_code,
+            Some(1),
+            "{step:?}: a held start cannot answer the deny: {deny_err}"
+        );
+        assert!(
+            deny_err.contains("yard-not-confirmed") && deny_err.contains(&yard_name),
+            "{step:?}: unexpected deny stderr: {deny_err}"
+        );
+
+        // The order here is the point of the test: the hold may end only after the cut is seen,
+        // or the supervisor would apply the deny itself and the test would not prove that the
+        // filter's own look at the denied list cuts an open download. Store the result first,
+        // and release, write `go` and end the run before any assert, so a download that is not
+        // cut still lets the test end.
+        let cut_began = Instant::now();
+        let mut cut = false;
+        while cut_began.elapsed() < Duration::from_secs(2) {
+            if held_home().join("held.cut").exists() {
+                cut = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ran_out = lab.hold_ran_out();
+        lab.release();
+        fs::write(held_home().join("go"), "go\n").unwrap();
+        let (run_code, run_out, run_err) = words(wait(held.child.take().unwrap()));
+
+        assert!(
+            !ran_out,
+            "{step:?}: the hold ended by itself, so this run proves nothing"
+        );
+        // curl's exit code says nothing here, because an HTTP/1.0 answer without a length ends
+        // with the connection.
+        assert!(
+            cut,
+            "{step:?}: the open download was not cut within 2s of the deny"
+        );
+        let stream = fs::read_to_string(final_dir.join("home/held.stream")).unwrap();
+        assert!(stream.contains("part\n"), "{step:?}: {stream:?}");
+        assert!(
+            !stream.contains("all\n"),
+            "{step:?}: the open transfer completed instead of being cut"
+        );
+        assert_eq!(
+            run_code,
+            Some(0),
+            "{step:?}: a yard held at this step must end cleanly: out={run_out} err={run_err}"
+        );
+        assert_eq!(run_out, "the page of shop.example\n", "{step:?}");
+
+        let log = read_run_log(&lab.paths().logs_dir.join(format!("{run_name}.jsonl"))).unwrap();
+        assert!(log.problems.is_empty(), "{step:?}: {:?}", log.problems);
+        // The filter counted the one cut connection.
+        assert!(
+            log.events.iter().any(|e| matches!(
+                e,
+                LogEvent::ServerDenied {
+                    host,
+                    port: 443,
+                    cut: 1,
+                    ..
+                } if host == "shop.example"
+            )),
+            "yard held at {step:?} must log ServerDenied: {:?}",
+            log.events
+        );
+    }
+
+    until(
+        "all held-cut run files cleaned up",
         Duration::from_secs(30),
         || lab.run_files().is_empty(),
     );
@@ -2380,4 +2602,658 @@ print(json.dumps(out))
     assert_eq!(next_out, "the page of shop.example\n");
 
     owner.nothing_is_left();
+}
+
+#[test]
+fn deny_bounds_parallel_lookups_across_many_stale_yards() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    for host in ["shop.example", "chatgpt.com"] {
+        let (code, _, err) = end(owner.sandyard().args(["allow", "--global", host]));
+        assert_eq!(code, Some(0), "{err}");
+    }
+
+    // Plant 200 stale yards belonging to the same project, each with a `.lock` file naming a gone
+    // run (as left behind after a crash or reboot), so every yard triggers a `systemctl` lookup in
+    // `running_in_batch`.
+    let project_id = identify_project(&owner.base.join("project")).unwrap();
+    let paths = owner.paths();
+    for i in 0..200u32 {
+        let yard_id = YardId::new(format!("stale-{i:03}")).unwrap();
+        let (stage, lock) = acquire_yard(&paths, &project_id, None, Some(&yard_id)).unwrap();
+        let layout = finalize_staging_yard(&stage).unwrap();
+        drop(lock);
+        fs::write(
+            layout.yard_dir.join(".lock"),
+            format!("20261216T000000-000-{i:08x}"),
+        )
+        .unwrap();
+    }
+
+    // Start one live streaming yard alphabetically after all 200 stale yards.
+    let live_script = "\
+set -u
+curl -skN https://shop.example/slow > /home/yard/shop.stream 2> /home/yard/shop.err &
+shop_pid=$!
+while [ ! -s /home/yard/shop.stream ]; do
+    sleep 0.02
+done
+touch /home/yard/ready
+shop_rc=0
+wait \"$shop_pid\" || shop_rc=$?
+echo \"$shop_rc\" > /home/yard/shop.cut
+new_rc=0
+curl -skS --max-time 5 https://shop.example/page > /home/yard/new_shop.out 2> /home/yard/new_shop.err || new_rc=$?
+echo \"shop=$new_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/finish ]; do
+    sleep 0.02
+done
+";
+    let live_run = owner
+        .run(&["--yard", "z-live", "--", "/bin/sh", "-c", live_script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("z-live is streaming", Duration::from_secs(30), || {
+        owner.home("z-live").join("ready").exists()
+    });
+
+    // Run `sandyard deny shop.example` under a 512-FD soft limit: unbounded per-yard threads
+    // exhaust open file descriptors (`os error 24`) and fail with `yard-not-confirmed`, whereas a
+    // bounded worker pool completes cleanly and cuts `z-live`.
+    let base_cmd = owner.sandyard();
+    let mut deny_cmd = Command::new("/bin/sh");
+    deny_cmd.env_clear();
+    for (k, v) in base_cmd.get_envs() {
+        if let Some(v) = v {
+            deny_cmd.env(k, v);
+        }
+    }
+    deny_cmd
+        .current_dir(base_cmd.get_current_dir().unwrap())
+        .args(["-c", "ulimit -n 512 && exec \"$@\"", "_"])
+        .arg(base_cmd.get_program())
+        .args(["deny", "shop.example"]);
+
+    let deny_began = Instant::now();
+    let (deny_code, deny_out, deny_err) = end(&mut deny_cmd);
+    assert_eq!(
+        deny_code,
+        Some(0),
+        "bounded lookup must not hit EMFILE across 200 stale yards: out={deny_out} err={deny_err}"
+    );
+    assert!(
+        !deny_err.contains("Too many open files") && !deny_err.contains("yard-not-confirmed"),
+        "{deny_err}"
+    );
+    assert_eq!(
+        deny_out,
+        "Denied: shop.example:443 (1 open connection ended).\n"
+    );
+    until("z-live open download cut", Duration::from_secs(5), || {
+        owner.home("z-live").join("shop.cut").exists()
+    });
+    assert!(
+        deny_began.elapsed() < Duration::from_secs(10),
+        "deny across 200 stale yards took {:?}",
+        deny_began.elapsed()
+    );
+
+    fs::write(owner.home("z-live").join("finish"), "go\n").unwrap();
+    let (live_code, _, live_err) = words(wait(live_run));
+    assert_eq!(live_code, Some(0), "{live_err}");
+    assert!(
+        !fs::read_to_string(owner.home("z-live").join("after.status"))
+            .unwrap()
+            .contains("shop=0")
+    );
+    let runs = owner.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{}.jsonl", runs[0]))).unwrap();
+    assert!(log.problems.is_empty(), "{:?}", log.problems);
+    assert!(
+        log.events.iter().any(|e| matches!(
+            e,
+            LogEvent::ServerDenied {
+                host,
+                port: 443,
+                cut: 1,
+                ..
+            } if host == "shop.example"
+        )),
+        "expected ServerDenied(cut=1) in z-live log: {:?}",
+        log.events
+    );
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn deny_during_pending_filter_events_does_not_hang_supervisor() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    let (code, _, err) = end(owner.sandyard().args(["allow", "--global", "shop.example"]));
+    assert_eq!(code, Some(0), "{err}");
+
+    // Stream `shop.example/slow`, probe `shop.example/page` once cut (so `events.pipe` has data
+    // waiting while the supervisor is stopped), then exit without making any further connections.
+    let script = "\
+set -u
+curl -skN https://shop.example/slow > /home/yard/shop.stream 2> /home/yard/shop.err &
+shop_pid=$!
+while [ ! -s /home/yard/shop.stream ]; do
+    sleep 0.02
+done
+touch /home/yard/ready
+shop_rc=0
+wait \"$shop_pid\" || shop_rc=$?
+echo \"$shop_rc\" > /home/yard/shop.cut
+new_rc=0
+curl -skS --max-time 5 https://shop.example/page > /home/yard/new_shop.out 2> /home/yard/new_shop.err || new_rc=$?
+echo \"shop=$new_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/exit_now ]; do
+    sleep 0.02
+done
+";
+    let mut run_1 = owner
+        .run(&["--yard", "yard-1", "--", "/bin/sh", "-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("yard-1 is streaming", Duration::from_secs(30), || {
+        owner.home("yard-1").join("ready").exists()
+    });
+
+    let yard1_dir = owner.paths().yards_dir.join("yard-1");
+    let run1_id = active_run_of_yard(&yard1_dir);
+    let sup1_pid: i32 = property(&unit(&run1_id), "MainPID").parse().unwrap();
+    assert!(sup1_pid > 1);
+
+    // Pause ONLY the supervisor so `internal-filter`'s disk rules watch cuts `/slow` and blocks
+    // `/page` into `events.pipe` while `deny`'s `RUN.ctl` request is also queued. When resumed,
+    // `watch()` sees both `events` and `control_ready` in the same poll wakeup.
+    // SAFETY: freezes only our own yard-1 supervisor PID; `ContGuard` guarantees SIGCONT on drop.
+    assert_eq!(unsafe { libc::kill(sup1_pid, libc::SIGSTOP) }, 0);
+    let cont_sup1 = ContGuard { pid: sup1_pid };
+
+    let deny_child = owner
+        .sandyard()
+        .args(["deny", "shop.example"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until(
+        "filter cut /slow and blocked /page while supervisor is paused",
+        Duration::from_secs(5),
+        || owner.home("yard-1").join("after.status").exists(),
+    );
+    // Give `deny` a brief moment to connect to `RUN.ctl` (still well under its 1.5s timeout).
+    std::thread::sleep(Duration::from_millis(50));
+    drop(cont_sup1);
+
+    let (deny_code, deny_out, deny_err) = words(wait(deny_child));
+    assert_eq!(deny_code, Some(0), "out={deny_out} err={deny_err}");
+    assert_eq!(
+        deny_out,
+        "Denied: shop.example:443 (1 open connection ended).\n"
+    );
+
+    // Let the command exit with no further network traffic. Without non-blocking `read_if_ready`,
+    // `watch()` blocks forever on the already-drained `events.pipe` and never sees command exit.
+    fs::write(owner.home("yard-1").join("exit_now"), "go\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = run_1.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = end(owner.sandyard().args(["stop", "--yard", "yard-1"]));
+            let _ = run_1.wait();
+            panic!(
+                "supervisor hung for 10s after command exited following deny with pending filter events"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{run1_id}.jsonl"))).unwrap();
+    assert!(log.problems.is_empty(), "{:?}", log.problems);
+    let denied_idx = log
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LogEvent::ServerDenied {
+                    host,
+                    port: 443,
+                    cut: 1,
+                    ..
+                } if host == "shop.example"
+            )
+        })
+        .unwrap_or_else(|| panic!("missing ServerDenied in {run1_id}: {:?}", log.events));
+    assert!(
+        log.events[denied_idx + 1..].iter().any(|e| matches!(
+            e,
+            LogEvent::Connection {
+                source: EventSource::Filter,
+                host,
+                port: 443,
+                decision: ConnectionDecision::Blocked,
+                rule,
+                ..
+            } if host == "shop.example" && rule == "not-on-list"
+        )),
+        "expected filter not-on-list block after ServerDenied: {:?}",
+        log.events
+    );
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn deny_succeeds_when_a_yard_ends_while_deny_is_in_progress() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    for host in ["shop.example", "chatgpt.com"] {
+        let (code, _, err) = end(owner.sandyard().args(["allow", "--global", host]));
+        assert_eq!(code, Some(0), "{err}");
+    }
+
+    let stay_alive_script = "\
+set -u
+curl -skN https://shop.example/slow > /home/yard/shop.stream 2> /home/yard/shop.err &
+shop_pid=$!
+curl -skN https://chatgpt.com/slow > /home/yard/keep.stream 2> /home/yard/keep.err &
+keep_pid=$!
+while [ ! -s /home/yard/shop.stream ] || [ ! -s /home/yard/keep.stream ]; do
+    sleep 0.02
+done
+touch /home/yard/ready
+shop_rc=0
+wait \"$shop_pid\" || shop_rc=$?
+echo \"$shop_rc\" > /home/yard/shop.cut
+wait \"$keep_pid\"
+";
+    let exits_on_cut_script = "\
+set -u
+curl -skN https://shop.example/slow > /home/yard/shop.stream 2> /home/yard/shop.err &
+shop_pid=$!
+while [ ! -s /home/yard/shop.stream ]; do
+    sleep 0.02
+done
+touch /home/yard/ready
+shop_rc=0
+wait \"$shop_pid\" || shop_rc=$?
+echo \"$shop_rc\" > /home/yard/shop.cut
+";
+
+    let run_1 = owner
+        .run(&["--yard", "yard-1", "--", "/bin/sh", "-c", stay_alive_script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let run_2 = owner
+        .run(&[
+            "--yard",
+            "yard-2",
+            "--",
+            "/bin/sh",
+            "-c",
+            exits_on_cut_script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("both yards are streaming", Duration::from_secs(30), || {
+        owner.home("yard-1").join("ready").exists() && owner.home("yard-2").join("ready").exists()
+    });
+
+    let run1_id = active_run_of_yard(&owner.paths().yards_dir.join("yard-1"));
+    let run2_id = active_run_of_yard(&owner.paths().yards_dir.join("yard-2"));
+    let unit_2 = unit(&run2_id);
+    let sup2_pid: i32 = property(&unit_2, "MainPID").parse().unwrap();
+    assert!(sup2_pid > 1);
+
+    // Freeze yard-2's supervisor so yard-2's filter cuts `/slow` from disk and yard-2's command
+    // exits completely while `deny` is in progress.
+    // SAFETY: freezes only our own yard-2 supervisor PID; `ContGuard` guarantees SIGCONT on drop.
+    assert_eq!(unsafe { libc::kill(sup2_pid, libc::SIGSTOP) }, 0);
+    let cont_sup2 = ContGuard { pid: sup2_pid };
+
+    let deny_child = owner
+        .sandyard()
+        .args(["deny", "shop.example"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until(
+        "yard-2 command ended while its supervisor is paused",
+        Duration::from_secs(5),
+        || {
+            if !owner.home("yard-2").join("shop.cut").exists() {
+                return false;
+            }
+            // Wait until the wall child (bwrap) has exited and become a zombie under the stopped
+            // supervisor, guaranteeing `self.cause()` sees `CommandExited` on resume.
+            let children = fs::read_to_string(format!("/proc/{sup2_pid}/task/{sup2_pid}/children"))
+                .unwrap_or_default();
+            children.split_whitespace().any(|pid| {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                stat.contains(" (bwrap) Z") || stat.contains(" (sandyard-wall) Z")
+            })
+        },
+    );
+    drop(cont_sup2);
+
+    let (deny_code, deny_out, deny_err) = words(wait(deny_child));
+    assert_eq!(
+        deny_code,
+        Some(0),
+        "deny must exit 0 without yard-not-confirmed when a yard ends mid-deny: out={deny_out} err={deny_err}"
+    );
+    assert!(!deny_err.contains("yard-not-confirmed"), "{deny_err}");
+    assert!(
+        deny_out.starts_with("Denied: shop.example:443 ("),
+        "expected Denied summary on stdout: {deny_out}"
+    );
+
+    let (code_2, _, err_2) = words(wait(run_2));
+    assert_eq!(code_2, Some(0), "{err_2}");
+    let (code_1, _, err_1) = words(wait(run_1));
+    assert_eq!(code_1, Some(0), "{err_1}");
+
+    // Both run logs (including yard-2, which ended mid-deny) must record `ServerDenied(cut=1)`.
+    for (yard, run_id) in [("yard-1", &run1_id), ("yard-2", &run2_id)] {
+        let log = read_run_log(&owner.paths().logs_dir.join(format!("{run_id}.jsonl"))).unwrap();
+        assert!(log.problems.is_empty(), "{yard}: {:?}", log.problems);
+        assert!(
+            log.events.iter().any(|e| matches!(
+                e,
+                LogEvent::ServerDenied {
+                    host,
+                    port: 443,
+                    cut: 1,
+                    ..
+                } if host == "shop.example"
+            )),
+            "expected ServerDenied(cut=1) in {yard} ({run_id}): {:?}",
+            log.events
+        );
+    }
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn deny_during_supervisor_shutdown_sees_lock_cleared_before_control_closes() {
+    if !outside() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+
+    // Hold `Supervisor::run` for 600 ms at `Step::ClosingControl` (between `self.name_run("")` and
+    // `self.control = None`). If those two lines were reversed (`control = None` before clearing
+    // `.lock`), `deny` sees a still-populated `.lock` against an already-unlinked `RUN.ctl` and
+    // fails with `yard-not-confirmed: ... control channel did not answer`.
+    for (label, deny_args) in [
+        ("per-yard", vec!["deny", "--yard", "yard-1", "shop.example"]),
+        ("global", vec!["deny", "--global", "shop.example"]),
+    ] {
+        let (allow_code, _, allow_err) =
+            end(lab.sandyard().args(["allow", "--global", "shop.example"]));
+        assert_eq!(allow_code, Some(0), "{label}: {allow_err}");
+
+        let before_logs: std::collections::HashSet<_> = fs::read_dir(&lab.paths().logs_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+
+        lab.fail("pause ClosingControl");
+        let run_child = lab
+            .sandyard()
+            .args([
+                "run",
+                "--memory",
+                "512M",
+                "--max-processes",
+                "128",
+                "--cpus",
+                "1.5",
+                "--time-limit",
+                "120s",
+                "--yard",
+                "yard-1",
+                "--",
+                "/bin/true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Wait until `self.end()` has written `LogEvent::End` and removed `run_dir`, placing the
+        // supervisor squarely inside the 600 ms `Step::ClosingControl` pause.
+        let mut run_name = String::new();
+        until(
+            "supervisor reaches Step::ClosingControl",
+            Duration::from_secs(30),
+            || {
+                let Ok(entries) = fs::read_dir(&lab.paths().logs_dir) else {
+                    return false;
+                };
+                for entry in entries.filter_map(Result::ok) {
+                    if before_logs.contains(&entry.file_name()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if !lab.paths().runtime_dir.join(stem).exists()
+                        && read_run_log(&path).is_ok_and(|log| {
+                            matches!(log.events.last(), Some(LogEvent::End { .. }))
+                        })
+                    {
+                        run_name = stem.to_owned();
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+        assert!(!run_name.is_empty());
+        assert!(
+            lab.paths()
+                .runtime_dir
+                .join(format!("{run_name}.ctl"))
+                .exists(),
+            "{label}: RUN.ctl must still exist while paused at Step::ClosingControl"
+        );
+
+        let (deny_code, deny_out, deny_err) = end(lab.sandyard().args(&deny_args));
+        assert_eq!(
+            deny_code,
+            Some(0),
+            "{label}: deny during ClosingControl must exit 0 instead of yard-not-confirmed: out={deny_out} err={deny_err}"
+        );
+        assert!(
+            !deny_err.contains("yard-not-confirmed")
+                && !deny_err.contains("control channel did not answer"),
+            "{label}: {deny_err}"
+        );
+
+        let (run_code, _, run_err) = words(wait(run_child));
+        assert_eq!(run_code, Some(0), "{label}: {run_err}");
+    }
+
+    lab.fail("");
+    until(
+        "all shutdown-order run files cleaned up",
+        Duration::from_secs(30),
+        || lab.run_files().is_empty(),
+    );
+}
+
+#[test]
+fn deny_cli_prints_still_reachable_note_for_global_and_project() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("cfg");
+    let xdg_data = tmp.path().join("data");
+    let xdg_state = tmp.path().join("state");
+    let xdg_run = tmp.path().join("run");
+    for d in [&home, &xdg_cfg, &xdg_data, &xdg_state, &xdg_run] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let paths = SandyardPaths {
+        config_file: xdg_cfg.join("sandyard/rules.toml"),
+        yards_dir: xdg_data.join("sandyard/yards"),
+        reviews_dir: xdg_data.join("sandyard/reviews"),
+        logs_dir: xdg_state.join("sandyard/logs"),
+        runtime_dir: xdg_run.join("sandyard"),
+    };
+
+    let data_dir = xdg_data.join("sandyard");
+    let keys_dir = data_dir.join("keys");
+    fs::create_dir_all(&keys_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let binding = sandyard::types::KeyBinding {
+        name: "model".to_owned(),
+        host: "api.example.com".to_owned(),
+        port: 443,
+        header: "x-api-key".to_owned(),
+        methods: vec!["POST".to_owned()],
+        paths: vec!["/v1/".to_owned()],
+    };
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(keys_dir.join("model.json"))
+        .unwrap();
+    f.write_all(&serde_json::to_vec(&binding).unwrap()).unwrap();
+
+    let project_dir = tmp.path().join("project");
+    fs::create_dir_all(&project_dir).unwrap();
+    let git_out = helpers::git::git_command(&project_dir)
+        .args(["init", "-q", "-b", "main"])
+        .output()
+        .unwrap();
+    assert!(git_out.status.success(), "{git_out:?}");
+    let project = identify_project(&project_dir).unwrap();
+    let (layout, lock) = acquire_yard(
+        &paths,
+        &project,
+        None,
+        Some(&YardId::new("yard-1").unwrap()),
+    )
+    .unwrap();
+    finalize_staging_yard(&layout).unwrap();
+    drop(lock);
+
+    let run_cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("XDG_RUNTIME_DIR", &xdg_run)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. `--global` branch calls `say_still_reachable_routes`.
+    let (code, stdout, stderr) = run_cli(&["deny", "--global", "api.example.com"]);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(
+        stdout.contains("Note: stored key model is bound to api.example.com:443;"),
+        "missing global deny note: {stdout:?}"
+    );
+
+    // 2. Project branch calls `say_still_reachable_routes`.
+    let (code, stdout, stderr) = run_cli(&[
+        "deny",
+        "--project",
+        project_dir.to_str().unwrap(),
+        "api.example.com",
+    ]);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(
+        stdout.contains("Note: stored key model is bound to api.example.com:443;"),
+        "missing project deny note: {stdout:?}"
+    );
+
+    // 3. Bad file in `keys/` still lets `deny` exit 0 with the generic note, and `key ls` names it.
+    for (file_name, contents, mode) in [
+        ("broken.json", b"{not json".as_slice(), 0o600),
+        ("model.json~", b"{}".as_slice(), 0o600),
+        (
+            "wide.json",
+            br#"{"name":"wide","host":"api.other.com","port":443,"header":"x-api-key","methods":["GET"],"paths":["/v1/"]}"#.as_slice(),
+            0o644,
+        ),
+    ] {
+        let bad = keys_dir.join(file_name);
+        let mut bf = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&bad)
+            .unwrap();
+        bf.write_all(contents).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(mode)).unwrap();
+
+        let (code, stdout, stderr) = run_cli(&["deny", "--global", "api.example.com"]);
+        assert_eq!(code, Some(0), "{file_name}: stderr={stderr}");
+        assert!(
+            stdout.contains("Note: the stored keys could not be checked, so a yard may still reach api.example.com:443 with a key. See `sandyard key ls`."),
+            "{file_name}: {stdout:?}"
+        );
+        assert!(!stdout.contains(file_name), "{file_name}: {stdout:?}");
+
+        let (ls_code, _ls_out, ls_err) = run_cli(&["key", "ls"]);
+        assert_ne!(ls_code, Some(0), "{file_name}: key ls must fail");
+        assert!(
+            ls_err.contains(file_name),
+            "{file_name}: key ls stderr should name bad file, got {ls_err:?}"
+        );
+        fs::remove_file(&bad).unwrap();
+    }
 }

@@ -15,13 +15,29 @@
 //!   account makes such a profile, so a lock could break that sign-in, which nobody has tried yet.
 //! - Auto memory stays on, because it belongs to the yard.
 
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
 use serde::de::IgnoredAny;
 use serde_json::{Deserializer, Result};
 
+use super::PresetStartCheck;
+use crate::folders::{child, error, owned, pinned, refuse, remove_child};
 use crate::types::{
-    AllowedServer, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath, ProtectedRoot,
-    SandyardResult,
+    AllowedServer, CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath,
+    ProtectedRoot, Refusal, RefusalKind, SandyardResult, escape_control_chars,
 };
+
+/// The model API server that a Claude Code key route binds to (port 443).
+pub const KEY_HOST: &str = "api.anthropic.com";
+
+/// Cap on mutable Claude Code state files read outside the yard (matches `wall.rs`).
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// Claude Code records the last 20 characters of an approved `ANTHROPIC_API_KEY`.
+const APPROVED_KEY_SUFFIX_LEN: usize = 20;
 
 /// For the message at the start, because the owner never sees the question itself.
 pub const ACCEPTED_WARNING: &str = "\
@@ -161,6 +177,294 @@ pub fn preset() -> SandyardResult<PresetSpec> {
     })
 }
 
+/// Maps a bound HTTP header name to the Claude Code credential environment variable.
+fn key_var_for_header(header: &str) -> SandyardResult<&'static str> {
+    if header.eq_ignore_ascii_case("x-api-key") {
+        Ok("ANTHROPIC_API_KEY")
+    } else if header.eq_ignore_ascii_case("authorization") {
+        Ok("ANTHROPIC_AUTH_TOKEN")
+    } else {
+        Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "Claude Code cannot use a key for {KEY_HOST} bound to header `{}`. \
+                 Bind the key to `x-api-key` or `Authorization`.",
+                escape_control_chars(header, false)
+            ),
+        ))
+    }
+}
+
+/// Returns the environment variables that route Claude Code through a key route.
+///
+/// Claude Code sends `ANTHROPIC_API_KEY` in `x-api-key` and `ANTHROPIC_AUTH_TOKEN` in
+/// `Authorization: Bearer`. Setting only `ANTHROPIC_BASE_URL` keeps a stored subscription sign-in
+/// active and sends that OAuth token to the route, so the matching credential variable is always
+/// set alongside the base URL, and any other bound header is refused.
+pub(super) fn key_route_env(
+    url: &str,
+    header: &str,
+    placeholder: &str,
+) -> SandyardResult<Vec<(String, String)>> {
+    let key_var = key_var_for_header(header)?;
+    Ok(vec![
+        ("ANTHROPIC_BASE_URL".to_owned(), url.to_owned()),
+        (key_var.to_owned(), placeholder.to_owned()),
+    ])
+}
+
+fn insert_settings_env(command: &mut [String], entries: &[(&str, &str)]) -> SandyardResult<()> {
+    let Some(pos) = command.iter().position(|arg| arg == "--settings") else {
+        return Err(Refusal::new(
+            RefusalKind::InternalError,
+            "Claude Code preset command is missing --settings.",
+        ));
+    };
+    let Some(slot) = command.get_mut(pos + 1) else {
+        return Err(Refusal::new(
+            RefusalKind::InternalError,
+            "Claude Code preset --settings flag has no value.",
+        ));
+    };
+    let mut settings: serde_json::Value = serde_json::from_str(slot).map_err(|e| {
+        Refusal::new(
+            RefusalKind::InternalError,
+            format!("Claude Code preset settings JSON is invalid: {e}."),
+        )
+    })?;
+    let env = settings
+        .get_mut("env")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            Refusal::new(
+                RefusalKind::InternalError,
+                "Claude Code preset settings JSON has no env object.",
+            )
+        })?;
+    for &(name, value) in entries {
+        env.insert(name.to_owned(), serde_json::Value::String(value.to_owned()));
+    }
+    *slot = serde_json::to_string(&settings).map_err(|e| {
+        Refusal::new(
+            RefusalKind::InternalError,
+            format!("Claude Code preset settings JSON cannot be written: {e}."),
+        )
+    })?;
+    Ok(())
+}
+
+/// Pins `ANTHROPIC_BASE_URL` inside the CLI `--settings` JSON so project settings cannot redirect
+/// requests away from the key route. Leaves the command untouched when no key route is active.
+pub(super) fn apply_key_route_args(command: &mut [String], url: &str) -> SandyardResult<()> {
+    insert_settings_env(command, &[("ANTHROPIC_BASE_URL", url)])
+}
+
+/// Alternate provider, gateway, and proxy switches in Claude Code 2.1.346 that a project's
+/// `.claude/settings*.json` could set to redirect requests away from `ANTHROPIC_BASE_URL` when a
+/// key route is active. (`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are set dynamically by `nono`
+/// at launch with a per-run loopback port and token, so they cannot be pinned ahead of `nono`.)
+const KEY_ROUTE_CLEARED_VARS: [&str; 11] = [
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_HTTP_PROXY",
+    "CLAUDE_CODE_HTTPS_PROXY",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Pins `ANTHROPIC_BASE_URL`, the matching credential variable (`ANTHROPIC_API_KEY` or
+/// `ANTHROPIC_AUTH_TOKEN`) with this plan's ephemeral placeholder, and empty overrides for
+/// alternate provider/gateway/proxy switches in the CLI `--settings` JSON so project
+/// `.claude/settings.json` or `.claude/settings.local.json` cannot unset the key variable or
+/// redirect Claude Code away from the key route.
+pub(super) fn pin_key_in_settings(
+    command: &mut [String],
+    url: &str,
+    header: &str,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    let key_var = key_var_for_header(header)?;
+    let mut entries = Vec::with_capacity(2 + KEY_ROUTE_CLEARED_VARS.len());
+    entries.push(("ANTHROPIC_BASE_URL", url));
+    entries.push((key_var, placeholder));
+    for var in KEY_ROUTE_CLEARED_VARS {
+        entries.push((var, ""));
+    }
+    insert_settings_env(command, &entries)
+}
+
+/// Pre-start hook for Claude Code. When a key route is active, Sandyard pins both
+/// `ANTHROPIC_BASE_URL` and the matching key variable (`ANTHROPIC_API_KEY` or
+/// `ANTHROPIC_AUTH_TOKEN`) with the run's placeholder in the environment and in CLI `--settings`
+/// (which overrides project `.claude/settings.json` and `.claude/settings.local.json`), and
+/// pre-approves an `ANTHROPIC_API_KEY` placeholder in the yard's state file. This keeps a stored
+/// `.claude/.credentials.json` sign-in from being sent to the route without refusing coexistence
+/// here.
+pub(super) fn check_start(_check: &PresetStartCheck<'_>) -> SandyardResult<()> {
+    Ok(())
+}
+
+/// Pre-approves this run's ephemeral `ANTHROPIC_API_KEY` placeholder in the yard's own Claude Code
+/// state file (`customApiKeyResponses.approved` with the last 20 characters of the placeholder) so
+/// interactive sessions do not stop at the one-time custom-API-key confirmation prompt.
+///
+/// Only the yard's own verified `CheckedDir` is touched, never the owner's home or settings, and
+/// only the random placeholder suffix is written (never any real key).
+pub(super) fn approve_api_key_in_yard_home(
+    home: &CheckedDir,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    let tail = api_key_approval_suffix(placeholder)?;
+    let home_dir = File::from(home.as_fd().try_clone_to_owned().map_err(error)?);
+    let mut updated_primary = false;
+    for rel in STATE {
+        let path = Path::new(rel);
+        let opened = match child(&home_dir, &Path::new(".").join(path)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(refuse(format!("{:?} is a link", home.path().join(path))));
+            }
+            Err(e) => {
+                return Err(refuse(format!(
+                    "{:?} cannot be opened: {e}",
+                    home.path().join(path)
+                )));
+            }
+        };
+        let meta = opened.metadata().map_err(|e| {
+            refuse(format!(
+                "{:?} cannot be checked: {e}",
+                home.path().join(path)
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(refuse(format!(
+                "{:?} is not an ordinary file",
+                home.path().join(path)
+            )));
+        }
+        owned(&meta)?;
+        if meta.nlink() != 1 {
+            return Err(refuse(format!(
+                "{:?} has a second name",
+                home.path().join(path)
+            )));
+        }
+        let mut old = Vec::new();
+        File::open(pinned(&opened))
+            .and_then(|f| f.take(MAX_STATE_BYTES + 1).read_to_end(&mut old))
+            .map_err(|e| refuse(format!("{:?} cannot be read: {e}", home.path().join(path))))?;
+        if old.len() as u64 > MAX_STATE_BYTES {
+            return Err(refuse(format!(
+                "{:?} is larger than 16 MiB",
+                home.path().join(path)
+            )));
+        }
+        let old = std::str::from_utf8(&old).map_err(|e| {
+            refuse(format!(
+                "{:?} is no valid JSON: {e}",
+                home.path().join(path)
+            ))
+        })?;
+        let new = with_approved_api_key(old, tail).map_err(|e| {
+            refuse(format!(
+                "{:?} is no valid JSON: {e}",
+                home.path().join(path)
+            ))
+        })?;
+        write_state_file_atomic(&home_dir, home.path(), path, &new)?;
+        if rel == ".claude.json" || rel == ".claude/.config.json" {
+            updated_primary = true;
+        }
+    }
+    if !updated_primary {
+        let initial = with_approved_api_key("{}", tail).map_err(|e| {
+            Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not prepare Claude Code state JSON: {e}."),
+            )
+        })?;
+        write_state_file_atomic(&home_dir, home.path(), Path::new(".claude.json"), &initial)?;
+    }
+    Ok(())
+}
+
+fn api_key_approval_suffix(placeholder: &str) -> SandyardResult<&str> {
+    let valid = placeholder.len() >= APPROVED_KEY_SUFFIX_LEN
+        && placeholder.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    if !valid {
+        return Err(Refusal::new(
+            RefusalKind::InternalError,
+            "Claude Code key-route placeholder is malformed.",
+        ));
+    }
+    Ok(&placeholder[placeholder.len() - APPROVED_KEY_SUFFIX_LEN..])
+}
+
+fn write_state_file_atomic(
+    home_dir: &File,
+    home_path: &Path,
+    path: &Path,
+    content: &str,
+) -> SandyardResult<()> {
+    let failed =
+        |e: io::Error| refuse(format!("{:?} cannot be updated: {e}", home_path.join(path)));
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let dir = child(home_dir, &Path::new(".").join(parent)).map_err(failed)?;
+    let name = path.file_name().unwrap_or_default();
+    let mut unfinished = name.to_owned();
+    unfinished.push(".sandyard-new");
+    let unfinished = Path::new(&unfinished);
+    let temp = pinned(&dir).join(unfinished);
+    if temp.symlink_metadata().is_ok() {
+        remove_child(&dir, unfinished)?;
+    }
+    let replace = || {
+        let mut f = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        f.set_permissions(Permissions::from_mode(0o600))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&temp, pinned(&dir).join(name))?;
+        File::open(pinned(&dir))?.sync_all()
+    };
+    replace().map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        failed(e)
+    })
+}
+
+/// Returns the JSON of a file in [`STATE`] with `customApiKeyResponses` set to approve `tail`,
+/// preserving every other key, number representation, and whitespace letter for letter.
+pub(super) fn with_approved_api_key(text: &str, tail: &str) -> Result<String> {
+    serde_json::from_str::<IgnoredAny>(text)?;
+    let stripped = edit(text, |key, value| {
+        Ok((key != "customApiKeyResponses").then(|| value.to_owned()))
+    })?;
+    let trimmed = stripped.trim_ascii();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Ok(stripped);
+    }
+    let close = stripped.rfind('}').expect("checked ends_with");
+    let open = stripped.find('{').expect("checked starts_with");
+    let has_members = !stripped[open + 1..close].trim_ascii().is_empty();
+    let encoded_tail = serde_json::to_string(tail)?;
+    let entry = format!(r#""customApiKeyResponses":{{"approved":[{encoded_tail}],"rejected":[]}}"#);
+    let sep = if has_members { "," } else { "" };
+    let out = format!("{}{sep}{entry}{}", &stripped[..close], &stripped[close..]);
+    serde_json::from_str::<IgnoredAny>(&out)?;
+    Ok(out)
+}
+
 /// Returns the JSON of a file in [`STATE`] without the keys in [`SWITCHES`], at the top and in each
 /// entry of `projects`. Everything else stays letter for letter, because the sign-in depends on
 /// it: unknown keys, their order, big numbers and spaces.
@@ -282,6 +586,74 @@ mod tests {
             "\u{feff}{}",
         ] {
             assert!(without_switches(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn approved_api_key_preserves_other_fields_and_replaces_old_entries() {
+        let tail = "cdef0123456789abcdef";
+        assert_eq!(
+            with_approved_api_key("{}", tail).unwrap(),
+            r#"{"customApiKeyResponses":{"approved":["cdef0123456789abcdef"],"rejected":[]}}"#
+        );
+        let existing = r#"{"z":12345678901234567890123,"customApiKeyResponses":{"approved":["old"],"rejected":["cdef0123456789abcdef"]},"oauthAccount":{"email":"a@b.invalid"}}"#;
+        let updated = with_approved_api_key(existing, tail).unwrap();
+        assert!(updated.contains("12345678901234567890123"), "{updated}");
+        assert!(updated.contains(r#""email":"a@b.invalid""#), "{updated}");
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed["customApiKeyResponses"],
+            serde_json::json!({"approved": [tail], "rejected": []})
+        );
+    }
+
+    #[test]
+    fn key_route_env_selects_variable_by_bound_header() {
+        let url = "http://anthropic.key.sandyard.internal";
+        let ph = "sk-ant-api03-0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            key_route_env(url, "x-api-key", ph).unwrap(),
+            vec![
+                ("ANTHROPIC_BASE_URL".into(), url.into()),
+                ("ANTHROPIC_API_KEY".into(), ph.into()),
+            ]
+        );
+        assert_eq!(
+            key_route_env(url, "X-Api-Key", ph).unwrap(),
+            vec![
+                ("ANTHROPIC_BASE_URL".into(), url.into()),
+                ("ANTHROPIC_API_KEY".into(), ph.into()),
+            ]
+        );
+        assert_eq!(
+            key_route_env(url, "Authorization", ph).unwrap(),
+            vec![
+                ("ANTHROPIC_BASE_URL".into(), url.into()),
+                ("ANTHROPIC_AUTH_TOKEN".into(), ph.into()),
+            ]
+        );
+        let err = key_route_env(url, "X-Custom-Key", ph).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::InvalidRules);
+    }
+
+    #[test]
+    fn pin_key_in_settings_pins_base_url_and_matching_key_var() {
+        let url = "http://anthropic.key.sandyard.internal";
+        let ph = "sandyard-key-0123456789abcdef0123456789abcdef";
+        for (header, expected_var, absent_var) in [
+            ("x-api-key", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+            ("Authorization", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"),
+        ] {
+            let mut cmd = preset().unwrap().command;
+            pin_key_in_settings(&mut cmd, url, header, ph).unwrap();
+            let pos = cmd.iter().position(|a| a == "--settings").unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&cmd[pos + 1]).unwrap();
+            assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], url);
+            assert_eq!(parsed["env"][expected_var], ph);
+            assert!(parsed["env"].get(absent_var).is_none());
+            for cleared in KEY_ROUTE_CLEARED_VARS {
+                assert_eq!(parsed["env"][cleared], "", "{cleared}");
+            }
         }
     }
 }

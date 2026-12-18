@@ -26,13 +26,19 @@ pub fn detect_run_mode(unattended_flag: bool, has_terminal: bool) -> RunMode {
 
 /// What the owner has to know before an unattended run starts, if a logout would end it.
 ///
-/// An interactive run ends with its terminal anyway, so for it nobody is asked. When nobody can
-/// say how the setting is, the owner is warned too.
+/// An interactive run ends with its terminal unless the owner detaches, so it is not warned at
+/// start; see [`logout_warning_for_detached`] for the warning printed when detaching. When nobody
+/// can say how the setting is, the owner is warned too.
 pub(crate) fn logout_warning(mode: RunMode) -> Option<String> {
     match mode {
         RunMode::Interactive => None,
         RunMode::Unattended => warning_for(euid(), ask(LOGINCTL, euid())),
     }
+}
+
+/// F43's logout warning for a session that was detached and now goes on like an unattended run.
+pub(crate) fn logout_warning_for_detached() -> Option<String> {
+    warning_for(euid(), ask(LOGINCTL, euid()))
 }
 
 fn warning_for(uid: u32, answer: SandyardResult<LingerStatus>) -> Option<String> {

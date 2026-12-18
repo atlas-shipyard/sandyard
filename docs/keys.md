@@ -33,7 +33,7 @@ Running `sandyard key add` again with the same name updates both the secret and 
 Every key must be bound narrowly:
 
 - **Name:** ASCII letters, digits, `.`, `_`, and `-` (`1..=120` characters, not starting with `.`).
-- **Host (`--host`):** an explicit fully-qualified DNS host name. Wildcards (`*`), single-label names, IP addresses, reserved/local domains (`sandyard.internal`, `.localhost`, `.local`, `.internal`, `.arpa`, `.onion`, `.alt`, `.invalid`), and subscription sign-in or account hosts (`platform.claude.com`, `claude.ai`, `console.anthropic.com`, `auth.openai.com`, `chatgpt.com`, `auth.x.ai`, `accounts.x.ai`, and their subdomains) are refused.
+- **Host (`--host`):** an explicit fully-qualified DNS host name. Wildcards (`*`), single-label names, IP addresses, reserved/local domains (`sandyard.internal`, `.localhost`, `.local`, `.internal`, `.arpa`, `.onion`, `.alt`, `.invalid`), and subscription sign-in or account hosts (`platform.claude.com`, `claude.ai`, `console.anthropic.com`, `auth.openai.com`, `chatgpt.com`, `auth.x.ai`, `accounts.x.ai`, `cli-chat-proxy.grok.com`, and their subdomains) are refused.
 - **Port (`--port`):** defaults to `443`. Port `0` and plain-HTTP port `80` are refused.
 - **Header (`--header`):** a valid HTTP header name (`1..=128` token bytes, no `*`). Framing, hop-by-hop, cookie, proxy, client-identity (`X-Real-IP`, `X-Client-IP`), URL-rewrite (`X-Original-URL`, `X-Rewrite-URL`), and method-override headers (`Host`, `Expect`, `HTTP2-Settings`, `Connection`, `Cookie`, `User-Agent`, `Content-*`, `X-Forwarded-*`, `Proxy-*`, `Sec-*`, `X-HTTP-Method-Override`, and similar) are refused.
 - **Methods (`--method`):** optional, repeatable (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`). Prefer passing the narrowest method the API needs (such as `--method POST`); when omitted, any of those seven methods is allowed. `CONNECT`, `TRACE`, and wildcards are always refused.
@@ -55,6 +55,10 @@ sandyard key rm anthropic
 
 `sandyard key rm` removes both the secret entry and its binding file from disk. Removal only unlinks the files: with the `0600` private file, unlinked plaintext bytes can still remain in free disk blocks (especially on copy-on-write filesystems such as btrfs) or in home snapshots, so you should also revoke or rotate the key at the provider.
 
+## Use with agent presets
+
+When a stored key is bound to an agent preset's model API host (`api.anthropic.com` with header `x-api-key` or `Authorization` for Claude Code, `api.openai.com` for Codex, `api.x.ai` with header `Authorization` for Grok Build, or `api.openai.com` with header `Authorization` for OMP), `sandyard run` automatically routes that preset through the key route without needing a separate `sandyard allow` for that host. Direct connections to the bound host stay closed, the preset's sign-in servers stay on the list, only a per-run placeholder enters the yard so a stored subscription sign-in is not sent through the route, and the start message names the active key and host. Remove the key with `sandyard key rm` to return the preset to its subscription sign-in. See [agents](agents.md).
+
 ## Where keys are stored on the host
 
 - **Secrets:** stored under `~/.local/share/sandyard/secrets/` (or `$XDG_DATA_HOME/sandyard/secrets/`, mode `0700`):
@@ -62,4 +66,4 @@ sandyard key rm anthropic
   - **Ubuntu 24.04 (`systemd` 255) or hosts lacking `systemd-creds --user`:** `systemd-creds --user` requires systemd 256, so Sandyard stores keys in owner-only `0600` private files inside the `0700` `secrets/` directory without `sudo`.
 - **Bindings:** stored as owner-only `0600` JSON files under `~/.local/share/sandyard/keys/` (mode `0700`).
 
-Both directories live outside every yard's home and project copy and are never mounted into a yard. See [commands](commands.md#sandyard-key) and [refusals](refusals.md).
+Both directories live outside every yard's home and project copy and are never mounted into a yard. A stored key is shared across all projects whose server list includes its host (or whose preset uses that model server), and a request through a key route can carry at most 1 MiB (`key-request`); see Limits, [sections 3](limits.md#3-the-agents-sign-in-lives-inside-the-yard) and [5](limits.md#5-a-key-or-login-can-do-all-that-it-allows), [commands](commands.md#sandyard-key) and [refusals](refusals.md).

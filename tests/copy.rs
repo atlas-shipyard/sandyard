@@ -559,6 +559,34 @@ fn many_committed_secrets_hide_none() {
 }
 
 #[test]
+fn a_private_branch_stays_out_when_a_grafts_file_joins_it() {
+    let case = Case::new();
+    case.git(&["checkout", "-q", "--orphan", "private"]);
+    case.commit("private.txt", "only for the owner\n");
+    let private = case.git(&["rev-parse", "HEAD"]);
+    case.git(&["checkout", "-q", "main"]);
+    let main = case.git(&["rev-parse", "HEAD"]);
+    let (private, main) = (private.trim(), main.trim());
+    let info = case.project.join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    // The commit keeps its own parents, and gets one more.
+    let own = case.git(&["rev-list", "--parents", "--max-count=1", "main"]);
+    fs::write(info.join("grafts"), format!("{} {private}\n", own.trim())).unwrap();
+    // Ordinary Git follows the file, so there is something to find.
+    assert!(case.git(&["rev-list", "main"]).contains(private));
+
+    case.copy().unwrap();
+    let list = [
+        "cat-file",
+        "--batch-all-objects",
+        "--batch-check=%(objectname)",
+    ];
+    let objects = git(&case.copy_dir(), &list);
+    assert!(objects.contains(main));
+    assert!(!objects.contains(private));
+}
+
+#[test]
 fn submodules_and_git_lfs_are_named() {
     let case = Case::new();
     git(&case.root, &["init", "-q", "-b", "main", "library"]);

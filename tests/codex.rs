@@ -202,7 +202,12 @@ fn without_a_terminal_or_account_refuse_before_starting() {
     let tools = yard.base.join("tools");
     let program = tools.join("codex");
     let marker = yard.base.join("started");
-    plant(&program, &format!("#!/bin/sh\ntouch {marker:?}\n"));
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let src = program.with_extension("src");
+    fs::write(&src, format!("#!/bin/sh\ntouch {marker:?}\n")).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, &program);
+    fs::remove_file(&src).unwrap();
     assert!(
         Command::new(&program)
             .env_clear()
@@ -578,4 +583,748 @@ fn codex_welcome_screen_and_stop() {
         !advice.contains("\x1b[?1049h") && !screen.contains("\x1b[?1049h"),
         "Codex hid the sign-in advice on the alternate screen"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Card K03: Codex with a key route
+// ---------------------------------------------------------------------------
+
+fn key_tempdir() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&base).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
+fn add_test_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) {
+    let mut input = std::io::Cursor::new(format!("{key}\n").into_bytes());
+    sandyard::keys::run_key_add_with(
+        paths,
+        binding,
+        false,
+        &mut input,
+        &mut std::io::sink(),
+        &mut std::io::sink(),
+        None,
+    )
+    .unwrap();
+}
+
+fn rm_test_key(paths: &SandyardPaths, name: &str) {
+    sandyard::keys::run_key_rm_with(paths, name, &mut std::io::sink()).unwrap();
+}
+
+fn openai_binding(name: &str, header: &str) -> KeyBinding {
+    KeyBinding {
+        name: name.to_owned(),
+        host: "api.openai.com".to_owned(),
+        port: 443,
+        header: header.to_owned(),
+        methods: vec!["POST".to_owned()],
+        paths: vec!["/v1/responses".to_owned()],
+    }
+}
+
+fn var_value<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    vars.iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
+    use sandyard::folders::ensure_private_dir;
+    use sandyard::presets::apply_key_route_command;
+    use sandyard::routes::plan_routes_for_preset;
+
+    let dir = key_tempdir();
+    let paths = SandyardPaths::with_base(dir.path());
+    ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
+    let yard_id = YardId::new("codex-1").unwrap();
+    let project_id = "cd".repeat(32);
+    let p = preset();
+    let rules = Rules {
+        allowed_servers: p.default_servers.clone(),
+        ..Rules::default()
+    };
+
+    // Without any key: nothing changes and sign-in servers stay on the list.
+    let none = plan_routes_for_preset(
+        &paths,
+        &project_id,
+        &yard_id,
+        &rules,
+        Some(PresetKind::Codex),
+    )
+    .unwrap();
+    assert!(none.routes.is_empty());
+    assert!(none.variables.is_empty());
+    assert!(none.preset_key().is_none());
+    assert_eq!(
+        none.without_bound(&rules.allowed_servers),
+        p.default_servers
+    );
+
+    // With Authorization bound to api.openai.com:443 (NOT in allowed_servers):
+    // Codex activates the key route automatically while keeping api.openai.com closed directly.
+    add_test_key(
+        &paths,
+        &openai_binding("openai", "Authorization"),
+        "sk-proj-madeup-test-key-for-codex-plan",
+    );
+    let plan = plan_routes_for_preset(
+        &paths,
+        &project_id,
+        &yard_id,
+        &rules,
+        Some(PresetKind::Codex),
+    )
+    .unwrap();
+    let key_route = plan.preset_key().expect("active Codex key route");
+    assert_eq!(key_route.url, "http://openai.key.sandyard.internal");
+    assert_eq!(key_route.env_var, "SANDYARD_KEY_OPENAI");
+    let placeholder =
+        var_value(&plan.variables, "SANDYARD_KEY_OPENAI").expect("SANDYARD_KEY_OPENAI");
+    assert!(placeholder.starts_with("sk-proj-"), "{placeholder}");
+    assert_eq!(
+        var_value(&plan.variables, "SANDYARD_KEY_OPENAI_URL"),
+        Some("http://openai.key.sandyard.internal")
+    );
+    assert!(plan.bound_servers.contains(&AllowedServer {
+        host: "api.openai.com".into(),
+        port: 443,
+    }));
+    // Direct CONNECT to api.openai.com:443 stays closed even if also listed in allowed_servers;
+    // sign-in servers remain on the list (F72).
+    let with_direct = vec![
+        AllowedServer {
+            host: "chatgpt.com".into(),
+            port: 443,
+        },
+        AllowedServer {
+            host: "auth.openai.com".into(),
+            port: 443,
+        },
+        AllowedServer {
+            host: "api.openai.com".into(),
+            port: 443,
+        },
+    ];
+    let remaining: Vec<String> = plan
+        .without_bound(&with_direct)
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(remaining, ["chatgpt.com:443", "auth.openai.com:443"]);
+
+    let mut command = p.command.clone();
+    apply_key_route_command(PresetKind::Codex, &mut command, key_route).unwrap();
+    for expected in [
+        r#"model_provider="sandyard""#,
+        r#"model_providers.sandyard.base_url="http://openai.key.sandyard.internal/v1""#,
+        r#"model_providers.sandyard.env_key="SANDYARD_KEY_OPENAI""#,
+        r#"model_providers.sandyard.wire_api="responses""#,
+        "model_providers.sandyard.requires_openai_auth=false",
+        "model_providers.sandyard.supports_websockets=false",
+    ] {
+        assert!(
+            command.windows(2).any(|pair| pair == ["-c", expected]),
+            "missing {expected} in {command:?}"
+        );
+    }
+
+    // A non-preset run without api.openai.com on its server list does not get the key route (K02).
+    let non_preset = plan_routes_for_preset(&paths, &project_id, &yard_id, &rules, None).unwrap();
+    assert!(non_preset.routes.is_empty());
+    assert!(non_preset.preset_key().is_none());
+
+    // Custom header uses env_http_headers instead of env_key.
+    add_test_key(
+        &paths,
+        &openai_binding("openai", "X-API-Key"),
+        "sk-proj-madeup-custom-hdr",
+    );
+    let custom_plan = plan_routes_for_preset(
+        &paths,
+        &project_id,
+        &yard_id,
+        &rules,
+        Some(PresetKind::Codex),
+    )
+    .unwrap();
+    let mut custom_cmd = p.command.clone();
+    apply_key_route_command(
+        PresetKind::Codex,
+        &mut custom_cmd,
+        custom_plan.preset_key().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        custom_cmd.windows(2).any(|pair| {
+            pair == [
+                "-c",
+                r#"model_providers.sandyard.env_http_headers={"X-API-Key"="SANDYARD_KEY_OPENAI"}"#,
+            ]
+        }),
+        "{custom_cmd:?}"
+    );
+
+    // Two keys bound to api.openai.com:443 refuse as ambiguous.
+    add_test_key(
+        &paths,
+        &openai_binding("openai-two", "Authorization"),
+        "sk-proj-madeup-two",
+    );
+    let err = plan_routes_for_preset(
+        &paths,
+        &project_id,
+        &yard_id,
+        &rules,
+        Some(PresetKind::Codex),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, RefusalKind::InvalidRules);
+    assert!(err.message.contains("More than one key"), "{err}");
+    rm_test_key(&paths, "openai-two");
+}
+
+#[test]
+#[ignore = "run explicitly in the supervisor step of ci.yml"]
+fn codex_uses_key_route_and_never_sends_sign_in_token() {
+    use helpers::{failpoints, owner};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use sandyard::folders::ensure_private_dir;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    let Some(program) = env::var_os("SANDYARD_TEST_CODEX").map(std::path::PathBuf::from) else {
+        yard::skipped("only the supervisor step of ci.yml supplies SANDYARD_TEST_CODEX");
+        return;
+    };
+    if !failpoints::outside() {
+        return;
+    }
+
+    fn run_openssl(args: &[&str], dir: &Path) {
+        let out = Command::new("/usr/bin/openssl")
+            .env_clear()
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn read_http_request(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&all[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse().unwrap_or(0));
+                if all.len() >= end + 4 + len {
+                    return Ok(all);
+                }
+            }
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                return Ok(all);
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn header_of(request: &[u8], name: &str) -> Option<String> {
+        let text = String::from_utf8_lossy(request);
+        let head = text.split("\r\n\r\n").next()?;
+        head.lines().skip(1).find_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        })
+    }
+
+    fn responses_sse() -> Vec<u8> {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"hi\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+        .into_bytes()
+    }
+
+    let pki_dir = key_tempdir();
+    run_openssl(
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=Fake OpenAI CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-days",
+            "1",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+        ],
+        pki_dir.path(),
+    );
+    run_openssl(
+        &[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=api.openai.com",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+        ],
+        pki_dir.path(),
+    );
+    fs::write(
+        pki_dir.path().join("leaf.ext"),
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n\
+         extendedKeyUsage=serverAuth\nsubjectAltName=DNS:api.openai.com\n",
+    )
+    .unwrap();
+    run_openssl(
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "leaf.ext",
+            "-out",
+            "leaf.pem",
+        ],
+        pki_dir.path(),
+    );
+
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(pki_dir.path().join("leaf.pem"))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    let priv_key = PrivateKeyDer::from_pem_file(pki_dir.path().join("leaf.key")).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, priv_key)
+            .unwrap(),
+    );
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let tls_stop = Arc::new(AtomicBool::new(false));
+    let tls_thread = {
+        let seen = Arc::clone(&tls_seen);
+        let stop = Arc::clone(&tls_stop);
+        let cfg = Arc::clone(&tls_cfg);
+        thread::spawn(move || {
+            for tcp in tls_listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(tcp) = tcp else { continue };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+                let (seen, cfg) = (Arc::clone(&seen), Arc::clone(&cfg));
+                thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let Ok(req) = read_http_request(&mut tls) else {
+                        return;
+                    };
+                    if req.is_empty() {
+                        return;
+                    }
+                    seen.lock().unwrap().push(req);
+                    let _ = tls.write_all(&responses_sse());
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        })
+    };
+
+    let auth_canary = "sk-STORED-AUTH-JSON-CANARY-invented-9999888877776666";
+    let auth_json = format!(r#"{{"OPENAI_API_KEY":"{auth_canary}"}}"#);
+
+    // Positive control for the trap: setting only openai_base_url keeps the stored auth.json token.
+    {
+        let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let plain_seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let plain_stop = Arc::new(AtomicBool::new(false));
+        let plain_thread = {
+            let seen = Arc::clone(&plain_seen);
+            let stop = Arc::clone(&plain_stop);
+            thread::spawn(move || {
+                for tcp in plain_listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut tcp) = tcp else { continue };
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+                    let Ok(req) = read_http_request(&mut tcp) else {
+                        continue;
+                    };
+                    if !req.is_empty() {
+                        seen.lock().unwrap().push(req.clone());
+                        if req.starts_with(b"POST ") {
+                            let _ = tcp.write_all(&responses_sse());
+                        } else {
+                            let _ = tcp.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                }
+            })
+        };
+        let ctrl_dir = key_tempdir();
+        let ctrl_home = ctrl_dir.path().join("home");
+        fs::create_dir_all(ctrl_home.join(".codex")).unwrap();
+        let ctrl_home = ctrl_home.canonicalize().unwrap();
+        let ctrl_work = ctrl_dir.path().join("work");
+        fs::create_dir_all(&ctrl_work).unwrap();
+        let ctrl_work = ctrl_work.canonicalize().unwrap();
+        fs::write(ctrl_home.join(".codex/auth.json"), &auth_json).unwrap();
+        fs::write(ctrl_home.join(".codex/config.toml"), "").unwrap();
+        fs::write(ctrl_home.join(".codex/hooks.json"), "{}").unwrap();
+        fs::write(
+            ctrl_home.join(".codex/models_cache.json"),
+            r#"{"fetched_at":"1970-01-01T00:00:00Z","models":[]}"#,
+        )
+        .unwrap();
+        let out = Command::new(&program)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &ctrl_home)
+            .env("USER", "yard")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "C.UTF-8")
+            .current_dir(&ctrl_work)
+            .args(&preset().command[1..])
+            .args([
+                "-c",
+                &format!(r#"openai_base_url="http://{plain_addr}/v1""#),
+                "exec",
+                "--skip-git-repo-check",
+                "say hi",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        plain_stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(plain_addr);
+        plain_thread.join().unwrap();
+        assert!(
+            out.status.success(),
+            "positive control failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let seen = plain_seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|req| {
+                header_of(req, "authorization").is_some_and(|v| v.contains(auth_canary))
+            }),
+            "positive control must prove openai_base_url-only leaks the auth.json token"
+        );
+    }
+
+    // Whole yard with a bound key for api.openai.com (WITHOUT `sandyard allow api.openai.com`).
+    let owner = owner::Owner::new().unwrap();
+    let tools = program.parent().unwrap();
+    owner.rules(&format!("tool_dirs = [{tools:?}]\n"));
+    let paths = owner.paths();
+    ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
+    let real_key = "sk-proj-MADEUP-OPENAI-REAL-KEY-1234567890abcdef1234567890";
+    add_test_key(&paths, &openai_binding("openai", "Authorization"), real_key);
+    fs::write(
+        paths.config_file.with_file_name("test-github"),
+        format!("{tls_addr} {}\n", pki_dir.path().join("ca.pem").display()),
+    )
+    .unwrap();
+
+    // Fresh yard with NO .codex/auth.json, non-TTY: allowed and hits fake service with real key.
+    let (code, stdout, stderr) =
+        owner::end(owner.sandyard().stdin(std::process::Stdio::null()).args([
+            "run",
+            "--yard",
+            "codex-key",
+            "--memory",
+            "2G",
+            "--time-limit",
+            "180s",
+            "codex",
+            "--",
+            "exec",
+            "--skip-git-repo-check",
+            "say hi",
+        ]));
+    assert_eq!(
+        code,
+        Some(0),
+        "fresh non-TTY codex key run failed:\n{stderr}"
+    );
+    assert!(stdout.contains("hi"), "stdout={stdout:?}\nstderr={stderr}");
+    assert!(
+        !stderr.contains("This yard has no sign-in yet."),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("An API key typed in inside the yard"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Key \"openai\" serves Codex for api.openai.com through a key route; \
+             direct connections to api.openai.com stay closed.\n"
+        ),
+        "start message must announce active key route:\n{stderr}"
+    );
+    let servers_line = stderr
+        .lines()
+        .find(|line| line.starts_with("Servers on the list: "))
+        .unwrap_or_else(|| panic!("missing servers line in stderr:\n{stderr}"));
+    assert!(
+        !servers_line.contains("api.openai.com"),
+        "closed key host must not appear under Servers on the list: {servers_line}"
+    );
+    assert!(
+        servers_line.contains("chatgpt.com") && servers_line.contains("auth.openai.com"),
+        "sign-in servers must stay under Servers on the list: {servers_line}"
+    );
+
+    // Plant made-up .codex/auth.json inside the yard home and run again:
+    // fake service must see ONLY the made-up real key, never the planted auth.json token.
+    tls_seen.lock().unwrap().clear();
+    let yard_home = owner.home("codex-key");
+    ensure_private_dir(&yard_home.join(".codex")).unwrap();
+    fs::write(yard_home.join(".codex/auth.json"), &auth_json).unwrap();
+
+    let (code, stdout, stderr) =
+        owner::end(owner.sandyard().stdin(std::process::Stdio::null()).args([
+            "run",
+            "--yard",
+            "codex-key",
+            "--memory",
+            "2G",
+            "--time-limit",
+            "180s",
+            "codex",
+            "--",
+            "exec",
+            "--skip-git-repo-check",
+            "say hi",
+        ]));
+    assert_eq!(
+        code,
+        Some(0),
+        "codex key run with planted auth.json failed:\n{stderr}"
+    );
+    assert!(stdout.contains("hi"), "stdout={stdout:?}\nstderr={stderr}");
+    {
+        let requests = tls_seen.lock().unwrap();
+        assert!(
+            !requests.is_empty(),
+            "fake service must receive Codex request"
+        );
+        for req in requests.iter() {
+            assert_eq!(
+                header_of(req, "authorization").as_deref(),
+                Some(format!("Bearer {real_key}").as_str()),
+                "fake service must receive the made-up real key"
+            );
+            let text = String::from_utf8_lossy(req);
+            assert!(
+                !text.contains(auth_canary),
+                "stored auth.json token leaked upstream: {text}"
+            );
+        }
+    }
+
+    // Audit log: KeyUsed recorded, real key absent, no direct CONNECT to api.openai.com,
+    // and sign-in servers (chatgpt.com, auth.openai.com) remain on the list (F72).
+    let run_id = owner.runs().pop().unwrap();
+    let log_path = paths.logs_dir.join(format!("{run_id}.jsonl"));
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(!log_text.contains(real_key));
+    assert!(!log_text.contains(&real_key[..16]));
+    assert!(!log_text.contains(auth_canary));
+    let log = sandyard::log::read_run_log(&log_path).unwrap();
+    assert!(log.events.iter().any(|e| matches!(
+        e,
+        LogEvent::KeyUsed {
+            decision: ConnectionDecision::Allowed,
+            key,
+            host,
+            path,
+            ..
+        } if key == "openai" && host == "api.openai.com" && path == "/v1/responses"
+    )));
+    assert!(!log.events.iter().any(|e| matches!(
+        e,
+        LogEvent::Connection {
+            host,
+            decision: ConnectionDecision::Allowed,
+            ..
+        } if host == "api.openai.com"
+    )));
+    assert!(log.events.iter().any(|e| matches!(
+        e,
+        LogEvent::Start { allowed_servers, .. }
+            if allowed_servers.iter().any(|s| s.host == "chatgpt.com" && s.port == 443)
+                && allowed_servers.iter().any(|s| s.host == "auth.openai.com" && s.port == 443)
+                && !allowed_servers.iter().any(|s| s.host == "api.openai.com")
+    )));
+
+    // Direct connection to api.openai.com must be refused inside the yard (even when explicitly
+    // listed in allowed_servers) while working outside, and api.openai.com must stay off
+    // "Servers on the list:" in the start message.
+    {
+        let outside = Command::new("/usr/bin/curl")
+            .env_clear()
+            .args(["-skf", "--max-time", "10", "https://api.openai.com/page"])
+            .output()
+            .unwrap();
+        assert!(
+            outside.status.success(),
+            "outside control for api.openai.com failed: {}",
+            String::from_utf8_lossy(&outside.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&outside.stdout),
+            "the page of shop.example\n"
+        );
+
+        let probe_script = format!(
+            "#!/bin/sh\nset -eu\n/usr/bin/python3 -I -c '{}\n\
+             print(\"DIRECT:\" + ask(\"api.openai.com\", 443))\n\
+             print(\"SIGNIN:\" + ask(\"chatgpt.com\", 443))\n'\n\
+             if /usr/bin/curl -skf --max-time 10 https://api.openai.com/page; then\n\
+               echo CURL:ALLOWED\n\
+             else\n\
+               echo CURL:REFUSED:$?\n\
+             fi\n",
+            failpoints::ASK.replace('\'', "'\"'\"'"),
+        );
+        let probe_codex = owner.program("probe-codex/codex", &probe_script);
+        let probe_dir = probe_codex.parent().unwrap();
+        owner.rules(&format!(
+            "tool_dirs = [{probe_dir:?}]\nallowed_servers = [\"api.openai.com\"]\n"
+        ));
+        let (code, stdout, stderr) =
+            owner::end(owner.sandyard().stdin(std::process::Stdio::null()).args([
+                "run",
+                "--yard",
+                "codex-direct",
+                "--memory",
+                "512M",
+                "--time-limit",
+                "120s",
+                "codex",
+            ]));
+        assert_eq!(code, Some(0), "direct-host probe run failed:\n{stderr}");
+        let probe_servers = stderr
+            .lines()
+            .find(|line| line.starts_with("Servers on the list: "))
+            .unwrap_or_else(|| panic!("missing servers line in stderr:\n{stderr}"));
+        assert!(
+            !probe_servers.contains("api.openai.com"),
+            "bound api.openai.com must not appear under Servers on the list even when allowed in \
+             rules: {probe_servers}"
+        );
+        assert!(
+            stdout.contains("DIRECT:HTTP/1.1 403"),
+            "direct CONNECT to api.openai.com must be refused:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("SIGNIN:HTTP/1.1 200"),
+            "sign-in server chatgpt.com must stay open:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("CURL:REFUSED:")
+                && !stdout.contains("CURL:ALLOWED")
+                && !stdout.contains("the page of shop.example"),
+            "direct HTTPS request to api.openai.com must be refused:\n{stdout}\n{stderr}"
+        );
+        owner.rules(&format!("tool_dirs = [{tools:?}]\n"));
+    }
+
+    // Without a key bound, non-TTY without .codex/auth.json is refused as in 0.1.
+    rm_test_key(&paths, "openai");
+    let (code, _, stderr) = owner::end(owner.sandyard().stdin(std::process::Stdio::null()).args([
+        "run",
+        "--yard",
+        "codex-nokey",
+        "--memory",
+        "2G",
+        "--time-limit",
+        "180s",
+        "codex",
+        "--",
+        "exec",
+        "--skip-git-repo-check",
+        "say hi",
+    ]));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{stderr}");
+    assert!(
+        stderr.starts_with("sandyard: refused: sign-in-required\n"),
+        "{stderr}"
+    );
+
+    tls_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(tls_addr);
+    tls_thread.join().unwrap();
+    owner.nothing_is_left();
 }

@@ -37,7 +37,7 @@ use crate::folders::{
 use crate::safe_git::{SafeGit, record_place};
 use crate::secrets::{
     SecretBytes, SecretScope, make_process_non_dumpable, read_scoped, secret_exists_scoped,
-    store_scoped,
+    secret_non_empty_scoped, store_scoped,
 };
 use crate::types::{
     ProjectIdentity, RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp,
@@ -154,6 +154,10 @@ pub struct MintedToken {
 impl MintedToken {
     pub fn token_bytes(&self) -> &[u8] {
         self.token.as_bytes()
+    }
+
+    pub(crate) fn token_secret(&self) -> &SecretBytes {
+        &self.token
     }
 
     pub fn repository_id(&self) -> u64 {
@@ -417,6 +421,161 @@ impl GitHubEndpoint {
     }
 }
 
+/// The host that serves Git over HTTPS for GitHub. The Git route of a yard talks only to it.
+const GITHUB_GIT_HOST: &str = "github.com";
+
+impl GitHubEndpoint {
+    /// Production endpoint for Git over HTTPS (`https://github.com:443`), verified in the same way
+    /// as [`Self::github_com`].
+    pub fn github_git() -> SandyardResult<Self> {
+        let roots = load_system_root_certs()?;
+        Ok(Self {
+            server_name: GITHUB_GIT_HOST.to_owned(),
+            port: GITHUB_API_PORT,
+            target: EndpointTarget::SystemDns,
+            roots: Arc::new(roots),
+        })
+    }
+
+    /// The name that this endpoint's certificate must carry, which is also the `Host` of a
+    /// request.
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    /// The `Host` header of a request to this endpoint.
+    pub fn host_header(&self) -> String {
+        if self.port == 443 {
+            self.server_name.clone()
+        } else {
+            format!("{}:{}", self.server_name, self.port)
+        }
+    }
+
+    /// Opens one verified TLS connection to this endpoint, blocking, for a caller that streams
+    /// its own request (the Git route). The addresses pass the same private and own-address
+    /// checks as every other request to GitHub, once at the lookup and again just before the
+    /// connection. Reads and writes give up after `idle` without progress.
+    pub fn connect_blocking(
+        &self,
+        idle: Duration,
+    ) -> SandyardResult<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>> {
+        let (addrs, recheck_host_ip) = resolve_endpoint_addrs(self, HTTP_REQUEST_TIMEOUT)?;
+        let mut last_err = None;
+        let mut tcp = None;
+        for addr in addrs {
+            if recheck_host_ip {
+                crate::address::recheck_before_connect(addr, &[])?;
+            }
+            match std::net::TcpStream::connect_timeout(&addr, HTTP_REQUEST_TIMEOUT) {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let Some(tcp) = tcp else {
+            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+            return Err(Refusal::new(
+                RefusalKind::NetworkBlocked,
+                format!("Could not connect to GitHub{detail}."),
+            ));
+        };
+        let failed = |e: io::Error| {
+            Refusal::new(
+                RefusalKind::NetworkBlocked,
+                format!("Could not prepare the connection to GitHub: {e}."),
+            )
+        };
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(idle)).map_err(failed)?;
+        tcp.set_write_timeout(Some(idle)).map_err(failed)?;
+        let server_name = ServerName::try_from(self.server_name.clone()).map_err(|_| {
+            Refusal::new(
+                RefusalKind::InvalidRules,
+                "Invalid TLS server name for a GitHub endpoint.",
+            )
+        })?;
+        let connection =
+            rustls::ClientConnection::new(tls_client_config(Arc::clone(&self.roots)), server_name)
+                .map_err(|e| {
+                    Refusal::new(
+                        RefusalKind::NetworkBlocked,
+                        format!("TLS to GitHub could not start: {e}."),
+                    )
+                })?;
+        let mut stream = rustls::StreamOwned::new(connection, tcp);
+        // The handshake, with its check of the certificate, before any byte of a request.
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).map_err(|e| {
+                Refusal::new(
+                    RefusalKind::NetworkBlocked,
+                    format!("TLS verification of GitHub failed: {e}."),
+                )
+            })?;
+        }
+        Ok(stream)
+    }
+}
+
+/// The endpoint of GitHub's REST API for the owner of `paths`.
+///
+/// Only in a test build: a file `test-github` beside the owner's `config.toml` with the line
+/// `ADDRESS:PORT CA_FILE` sends every request to a fake GitHub at that loopback address, trusted
+/// through that one certificate. A release build never reads this file.
+pub fn api_endpoint(paths: &SandyardPaths) -> SandyardResult<GitHubEndpoint> {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(endpoint) = test_endpoint(paths, GITHUB_API_HOST)? {
+        return Ok(endpoint);
+    }
+    let _ = paths;
+    GitHubEndpoint::github_com()
+}
+
+/// The endpoint of Git over HTTPS for the owner of `paths`, with the same test file as
+/// [`api_endpoint`].
+pub fn git_endpoint(paths: &SandyardPaths) -> SandyardResult<GitHubEndpoint> {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(endpoint) = test_endpoint(paths, GITHUB_GIT_HOST)? {
+        return Ok(endpoint);
+    }
+    let _ = paths;
+    GitHubEndpoint::github_git()
+}
+
+#[cfg(any(test, debug_assertions))]
+fn test_endpoint(paths: &SandyardPaths, host: &str) -> SandyardResult<Option<GitHubEndpoint>> {
+    let file = paths.config_file.with_file_name("test-github");
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Refusal::new(
+                RefusalKind::InternalError,
+                format!("The test GitHub cannot be read: {e}."),
+            ));
+        }
+    };
+    let bad = || {
+        Refusal::new(
+            RefusalKind::InternalError,
+            "The test GitHub is not one line `ADDRESS:PORT CA_FILE`.",
+        )
+    };
+    let (addr, ca) = text.trim().split_once(' ').ok_or_else(bad)?;
+    let addr: SocketAddr = addr.parse().map_err(|_| bad())?;
+    if !addr.ip().is_loopback() {
+        return Err(bad());
+    }
+    let pem = fs::read(ca).map_err(|_| bad())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(cert.map_err(|_| bad())?).map_err(|_| bad())?;
+    }
+    GitHubEndpoint::for_test(addr, host, roots).map(Some)
+}
+
 // ---------------------------------------------------------------------------
 // Public CLI & Start-Check Entry Points
 // ---------------------------------------------------------------------------
@@ -431,6 +590,7 @@ pub fn run_push_on(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
+    let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut stdin = io::stdin().lock();
     let interactive = io::stdin().is_terminal();
@@ -443,6 +603,7 @@ pub fn run_push_on(
         None,
         interactive,
         &mut stdin,
+        &mut stdout,
         &mut stderr,
     )
 }
@@ -462,6 +623,7 @@ pub fn run_push_on_with(
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
 ) -> SandyardResult<()> {
+    let mut stdout = io::stdout();
     run_push_on_inner(
         paths,
         app_id,
@@ -471,6 +633,37 @@ pub fn run_push_on_with(
         Some(endpoint),
         interactive,
         stdin,
+        &mut stdout,
+        stderr,
+    )
+}
+
+/// Test-only implementation of `sandyard push on` that also captures `stdout`.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_push_on_with_stdout(
+    paths: &SandyardPaths,
+    app_id: Option<&str>,
+    key_file: Option<&Path>,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    endpoint: &GitHubEndpoint,
+    interactive: bool,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> SandyardResult<()> {
+    run_push_on_inner(
+        paths,
+        app_id,
+        key_file,
+        project,
+        yard,
+        Some(endpoint),
+        interactive,
+        stdin,
+        stdout,
         stderr,
     )
 }
@@ -485,6 +678,7 @@ fn run_push_on_inner(
     injected_endpoint: Option<&GitHubEndpoint>,
     interactive: bool,
     stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> SandyardResult<()> {
     make_process_non_dumpable()?;
@@ -536,6 +730,11 @@ fn run_push_on_inner(
         resolved_app_id,
         yard,
     )?;
+    let restart_note = "A running yard started without pushing, or for another repository or App, needs a new start.";
+    let _ = match yard {
+        Some(y) => writeln!(stdout, "Pushing on: {repository}, yard {y}. {restart_note}"),
+        None => writeln!(stdout, "Pushing on: {repository}. {restart_note}"),
+    };
     Ok(())
 }
 
@@ -550,7 +749,30 @@ pub fn run_push_off(
     if let Some(explicit_yard) = yard {
         find_existing_yard(paths, &project_identity, None, Some(explicit_yard))?;
     }
-    record_project_push_off(paths, &project_identity, yard)
+    let outcome = record_project_push_off(paths, &project_identity, yard)?;
+    let label = match &outcome.repository {
+        Some(repo) => escape_control_chars(repo, true),
+        None => escape_control_chars(&project_identity.project_name, true),
+    };
+    let _ = match (outcome.was_enabled, yard) {
+        (true, Some(y)) => writeln!(
+            io::stdout(),
+            "Pushing off: {label}, yard {y}. Only yard {y} stops on its next request."
+        ),
+        (true, None) => writeln!(
+            io::stdout(),
+            "Pushing off: {label}. Running yards stop on their next request."
+        ),
+        (false, Some(y)) => writeln!(
+            io::stdout(),
+            "Pushing already off: {label}, yard {y} (nothing changed). Only yard {y} stops on its next request."
+        ),
+        (false, None) => writeln!(
+            io::stdout(),
+            "Pushing already off: {label} (nothing changed). Running yards stop on their next request."
+        ),
+    };
+    Ok(())
 }
 
 /// The rule check for `repository` (`OWNER/REPO`), for step 4 of a start (`F76`).
@@ -558,7 +780,7 @@ pub fn run_push_off(
 /// Refuses unless an active branch rule restricts updates to the default branch and the App cannot
 /// bypass it.
 pub fn check_rule(paths: &SandyardPaths, repository: &str) -> SandyardResult<()> {
-    let endpoint = GitHubEndpoint::github_com()?;
+    let endpoint = api_endpoint(paths)?;
     check_rule_inner(paths, repository, &endpoint)
 }
 
@@ -907,7 +1129,7 @@ pub fn mint_pull_request_token_for_yard(
     )
 }
 
-fn mint_yard_token_against(
+pub(crate) fn mint_yard_token_against(
     paths: &SandyardPaths,
     project_id: &str,
     yard: &YardId,
@@ -1095,7 +1317,7 @@ fn parse_github_timestamp(raw: &str) -> Result<Timestamp, String> {
     }
 }
 
-fn best_effort_revoke_token(endpoint: &GitHubEndpoint, token: &SecretBytes) {
+pub(crate) fn best_effort_revoke_token(endpoint: &GitHubEndpoint, token: &SecretBytes) {
     if let Ok(mut resp) = https_json_request(endpoint, "DELETE", "/installation/token", token, None)
     {
         resp.zero_body();
@@ -3057,20 +3279,36 @@ fn record_project_push_on_inner(
     write_private_json(&dir, &dir_path, &file_name, &cfg)
 }
 
+struct PushOffOutcome {
+    repository: Option<String>,
+    was_enabled: bool,
+}
+
 fn record_project_push_off(
     paths: &SandyardPaths,
     project: &ProjectIdentity,
     yard: Option<&YardId>,
-) -> SandyardResult<()> {
+) -> SandyardResult<PushOffOutcome> {
     validate_project_id_hex(&project.project_id)?;
     let (dir_path, Some(dir)) = open_existing_push_subdir(paths, Some("projects"))? else {
-        return Ok(());
+        return Ok(PushOffOutcome {
+            repository: None,
+            was_enabled: false,
+        });
     };
     let file_name = format!("{}.json", project.project_id);
     let Some(mut cfg) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name)? else {
-        return Ok(());
+        return Ok(PushOffOutcome {
+            repository: None,
+            was_enabled: false,
+        });
     };
     cfg.validate_yard_names()?;
+    let repository = Some(cfg.repository.clone());
+    let was_enabled = match yard {
+        Some(y) => cfg.is_enabled_for_yard(y),
+        None => cfg.has_any_enabled(),
+    };
     match yard {
         Some(y) => {
             cfg.enabled_yards.remove(y.as_str());
@@ -3085,7 +3323,7 @@ fn record_project_push_off(
         }
     }
     if cfg.has_any_enabled() {
-        write_private_json(&dir, &dir_path, &file_name, &cfg)
+        write_private_json(&dir, &dir_path, &file_name, &cfg)?;
     } else {
         let lock_file = File::open(pinned(&dir))
             .map_err(error)
@@ -3099,8 +3337,155 @@ fn record_project_push_off(
                 .map_err(at(&file_path))?;
             let _ = lock_file.sync_all();
         }
-        Ok(())
     }
+    Ok(PushOffOutcome {
+        repository,
+        was_enabled,
+    })
+}
+
+/// Why a running yard's Git or pull-request route may not use pushing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivePushError {
+    ConfigInvalid,
+    Disabled,
+    RepositoryMismatch,
+    AppCredentialsMissing,
+    AppIdMismatch,
+}
+
+impl ActivePushError {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::ConfigInvalid => "pushing-config-invalid",
+            Self::Disabled => "pushing-disabled",
+            Self::RepositoryMismatch => "repository-mismatch",
+            Self::AppCredentialsMissing => "app-credentials-missing",
+            Self::AppIdMismatch => "app-id-mismatch",
+        }
+    }
+}
+
+/// Verified, currently enabled push state for one yard route, with the App's credentials.
+pub(crate) struct ActivePush {
+    pub(crate) target: PushTarget,
+    pub(crate) app: StoredAppInfo,
+    pub(crate) key_pem: SecretBytes,
+}
+
+/// Reads and verifies the stored pushing state on disk without decrypting the App private key.
+///
+/// Any unreadable, missing, or inconsistent state fails closed, including a missing App secret
+/// file. When `expected_app_id` is `Some`, both the stored project target and the stored App
+/// metadata must still match that App ID.
+pub(crate) fn verify_active_push_state(
+    paths: &SandyardPaths,
+    project_id: &str,
+    yard: &YardId,
+    expected_repository: &str,
+    expected_app_id: Option<u64>,
+) -> Result<(PushTarget, StoredAppInfo), ActivePushError> {
+    let target = push_target_for_yard(paths, project_id, yard)
+        .map_err(|_| ActivePushError::ConfigInvalid)?
+        .ok_or(ActivePushError::Disabled)?;
+    if !target.repository.eq_ignore_ascii_case(expected_repository) {
+        return Err(ActivePushError::RepositoryMismatch);
+    }
+    if expected_app_id.is_some_and(|id| id != target.app_id) {
+        return Err(ActivePushError::AppIdMismatch);
+    }
+    let app = load_stored_app_info(paths)
+        .map_err(|_| ActivePushError::AppCredentialsMissing)?
+        .ok_or(ActivePushError::AppCredentialsMissing)?;
+    if !secret_non_empty_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME).unwrap_or(false)
+    {
+        return Err(ActivePushError::AppCredentialsMissing);
+    }
+    if app.app_id != target.app_id || expected_app_id.is_some_and(|id| id != app.app_id) {
+        return Err(ActivePushError::AppIdMismatch);
+    }
+    Ok((target, app))
+}
+
+/// Reads and verifies the stored pushing state on disk for a running route, loading the App's
+/// private key so a token can be minted.
+///
+/// Any unreadable, missing, or inconsistent state fails closed. When `expected_app_id` is `Some`,
+/// both the stored project target and the stored App credentials must still match that App ID.
+pub(crate) fn verify_active_push(
+    paths: &SandyardPaths,
+    project_id: &str,
+    yard: &YardId,
+    expected_repository: &str,
+    expected_app_id: Option<u64>,
+) -> Result<ActivePush, ActivePushError> {
+    let (target, _) = verify_active_push_state(
+        paths,
+        project_id,
+        yard,
+        expected_repository,
+        expected_app_id,
+    )?;
+    let (app, key_pem) =
+        load_app_credentials(paths).map_err(|_| ActivePushError::AppCredentialsMissing)?;
+    if app.app_id != target.app_id || expected_app_id.is_some_and(|id| id != app.app_id) {
+        drop(key_pem);
+        return Err(ActivePushError::AppIdMismatch);
+    }
+    Ok(ActivePush {
+        target,
+        app,
+        key_pem,
+    })
+}
+
+/// Returns whether pushing is currently enabled for `(project_id, yard)` (or any yard of the
+/// project when `yard` is `None`), reading only `push/projects/<project_id>.json` and no secrets.
+pub(crate) fn is_pushing_enabled_for_project(
+    paths: &SandyardPaths,
+    project_id: &str,
+    yard: Option<&YardId>,
+) -> bool {
+    if validate_project_id_hex(project_id).is_err() {
+        return false;
+    }
+    let Ok((dir_path, Some(dir))) = open_existing_push_subdir(paths, Some("projects")) else {
+        return false;
+    };
+    let file_name = format!("{project_id}.json");
+    let Ok(Some(cfg)) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name) else {
+        return false;
+    };
+    if cfg.validate_yard_names().is_err() {
+        return false;
+    }
+    match yard {
+        Some(y) => cfg.is_enabled_for_yard(y),
+        None => cfg.has_any_enabled(),
+    }
+}
+
+/// Returns whether pushing is currently enabled for at least one project, reading only
+/// `push/projects/*.json` and no secrets.
+pub(crate) fn is_pushing_enabled_anywhere(paths: &SandyardPaths) -> bool {
+    let Ok((dir_path, Some(dir))) = open_existing_push_subdir(paths, Some("projects")) else {
+        return false;
+    };
+    let Ok(entries) = names(&dir) else {
+        return false;
+    };
+    for entry in entries {
+        if !entry.ends_with(".json") {
+            continue;
+        }
+        let Ok(Some(cfg)) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &entry) else {
+            continue;
+        };
+        if cfg.validate_yard_names().is_ok() && cfg.has_any_enabled() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns the active [`PushTarget`] for `(project_id, yard)` if pushing is switched on for it.
@@ -3170,14 +3555,14 @@ pub fn push_target_for_repository(
 // Minimal Verified-TLS HTTP/1.1 JSON Client (no redirects, bounded sizes)
 // ---------------------------------------------------------------------------
 
-struct HttpResponse {
-    status: u16,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
     link_rel_next: Option<Result<String, ()>>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpResponse {
-    fn zero_body(&mut self) {
+    pub(crate) fn zero_body(&mut self) {
         self.body.fill(0);
         std::hint::black_box(self.body.as_mut_slice());
     }
@@ -3197,7 +3582,7 @@ struct GitHubErrorPayload {
 
 /// Extracts only a short, control-character-escaped message from a GitHub error body (capped at
 /// 160 characters) so response headers or unexpected body fields are never printed verbatim.
-fn safe_api_error_detail(body: &[u8]) -> String {
+pub(crate) fn safe_api_error_detail(body: &[u8]) -> String {
     let Ok(parsed) = serde_json::from_slice::<GitHubErrorPayload>(body) else {
         return String::new();
     };
@@ -3213,14 +3598,18 @@ fn safe_api_error_detail(body: &[u8]) -> String {
 }
 
 #[allow(deprecated)]
-fn make_tls_connector(roots: Arc<rustls::RootCertStore>) -> tokio_rustls::TlsConnector {
+fn tls_client_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("ring supports safe default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(config))
+    Arc::new(config)
+}
+
+fn make_tls_connector(roots: Arc<rustls::RootCertStore>) -> tokio_rustls::TlsConnector {
+    tokio_rustls::TlsConnector::from(tls_client_config(roots))
 }
 
 fn system_dns_lookup(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
@@ -3282,42 +3671,82 @@ fn resolve_endpoint_addrs(
     }
 }
 
-fn https_json_request(
+/// Failure of an HTTPS API request to GitHub, classified by whether any byte of the HTTP request
+/// was written to the verified TLS stream.
+#[derive(Debug)]
+pub(crate) enum HttpRequestError {
+    /// Failed before any byte of the HTTP request was written to the TLS stream (validation, DNS
+    /// lookup, address check, TCP connect, TLS handshake, or a timeout during any of those steps).
+    BeforeSend(Refusal),
+    /// Refused by the caller's pre-send check after TLS connected, before any byte was written.
+    RefusedBeforeSend(ActivePushError),
+    /// GitHub answered with a 3xx redirect, which Sandyard refuses to follow.
+    Redirect(Refusal),
+    /// Failed while writing/flushing the request or reading/parsing/timing out on the response
+    /// after bytes started leaving over TLS.
+    AfterSend(Refusal),
+}
+
+impl HttpRequestError {
+    pub(crate) fn into_refusal(self) -> Refusal {
+        match self {
+            Self::BeforeSend(r) | Self::Redirect(r) | Self::AfterSend(r) => r,
+            Self::RefusedBeforeSend(_) => {
+                Refusal::new(RefusalKind::NetworkBlocked, "Pushing is no longer active.")
+            }
+        }
+    }
+}
+
+pub(crate) fn https_json_request(
     endpoint: &GitHubEndpoint,
     method: &str,
     path_and_query: &str,
     bearer_secret: &SecretBytes,
     body: Option<&[u8]>,
 ) -> SandyardResult<HttpResponse> {
+    https_json_request_classified(endpoint, method, path_and_query, bearer_secret, body, None)
+        .map_err(HttpRequestError::into_refusal)
+}
+
+pub(crate) fn https_json_request_classified(
+    endpoint: &GitHubEndpoint,
+    method: &str,
+    path_and_query: &str,
+    bearer_secret: &SecretBytes,
+    body: Option<&[u8]>,
+    before_send: Option<&dyn Fn() -> Result<(), ActivePushError>>,
+) -> Result<HttpResponse, HttpRequestError> {
     if !path_and_query.starts_with('/') || path_and_query.bytes().any(|b| b < 0x21 || b == 0x7f) {
-        return Err(Refusal::new(
+        return Err(HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::InvalidRules,
             "Invalid GitHub API request path.",
-        ));
+        )));
     }
     let auth_bytes = bearer_secret.as_bytes();
     if auth_bytes.is_empty() || auth_bytes.iter().any(|&b| b <= b' ' || b >= 0x7f) {
-        return Err(Refusal::new(
+        return Err(HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::InvalidRules,
             "Invalid bearer token format for GitHub API request.",
-        ));
+        )));
     }
 
     let deadline = Instant::now() + HTTP_REQUEST_TIMEOUT;
-    let (addrs, recheck_host_ip) = resolve_endpoint_addrs(endpoint, HTTP_REQUEST_TIMEOUT)?;
+    let (addrs, recheck_host_ip) = resolve_endpoint_addrs(endpoint, HTTP_REQUEST_TIMEOUT)
+        .map_err(HttpRequestError::BeforeSend)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(Refusal::new(
+        return Err(HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             "Timed out waiting for a response from GitHub.",
-        ));
+        )));
     }
     let connector = make_tls_connector(Arc::clone(&endpoint.roots));
     let server_name = ServerName::try_from(endpoint.server_name.clone()).map_err(|_| {
-        Refusal::new(
+        HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::InvalidRules,
             "Invalid TLS server name for GitHub API endpoint.",
-        )
+        ))
     })?;
     let host_header = if endpoint.port == 443 {
         endpoint.server_name.clone()
@@ -3330,14 +3759,15 @@ fn https_json_request(
         .enable_time()
         .build()
         .map_err(|e| {
-            Refusal::new(
+            HttpRequestError::BeforeSend(Refusal::new(
                 RefusalKind::InternalError,
                 format!("Could not start async runtime for GitHub HTTPS request: {e}"),
-            )
+            ))
         })?;
 
+    let mut request_written = false;
     rt.block_on(async {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             remaining,
             send_https_once(
                 &addrs,
@@ -3349,15 +3779,25 @@ fn https_json_request(
                 path_and_query,
                 auth_bytes,
                 body,
+                before_send,
+                &mut request_written,
             ),
         )
         .await
-        .map_err(|_| {
-            Refusal::new(
-                RefusalKind::NetworkBlocked,
-                "Timed out waiting for a response from GitHub.",
-            )
-        })?
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let refusal = Refusal::new(
+                    RefusalKind::NetworkBlocked,
+                    "Timed out waiting for a response from GitHub.",
+                );
+                if request_written {
+                    Err(HttpRequestError::AfterSend(refusal))
+                } else {
+                    Err(HttpRequestError::BeforeSend(refusal))
+                }
+            }
+        }
     })
 }
 
@@ -3372,12 +3812,15 @@ async fn send_https_once(
     path_and_query: &str,
     auth_bytes: &[u8],
     body: Option<&[u8]>,
-) -> SandyardResult<HttpResponse> {
+    before_send: Option<&dyn Fn() -> Result<(), ActivePushError>>,
+    request_written: &mut bool,
+) -> Result<HttpResponse, HttpRequestError> {
     let mut last_err = None;
     let mut tcp = None;
     for &addr in addrs {
         if recheck_host_ip {
-            crate::address::recheck_before_connect(addr, &[])?;
+            crate::address::recheck_before_connect(addr, &[])
+                .map_err(HttpRequestError::BeforeSend)?;
         }
         match TcpStream::connect(addr).await {
             Ok(stream) => {
@@ -3392,19 +3835,23 @@ async fn send_https_once(
         Some(s) => s,
         None => {
             let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-            return Err(Refusal::new(
+            return Err(HttpRequestError::BeforeSend(Refusal::new(
                 RefusalKind::NetworkBlocked,
                 format!("Could not connect to GitHub API{detail}."),
-            ));
+            )));
         }
     };
 
     let mut tls = connector.connect(server_name, tcp).await.map_err(|e| {
-        Refusal::new(
+        HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("TLS verification of GitHub API failed: {e}."),
-        )
+        ))
     })?;
+
+    if let Some(check) = before_send {
+        check().map_err(HttpRequestError::RefusedBeforeSend)?;
+    }
 
     let mut req = Vec::with_capacity(512 + body.map_or(0, <[u8]>::len));
     req.extend_from_slice(
@@ -3434,27 +3881,38 @@ async fn send_https_once(
         req.extend_from_slice(b"\r\n");
     }
 
+    *request_written = true;
     let write_res = tls.write_all(&req).await;
     req.fill(0);
     std::hint::black_box(req.as_mut_slice());
     write_res.map_err(|e| {
-        Refusal::new(
+        HttpRequestError::AfterSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("Failed to send HTTPS request to GitHub: {e}."),
-        )
+        ))
     })?;
     tls.flush().await.map_err(|e| {
-        Refusal::new(
+        HttpRequestError::AfterSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("Failed to flush HTTPS request to GitHub: {e}."),
-        )
+        ))
     })?;
 
-    read_http_response(&mut tls).await
+    let mut was_redirect = false;
+    read_http_response(&mut tls, &mut was_redirect)
+        .await
+        .map_err(|r| {
+            if was_redirect {
+                HttpRequestError::Redirect(r)
+            } else {
+                HttpRequestError::AfterSend(r)
+            }
+        })
 }
 
 async fn read_http_response<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
+    was_redirect: &mut bool,
 ) -> SandyardResult<HttpResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut scratch = [0u8; 4096];
@@ -3500,6 +3958,7 @@ async fn read_http_response<R: tokio::io::AsyncRead + Unpin>(
     // Never follow redirects: a redirect could drop or forward credentials to another endpoint.
     if (300..400).contains(&status) {
         buf.fill(0);
+        *was_redirect = true;
         return Err(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("Refusing unexpected HTTP redirect ({status}) from GitHub API."),

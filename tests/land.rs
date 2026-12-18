@@ -2525,6 +2525,7 @@ fn diff_and_land_through_both_walls() {
     // Sandyard looks for its helper, for nono and for the empty root folder beside itself.
     for (from, name) in [
         ("target/nono/nono", "nono"),
+        ("target/pixi/pixi", "pixi"),
         (env!("CARGO_BIN_EXE_sandyard"), "sandyard"),
         (env!("CARGO_BIN_EXE_sandyard-wall"), "sandyard-wall"),
     ] {

@@ -671,6 +671,10 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
                 (ConnectionDecision::Allowed, EventSource::Nono) => {
                     format!("  passed   {host}, port {port}, from nono to the filter.\n")
                 }
+                // A route of the run: the filter has handed it to the route process.
+                (ConnectionDecision::Allowed, EventSource::Filter) if rule == "route" => {
+                    format!("  allowed  {host}, port {port}, to a route of this run.\n")
+                }
                 (ConnectionDecision::Allowed, _) => format!("  allowed  {host}, port {port}.\n"),
             };
             let to = address.map_or(String::new(), |a| format!(", address {a}"));
@@ -748,9 +752,10 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             number,
             reason,
         } => {
-            let what = match decision {
-                ConnectionDecision::Allowed => "opened",
-                ConnectionDecision::Blocked => "REFUSED",
+            let what = match (decision, number) {
+                (ConnectionDecision::Allowed, Some(_)) => "opened",
+                (ConnectionDecision::Allowed, None) => "result unknown",
+                (ConnectionDecision::Blocked, _) => "REFUSED",
             };
             let number = number.map_or(String::new(), |n| format!(", number {n}"));
             let why = reason

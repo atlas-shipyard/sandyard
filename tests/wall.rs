@@ -9,7 +9,7 @@ use sandyard::{
     wall::{INSIDE_CA_BUNDLE, build_mount_plan, detect_ca_bundle, open_root_dir},
 };
 use std::{
-    ffi::OsString,
+    ffi::{OsString, c_void},
     fs,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -101,12 +101,19 @@ fn sockets_and_control_groups_of_the_computer_are_missing() {
 }
 
 /// A shared memory segment of the computer. It is removed at the end, also when the test fails.
-struct Segment(i32);
+/// The second field is the attachment the test keeps, or null when there is none.
+struct Segment(i32, *mut c_void);
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        // SAFETY: plain numbers and no structure. The number is the one of our own segment.
-        unsafe { libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut()) };
+        if self.0 >= 0 {
+            // SAFETY: plain numbers and no structure. The number is the one of our own segment.
+            unsafe { libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut()) };
+        }
+        if !self.1.is_null() {
+            // SAFETY: plain numbers and no structure. The address is the one our own shmat returned.
+            unsafe { libc::shmdt(self.1) };
+        }
     }
 }
 
@@ -128,8 +135,21 @@ else:
     ctypes.memmove(place, sys.argv[2].encode() + b'\\0', len(sys.argv[2]) + 1)
 ";
     // SAFETY: plain numbers. It makes a new segment, which only this user may open.
-    let segment = Segment(unsafe { libc::shmget(libc::IPC_PRIVATE, 64, 0o600) });
+    let mut segment = Segment(
+        unsafe { libc::shmget(libc::IPC_PRIVATE, 64, 0o600) },
+        std::ptr::null_mut(),
+    );
     assert!(segment.0 >= 0, "{}", std::io::Error::last_os_error());
+    // The test stays attached from creation to the end: a logout may remove the segments of a
+    // user, and an attached segment is only marked for removal, so the controls still find it.
+    // SAFETY: plain numbers and a null address, so the kernel chooses the place to map.
+    let address = unsafe { libc::shmat(segment.0, std::ptr::null(), 0) };
+    assert!(
+        address != usize::MAX as *mut c_void,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    segment.1 = address;
     let id = segment.0.to_string();
     let reach = |word| ["/usr/bin/python3", "-I", "-c", REACH, &id, word];
     let outside = |word| limits().run(&reach(word).map(Into::into));

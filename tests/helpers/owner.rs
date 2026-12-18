@@ -105,8 +105,13 @@ impl Owner {
     pub fn program(&self, name: &str, text: &str) -> PathBuf {
         let path = self.base.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, text).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut src = path.as_os_str().to_owned();
+        src.push(".src");
+        let src = PathBuf::from(src);
+        fs::write(&src, text).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        super::install(&src, &path);
+        fs::remove_file(&src).unwrap();
         path
     }
 

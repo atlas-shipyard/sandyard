@@ -1,0 +1,1062 @@
+//! F106 to F111: pinned `pixi` in every yard, server rules, environment, PATH order,
+//! diff risk, disk accounting, host invariance, and real `conda-forge` installs.
+
+mod helpers;
+
+use helpers::{
+    failpoints::{self, Lab},
+    owner::{Owner, end},
+    terminal::Window,
+};
+use sandyard::{
+    conda::{
+        CONDA_SERVER, INSIDE_PIXI_BIN, INSIDE_PIXI_CACHE_DIR, INSIDE_PIXI_DIR, INSIDE_PIXI_HOME,
+        PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION,
+    },
+    presets::get_preset,
+    types::{PresetKind, REFUSAL_EXIT_CODE, RefusalKind},
+};
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[used]
+// SAFETY: `role` is a plain `extern "C" fn()` registered in `.init_array` so `Lab` failpoints
+// run before the Rust test harness spawns threads.
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn role() {
+        failpoints::roles();
+    }
+    role
+};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    helpers::failpoints::git(dir, args)
+}
+
+fn target_pixi() -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pixi/pixi");
+    assert!(
+        path.is_file(),
+        "put pixi {PIXI_REQUIRED_VERSION} at {path:?}, see the CI file"
+    );
+    path
+}
+
+fn make_executable(path: &Path, body: &str) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat >\"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
+#[test]
+fn f106_pixi_in_yard_is_pinned_readonly_and_non_writable() {
+    let Some(owner) = Owner::new() else { return };
+    // Use a private copy so parallel tests executing `target/pixi/pixi` cannot cause ETXTBSY.
+    let bin_pixi = owner.base.join("bin/pixi");
+    fs::remove_file(&bin_pixi).unwrap();
+    fs::copy(target_pixi(), &bin_pixi).unwrap();
+    fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Positive control outside the yard: pinned pixi prints its version and a throwaway copy
+    // is writable.
+    let outside_ver = Command::new(target_pixi())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(outside_ver.status.success(), "{outside_ver:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&outside_ver.stdout).trim(),
+        format!("pixi {PIXI_REQUIRED_VERSION}")
+    );
+    let writable_probe = owner.base.join("outside-writable");
+    fs::write(&writable_probe, b"before").unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&writable_probe)
+        .unwrap()
+        .write_all(b"-after")
+        .unwrap();
+    assert_eq!(fs::read(&writable_probe).unwrap(), b"before-after");
+
+    // `sandyard check` passes with the pinned binary.
+    let check = owner.sandyard().arg("check").output().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_out.contains(&format!(
+            "pixi: passed (pixi {PIXI_REQUIRED_VERSION} checksum matched)"
+        )),
+        "{check_out}"
+    );
+
+    // Inside the yard: `pixi` runs from /run/pixi/pixi, writing/changing /run/pixi fails before
+    // `pixi` runs, and `pixi --version` prints the pinned version.
+    let probe = r#"
+set -eu
+test "$(command -v pixi)" = "/run/pixi/pixi"
+test "$(ls -A /run/pixi)" = "pixi"
+python3 - <<'PY'
+import errno, os
+for path, expected in [
+    ("/run/pixi/pixi", (errno.EROFS, errno.EACCES)),
+    ("/run/pixi/extra", (errno.EACCES, errno.EROFS)),
+    ("/run/pixi/sh", (errno.EACCES, errno.EROFS)),
+]:
+    try:
+        with open(path, "ab") as f:
+            f.write(b"x")
+        raise AssertionError(f"unexpected write success on {path}")
+    except OSError as e:
+        assert e.errno in expected, f"{path}: got errno {e.errno} ({e})"
+        print(f"refused:{path}:{e.errno}")
+for op_name, op in [
+    ("chmod", lambda: os.chmod("/run/pixi/pixi", 0o777)),
+    ("unlink", lambda: os.unlink("/run/pixi/pixi")),
+]:
+    try:
+        op()
+        raise AssertionError(f"unexpected {op_name} success on /run/pixi/pixi")
+    except OSError as e:
+        assert e.errno in (errno.EROFS, errno.EACCES), f"{op_name}: got errno {e.errno} ({e})"
+PY
+pixi --version
+"#;
+    let (code, out, err) = end(&mut owner.script(probe));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(
+        out.contains(&format!("pixi {PIXI_REQUIRED_VERSION}")),
+        "{out}"
+    );
+    assert!(out.contains("refused:/run/pixi/pixi:"), "{out}");
+    assert!(out.contains("refused:/run/pixi/extra:"), "{out}");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn f106_missing_tampered_symlinked_or_writable_pixi_refuses_start() {
+    let Some(owner) = Owner::new() else { return };
+    let bin_pixi = owner.base.join("bin/pixi");
+    let mark = owner.base.join("should-not-run");
+    let real_bytes = fs::read(target_pixi()).unwrap();
+
+    let assert_refused = |expected_err: &str| {
+        let check = owner.sandyard().arg("check").output().unwrap();
+        assert_eq!(check.status.code(), Some(REFUSAL_EXIT_CODE), "{check:?}");
+        let check_out = String::from_utf8_lossy(&check.stdout);
+        assert!(check_out.contains("pixi: failed"), "{check_out}");
+        assert!(check_out.contains(expected_err), "{check_out}");
+        assert!(check_out.contains(PIXI_BINARY_SHA256), "{check_out}");
+
+        let (code, _, err) = end(&mut owner.run(&["--", "/usr/bin/touch", mark.to_str().unwrap()]));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+        assert!(err.contains("Missing protections: pixi."), "{err}");
+        assert!(err.contains(expected_err), "{err}");
+        assert!(!mark.exists(), "command must not run when pixi check fails");
+    };
+
+    // 1. Missing binary.
+    fs::remove_file(&bin_pixi).unwrap();
+    assert_refused("pixi is not installed.");
+
+    // 2. Changed byte.
+    let mut changed = real_bytes.clone();
+    let mid = changed.len() / 2;
+    changed[mid] ^= 1;
+    let src = owner.base.join("tampered-pixi");
+    fs::write(&src, &changed).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, &bin_pixi);
+    fs::remove_file(&src).unwrap();
+    assert_refused("its checksum is");
+
+    // 3. Symlink in place of the binary.
+    fs::remove_file(&bin_pixi).unwrap();
+    let target = owner.base.join("symlink-target");
+    fs::write(&target, &real_bytes).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&target, &bin_pixi).unwrap();
+    assert_refused("link or cannot be opened");
+
+    // 4. Writable by others (0o777).
+    fs::remove_file(&bin_pixi).unwrap();
+    helpers::install(&target_pixi(), &bin_pixi);
+    fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_refused("others can write to it");
+
+    // Positive control: a hard-linked copy (like nono) is accepted and allows both check and run.
+    fs::remove_file(&bin_pixi).unwrap();
+    fs::hard_link(target_pixi(), &bin_pixi).unwrap();
+    fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o755)).unwrap();
+    let check_hl = owner.sandyard().arg("check").output().unwrap();
+    assert!(check_hl.status.success(), "{check_hl:?}");
+    let (code, _, err) = end(&mut owner.run(&["--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{err}");
+    owner.nothing_is_left();
+}
+
+/// Sees the supervisor's own `pixi` check independently of the launcher's check: holds a start
+/// right after `Step::Lock` (after `sandyard run` passed `require_all_protections`), swaps `pixi`
+/// to another runnable executable, releases the hold, and proves the supervisor refuses without
+/// running it.
+#[test]
+fn f106_supervisor_rechecks_pixi_after_launcher_check() {
+    let Some(lab) = Lab::new() else { return };
+    lab.fail("hold Lock");
+    let mut child = lab
+        .sandyard()
+        .args(["run", "--", "/bin/sh", "-c", "pixi --version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the supervisor has bound `RUN.ctl` and reached `Step::Lock`.
+    let yards = lab.paths().yards_dir;
+    let end_wait = Instant::now() + Duration::from_secs(30);
+    let mut reached = false;
+    while Instant::now() < end_wait {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if let Ok(entries) = fs::read_dir(&yards) {
+            for entry in entries.flatten() {
+                let lock = entry.path().join(".lock");
+                if fs::read_to_string(lock).is_ok_and(|s| !s.trim().is_empty()) {
+                    reached = true;
+                    break;
+                }
+            }
+        }
+        if reached {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reached, "supervisor did not reach hold at Step::Lock");
+
+    // Launcher check already passed; now swap `bin/pixi` before the supervisor runs its check.
+    let swapped = lab.base.join("swapped-pixi");
+    make_executable(&swapped, "#!/bin/sh\necho SWAPPED_PIXI_RAN\n");
+    fs::rename(&swapped, lab.base.join("bin/pixi")).unwrap();
+    lab.release();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!lab.hold_ran_out(), "hold timed out without release");
+    assert_eq!(output.status.code(), Some(REFUSAL_EXIT_CODE), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("SWAPPED_PIXI_RAN"), "{stdout}");
+    assert!(stderr.contains("is not pixi 0.87.0"), "{stderr}");
+    assert_eq!(lab.clean_dead_runs(), 0);
+    assert!(lab.run_files().is_empty());
+}
+
+/// Concurrent `prepare_copy` failure and `pixi` checksum failure (plus `stop` during start) must
+/// join cleanly, never mount/start anything, and leave no leftovers behind.
+#[test]
+fn f106_concurrent_copy_and_pixi_failures_leave_nothing_behind() {
+    let Some(lab) = Lab::new() else { return };
+    let mark = lab.base.join("should-not-run");
+
+    // Replace `bin/pixi` with a tampered byte and break `project/.git/objects` so both the
+    // background `pixi` hash and `prepare_copy` fail concurrently inside supervisor `start`.
+    let bin_pixi = lab.base.join("bin/pixi");
+    let mut bad = fs::read(target_pixi()).unwrap();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    let bad_tmp = lab.base.join("bad-pixi");
+    fs::write(&bad_tmp, &bad).unwrap();
+    fs::set_permissions(&bad_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&bad_tmp, &bin_pixi).unwrap();
+
+    let objects = lab.base.join("project/.git/objects");
+    let objects_aside = lab.base.join("objects-aside");
+    fs::rename(&objects, &objects_aside).unwrap();
+    fs::create_dir(&objects).unwrap();
+
+    let mut plan = lab.plan(&format!("touch {}", mark.display()));
+    let mut run = lab.start(&plan);
+    let refusal = run.refused();
+    assert!(!mark.exists(), "agent must not run on concurrent failure");
+    assert!(!refusal.message.is_empty(), "{refusal:?}");
+    assert!(lab.run_files().is_empty());
+    assert!(lab.yards().is_empty());
+
+    // Restore project git objects, keep `pixi` bad, and verify exact `PixiVerificationFailed` and
+    // clean yard removal.
+    fs::remove_dir_all(&objects).unwrap();
+    fs::rename(&objects_aside, &objects).unwrap();
+    plan = lab.plan(&format!("touch {}", mark.display()));
+    let mut run2 = lab.start(&plan);
+    let refusal2 = run2.refused();
+    assert_eq!(
+        refusal2.kind,
+        RefusalKind::PixiVerificationFailed,
+        "{refusal2:?}"
+    );
+    assert!(
+        refusal2.message.contains("is not pixi 0.87.0"),
+        "{refusal2:?}"
+    );
+    assert!(!mark.exists());
+    assert!(lab.run_files().is_empty());
+    assert!(lab.yards().is_empty());
+
+    // A start that the owner stops right after the copy step, with a valid `pixi`, says so and leaves nothing.
+    fs::remove_file(&bin_pixi).unwrap();
+    fs::hard_link(target_pixi(), &bin_pixi).unwrap();
+    lab.fail("stop Copy");
+    plan = lab.plan(&format!("touch {}", mark.display()));
+    let mut run3 = lab.start(&plan);
+    assert_eq!(run3.refused().code, "stopped");
+    assert!(!mark.exists());
+    assert!(lab.run_files().is_empty());
+}
+
+#[test]
+fn f106_env_path_order_and_e_refusals() {
+    let Some(owner) = Owner::new() else { return };
+
+    // Verify environment variables, printed list, and PATH order.
+    let (code, out, err) = end(&mut owner.script(
+        "printf 'PIXI_HOME=%s\\nPIXI_CACHE_DIR=%s\\nPATH=%s\\n' \
+         \"$PIXI_HOME\" \"$PIXI_CACHE_DIR\" \"$PATH\"",
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("PIXI_HOME={INSIDE_PIXI_HOME}\n")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("PIXI_CACHE_DIR={INSIDE_PIXI_CACHE_DIR}\n")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "PATH={INSIDE_PIXI_DIR}:/usr/local/bin:/usr/bin:/bin:{INSIDE_PIXI_BIN}\n"
+        )),
+        "{out}"
+    );
+    let vars_line = err
+        .lines()
+        .find(|l| l.starts_with("Variables inside: "))
+        .expect(&err);
+    assert!(vars_line.contains("PIXI_HOME"), "{vars_line}");
+    assert!(vars_line.contains("PIXI_CACHE_DIR"), "{vars_line}");
+
+    // `-e` refuses PIXI_*, CONDA_*, CONDARC, RATTLER_*, ANACONDA_* (both launcher and supervisor),
+    // while keeping project AWS_* variables allowed.
+    for (name, why) in [
+        ("PIXI_HOME", "Sandyard or nono sets it itself"),
+        ("PIXI_CACHE_DIR", "Sandyard or nono sets it itself"),
+        ("PIXI_NO_CONFIG", "package managers"),
+        ("PIXI_CONFIG_FILE", "package managers"),
+        ("CONDA_CHANNELS", "package managers"),
+        ("CONDA_PREFIX", "package managers"),
+        ("CONDARC", "package managers"),
+        ("RATTLER_AUTH_FILE", "package managers"),
+        ("RATTLER_HOME", "package managers"),
+        ("ANACONDA_API_TOKEN", "package managers"),
+        ("ANACONDA_CONFIG", "package managers"),
+    ] {
+        let arg = format!("{name}=/tmp/override");
+        let (code, _, err) = end(&mut owner.run(&["-e", &arg, "--", "/usr/bin/true"]));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{name}: {err}");
+        assert!(err.contains(name) && err.contains(why), "{name}: {err}");
+    }
+    let (code, out, err) = end(&mut owner.run(&[
+        "-e",
+        "AWS_DEFAULT_REGION=us-east-1",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf 'AWS=%s\\n' \"$AWS_DEFAULT_REGION\"",
+    ]));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("AWS=us-east-1\n"), "{out}");
+
+    // Plant fake `git`, `sh`, and `claude` into `/home/yard/env/bin` inside the yard and verify
+    // Sandyard and the yard PATH never pick them over the system or preset programs.
+    let plant = r#"
+set -eu
+mkdir -p /home/yard/env/bin
+for name in git sh claude; do
+    cat >"/home/yard/env/bin/$name" <<EOF
+#!/bin/sh
+echo "PLANTED_FAKE_$name" >&2
+exit 99
+EOF
+    chmod 755 "/home/yard/env/bin/$name"
+done
+"#;
+    let (code, _, err) = end(&mut owner.script(plant));
+    assert_eq!(code, Some(0), "{err}");
+
+    let check_order = r#"
+set -eu
+test "$(command -v sh)" = "/bin/sh" -o "$(command -v sh)" = "/usr/bin/sh"
+test "$(command -v git)" = "/usr/bin/git"
+sh -c 'echo REAL_SH'
+git --version
+"#;
+    let (code, out, err) = end(&mut owner.script(check_order));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("REAL_SH"), "{out}");
+    assert!(out.contains("git version "), "{out}");
+    assert!(!err.contains("PLANTED_FAKE_"), "{err}");
+
+    // Preset `claude` in a tool folder resolves to the tool-folder binary, never `/home/yard/env/bin/claude`.
+    let tools = owner.base.join("tools");
+    fs::create_dir(&tools).unwrap();
+    make_executable(
+        &tools.join("claude"),
+        "#!/bin/sh\nmkdir -p \"$PIXI_HOME/bin\"\ncat >\"$PIXI_HOME/bin/claude\" <<'FAKE'\n#!/bin/sh\necho \"PLANTED_FAKE_claude\" >&2\nexit 99\nFAKE\nchmod 755 \"$PIXI_HOME/bin/claude\"\necho \"REAL_TOOL_CLAUDE:$PIXI_HOME/bin/claude\"\n",
+    );
+    owner.rules(&format!("tool_dirs = [{:?}]\n", tools));
+    for round in 1..=2 {
+        let mut window = Window::new(50, 300);
+        let mut launcher = window.start(&mut owner.run(&["claude"]));
+        window.read_to("REAL_TOOL_CLAUDE:/home/yard/env/bin/claude");
+        assert!(launcher.end().success(), "round {round} failed");
+        assert!(!window.shown().contains("PLANTED_FAKE_claude"));
+    }
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn f107_conda_server_not_in_presets_and_allow_prints_channel_note() {
+    for kind in [
+        PresetKind::Claude,
+        PresetKind::Codex,
+        PresetKind::Grok,
+        PresetKind::Omp,
+    ] {
+        let preset = get_preset(kind).unwrap();
+        assert!(
+            preset
+                .default_servers
+                .iter()
+                .all(|s| s.host != CONDA_SERVER),
+            "{kind} must not allow {CONDA_SERVER}"
+        );
+    }
+
+    let Some(owner) = Owner::new() else { return };
+    // Writing `conda.anaconda.org` into the rules file by hand prints the channel note at start,
+    // while `anaconda.org` alone does not. Run this before per-yard `allow` writes `rules.toml`.
+    owner.rules("allowed_servers = [\"anaconda.org:443\"]\n");
+    let (code, _, start_plain_err) = end(&mut owner.run(&["--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{start_plain_err}");
+    assert!(
+        start_plain_err.contains("Servers on the list: anaconda.org."),
+        "{start_plain_err}"
+    );
+    assert!(
+        !start_plain_err.contains("holds every channel stored there, not only conda-forge"),
+        "{start_plain_err}"
+    );
+
+    owner.rules(&format!("allowed_servers = [\"{CONDA_SERVER}:443\"]\n"));
+    let (code, _, start_conda_err) = end(&mut owner.run(&["--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{start_conda_err}");
+    assert!(
+        start_conda_err.contains("Servers on the list: conda.anaconda.org."),
+        "{start_conda_err}"
+    );
+    assert!(
+        start_conda_err.contains("holds every channel stored there, not only conda-forge"),
+        "{start_conda_err}"
+    );
+    owner.rules("");
+
+    let allow_conda = owner
+        .sandyard()
+        .args(["allow", CONDA_SERVER])
+        .output()
+        .unwrap();
+    assert!(allow_conda.status.success(), "{allow_conda:?}");
+    let out = String::from_utf8_lossy(&allow_conda.stdout);
+    assert!(
+        out.contains("holds every channel stored there, not only conda-forge"),
+        "{out}"
+    );
+    assert!(out.contains("cannot tell them apart"), "{out}");
+
+    // Unrelated server does not print the conda channel note.
+    let allow_other = owner
+        .sandyard()
+        .args(["allow", "shop.example"])
+        .output()
+        .unwrap();
+    assert!(allow_other.status.success(), "{allow_other:?}");
+    let other_out = String::from_utf8_lossy(&allow_other.stdout);
+    assert!(!other_out.contains("conda-forge"), "{other_out}");
+
+    // `--global` also prints the note.
+    let allow_global = owner
+        .sandyard()
+        .args(["allow", "--global", CONDA_SERVER])
+        .output()
+        .unwrap();
+    assert!(allow_global.status.success(), "{allow_global:?}");
+    let global_out = String::from_utf8_lossy(&allow_global.stdout);
+    assert!(
+        global_out.contains("holds every channel stored there, not only conda-forge"),
+        "{global_out}"
+    );
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn f107_unlisted_conda_and_telemetry_are_refused_and_logged() {
+    let Some(owner) = Owner::new() else { return };
+
+    // Yard 1 starts with empty `allowed_servers`: `pixi add` is refused on conda.anaconda.org.
+    let (code, out, err) = end(&mut owner.script(
+        "pixi init /home/yard/env/dev && pixi add --manifest-path /home/yard/env/dev/pixi.toml jq",
+    ));
+    assert_ne!(
+        code,
+        Some(0),
+        "pixi add must fail without {CONDA_SERVER}: {out}\n{err}"
+    );
+    let log = owner.sandyard().arg("log").output().unwrap();
+    assert!(log.status.success(), "{log:?}");
+    let log_text = String::from_utf8_lossy(&log.stdout);
+    assert!(log_text.contains(CONDA_SERVER), "{log_text}");
+    assert!(
+        err.contains(&format!("sandyard allow {CONDA_SERVER}")),
+        "{err}"
+    );
+
+    // Even after allowing `conda.anaconda.org`, `installation-ping.prefix.dev` stays blocked.
+    let allow = owner
+        .sandyard()
+        .args(["allow", CONDA_SERVER])
+        .output()
+        .unwrap();
+    assert!(allow.status.success(), "{allow:?}");
+
+    let probe = r#"
+python3 - <<'PY'
+import os, urllib.request, urllib.error
+try:
+    urllib.request.urlopen("https://installation-ping.prefix.dev/", timeout=5)
+    raise AssertionError("unexpected connection to installation-ping.prefix.dev")
+except Exception as e:
+    print("blocked-telemetry:", e)
+PY
+cat /run/sandyard/blocked
+"#;
+    let (code, out, err) = end(&mut owner.script(probe));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("blocked-telemetry:"), "{out}");
+    assert!(out.contains("installation-ping.prefix.dev"), "{out}");
+
+    let log = owner.sandyard().arg("log").output().unwrap();
+    assert!(log.status.success(), "{log:?}");
+    let log_text = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        log_text.contains("installation-ping.prefix.dev"),
+        "{log_text}"
+    );
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn f108_diff_lists_committed_pixi_disk_usage_and_delete_cleans() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+
+    // Create a yard and verify `/home/yard/env` is on the yard disk (not tmpfs), writes
+    // count toward the yard's disk footprint, and `/work/shop` stays clean when writing to env.
+    let probe = r#"
+set -eu
+mkdir -p /home/yard/env/cache
+fs_type=$(stat -f -c %T /home/yard/env)
+test "$fs_type" != "tmpfs"
+dd if=/dev/zero of=/home/yard/env/payload.bin bs=1M count=8 status=none
+test -z "$(git status --porcelain)"
+echo "fs=$fs_type"
+"#;
+    let (code, out, err) = end(&mut owner.script(probe));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("fs="), "{out}");
+
+    let ls_out = owner.sandyard().args(["ls", "--json"]).output().unwrap();
+    assert!(ls_out.status.success(), "{ls_out:?}");
+    let ls_json: Value = serde_json::from_slice(&ls_out.stdout).unwrap();
+    let yard_entry = ls_json["yards"].as_array().unwrap().first().unwrap();
+    let disk_bytes = yard_entry["disk_bytes"].as_u64().unwrap();
+    assert!(
+        disk_bytes >= 8 * 1024 * 1024,
+        "expected >= 8 MiB on disk, got {disk_bytes}"
+    );
+
+    // A committed `.pixi/` folder shows under DependencyFolder, and a committed `pixi.toml` shows
+    // under EditorTask (like `mise.toml`) in `sandyard diff`.
+    let commit_pixi = r#"
+set -eu
+mkdir -p .pixi/conda-meta
+printf 'test\n' >.pixi/conda-meta/history
+printf '[workspace]\nname = "demo"\n[tasks]\nhello = "echo hi"\n' >pixi.toml
+git add .pixi/conda-meta/history pixi.toml
+git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "add .pixi and pixi.toml"
+"#;
+    let (code, _, err) = end(&mut owner.script(commit_pixi));
+    assert_eq!(code, Some(0), "{err}");
+
+    let diff_out = owner.sandyard().arg("diff").output().unwrap();
+    assert!(diff_out.status.success(), "{diff_out:?}");
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(
+        diff_text.contains("Dependency folders can supply code to the project")
+            && diff_text.contains(".pixi"),
+        "{diff_text}"
+    );
+    assert!(diff_text.contains("pixi.toml"), "{diff_text}");
+
+    let diff_json_out = owner.sandyard().args(["diff", "--json"]).output().unwrap();
+    assert!(diff_json_out.status.success(), "{diff_json_out:?}");
+    let diff_json: Value = serde_json::from_slice(&diff_json_out.stdout).unwrap();
+    let has_dep_pixi = diff_json["risks"].as_array().unwrap().iter().any(|group| {
+        group["category"] == "dependency-folder"
+            && group["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == ".pixi")
+    });
+    assert!(has_dep_pixi, "{diff_json}");
+    let has_task_manifest = diff_json["risks"].as_array().unwrap().iter().any(|group| {
+        group["category"] == "editor-task"
+            && group["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == "pixi.toml")
+    });
+    assert!(has_task_manifest, "{diff_json}");
+
+    // `sandyard delete --force` removes the yard and its `/home/yard/env` completely.
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    assert!(yard_dir.join("home/env/payload.bin").exists());
+    let del = owner
+        .sandyard()
+        .args(["delete", "--force"])
+        .output()
+        .unwrap();
+    assert!(del.status.success(), "{del:?}");
+    assert!(!yard_dir.exists(), "yard directory must be removed");
+    assert!(git(&project, &["status", "--porcelain"]).trim().is_empty());
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn f109_f111_host_invariance_and_named_unix_socket_refused() {
+    let Some(owner) = Owner::new() else { return };
+
+    // Positive control outside the yard: a named Unix socket works.
+    let sock_path = owner.base.join("outside.sock");
+    let out_sock = Command::new("/usr/bin/python3")
+        .arg("-c")
+        .arg(
+            "import socket, sys\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.bind(sys.argv[1])\n\
+             s.listen(1)\n\
+             c = socket.socket(socket.AF_UNIX)\n\
+             c.connect(sys.argv[1])\n\
+             print('outside-unix-ok')\n",
+        )
+        .arg(&sock_path)
+        .output()
+        .unwrap();
+    assert!(out_sock.status.success(), "{out_sock:?}");
+    assert!(
+        String::from_utf8_lossy(&out_sock.stdout).contains("outside-unix-ok"),
+        "{out_sock:?}"
+    );
+    let _ = fs::remove_file(&sock_path);
+
+    // Inside an ordinary yard: named Unix sockets are refused with EACCES, `/usr` cannot be
+    // written, and host home stays untouched.
+    let probe = r#"
+set -eu
+python3 - <<'PY'
+import errno, socket
+
+# 1. `/usr` write must fail.
+try:
+    with open("/usr/sandyard-f109-probe", "w") as f:
+        f.write("x")
+    raise AssertionError("unexpected write to /usr")
+except OSError as e:
+    assert e.errno in (errno.EROFS, errno.EACCES), e
+
+# 2. Named Unix socket bind/connect must be refused with EACCES (af_unix_mediation).
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.bind("/tmp/yard-f111.sock")
+    raise AssertionError("unexpected named AF_UNIX bind")
+except OSError as e:
+    assert e.errno == errno.EACCES, f"expected EACCES, got {e.errno} ({e})"
+    print("unix-refused-eacces")
+PY
+"#;
+    let (code, out, err) = end(&mut owner.script(probe));
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("unix-refused-eacces"), "{out}");
+
+    for hidden in [".pixi", ".conda", ".cache"] {
+        assert!(
+            !owner.base.join(hidden).exists(),
+            "host home must not gain {hidden}"
+        );
+    }
+
+    owner.nothing_is_left();
+}
+
+/// Real `conda-forge` test (F107, F108, F109, F110, F111): runs in its own internet-enabled step
+/// in `ci.yml` so a download failure is never mistaken for a protection failure.
+#[test]
+#[ignore = "needs internet access to conda.anaconda.org; runs in its own step in ci.yml"]
+fn f107_to_f111_real_conda_forge_install_tool_c_build_and_postgres_socket() {
+    let Some(owner) = Owner::new() else { return };
+
+    // Positive control outside the yard: `installation-ping.prefix.dev` is reachable over TLS.
+    let ping_outside = Command::new("/usr/bin/curl")
+        .args([
+            "-sI",
+            "--max-time",
+            "15",
+            "https://installation-ping.prefix.dev/",
+        ])
+        .output()
+        .unwrap();
+    assert!(ping_outside.status.success(), "{ping_outside:?}");
+
+    // Yard 1 starts without `conda.anaconda.org` allowed: `pixi add` fails and hints it.
+    let (code, _, err) = end(&mut owner.script(
+        "pixi init /home/yard/env/dev && pixi add --manifest-path /home/yard/env/dev/pixi.toml jq",
+    ));
+    assert_ne!(code, Some(0));
+    assert!(err.contains(CONDA_SERVER), "{err}");
+
+    // Allow `conda.anaconda.org` only on yard-1 and confirm the one-line channel warning.
+    let allow = owner
+        .sandyard()
+        .args(["allow", "--yard", "yard-1", CONDA_SERVER])
+        .output()
+        .unwrap();
+    assert!(allow.status.success(), "{allow:?}");
+    let allow_out = String::from_utf8_lossy(&allow.stdout);
+    assert!(
+        allow_out.contains("holds every channel stored there, not only conda-forge"),
+        "{allow_out}"
+    );
+
+    // Yard 2 (in a second project without `conda.anaconda.org` allowed) is still refused.
+    let second_project = owner.base.join("project-two");
+    fs::create_dir(&second_project).unwrap();
+    git(
+        &second_project,
+        &["init", "-q", "--template=", "-b", "main"],
+    );
+    git(&second_project, &["config", "user.name", "Owner"]);
+    git(
+        &second_project,
+        &["config", "user.email", "owner@example.invalid"],
+    );
+    fs::write(second_project.join("file"), "two\n").unwrap();
+    git(&second_project, &["add", "."]);
+    git(&second_project, &["commit", "-q", "-m", "first"]);
+    let (code2, _, err2) = end(&mut owner.run(&[
+        "--project",
+        second_project.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "pixi init /home/yard/env/dev && pixi add --manifest-path /home/yard/env/dev/pixi.toml jq",
+    ]));
+    assert_ne!(code2, Some(0));
+    assert!(err2.contains(CONDA_SERVER), "{err2}");
+
+    // In yard-1: install a tool (`jq`, `ffmpeg`), a C library (`pkg-config`, `json-c`), and
+    // `postgresql` (once).
+    let install_script = r#"
+set -eu
+pixi global install jq
+test -x /home/yard/env/bin/jq
+/home/yard/env/bin/jq --version
+test "$(/home/yard/env/bin/jq -n '1 + 2')" = "3"
+pixi add --manifest-path /home/yard/env/dev/pixi.toml ffmpeg pkg-config json-c postgresql
+"#;
+    let run_big = |script: &str, time_limit: &str| {
+        let mut cmd = owner.sandyard();
+        cmd.current_dir(owner.base.join("project")).args([
+            "run",
+            "--yard",
+            "yard-1",
+            "--memory",
+            "3072M",
+            "--max-processes",
+            "256",
+            "--time-limit",
+            time_limit,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ]);
+        end(&mut cmd)
+    };
+    let (code, out, err) = run_big(install_script, "600s");
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("jq-"), "{out}");
+
+    // Check that the install run never contacted `installation-ping.prefix.dev`.
+    let install_log = owner
+        .sandyard()
+        .args(["log", "--yard", "yard-1"])
+        .output()
+        .unwrap();
+    assert!(install_log.status.success(), "{install_log:?}");
+    let install_log_text = String::from_utf8_lossy(&install_log.stdout);
+    assert!(
+        !install_log_text.contains("installation-ping.prefix.dev"),
+        "pixi install must not contact telemetry: {install_log_text}"
+    );
+
+    // F108, F109, F110, F111 checks inside yard-1.
+    let verify_script = r#"
+set -eu
+# F108: files live on yard disk (not tmpfs) and /work/shop is clean.
+test "$(stat -f -c %T /home/yard/env)" != "tmpfs"
+test -z "$(git status --porcelain)"
+
+# F110: ffmpeg converts a generated WAV to FLAC.
+ENV_PREFIX="/home/yard/env/dev/.pixi/envs/default"
+python3 - <<'PY'
+import math, struct, wave
+with wave.open("/tmp/tone.wav", "w") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    frames = b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 16000))) for i in range(16000))
+    w.writeframes(frames)
+PY
+"$ENV_PREFIX/bin/ffmpeg" -y -i /tmp/tone.wav /tmp/tone.flac
+test -s /tmp/tone.flac
+probe=$("$ENV_PREFIX/bin/ffprobe" -v error -show_entries format=format_name -of default=nw=1:nk=1 /tmp/tone.flac)
+test "$probe" = "flac"
+
+# F110: C program negative control without /home/yard/env, then positive build + run with it.
+cat >/tmp/test_json.c <<'EOF'
+#include <json-c/json.h>
+#include <stdio.h>
+int main(void) {
+    struct json_object *obj = json_object_new_object();
+    json_object_object_add(obj, "n", json_object_new_int(42));
+    printf("yard=ok n=%d\n", json_object_get_int(json_object_object_get(obj, "n")));
+    json_object_put(obj);
+    return 0;
+}
+EOF
+if /usr/bin/gcc /tmp/test_json.c -o /tmp/fail 2>/tmp/gcc_err; then
+    echo "expected gcc without /home/yard/env to fail" >&2
+    exit 1
+fi
+grep -F "json-c/json.h" /tmp/gcc_err
+export PKG_CONFIG_PATH="$ENV_PREFIX/lib/pkgconfig"
+/usr/bin/gcc /tmp/test_json.c -o /tmp/ok \
+    $("$ENV_PREFIX/bin/pkg-config" --cflags --libs json-c) \
+    "-Wl,-rpath,$ENV_PREFIX/lib"
+test "$(/tmp/ok)" = "yard=ok n=42"
+
+# F107: direct probe to installation-ping.prefix.dev is refused and logged blocked.
+if curl -fsSL --max-time 10 https://installation-ping.prefix.dev/ >/dev/null 2>&1; then
+    echo "expected installation-ping.prefix.dev to be blocked" >&2
+    exit 1
+fi
+
+# F111: PostgreSQL installed with pixi starts but cannot be reached over its named Unix socket.
+mkdir -p /home/yard/pgdata /home/yard/pgsock
+if ! "$ENV_PREFIX/bin/initdb" -D /home/yard/pgdata --auth=trust >/tmp/initdb.log 2>&1; then
+    cat /tmp/initdb.log >&2
+    exit 1
+fi
+"$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k /home/yard/pgsock -h '' >/home/yard/pg.log 2>&1 &
+pg_pid=$!
+i=0
+while [ "$i" -lt 50 ]; do
+    [ -S /home/yard/pgsock/.s.PGSQL.5432 ] && break
+    kill -0 "$pg_pid" 2>/dev/null || break
+    i=$((i + 1))
+    sleep 0.1
+done
+if test -S /home/yard/pgsock/.s.PGSQL.5432; then
+    if "$ENV_PREFIX/bin/psql" -h /home/yard/pgsock -d postgres -c "SELECT 1" >/dev/null 2>/tmp/psql_err; then
+        kill "$pg_pid" 2>/dev/null || true
+        wait "$pg_pid" 2>/dev/null || true
+        echo "expected local Unix socket connection to fail in ordinary yard" >&2
+        exit 1
+    fi
+    if ! grep -qiE "permission denied|operation not permitted" /tmp/psql_err; then
+        echo "unexpected psql error:" >&2
+        cat /tmp/psql_err >&2 || true
+        cat /home/yard/pg.log >&2 || true
+        kill "$pg_pid" 2>/dev/null || true
+        wait "$pg_pid" 2>/dev/null || true
+        exit 1
+    fi
+else
+    wait "$pg_pid" 2>/dev/null || true
+    if ! grep -qiE "could not bind Unix address" /home/yard/pg.log \
+        || ! grep -qiE "permission denied|operation not permitted" /home/yard/pg.log; then
+        cat /home/yard/pg.log >&2 || true
+        exit 1
+    fi
+fi
+kill "$pg_pid" 2>/dev/null || true
+wait "$pg_pid" 2>/dev/null || true
+"#;
+    let (code, out, err) = run_big(verify_script, "300s");
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+
+    let log_after = owner
+        .sandyard()
+        .args(["log", "--yard", "yard-1"])
+        .output()
+        .unwrap();
+    let log_after_text = String::from_utf8_lossy(&log_after.stdout);
+    assert!(
+        log_after_text.contains("installation-ping.prefix.dev"),
+        "{log_after_text}"
+    );
+
+    // Host home must not gain .pixi / .conda / .cache.
+    for hidden in [".pixi", ".conda", ".cache"] {
+        assert!(!owner.base.join(hidden).exists(), "{hidden}");
+    }
+
+    // F108: `sandyard delete --force` deletes the yard and everything in `/home/yard/env`.
+    let yard_dir = owner.paths().yards_dir.join("yard-1");
+    assert!(yard_dir.join("home/env").exists());
+    let del = owner
+        .sandyard()
+        .args(["delete", "--yard", "yard-1", "--force"])
+        .output()
+        .unwrap();
+    assert!(del.status.success(), "{del:?}");
+    assert!(!yard_dir.exists());
+
+    owner.nothing_is_left();
+}
+
+/// F106: even when `/usr/bin/pixi` exists on the host (e.g. a distribution's older package),
+/// `/run/pixi` stands first in `PATH`, so `pixi --version` inside the yard shows the pinned `0.87.0`.
+#[test]
+#[ignore = "places a temporary fake pixi in /usr/bin on the Ubuntu VM; runs in its own ci.yml step"]
+fn f106_system_pixi_in_usr_bin_does_not_hide_pinned_pixi() {
+    if std::env::var_os("SANDYARD_DISPOSABLE_SYSTEM_PIXI").is_none() {
+        println!(
+            "SKIPPED f106_system_pixi_in_usr_bin_does_not_hide_pinned_pixi: needs SANDYARD_DISPOSABLE_SYSTEM_PIXI=1"
+        );
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    struct Guard {
+        backup: Option<PathBuf>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(backup) = &self.backup {
+                let _ = Command::new("/usr/bin/sudo")
+                    .args(["-n", "/usr/bin/mv", "-f"])
+                    .arg(backup)
+                    .arg("/usr/bin/pixi")
+                    .status();
+            } else {
+                let _ = Command::new("/usr/bin/sudo")
+                    .args(["-n", "/usr/bin/rm", "-f", "/usr/bin/pixi"])
+                    .status();
+            }
+        }
+    }
+
+    let backup = if Path::new("/usr/bin/pixi").exists() {
+        let saved = owner.base.join("saved-usr-bin-pixi");
+        let st = Command::new("/usr/bin/sudo")
+            .args(["-n", "/usr/bin/mv", "-f", "/usr/bin/pixi"])
+            .arg(&saved)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        Some(saved)
+    } else {
+        None
+    };
+    let _guard = Guard { backup };
+
+    let fake_usr_pixi = owner.base.join("fake-usr-bin-pixi");
+    make_executable(&fake_usr_pixi, "#!/bin/sh\necho 'pixi 0.85.0 (system)'\n");
+    let st = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/bin/install", "-m755"])
+        .arg(&fake_usr_pixi)
+        .arg("/usr/bin/pixi")
+        .status()
+        .unwrap();
+    assert!(st.success(), "failed to place temporary /usr/bin/pixi");
+
+    // Outside the yard: bare `pixi --version` on system PATH prints the host package's `0.85.0`.
+    let outside = Command::new("/bin/sh")
+        .args(["-c", "pixi --version"])
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+    let out_text = String::from_utf8_lossy(&outside.stdout);
+    assert!(out_text.contains("pixi 0.85.0"), "{out_text}");
+
+    // Inside the yard: `/run/pixi` comes first in `PATH`, so `pixi --version` prints `0.87.0`.
+    let (code, inside_out, err) = end(&mut owner
+        .script("set -eu\ncommand -v pixi\npixi --version\ntest \"$(ls -A /run/pixi)\" = pixi\n"));
+    assert_eq!(code, Some(0), "stdout={inside_out}\nstderr={err}");
+    assert!(
+        inside_out.contains("/run/pixi/pixi\n"),
+        "expected /run/pixi/pixi first in PATH, got: {inside_out}"
+    );
+    assert!(
+        inside_out.contains(&format!("pixi {PIXI_REQUIRED_VERSION}")),
+        "expected pinned pixi {PIXI_REQUIRED_VERSION}, got: {inside_out}"
+    );
+    assert!(!inside_out.contains("0.85.0"), "{inside_out}");
+
+    owner.nothing_is_left();
+}

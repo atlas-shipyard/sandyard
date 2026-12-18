@@ -320,19 +320,22 @@ pub fn read_scoped(
     read_secret(paths, &full)
 }
 
-/// Returns whether a valid `0600` secret entry exists for `name` (refusing unsafe folders or
-/// unsafe file permissions rather than treating them as missing).
-pub fn secret_exists(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> {
+fn secret_len(paths: &SandyardPaths, name: &str) -> SandyardResult<Option<u64>> {
     validate_secret_name(name)?;
     let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let file_path = dir_path.join(name);
     let Some(entry) = optional(&dir, name).map_err(at(&file_path))? else {
-        return Ok(false);
+        return Ok(None);
     };
-    regular(&entry).map_err(at(&file_path))?;
-    Ok(true)
+    Ok(Some(regular(&entry).map_err(at(&file_path))?.len()))
+}
+
+/// Returns whether a valid `0600` secret entry exists for `name` (refusing unsafe folders or
+/// unsafe file permissions rather than treating them as missing).
+pub fn secret_exists(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> {
+    Ok(secret_len(paths, name)?.is_some())
 }
 
 /// Returns whether a valid `0600` secret entry exists for `name` in `scope`.
@@ -345,6 +348,16 @@ pub fn secret_exists_scoped(
     secret_exists(paths, &full)
 }
 
+/// Returns whether a non-empty, valid `0600` secret entry exists for `name` in `scope`.
+pub fn secret_non_empty_scoped(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+) -> SandyardResult<bool> {
+    let full = scoped_name(scope, name)?;
+    Ok(secret_len(paths, &full)?.is_some_and(|len| len > 0))
+}
+
 /// Removes `name` from the secret store. Returns `Ok(true)` if removed and `Ok(false)` if absent.
 pub fn remove_secret(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> {
     validate_secret_name(name)?;
@@ -355,6 +368,7 @@ pub fn remove_secret(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> 
         .map_err(error)
         .map_err(at(&dir_path))?;
     wait_lock(&lock_file, "the folder of secrets")?;
+    remove_leftover(&dir, &dir_path, &format!(".{name}.tmp"))?;
 
     let file_path = dir_path.join(name);
     let Some(entry) = optional(&dir, name).map_err(at(&file_path))? else {
@@ -707,6 +721,12 @@ fn systemd_creds_major_version(creds_bin: &Path) -> Option<u32> {
 }
 
 fn creds_refusal(action: &str, detail: &str, store_pinned: bool, varlink_present: bool) -> Refusal {
+    let mut hint = "Wait and try again once TPM2 is free, or inspect `systemd-analyze has-tpm2`, `systemctl status systemd-creds.socket`, and `journalctl -u 'systemd-creds@*'`.".to_string();
+    if !store_pinned {
+        hint.push_str(
+            " On a computer without `systemd-creds --user`, Sandyard keeps keys in a private file that only you can read.",
+        );
+    }
     let context = if store_pinned {
         " This secret store is already pinned to `systemd-creds --user` encryption."
     } else if varlink_present {
@@ -717,12 +737,10 @@ fn creds_refusal(action: &str, detail: &str, store_pinned: bool, varlink_present
     Refusal::new(
         RefusalKind::MissingProtection,
         format!(
-            "`systemd-creds --user` could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy.{context} No key was stored, and Sandyard never falls back to an unencrypted file."
+            "`systemd-creds --user` could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy.{context} No key was stored, and Sandyard does not fall back to the private file in this case."
         ),
     )
-    .with_hint(
-        "Wait and try again once TPM2 is free, or inspect `systemd-analyze has-tpm2`, `systemctl status systemd-creds.socket`, and `journalctl -u 'systemd-creds@*'`. On a computer without `systemd-creds --user`, Sandyard keeps keys in a private file that only you can read.",
-    )
+    .with_hint(hint)
 }
 
 fn build_envelope_with(
@@ -1059,10 +1077,9 @@ fn run_creds_subprocess(
         .map_err(|e| CredsCallError::Failed(format!("stdout read failed: {e}")))?;
     let err_head = stderr_reader.join().unwrap_or_default();
 
-    if let Err(e) = write_res {
-        zero_slice(&mut out);
-        return Err(CredsCallError::Failed(format!("stdin write failed: {e}")));
-    }
+    // Inspect exit status and stderr before `write_res`: when a child fails or rejects `--user`
+    // before draining stdin, `stdin.write_all` hits `Broken pipe` and would otherwise mask the
+    // real diagnostic or `UnsupportedUserOption`.
     if !status.success() {
         zero_slice(&mut out);
         let err_lower = String::from_utf8_lossy(&err_head).to_ascii_lowercase();
@@ -1080,6 +1097,10 @@ fn run_creds_subprocess(
             None => status_msg,
         }));
     }
+    if let Err(e) = write_res {
+        zero_slice(&mut out);
+        return Err(CredsCallError::Failed(format!("stdin write failed: {e}")));
+    }
     if out.len() as u64 > MAX_ENVELOPE_BYTES {
         zero_slice(&mut out);
         return Err(CredsCallError::Failed(
@@ -1087,6 +1108,23 @@ fn run_creds_subprocess(
         ));
     }
     Ok(out)
+}
+
+/// Removes what a stopped run left at a staging path. The caller holds the lock of the folder, so
+/// nobody is writing there.
+pub(crate) fn remove_leftover(dir: &File, dir_path: &Path, temp_name: &str) -> SandyardResult<()> {
+    let path = dir_path.join(temp_name);
+    let Some(stale) = optional(dir, temp_name).map_err(at(&path))? else {
+        return Ok(());
+    };
+    let m = stale.metadata().map_err(error).map_err(at(&path))?;
+    owned(&m).map_err(at(&path))?;
+    if m.is_dir() {
+        return Err(at(&path)(refuse("unexpected directory at staging path")));
+    }
+    fs::remove_file(pinned(dir).join(temp_name))
+        .map_err(error)
+        .map_err(at(&path))
 }
 
 fn write_atomic_locked(
@@ -1109,22 +1147,7 @@ fn write_atomic_locked(
     }
 
     let temp_name = format!(".{name}.tmp");
-    let temp_check_path = dir_path.join(&temp_name);
-    if let Some(stale) = optional(dir, &temp_name).map_err(at(&temp_check_path))? {
-        let m = stale
-            .metadata()
-            .map_err(error)
-            .map_err(at(&temp_check_path))?;
-        owned(&m).map_err(at(&temp_check_path))?;
-        if m.is_dir() {
-            return Err(at(&temp_check_path)(refuse(
-                "unexpected directory at staging path",
-            )));
-        }
-        fs::remove_file(pinned(dir).join(&temp_name))
-            .map_err(error)
-            .map_err(at(&temp_check_path))?;
-    }
+    remove_leftover(dir, dir_path, &temp_name)?;
 
     let temp_pinned = pinned(dir).join(&temp_name);
     let dest_pinned = pinned(dir).join(name);
@@ -1172,6 +1195,28 @@ mod tests {
         let dir = tempfile::tempdir_in(base).unwrap();
         let paths = SandyardPaths::with_base(dir.path());
         (dir, paths)
+    }
+
+    /// Writes an executable test script in a child process so sibling test threads calling `fork()`
+    /// never inherit an open write descriptor to its inode (`ETXTBSY`).
+    fn write_test_script(path: &Path, body: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "cat > \"$1\" && chmod 0700 \"$1\"",
+                "_",
+                path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
@@ -1245,6 +1290,26 @@ mod tests {
 
         let loaded = read_secret_with_creds_bin(&paths, "token", nowhere).unwrap();
         assert_eq!(loaded.as_bytes(), b"initial-secret-1");
+    }
+
+    #[test]
+    fn what_a_stopped_write_left_goes_with_the_secret() {
+        let (_tmp, paths) = test_paths();
+        let nowhere = Path::new("/nonexistent/systemd-creds");
+        store_secret_inner(&paths, "token", b"made-up-secret", nowhere, || Ok(())).unwrap();
+        let dir_path = secrets_dir_path(&paths).unwrap();
+        let (leftover, other) = (dir_path.join(".token.tmp"), dir_path.join(".other.tmp"));
+        fs::write(&leftover, "half of a made-up secret").unwrap();
+        fs::write(&other, "half of another one").unwrap();
+
+        assert!(remove_secret(&paths, "token").unwrap());
+        assert!(!leftover.exists());
+
+        // Also when the secret itself was never stored. Another name keeps its file.
+        fs::write(&leftover, "half of a made-up secret").unwrap();
+        assert!(!remove_secret(&paths, "token").unwrap());
+        assert!(!leftover.exists());
+        assert!(other.exists());
     }
 
     #[test]
@@ -1355,12 +1420,10 @@ mod tests {
         let _listener = UnixListener::bind(&sock_path).unwrap();
 
         let fail_bin = tmp.path().join("system-creds-fail");
-        fs::write(
+        write_test_script(
             &fail_bin,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 262 (arch)\"; exit 0; fi\necho \"Failed to encrypt: io.systemd.System\" >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fail_bin, Permissions::from_mode(0o700)).unwrap();
+        );
 
         let err = store_secret_with_policy_paths(
             &paths,
@@ -1429,8 +1492,7 @@ mod tests {
         let (tmp, paths) = test_paths();
         let missing_sock = tmp.path().join("absent.Credentials");
         let fail_bin = tmp.path().join("creds-fail");
-        fs::write(&fail_bin, "#!/bin/sh\necho \"busy\" >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&fail_bin, Permissions::from_mode(0o700)).unwrap();
+        write_test_script(&fail_bin, "#!/bin/sh\necho \"busy\" >&2\nexit 1\n");
 
         // Unpinned store with no varlink socket present: must NOT falsely claim the host provides
         // `/run/systemd/io.systemd.Credentials`, and must put guidance in `Refusal::hint`.
@@ -1479,6 +1541,15 @@ mod tests {
         assert!(!pinned_err.message.contains("This host provides"));
         assert!(!pinned_err.message.contains("Hint:"));
         assert!(pinned_err.hint.is_some());
+        // A pinned store refuses and never uses the private file, so its hint must not offer it.
+        assert!(
+            !pinned_err
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("private file")),
+            "pinned refusal hint must not mention the private file: {:?}",
+            pinned_err.hint
+        );
     }
 
     #[test]
@@ -1492,12 +1563,10 @@ mod tests {
         // Exit 1 without mentioning `--user` as unrecognized so only the `< 256` version check
         // selects `PrivateFile` cleanly instead of retrying and refusing.
         let v255_bin = tmp.path().join("system-creds-255");
-        fs::write(
+        write_test_script(
             &v255_bin,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 255 (255.4-1ubuntu8)\"; exit 0; fi\necho \"generic error\" >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&v255_bin, Permissions::from_mode(0o700)).unwrap();
+        );
 
         let mode = store_secret_with_policy_paths(
             &paths,
@@ -1509,5 +1578,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mode, StorageMode::PrivateFile);
+    }
+
+    #[test]
+    fn early_child_exit_reports_exit_status_and_stderr_instead_of_broken_pipe() {
+        let (tmp, paths) = test_paths();
+        let sock_path = tmp.path().join("io.systemd.Credentials");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+        // Payload larger than the 64 KiB Linux pipe buffer guarantees `stdin.write_all` blocks
+        // until the child closes stdin on exit and therefore receives `Broken pipe` every time.
+        let oversized_for_pipe = vec![b's'; 128 * 1024];
+
+        let fail_bin = tmp.path().join("creds-epipe-fail");
+        write_test_script(
+            &fail_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 262 (arch)\"; exit 0; fi\necho \"Failed to encrypt: io.systemd.System\" >&2\nexit 1\n",
+        );
+
+        match run_creds_subprocess(
+            &fail_bin,
+            &["encrypt"],
+            &oversized_for_pipe,
+            SYSTEMD_CREDS_TIMEOUT,
+        ) {
+            Err(CredsCallError::Failed(msg)) => assert!(
+                msg.contains("exited with status 1: Failed to encrypt: io.systemd.System"),
+                "expected exit status and stderr diagnostic instead of Broken pipe, got: {msg}"
+            ),
+            Err(CredsCallError::UnsupportedUserOption) => {
+                panic!("unexpected UnsupportedUserOption")
+            }
+            Err(CredsCallError::TimedOut) => panic!("unexpected timeout"),
+            Ok(_) => panic!("child exited 1 without reading stdin and must fail"),
+        }
+
+        let unsupported_bin = tmp.path().join("creds-epipe-unsupported");
+        write_test_script(
+            &unsupported_bin,
+            "#!/bin/sh\necho \"systemd-creds: unrecognized option '--user'\" >&2\nexit 1\n",
+        );
+
+        match run_creds_subprocess(
+            &unsupported_bin,
+            &["--user"],
+            &oversized_for_pipe,
+            SYSTEMD_CREDS_TIMEOUT,
+        ) {
+            Err(CredsCallError::UnsupportedUserOption) => (),
+            Err(CredsCallError::Failed(msg)) => {
+                panic!("expected UnsupportedUserOption, got Failed({msg:?})")
+            }
+            Err(CredsCallError::TimedOut) => {
+                panic!("expected UnsupportedUserOption, got TimedOut")
+            }
+            Ok(_) => panic!("child exited 1 without reading stdin and must fail"),
+        }
+
+        // With store_pinned=true, an early `--user` failure refuses strictly and never falls back
+        // to a plaintext private file.
+        let pinned_err = build_envelope_with(
+            &unsupported_bin,
+            true,
+            &sock_path,
+            "api-key.pinned-epipe",
+            b"must-not-fall-back",
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(pinned_err.kind, RefusalKind::MissingProtection);
+        assert!(!secret_exists(&paths, "api-key.pinned-epipe").unwrap());
+
+        // When `store_pinned=false`, `build_envelope_with` treats `UnsupportedUserOption` as
+        // missing `--user` support and selects `PrivateFile` even if the varlink socket exists.
+        let (unpinned_mode, unpinned_envelope) = build_envelope_with(
+            &unsupported_bin,
+            true,
+            &sock_path,
+            "api-key.unpinned-epipe",
+            b"private-file-fallback",
+            false,
+        )
+        .unwrap();
+        assert_eq!(unpinned_mode, StorageMode::PrivateFile);
+        assert!(unpinned_envelope.starts_with(HEADER_RAW));
+
+        // Even if a broken helper exits 0 without reading all of stdin, `run_creds_subprocess` must
+        // fail closed on the incomplete stdin write.
+        let early_zero_bin = tmp.path().join("creds-epipe-zero");
+        write_test_script(&early_zero_bin, "#!/bin/sh\nexit 0\n");
+
+        match run_creds_subprocess(
+            &early_zero_bin,
+            &["encrypt"],
+            &oversized_for_pipe,
+            SYSTEMD_CREDS_TIMEOUT,
+        ) {
+            Err(CredsCallError::Failed(msg)) => assert!(
+                msg.contains("stdin write failed"),
+                "expected stdin write failure when child exited 0 unread, got: {msg}"
+            ),
+            Err(CredsCallError::UnsupportedUserOption) => {
+                panic!("unexpected UnsupportedUserOption")
+            }
+            Err(CredsCallError::TimedOut) => panic!("unexpected timeout"),
+            Ok(_) => panic!("child exiting 0 without reading stdin must not succeed"),
+        }
     }
 }

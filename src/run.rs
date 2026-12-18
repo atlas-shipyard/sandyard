@@ -7,34 +7,43 @@
 
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+use crate::attach::{self, DetachKeys};
 use crate::budget::SLICE;
 use crate::check::require_all_protections;
+use crate::escape::escape_untrusted;
 use crate::folders::ensure_private_dir;
 use crate::land::{already_landed, finish_locked};
 use crate::log::{finish_run_log, read_run_log};
-use crate::presets::{find_agent_program, get_preset, has_sign_in, passed_over};
+use crate::presets::{
+    PresetStartCheck, StartCheckHook, apply_key_route_command, check_preset_start,
+    find_agent_program, get_preset, has_sign_in, passed_over,
+};
 use crate::printed;
 use crate::report::after_a_run;
+use crate::routes::{PresetKeyRoute, RouteKind, RoutePlan, plan_routes_for_preset};
 use crate::rules::load_effective_rules;
 use crate::service::{
     clean_dead_runs, forget_yard_service, run_cleanup_role, service_result, start_yard_service,
     stop_yard_service, write_start_spec,
 };
-use crate::starter::expected_env_names;
+use crate::starter::{self, plan_env_names_with};
 use crate::terminal::{
-    connect_launcher_channel, handoff_yard_lock, hold_interrupts, was_interrupted,
+    ChannelOutcome, connect_launcher_channel_detachable, handoff_yard_lock, hold_interrupts,
+    was_interrupted,
 };
 use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
-    EndReason, LogEvent, PresetSpec, ProjectIdentity, Refusal, RefusalKind, RunEnd, RunId, RunMode,
-    RunOutcome, RunRequest, SandyardPaths, SandyardResult, ServiceSpec, SupervisorStartSpec,
-    Timestamp, YardLayout,
+    AllowedServer, EndReason, LogEvent, NonoAuditStatus, PresetSpec, ProjectIdentity, Refusal,
+    RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunRequest, SandyardPaths, SandyardResult,
+    ServiceSpec, SupervisorStartSpec, Timestamp, YardLayout,
 };
-use crate::unattended::{detect_run_mode, logout_warning};
+use crate::unattended::{detect_run_mode, logout_warning, logout_warning_for_detached};
+use crate::wall::read_only_places;
 use crate::yards::{
     YardLock, acquire_yard, cleanup_abandoned_temp_dirs, identify_project, name_in_commands,
     read_copy_metadata, yards_in_use,
@@ -65,11 +74,17 @@ fn warn(message: &str) {
 
 /// Runs an agent preset or arbitrary command inside a yard.
 ///
-/// An error and [`RunOutcome::Refused`] both mean that the command has not run.
+/// [`RunOutcome::Refused`] means that the command has not run. An error (`Err`) usually means the
+/// same, except when the yard ended before confirming the start (then the message says that the
+/// command may have run).
 pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<RunOutcome> {
     if request.preset.is_none() && request.command.is_empty() {
         return Err(texts::nothing_to_run());
     }
+    let detach_keys = DetachKeys::parse_or_default(request.detach_keys.as_deref())?;
+    // Before the first file is made. `prepare` reads the same list again, and then also knows the
+    // names that the preset and the routes set.
+    given_variables(&request.env)?;
     let preset = request.preset.map(get_preset).transpose()?;
     clean_up(paths);
     let project = identify_project(&request.project_dir)?;
@@ -80,7 +95,7 @@ pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult
         tell(&texts::another_yard(&in_use));
     }
     name_in_commands(paths, &project, &layout.yard_id);
-    match prepare(paths, &request, preset, project, layout, &lock) {
+    match prepare(paths, &request, detach_keys, preset, project, layout, &lock) {
         Ok(ready) => match launch(ready, lock) {
             Ok(RunOutcome::Refused(refusal)) => Ok(RunOutcome::Refused(with_next_step(refusal))),
             outcome => outcome.map_err(with_next_step),
@@ -135,7 +150,16 @@ fn add_last_line(paths: &SandyardPaths, run: &RunId, reason: Option<EndReason>) 
 /// A start that nothing has refused, and what only its message needs.
 struct Ready {
     start: SupervisorStartSpec,
+    detach_keys: DetachKeys,
     has_sign_in: bool,
+    preset_key: Option<PresetKeyRoute>,
+    /// All active key routes `(key_name, target_server)` for the start message.
+    key_routes: Vec<(String, AllowedServer)>,
+    /// Whether the GitHub push route (`sandyard push on`) is active for this run.
+    push_route: bool,
+    /// The run's allowed servers after removing any closed by a route (`F69`/`F78`), matching
+    /// what nono and the filter actually allow.
+    allowed_servers: Vec<AllowedServer>,
     /// The names of everything that the command finds in its environment.
     variables: Vec<String>,
     /// About another program of the same name, see [`passed_over`].
@@ -147,6 +171,7 @@ struct Ready {
 fn prepare(
     paths: &SandyardPaths,
     request: &RunRequest,
+    detach_keys: DetachKeys,
     preset: Option<PresetSpec>,
     project: ProjectIdentity,
     layout: YardLayout,
@@ -162,8 +187,18 @@ fn prepare(
 
     let rules = Some(&*layout.yard_rules_file);
     let effective_rules = load_effective_rules(paths, rules, preset.as_ref(), &request.overrides)?;
+    // The same plan as the supervisor's, so that the list shown is the one that the starter takes.
+    let routes = plan_routes_for_preset(
+        paths,
+        &project.project_id,
+        &layout.yard_id,
+        &effective_rules.rules,
+        preset.as_ref().map(|p| p.kind),
+    )?;
     let owner = Owner::from_env(paths)?;
     let tool_dirs = validate_tool_dirs(&effective_rules.rules.tool_dirs, &owner)?;
+    let read_only = read_only_folders(&request.read_only, &owner, &project)?;
+    let given = given_variables(&request.env)?;
     let (mut command, mut other_program) = (Vec::new(), None);
     if let Some(preset) = &preset {
         let search = std::env::var_os("PATH");
@@ -175,6 +210,12 @@ fn prepare(
         })?;
         command.push(program);
         command.extend_from_slice(&preset.command[1..]);
+        if let Some(key) = routes.preset_key() {
+            apply_key_route_command(preset.kind, &mut command, key)?;
+            if preset.kind == crate::types::PresetKind::Omp {
+                crate::presets::omp::select_model(&mut command, &request.command);
+            }
+        }
     }
     command.extend_from_slice(&request.command);
 
@@ -186,16 +227,37 @@ fn prepare(
     // An agent can be answered only when its input and its output are the terminal.
     let has_tty = terminals.iter().all(|t| *t);
     let mode = detect_run_mode(request.unattended_flag, terminals.contains(&true));
-    let mut signed_in = true;
-    if let Some(preset) = &preset {
-        signed_in = has_sign_in(preset, &layout.yard_home)?;
-        if !signed_in && !has_tty {
-            let is_explicit = request.yard.is_some();
-            return Err(texts::no_sign_in(preset, &layout.yard_id, is_explicit));
-        }
-    }
+    let signed_in = check_preset_start_and_sign_in(
+        paths,
+        preset.as_ref(),
+        &layout,
+        request.yard.is_some(),
+        has_tty,
+        &routes,
+        check_preset_start,
+    )?;
 
-    let variables = expected_env_names(preset.as_ref(), false)?;
+    // The names of `-e` stand in this list too. `given_lines` names them again, with their values.
+    let variables = plan_env_names_with(preset.as_ref(), false, &routes.variables, &given)?;
+    let allowed_servers = routes.without_bound(&effective_rules.rules.allowed_servers);
+    let preset_key = routes.preset_key().cloned();
+    let push_route = routes.pushing.is_some();
+    let key_routes = routes
+        .routes
+        .iter()
+        .filter_map(|route| match &route.kind {
+            RouteKind::Key {
+                key, host, port, ..
+            } => Some((
+                key.clone(),
+                AllowedServer {
+                    host: host.clone(),
+                    port: *port,
+                },
+            )),
+            _ => None,
+        })
+        .collect();
     require_all_protections(paths, Some(&effective_rules.rules))?;
     let run_id = new_run_id(paths)?;
     let start = SupervisorStartSpec {
@@ -213,13 +275,676 @@ fn prepare(
         resolve_command: request.resolve_command.clone(),
         place: printed::place(),
         live: request.live,
+        read_only,
+        env: given,
     };
     Ok(Ready {
         start,
+        detach_keys,
         has_sign_in: signed_in,
+        preset_key,
+        key_routes,
+        push_route,
+        allowed_servers,
         variables,
         other_program,
     })
+}
+
+/// Runs the preset's pre-start check hook and enforces the non-TTY subscription sign-in refusal
+/// when no key route serves the preset.
+fn check_preset_start_and_sign_in(
+    paths: &SandyardPaths,
+    preset: Option<&PresetSpec>,
+    layout: &YardLayout,
+    is_explicit_yard: bool,
+    has_tty: bool,
+    routes: &RoutePlan,
+    start_check: StartCheckHook,
+) -> SandyardResult<bool> {
+    let Some(preset) = preset else {
+        return Ok(true);
+    };
+    let signed_in = has_sign_in(preset, &layout.yard_home)?;
+    let check = PresetStartCheck {
+        paths,
+        preset,
+        yard_id: &layout.yard_id,
+        yard_home: &layout.yard_home,
+        has_sign_in: signed_in,
+        routes,
+    };
+    start_check(&check)?;
+    if preset.kind != crate::types::PresetKind::Omp
+        && !signed_in
+        && routes.preset_key().is_none()
+        && !has_tty
+    {
+        return Err(texts::no_sign_in(preset, &layout.yard_id, is_explicit_yard));
+    }
+    Ok(signed_in)
+}
+
+// ---------------------------------------------------------------------------
+// `-e NAME=VALUE`
+// ---------------------------------------------------------------------------
+
+/// How many variables `-e` can give, and how long a name and a value can be. Names and values
+/// stand in the command line of bubblewrap, so there is a limit.
+const MAX_GIVEN: usize = 32;
+const MAX_NAME: usize = 128;
+const MAX_VALUE: usize = 4096;
+/// Part of an argument that a refusal may show.
+const SHOWN: usize = 64;
+
+/// One kind of name that `-e` refuses. A name is compared in upper case, so `npm_config_x` and
+/// `NPM_CONFIG_X` are the same name here.
+struct RefusedNames {
+    /// Why, as the end of the sentence "The variable X cannot be given with -e: it ...".
+    why: &'static str,
+    exact: &'static [&'static str],
+    prefixes: &'static [&'static str],
+}
+
+const REFUSED_NAMES: &[RefusedNames] = &[
+    RefusedNames {
+        why: "it changes how programs are loaded and started (the dynamic loader, plugins and \
+              modules of libraries, locale, name lookup and memory allocator settings)",
+        exact: &[
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "LOCPATH",
+            "NLSPATH",
+            "HOSTALIASES",
+            "RES_OPTIONS",
+            "LOCALDOMAIN",
+            "TZDIR",
+            "LD",
+            "GETCONF_DIR",
+            "RESOLV_HOST_CONF",
+            "GTK_MODULES",
+            "GTK_PATH",
+            "GIO_MODULE_DIR",
+            "GIO_EXTRA_MODULES",
+            "QT_PLUGIN_PATH",
+            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            "QML_IMPORT_PATH",
+            "QML2_IMPORT_PATH",
+        ],
+        prefixes: &["LD_", "DYLD_", "MALLOC_"],
+    },
+    RefusedNames {
+        why: "it changes how a shell starts or what a shell runs",
+        exact: &[
+            "ENV",
+            "PROMPT_COMMAND",
+            "PS0",
+            "PS1",
+            "PS2",
+            "PS3",
+            "PS4",
+            "ZDOTDIR",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "CDPATH",
+            "IFS",
+            "FPATH",
+            "GLOBIGNORE",
+            "HISTFILE",
+            "INPUTRC",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+            "TMOUT",
+        ],
+        prefixes: &["BASH_"],
+    },
+    RefusedNames {
+        why: "it names or changes a program that other programs start (editor, pager, browser, \
+              git, ssh, rsync)",
+        exact: &[
+            "EDITOR",
+            "VISUAL",
+            "PAGER",
+            "MANPAGER",
+            "SUDO_ASKPASS",
+            "ASKPASS",
+            "GH_EDITOR",
+            "GH_PAGER",
+            "GH_BROWSER",
+            "GH_PATH",
+            "RSYNC_RSH",
+            "RSYNC_CONNECT_PROG",
+            "EXINIT",
+            "VIMINIT",
+            "VIM",
+            "VIMRUNTIME",
+        ],
+        prefixes: &["LESS", "GIT_", "SSH_", "GPG_"],
+    },
+    RefusedNames {
+        why: "it changes how an interpreter, a runtime or a build tool loads code or starts \
+              (Node, Python, Perl, Ruby, Java, Lua, PHP, Go, Rust, .NET, Erlang, R and the \
+              package managers)",
+        exact: &[
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "NODE_PRESERVE_SYMLINKS",
+            "NODE_PRESERVE_SYMLINKS_MAIN",
+            "NODE_COMPILE_CACHE",
+            "NPM_EXECPATH",
+            "NPM_NODE_EXECPATH",
+            "NODE_REPL_EXTERNAL_MODULE",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PYTHONINSPECT",
+            "PYTHONUSERBASE",
+            "PYTHONEXECUTABLE",
+            "PYTHONBREAKPOINT",
+            "PYTHONPYCACHEPREFIX",
+            "PYTHONPLATLIBDIR",
+            "PYTHONSAFEPATH",
+            "JAVA_HOME",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "CLASSPATH",
+            "DOTNET_STARTUP_HOOKS",
+            "DOTNET_ADDITIONAL_DEPS",
+            "DOTNET_SHARED_STORE",
+            "ERL_FLAGS",
+            "ERL_AFLAGS",
+            "ERL_ZFLAGS",
+            "ERL_LIBS",
+            "ELIXIR_ERL_OPTIONS",
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "R_ENVIRON",
+            "R_ENVIRON_USER",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "GOFLAGS",
+            "GOROOT",
+            "GOPATH",
+            "GOBIN",
+            "GOENV",
+            "GOPROXY",
+            "GOTOOLCHAIN",
+            "GOCACHEPROG",
+            "GOPRIVATE",
+            "GONOSUMDB",
+            "GOINSECURE",
+            "GOFIPS140",
+            "RUSTFLAGS",
+            "RUSTC",
+            "RUSTDOC",
+            "RUSTDOCFLAGS",
+            "MAKEFLAGS",
+            "MAKEFILES",
+            "CONDARC",
+        ],
+        prefixes: &[
+            "PERL",
+            "RUBY",
+            "LUA_",
+            "CORECLR_",
+            "COR_PROFILER",
+            "COR_ENABLE_",
+            "GEM_",
+            "BUNDLE_",
+            "_JAVA",
+            "NPM_CONFIG_",
+            "YARN_",
+            "PNPM_",
+            "BUN_",
+            "DENO_",
+            "PIP_",
+            "UV_",
+            "CARGO_",
+            "RUSTC_",
+            "RUSTUP_",
+            "CGO_",
+            "COMPOSER_",
+            "POETRY_",
+            "PIXI_",
+            "CONDA_",
+            "RATTLER_",
+            "ANACONDA_",
+        ],
+    },
+    RefusedNames {
+        why: "it changes the proxy, the certificates or the encryption settings that Sandyard \
+              sets for the yard",
+        exact: &[
+            "SSLKEYLOGFILE",
+            "PYTHONHTTPSVERIFY",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGSSLROOTCERT",
+        ],
+        prefixes: &[
+            "SSL_",
+            "TLS_",
+            "CURL_",
+            "OPENSSL_",
+            "NODE_TLS_",
+            "NODE_EXTRA_CA_",
+        ],
+    },
+    RefusedNames {
+        why: "it points a program at a server, a socket or sign-ins that the yard does not give it",
+        exact: &[
+            "GNUPGHOME",
+            "NETRC",
+            "PGPASSFILE",
+            "GOAUTH",
+            "GH_HOST",
+            "GH_CONFIG_DIR",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "KUBECONFIG",
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "DOCKER_CONTEXT",
+        ],
+        prefixes: &["DBUS_"],
+    },
+    RefusedNames {
+        why: "it is a setting of an agent that Sandyard manages (sign-in, address, telemetry, \
+              updates), and a change could send the agent's traffic elsewhere",
+        exact: &[
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_UPDATES",
+            "DISABLE_AUTOUPDATER",
+            "ENABLE_CLAUDEAI_MCP_SERVERS",
+            // OMP's provider and local discovery addresses outside the PI_* family.
+            "AIAND_BASE_URL",
+            "BIFROST_BASE_URL",
+            "FIRECRAWL_BASE_URL",
+            "FUGU_BASE_URL",
+            "LITELLM_BASE_URL",
+            "LLAMA_CPP_BASE_URL",
+            "LM_STUDIO_BASE_URL",
+            "MODAL_BASE_URL",
+            "MOONSHOT_BASE_URL",
+            "OLLAMA_BASE_URL",
+            "OLLAMA_HOST",
+            "OTARI_BASE_URL",
+            "SAKANA_BASE_URL",
+            "TYPESAFE_BASE_URL",
+        ],
+        prefixes: &[
+            "CLAUDE",
+            "ANTHROPIC",
+            "CODEX",
+            "OPENAI",
+            "GROK",
+            "XAI_",
+            "OPENCODE",
+            "OMP_",
+            "PI_",
+            "OTEL_",
+            "GEMINI",
+            "GOOGLE_API",
+            "GOOGLE_GEMINI_",
+            "GOOGLE_GENAI_",
+            "GOOGLE_VERTEX_",
+            "AZURE_OPENAI_",
+            "XDG_",
+        ],
+    },
+];
+
+/// Words in a name that say it holds a secret. [`name_words`] cuts a name, so that `API_KEY`,
+/// `apiKey`, `SSHKey` and `MY_KEYS` all show the word.
+const SECRET_WORDS: &[&str] = &[
+    "KEY",
+    "KEYS",
+    "TOKEN",
+    "TOKENS",
+    "SECRET",
+    "SECRETS",
+    "PASSWORD",
+    "PASSWORDS",
+    "PASSWD",
+    "PASS",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "CRED",
+    "CREDS",
+    "AUTH",
+    "AUTHORIZATION",
+    "BEARER",
+    "COOKIE",
+    "COOKIES",
+    "JWT",
+    "OAUTH",
+    "APIKEY",
+    "PRIVATE",
+    "SIGNATURE",
+];
+/// Names of passwords that neither list sees: the one of the MySQL client, and the one that
+/// scripts for PostgreSQL use.
+const SECRET_NAMES: &[&str] = &["MYSQL_PWD", "PGPASS"];
+/// Parts of a name that say it holds a secret, wherever they stand.
+const SECRET_PARTS: &[&str] = &[
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "CREDENTIAL",
+    "APIKEY",
+    "PRIVATEKEY",
+    "ACCESSKEY",
+];
+/// Words that say a name is about certificates.
+const CERTIFICATE_WORDS: &[&str] = &[
+    "CERT",
+    "CERTS",
+    "CERTIFICATE",
+    "CERTIFICATES",
+    "CA",
+    "CAINFO",
+    "CAFILE",
+    "CAPATH",
+    "CABUNDLE",
+];
+/// Starts of values that are keys or tokens of well-known services.
+const SECRET_STARTS: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "AIza",
+    "npm_",
+    "pypi-",
+    "hf_",
+    "eyJ",
+];
+
+fn plain_name_byte(first: bool, byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || (!first && byte.is_ascii_digit())
+}
+
+/// The words of a name, in upper case. A name is cut at `_` and before a capital letter that
+/// follows a small one. It is read a second time with a cut also before the last of several
+/// capitals, as in `APIToken` and `SSHKey`, and the words of both readings count.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = words_of_name(name, false);
+    words.extend(words_of_name(name, true));
+    words
+}
+
+fn words_of_name(name: &str, after_capitals: bool) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut before = ' ';
+    let mut letters = name.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let starts = letter.is_ascii_uppercase()
+            && (before.is_ascii_lowercase()
+                || after_capitals
+                    && before.is_ascii_uppercase()
+                    && letters.peek().is_some_and(char::is_ascii_lowercase));
+        if letter == '_' || starts {
+            words.push(String::new());
+        }
+        if letter != '_' {
+            words
+                .last_mut()
+                .expect("one word")
+                .push(letter.to_ascii_uppercase());
+        }
+        before = letter;
+    }
+    words
+}
+
+/// Whether a value looks like a key, a token or a password. It is a guess, and a refusal does
+/// not say which part of the value was seen.
+fn looks_like_a_secret(value: &str) -> bool {
+    // `=` ends a word, so that the key in `key=ghp_...` is seen.
+    let word_letter = |c: char| c.is_ascii_alphanumeric() || "_-+/.".contains(c);
+    let words = || {
+        value
+            .split(|c: char| !word_letter(c))
+            .filter(|word| !word.is_empty())
+    };
+    let starts_as_a_key = |word: &str| {
+        SECRET_STARTS.iter().any(|start| word.starts_with(start))
+            || (word.len() == 20
+                && (word.starts_with("AKIA") || word.starts_with("ASIA"))
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+    };
+    // `/` ends a word too, for a key in a URL or a path. A part after a `/` counts only when
+    // 16 letters and digits stand in a row, so that a folder such as `sk-SK` passes.
+    let long_run = |part: &str| {
+        part.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= 16)
+    };
+    let known_start = words().any(|word| {
+        starts_as_a_key(word)
+            || word
+                .split('/')
+                .skip(1)
+                .any(|part| starts_as_a_key(part) && long_run(part))
+    });
+    let lower = value.to_ascii_lowercase();
+    // `://user:password@host` after each `://` of the value, and `Bearer x`.
+    let userinfo = lower.split("://").skip(1).any(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        authority
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+    });
+    // A long mixed string of letters and digits is far more likely a key than a setting. Plain
+    // hexadecimal (a commit, a checksum) passes.
+    let long_mix = value.len() >= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+        && value.bytes().any(|b| b.is_ascii_uppercase())
+        && value.bytes().any(|b| b.is_ascii_lowercase())
+        && value.bytes().any(|b| b.is_ascii_digit());
+    known_start
+        || userinfo
+        || long_mix
+        || value.contains("-----BEGIN ")
+        || lower.contains("bearer ")
+}
+
+/// The single place that decides whether `-e` may give a variable. The launcher asks it for
+/// every pair before it has a yard, and the supervisor asks it again for every pair of the
+/// start file before it uses one. A refusal names the variable and the reason, and never the
+/// value, which can be a secret.
+pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
+    let shown = escape_untrusted(name.as_bytes(), SHOWN);
+    let refuse = |why: &str| {
+        let message = format!("The variable {shown} cannot be given with -e: {why}.");
+        Err(Refusal::new(RefusalKind::InvalidCommand, message))
+    };
+    let key_hint = |refusal: Refusal| {
+        refusal.with_hint(
+            "A key for a server goes in with `sandyard key add`, outside the yard. It is never \
+             given as a variable.",
+        )
+    };
+    if name.is_empty() {
+        return refuse("its name is empty");
+    }
+    let plain = name.len() <= MAX_NAME
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(at, b)| plain_name_byte(at == 0, b));
+    if !plain {
+        return refuse(
+            "its name is not a plain one (up to 128 letters, digits and `_`, not starting with \
+             a digit)",
+        );
+    }
+    if value.len() > MAX_VALUE {
+        return refuse("its value is longer than 4096 bytes");
+    }
+    if value.chars().any(char::is_control) {
+        return refuse("its value has a control character, such as a newline");
+    }
+    let upper = name.to_ascii_uppercase();
+    if starter::own_names()
+        .iter()
+        .any(|own| own.to_ascii_uppercase() == upper)
+    {
+        return refuse("Sandyard or nono sets it itself, and the yard's own value always stays");
+    }
+    if ["SANDYARD_", "NONO_"]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return refuse("the names that start with SANDYARD_ or NONO_ belong to Sandyard and nono");
+    }
+    if upper.contains("PROXY") {
+        return refuse("it is about the proxy that Sandyard sets for the yard");
+    }
+    let words = name_words(name);
+    if words
+        .iter()
+        .any(|word| CERTIFICATE_WORDS.contains(&word.as_str()))
+    {
+        return refuse("it is about the certificates that Sandyard sets for the yard");
+    }
+    for kind in REFUSED_NAMES {
+        let hit = kind.exact.contains(&upper.as_str())
+            || kind.prefixes.iter().any(|prefix| upper.starts_with(prefix));
+        if hit {
+            return refuse(kind.why);
+        }
+    }
+    let squeezed = upper.replace('_', "");
+    let secret_name = words
+        .iter()
+        .any(|word| SECRET_WORDS.contains(&word.as_str()))
+        || SECRET_PARTS.iter().any(|part| squeezed.contains(part))
+        || SECRET_NAMES.contains(&upper.as_str());
+    if secret_name {
+        return refuse("its name says that it holds a key, a token or a password")
+            .map_err(key_hint);
+    }
+    if looks_like_a_secret(value) {
+        return refuse("its value looks like a key, a token or a password").map_err(key_hint);
+    }
+    Ok(())
+}
+
+/// Reads what the owner typed after `-e` and refuses it unless every argument is a plain
+/// `NAME=VALUE` that [`refuse_variable`] allows. A bare `NAME` is refused even when the owner's
+/// environment has it: nothing of the owner's environment goes into a yard, and a value that
+/// is not typed here cannot be seen in the start message.
+pub fn given_variables(typed: &[String]) -> SandyardResult<Vec<(String, String)>> {
+    let mut given: Vec<(String, String)> = Vec::new();
+    for argument in typed {
+        let Some((name, value)) = argument.split_once('=') else {
+            // Without `=` the argument may be a secret itself, so it is shown only as a name.
+            let name = if argument.len() <= MAX_NAME
+                && !looks_like_a_secret(argument)
+                && argument
+                    .bytes()
+                    .enumerate()
+                    .all(|(at, b)| plain_name_byte(at == 0, b))
+                && !argument.is_empty()
+            {
+                format!("The variable {argument} was given without a value.")
+            } else {
+                "An argument of `-e` has no `=` and no value.".to_owned()
+            };
+            let message = format!("{name} Nothing is copied from your environment into a yard.");
+            let refusal = Refusal::new(RefusalKind::InvalidCommand, message);
+            return Err(refusal.with_hint("Give the value: `-e NAME=VALUE`."));
+        };
+        given.push((name.to_owned(), value.to_owned()));
+    }
+    check_variables(&given)?;
+    Ok(given)
+}
+
+/// Every pair through [`refuse_variable`], and the number and the names of all of them. The
+/// supervisor runs this on the pairs of the start file before it uses one, so an edited file
+/// cannot bring in a name or a value that the launcher would have refused.
+pub fn check_variables(given: &[(String, String)]) -> SandyardResult<()> {
+    if given.len() > MAX_GIVEN {
+        let message = format!(
+            "`-e` was given {} times. At most {MAX_GIVEN} variables.",
+            given.len()
+        );
+        return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+    }
+    for (at, (name, value)) in given.iter().enumerate() {
+        refuse_variable(name, value)?;
+        if given[..at]
+            .iter()
+            .any(|(other, _)| other.eq_ignore_ascii_case(name))
+        {
+            let shown = escape_untrusted(name.as_bytes(), SHOWN);
+            let message =
+                format!("The variable {shown} cannot be given with -e: it is given twice.");
+            return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+        }
+    }
+    Ok(())
+}
+
+/// The lines that tell the owner which variables `-e` gave, with their values: what the yard
+/// has is what the owner has typed.
+fn given_lines(given: &[(String, String)]) -> Vec<String> {
+    if given.is_empty() {
+        return Vec::new();
+    }
+    let shown: Vec<_> = given
+        .iter()
+        // Never cut short: `refuse_variable` limits the bytes, and a byte can be written as
+        // several characters.
+        .map(|(name, value)| format!("{name}={}", escape_untrusted(value.as_bytes(), usize::MAX)))
+        .collect();
+    vec![format!("Given with -e: {}.", shown.join(", "))]
+}
+
+/// The real paths of the folders of `--read-only`, each once, after the rule for them. The
+/// supervisor opens and checks each one again, and gives the yard what it has opened then.
+fn read_only_folders(
+    typed: &[PathBuf],
+    owner: &Owner,
+    project: &ProjectIdentity,
+) -> SandyardResult<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for folder in typed {
+        // From the folder of the owner, with every word as it was typed.
+        let whole = std::path::absolute(folder).map_err(|e| {
+            let reason = format!("The read-only folder {folder:?} cannot be used: {e}");
+            Refusal::new(RefusalKind::UnsafeFolder, reason).with_hint("Name a folder.")
+        })?;
+        let real = owner.open_read_only(&whole, project)?.path().to_owned();
+        if !all.contains(&real) {
+            all.push(real);
+        }
+    }
+    Ok(all)
 }
 
 /// The time, so that the names sort, and a random part for two starts at once. The logs stay, so
@@ -259,9 +984,51 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
         write_start_spec(start, &service.supervisor_spec_path)?;
         start_yard_service(&service)?;
         let channel = handoff_yard_lock(&service.socket_path, lock)?;
-        connect_launcher_channel(channel, || tell(&start_message(&ready)))
+        connect_launcher_channel_detachable(channel, &ready.detach_keys, || {
+            tell(&start_message(&ready))
+        })
     };
-    let mut outcome = run();
+    let mut outcome = match run() {
+        Ok(ChannelOutcome::Detached) => {
+            tell(&attach::detached_message(&start.run_id));
+            // An unattended run already printed F43's warning before starting; an interactive
+            // run that detaches now goes on like an unattended one, so it prints it here.
+            if start.mode == RunMode::Interactive
+                && let Some(warning) = logout_warning_for_detached()
+            {
+                warn(&warning);
+            }
+            return Ok(RunOutcome::Finished(RunEnd {
+                reason: EndReason::TerminalClosed,
+                exit_code: Some(0),
+                signal: None,
+                nono_audit: NonoAuditStatus::Unavailable {
+                    detail: "Detached while the run continues.".to_owned(),
+                },
+                log_path: Some(start.paths.run_log_path(&start.run_id)),
+                blocked_hints: Vec::new(),
+            }));
+        }
+        Ok(ChannelOutcome::TakenOver) => {
+            return Ok(taken_over_run_outcome(start));
+        }
+        Ok(ChannelOutcome::Outcome(outcome)) => Ok(outcome),
+        Err(refusal) => Err(refusal),
+    };
+    if let Ok(RunOutcome::Finished(end)) = &outcome
+        && end.log_path.is_none()
+        && matches!(
+            end.reason,
+            EndReason::SupervisorError | EndReason::TerminalClosed
+        )
+        && was_taken_over(
+            &start.paths.run_log_path(&start.run_id),
+            &start.run_id,
+            end.reason == EndReason::SupervisorError,
+        )
+    {
+        return Ok(taken_over_run_outcome(start));
+    }
     let mut dropped = None;
     if was_cut_off(start, &outcome) {
         let (run, log) = (&start.run_id, start.paths.run_log_path(&start.run_id));
@@ -292,7 +1059,7 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
             EndReason::StartRefused | EndReason::CommandNotStarted | EndReason::TerminalClosed
         );
         if !nothing_to_show && dropped != Some(Dropped::During) {
-            short_report(start);
+            short_report(&start.paths, &start.project, &start.layout.yard_id);
         }
         if is_cut {
             // Without a code of its own, the launcher ends with 1. A script that saw a 0 would take
@@ -303,14 +1070,78 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
     outcome
 }
 
+/// Reports a session takeover for `sandyard run`, prints F43's logout warning when an interactive
+/// run becomes detached-capable without lingering, and leaves the service alive with a non-zero
+/// exit code so waiting scripts do not treat a takeover as the command finishing with `0`.
+fn taken_over_run_outcome(start: &SupervisorStartSpec) -> RunOutcome {
+    tell(attach::TAKEN_OVER_MESSAGE);
+    if start.mode == RunMode::Interactive
+        && let Some(warning) = logout_warning_for_detached()
+    {
+        warn(&warning);
+    }
+    RunOutcome::Finished(RunEnd {
+        reason: EndReason::TerminalClosed,
+        exit_code: Some(attach::TAKEN_OVER_EXIT_CODE),
+        signal: None,
+        nono_audit: NonoAuditStatus::Unavailable {
+            detail: "Taken over by another terminal while the run continues.".to_owned(),
+        },
+        log_path: Some(start.paths.run_log_path(&start.run_id)),
+        blocked_hints: Vec::new(),
+    })
+}
+
+/// Second line of defence if the first launcher ever misses the `TakenOver` frame: check whether
+/// the supervisor already logged `Attached` while the run is still active, so `settle` never stops
+/// a yard that another terminal has taken over.
+fn was_taken_over(log: &Path, run: &RunId, wait_briefly: bool) -> bool {
+    let deadline = Instant::now()
+        + if wait_briefly {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+    loop {
+        let running = service_result(run).is_err_and(|e| e.kind == RefusalKind::YardRunning);
+        if !running {
+            return false;
+        }
+        let events = read_run_log(log).map_or(Vec::new(), |entry| entry.events);
+        let ended = events.iter().any(|e| matches!(e, LogEvent::End { .. }));
+        if ended {
+            return false;
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, LogEvent::Attached { .. }))
+        {
+            return true;
+        }
+        let dropped = events.iter().any(|e| {
+            matches!(
+                e,
+                LogEvent::Problem { message, .. } if message == texts::OUTPUT_DROPPED
+            )
+        });
+        if dropped || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Shows what the yard has for the owner. The run is over with its limits, so the launcher asks for it,
 /// and whatever happens here changes nothing about how the run has ended.
-fn short_report(start: &SupervisorStartSpec) {
+pub(crate) fn short_report(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    yard: &crate::types::YardId,
+) {
     // Ctrl-C ends only the report. The service in it ends when this program does.
     hold_interrupts();
     let (send, report) = std::sync::mpsc::channel();
-    let (paths, project) = (start.paths.clone(), start.project.clone());
-    let yard = start.layout.yard_id.clone();
+    let (paths, project, yard) = (paths.clone(), project.clone(), yard.clone());
     let place = printed::place();
     std::thread::spawn(move || {
         printed::set(place);
@@ -338,7 +1169,7 @@ fn start_message(ready: &Ready) -> String {
     let copy = read_copy_metadata(&layout.yard_dir.join(name));
     // Without a readable list, the message names such a file with the others that are not committed.
     let admitted = crate::admit::read_admissions(layout).unwrap_or_default();
-    texts::start(&texts::Start {
+    let mut text = texts::start(&texts::Start {
         run: &start.run_id,
         yard: &layout.yard_id,
         is_first: layout.staging_dir.is_some(),
@@ -351,11 +1182,40 @@ fn start_message(ready: &Ready) -> String {
             .map(|preset| (preset, &*start.command[0])),
         other_program: ready.other_program.as_deref(),
         has_sign_in: ready.has_sign_in,
+        preset_key: ready.preset_key.as_ref(),
+        key_routes: &ready.key_routes,
+        push_route: ready.push_route,
+        allowed_servers: &ready.allowed_servers,
         rules: &start.effective_rules.rules,
         variables: &ready.variables,
         mode: start.mode,
         live: start.live,
-    })
+    });
+    // Right below the first line, so that the owner sees what the yard can read.
+    let after_first = text.find('\n').map_or(text.len(), |end| end + 1);
+    text.insert_str(after_first, &read_only_lines(&start.read_only));
+    add_given_lines(&mut text, &given_lines(&start.env));
+    text
+}
+
+/// The values of `-e` stand right below the list of names, always written out.
+fn add_given_lines(text: &mut String, given: &[String]) {
+    // The last line that starts so: a path or a name above it can hold the same words.
+    if let Some(at) = text.rfind("\nVariables inside: ").map(|at| at + 1) {
+        let end = text[at..].find('\n').map_or(text.len(), |end| at + end + 1);
+        let lines: String = given.iter().map(|line| format!("{line}\n")).collect();
+        text.insert_str(end, &lines);
+    }
+}
+
+/// One line for each folder of `--read-only`: where it is, and where the yard has it.
+fn read_only_lines(folders: &[PathBuf]) -> String {
+    let places = folders.iter().zip(read_only_places(folders));
+    let line = |(folder, place): (&PathBuf, PathBuf)| {
+        let folder = escape_untrusted(folder.as_os_str().as_bytes(), 300);
+        format!("The yard can read, and not change: {folder}, as {place:?}.\n")
+    };
+    places.map(line).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -446,7 +1306,8 @@ fn search_log(log: &Path, limit: Duration, mut service_ended: impl FnMut() -> bo
 /// Waits for the end of the service, because until then it holds the yard. Then this asks systemd
 /// for the reason that a killed supervisor could not give, and lets the service go.
 ///
-/// A problem here is a warning. The outcome stays, because the command has run or not.
+/// A problem here is a warning. The outcome stays (including an error before confirmation, where
+/// the command may already have run).
 fn settle(
     start: &SupervisorStartSpec,
     mut outcome: SandyardResult<RunOutcome>,
@@ -485,14 +1346,19 @@ fn settle(
     ) {
         // The supervisor has said nothing, so nobody has written the last line.
         add_last_line(paths, run, reason);
+        let new_yard_deleted =
+            start.layout.staging_dir.is_some() && !start.layout.yard_dir.exists();
         match (&mut outcome, reason) {
             (Ok(RunOutcome::Finished(end)), Some(reason)) => end.reason = reason,
-            (Err(refusal), Some(reason)) => texts::ended_before_the_start(refusal, reason),
+            (Err(refusal), Some(reason)) => {
+                texts::ended_before_the_start(refusal, reason, new_yard_deleted);
+            }
             // The service was asked to start, and nobody had heard whether it did.
             (Err(refusal), None) => {
                 let doubt = format!("Run {run} may still start.");
                 let known = "It has ended, and the command has not run.";
                 refusal.message = refusal.message.replace(&doubt, known);
+                texts::lost_before_the_start(refusal, new_yard_deleted);
             }
             _ => (),
         }
@@ -529,6 +1395,468 @@ mod tests {
     use super::*;
     use crate::log::{open_run_log, record_event};
     use crate::types::{NonoAuditStatus, YardId};
+
+    fn refused_reason(name: &str, value: &str) -> String {
+        let refusal = refuse_variable(name, value).expect_err(name);
+        assert_eq!(refusal.kind, RefusalKind::InvalidCommand, "{name}");
+        // The reason names the variable and never shows the value.
+        let shown = escape_untrusted(name.as_bytes(), SHOWN);
+        assert!(
+            refusal.message.contains(&shown) || name.is_empty(),
+            "{name}"
+        );
+        if value.len() > 4 {
+            assert!(
+                !refusal.message.contains(value),
+                "{name}: {}",
+                refusal.message
+            );
+            assert!(
+                !refusal.hint.clone().unwrap_or_default().contains(value),
+                "{name}"
+            );
+        }
+        refusal.message
+    }
+
+    #[test]
+    fn plain_settings_pass() {
+        for (name, value) in [
+            ("RUST_LOG", "debug"),
+            ("RUST_BACKTRACE", "1"),
+            ("NODE_ENV", "test"),
+            ("PYTHONUNBUFFERED", "1"),
+            ("DEBUG", "app:*"),
+            ("CI", "true"),
+            ("TZ", "UTC"),
+            ("MY_FLAG", ""),
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("build_sha", "0123456789abcdef0123456789abcdef01234567"),
+            ("GREETING", "hello world, it is fine"),
+        ] {
+            refuse_variable(name, value).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        }
+    }
+
+    /// One variable of each kind that is refused, each with the word that its reason must have.
+    #[test]
+    fn every_refused_kind_is_refused_with_its_reason() {
+        let cases = [
+            ("LD_PRELOAD", "/x.so", "loaded and started"),
+            ("ld_library_path", "/x", "loaded and started"),
+            (
+                "GLIBC_TUNABLES",
+                "glibc.malloc.check=3",
+                "loaded and started",
+            ),
+            ("MALLOC_PERTURB_", "1", "loaded and started"),
+            ("BASH_ENV", "/x", "shell starts"),
+            ("PROMPT_COMMAND", "id", "shell starts"),
+            ("ZDOTDIR", "/x", "shell starts"),
+            ("BASH_FUNC_x%%", "() { id; }", "not a plain"),
+            ("EDITOR", "vi", "other programs start"),
+            ("GIT_SSH_COMMAND", "id", "other programs start"),
+            ("NODE_OPTIONS", "--require /x", "interpreter"),
+            ("PYTHONPATH", "/x", "interpreter"),
+            ("PERL5OPT", "-Mx", "interpreter"),
+            ("RUBYOPT", "-rx", "interpreter"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/x", "interpreter"),
+            ("npm_config_registry", "http://x", "interpreter"),
+            ("CARGO_HOME", "/x", "interpreter"),
+            ("RUSTFLAGS", "-C x", "interpreter"),
+            ("HTTPS_PROXY", "http://x", "sets it itself"),
+            ("ALL_PROXY", "http://x", "proxy"),
+            ("REQUESTS_CA_BUNDLE", "/x", "certificates"),
+            ("NODE_EXTRA_CA_CERTS", "/x", "certificates"),
+            ("SSL_CERT_DIR", "/x", "certificates"),
+            ("SSLKEYLOGFILE", "/x", "proxy, the certificates"),
+            ("OPENSSL_CONF", "/x", "proxy, the certificates"),
+            (
+                "ANTHROPIC_BASE_URL",
+                "http://x",
+                "agent that Sandyard manages",
+            ),
+            ("CLAUDE_CONFIG_DIR", "/x", "agent that Sandyard manages"),
+            ("DISABLE_TELEMETRY", "0", "agent that Sandyard manages"),
+            ("XDG_CONFIG_HOME", "/x", "agent that Sandyard manages"),
+            ("PATH", "/x", "sets it itself"),
+            ("HOME", "/x", "sets it itself"),
+            ("USER", "x", "sets it itself"),
+            ("TERM", "dumb", "sets it itself"),
+            ("TMPDIR", "/x", "sets it itself"),
+            ("BROWSER", "x", "sets it itself"),
+            ("NONO_CAP_FILE", "/x", "sets it itself"),
+            ("SANDYARD_ANYTHING", "1", "SANDYARD_ or NONO_"),
+            ("nono_x", "1", "SANDYARD_ or NONO_"),
+            ("API_KEY", "1", "holds a key"),
+            ("apiKey", "1", "holds a key"),
+            ("MY_TOKEN", "1", "holds a key"),
+            ("DB_PASSWORD", "1", "holds a key"),
+            ("CLIENT_SECRET", "1", "holds a key"),
+            ("DB_PASS", "1", "holds a key"),
+            ("AWS_SECRET_ACCESS_KEY", "1", "holds a key"),
+        ];
+        for (name, value, word) in cases {
+            let message = refused_reason(name, value);
+            assert!(message.contains(word), "{name}: {message}");
+        }
+    }
+
+    /// The value is not in the refusal, whichever rule refuses.
+    #[test]
+    fn a_refusal_never_shows_the_value() {
+        for name in [
+            "LD_PRELOAD",
+            "PATH",
+            "MY_TOKEN",
+            "NODE_OPTIONS",
+            "A B",
+            "",
+            "HTTP_PROXY",
+        ] {
+            refused_reason(name, "marker-value-7");
+        }
+        let long = "marker-value-8".repeat(400);
+        refused_reason("OK_NAME", &long);
+        refused_reason("OK_NAME", "marker\nvalue-9");
+    }
+
+    #[test]
+    fn names_and_values_that_cannot_be_given_are_refused() {
+        assert!(refused_reason("", "x").contains("empty"));
+        for name in ["1A", "A B", "A-B", "A.B", "A\nB", "A\0B", "É", "A=B"] {
+            assert!(
+                refused_reason(name, "x").contains("not a plain"),
+                "{name:?}"
+            );
+        }
+        assert!(refused_reason(&"A".repeat(129), "x").contains("not a plain"));
+        for value in ["a\nb", "a\0b", "a\tb", "a\x1bb", "a\rb", "\x7f"] {
+            assert!(
+                refused_reason("OK_NAME", value).contains("control character"),
+                "{value:?}"
+            );
+        }
+        assert!(refused_reason("OK_NAME", &"v".repeat(4097)).contains("longer"));
+        refuse_variable("OK_NAME", &"v".repeat(4096)).unwrap();
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_key_is_refused_and_not_shown() {
+        // False keys, shaped like the real ones.
+        for value in [
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+            "github_pat_11AAAAAAA0abcdefghijkl_mnopqr",
+            "sk-ant-api03-notarealkey",
+            "AKIAABCDEFGHIJKLMNOP",
+            "xoxb-123-456-notreal",
+            "glpat-notarealtoken",
+            "eyJhbGciOiJub25lIn0.eyJ4IjoxfQ.sig",
+            "-----BEGIN PRIVATE KEY-----",
+            "Authorization: Bearer abc",
+            "https://user:pass@example.com/x",
+            "Zm9vYmFyMTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O",
+        ] {
+            let message = refused_reason("SETTING", value);
+            assert!(message.contains("looks like a key"), "{message}");
+        }
+        refuse_variable("SETTING", "https://example.com/path").unwrap();
+        refuse_variable("SETTING", "https://example.com:8443/a@b").unwrap();
+    }
+
+    /// Names that a first list let through: each runs code, loads a library, changes a server
+    /// or a certificate that is trusted, or points at sockets and sign-ins.
+    #[test]
+    fn names_that_reach_code_servers_or_sign_ins_are_refused() {
+        let loader = "loaded and started";
+        let program = "other programs start";
+        let code = "interpreter, a runtime or a build tool";
+        let tls = "encryption settings";
+        let reach = "a server, a socket or sign-ins";
+        let agent = "agent that Sandyard manages";
+        let secret = "holds a key";
+        let cases: &[(&str, &[&str])] = &[
+            (
+                loader,
+                &[
+                    "GETCONF_DIR",
+                    "RESOLV_HOST_CONF",
+                    "GTK_MODULES",
+                    "GTK_PATH",
+                    "GIO_MODULE_DIR",
+                    "GIO_EXTRA_MODULES",
+                    "QT_PLUGIN_PATH",
+                    "QT_QPA_PLATFORM_PLUGIN_PATH",
+                    "QML_IMPORT_PATH",
+                    "QML2_IMPORT_PATH",
+                ],
+            ),
+            (
+                program,
+                &[
+                    "GH_EDITOR",
+                    "GH_PAGER",
+                    "GH_BROWSER",
+                    "GH_PATH",
+                    "RSYNC_RSH",
+                    "RSYNC_CONNECT_PROG",
+                    "EXINIT",
+                    "VIMINIT",
+                    "VIM",
+                    "VIMRUNTIME",
+                ],
+            ),
+            (
+                code,
+                &[
+                    "LUA_INIT_5_4",
+                    "LUA_PATH_5_4",
+                    "LUA_CPATH_5_4",
+                    "LUA_INIT",
+                    "NODE_COMPILE_CACHE",
+                    "NODE_PRESERVE_SYMLINKS_MAIN",
+                    "npm_execpath",
+                    "npm_node_execpath",
+                    "DOTNET_STARTUP_HOOKS",
+                    "DOTNET_ADDITIONAL_DEPS",
+                    "DOTNET_SHARED_STORE",
+                    "CORECLR_PROFILER",
+                    "CORECLR_ENABLE_PROFILING",
+                    "COR_PROFILER_PATH",
+                    "COR_ENABLE_PROFILING",
+                    "ERL_FLAGS",
+                    "ERL_AFLAGS",
+                    "ERL_ZFLAGS",
+                    "ERL_LIBS",
+                    "ELIXIR_ERL_OPTIONS",
+                    "R_PROFILE",
+                    "R_PROFILE_USER",
+                    "R_ENVIRON",
+                    "R_ENVIRON_USER",
+                    "R_LIBS",
+                    "R_LIBS_USER",
+                    "R_LIBS_SITE",
+                    "PIXI_NO_CONFIG",
+                    "PIXI_CONFIG_FILE",
+                    "CONDA_CHANNELS",
+                    "CONDARC",
+                    "RATTLER_AUTH_FILE",
+                    "RATTLER_HOME",
+                    "ANACONDA_API_TOKEN",
+                    "ANACONDA_CONFIG",
+                ],
+            ),
+            (
+                tls,
+                &[
+                    "PYTHONHTTPSVERIFY",
+                    "PGSSLCERT",
+                    "PGSSLKEY",
+                    "PGSSLROOTCERT",
+                ],
+            ),
+            (
+                reach,
+                &[
+                    "GNUPGHOME",
+                    "NETRC",
+                    "PGPASSFILE",
+                    "GOAUTH",
+                    "GH_HOST",
+                    "GH_CONFIG_DIR",
+                    "DISPLAY",
+                    "WAYLAND_DISPLAY",
+                    "XAUTHORITY",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "DBUS_SYSTEM_BUS_ADDRESS",
+                    "KUBECONFIG",
+                    "DOCKER_HOST",
+                    "DOCKER_CONFIG",
+                    "DOCKER_CONTEXT",
+                ],
+            ),
+            (
+                agent,
+                &[
+                    "OMP_PROFILE",
+                    "OMP_DAEMON_DIR",
+                    "PI_CONFIG_FILES",
+                    "PI_CODING_AGENT_DIR",
+                    "PI_AI_CODEX_CLIENT_VERSION",
+                    "PI_AUTO_QA",
+                    "OTEL_EXPORTER_OTLP_ENDPOINT",
+                    "OLLAMA_HOST",
+                    "LM_STUDIO_BASE_URL",
+                    "LITELLM_BASE_URL",
+                    // What Grok Build reads: its servers, its key and its switches.
+                    "GROK_XAI_API_BASE_URL",
+                    "GROK_DISABLE_AUTOUPDATER",
+                    "GROK_DISABLE_EXPERIMENTS",
+                    "XAI_API_KEY",
+                    "XAI_ANYTHING",
+                    "GOOGLE_GEMINI_BASE_URL",
+                    "GOOGLE_GENAI_USE_VERTEXAI",
+                    "GOOGLE_VERTEX_BASE_URL",
+                    "AZURE_OPENAI_ENDPOINT",
+                ],
+            ),
+            (secret, &["MYSQL_PWD", "PGPASS"]),
+            // Grok's own too: the rule about the proxy sees it first.
+            ("about the proxy", &["GROK_CLI_CHAT_PROXY_BASE_URL"]),
+        ];
+        let mut through = Vec::new();
+        for (word, names) in cases {
+            for name in *names {
+                match refuse_variable(name, "1") {
+                    Err(e) if e.message.contains(word) => {}
+                    other => through.push((*name, other.map_err(|e| e.message))),
+                }
+            }
+        }
+        assert!(through.is_empty(), "{through:#?}");
+        // What a build normally needs stays.
+        for name in [
+            "CC",
+            "CFLAGS",
+            "LDFLAGS",
+            "GOCACHE",
+            "GOMODCACHE",
+            "PKG_CONFIG_PATH",
+        ] {
+            refuse_variable(name, "1").unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        }
+    }
+
+    /// `APIToken` and `SSHKey` are two words each.
+    #[test]
+    fn a_secret_word_after_capitals_is_seen() {
+        for name in [
+            "APIToken",
+            "IDToken",
+            "SSHKey",
+            "AWSKey",
+            "TOKENs",
+            "MyAPIKeys",
+        ] {
+            let through = refuse_variable(name, "1");
+            assert!(
+                through.is_err_and(|e| e.message.contains("holds a key")),
+                "{name}"
+            );
+        }
+        refuse_variable("TOKENIZERS_PARALLELISM", "false").unwrap();
+        refuse_variable("HTMLParser", "1").unwrap();
+    }
+
+    #[test]
+    fn a_key_inside_a_longer_value_is_seen() {
+        let mut through = Vec::new();
+        for value in [
+            "key=ghp_0123456789abcdefghij",
+            "tok=sk-notarealkey",
+            "t=eyJhbGciOiJub25lIn0.e30.x",
+            "a=b=AKIAABCDEFGHIJKLMNOP",
+            "https://example.com https://user:pass@example.com",
+            "see https://a.example/x, then ftp://user:pass@b.example",
+            "https://ghp_0123456789abcdefghij@host.example/x.git",
+            "https://host.example/sk-0123456789abcdefghij",
+            "/srv/x/glpat-0123456789abcdefghij/y",
+        ] {
+            if refuse_variable("SETTING", value).is_ok() {
+                through.push(value);
+            }
+        }
+        assert!(through.is_empty(), "{through:#?}");
+        // Paths and plain addresses pass, also with a folder that starts as a key does.
+        for value in [
+            "/usr/share/locale/sk-SK/LC_MESSAGES",
+            "/var/cache/npm_config/pypi-mirror-for-the-project/hf_hub_cache_of_the_team",
+            "https://example.com/a/b?x=1",
+            "https://user@host.example/repo.git",
+            "/usr/local/share/an/ordinary/path/to/a/file.txt",
+        ] {
+            refuse_variable("SETTING", value).unwrap_or_else(|e| panic!("{value}: {}", e.message));
+        }
+    }
+
+    /// The longest value that is allowed, made of the characters that are written with more
+    /// than one, is shown whole.
+    #[test]
+    fn a_long_value_is_shown_whole() {
+        for (letter, count, written) in [
+            ("\\", 4096, "\\\\"),
+            ("\"", 4096, "\\\""),
+            ("\u{202e}", 1365, "\\u{202e}"),
+        ] {
+            let value = letter.repeat(count);
+            refuse_variable("SETTING", &value).unwrap();
+            let lines = given_lines(&[("SETTING".to_owned(), value)]);
+            let whole = format!("Given with -e: SETTING={}.", written.repeat(count));
+            assert_eq!(lines, [whole], "{written}");
+        }
+    }
+
+    /// Nothing that is named above the list, such as a path, can move the lines of `-e`.
+    #[test]
+    fn the_lines_of_e_stand_below_the_line_of_the_list() {
+        let above = "The project is /x/Variables inside: none.\nVariables inside: A, B.\nLast.\n";
+        let mut text = above.to_owned();
+        add_given_lines(&mut text, &["Given with -e: B=1.".to_owned()]);
+        assert_eq!(
+            text,
+            "The project is /x/Variables inside: none.\nVariables inside: A, B.\n\
+             Given with -e: B=1.\nLast.\n"
+        );
+    }
+
+    #[test]
+    fn a_name_without_a_value_is_refused_even_when_the_owner_has_it() {
+        // SAFETY of the test: only reads the variable that the process already has.
+        let name = "PATH";
+        assert!(std::env::var_os(name).is_some());
+        for typed in [name, "NOT_SET_ANYWHERE_X", "ghp_0123456789abcdef", ""] {
+            let refusal = given_variables(&[typed.to_owned()]).expect_err(typed);
+            assert_eq!(refusal.kind, RefusalKind::InvalidCommand);
+            assert!(
+                refusal.message.contains("no value") || refusal.message.contains("without a value")
+            );
+            assert!(refusal.hint.unwrap().contains("-e NAME=VALUE"));
+            if typed.starts_with("ghp_") {
+                assert!(!refusal.message.contains(typed), "{}", refusal.message);
+            }
+        }
+    }
+
+    #[test]
+    fn given_variables_keep_their_order_and_refuse_a_name_twice() {
+        let typed = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let given = given_variables(&typed(&["B_VAR=2", "A_VAR=a=b", "C_VAR="])).unwrap();
+        let want = [("B_VAR", "2"), ("A_VAR", "a=b"), ("C_VAR", "")];
+        assert_eq!(given, want.map(|(n, v)| (n.to_owned(), v.to_owned())));
+        let twice = given_variables(&typed(&["A_VAR=1", "a_var=2"])).unwrap_err();
+        assert!(twice.message.contains("given twice"), "{}", twice.message);
+        let many: Vec<_> = (0..=MAX_GIVEN).map(|n| format!("V{n}=1")).collect();
+        assert!(
+            given_variables(&many)
+                .unwrap_err()
+                .message
+                .contains("At most")
+        );
+        assert_eq!(
+            given_variables(&many[..MAX_GIVEN]).unwrap().len(),
+            MAX_GIVEN
+        );
+    }
+
+    #[test]
+    fn the_lines_for_the_owner_show_the_values() {
+        assert!(given_lines(&[]).is_empty());
+        let given = [
+            ("A_VAR".to_owned(), "x y".to_owned()),
+            ("B_VAR".to_owned(), String::new()),
+        ];
+        assert_eq!(given_lines(&given), ["Given with -e: A_VAR=x y, B_VAR=."]);
+    }
 
     /// The launcher can wake up before the supervisor has written why.
     #[test]
@@ -620,5 +1948,110 @@ mod tests {
         // Without any line, a service that has ended is the end of the search.
         let found = search_log(&place("nothing"), limit, || true);
         assert!(found.dropped.is_none() && found.end.is_none() && found.service_ended);
+    }
+
+    #[test]
+    fn preset_start_check_hook_is_called_and_key_route_allows_non_tty_without_sign_in() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::folders::ensure_private_dir;
+        use crate::presets::get_preset;
+        use crate::routes::PresetKeyRoute;
+        use crate::types::PresetKind;
+
+        static HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+
+        fn refuse_when_both_present(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
+            HOOK_CALLED.store(true, Ordering::SeqCst);
+            if check.has_sign_in && check.routes.preset_key().is_some() {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidRules,
+                    format!(
+                        "Conflicting sign-in and key route in yard {} ({:?}).",
+                        check.yard_id, check.yard_home
+                    ),
+                ));
+            }
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let home = dir.path().join("home");
+        ensure_private_dir(&home).unwrap();
+        let layout = YardLayout {
+            yard_id: YardId::new("claude-1").unwrap(),
+            yard_dir: dir.path().to_path_buf(),
+            staging_dir: None,
+            yard_home: home.clone(),
+            yard_rules_file: dir.path().join("rules.toml"),
+            copy_dir: dir.path().join("copy"),
+            copy_meta_file: dir.path().join("copy.json"),
+            review_repo_dir: dir.path().join("review"),
+            is_first_start: true,
+        };
+        let preset = get_preset(PresetKind::Claude).unwrap();
+        let no_routes = RoutePlan::default();
+        let with_key = RoutePlan {
+            preset_key: Some(PresetKeyRoute {
+                key_name: "anthropic".into(),
+                route_name: "anthropic.key.sandyard.internal".into(),
+                url: "http://anthropic.key.sandyard.internal".into(),
+                env_var: "SANDYARD_KEY_ANTHROPIC".into(),
+                host: "api.anthropic.com".into(),
+                port: 443,
+                header: "x-api-key".into(),
+            }),
+            ..RoutePlan::default()
+        };
+
+        // Without sign-in and without a key route, non-TTY is refused as in 0.1.
+        HOOK_CALLED.store(false, Ordering::SeqCst);
+        let err = check_preset_start_and_sign_in(
+            &paths,
+            Some(&preset),
+            &layout,
+            false,
+            false,
+            &no_routes,
+            refuse_when_both_present,
+        )
+        .unwrap_err();
+        assert!(HOOK_CALLED.load(Ordering::SeqCst));
+        assert_eq!(err.kind, RefusalKind::SignInRequired);
+
+        // Without sign-in, an active key route allows a non-TTY start.
+        HOOK_CALLED.store(false, Ordering::SeqCst);
+        let signed_in = check_preset_start_and_sign_in(
+            &paths,
+            Some(&preset),
+            &layout,
+            false,
+            false,
+            &with_key,
+            refuse_when_both_present,
+        )
+        .unwrap();
+        assert!(HOOK_CALLED.load(Ordering::SeqCst));
+        assert!(!signed_in);
+
+        // With both a sign-in file and a key route, a failing hook refuses before start
+        // even when a TTY is available (F94 pattern).
+        ensure_private_dir(&home.join(".claude")).unwrap();
+        fs::write(home.join(&preset.sign_in_rel_path), "{}").unwrap();
+        HOOK_CALLED.store(false, Ordering::SeqCst);
+        let err = check_preset_start_and_sign_in(
+            &paths,
+            Some(&preset),
+            &layout,
+            false,
+            true,
+            &with_key,
+            refuse_when_both_present,
+        )
+        .unwrap_err();
+        assert!(HOOK_CALLED.load(Ordering::SeqCst));
+        assert_eq!(err.kind, RefusalKind::InvalidRules);
+        assert!(err.message.contains("Conflicting sign-in and key route"));
     }
 }

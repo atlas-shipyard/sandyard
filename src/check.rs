@@ -151,10 +151,12 @@ pub(crate) fn with_probe_dir<T>(
     result
 }
 
-fn check_nono(runtime: &Path) -> SandyardResult<String> {
-    let binary = nono::locate_and_verify_nono()?;
-    with_probe_dir(runtime, |base| probe_yard(base, binary))?;
-    Ok("nono protected a folder in an offline yard".into())
+fn check_pixi() -> SandyardResult<String> {
+    let _ = crate::conda::locate_and_verify_pixi()?;
+    Ok(format!(
+        "pixi {} checksum matched",
+        crate::conda::PIXI_REQUIRED_VERSION
+    ))
 }
 
 fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
@@ -287,19 +289,41 @@ pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckRepo
         }
         checked(report(ProbeKind::Nono, result))
     };
-    CheckReport {
-        probes: vec![
-            system,
-            wall::probe(),
-            checked(doorway::probe_at(&paths.runtime_dir)),
-            inner(check_nono(&paths.runtime_dir)),
-            crate::service::probe(rules),
-            crate::safe_git::probe(&paths.runtime_dir),
-            crate::address::probe(&rules.own_addresses),
-            crate::budget::probe(rules),
-            crate::reserve::probe(&paths.yards_dir, rules.disk_reserve_bytes),
-        ],
-    }
+    std::thread::scope(|scope| {
+        let nono_binary = scope.spawn(nono::locate_and_verify_nono);
+        let pixi = scope.spawn(check_pixi);
+        let wall_probe = wall::probe();
+        let doorway_probe = checked(doorway::probe_at(&paths.runtime_dir));
+        let service_probe = crate::service::probe(rules);
+        let safe_git_probe = crate::safe_git::probe(&paths.runtime_dir);
+        let own_addresses = crate::address::probe(&rules.own_addresses);
+        let shared_limit = crate::budget::probe(rules);
+        let disk_reserve = crate::reserve::probe(&paths.yards_dir, rules.disk_reserve_bytes);
+        let nono_res = nono_binary
+            .join()
+            .unwrap_or_else(|_| Err(missing("The nono check stopped before finishing.")))
+            .and_then(|binary| {
+                with_probe_dir(&paths.runtime_dir, |base| probe_yard(base, binary))?;
+                Ok("nono protected a folder in an offline yard".into())
+            });
+        let pixi_res = pixi
+            .join()
+            .unwrap_or_else(|_| Err(missing("The pixi check stopped before finishing.")));
+        CheckReport {
+            probes: vec![
+                system,
+                wall_probe,
+                doorway_probe,
+                inner(nono_res),
+                report(ProbeKind::Pixi, pixi_res),
+                service_probe,
+                safe_git_probe,
+                own_addresses,
+                shared_limit,
+                disk_reserve,
+            ],
+        }
+    })
 }
 
 pub fn require_all_protections(
@@ -343,7 +367,7 @@ fn line(probe: &ProbeReport) -> String {
             let help = hint.as_deref().unwrap_or(match kind {
                 System => "Use Arch, Omarchy or Ubuntu 24.04 on a 64-bit PC.",
                 Kernel => "Use Linux 6.8 or newer.",
-                Bubblewrap | Nono => "Install Sandyard again.",
+                Bubblewrap | Nono | Pixi => "Install Sandyard again.",
                 Limits => {
                     "Remove boot options that switch off cgroup version 2 or its memory controller, \
                      and restart the computer."
@@ -448,7 +472,7 @@ mod tests {
     fn absent_duplicate_and_failed_protections_are_all_named() {
         let mut checks = passing();
         checks.probes[1].kind = ProbeKind::Git;
-        for probe in &mut checks.probes[7..] {
+        for probe in &mut checks.probes[8..] {
             *probe = report(probe.kind, Err(missing("removed")));
         }
         assert!(

@@ -17,7 +17,8 @@ use std::{
 };
 
 const ROLE: &str = "SANDYARD_TEST_LAUNCHER";
-pub const PATIENCE: Duration = Duration::from_secs(20);
+/// A start can take more than 20 s on a busy machine (debug `nono` checksums and 30 s start limits).
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Repeats the question until the answer is yes. It never waits for ever.
 pub fn until(what: &str, mut question: impl FnMut() -> bool) {
@@ -115,6 +116,63 @@ impl Window {
 
     pub fn type_in(&mut self, text: &str) {
         self.outer.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Writes `text` within `limit` using temporary non-blocking I/O, draining output with `look`
+    /// between `POLLOUT` waits, and panics if the terminal stops accepting input instead of hanging.
+    #[allow(dead_code)]
+    pub fn type_in_within(&mut self, text: &str, limit: Duration) {
+        let fd = self.outer.as_raw_fd();
+        // SAFETY: `fd` is the live outer PTY descriptor owned by `self.outer`.
+        let saved = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(
+            saved >= 0,
+            "F_GETFL failed: {}",
+            std::io::Error::last_os_error()
+        );
+        struct Restore(std::os::fd::RawFd, libc::c_int);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` stays open for the lifetime of `type_in_within`.
+                unsafe {
+                    libc::fcntl(self.0, libc::F_SETFL, self.1);
+                }
+            }
+        }
+        // SAFETY: `fd` is live and `saved | O_NONBLOCK` is a valid flag mask.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, saved | libc::O_NONBLOCK) },
+            0
+        );
+        let _restore = Restore(fd, saved);
+
+        let deadline = Instant::now() + limit;
+        let bytes = text.as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            while self.look(0) {}
+            match self.outer.write(&bytes[offset..]) {
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !rem.is_zero(),
+                        "timed out writing to terminal after {offset}/{} bytes",
+                        bytes.len()
+                    );
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT | libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ms = rem.as_millis().min(200) as libc::c_int;
+                    // SAFETY: `pfd` points to one live `pollfd` for `fd`.
+                    let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+                    assert!(rc >= 0, "poll failed: {}", std::io::Error::last_os_error());
+                }
+                Err(e) => panic!("write to terminal failed after {offset} bytes: {e}"),
+            }
+        }
     }
 
     /// Reads up to this text and returns everything before it.

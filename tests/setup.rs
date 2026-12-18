@@ -1,4 +1,7 @@
 //! Ubuntu installation only runs in the disposable setup job, never in an ordinary cargo test.
+
+mod helpers;
+
 use sandyard::{doorway::probe_in, types::ProbeStatus};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Command};
 const PROGRAM: &str = env!("CARGO_BIN_EXE_sandyard");
@@ -142,7 +145,7 @@ fn refused(remove: bool) -> String {
 fn missing_nono() {
     let scratch = tempfile::tempdir_in("target").unwrap();
     let launcher = scratch.path().join("sandyard");
-    fs::copy(PROGRAM, &launcher).unwrap();
+    helpers::install(Path::new(PROGRAM), &launcher);
     for action in ["check", "setup"] {
         let output = Command::new(&launcher)
             .arg(action)
@@ -229,10 +232,11 @@ fn waiting_helper() {
     let base = dir.path().canonicalize().unwrap();
     // The same namespace request works outside with the necessary privilege.
     sudo(&["/usr/bin/unshare", "--user", "--net", "/usr/bin/true"]);
-    fs::copy("/usr/sbin/apparmor_parser", base.join("real")).unwrap();
+    helpers::install(Path::new("/usr/sbin/apparmor_parser"), &base.join("real"));
     let wrapper = base.join("pause");
+    let src = wrapper.with_extension("src");
     fs::write(
-        &wrapper,
+        &src,
         r#"#!/bin/sh
 set -eu
 if [ "$2" = -Q ]; then
@@ -243,7 +247,9 @@ exec /mnt/real "$@"
 "#,
     )
     .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&src, &wrapper);
+    fs::remove_file(&src).unwrap();
     let mut installer = Command::new("/usr/bin/sudo")
         .args([
             "-n",
@@ -522,7 +528,7 @@ fn etc_mount_refused() {
 fn check_interrupted() {
     let dir = tempfile::tempdir_in("target").unwrap();
     let exe = dir.path().join("sandyard");
-    fs::copy(PROGRAM, &exe).unwrap();
+    helpers::install(Path::new(PROGRAM), &exe);
     let marker = "/usr/lib/sandyard/.loading";
     sudo(&["/usr/bin/touch", marker]);
     check_with(&exe, true);

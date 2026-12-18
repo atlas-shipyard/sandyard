@@ -147,6 +147,11 @@ const FETCH_OPTIONS: &[&str] = &[
     "--no-recurse-submodules",
 ];
 
+/// The second Git, which reads the source of a clone or a fetch. Git starts it without the
+/// `GIT_GRAFT_FILE` of [`command`], so it is set again here. The settings can name another program.
+const UPLOAD_PACK: &str =
+    "--upload-pack=/usr/bin/env GIT_GRAFT_FILE=/dev/null/grafts git-upload-pack";
+
 impl<'a> SafeGit<'a> {
     /// One of [`OWNER_COMMANDS`] in the owner's folder. `bundle` needs `create` and an
     /// absolute path, and writes only there. `config` needs `--get`, because it also writes. `diff-index` needs `--cached`, because it can run a filter on files. `merge` needs `--ff-only`, because a real merge can run a merge driver.
@@ -429,8 +434,7 @@ impl<'a> SafeGit<'a> {
             (_, "diff-index") => &["--ignore-submodules=dirty"],
             // Putting the owner's edits back after the merge would be a real merge.
             (_, "merge") => &["--no-autostash"],
-            // The settings can name another program for a source.
-            (_, "fetch") => &["--upload-pack=git-upload-pack"],
+            (_, "clone" | "fetch") => &[UPLOAD_PACK],
             _ => &[],
         };
         let mut args = self.args.clone();
@@ -783,6 +787,8 @@ fn command(time_limit: Duration, max_file: Option<u64>) -> Command {
             // Never fetch a missing object, and never show a stand-in for an object.
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_NO_REPLACE_OBJECTS", "1"),
+            // Nor other parents for a commit. No file can ever lie below /dev/null.
+            ("GIT_GRAFT_FILE", "/dev/null/grafts"),
         ]);
     git
 }
@@ -1016,6 +1022,7 @@ pub(crate) fn offline_command(args: &[&str]) -> Vec<OsString> {
         "GIT_CONFIG_GLOBAL=/dev/null",
         "GIT_CONFIG_NOSYSTEM=1",
         "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_GRAFT_FILE=/dev/null/grafts",
         "GIT_ALLOW_PROTOCOL=file",
         "GIT_NO_LAZY_FETCH=1",
         "GIT_TERMINAL_PROMPT=0",
@@ -1107,8 +1114,11 @@ mod tests {
             common_dir: "/x".into(),
         };
         let git = SafeGit::owner_fetch(&place).args(["fetch", "-q", "--", "/y", "main"]);
-        let expected = "fetch -q --upload-pack=git-upload-pack -- /y main";
-        assert_eq!(git.safe_args().unwrap().join(OsStr::new(" ")), expected);
+        let expected = format!("fetch -q {UPLOAD_PACK} -- /y main");
+        assert_eq!(
+            git.safe_args().unwrap().join(OsStr::new(" ")),
+            expected.as_str()
+        );
     }
 
     #[test]

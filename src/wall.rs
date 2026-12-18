@@ -5,7 +5,7 @@
 //! leaves this module as a verified open handle (`CheckedDir`, `CheckedFile`, `VerifiedMount`,
 //! `MountPlan`). Paths are used only to place it inside and to name it in messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -46,6 +46,8 @@ const ROOT_PLACES: [&str; 10] = [
 /// Places with a size that the command may fill. `/etc` and `/work` are closed after they have
 /// been prepared.
 const TEMPORARY: [&str; 7] = ["/etc", "/home", "/root", "/run", "/tmp", "/var", "/work"];
+/// Where a yard shows the folders of `--read-only`: on the fresh `/var` of the yard.
+pub const INSIDE_READ_ONLY: &str = "/var/ro";
 /// Where a tool folder of the owner may lie. `/tmp` is writable, and the other places could show
 /// sockets and processes of the computer.
 const TOOL_PLACES: [&str; 4] = ["/home", "/root", "/var", "/work"];
@@ -97,8 +99,9 @@ const COPY_DIRS: [&str; 10] = [
     ".opencode",
     ".windsurf",
 ];
+const GITCONFIG: &str = ".gitconfig";
 const HOME_FILES: [&str; 17] = [
-    ".gitconfig",
+    GITCONFIG,
     ".bashrc",
     ".bash_profile",
     ".bash_login",
@@ -175,6 +178,57 @@ pub fn prepare_placeholders(
     yard_home: &CheckedDir,
     protected: &[ProtectedPath],
 ) -> SandyardResult<Vec<VerifiedMount>> {
+    prepare_placeholders_with_git_route(copy_dir, yard_home, protected, None)
+}
+
+/// The first line of the yard's `.gitconfig` that Sandyard writes for the Git route.
+const GIT_ROUTE_MARK: &str =
+    "# Written by Sandyard at each start: Git reaches GitHub only through the Git route.\n";
+
+/// The yard's `.gitconfig` for a yard that pushes to `repository` (`OWNER/REPO`): every address of
+/// that repository on GitHub leads to the Git route, which holds the push token outside of the
+/// yard. `None` for a name that could not stand in a Git setting unchanged.
+pub fn git_route_config(repository: &str) -> Option<String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._".contains(&b);
+    let (owner, repo) = repository.split_once('/')?;
+    if owner.is_empty()
+        || repo.is_empty()
+        || !repository.bytes().all(|b| plain(b) || b == b'/')
+        || repo.contains('/')
+    {
+        return None;
+    }
+    let route = crate::routes::GIT_ROUTE;
+    let mut text = format!("{GIT_ROUTE_MARK}[url \"http://{route}/{repository}\"]\n");
+    for address in [
+        format!("https://github.com/{repository}"),
+        format!("http://github.com/{repository}"),
+        format!("git@github.com:{repository}"),
+        format!("ssh://git@github.com/{repository}"),
+    ] {
+        text.push_str(&format!("\tinsteadOf = {address}\n"));
+    }
+    Some(text)
+}
+
+/// [`prepare_placeholders`] for a run that may have a Git route. With `git_repository`, the
+/// yard's `.gitconfig` gets [`git_route_config`] before it is mounted read-only, so the agent can
+/// never point Git elsewhere during the run. Without, a `.gitconfig` that Sandyard wrote for an
+/// earlier run with pushing is emptied, and any other one stays as it is.
+pub fn prepare_placeholders_with_git_route(
+    copy_dir: &CheckedDir,
+    yard_home: &CheckedDir,
+    protected: &[ProtectedPath],
+    git_repository: Option<&str>,
+) -> SandyardResult<Vec<VerifiedMount>> {
+    let git_config = match git_repository {
+        Some(repository) => Some(git_route_config(repository).ok_or_else(|| {
+            refuse(format!(
+                "the repository {repository:?} cannot be written into the yard's Git settings"
+            ))
+        })?),
+        None => None,
+    };
     let copy = Tree::new(copy_dir)?;
     let home = Tree::new(yard_home)?;
     for p in protected {
@@ -216,6 +270,8 @@ pub fn prepare_placeholders(
             tree.check_contents(path, protected, p.root)?;
         } else if p.root == ProtectedRoot::Copy && path == Path::new(COMMONDIR) {
             tree.fill_commondir(&f)?;
+        } else if p.root == ProtectedRoot::YardHome && path == Path::new(GITCONFIG) {
+            tree.set_git_route(&f, git_config.as_deref())?;
         } else if let Some(Setting::Locked(text) | Setting::ResetOnStart(text)) = preset {
             tree.restore_setting(path, &f, text.as_bytes())?;
             if matches!(preset, Some(Setting::ResetOnStart(_))) {
@@ -493,6 +549,28 @@ impl<'a> Tree<'a> {
         })
     }
 
+    /// Writes the Git route into the yard's `.gitconfig`, or takes an earlier one of Sandyard
+    /// out of it. Uses the checked, single-link file itself.
+    fn set_git_route(&self, f: &File, config: Option<&str>) -> SandyardResult<()> {
+        let path = Path::new(GITCONFIG);
+        if let Some(config) = config {
+            return self.restore_setting(path, f, config.as_bytes());
+        }
+        let failed = |e: io::Error| self.stop(path, &e.to_string(), RIGHTS);
+        let mut start = Vec::new();
+        File::open(pinned(f))
+            .and_then(|f| f.take(GIT_ROUTE_MARK.len() as u64).read_to_end(&mut start))
+            .map_err(failed)?;
+        if start == GIT_ROUTE_MARK.as_bytes() {
+            File::options()
+                .write(true)
+                .truncate(true)
+                .open(pinned(f))
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
     fn fill_commondir(&self, f: &File) -> SandyardResult<()> {
         let path = Path::new(COMMONDIR);
         let failed = |e: io::Error| self.stop(path, &e.to_string(), RIGHTS);
@@ -591,6 +669,15 @@ fn end_of_link(link: &Path, target: &Path) -> Option<PathBuf> {
 /// `keyctl`, `add_key` and `request_key` before it becomes bubblewrap. Their names are in two files
 /// of `/proc`, which are covered here.
 pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
+    build_mount_plan_showing(inputs, Vec::new())
+}
+
+/// [`build_mount_plan`] with the folders of `--read-only`, each at its place of
+/// [`read_only_places`]. They must come from the rule for them in `tools`.
+pub fn build_mount_plan_showing(
+    inputs: WallInputs,
+    read_only_dirs: Vec<CheckedDir>,
+) -> SandyardResult<MountPlan> {
     let size = inputs.tmpfs_size_bytes.to_string();
     let state_size = NONO_STATE_BYTES.to_string();
     let args = |list: &[&str]| MountStep::Args(list.iter().map(Into::into).collect());
@@ -623,6 +710,7 @@ pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
 
     let (home, copy) = (inputs.yard_home, inputs.copy_dir);
     let tools = tool_mounts(inputs.tool_dirs, &inputs.paths)?;
+    let shown = read_only_mounts(read_only_dirs)?;
     let mut mounts = inputs.run_files;
     for m in &mounts {
         if !m.target.starts_with("/run") || m.access != MountAccess::ReadOnly {
@@ -638,7 +726,7 @@ pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
     }
     check_protected(&inputs.protected_mounts, inputs.protected)?;
     mounts.extend(inputs.protected_mounts);
-    check_order(tools.iter().chain(&mounts))?;
+    check_order(tools.iter().chain(&shown).chain(&mounts))?;
 
     let mut steps = vec![
         MountStep::Bind(read_only(CheckedHandle::Dir(inputs.root), "/")),
@@ -653,7 +741,7 @@ pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
         )),
         args(&run),
     ];
-    steps.extend(tools.into_iter().map(MountStep::Bind));
+    steps.extend(tools.into_iter().chain(shown).map(MountStep::Bind));
     // Closed, so that no second worktree can be made there, which would be lost at the end.
     steps.push(args(&["--dir", INSIDE_COPY_DIR, "--remount-ro", "/work"]));
     steps.extend(mounts.into_iter().map(MountStep::Bind));
@@ -682,6 +770,17 @@ pub(crate) fn check_tool_place(dir: &Path, paths: &SandyardPaths) -> SandyardRes
             "Use a folder below /home, /root, /var or /work. A yard has no other place for it.",
         );
     }
+    if check_no_protected_overlap(&[dir.to_owned()], &own_folders(paths)).is_err() {
+        return stop(
+            "touches the yard or Sandyard's own folders",
+            "Choose a folder that neither contains them nor lies in them.",
+        );
+    }
+    Ok(())
+}
+
+/// Sandyard's own folders, by their names and by their real places.
+pub(crate) fn own_folders(paths: &SandyardPaths) -> Vec<PathBuf> {
     let mut own = Vec::new();
     let parents = [&paths.yards_dir, &paths.logs_dir, &paths.config_file];
     let parents = parents.into_iter().filter_map(|p| p.parent());
@@ -689,13 +788,46 @@ pub(crate) fn check_tool_place(dir: &Path, paths: &SandyardPaths) -> SandyardRes
         own.push(dir.to_owned());
         own.extend(fs::canonicalize(dir));
     }
-    if check_no_protected_overlap(&[dir.to_owned()], &own).is_err() {
-        return stop(
-            "touches the yard or Sandyard's own folders",
-            "Choose a folder that neither contains them nor lies in them.",
-        );
+    own
+}
+
+/// The place of each folder of `--read-only` in the yard, `/var/ro/NAME`, in the order given.
+/// NAME comes from the last name of the folder, holds only letters, numbers, `-`, `.` and `_`,
+/// and no two folders of one run get the same.
+pub fn read_only_places(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut taken = BTreeSet::new();
+    let place = |folder: &PathBuf| {
+        let last = folder.file_name().unwrap_or_default().to_string_lossy();
+        let plain = |c: char| match c {
+            c if c.is_ascii_alphanumeric() || "-._".contains(c) => c,
+            _ => '_',
+        };
+        let mut name: String = last.chars().take(64).map(plain).collect();
+        if matches!(name.as_str(), "" | "." | "..") {
+            name = "folder".to_owned();
+        }
+        let (mut unique, mut number) = (name.clone(), 1);
+        while !taken.insert(unique.clone()) {
+            number += 1;
+            unique = format!("{name}-{number}");
+        }
+        Path::new(INSIDE_READ_ONLY).join(unique)
+    };
+    folders.iter().map(place).collect()
+}
+
+/// The folders of `--read-only`, read-only below `/var/ro`.
+fn read_only_mounts(dirs: Vec<CheckedDir>) -> SandyardResult<Vec<VerifiedMount>> {
+    let paths: Vec<_> = dirs.iter().map(|dir| dir.path().to_owned()).collect();
+    let mut mounts = Vec::new();
+    for (dir, place) in dirs.into_iter().zip(read_only_places(&paths)) {
+        if fs::read_link(dir.fd_path()).map_err(error)? != dir.path() {
+            let reason = format!("The read-only folder {:?} has been moved", dir.path());
+            return Err(refuse(reason).with_hint("Start again."));
+        }
+        mounts.push(read_only(CheckedHandle::Dir(dir), place));
     }
-    Ok(())
+    Ok(mounts)
 }
 
 /// The tool folders of the owner, read-only and under their own path.
@@ -932,6 +1064,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_git_route_takes_every_address_of_the_one_repository() {
+        let text = git_route_config("Owner/Repo.name_1").unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{GIT_ROUTE_MARK}[url \"http://git.sandyard.internal/Owner/Repo.name_1\"]\n\
+                 \tinsteadOf = https://github.com/Owner/Repo.name_1\n\
+                 \tinsteadOf = http://github.com/Owner/Repo.name_1\n\
+                 \tinsteadOf = git@github.com:Owner/Repo.name_1\n\
+                 \tinsteadOf = ssh://git@github.com/Owner/Repo.name_1\n"
+            )
+        );
+        for bad in [
+            "", "owner", "/repo", "owner/", "o/r/x", "o/r\"]", "o/r\n[x]", "o r/x",
+        ] {
+            assert!(git_route_config(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn the_probe_names_what_is_missing() {
         check_kernel().unwrap();
         // Says nothing about open folders, like the older package of Ubuntu.
@@ -941,6 +1093,30 @@ mod tests {
         assert!(old.hint.unwrap().starts_with("Update the package"));
         let none = check_bwrap(Err(ErrorKind::NotFound.into())).unwrap_err();
         assert!(none.message.starts_with("Cannot start"));
+    }
+
+    #[test]
+    fn the_place_of_a_read_only_folder_has_a_plain_name_of_its_own() {
+        let folders = [
+            "/a/lib",
+            "/b/lib",
+            "/c/lib-2",
+            "/d/lib",
+            "/e/.hidden",
+            "/f/a b\"c",
+            "/g/é",
+            "/",
+        ];
+        let places = read_only_places(&folders.map(PathBuf::from));
+        let names = [
+            "lib", "lib-2", "lib-2-2", "lib-3", ".hidden", "a_b_c", "_", "folder",
+        ];
+        assert_eq!(
+            places,
+            names.map(|name| Path::new(INSIDE_READ_ONLY).join(name))
+        );
+        let long = read_only_places(&[Path::new("/x").join("n".repeat(200))]);
+        assert_eq!(long[0].file_name().unwrap().len(), 64);
     }
 
     #[test]

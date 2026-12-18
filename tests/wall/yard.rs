@@ -59,7 +59,11 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 
 impl Yard {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        Self::in_dir(Path::new(env!("CARGO_TARGET_TMPDIR")))
+    }
+
+    pub fn in_dir(parent: &Path) -> Self {
+        let dir = tempfile::tempdir_in(parent).unwrap();
         let base = dir.path().canonicalize().unwrap();
         let yard = base.join("share/sandyard/yards/one");
         let (copy, home) = (yard.join("copy"), yard.join("home"));

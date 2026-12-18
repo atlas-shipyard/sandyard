@@ -167,7 +167,12 @@ class Home:
         """Puts a Sandyard that was just built beside its parts, as an installation would."""
         shutil.rmtree(self.path("bin"), ignore_errors=True)
         os.makedirs(self.path("bin/root"))
-        for name, source in (("sandyard", "debug/sandyard"), ("sandyard-wall", "debug/sandyard-wall"), ("nono", "nono/nono")):
+        for name, source in (
+            ("sandyard", "debug/sandyard"),
+            ("sandyard-wall", "debug/sandyard-wall"),
+            ("nono", "nono/nono"),
+            ("pixi", "pixi/pixi"),
+        ):
             shutil.copy(os.path.join(built, source), self.path("bin", name))
         for name in "dev etc home proc root run tmp usr var work".split():
             os.mkdir(self.path("bin/root", name))

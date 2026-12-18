@@ -18,6 +18,7 @@ use crate::folders::{
     anchor, at, child, ensure_private_dir, error, only_ours, owned, pinned, private, refuse,
     trusted,
 };
+use crate::routes::is_route_name;
 use crate::types::{
     AllowedServer, DEFAULT_LOG_NAME_MAX_CHARS, EffectiveRules, PresetSpec, Refusal, RefusalKind,
     Rules, RunOverrides, SandyardPaths, SandyardResult, YardId, YardLayout,
@@ -50,7 +51,7 @@ pub fn load_effective_rules(
         load_file(&mut rules, file, true)?;
     }
     for s in preset.into_iter().flat_map(|p| &p.default_servers) {
-        let server = validate_server_target(&s.to_string())?;
+        let server = validate_listed_server(&s.to_string())?;
         rules.allowed_servers.push(server);
     }
     let l = &mut rules.limits;
@@ -117,6 +118,21 @@ pub fn validate_server_target(raw: &str) -> SandyardResult<AllowedServer> {
     })
 }
 
+/// [`validate_server_target`] for a name on a list of servers: in the rules, in `sandyard allow`
+/// and in a preset. A name below `sandyard.internal` is a route of Sandyard, which a run gets from
+/// its plan and never from a list, so it is refused here. The filter and nono's profile still
+/// check route names with [`validate_server_target`] alone.
+pub fn validate_listed_server(raw: &str) -> SandyardResult<AllowedServer> {
+    let server = validate_server_target(raw)?;
+    if is_route_name(&server.host) {
+        bad!(
+            "{raw:?} is a name of Sandyard's own routes. A run gets its routes from its plan, never \
+             from a list of servers."
+        );
+    }
+    Ok(server)
+}
+
 /// Whether the list allows this server. The filter decides with it, and the hints ask the same
 /// question. `host` is the name that [`validate_server_target`] returns.
 pub fn is_listed(servers: &[AllowedServer], host: &str, port: u16) -> bool {
@@ -126,7 +142,7 @@ pub fn is_listed(servers: &[AllowedServer], host: &str, port: u16) -> bool {
 /// Atomically adds a validated server entry to `rules_file` (temp file + rename)
 /// so it takes effect from the next start.
 pub fn allow_server(rules_file: &Path, target: &str) -> SandyardResult<AllowedServer> {
-    let server = validate_server_target(target)?;
+    let server = validate_listed_server(target)?;
     let dir = open_dir(rules_file, false, true).map_err(at(rules_file))?;
     let dir = dir.ok_or_else(|| internal("The folder of the rules is missing."))?;
     write_allowed(&dir, rules_file, &server, None, None, || Ok(()))?;
@@ -196,7 +212,7 @@ pub(crate) fn write_allowed_server(
         }
         return allow_server(&paths.config_file, target).map(|server| (server, None));
     }
-    let server = validate_server_target(target)?;
+    let server = validate_listed_server(target)?;
     let project = crate::yards::identify_project(project.unwrap_or(Path::new(".")))?;
     let mut global_rules = Rules::default();
     load_file(&mut global_rules, &paths.config_file, false)?;
@@ -263,7 +279,7 @@ fn apply_toml(rules: &mut Rules, text: &str, is_yard: bool) -> SandyardResult<Op
         let mut entries = Vec::with_capacity(list.get_ref().len());
         let mut parsed = Vec::with_capacity(list.get_ref().len());
         for entry in list.get_ref() {
-            let server = validate_server_target(entry.get_ref())?;
+            let server = validate_listed_server(entry.get_ref())?;
             entries.push((entry.span(), server.clone()));
             parsed.push(server);
         }

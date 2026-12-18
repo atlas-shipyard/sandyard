@@ -10,7 +10,7 @@ A yard starts with only the servers its preset needs (or none, when you run a co
 
 - After an interactive run ends, Sandyard prints each blocked server and the `sandyard allow` command to allow it.
 - During an unattended or non-terminal run, Sandyard prints those lines to stderr right away.
-- At any time, run `sandyard log` (or `sandyard log --run NAME`) from outside the yard.
+- At any time, run `sandyard log` (or `sandyard log --follow` to stream live events, or `sandyard log --run NAME`) from outside the yard.
 - Inside the yard, `/run/sandyard/blocked` lists the same blocked servers and commands.
 
 **How to allow it:**
@@ -21,7 +21,7 @@ sandyard allow registry.npmjs.org
 
 Add `:PORT` for ports other than 443 (for example `sandyard allow example.com:8443`). Port 80 is always refused, and wildcards, IP addresses, or short names without a dot are refused. Add `--global` to allow the server for all yards instead of only the current project's yard.
 
-The change takes effect at the next start; it does not change a running yard. Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
+In an ordinary yard, the change takes effect at the next start. In a yard started with `--live`, the server opens right away (within two seconds). To remove a server from every running yard of this project (with `--global`, of every project) and cut open connections at once, run `sandyard deny`. It does not close key routes or the push route (see [Limits](limits.md#16-checkpoints-and-live-server-rules)). Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
 
 ## A file is missing in the yard
 
@@ -83,7 +83,7 @@ There are two separate cases:
   own_addresses = ["203.0.113.10"]
   ```
   Entries in the global file and a yard's rules file are combined.
-- **The server you want the agent to reach has a private or local address:** Sandyard refuses connections to loopback (`127.0.0.0/8`, `::1`), private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), link-local ranges (`169.254.0.0/16`, `fe80::/10`), Tailscale / shared address space (`100.64.0.0/10`), cloud metadata addresses (such as `169.254.169.254` and `fd00:ec2::254`), your computer's own addresses, and every directly connected network on your interfaces. If an allowed server name resolves to any of those addresses, even alongside a public address, the connection is refused (`address-refused`). Version 0.1 has no setting to allow private or local servers. If a public internet server is refused as part of a directly connected interface network, check the netmask on the interface named in the error.
+- **The server you want the agent to reach has a private or local address:** Sandyard refuses connections to loopback (`127.0.0.0/8`, `::1`), private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), link-local ranges (`169.254.0.0/16`, `fe80::/10`), Tailscale / shared address space (`100.64.0.0/10`), cloud metadata addresses (such as `169.254.169.254` and `fd00:ec2::254`), your computer's own addresses, and every directly connected network on your interfaces. If an allowed server name resolves to any of those addresses, even alongside a public address, the connection is refused (`address-refused`). Sandyard has no setting to allow private or local servers. If a public internet server is refused as part of a directly connected interface network, check the netmask on the interface named in the error.
 
 ## Tools that ignore the proxy, and Gradle
 
@@ -92,15 +92,15 @@ A yard has no direct route to the internet. All allowed connections go through t
 For tools that ignore those variables by default:
 
 - **Python `aiohttp`:** pass `trust_env=True` when creating a `ClientSession`.
-- **Git over SSH:** switch the remote URL to HTTPS instead, because Git over SSH ignores `HTTPS_PROXY` and port 22 is closed by default.
+- **Git over SSH:** switch the remote URL to HTTPS instead, because Git over SSH ignores `HTTPS_PROXY` and port 22 is closed by default. When pushing is switched on with `sandyard push on`, Sandyard routes the repository's HTTPS URL through `git.sandyard.internal` and keeps `github.com:22` and `ssh.github.com` closed.
 
-**Gradle does not work in version 0.1.** Even with `GRADLE_USER_HOME=/home/yard/.gradle` (needed because Java reads `user.home` from `/etc/passwd`) and `--no-daemon`, Gradle fails before starting any task (`Could not determine a usable wildcard IP for this machine` / `Operation not permitted` in `NetworkInterface.getNetworkInterfaces()`). Its file-lock communicator opens UDP and netlink sockets that a yard blocks.
+**Gradle does not work in a yard.** Even with `GRADLE_USER_HOME=/home/yard/.gradle` (needed because Java reads `user.home` from `/etc/passwd`) and `--no-daemon`, Gradle fails before starting any task (`Could not determine a usable wildcard IP for this machine` / `Operation not permitted` in `NetworkInterface.getNetworkInterfaces()`). Its file-lock communicator opens UDP and netlink sockets that a yard blocks.
 
 ## A package that needs a local socket
 
 Sandyard enables strict local Unix-socket filtering (`af_unix_mediation: "pathname"`) so code inside a yard cannot reach host services over local sockets. Programs that create or connect to local Unix sockets are blocked.
 
-In version 0.1, these do **not** work in a yard:
+These do **not** work in an ordinary yard (also when installed with `pixi`):
 
 - Python 3.14's `multiprocessing.Pool`
 - `tsx`
