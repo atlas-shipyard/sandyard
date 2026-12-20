@@ -1057,23 +1057,31 @@ pub(crate) fn probe_service(
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut found = false;
         let mut memory = false;
+        let mut group = None;
         loop {
-            let group = manager(
-                "/usr/bin/systemctl",
-                &["show", "-p", "ControlGroup", "--value", &unit],
-            )?;
-            if let Some(relative) = group.trim().strip_prefix('/') {
-                let dir = Path::new("/sys/fs/cgroup").join(relative);
-                if dir.is_dir() {
-                    found = true;
-                }
+            // systemd can name the group before sleep reaches main. Poll the files directly
+            // while the unit's directory exists.
+            if group.is_none() {
+                let path = manager(
+                    "/usr/bin/systemctl",
+                    &["show", "-p", "ControlGroup", "--value", &unit],
+                )?;
+                group = path
+                    .trim()
+                    .strip_prefix('/')
+                    .map(|p| Path::new("/sys/fs/cgroup").join(p));
+            }
+            if let Some(dir) = &group {
+                let present = dir.is_dir();
+                found |= present;
                 memory = dir.join("memory.max").exists();
-                if dir.ends_with(&unit)
-                    && memory
+                if !present || !dir.ends_with(&unit) {
+                    group = None;
+                } else if memory
                     && fs::read_to_string(dir.join("main/cgroup.procs"))
                         .is_ok_and(|s| !s.trim().is_empty())
                 {
-                    return look(&dir, &l);
+                    return look(dir, &l);
                 }
             }
             if Instant::now() >= deadline {
@@ -1086,7 +1094,7 @@ pub(crate) fn probe_service(
                 }
                 return Err(limits("No live probe cgroup."));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(1));
         }
     })();
     // The slice ends with its last service. Between the two steps of somebody else's start, that
