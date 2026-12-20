@@ -455,10 +455,19 @@ impl GitHubEndpoint {
     /// Opens one verified TLS connection to this endpoint, blocking, for a caller that streams
     /// its own request (the Git route). The addresses pass the same private and own-address
     /// checks as every other request to GitHub, once at the lookup and again just before the
-    /// connection. Reads and writes give up after `idle` without progress.
+    /// connection. The handshake gives up after 15 seconds without progress, later reads and
+    /// writes after `idle`.
     pub fn connect_blocking(
         &self,
         idle: Duration,
+    ) -> SandyardResult<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>> {
+        self.connect_within(idle, HTTP_REQUEST_TIMEOUT.min(idle))
+    }
+
+    fn connect_within(
+        &self,
+        idle: Duration,
+        handshake: Duration,
     ) -> SandyardResult<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>> {
         let (addrs, recheck_host_ip) = resolve_endpoint_addrs(self, HTTP_REQUEST_TIMEOUT)?;
         let mut last_err = None;
@@ -489,8 +498,8 @@ impl GitHubEndpoint {
             )
         };
         let _ = tcp.set_nodelay(true);
-        tcp.set_read_timeout(Some(idle)).map_err(failed)?;
-        tcp.set_write_timeout(Some(idle)).map_err(failed)?;
+        tcp.set_read_timeout(Some(handshake)).map_err(failed)?;
+        tcp.set_write_timeout(Some(handshake)).map_err(failed)?;
         let server_name = ServerName::try_from(self.server_name.clone()).map_err(|_| {
             Refusal::new(
                 RefusalKind::InvalidRules,
@@ -515,6 +524,8 @@ impl GitHubEndpoint {
                 )
             })?;
         }
+        stream.sock.set_read_timeout(Some(idle)).map_err(failed)?;
+        stream.sock.set_write_timeout(Some(idle)).map_err(failed)?;
         Ok(stream)
     }
 }
@@ -4488,5 +4499,26 @@ mod tests {
         assert_eq!(decode_chunked_body(body).unwrap(), b"hello, world");
         assert!(!chunked_complete(b"5\r\nhell").unwrap());
         assert!(chunked_complete(b"5\r\nhelloXX").is_err());
+    }
+
+    #[test]
+    fn a_github_that_accepts_and_says_nothing_is_given_up_in_the_handshake() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = GitHubEndpoint::for_test(
+            listener.local_addr().unwrap(),
+            "github.test",
+            rustls::RootCertStore::empty(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let refusal = endpoint
+            .connect_within(Duration::from_secs(60), Duration::from_millis(300))
+            .expect_err("no handshake without an answer");
+        assert_eq!(refusal.kind, RefusalKind::NetworkBlocked);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

@@ -453,6 +453,36 @@ fn a_filter_is_named_and_does_not_run() {
     case.refused(&["\"old.big\": ", "the filter \"up\""]);
 }
 
+/// The stash would destroy the later edit, and the words about the filter would not say so.
+#[test]
+fn an_edit_that_git_overlooks_in_a_file_with_a_filter_is_not_lost() {
+    for staged in [true, false] {
+        // This filter changes nothing, so nothing but the edit is in the way.
+        let case = Case::of(TrapProject::harmless, |p| {
+            p.write(".gitattributes", "*.big filter=same\n");
+            p.write("old.big", "1\n2\n3\n");
+            p.commit(&p.owner, "filter");
+            p.settings("[filter \"same\"]\n smudge = cat\n clean = cat\n");
+            p.settings("[core]\n trustctime = false\n");
+        });
+        case.agent(|a| put(a, "old.big", "agent\n"));
+        case.diff();
+        if staged {
+            case.project.write("old.big", "8\n2\n3\n");
+            case.project.must(&case.project.owner, &["add", "old.big"]);
+        }
+        edit_in_place(&case.project, "old.big", ANOTHER_SECOND);
+        let mine = kept(&case.project);
+        assert!(mine.contains("9\n2\n3\n"), "{mine:?}");
+        let said = case.refused(&["\"old.big\": not as Git has it, and Git does not see that."]);
+        follow(&case, said);
+        assert_eq!(case.head(), case.tip());
+        let now = kept(&case.project);
+        let lost: Vec<_> = mine.difference(&now).collect();
+        assert!(lost.is_empty(), "staged: {staged}: {lost:?}");
+    }
+}
+
 // ------------------------------------------------------------------ what is in the way
 
 /// Name, what the agent commits, what the owner has, the thing that a careless landing destroys,
@@ -476,7 +506,7 @@ fn hide(p: &TrapProject, how: &str) {
 
 const CHANGED: &str = "\"folder/one.txt\": changed here";
 const STAGED: &str = "\"folder/one.txt\": staged";
-const OVERLOOKED: &str = "\"folder/one.txt\": not as your last commit has it, and Git does not see \
+const OVERLOOKED: &str = "\"folder/one.txt\": not as Git has it, and Git does not see \
     that. Move it away by hand.";
 /// All that `land` names: one staged repository.
 const STAGED_REPOSITORY: &str = "overwrite them:\n  \"nested\": a staged repository. Run `git restore \
@@ -716,7 +746,7 @@ const OBSTACLES: &[Obstacle] = &[
             p.must(&p.owner, &["add", "number.txt"]);
         },
         "folder/one.txt",
-        "overwrite them:\n  \"folder/one.txt\": not as your last commit has it, and Git does not see \
+        "overwrite them:\n  \"folder/one.txt\": not as Git has it, and Git does not see \
          that. Move it away by hand.\nNothing",
     ),
     (
@@ -736,10 +766,58 @@ const OBSTACLES: &[Obstacle] = &[
             for setting in ["checkStat = minimal", "trustctime = false"] {
                 p.settings(&format!("[core]\n {setting}\n"));
             }
-            edit_in_place(p);
+            edit_in_place(p, "folder/one.txt", Duration::ZERO);
         },
         "folder/one.txt",
         OVERLOOKED,
+    ),
+    // Sandyard's own Git sees these, because it does not follow these settings. The owner's Git does
+    // not, so its stash has nothing to save, or destroys them.
+    (
+        "edit with the old size and time, in another second",
+        AGENT_FILE,
+        |p| {
+            p.settings("[core]\n trustctime = false\n");
+            edit_in_place(p, "folder/one.txt", ANOTHER_SECOND);
+        },
+        "folder/one.txt",
+        OVERLOOKED,
+    ),
+    (
+        "changed rights that the settings overlook",
+        AGENT_FILE,
+        |p| {
+            p.settings("[core]\n fileMode = false\n");
+            let mode = Permissions::from_mode(0o755);
+            fs::set_permissions(p.owner.join("folder/one.txt"), mode).unwrap();
+        },
+        "folder/one.txt",
+        OVERLOOKED,
+    ),
+    (
+        "staged file with a later edit that Git overlooks",
+        AGENT_FILE,
+        |p| {
+            p.settings("[core]\n trustctime = false\n");
+            p.write("folder/one.txt", "8\n2\n3\n");
+            p.must(&p.owner, &["add", "folder/one.txt"]);
+            edit_in_place(p, "folder/one.txt", ANOTHER_SECOND);
+        },
+        "folder/one.txt",
+        OVERLOOKED,
+    ),
+    (
+        "staged file that the commits do not touch, with a later edit that Git overlooks",
+        AGENT_FILE,
+        |p| {
+            p.settings("[core]\n trustctime = false\n");
+            p.write("number.txt", "8\n2\n3\n");
+            p.must(&p.owner, &["add", "number.txt"]);
+            edit_in_place(p, "number.txt", ANOTHER_SECOND);
+        },
+        "number.txt",
+        "\"number.txt\": not as Git has it, and Git does not see that. Move it away by \
+         hand.",
     ),
     (
         "edit between the signs that Git fills in itself",
@@ -753,7 +831,7 @@ const OBSTACLES: &[Obstacle] = &[
             assert_eq!(p.must(&p.owner, &["diff", "--name-only"]), "");
         },
         "number.txt",
-        "\"number.txt\": not as your last commit has it",
+        "\"number.txt\": not as Git has it",
     ),
     // Nothing may be staged, also in files that the commits do not touch.
     (
@@ -1018,9 +1096,12 @@ fn pipe(path: &Path) {
     assert!(path.symlink_metadata().is_ok());
 }
 
-/// Changes a file so that its size and its time stay the same.
-fn edit_in_place(p: &TrapProject) {
-    let path = p.owner.join("folder/one.txt");
+/// Git compares the time of the last change to a file's data or rights in whole seconds.
+const ANOTHER_SECOND: Duration = Duration::from_millis(1100);
+
+/// Changes a file after this time, so that its size and its time stay the same.
+fn edit_in_place(p: &TrapProject, name: &str, after: Duration) {
+    let path = p.owner.join(name);
     let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     let set_time = || {
         let file = File::options().write(true).open(&path).unwrap();
@@ -1030,9 +1111,10 @@ fn edit_in_place(p: &TrapProject) {
     // Git has to note the time in its index. This fails when it cannot write the index, and
     // `git status` would leave the index as it is without a word.
     p.must(&p.owner, &["update-index", "--refresh"]);
+    std::thread::sleep(after);
     fs::write(&path, "9\n2\n3\n").unwrap();
     set_time();
-    // With `checkStat = minimal` and `trustctime = false` Git does not see this edit.
+    // With `trustctime = false` Git does not see this edit.
     assert_eq!(
         p.must(&p.owner, &["diff", "--name-only"]),
         "",
@@ -1225,6 +1307,7 @@ fn stashes(case: &Case) -> Vec<String> {
 const CONFLICTS: &[&str] = &[
     "changed file",
     "changed file, staged",
+    "staged file with a later edit that Git overlooks",
     "changed file that the agent deletes",
     "new file with the same name",
     "new file, announced",

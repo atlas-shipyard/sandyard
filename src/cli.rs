@@ -326,6 +326,9 @@ pub enum Command {
         event_fd: i32,
     },
 
+    #[command(hide = true)]
+    InternalRuleCheck,
+
     /// Internal role: the process of a run that hands names below `sandyard.internal` to the
     /// services behind them.
     #[command(name = "internal-route", hide = true)]
@@ -444,6 +447,15 @@ impl Command {
 pub fn parse_and_dispatch() -> i32 {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
+    // This role receives its paths on stdin and has no HOME.
+    if std::env::args_os().nth(1).as_deref() == Some("internal-rule-check".as_ref()) {
+        return run_with_args(
+            std::env::args_os(),
+            &SandyardPaths::with_base("/".as_ref()),
+            &mut stdout,
+            &mut stderr,
+        );
+    }
     let paths = match SandyardPaths::from_env() {
         Ok(p) => p,
         Err(refusal) => return write_refusal(&refusal, &mut stderr),
@@ -832,6 +844,7 @@ pub fn dispatch_result(
             filter::run_filter_role(&args)?;
             Ok(0)
         }
+        Command::InternalRuleCheck => supervisor::rule_check_role(),
         Command::InternalRoute {
             spec,
             handoff_fd,

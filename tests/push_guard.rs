@@ -1161,14 +1161,18 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
     let id = |r: &str| fake.refs(OWNER_REPO)[r].clone();
     let caps = "\0report-status side-band-64k agent=git/2.43.0";
     let pack = empty_pack();
-    let cases: Vec<(Vec<String>, &str)> = vec![
+    // The third value is the answer now: a judged push that asked for a report and names
+    // only safe references gets 200 with Git's report instead of a bare 403.
+    let cases: Vec<(Vec<String>, &str, u16)> = vec![
         (
             vec![format!("{} {ZERO} {own}{caps}\n", id(own))],
             REF_DELETION,
+            200,
         ),
         (
             vec![format!("{main} {again} refs/heads/main{caps}\n")],
             OTHER_REF,
+            200,
         ),
         (
             vec![
@@ -1176,16 +1180,19 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
                 format!("{main} {again} refs/heads/main\n"),
             ],
             OTHER_REF,
+            200,
         ),
         (
             vec![format!(
                 "{ZERO} {again} refs/heads/agent/yard-1/../../main{caps}\n"
             )],
             OTHER_REF,
+            403,
         ),
         (
             vec![format!("{ZERO} {again} refs/tags/v2{caps}\n")],
             OTHER_REF,
+            200,
         ),
         (
             vec![
@@ -1193,6 +1200,7 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
                     .replacen(" report", "\0report", 1),
             ],
             PUSH_OPTIONS,
+            403,
         ),
         (
             vec![
@@ -1200,22 +1208,31 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
                 "certificate version 0.1\n".to_owned(),
             ],
             PUSH_CERTIFICATE,
+            403,
         ),
         (
             vec![format!(
                 "{ZERO} {again} refs/heads/agent/yard-1/c\0report-status session-id=1\n"
             )],
             "capability",
+            403,
         ),
     ];
-    for (lines, code) in &cases {
+    for (lines, code, expected) in &cases {
         let (head, body) = push_request(lines, &pack);
         let (status, said) = guard.raw(&head, &body);
-        assert_eq!(status, 403, "{lines:?}: {said}");
-        assert!(
-            said.contains(&format!("sandyard: refused: {code}")),
-            "{said}"
-        );
+        assert_eq!(status, *expected, "{lines:?}: {said}");
+        if *expected == 200 {
+            assert!(
+                said.contains("unpack ok") && said.contains("ng ") && said.contains("sandyard:"),
+                "{lines:?}: {said}"
+            );
+        } else {
+            assert!(
+                said.contains(&format!("sandyard: refused: {code}")),
+                "{said}"
+            );
+        }
         assert_eq!(fake.refs(OWNER_REPO), after_own, "{lines:?}");
     }
     // Push options sent without asking: something other than a pack after the flush.
@@ -1391,6 +1408,108 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
     let controlled = fake.refs(OWNER_REPO);
     assert_eq!(controlled["refs/heads/main"], again);
     assert!(controlled.contains_key("refs/tags/v1"));
+}
+
+/// A refused push through real Git says why in the yard: Git prints `! [remote rejected]`
+/// with the reason after `(sandyard: ...)`, for a push to `main`, for a deletion, and for
+/// both commands of a mixed push. Neither command of the mixed push reaches the stand-in.
+#[test]
+fn a_refused_push_through_git_says_why_in_the_yard() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    let main = fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let client = Client::new(dir.path(), guard.proxy);
+
+    client.ok(dir.path(), &["clone", "-q", REPO_URL, "work"]);
+    let work = dir.path().join("work");
+    fs::write(work.join("marker.txt"), "one\n").unwrap();
+    client.ok(&work, &["add", "marker.txt"]);
+    client.ok(&work, &["commit", "-q", "-m", "one"]);
+    let one = client.ok(&work, &["rev-parse", "HEAD"]);
+
+    // A push to `main`.
+    let err = client.fails(&work, &["push", "origin", "HEAD:main"]);
+    assert!(err.contains("! [remote rejected]"), "{err}");
+    assert!(
+        err.contains("(sandyard: a yard may push only refs/heads/agent/yard-1/"),
+        "{err}"
+    );
+    assert_eq!(fake.refs(OWNER_REPO)["refs/heads/main"], main);
+
+    // A deletion of the yard's own branch. Real Git stops a pure deletion before it is sent,
+    // because `delete-refs` is not advertised, so this command reaches the judge written by
+    // hand, as in `the_yard_pushes_only_its_own_branches_and_every_push_is_logged`.
+    let own = "refs/heads/agent/yard-1/work";
+    client.ok(&work, &["push", "-q", "origin", &format!("HEAD:{own}")]);
+    assert_eq!(fake.refs(OWNER_REPO)[own], one);
+    let caps = "\0report-status side-band-64k agent=git/2.43.0";
+    let (head, body) = push_request(&[format!("{one} {ZERO} {own}{caps}\n")], &empty_pack());
+    let (status, said) = guard.raw(&head, &body);
+    assert_eq!(status, 200, "{said}");
+    assert!(
+        said.contains("ng refs/heads/agent/yard-1/work sandyard: a yard never deletes a branch"),
+        "{said}"
+    );
+    assert_eq!(fake.refs(OWNER_REPO)[own], one);
+
+    // An own branch together with `main`: both are named as rejected, and neither lands.
+    let before = fake.refs(OWNER_REPO);
+    let err = client.fails(
+        &work,
+        &[
+            "push",
+            "origin",
+            "HEAD:refs/heads/agent/yard-1/second",
+            "HEAD:main",
+        ],
+    );
+    assert_eq!(err.matches("! [remote rejected]").count(), 2, "{err}");
+    assert!(err.contains("agent/yard-1/second"), "{err}");
+    assert!(err.contains("main"), "{err}");
+    assert!(
+        err.contains("(sandyard: a yard may push only refs/heads/agent/yard-1/"),
+        "{err}"
+    );
+    assert_eq!(fake.refs(OWNER_REPO), before);
+}
+
+/// A reference that is not safe, sent by hand with `report-status`, still gets a bare 403:
+/// the strange name goes into no answer.
+#[test]
+fn an_unsafe_reference_in_a_refused_push_still_gets_403() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    let main = fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+
+    let caps = "\0report-status side-band-64k agent=git/2.43.0";
+    let (head, body) = push_request(
+        &[format!("{ZERO} {main} refs/heads/a~b{caps}\n")],
+        &empty_pack(),
+    );
+    let (status, said) = guard.raw(&head, &body);
+    assert_eq!(status, 403, "{said}");
+    assert!(
+        said.contains(&format!("sandyard: refused: {OTHER_REF}")),
+        "{said}"
+    );
+    assert!(!said.contains("a~b"), "{said}");
+    assert_eq!(receive_packs(&fake), 0, "GitHub saw a refused push");
+    let logged = pushes(&guard.events());
+    assert_eq!(logged.len(), 1, "{logged:#?}");
+    assert_eq!(
+        (logged[0].0, logged[0].1.as_str(), logged[0].5.as_deref()),
+        (
+            ConnectionDecision::Blocked,
+            "refs/heads/a~b",
+            Some(OTHER_REF)
+        )
+    );
 }
 
 fn collect(dir: &Path, out: &mut Vec<Vec<u8>>) {
@@ -1610,13 +1729,16 @@ fn a_chunked_push_is_judged_across_chunks_and_read_strictly() {
     let forwarded = receive_packs(&fake);
     assert_eq!(forwarded, 1);
 
-    // `main`, cut across chunks of 5 bytes: refused before GitHub.
+    // `main`, cut across chunks of 5 bytes: refused before GitHub, with a report.
     let (_, payload) = push_request(&[format!("{main} {main} refs/heads/main{caps}\n")], &pack);
     let (head, body) = chunked_push(&payload, 5, "", "");
     let (status, said) = guard.raw(&head, &body);
-    assert_eq!(status, 403, "{said}");
+    assert_eq!(status, 200, "{said}");
     assert!(
-        said.contains(&format!("sandyard: refused: {OTHER_REF}")),
+        said.contains(
+            "ng refs/heads/main sandyard: a yard may push only \
+                      refs/heads/agent/yard-1/\u{2026}"
+        ),
         "{said}"
     );
 
@@ -2075,6 +2197,18 @@ PY
         });
         assert!(refused && !allowed, "{host} not refused in {log:#?}");
     }
+    // Git asks first without the sign-in of nono's proxy. The log says that, and never that the
+    // run's own route is blocked.
+    let refused_route = |wanted: &str| {
+        log.iter().any(|e| {
+            matches!(e, LogEvent::Connection { host, decision: ConnectionDecision::Blocked, rule, .. }
+                if host == "git.sandyard.internal" && rule == wanted)
+        })
+    };
+    assert!(
+        refused_route("no-sign-in") && !refused_route("nono"),
+        "{log:#?}"
+    );
     let pushed = log.iter().any(|e| {
         matches!(e, LogEvent::Push { decision: ConnectionDecision::Allowed, reference, .. }
             if reference == "refs/heads/agent/yard-1/from-yard")
@@ -2887,4 +3021,282 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
     );
     assert!(run_out.contains("push3 0\n"), "{run_out}");
     owner.nothing_is_left();
+}
+
+// Yama blocks sibling access to /proc/PID/mem. Give the same scanner an
+// open file from each process, keeping the search bytes outside the supervisor.
+fn memory_has_marker(base: &Path) -> bool {
+    let out = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args([
+            "-I",
+            "-c",
+            r#"
+import os,sys
+needle=open(sys.argv[1],"rb").read()
+found=False
+for line in sys.argv[2].splitlines():
+    span, mode, *rest=line.split()
+    if not mode.startswith("r") or rest[-1] in ("[vvar]", "[vvar_vclock]", "[vsyscall]"): continue
+    start,end=[int(x,16) for x in span.split("-")]
+    tail=b""
+    guard=True
+    while start<end:
+        try: chunk=os.pread(0,min(end-start,65536),start)
+        except OSError as e:
+            if e.errno!=5 or not guard: raise
+            start+=4096
+            continue
+        assert chunk
+        guard=False
+        found |= needle in tail+chunk
+        tail=chunk[-len(needle):]
+        start+=len(chunk)
+print(int(found))
+"#,
+        ])
+        .arg(base.join("marker"))
+        .arg(fs::read_to_string("/proc/self/maps").unwrap())
+        .stdin(File::open("/proc/self/mem").unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout == b"1\n"
+}
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn role() {
+        if std::env::args_os().nth(1).as_deref() == Some("hold-test-key".as_ref()) {
+            let ok = std::panic::catch_unwind(|| {
+                let mut key = Vec::new();
+                io::stdin().read_to_end(&mut key).unwrap();
+                let found = memory_has_marker(Path::new("."));
+                std::hint::black_box(key);
+                found
+            })
+            .unwrap_or(false);
+            std::process::exit(i32::from(!ok));
+        }
+        if std::env::args_os().nth(1).as_deref() == Some("internal-supervisor".as_ref()) {
+            std::process::exit(std::panic::catch_unwind(scan_supervisor).unwrap_or(101));
+        }
+        helpers::failpoints::roles();
+    }
+    role
+};
+
+fn scan_supervisor() -> i32 {
+    use sandyard::{
+        cli,
+        supervisor::{Step, run_with_steps},
+        types::SupervisorRoleArgs,
+    };
+    let cli = cli::parse_args(std::env::args_os()).unwrap();
+    let cli::Command::InternalSupervisor { run_id, spec } = cli.command else {
+        unreachable!()
+    };
+    let args = SupervisorRoleArgs {
+        run_id: RunId::new(run_id).unwrap(),
+        spec_path: spec,
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let outcome = run_with_steps(&args, &mut |step| {
+        if step == Step::Record && home.join("hide").exists() {
+            sandyard::secrets::make_process_non_dumpable()?;
+        }
+        if step == Step::Folders && home.join("marker").exists() {
+            assert!(!memory_has_marker(&home));
+            fs::write(home.join("scanned"), "").unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    cli::outcome_exit_code(outcome, &mut io::sink())
+}
+#[test]
+fn live_supervisor_remains_readable() {
+    if !outside() {
+        return;
+    }
+    for (push, key) in [(true, false), (false, false), (false, true), (true, true)] {
+        let Some(owner) = Owner::with_patience(60) else {
+            return;
+        };
+        let dir = tempdir();
+        let fake = Fake::start(dir.path());
+        let paths = owner.paths();
+        private_dir(paths.yards_dir.parent().unwrap());
+        fake.point_at(&paths);
+        if push {
+            fake.repository(OWNER_REPO, dir.path());
+            let pem = app_key(dir.path());
+            fs::write(owner.base.join("marker"), &pem[120..168]).unwrap();
+            // Other tests have already made the test runner non-dumpable.
+            let mut control = Command::new("/proc/self/exe")
+                .env_clear()
+                .current_dir(&owner.base)
+                .arg("hold-test-key")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            control.stdin.take().unwrap().write_all(&pem).unwrap();
+            assert!(control.wait().unwrap().success());
+            store_app_credentials(&paths, APP_ID, &pem).unwrap();
+            let project = owner.base.join("project");
+            git_plain(
+                &project,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("https://github.com/{OWNER_REPO}.git"),
+                ],
+            );
+            write_push_config(
+                &paths,
+                &sandyard::yards::identify_project(&project)
+                    .unwrap()
+                    .project_id,
+            );
+        }
+        if key {
+            let mut add = owner
+                .sandyard()
+                .args([
+                    "key",
+                    "add",
+                    "model",
+                    "--host",
+                    "api.example.com",
+                    "--header",
+                    "x-api-key",
+                    "--path",
+                    "/v1/",
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            add.stdin
+                .take()
+                .unwrap()
+                .write_all(b"planted-key-for-route\n")
+                .unwrap();
+            assert!(add.wait().unwrap().success());
+            owner.rules("allowed_servers = [\"api.example.com\"]\n");
+        }
+        use helpers::terminal::Window;
+        let mut window = Window::new(24, 80);
+        let mut launcher = window.start(&mut owner.run(&[
+            "--live",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"
+            echo LIVE-READY
+            while ! test -e /home/yard/go; do sleep .05; done
+            curl -skN https://chatgpt.com/slow >/home/yard/stream
+            echo STREAM-ENDED
+            read answer
+        "#,
+        ]));
+        window.read_to("LIVE-READY");
+        if push {
+            assert!(owner.base.join("scanned").exists())
+        }
+        let run = &owner.runs()[0];
+        let pid = helpers::owner::property(&helpers::owner::unit(run), "MainPID");
+        fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let cli = |args: &[&str]| {
+            let (code, out, err) = end(owner.sandyard().args(args));
+            assert_eq!(code, Some(0), "{args:?} {out} {err}");
+            out
+        };
+        assert!(!cli(&["ls"]).contains("stale"));
+        cli(&["exec", "--yard", "yard-1", "--", "/usr/bin/true"]);
+        let mut shell = owner
+            .sandyard()
+            .arg("shell")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        shell.stdin.take().unwrap().write_all(b"exit 42\n").unwrap();
+        assert_eq!(shell.wait().unwrap().code(), Some(42));
+        cli(&["publish", "31415", "--yard", "yard-1"]);
+        window.type_in("\x1cd");
+        assert!(launcher.end().success());
+        let mut attached = Window::new(24, 80);
+        let mut attach = attached.start(owner.sandyard().args(["attach", "--yard", "yard-1"]));
+        attached.read_to("LIVE-READY");
+        let follow = owner
+            .sandyard()
+            .args(["log", "--follow", "--yard", "yard-1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(cli(&["allow", "--yard", "yard-1", "chatgpt.com"]).contains("open now"));
+        let home = owner.home("yard-1");
+        fs::write(home.join("go"), "").unwrap();
+        helpers::failpoints::until("streaming", Duration::from_secs(10), || {
+            fs::read_to_string(home.join("stream")).is_ok_and(|s| s.contains("part\n"))
+        });
+        cli(&["deny", "--yard", "yard-1", "chatgpt.com"]);
+        attached.read_to("STREAM-ENDED");
+        assert!(
+            !fs::read_to_string(home.join("stream"))
+                .unwrap()
+                .contains("all\n")
+        );
+        attached.type_in("done\n");
+        assert!(attach.end().success());
+        let log = helpers::owner::wait(follow);
+        let shown = String::from_utf8(log.stdout).unwrap();
+        assert!(
+            log.status.success() && shown.contains("record of nono: intact"),
+            "{shown}"
+        );
+        owner.nothing_is_left_soon();
+        // Reproduce an inaccessible MainPID on the plain run only.
+        let hidden = !key && !push;
+        if hidden {
+            fs::write(owner.base.join("hide"), "").unwrap();
+        }
+        let mut again = Window::new(24, 80);
+        let mut second = again.start(&mut owner.run(&[
+            "--live",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo STOP-READY; sleep 60",
+        ]));
+        again.read_to("STOP-READY");
+        if hidden {
+            let active = fs::read_to_string(paths.yards_dir.join("yard-1/.lock")).unwrap();
+            let pid = helpers::owner::property(&helpers::owner::unit(&active), "MainPID");
+            assert_eq!(
+                fs::read_dir(format!("/proc/{pid}/fd"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            let (code, _, err) =
+                end(owner
+                    .sandyard()
+                    .args(["deny", "--yard", "yard-1", "chatgpt.com"]));
+            assert_eq!(code, Some(sandyard::types::REFUSAL_EXIT_CODE), "{err}");
+            assert!(
+                err.contains("yard-not-confirmed")
+                    && err.contains("Could not inspect the user namespace of the control peer"),
+                "{err}"
+            );
+        }
+        cli(&["stop", "--yard", "yard-1"]);
+        assert!(!second.end().success());
+        owner.nothing_is_left_soon();
+    }
 }

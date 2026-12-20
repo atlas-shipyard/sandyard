@@ -94,7 +94,7 @@ If your agent binary is installed under your home folder (for example in `~/.loc
 Sandyard never copies your own sign-ins from your home folder. You have two ways to authenticate:
 
 - **API keys outside every yard:** Store a key with `sandyard key add` (read from standard input, never from a command-line option or environment variable) and bind it to one host, header, method list, and path prefix. The real key stays outside every yard, and the yard receives only a per-run placeholder on a local route. See [Service-bound API keys](keys.md) and [What each agent gets](agents.md).
-- **Subscription sign-in inside the yard:** Start Claude Code or Codex once in a terminal and follow its sign-in steps. The sign-in file stays in that yard's home folder, is reused on later runs, and can be read by the agent inside that yard. Grok Build and OMP have not been tried with a real account yet (see [Limits](limits.md#9-accounts-and-services-tested)). See [What each agent gets](agents.md) for the exact sign-in steps, default servers, and locked files for all four presets.
+- **Subscription sign-in inside the yard:** Start Claude Code or Codex once in a terminal and follow its sign-in steps. The sign-in file stays in that yard's home folder, is reused on later runs, and can be read by the agent inside that yard. Grok Build was tried with a real account in Sandyard 0.2, while OMP has not been tried with a real account yet (see [Limits](limits.md#9-accounts-and-services-tested)). See [What each agent gets](agents.md) for the exact sign-in steps, default servers, and locked files for all four presets.
 
 ## 5. Watch a run, check logs, and adjust rules
 
@@ -219,7 +219,7 @@ Only what `sandyard diff` had shown has landed. If the agent has worked since th
 
 `sandyard land` only accepts commits that `sandyard diff` has shown, checks that your branch has not moved, refuses to overwrite your uncommitted or ignored files, and runs no hooks or filters from the commits. Once landed, the files are ordinary project files and run normally when you build or open the project.
 
-If you prefer to have the agent push to its own `agent/YARD/...` branch on GitHub and open a pull request instead of landing locally, switch pushing on with `sandyard push on` using a GitHub App on a repository with an active branch ruleset protecting the default branch. Pushing against real GitHub has been tested only with a local stand-in so far; see [Pushing from a yard](pushing.md).
+If you prefer to have the agent push to its own `agent/YARD/...` branch on GitHub and open a pull request instead of landing locally, switch pushing on with `sandyard push on` using a GitHub App on a repository with an active branch ruleset protecting the default branch. See [Pushing from a yard](pushing.md).
 
 If you made new commits on your branch while the yard was stopped, the next start merges them into the yard's copy automatically. If your commits and the agent's work conflict, Sandyard refuses to start and keeps both sides; start with `sandyard run --resolve ...` to give the agent your commits as `yours/BRANCH` so it can merge them.
 

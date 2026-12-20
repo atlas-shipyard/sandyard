@@ -52,6 +52,7 @@ pub struct SafeGit<'a> {
     kind: Kind<'a>,
     args: Vec<OsString>,
     settings: Settings,
+    overlooks: bool,
     input: Input,
     time_limit: Duration,
     max_output: u64,
@@ -139,6 +140,13 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     ("symbolic-ref", &["-q"]),
 ];
 
+/// With other values Git overlooks an edit of the owner, and a merge overwrites it.
+const COMPARES_ALL: &[(&str, &str)] = &[
+    ("core.checkStat", "default"),
+    ("core.trustctime", "true"),
+    ("core.fileMode", "true"),
+];
+
 /// The same for [`SafeGit::owner_fetch`].
 const FETCH_OPTIONS: &[&str] = &[
     "-q",
@@ -183,6 +191,7 @@ impl<'a> SafeGit<'a> {
             kind,
             args: vec![],
             settings: vec![],
+            overlooks: false,
             input: Input::Nothing,
             time_limit: TIME_LIMIT,
             max_output: MAX_OUTPUT,
@@ -200,6 +209,13 @@ impl<'a> SafeGit<'a> {
     /// Unlike `-c`, it can have an `=` in its name.
     pub fn setting(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.settings.push((key.into(), value.into()));
+        self
+    }
+
+    /// Lets `status` overlook what the owner's settings tell Git to overlook. Only to find out what
+    /// the owner's own Git says, and never to decide whether something is in the way.
+    pub fn as_the_owner_compares(mut self) -> Self {
+        self.overlooks = true;
         self
     }
 
@@ -252,7 +268,7 @@ impl<'a> SafeGit<'a> {
             ));
         };
         let mut git = command(time_limit, self.max_file);
-        let protections = match self.kind {
+        let mut protections = match self.kind {
             Kind::Own(git_dir) => {
                 // A relative path in the arguments must not work by accident.
                 git.arg("--git-dir").arg(git_dir).current_dir("/");
@@ -269,6 +285,9 @@ impl<'a> SafeGit<'a> {
                 settings
             }
         };
+        if self.overlooks {
+            protections.retain(|(key, _)| !COMPARES_ALL.iter().any(|(all, _)| key == all));
+        }
         match self.kind {
             Kind::Owner(_) => owner_home(&mut git),
             Kind::OwnerFetch(_) | Kind::Clone(_) | Kind::Own(_) => {
@@ -412,6 +431,7 @@ impl<'a> SafeGit<'a> {
                     .iter()
                     .any(|(name, options)| *name == first && only(options))
                     && needs.iter().all(|(n, option)| first != *n || has(option))
+                    && (!self.overlooks || first == "status")
                     && (first != "bundle" || makes_bundle())
             }
             Kind::OwnerFetch(_) => {
@@ -684,13 +704,10 @@ fn search_settings(worktree: &Path, caller: &Settings) -> SandyardResult<Setting
         ("gpg.x509.program", "/bin/false"),
         ("gpg.ssh.program", "/bin/false"),
         ("merge.verifySignatures", "false"),
-        // With other values Git overlooks an edit of the owner, and a merge overwrites it.
-        ("core.checkStat", "default"),
-        ("core.trustctime", "true"),
-        ("core.fileMode", "true"),
         // This file repeats what is in the commits, and Git believes it.
         ("core.commitGraph", "false"),
     ]));
+    settings.extend(pairs(COMPARES_ALL));
     #[cfg(test)]
     if ALLOW_FSMONITOR.with(std::cell::Cell::get) {
         settings.retain(|(key, _)| key != "core.fsmonitor");

@@ -11,14 +11,14 @@
 - Adds restricted GitHub pushing and pull requests (`push on|off`) via a GitHub
   App, active default-branch ruleset checks, `git.sandyard.internal`, and
   `pulls.sandyard.internal`; `push off` stops the next request and any
-  unfinished push in a running yard (tested with a stand-in so far).
+  unfinished push in a running yard.
 - Runs commands or a shell in a running yard (`exec`, `shell`), supports detach
   and reattach (`attach`) with filtered 256 KiB replay, terminal escape
   filtering, and paste draining on exit or detach.
 - Forwards yard loopback ports to host loopback (`publish`, `unpublish`), mounts
   extra folders read-only (`--read-only`), and passes plain variables (`-e`).
-- Adds built-in presets for Grok Build (`grok`) and OMP (`omp`), plus automatic
-  key-route wiring for all four presets.
+- Adds `grok` and `omp` presets and automatic key routes for all four presets.
+- Keeps your session and open programs running when a yard runs out of memory.
 - Saves and atomically restores a stopped yard's copy offline without its home
   or sign-ins (`checkpoint`, `undo`). `delete` refuses while a yard has
   checkpoints, unless `--force` is given.

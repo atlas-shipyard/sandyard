@@ -251,6 +251,20 @@ class Tasks(unittest.TestCase):
                 for task in tasks:
                     self.assertEqual(task.text.count(f"\n    {function_of(unit)}("), len(unit.examples))
 
+    def test_words_split_only_at_spaces(self):
+        """A tab or a line end inside a word is not a space, in either right answer."""
+        from dataclasses import replace
+
+        cases = (("top", [["a\tb c a\tb", 2]], [[["a\tb", 2], ["c", 1]]]),
+                 ("wrap", [["a\nb c", 9]], [["a\nb c"]]),
+                 ("formula", [["3\t4 +"]], [None]))
+        for name, examples, expected in cases:
+            unit = next(u for u in UNITS if u.name == name)
+            for which, source in (("first", unit.good), ("second", second.UNITS[name])):
+                with self.subTest(unit=name, which=which):
+                    got = [value for value, _ in results_of(replace(unit, examples=examples), source)]
+                    self.assertTrue(work.is_same({"value": expected}, {"value": got}), (name, which, got))
+
     def test_each_planted_mistake_gives_a_wrong_answer(self):
         for unit in UNITS:
             function = next(t for t in task_list("claude") if t.id.endswith("-" + unit.name) and t.kind != "test")

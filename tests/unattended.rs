@@ -284,6 +284,46 @@ print('all', len(sys.stdin.read()))";
     owner.nothing_is_left();
 }
 
+#[test]
+fn a_stop_after_a_group_kill_cannot_erase_its_reason() {
+    if !failpoints::may_flood() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    assert!(
+        Command::new("/usr/bin/python3")
+            .args(["-c", "data = bytearray(544 << 20)"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut window = Window::new(30, 200);
+    let mut launcher = window.start(&mut owner.script(
+        "echo ready; while [ ! -f ~/go ]; do sleep 0.05; done; python3 -c 'data = bytearray(544 << 20)'"
+    ));
+    window.read_to("ready\r\n");
+    let run = the_run(&owner);
+    launcher.signal(libc::SIGSTOP);
+    until("the launcher is paused", GONE, || launcher.stopped());
+    fs::write(owner.home("yard-1").join("go"), "").unwrap();
+    until("the group kill", GONE, || {
+        property(&unit(&run), "ActiveState") == "failed"
+    });
+    assert_eq!(
+        end(owner.sandyard().args(["stop", "--run", &run])).0,
+        Some(0)
+    );
+    assert_eq!(owner.run_files(), [""; 0]);
+    launcher.signal(libc::SIGCONT);
+    window.read_to("The yard was ended because memory ran out.\r\n");
+    assert_eq!(launcher.end().code(), Some(REFUSAL_EXIT_CODE));
+    assert_eq!(
+        owner.end_in_log(&run),
+        (EndReason::MemoryLimitExceeded, None)
+    );
+    owner.nothing_is_left();
+}
+
 /// Nothing waits here, so it does not matter that the launcher is asleep.
 #[test]
 fn a_run_without_output_keeps_its_launcher() {
@@ -438,7 +478,7 @@ for line in open('/proc/self/status'):
 
 /// What systemd holds a run to.
 const HELD: &str = "MemoryMax,MemorySwapMax,TasksMax,CPUQuotaPerSecUSec,RuntimeMaxUSec,OOMPolicy,\
-                    KillMode,TimeoutStopUSec,Restart,Slice";
+                    Delegate,DelegateSubgroup,KillMode,TimeoutStopUSec,Restart,Slice";
 
 #[test]
 fn both_kinds_of_runs_have_the_same_protections() {
@@ -483,6 +523,13 @@ fn both_kinds_of_runs_have_the_same_protections() {
     assert!(held.contains("MemoryMax=536870912\n"), "{held}");
     assert!(held.contains("TasksMax=128\n"), "{held}");
     assert!(held.contains("KillMode=control-group\n"), "{held}");
+    for setting in [
+        "OOMPolicy=continue",
+        "Delegate=yes",
+        "DelegateSubgroup=main",
+    ] {
+        assert!(held.lines().any(|line| line == setting), "{held}");
+    }
     assert_eq!(seen[0], seen[1]);
     assert!(!Path::new(&new).exists());
     owner.nothing_is_left();

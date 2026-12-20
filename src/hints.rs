@@ -9,12 +9,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::escape::escape_untrusted;
+use crate::nono::NO_SIGN_IN_RULE;
 use crate::printed::here;
 use crate::routes::{PUSHING_CLOSED, is_route_name};
 use crate::rules::{is_listed, validate_server_target};
 use crate::types::{
-    AllowedServer, BlockedHint, ConnectionDecision, DEFAULT_LOG_NAME_MAX_CHARS, LogEvent, Refusal,
-    RefusalKind, SandyardResult,
+    AllowedServer, BlockedHint, ConnectionDecision, DEFAULT_LOG_NAME_MAX_CHARS, EventSource,
+    LogEvent, Refusal, RefusalKind, SandyardResult,
 };
 
 /// Different blocked names that the owner and the agent are told about. The log has all of them.
@@ -64,9 +65,10 @@ pub fn blocked_hint(event: &LogEvent, servers: &[AllowedServer]) -> Option<Block
             host,
             port,
             rule,
+            source,
             decision: ConnectionDecision::Blocked,
             ..
-        } if !host.is_empty() => {
+        } if !host.is_empty() && !(*rule == NO_SIGN_IN_RULE && *source == EventSource::Nono) => {
             let host = escape_untrusted(host.as_bytes(), DEFAULT_LOG_NAME_MAX_CHARS);
             Some(hint_for_shown(&host, *port, rule, Some(servers)))
         }
@@ -90,6 +92,10 @@ pub(crate) fn hint_for_shown(
         host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
     let mut allow_command = String::new();
     let reason = match (rule, server) {
+        (NO_SIGN_IN_RULE, _) => {
+            "The request came without the sign-in of the yard's proxy. Most programs ask again \
+             with it."
+        }
         // A route is never allowed: a run has the routes of its plan, and no others. nono writes
         // down its own refusal of such a name in a yard without `--live`.
         ("route-unavailable", _) => "This route of the run does not answer now.",

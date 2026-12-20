@@ -45,7 +45,8 @@ pub fn assert_service_limits(unit: &str, pid: u32, expected: ServiceLimits) -> P
     let path = Path::new("/sys/fs/cgroup").join(relative);
     let read = |file: &str| fs::read_to_string(path.join(file)).unwrap();
     let pid = pid.to_string();
-    let member = || assert!(read("cgroup.procs").lines().any(|line| line == pid));
+    assert_eq!(read("memory.oom.group").trim(), "0");
+    let member = || assert!(read("main/cgroup.procs").lines().any(|line| line == pid));
     member();
     let number = |file: &str| read(file).trim().parse::<u64>().unwrap();
     let cpu = read("cpu.max");
@@ -56,7 +57,7 @@ pub fn assert_service_limits(unit: &str, pid: u32, expected: ServiceLimits) -> P
         tasks: number("pids.max"),
         cpu_quota_us: quota.parse().unwrap(),
         cpu_period_us: period.parse().unwrap(),
-        oom_group: match number("memory.oom.group") {
+        oom_group: match number("main/memory.oom.group") {
             0 => false,
             1 => true,
             other => panic!("unexpected memory.oom.group {other}"),

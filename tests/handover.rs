@@ -700,7 +700,7 @@ fn branch_choice_and_leftovers() {
     // What systemd has really taken over, and the variables of the service.
     let shown = Command::new("/usr/bin/systemctl")
         .args(["--user", "show", &unit])
-        .arg("--property=KillMode,TimeoutStopUSec,CollectMode,MainPID")
+        .arg("--property=KillMode,TimeoutStopUSec,CollectMode,MainPID,OOMPolicy")
         .output()
         .unwrap();
     let shown = String::from_utf8(shown.stdout).unwrap();
@@ -708,6 +708,22 @@ fn branch_choice_and_leftovers() {
         .lines()
         .find_map(|l| l.strip_prefix("MainPID="))
         .unwrap();
+    // systemctl show can omit empty command lists. Ask for both arrays directly.
+    let object = format!(
+        "/org/freedesktop/systemd1/unit/sandyard_2doffline_40{}_2eservice",
+        client.id()
+    );
+    let commands = Command::new("/usr/bin/busctl")
+        .args([
+            "--user",
+            "get-property",
+            "org.freedesktop.systemd1",
+            &object,
+            "org.freedesktop.systemd1.Service",
+            "ExecStop",
+            "ExecStopPost",
+        ])
+        .output();
     let variables = fs::read_to_string(format!("/proc/{pid}/environ"));
     let stopped = Command::new("/usr/bin/systemctl")
         .args(["--user", "kill", "--signal=KILL", &unit])
@@ -723,8 +739,16 @@ fn branch_choice_and_leftovers() {
         "KillMode=control-group",
         "TimeoutStopUSec=2s",
         "CollectMode=inactive-or-failed",
+        "OOMPolicy=kill",
     ] {
         assert!(shown.lines().any(|l| l == line), "{line}: {shown}");
+    }
+    let commands = commands.unwrap();
+    assert!(commands.status.success(), "{commands:?}");
+    let lists = String::from_utf8(commands.stdout).unwrap();
+    assert_eq!(lists.lines().count(), 2, "{lists}");
+    for list in lists.lines() {
+        assert_eq!(list.split_once(' ').unwrap().1, "0", "{list}");
     }
     let variables = variables.unwrap();
     let mut variables: Vec<&str> = variables.split_terminator('\0').collect();

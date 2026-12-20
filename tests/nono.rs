@@ -952,10 +952,83 @@ fn the_record_of_a_yard_is_read_from_outside_and_checked() {
     unavailable(empty.verify(&nono, run_dir.path()), "there is none");
 }
 
+/// Git asks first without the sign-in of the proxy, and then again with it. The real nono writes
+/// the first one down as a refusal, and the log may not take it for a blocked server.
+#[test]
+fn a_request_without_the_sign_in_has_a_rule_of_its_own() {
+    const LIKE_GIT: &str = "
+import base64, os, socket, urllib.parse
+proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
+user = urllib.parse.unquote(f'{proxy.username or \"\"}:{proxy.password or \"\"}')
+word = base64.b64encode(user.encode()).decode()
+for name in ['a.test', 'x.test']:
+    for sign_in in ['', f'Proxy-Authorization: Basic {word}\\r\\n']:
+        with socket.create_connection((proxy.hostname, proxy.port), 5) as s:
+            s.sendall(f'CONNECT {name}:443 HTTP/1.1\\r\\nHost: {name}\\r\\n{sign_in}\\r\\n'.encode())
+            print(name, s.recv(99).split()[1].decode(), flush=True)
+input()
+";
+    let (port, _) = filter();
+    let plan = Plan {
+        rules: rules(&[("a.test", 443)], &[]),
+        offline: false,
+        filter: port,
+        with_nono: true,
+        mounts: &[],
+    };
+    let mut yard = plan.start(&["/usr/bin/python3", "-c", LIKE_GIT]);
+    for answer in ["a.test 407", "a.test 200", "x.test 407", "x.test 403"] {
+        assert_eq!(yard.line(), answer);
+    }
+    let mut record = NonoRecord::new(yard.state().into());
+    yard.go_on();
+    assert_eq!(yard.end().1.code(), Some(0));
+    let events = record.finish().unwrap();
+    let mut seen: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            LogEvent::Connection {
+                host,
+                decision,
+                rule,
+                ..
+            } => (&**host, *decision == ConnectionDecision::Allowed, &**rule),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // nono writes down an allowed connection only after its answer.
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("a.test", false, "no-sign-in"),
+            ("a.test", true, "nono"),
+            ("x.test", false, "no-sign-in"),
+            ("x.test", false, "nono"),
+        ]
+    );
+}
+
 /// Lines that nono 0.83.0 wrote, without the fields that nobody reads.
 fn network(target: &str, port: &str, decision: &str) -> String {
     format!(
         r#"{{"event":{{"type":"network","event":{{"timestamp_unix_ms":1797080974250,"decision":"{decision}","target":"{target}","port":{port}}}}}}}"#
+    ) + "\n"
+}
+
+/// Like [`network`], with a `denial_category` written as raw JSON, or none at all.
+fn network_with_denial_category(
+    target: &str,
+    port: &str,
+    decision: &str,
+    denial_category: Option<&str>,
+) -> String {
+    let category = match denial_category {
+        Some(raw) => format!(r#","denial_category":{raw}"#),
+        None => String::new(),
+    };
+    format!(
+        r#"{{"event":{{"type":"network","event":{{"timestamp_unix_ms":1797080974250,"decision":"{decision}","target":"{target}","port":{port}{category}}}}}}}"#
     ) + "\n"
 }
 
@@ -1001,6 +1074,51 @@ fn only_connections_are_passed_on_and_a_half_line_waits() {
     };
     assert_eq!(time.unix_ms(), 1797080974250);
     assert_eq!(seen(events), [("a/b?c d\n.test".to_owned(), 0, false)]);
+}
+
+/// Only `authentication_failed` on a deny is the missing sign-in of the proxy. Every other
+/// category, none at all, or one that is not text stays `nono`, and an allowed line never is.
+#[test]
+fn only_a_deny_without_the_proxy_sign_in_gets_the_new_rule() {
+    let (dir, _, mut file) = written_record();
+    let lines = [
+        network_with_denial_category(
+            "git.sandyard.internal",
+            "80",
+            "deny",
+            Some(r#""authentication_failed""#),
+        ),
+        network_with_denial_category("a.test", "443", "deny", Some(r#""host_denied""#)),
+        network_with_denial_category(
+            "b.test",
+            "443",
+            "deny",
+            Some(r#""external_proxy_rejected""#),
+        ),
+        network_with_denial_category("c.test", "443", "deny", None),
+        network_with_denial_category("d.test", "443", "deny", Some("42")),
+        network_with_denial_category("e.test", "443", "allow", Some(r#""authentication_failed""#)),
+    ];
+    file.write_all(lines.concat().as_bytes()).unwrap();
+    let events = record_in(dir.path()).finish().unwrap();
+    let decisions_and_rules: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            LogEvent::Connection { decision, rule, .. } => (*decision, rule.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        decisions_and_rules,
+        [
+            (ConnectionDecision::Blocked, "no-sign-in".to_owned()),
+            (ConnectionDecision::Blocked, "nono".to_owned()),
+            (ConnectionDecision::Blocked, "nono".to_owned()),
+            (ConnectionDecision::Blocked, "nono".to_owned()),
+            (ConnectionDecision::Blocked, "nono".to_owned()),
+            (ConnectionDecision::Allowed, "nono".to_owned()),
+        ]
+    );
 }
 
 #[test]

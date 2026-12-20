@@ -100,7 +100,7 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
     (
         "Accounts and services tested",
         "limits.md#9-accounts-and-services-tested",
-        "0.1 was tried with Claude and ChatGPT subscriptions; Grok Build and OMP have not been tried with a real account, and 0.2 API-key routes and GitHub pushing were tested only against local stand-ins.",
+        "0.1 was tried with Claude and ChatGPT subscriptions; Grok Build was tried with a real account in 0.2 (one small task, no long work or sign-in renewal tried), OMP has not been tried with a real account, 0.2 API-key routes were tested only against local stand-ins, and GitHub pushing was tried against the real GitHub with one private test repository.",
     ),
     (
         "Starting Sandyard inside another sandbox",
@@ -110,7 +110,7 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
     (
         "Pushing to GitHub and repository rules",
         "limits.md#11-pushing-to-github-and-repository-rules",
-        "Tested only with a local stand-in so far; protected branches stay put only when GitHub's active ruleset restricts updates without App bypass.",
+        "Tried against the real GitHub with one private test repository; protected branches stay put only when GitHub's active ruleset restricts updates without App bypass.",
     ),
     (
         "Published ports on loopback",

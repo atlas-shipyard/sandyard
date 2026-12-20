@@ -184,7 +184,7 @@ fn a_service_without_a_launcher_never_starts_its_yard() {
     assert_eq!(lab.run_files(), [""; 0]);
 }
 
-/// systemd then kills the whole service, also the supervisor. So the reason comes from systemd.
+/// The kernel kills the supervisor with the workload. Cleanup reports why.
 #[test]
 fn a_yard_that_uses_up_its_memory_leaves_nothing() {
     let Some(lab) = Lab::new() else { return };
@@ -202,6 +202,70 @@ while True: all.append(b\"x\" * (10 << 20))'";
         (end.reason, end.exit_code),
         (EndReason::MemoryLimitExceeded, None)
     );
+    run.vanishes(&networks);
+    assert_eq!(lab.run_files(), [""; 0]);
+}
+
+#[test]
+fn cleanup_survives_a_group_kill_without_the_launcher() {
+    let Some(lab) = Lab::new() else { return };
+    if !may_flood() {
+        return;
+    }
+    let script = r#"echo ready
+        while [ ! -f ~/go ]; do sleep 0.05; done
+        python3 -c 'data = bytearray(544 << 20)'
+        echo SURVIVED-AFTER-OOM > ~/survived"#;
+    assert!(
+        std::process::Command::new("/usr/bin/python3")
+            .args(["-c", "data = bytearray(544 << 20)"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut run = lab.start(&lab.plan(script));
+    run.says("ready");
+    let networks = run.networks();
+    let pid = run.process("internal-supervisor") as u32;
+    let dir = helpers::cgroup::assert_service_limits(
+        &run.unit,
+        pid,
+        helpers::cgroup::ServiceLimits {
+            memory_bytes: 512 << 20,
+            swap_bytes: 0,
+            tasks: 128,
+            cpu_quota_us: 150000,
+            cpu_period_us: 100000,
+            oom_group: true,
+        },
+    );
+    assert!(
+        fs::read_to_string(dir.join("cgroup.procs"))
+            .unwrap()
+            .is_empty()
+    );
+    run.launcher.kill().unwrap();
+    run.launcher.wait().unwrap();
+    let home = lab.paths().yards_dir.join(&lab.yards()[0]).join("home");
+    fs::write(home.join("go"), "").unwrap();
+    run.is_dead();
+    assert!(!home.join("survived").exists());
+    // No launcher or sweep has helped. Only cleanup in .control can record
+    // the group kill, and nothing except the recovery record may remain.
+    assert_eq!(lab.run_files(), [format!("{}.spec.stage", run.name)]);
+    assert!(matches!(
+        run.events().last(),
+        Some(LogEvent::End {
+            reason: EndReason::MemoryLimitExceeded,
+            ..
+        })
+    ));
+    let sweep = sandyard::service::clean_dead_runs(&lab.paths()).unwrap();
+    assert!(sweep.problems.is_empty(), "{sweep:?}");
+    assert_eq!(sweep.cleaned.len(), 1);
+    let result = sweep.cleaned[0].result.as_ref().unwrap();
+    assert_eq!(result.signal, Some(libc::SIGKILL));
+    assert_eq!(result.reason, Some(EndReason::MemoryLimitExceeded));
     run.vanishes(&networks);
     assert_eq!(lab.run_files(), [""; 0]);
 }

@@ -339,7 +339,7 @@ pub fn check_plan(words: &[OsString]) -> Result<Vec<RawFd>> {
         files: Vec::new(),
     };
     plan.file("--ro-bind-fd", "/")?;
-    plan.fixed("--die-with-parent --unshare-pid --unshare-ipc --unshare-uts")?;
+    plan.fixed("--die-with-parent --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup")?;
     plan.fixed("--hostname yard --chdir /work/shop --clearenv")?;
     while plan.next_is("--setenv") {
         plan.fixed("--setenv")?;

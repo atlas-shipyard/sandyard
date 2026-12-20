@@ -80,6 +80,10 @@ fn read_private<T: serde::de::DeserializeOwned>(path: &Path) -> SandyardResult<T
 }
 
 fn publish(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    write_record(path, value, libc::RENAME_NOREPLACE)
+}
+
+fn write_record(path: &Path, value: &impl serde::Serialize, flags: u32) -> io::Result<()> {
     let tmp = path.with_extension("writing");
     let mut f = OpenOptions::new()
         .create_new(true)
@@ -99,7 +103,7 @@ fn publish(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
                 from.as_ptr(),
                 libc::AT_FDCWD,
                 to.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                flags,
             )
         } != 0
         {
@@ -131,6 +135,14 @@ struct Record {
     yards_dir: PathBuf,
     yard_id: YardId,
     staging: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oom: Option<GroupKill>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct GroupKill {
+    run: RunId,
+    invocation: String,
 }
 
 fn validate(
@@ -153,6 +165,7 @@ fn validate(
         yards_dir: paths.yards_dir.clone(),
         yard_id: layout.yard_id.clone(),
         staging: layout.staging_dir.is_some(),
+        oom: None,
     })
 }
 
@@ -210,7 +223,7 @@ fn cleanup(paths: &SandyardPaths, id: &RunId) -> SandyardResult<Option<CleanedRu
     let recovery = file.with_extension("stage");
     // Only contenders for this run wait. Never hold a catalog lock during removal.
     let record = optional(&dir, &format!("{id}.spec.stage"))?;
-    let mut yard = None;
+    let mut recovery_record = None;
     let mut stage = None;
     let mut guard = None;
     if let Some(entry) = record {
@@ -243,7 +256,7 @@ fn cleanup(paths: &SandyardPaths, id: &RunId) -> SandyardResult<Option<CleanedRu
                 stage = Some((yards, data.join(first)));
             }
         }
-        yard = Some(r.yard_id);
+        recovery_record = Some(r);
     }
     let state = unit_state(id)?;
     if state.running() && !state.post {
@@ -251,10 +264,10 @@ fn cleanup(paths: &SandyardPaths, id: &RunId) -> SandyardResult<Option<CleanedRu
         return Err(if stopping { busy() } else { running(id) });
     }
     let keep_record = state.post && state.result != "success";
-    let run = yard.map(|yard_id| CleanedRun {
+    let run = recovery_record.as_ref().map(|r| CleanedRun {
         run_id: id.clone(),
-        yard_id,
-        result: state.outcome(id),
+        yard_id: r.yard_id.clone(),
+        result: state.outcome(id, r.oom.as_ref()),
     });
     let marker = file.with_extension("cleaning");
     let mark = || -> SandyardResult<()> {
@@ -300,7 +313,26 @@ fn cleanup(paths: &SandyardPaths, id: &RunId) -> SandyardResult<Option<CleanedRu
     }
     unlink(&marker)?;
     // A failed unit remains queryable until its launcher (or the next command) acknowledges it.
-    if !keep_record {
+    // Do the cleanup even if the kernel counter cannot be read.
+    if state.post
+        && state.killed()
+        && group_killed(id)?
+        && let Some(mut record) = recovery_record
+    {
+        // Replace the locked record only after cleanup. A waiter on the old
+        // inode sees nlink == 0. An interrupted write leaves the original intact.
+        record.oom = Some(GroupKill {
+            run: id.clone(),
+            invocation: state.invocation,
+        });
+        write_record(&recovery, &record, 0).map_err(error)?;
+        // A simultaneous stop or sweep can acknowledge the unit before its
+        // launcher asks. Keep the answer in the log too, unless it already
+        // has an end from the supervisor. Very early deaths have no log.
+        if paths.run_log_path(id).try_exists().map_err(error)? {
+            crate::log::finish_run_log(paths, id, EndReason::MemoryLimitExceeded, None)?;
+        }
+    } else if !keep_record {
         unlink(&recovery)?;
     }
     drop(guard);
@@ -494,7 +526,10 @@ fn launch_unit(
         ("TimeoutStopUSec", "t", (STOP_SECS * 1_000_000).to_string()),
         ("MemoryMax", "t", l.memory_bytes.to_string()),
         ("MemorySwapMax", "t", "0".into()),
-        ("OOMPolicy", "s", "kill".into()),
+        // ExecStopPost must never enter a group the kernel is killing.
+        ("OOMPolicy", "s", "continue".into()),
+        ("DelegateControllers", "as", "memory".into()),
+        ("DelegateSubgroup", "s", "main".into()),
         ("TasksMax", "t", l.max_processes.to_string()),
         (
             "CPUQuotaPerSecUSec",
@@ -519,7 +554,11 @@ fn launch_unit(
     .map(String::from)
     .to_vec();
     for (name, ty, value) in props {
-        args.extend([name.into(), ty.into(), value]);
+        args.extend([name.into(), ty.into()]);
+        if ty == "as" {
+            args.push("1".into());
+        }
+        args.push(value);
     }
     exec_property(&mut args, "ExecStartEx", argv)?;
     exec_property(&mut args, "ExecStopPostEx", post)?;
@@ -599,13 +638,38 @@ pub fn start_yard_service(spec: &ServiceSpec) -> SandyardResult<ServiceHandle> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ServiceResult {
     pub result: String,
-    /// Out of memory or the time limit. Only systemd knows these two, and it knows no other.
+    /// A group kill confirmed by cleanup, or the runtime limit.
     pub reason: Option<EndReason>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
 }
 
+// Only the stop command in this unit can witness the counter before it
+// disappears. An individual oom_kill does not prove the whole yard died.
+fn group_killed(id: &RunId) -> SandyardResult<bool> {
+    let group = own_group()?;
+    if !group.ends_with(
+        Path::new(crate::budget::SLICE)
+            .join(unit_name_for_run(id))
+            .join(".control"),
+    ) {
+        return Err(limits("Cleanup outside the control group of its yard."));
+    }
+    let events =
+        fs::read_to_string(group.parent().unwrap().join("memory.events")).map_err(error)?;
+    Ok(has_group_kill(&events))
+}
+
+fn has_group_kill(events: &str) -> bool {
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_group_kill "))
+        .and_then(|count| count.parse::<u64>().ok())
+        .is_some_and(|count| count > 0)
+}
+
 struct UnitState {
+    invocation: String,
     active: String,
     post: bool,
     result: String,
@@ -619,12 +683,24 @@ impl UnitState {
         !matches!(self.active.as_str(), "inactive" | "failed" | "gone")
     }
 
-    fn outcome(&self, id: &RunId) -> Option<ServiceResult> {
+    fn killed(&self) -> bool {
+        self.result == "signal" && self.code == libc::CLD_KILLED && self.status == libc::SIGKILL
+    }
+
+    fn outcome(&self, id: &RunId, oom: Option<&GroupKill>) -> Option<ServiceResult> {
         if self.active == "gone" {
             return None;
         }
         let reason = match self.result.as_str() {
-            "oom-kill" => Some(EndReason::MemoryLimitExceeded),
+            _ if self.killed()
+                && oom.is_some_and(|kill| {
+                    kill.run == *id
+                        && !self.invocation.is_empty()
+                        && kill.invocation == self.invocation
+                }) =>
+            {
+                Some(EndReason::MemoryLimitExceeded)
+            }
             // systemd says the same when stopping or the cleanup takes too long.
             "timeout" => runtime_limit(&unit_name_for_run(id))
                 .is_ok_and(|limit| self.ran >= limit)
@@ -654,7 +730,7 @@ fn unit_state(id: &RunId) -> SandyardResult<UnitState> {
             "show",
             "--all",
             "-p",
-            "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,ControlPID,Job,\
+            "LoadState,ActiveState,SubState,Result,InvocationID,ExecMainCode,ExecMainStatus,ControlPID,Job,\
              ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic",
             &unit_name_for_run(id),
         ],
@@ -681,6 +757,7 @@ fn unit_state(id: &RunId) -> SandyardResult<UnitState> {
         _ => return Err(limits("Cannot determine the service state.")),
     };
     Ok(UnitState {
+        invocation: get("InvocationID=")?.into(),
         active: active.into(),
         post: get("SubState=")? == "stop-post"
             && get("ControlPID=")? == std::process::id().to_string(),
@@ -700,7 +777,34 @@ pub fn service_result(id: &RunId) -> SandyardResult<Option<ServiceResult>> {
     if s.running() {
         return Err(running(id));
     }
-    Ok(s.outcome(id))
+    let record = || -> SandyardResult<Record> {
+        let paths = SandyardPaths::from_env()?;
+        let (_dir, file) = run_file(&paths.run_spec_path(id))?;
+        read_private(&file.with_extension("stage"))
+    };
+    let oom = if s.killed() {
+        record().ok().and_then(|r| r.oom)
+    } else {
+        None
+    };
+    Ok(s.outcome(id, oom.as_ref()))
+}
+
+/// A concurrent stop or sweep can take the record and reset the unit while
+/// a launcher is still catching up. Only consult this run's completed log.
+pub(crate) fn logged_memory_death(paths: &SandyardPaths, id: &RunId) -> Option<EndReason> {
+    let log = crate::log::read_run_log(&paths.run_log_path(id)).ok()?;
+    if !matches!(log.events.first(), Some(crate::types::LogEvent::Start { run_id, .. }) if run_id == id)
+    {
+        return None;
+    }
+    match log.events.last()? {
+        crate::types::LogEvent::End {
+            reason: EndReason::MemoryLimitExceeded,
+            ..
+        } => Some(EndReason::MemoryLimitExceeded),
+        _ => None,
+    }
 }
 
 /// Acknowledge a retained failure only after the launcher has recorded its reason.
@@ -763,7 +867,25 @@ pub(crate) fn controller_hint(controller: &str) -> String {
     }
 }
 
-fn check_files(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
+// The unit charges both subgroups, but a group kill can only sweep main.
+fn arm_group(dir: &Path) -> SandyardResult<()> {
+    for (name, value) in [
+        ("cgroup.subtree_control", "+memory"),
+        ("main/memory.oom.group", "1"),
+    ] {
+        fs::write(dir.join(name), value)
+            .map_err(|e| limits(&format!("Cannot set {name} in {dir:?}. {e}")))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Yard,
+    Offline,
+}
+
+fn check_files(dir: &Path, l: &YardLimits, layout: Layout) -> SandyardResult<()> {
     let read = |name: &str| {
         fs::read_to_string(dir.join(name)).map_err(|e| {
             let missing = e.kind() == io::ErrorKind::NotFound;
@@ -785,7 +907,7 @@ fn check_files(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
     for (name, value) in [
         ("memory.max", l.memory_bytes / page * page),
         ("memory.swap.max", 0),
-        ("memory.oom.group", 1),
+        ("memory.oom.group", u64::from(layout == Layout::Offline)),
         ("pids.max", l.max_processes.into()),
     ] {
         let actual = read(name)?;
@@ -794,6 +916,17 @@ fn check_files(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
                 "{dir:?} {name} expected {value}, found {:?}.",
                 actual.trim()
             )));
+        }
+    }
+    if layout == Layout::Yard {
+        if !read("cgroup.subtree_control")?
+            .split_whitespace()
+            .any(|s| s == "memory")
+        {
+            return Err(limits("Expected memory in cgroup.subtree_control."));
+        }
+        if read("main/memory.oom.group")?.trim() != "1" {
+            return Err(limits("Expected main/memory.oom.group to be 1."));
         }
     }
     let cpu = read("cpu.max")?;
@@ -810,8 +943,8 @@ fn check_files(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
     Ok(())
 }
 
-fn verify(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
-    check_files(dir, l)?;
+fn verify(dir: &Path, l: &YardLimits, layout: Layout) -> SandyardResult<()> {
+    check_files(dir, l, layout)?;
     let unit = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -854,27 +987,41 @@ fn runtime_limit(unit: &str) -> SandyardResult<u64> {
         .ok_or_else(|| limits("Invalid RuntimeMaxUSec."))
 }
 
-/// The supervisor must pass this check before releasing any workload.
-pub fn verify_active_cgroup_limits(expected: &YardLimits) -> SandyardResult<()> {
-    verify_membership(expected, None)
-}
-
-pub(crate) fn verify_membership(
-    expected: &YardLimits,
-    shared: Option<&crate::types::SharedLimits>,
-) -> SandyardResult<()> {
+fn own_group() -> SandyardResult<PathBuf> {
     let membership = fs::read_to_string("/proc/self/cgroup")
         .map_err(|_| limits("Cannot read service membership."))?;
     let group = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))
         .ok_or_else(|| limits("Missing unified cgroup."))?;
-    let dir = Path::new("/sys/fs/cgroup").join(group);
-    verify(&dir, expected)?;
-    if let Some(l) = shared {
-        crate::budget::verify(dir.parent().ok_or_else(|| limits("No parent slice."))?, l)?;
+    Ok(Path::new("/sys/fs/cgroup").join(group))
+}
+
+/// Offline services have no stop command and keep the group kill on the unit.
+/// Work started by a running supervisor must find its subgroup already armed.
+pub fn verify_active_cgroup_limits(expected: &YardLimits) -> SandyardResult<()> {
+    let group = own_group()?;
+    if group.ends_with("main") {
+        verify(group.parent().unwrap(), expected, Layout::Yard)
+    } else {
+        verify(&group, expected, Layout::Offline)
     }
-    Ok(())
+}
+
+pub(crate) fn verify_membership(
+    id: &RunId,
+    expected: &YardLimits,
+    shared: &crate::types::SharedLimits,
+) -> SandyardResult<()> {
+    let group = own_group()?;
+    let slice = Path::new(crate::budget::SLICE);
+    if !group.ends_with(slice.join(unit_name_for_run(id)).join("main")) {
+        return Err(limits("Supervisor outside the main group of its yard."));
+    }
+    let unit = group.parent().unwrap();
+    arm_group(unit)?;
+    verify(unit, expected, Layout::Yard)?;
+    crate::budget::verify(unit.parent().unwrap(), shared)
 }
 
 fn probe_limits() -> YardLimits {
@@ -909,6 +1056,7 @@ pub(crate) fn probe_service(
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut found = false;
+        let mut memory = false;
         loop {
             let group = manager(
                 "/usr/bin/systemctl",
@@ -919,11 +1067,19 @@ pub(crate) fn probe_service(
                 if dir.is_dir() {
                     found = true;
                 }
-                if dir.join("memory.max").exists() {
+                memory = dir.join("memory.max").exists();
+                if dir.ends_with(&unit)
+                    && memory
+                    && fs::read_to_string(dir.join("main/cgroup.procs"))
+                        .is_ok_and(|s| !s.trim().is_empty())
+                {
                     return look(&dir, &l);
                 }
             }
             if Instant::now() >= deadline {
+                if memory {
+                    return Err(limits("No probe process in the main subgroup."));
+                }
                 if found {
                     return Err(limits("The control group of the probe has no memory.max.")
                         .with_hint(controller_hint("memory")));
@@ -948,7 +1104,11 @@ pub(crate) fn probe_service(
 pub fn probe(rules: &crate::types::Rules) -> ProbeReport {
     ProbeReport {
         kind: ProbeKind::Limits,
-        status: match probe_service(rules, verify) {
+        status: match probe_service(rules, |dir, l| {
+            // The probe runs sleep. Exercise delegation on its behalf.
+            arm_group(dir)?;
+            verify(dir, l, Layout::Yard)
+        }) {
             Ok(()) => ProbeStatus::Pass {
                 detail: "Verified user service limits.".into(),
             },
@@ -1000,31 +1160,75 @@ mod tests {
     }
 
     #[test]
+    fn a_group_kill_belongs_to_one_invocation_and_a_killed_supervisor() {
+        assert!(has_group_kill("oom_kill 2\noom_group_kill 1\n"));
+        for events in ["oom_kill 1\n", "oom_group_kill 0\n", "oom_group_kill "] {
+            assert!(!has_group_kill(events));
+        }
+        let id = probe_spec().run_id;
+        let mut state = UnitState {
+            invocation: "current".into(),
+            active: "failed".into(),
+            post: false,
+            result: "signal".into(),
+            code: libc::CLD_KILLED,
+            status: libc::SIGKILL,
+            ran: 0,
+        };
+        let proof = GroupKill {
+            run: id.clone(),
+            invocation: state.invocation.clone(),
+        };
+        let reason = |state: &UnitState| state.outcome(&id, Some(&proof)).unwrap().reason;
+        assert_eq!(reason(&state), Some(EndReason::MemoryLimitExceeded));
+        assert_eq!(state.outcome(&id, None).unwrap().reason, None);
+        assert_eq!(
+            state
+                .outcome(&probe_spec().run_id, Some(&proof))
+                .unwrap()
+                .reason,
+            None
+        );
+        state.invocation = "other".into();
+        assert_eq!(reason(&state), None);
+        state.invocation = "current".into();
+        state.status = libc::SIGTERM;
+        assert_eq!(reason(&state), None);
+        state.code = libc::CLD_EXITED;
+        state.status = libc::SIGKILL;
+        state.result = "exit-code".into();
+        assert_eq!(reason(&state), None);
+    }
+
+    #[test]
     fn readback_is_mandatory() {
         let d = tempfile::tempdir().unwrap();
         let l = probe_spec().limits;
+        fs::create_dir(d.path().join("main")).unwrap();
         for (file, value) in [
             ("cpu.max", "150000 100000"),
             ("pids.max", "64"),
             ("memory.max", "100663296"),
             ("memory.swap.max", "0"),
-            ("memory.oom.group", "1"),
+            ("memory.oom.group", "0"),
+            ("cgroup.subtree_control", "cpu memory"),
+            ("main/memory.oom.group", "1"),
         ] {
             fs::write(d.path().join(file), value).unwrap();
         }
-        check_files(d.path(), &l).unwrap();
+        check_files(d.path(), &l, Layout::Yard).unwrap();
         assert!(
-            verify(d.path(), &l)
+            verify(d.path(), &l, Layout::Yard)
                 .unwrap_err()
                 .message
                 .contains("Expected a yard service")
         );
         let mut unusual = l.clone();
         unusual.memory_bytes += 1;
-        check_files(d.path(), &unusual).unwrap();
+        check_files(d.path(), &unusual, Layout::Yard).unwrap();
         unusual.memory_bytes += 65536;
         assert!(
-            check_files(d.path(), &unusual)
+            check_files(d.path(), &unusual, Layout::Yard)
                 .unwrap_err()
                 .message
                 .contains("memory.max expected")
@@ -1032,6 +1236,8 @@ mod tests {
         for name in [
             "memory.max",
             "memory.oom.group",
+            "cgroup.subtree_control",
+            "main/memory.oom.group",
             "memory.swap.max",
             "cpu.max",
             "pids.max",
@@ -1040,13 +1246,13 @@ mod tests {
             let original = fs::read(&file).unwrap();
             fs::write(&file, "max").unwrap();
             assert!(
-                check_files(d.path(), &l)
+                check_files(d.path(), &l, Layout::Yard)
                     .unwrap_err()
                     .message
                     .contains(name)
             );
             fs::remove_file(&file).unwrap();
-            let err = check_files(d.path(), &l).unwrap_err();
+            let err = check_files(d.path(), &l, Layout::Yard).unwrap_err();
             assert!(err.message.starts_with(&format!("Cannot read {name} in ")));
             if let Some(controller @ ("cpu" | "pids" | "memory")) = name.strip_suffix(".max") {
                 let hint = err.hint.as_deref().unwrap_or("");
@@ -1100,8 +1306,36 @@ finally:
         }) else {
             return;
         };
+        if path.ends_with(".done") {
+            let group = own_group().unwrap();
+            let unit = group
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let id = RunId::new(
+                unit.strip_prefix("sandyard-")
+                    .unwrap()
+                    .strip_suffix(".service")
+                    .unwrap(),
+            )
+            .unwrap();
+            let state = unit_state(&id).unwrap();
+            assert!(state.post);
+            let oom = group_killed(&id).unwrap().then_some(GroupKill {
+                run: id,
+                invocation: state.invocation,
+            });
+            publish(Path::new(&path), &oom).unwrap();
+            return;
+        }
         let mut l = probe_spec().limits;
         l.runtime_limit_secs = if path.ends_with("timer") { TIMER } else { 90 };
+        let group = own_group().unwrap();
+        assert!(group.ends_with("main"));
+        arm_group(group.parent().unwrap()).unwrap();
         verify_active_cgroup_limits(&l).unwrap();
         l.runtime_limit_secs += 1;
         assert!(
@@ -1195,7 +1429,8 @@ finally:
                 "service::tests::fixture",
                 &filter,
             ];
-            let cleanup = ["/usr/bin/touch", text(&post).unwrap()];
+            let done = format!("--skip={}", post.display());
+            let cleanup = [argv[0], argv[1], argv[2], &done];
             let handle = launch(&spec, &argv, &cleanup).unwrap();
             let mut connection = None;
             until(6, || {
@@ -1239,12 +1474,21 @@ finally:
             let before = Instant::now();
             wait_ended(id).unwrap();
             assert!(before.elapsed() < Duration::from_secs(30));
-            let result = service_result(id).unwrap();
+            let observed: Option<GroupKill> = read_private(&self.post).unwrap();
+            assert_eq!(observed.is_some(), reason == "oom-kill");
+            let result = unit_state(id).unwrap().outcome(id, observed.as_ref());
             if reason == "success" {
                 assert!(result.is_none_or(|s| s.result == reason && s.reason.is_none()));
             } else {
                 let result = result.unwrap();
-                assert_eq!(result.result, reason);
+                assert_eq!(
+                    result.result,
+                    if reason == "oom-kill" {
+                        "signal"
+                    } else {
+                        reason
+                    }
+                );
                 match reason {
                     "oom-kill" => {
                         assert_eq!(result.reason, Some(EndReason::MemoryLimitExceeded))
@@ -1255,9 +1499,6 @@ finally:
                     }
                     _ => unreachable!(),
                 }
-            }
-            if reason != "oom-kill" {
-                assert!(self.post.exists())
             }
             assert!(!Path::new(&format!("/proc/{}", self.child)).exists());
             forget_yard_service(id).unwrap();
@@ -1358,7 +1599,13 @@ finally:
         {
             let message = read_start_spec(&spec).unwrap();
             assert_eq!(run_id, message.run_id.as_str());
-            verify_active_cgroup_limits(&message.effective_rules.rules.limits).unwrap();
+            let rules = &message.effective_rules.rules;
+            verify_membership(
+                &message.run_id,
+                &rules.limits,
+                &crate::budget::limits(rules).unwrap(),
+            )
+            .unwrap();
             assert!(std::env::var_os("SANDYARD_TEST_FAKE_SECRET").is_none());
             let dir = paths.runtime_dir.join(&run_id);
             crate::folders::ensure_private_dir(&dir).unwrap();
@@ -1663,6 +1910,9 @@ finally:
         let shown = manager("/usr/bin/systemctl", &shown).unwrap();
         for line in [
             "Slice=sandyard.slice",
+            "OOMPolicy=continue",
+            "Delegate=yes",
+            "DelegateSubgroup=main",
             "Type=exec",
             "CollectMode=inactive",
             "Restart=no",

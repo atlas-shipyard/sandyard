@@ -797,6 +797,8 @@ fn read_cgroup_memory(unit: &str, control_group: &str, main_pid: u32) -> Option<
 }
 
 fn validated_cgroup_dir(group: &str, unit: &str) -> Option<PathBuf> {
+    // systemd names the unit, /proc names its supervisor subgroup.
+    let group = group.strip_suffix("/main").unwrap_or(group);
     let relative = Path::new(group).strip_prefix("/").ok()?;
     if relative.as_os_str().is_empty()
         || !relative
@@ -2065,6 +2067,17 @@ ActiveEnterTimestamp=@1797296523\n";
             Some(PathBuf::from(
                 "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/sandyard.slice/sandyard-run-1.service"
             ))
+        );
+        assert_eq!(
+            validated_cgroup_dir(
+                &format!("{}/main", info.control_group),
+                "sandyard-run-1.service"
+            ),
+            validated_cgroup_dir(&info.control_group, "sandyard-run-1.service")
+        );
+        assert_eq!(
+            validated_cgroup_dir("/other.service/main", "sandyard-run-1.service"),
+            None
         );
         assert_eq!(
             validated_cgroup_dir("/../etc/sandyard-run-1.service", "sandyard-run-1.service"),

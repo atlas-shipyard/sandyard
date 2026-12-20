@@ -499,7 +499,8 @@ fn finish_attached(
 
     let unit_reason = wait_for_service_end(run_id);
     if end.log_path.is_none()
-        && let Some(reason) = unit_reason
+        && let Some(reason) =
+            unit_reason.or_else(|| crate::service::logged_memory_death(paths, run_id))
     {
         end.reason = reason;
     }

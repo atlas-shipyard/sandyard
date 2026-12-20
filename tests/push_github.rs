@@ -2848,3 +2848,25 @@ fn collect_files_recursively(dir: &Path, out: &mut Vec<Vec<u8>>) {
         }
     }
 }
+
+#[test]
+fn connect_blocking_restores_caller_idle_after_handshake() {
+    let tmp = target_tempdir();
+    let server = FakeGitHubServer::start(
+        tmp.path(),
+        "api.github.test",
+        Arc::new(|_req| CannedReply::json(200, &json!({}))),
+    );
+    let endpoint = server.trusted_endpoint("api.github.test");
+    // After the handshake, the caller's own limit holds.
+    let stream = endpoint.connect_blocking(Duration::from_secs(77)).unwrap();
+    assert_eq!(
+        stream.sock.read_timeout().unwrap(),
+        Some(Duration::from_secs(77))
+    );
+    assert_eq!(
+        stream.sock.write_timeout().unwrap(),
+        Some(Duration::from_secs(77))
+    );
+    drop(stream);
+}

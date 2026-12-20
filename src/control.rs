@@ -599,7 +599,11 @@ fn run_still_holds_yard(matched: Option<&MatchedYard>, run_id: &RunId) -> bool {
     let Some(matched) = matched else {
         return false;
     };
-    matches!(running_in_matched(matched), Ok(Some(active)) if &active == run_id)
+    // An inspection failure cannot confirm that the run has ended.
+    match running_in_matched(matched) {
+        Ok(active) => active.as_ref() == Some(run_id),
+        Err(_) => true,
+    }
 }
 
 fn format_unconfirmed(yard: Option<&YardId>, run_id: Option<&RunId>, detail: &str) -> String {

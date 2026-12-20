@@ -118,7 +118,7 @@ fn cgroup_pids(service_unit: &str) -> Vec<i32> {
     if !cgroup.ends_with(".service") {
         return Vec::new();
     }
-    let Ok(procs) = fs::read_to_string(format!("/sys/fs/cgroup{cgroup}/cgroup.procs")) else {
+    let Ok(procs) = fs::read_to_string(format!("/sys/fs/cgroup{cgroup}/main/cgroup.procs")) else {
         return Vec::new();
     };
     procs

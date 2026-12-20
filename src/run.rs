@@ -1344,7 +1344,8 @@ fn settle(
             ..
         }) | RunOutcome::Refused(_))
     ) {
-        // The supervisor has said nothing, so nobody has written the last line.
+        // Cleanup can already have written the last line before a concurrent stop.
+        let reason = reason.or_else(|| crate::service::logged_memory_death(paths, run));
         add_last_line(paths, run, reason);
         let new_yard_deleted =
             start.layout.staging_dir.is_some() && !start.layout.yard_dir.exists();

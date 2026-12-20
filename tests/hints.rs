@@ -67,6 +67,55 @@ fn an_unlisted_name_gives_the_exact_command() {
     assert_eq!(blocked_hint(&nameless, &[]), None);
 }
 
+/// A deny for a missing proxy sign-in from nono is not a blocked server, so it gives no hint.
+/// The controls keep their hints: rule `nono` from nono, and `no-sign-in` from the filter,
+/// which never uses this word.
+#[test]
+fn no_sign_in_from_nono_gives_no_hint() {
+    let with_source =
+        |host: &str, port: u16, rule: &str, source: EventSource| LogEvent::Connection {
+            time: Timestamp::from_unix_ms(0),
+            source,
+            host: host.to_owned(),
+            port,
+            decision: ConnectionDecision::Blocked,
+            rule: rule.to_owned(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        };
+    let listed = [AllowedServer {
+        host: "shop.example".to_owned(),
+        port: 443,
+    }];
+    for servers in [&[][..], &listed[..]] {
+        for (host, port) in [("git.sandyard.internal", 80), ("shop.example", 443)] {
+            assert_eq!(
+                blocked_hint(
+                    &with_source(host, port, "no-sign-in", EventSource::Nono),
+                    servers
+                ),
+                None,
+                "{host}:{port} from nono"
+            );
+            assert!(
+                blocked_hint(&with_source(host, port, "nono", EventSource::Nono), servers)
+                    .is_some(),
+                "{host}:{port} with rule nono"
+            );
+            assert!(
+                blocked_hint(
+                    &with_source(host, port, "no-sign-in", EventSource::Filter),
+                    servers
+                )
+                .is_some(),
+                "{host}:{port} from the filter"
+            );
+        }
+    }
+}
+
 /// With pushing on, GitHub's SSH servers are closed through the key-route list. The hint says
 /// that it is Git over SSH, closed because of pushing, and that no `allow` opens it.
 #[test]

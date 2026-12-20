@@ -683,7 +683,13 @@ pub fn build_mount_plan_showing(
     let args = |list: &[&str]| MountStep::Args(list.iter().map(Into::into).collect());
 
     let mut system = vec!["--die-with-parent"];
-    system.extend(["--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
+    // Hide membership in the delegated group even through /proc/self/cgroup.
+    system.extend([
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup",
+    ]);
     system.extend(["--hostname", "yard", "--chdir", INSIDE_COPY_DIR]);
     system.push("--clearenv");
     for (name, value) in &inputs.env {

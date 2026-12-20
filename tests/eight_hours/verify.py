@@ -88,7 +88,7 @@ def probe(watch, side, jobs):
                                    folder=clone, text=json.dumps(order) + "\n", timeout=3600)
         # The last yard has only just ended. While the system still cleans up, Sandyard refuses a new one and
         # says so. The night is not lost for that. Nothing has run yet, so a later start changes nothing.
-        if code == 0 or READY.search(said) or "Retry after cleanup" not in said:
+        if code == 0 or READY.search(said) or "Another yard is just ending" not in said:
             break
         time.sleep(2)
     ready = READY.search(said)

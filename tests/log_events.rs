@@ -325,3 +325,29 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
         "{shown}"
     );
 }
+
+#[test]
+fn a_push_that_github_did_not_take_is_not_called_allowed() {
+    let push = |forced, reason: Option<&str>| LogEvent::Push {
+        time: Timestamp::from_unix_ms(1),
+        decision: ConnectionDecision::Allowed,
+        repository: "o/r".to_owned(),
+        reference: "refs/heads/agent/yard-1/work".to_owned(),
+        old_commit: "1".repeat(40),
+        new_commit: "2".repeat(40),
+        forced,
+        reason: reason.map(str::to_owned),
+    };
+    let refused = Some(sandyard::push::guard::NOT_ON_GITHUB);
+    let events = [push(false, refused), push(true, refused), push(false, None)];
+    let (_dir, read, file) = written(&events);
+    assert_eq!(file.matches("not-taken-by-github").count(), 2, "{file}");
+    let shown = show(&read);
+    assert_eq!(
+        shown.matches("push   NOT TAKEN BY GITHUB: o/r").count(),
+        2,
+        "{shown}"
+    );
+    assert_eq!(shown.matches("push   allowed: o/r").count(), 1, "{shown}");
+    assert!(!shown.contains("not-taken-by-github"), "{shown}");
+}

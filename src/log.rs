@@ -731,14 +731,24 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             forced,
             reason,
         } => {
-            let what = match (decision, forced) {
-                (ConnectionDecision::Allowed, false) => "allowed",
-                (ConnectionDecision::Allowed, true) => "allowed, forced",
-                (ConnectionDecision::Blocked, _) => "REFUSED",
+            let not_taken = *decision == ConnectionDecision::Allowed
+                && reason.as_deref() == Some(crate::push::guard::NOT_ON_GITHUB);
+            let what = if not_taken {
+                "NOT TAKEN BY GITHUB"
+            } else {
+                match (decision, forced) {
+                    (ConnectionDecision::Allowed, false) => "allowed",
+                    (ConnectionDecision::Allowed, true) => "allowed, forced",
+                    (ConnectionDecision::Blocked, _) => "REFUSED",
+                }
             };
-            let why = reason
-                .as_ref()
-                .map_or(String::new(), |r| format!(" Why: {r}."));
+            let why = if not_taken {
+                String::new()
+            } else {
+                reason
+                    .as_ref()
+                    .map_or(String::new(), |r| format!(" Why: {r}."))
+            };
             format!(
                 "{time}  push   {what}: {repository}, {reference}, from {old_commit} to \
                  {new_commit}.{why}\n"
@@ -956,6 +966,85 @@ mod tests {
         assert!(
             !shown.contains("On the list, but refused."),
             "post-deny nono block must know the server is off the list:\n{shown}"
+        );
+        assert!(
+            shown.contains("To allow it from the next start: sandyard allow shop.example"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_request_without_the_proxy_sign_in_is_not_shown_as_blocked() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run_id = RunId::new("run-no-sign-in").unwrap();
+        let mut writer = open_run_log(&paths, &run_id).unwrap();
+
+        record_event(
+            &mut writer,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                run_id: run_id.clone(),
+                yard: YardId::new("yard-1").unwrap(),
+                preset: None,
+                version: "0.2.0".to_owned(),
+                allowed_servers: vec![],
+                limits: YardLimits::default(),
+                rules_checksum: "0".repeat(64),
+            },
+        )
+        .unwrap();
+
+        let blocked = |time_ms, host: &str, port: u16, rule: &str| LogEvent::Connection {
+            time: Timestamp::from_unix_ms(time_ms),
+            source: EventSource::Nono,
+            host: host.to_owned(),
+            port,
+            decision: ConnectionDecision::Blocked,
+            rule: rule.to_owned(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        };
+        record_event(
+            &mut writer,
+            blocked(1_100, "git.sandyard.internal", 80, "no-sign-in"),
+        )
+        .unwrap();
+        record_event(
+            &mut writer,
+            blocked(1_200, "shop.example", 443, "no-sign-in"),
+        )
+        .unwrap();
+        // The next line for the same server, with rule `nono`, keeps the old words.
+        record_event(&mut writer, blocked(1_300, "shop.example", 443, "nono")).unwrap();
+
+        let log = read_run_log(&paths.run_log_path(&run_id)).unwrap();
+        assert!(log.problems.is_empty(), "{:?}", log.problems);
+        let shown = show(&log);
+        let sentence = "The request came without the sign-in of the yard's proxy. Most programs ask again \
+             with it.";
+        for line in [
+            format!("  blocked  git.sandyard.internal, port 80, by nono. {sentence}\n"),
+            format!("  blocked  shop.example, port 443, by nono. {sentence}\n"),
+        ] {
+            assert!(shown.contains(&line), "{shown}");
+        }
+        // Each of the two lines carries no command.
+        for (host, port) in [("git.sandyard.internal", 80), ("shop.example", 443)] {
+            let line = shown
+                .lines()
+                .find(|text| {
+                    text.contains(&format!("{host}, port {port}")) && text.contains(sentence)
+                })
+                .unwrap();
+            assert!(!line.contains("sandyard allow"), "{shown}");
+        }
+        assert!(
+            shown.contains("  blocked  shop.example, port 443, by nono. Not on the list.\n"),
+            "{shown}"
         );
         assert!(
             shown.contains("To allow it from the next start: sandyard allow shop.example"),

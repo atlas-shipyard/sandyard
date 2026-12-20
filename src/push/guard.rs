@@ -398,6 +398,51 @@ fn send_refusal(answer: &mut UnixStream, status: Status, code: &str, lfs: bool, 
     let _ = answer.shutdown(std::net::Shutdown::Write);
 }
 
+/// The report a refused push gets instead of a bare `403`, when it asked for one and every
+/// reference is safe to name: Git's own form, so that Git prints the reason for each command.
+/// With `side-band-64k` the whole report rides in band 1, cut into lines of at most [`MAX_PKT`]
+/// bytes altogether. `reasons` holds, in order, the reason logged for each judged command.
+fn refusal_report(
+    judged: &[Judged],
+    reasons: &[&'static str],
+    route: &GitRoute,
+    sideband: bool,
+) -> Vec<u8> {
+    let mut plain = Vec::new();
+    plain.extend(pkt("unpack ok\n"));
+    for (j, reason) in judged.iter().zip(reasons) {
+        plain.extend(pkt(&format!(
+            "ng {} sandyard: {}\n",
+            j.command.reference,
+            explain(reason, route)
+        )));
+    }
+    plain.extend_from_slice(b"0000");
+    if !sideband {
+        return plain;
+    }
+    let mut out = Vec::with_capacity(plain.len() + 16);
+    for piece in plain.chunks(MAX_PKT - 5) {
+        out.extend(format!("{:04x}", piece.len() + 1 + 4).into_bytes());
+        out.push(1);
+        out.extend_from_slice(piece);
+    }
+    out.extend_from_slice(b"0000");
+    out
+}
+
+fn send_refusal_report(answer: &mut UnixStream, body: Vec<u8>) {
+    let _ = write!(
+        answer,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\n\
+         Content-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = answer.write_all(&body);
+    let _ = answer.flush();
+    let _ = answer.shutdown(std::net::Shutdown::Write);
+}
+
 fn explain(code: &str, route: &GitRoute) -> String {
     let own = format!("{}…", route.own_prefix());
     match code {
@@ -1499,6 +1544,7 @@ fn receive_pack(
     if let Some(code) = first_refusal.or((!pack_ok).then_some(NOT_UNDERSTOOD)) {
         // A refused push: every command is logged as refused, each with its own reason or with
         // the reason that another one was refused.
+        let mut reasons = Vec::with_capacity(judged.len());
         let mut logged = parsed.commands.is_empty() && log(&refused(code));
         for j in &judged {
             let c = &j.command;
@@ -1514,6 +1560,7 @@ fn receive_pack(
             } else {
                 code
             });
+            reasons.push(reason);
             logged = log(&with_reason(event, reason));
             if !logged {
                 break;
@@ -1521,7 +1568,23 @@ fn receive_pack(
         }
         if logged {
             drain(&mut body);
-            send_refusal(yard, Status::Forbidden, code, false, &state.route);
+            // Git's own report instead of a bare refusal, only when a judged push asked for
+            // one and every reference is safe to name in the answer.
+            let report = first_refusal.is_some()
+                && parsed
+                    .capabilities
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "report-status" | "report-status-v2"))
+                && judged.iter().all(|j| is_safe_ref(&j.command.reference));
+            if report {
+                let sideband = parsed.capabilities.iter().any(|c| c == "side-band-64k");
+                send_refusal_report(
+                    yard,
+                    refusal_report(&judged, &reasons, &state.route, sideband),
+                );
+            } else {
+                send_refusal(yard, Status::Forbidden, code, false, &state.route);
+            }
         }
         return;
     }
@@ -2155,6 +2218,73 @@ mod tests {
             Some(vec!["refs/heads/agent/yard-1/a".to_owned()])
         );
         assert_eq!(updated_refs(b"zz", false), None);
+    }
+
+    #[test]
+    fn a_refused_push_report_names_each_command_with_its_reason() {
+        let judged = vec![
+            Judged {
+                command: Command {
+                    old: A.to_owned(),
+                    new: B.to_owned(),
+                    reference: "refs/heads/main".to_owned(),
+                },
+                refused: Some(OTHER_REF),
+            },
+            Judged {
+                command: Command {
+                    old: A.to_owned(),
+                    new: B.to_owned(),
+                    reference: "refs/heads/agent/yard-1/work".to_owned(),
+                },
+                refused: None,
+            },
+        ];
+        let reasons = [OTHER_REF, REFUSED_WITH_OTHERS];
+        let plain = b"000eunpack ok\n0052ng refs/heads/main sandyard: a yard may push only \
+                      refs/heads/agent/yard-1/\xe2\x80\xa6\n005fng refs/heads/agent/yard-1/work \
+                      sandyard: a yard may push only refs/heads/agent/yard-1/\xe2\x80\xa6\n0000"
+            .to_vec();
+        assert_eq!(refusal_report(&judged, &reasons, &route(), false), plain);
+        // The whole plain report in one band-1 line, then a flush.
+        let mut banded = b"00c8\x01".to_vec();
+        banded.extend_from_slice(&plain);
+        banded.extend_from_slice(b"0000");
+        assert_eq!(refusal_report(&judged, &reasons, &route(), true), banded);
+    }
+
+    #[test]
+    fn a_long_refused_push_report_is_cut_into_band_lines() {
+        let judged: Vec<Judged> = (0..1000)
+            .map(|i| Judged {
+                command: Command {
+                    old: A.to_owned(),
+                    new: B.to_owned(),
+                    reference: format!("refs/heads/agent/yard-1/w{i}"),
+                },
+                refused: Some(OTHER_REF),
+            })
+            .collect();
+        let reasons = vec![OTHER_REF; judged.len()];
+        let plain = refusal_report(&judged, &reasons, &route(), false);
+        let banded = refusal_report(&judged, &reasons, &route(), true);
+        assert!(
+            plain.len() > MAX_PKT - 5,
+            "the test needs more than one line"
+        );
+        let mut rebuilt = Vec::new();
+        let mut lines = 0;
+        let mut rest: &[u8] = &banded;
+        loop {
+            let (length, line) = read_v2_pkt(&mut rest).unwrap();
+            assert!(length <= MAX_PKT, "a band line is {length} bytes");
+            let Some(line) = line else { break };
+            lines += 1;
+            assert_eq!(line[0], 1);
+            rebuilt.extend_from_slice(&line[1..]);
+        }
+        assert!(lines > 1, "the report fits in one band line: {banded:?}");
+        assert_eq!(rebuilt, plain);
     }
 
     #[test]

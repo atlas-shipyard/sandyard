@@ -1810,7 +1810,7 @@ fn neighbour_continues_when_one_yard_runs_out_of_memory() {
     }
 
     // Victim yard: waits for signal, then allocates 320 MiB inside a 256 MiB memory limit.
-    // The trailing `echo SURVIVED-AFTER-OOM` proves `OOMPolicy=kill` ends the ENTIRE yard rather
+    // The trailing `echo SURVIVED-AFTER-OOM` proves the group kill ends the ENTIRE yard rather
     // than letting the parent shell continue after the Python child is OOM-killed.
     let victim_script = format!(
         "echo 'victim-ready'\n\
@@ -1899,7 +1899,7 @@ fn neighbour_continues_when_one_yard_runs_out_of_memory() {
     );
     assert!(
         !victim_rest.iter().any(|l| l.contains("SURVIVED-AFTER-OOM")),
-        "shell survived after child OOM (OOMPolicy=kill broken): {victim_rest:?}"
+        "shell survived after child OOM (group kill broken): {victim_rest:?}"
     );
     assert!(
         victim_err.contains(&format!("yard {victim_yard_id}, run {victim_run_id}.")),

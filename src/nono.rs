@@ -382,9 +382,21 @@ fn run(nono: &CheckedFile, dir: &Path, args: &[OsString]) -> SandyardResult<Outp
         ensure_private_dir(place)?;
     }
     let [home, state, tmp] = places;
-    // `timeout` is another process, so the path to the open file needs our number.
-    let program = format!("/proc/{}/fd/{}", std::process::id(), nono.raw_fd());
-    Command::new("/usr/bin/timeout")
+    use std::os::unix::process::CommandExt;
+    let fd = nono.raw_fd();
+    let program = format!("/proc/self/fd/{fd}");
+    let mut command = Command::new("/usr/bin/timeout");
+    // SAFETY: only async-signal-safe fcntl runs after fork. The checked file
+    // stays open through spawn and only the child's descriptor flags change.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
         .args(["--kill-after=1", SECONDS, &program])
         .args(args)
         .env_clear()
@@ -560,6 +572,11 @@ fn without_sign_in(target: &str) -> &str {
     &target[ends.into_iter().flatten().max().unwrap_or(0)..]
 }
 
+/// The rule for a deny whose `denial_category` is `authentication_failed`. nono writes that
+/// down when the first request comes without the sign-in of its proxy; the program asks again
+/// with it, so no server has been refused yet.
+pub(crate) const NO_SIGN_IN_RULE: &str = "no-sign-in";
+
 /// One line of the record. Lines without a port are no connections that the owner could allow:
 /// refused local sockets, their summary, and a plain request that the filter has logged already.
 fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
@@ -570,17 +587,25 @@ fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
         return Ok(None);
     }
     let read = || {
+        let decision = match event["decision"].as_str()? {
+            "allow" => ConnectionDecision::Allowed,
+            "deny" => ConnectionDecision::Blocked,
+            _ => return None,
+        };
+        let rule = if decision == ConnectionDecision::Blocked
+            && event["denial_category"].as_str() == Some("authentication_failed")
+        {
+            NO_SIGN_IN_RULE
+        } else {
+            "nono"
+        };
         Some(LogEvent::Connection {
             time: Timestamp::from_unix_ms(event["timestamp_unix_ms"].as_u64()?),
             source: EventSource::Nono,
             host: without_sign_in(event["target"].as_str()?).to_owned(),
             port: event["port"].as_u64()?.try_into().ok()?,
-            decision: match event["decision"].as_str()? {
-                "allow" => ConnectionDecision::Allowed,
-                "deny" => ConnectionDecision::Blocked,
-                _ => return None,
-            },
-            rule: "nono".to_owned(),
+            decision,
+            rule: rule.to_owned(),
             address: None,
             bytes_sent: 0,
             bytes_received: 0,
@@ -669,22 +694,7 @@ mod tests {
 
     #[test]
     fn a_program_that_hangs_is_stopped() {
-        // This test starts itself again: another test may store a key, and after that nobody can
-        // open the files of this program through `/proc`.
-        const INNER: &str = "SANDYARD_TEST_HANGS";
-        if std::env::var_os(INNER).is_none() {
-            let again = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "nono::tests::a_program_that_hangs_is_stopped"])
-                .env(INNER, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&again.stdout);
-            assert!(
-                said.contains("1 passed") && again.status.success(),
-                "{said}"
-            );
-            return;
-        }
+        crate::secrets::make_process_non_dumpable().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let sleep = exchanged("/usr/bin/sleep", "/usr/bin/true");
         let output = run(&sleep, dir.path(), &["30".into()]).unwrap();

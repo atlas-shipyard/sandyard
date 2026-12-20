@@ -272,7 +272,7 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-ci-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -530,7 +530,7 @@ jobs:
           export SANDYARD_TEST_CLAUDE="$PWD/target/claude-code/package/claude"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-supervisor-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           # One test has to see that typing into a terminal of the owner works at all. The setting
           # goes back before the next step.
           before="$(sysctl -n dev.tty.legacy_tiocsti)"
@@ -606,7 +606,7 @@ jobs:
           mkdir -p target/tmp
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-conda-live-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -638,7 +638,7 @@ jobs:
           mkdir -p target/tmp
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-start-time-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -668,7 +668,7 @@ jobs:
           mkdir -p target/tmp
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-four-yards-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -718,7 +718,7 @@ jobs:
 
           runtime="/run/user/$(id -u)"
           sudo systemd-run --unit="sandyard-check-$GITHUB_RUN_ID" -p User="$(id -un)" -p PAMName=login \
-            --collect /usr/bin/sleep 1100
+            --collect /usr/bin/sleep 2700
           timeout 30 bash -c "until test -S $runtime/bus; do sleep 0.2; done"
           export XDG_RUNTIME_DIR="$runtime"
 
@@ -993,7 +993,7 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-handover-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo apparmor_parser -r /etc/apparmor.d/sandyard; sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -1015,7 +1015,7 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-diff-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -1035,7 +1035,7 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-land-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
@@ -1055,7 +1055,7 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           session="sandyard-delete-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 1100
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           trap 'sudo systemctl stop "$session"' EXIT
           for _ in {1..30}; do
             [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break

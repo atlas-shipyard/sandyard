@@ -340,7 +340,7 @@ When pushing is on, the yard reaches the repository over `http://git.sandyard.in
 
 `sandyard push off` switches pushing off for the project (or for one yard) and keeps the shared GitHub App key in `~/.local/share/sandyard/secrets/`. Running yards (or only the named yard) stop new requests and unfinished pushes; see [Pushing from a yard](pushing.md#7-switching-pushing-off-and-on-again) for the exact rule and token revocation.
 
-Refuses if the project has no GitHub remote, if no active ruleset protects the default branch or the App can bypass it, if the App key file is invalid or larger than 32 KiB, or if GitHub cannot be reached. Pushing against real GitHub has been tested only with a local stand-in so far; see [Pushing from a yard](pushing.md).
+Refuses if the project has no GitHub remote, if no active ruleset protects the default branch or the App can bypass it, if the App key file is invalid or larger than 32 KiB, or if GitHub cannot be reached. See [Pushing from a yard](pushing.md), and [Limits](limits.md#11-pushing-to-github-and-repository-rules) for what was tried against the real GitHub.
 
 ```sh
 sandyard push on --app-id 123456 --key-file app.pem

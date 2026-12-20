@@ -929,7 +929,22 @@ fn settings_cannot_hide_an_edit() {
             &["--no-optional-locks", "status", "--porcelain"],
         );
         assert!(!plain.contains("kept.txt"), "{setting}: {plain}");
+        // What Sandyard asks when it wants to know what the owner's Git says.
+        let found = SafeGit::owner(&place).as_the_owner_compares().args(STATUS);
+        let found = text(&found.read().unwrap());
+        assert!(!found.contains("kept.txt"), "{setting}: {found}");
     }
+    // No other command may overlook something.
+    let (_folder, project) = harmless();
+    let place = place_of(&project.owner).unwrap();
+    let merge = ["merge", "--ff-only", "main"];
+    SafeGit::owner(&place).args(merge).read().unwrap();
+    let merge = SafeGit::owner(&place).as_the_owner_compares().args(merge);
+    let refused = merge.read().unwrap_err();
+    assert!(
+        refused.message.contains("does not run `git merge`"),
+        "{refused:?}"
+    );
 }
 
 #[test]

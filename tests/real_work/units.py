@@ -289,7 +289,7 @@ between spaces, and are joined by one space. A line holds as many words as fit i
 word that is longer than `width` gets a line of its own and is not cut. An empty text gives [].""", '''\
 def wrap(text, width):
     lines = []
-    for word in text.split():
+    for word in filter(None, text.split(" ")):
         if lines and len(lines[-1]) + 1 + len(word) <= width:
             lines[-1] += " " + word
         else:
@@ -297,7 +297,8 @@ def wrap(text, width):
     return lines
 ''', [["aa bb", 4], ["aa bb", 5], ["aa  bb ", 5], ["a  b", 9], ["a bcdef g", 3], ["", 3]],
          some(lambda r: [" ".join(words(r, 0, 12)), r.randint(1, 15)], 20),
-         (("+ 1 + len(word)", "+ len(word)"), ("<= width", "< width"), ("split()", 'split(" ")')),
+         (("+ 1 + len(word)", "+ len(word)"), ("<= width", "< width"),
+          ('filter(None, text.split(" "))', 'text.split(" ")')),
          'wrap("aa bb", 4) returns one line of five signs.'),
 
     Unit("sizes", """\
@@ -374,7 +375,7 @@ stands between spaces, and capital letters count as small ones. At most `number`
 returned.""", '''\
 def top_words(text, number):
     counts = {}
-    for word in text.lower().split():
+    for word in filter(None, text.lower().split(" ")):
         counts[word] = counts.get(word, 0) + 1
     order = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     return [list(item) for item in order[:number]]
@@ -514,7 +515,7 @@ calculated gives None: a missing number, a number too many, an unknown sign, an 
 division by zero.""", '''\
 def evaluate(text):
     stack = []
-    for part in text.split():
+    for part in filter(None, text.split(" ")):
         if part.lstrip("-").isdigit() and part.count("-") < 2:
             stack.append(int(part))
             continue

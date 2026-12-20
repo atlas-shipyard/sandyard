@@ -40,3 +40,8 @@ all = "warn"
 # `Cargo.lock`. Take this line away when the last of them is used.
 [lints.cargo]
 unused_dependencies = "allow"
+
+# The test against the real GitHub. It runs only by hand, see tests/github_live/README.md.
+[[example]]
+name = "github-live"
+path = "tests/github_live/program.rs"

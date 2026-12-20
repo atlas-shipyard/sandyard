@@ -25,6 +25,8 @@ if [ -z "$programs" ]; then
     # The folders of this computer must not be part of the programs.
     flags=$(printf -- '--remap-path-prefix=%s=.\037--remap-path-prefix=%s=cargo' \
         "$source" "${CARGO_HOME:-$HOME/.cargo}")
+    # cargo build --bins fetches only the programs. The licence list also needs the packages of the tests.
+    (cd "$source" && cargo fetch --locked)
     (cd "$source" && CARGO_ENCODED_RUSTFLAGS=$flags \
         cargo build --release --locked --bins --target-dir target/dist)
     programs=$source/target/dist/release

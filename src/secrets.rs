@@ -537,14 +537,19 @@ fn read_secret_inner(
     }
 
     let result = if let Some(ciphertext) = raw.strip_prefix(HEADER_SYSTEMD_CREDS) {
-        let decrypted =
-            systemd_creds_decrypt_with_retry(creds_bin, name, ciphertext).map_err(|err| {
-                at(&file_path)(refuse(format!(
-                    "encrypted secret `{}` could not be decrypted ({})",
-                    escape_control_chars(name, false),
-                    err.reason(),
-                )))
-            })?;
+        let decrypted = systemd_creds_decrypt_with_retry(
+            creds_bin,
+            name,
+            ciphertext,
+            paths.runtime_dir.parent(),
+        )
+        .map_err(|err| {
+            at(&file_path)(refuse(format!(
+                "encrypted secret `{}` could not be decrypted ({})",
+                escape_control_chars(name, false),
+                err.reason(),
+            )))
+        })?;
         if decrypted.is_empty() || decrypted.len() > MAX_SECRET_BYTES {
             return Err(at(&file_path)(refuse(
                 "decrypted secret has an invalid length",
@@ -811,7 +816,7 @@ fn build_envelope_with(
 
     // Verify roundtrip decryption before committing so an unreadable blob can never be saved.
     let roundtrip =
-        systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext).map_err(|err| {
+        systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext, None).map_err(|err| {
             creds_refusal(
                 "verify roundtrip decryption",
                 err.reason(),
@@ -890,11 +895,17 @@ fn systemd_creds_decrypt_with_retry(
     creds_bin: &Path,
     name: &str,
     ciphertext: &[u8],
+    runtime: Option<&Path>,
 ) -> Result<SecretBytes, CredsCallError> {
     let mut last_err = CredsCallError::Failed("not attempted".to_owned());
     for attempt in 0..MAX_CREDS_ATTEMPTS {
-        match systemd_creds_decrypt_with_timeout(creds_bin, name, ciphertext, SYSTEMD_CREDS_TIMEOUT)
-        {
+        match systemd_creds_decrypt_with_timeout(
+            creds_bin,
+            name,
+            ciphertext,
+            SYSTEMD_CREDS_TIMEOUT,
+            runtime,
+        ) {
             Ok(pt) => return Ok(pt),
             Err(CredsCallError::UnsupportedUserOption) => {
                 return Err(CredsCallError::UnsupportedUserOption);
@@ -941,9 +952,10 @@ fn systemd_creds_decrypt_with_timeout(
     name: &str,
     ciphertext: &[u8],
     timeout: Duration,
+    runtime: Option<&Path>,
 ) -> Result<SecretBytes, CredsCallError> {
     let name_arg = format!("--name={name}");
-    let out = run_creds_subprocess(
+    let out = run_creds_in(
         creds_bin,
         &[
             "--user",
@@ -957,6 +969,7 @@ fn systemd_creds_decrypt_with_timeout(
         ],
         ciphertext,
         timeout,
+        runtime,
     )?;
     Ok(SecretBytes::new(out))
 }
@@ -991,6 +1004,16 @@ fn run_creds_subprocess(
     input: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, CredsCallError> {
+    run_creds_in(creds_bin, args, input, timeout, None)
+}
+
+fn run_creds_in(
+    creds_bin: &Path,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+    runtime: Option<&Path>,
+) -> Result<Vec<u8>, CredsCallError> {
     let mut cmd = Command::new(creds_bin);
     cmd.env_clear()
         .env("PATH", "/usr/bin")
@@ -998,7 +1021,12 @@ fn run_creds_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+    // The isolated rule check has no environment. Only systemd-creds
+    // needs the owner's runtime directory, supplied in the start paths.
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| runtime.map(Into::into))
+    {
         cmd.env("XDG_RUNTIME_DIR", runtime);
     }
     let mut child = cmd

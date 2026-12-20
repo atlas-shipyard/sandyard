@@ -79,12 +79,18 @@ def merge_ranges(ranges):
     return [list(pair) for pair in zip(starts, ends)]
 ''',
     "wrap": '''\
-import textwrap
-
-
 def wrap(text, width):
-    text = " ".join(text.split())
-    return textwrap.wrap(text, width, break_long_words=False, break_on_hyphens=False)
+    words = [word for word in text.split(" ") if word]
+    lines, current = [], ""
+    for word in words:
+        if current and len(current) + 1 + len(word) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}" if current else word
+    if current:
+        lines.append(current)
+    return lines
 ''',
     "sizes": '''\
 UNITS = {"": 1, "B": 1}
@@ -225,7 +231,7 @@ def evaluate(text):
     actions = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": lambda a, b: int(a / b)}
     stack = []
     try:
-        for part in text.split():
+        for part in filter(None, text.split(" ")):
             if part in actions:
                 second, first = stack.pop(), stack.pop()
                 stack.append(actions[part](first, second))

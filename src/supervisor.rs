@@ -157,6 +157,100 @@ type After<'a> = &'a mut dyn FnMut(Step) -> SandyardResult<()>;
 /// Shows one message to the owner.
 type Tell<'a> = &'a mut dyn FnMut(&str);
 
+const RULE_LIMIT: u64 = 64 * 1024;
+
+pub(crate) fn rule_check_role() -> SandyardResult<i32> {
+    let mut request = Vec::new();
+    io::stdin()
+        .take(RULE_LIMIT + 1)
+        .read_to_end(&mut request)
+        .map_err(error)?;
+    if request.len() as u64 > RULE_LIMIT {
+        return Err(internal("Oversized rule request."));
+    }
+    let (paths, repository): (SandyardPaths, String) =
+        serde_json::from_slice(&request).map_err(|_| internal("Invalid rule request."))?;
+    let answer = crate::push::github::check_rule(&paths, &repository);
+    serde_json::to_writer(io::stdout(), &answer)
+        .map_err(|_| internal("Cannot send rule check result."))?;
+    Ok(0)
+}
+
+fn check_in_child(paths: &SandyardPaths, repository: &str) -> SandyardResult<()> {
+    let request = serde_json::to_vec(&(paths, repository))
+        .map_err(|_| internal("Invalid rule check paths."))?;
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("internal-rule-check");
+    rule_reply(cmd, request, Duration::from_secs(90))
+}
+
+fn rule_reply(mut cmd: Command, request: Vec<u8>, limit: Duration) -> SandyardResult<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let parent = std::process::id();
+    cmd.env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: only scalar syscall arguments after fork. Check for parent
+    // death between fork and prctl before executing any secret-reading code.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as _) < 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(failed("start the rule check"))?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let deadline = Instant::now() + limit;
+    let mut reply = Vec::new();
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(&request));
+        let reader = scope.spawn(|| output.take(RULE_LIMIT + 1).read_to_end(&mut reply));
+        let status = (|| loop {
+            check_start()?;
+            if let Some(status) = child
+                .try_wait()
+                .map_err(failed("wait for the rule check"))?
+            {
+                break Ok(status);
+            }
+            if Instant::now() >= deadline {
+                break Err(internal("The rule check timed out."));
+            }
+            thread::sleep(Duration::from_millis(20));
+        })();
+        if status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !status?.success() {
+            return Err(internal("The rule check did not finish."));
+        }
+        writer
+            .join()
+            .unwrap()
+            .map_err(failed("send the rule request"))?;
+        reader
+            .join()
+            .unwrap()
+            .map_err(failed("read the rule reply"))?;
+        Ok(())
+    })?;
+    if reply.len() as u64 > RULE_LIMIT {
+        return Err(internal("Oversized rule reply."));
+    }
+    serde_json::from_slice(&reply).map_err(|_| internal("Invalid rule reply."))?
+}
+
 fn internal(reason: impl Into<String>) -> Refusal {
     Refusal::new(RefusalKind::InternalError, reason)
 }
@@ -389,14 +483,18 @@ impl Supervisor<'_> {
     /// finished copy stays on `Err` and the next start uses it; only a new yard is removed as a
     /// whole.
     fn start(&mut self) -> SandyardResult<Yard> {
+        let rules = &self.spec.effective_rules.rules;
+        verify_membership(
+            &self.spec.run_id,
+            &rules.limits,
+            &crate::budget::limits(rules)?,
+        )?;
         // Bind `RUN.ctl` and publish `run_id` into `.lock` before re-reading the rules on disk, so
         // any `sandyard deny` that writes the rules file first and then notifies running yards
         // either lands in the rules file read here or reaches `RUN.ctl`.
         self.control = Some(ControlListener::bind(&self.spec.paths, &self.spec.run_id)?);
         self.name_run(self.spec.run_id.as_str())?;
         self.refresh_network_rules()?;
-        let rules = &self.spec.effective_rules.rules;
-        verify_membership(&rules.limits, Some(&crate::budget::limits(rules)?))?;
         // There is no log yet that could say why the disk refuses the start.
         self.done(Step::Lock)?;
         self.interrupted()?.map_or(Ok(()), Err)?;
@@ -602,7 +700,7 @@ impl Supervisor<'_> {
                 routes: &routes,
             })?;
         }
-        self.interruptible(|| routes.check_pushing(paths, crate::push::github::check_rule))?;
+        self.interruptible(|| routes.check_pushing(paths, check_in_child))?;
         self.interruptible(|| empty_tmp(&home))?;
         let protected = protected_paths_for_run(preset)?;
         let git = routes.pushing.as_deref();
@@ -1571,6 +1669,7 @@ fn wait_until_alone(parts: &[u32]) {
     let Some(group) = own.lines().find_map(|line| line.strip_prefix("0::/")) else {
         return;
     };
+    // Our own main subgroup holds every workload process. The unit itself is empty.
     let list = Path::new("/sys/fs/cgroup").join(group).join("cgroup.procs");
     let known: Vec<String> = (parts.iter().copied())
         .chain([std::process::id()])
@@ -2044,7 +2143,8 @@ fn stop(run_id: &RunId) -> SandyardResult<()> {
 
 /// The run that has this yard now. The name in the lock file is only a first guess: it can be an
 /// old one, half of one or anything else. It counts when the main process of exactly this
-/// service has this lock file open.
+/// service has this lock file open. If procfs denies inspection, require a
+/// nonzero MainPID and a held lock before addressing that service.
 pub(crate) fn running(yard_dir: &Path) -> SandyardResult<Option<RunId>> {
     let lock = open_checked_file(yard_dir, ".lock".as_ref(), true)?;
     let mut name = Vec::new();
@@ -2066,18 +2166,129 @@ pub(crate) fn running(yard_dir: &Path) -> SandyardResult<Option<RunId>> {
     }
     // 0 when there is no such service.
     let main = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
-    let files = fs::read_dir(Path::new("/proc").join(main).join("fd"));
-    let same = |file: io::Result<fs::DirEntry>| {
-        let found = file.and_then(|file| file.path().metadata());
-        found.is_ok_and(|m| (m.dev(), m.ino()) == (lock.dev(), lock.ino()))
+    let pid = main
+        .parse::<u32>()
+        .map_err(|_| internal("Invalid MainPID from systemd."))?;
+    if pid == 0 {
+        return Ok(None);
+    }
+    // A protected MainPID may hide either the directory or its links. In
+    // that case retain the service named in the locked file for control and stop.
+    let inspect = || -> io::Result<bool> {
+        for file in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            match file?.path().metadata() {
+                Ok(m) if (m.dev(), m.ino()) == (lock.dev(), lock.ino()) => return Ok(true),
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
     };
-    Ok(files.is_ok_and(|mut all| all.any(same)).then_some(run_id))
+    let held = match inspect() {
+        Ok(found) => found,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            match File::open(lock.fd_path())
+                .map_err(failed("open the yard lock"))?
+                .try_lock()
+            {
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(e)) => return Err(failed("check the yard lock")(e)),
+                Ok(()) => false,
+            }
+        }
+        Err(e) => return Err(failed("inspect the running supervisor")(e)),
+    };
+    Ok(held.then_some(run_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn rule_check_requires_a_whole_reply_and_a_clean_exit() {
+        let run = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            rule_reply(cmd, vec![], Duration::from_secs(2))
+        };
+        run(r#"printf '{"Ok":null}'"#).unwrap();
+        let refused = internal("rule refused").with_hint("try later");
+        let wire = serde_json::to_string(&SandyardResult::<()>::Err(refused.clone())).unwrap();
+        assert_eq!(run(&format!("printf '{wire}'")), Err(refused));
+        let (bell, mut stop) = io::pipe().unwrap();
+        stop.write_all(&[STOP]).unwrap();
+        let watch = StartWatch {
+            bell: bell.into(),
+            terminal: None,
+            deadline: Instant::now() + Duration::from_secs(30),
+            disk: None,
+        };
+        let stopped = during_start(Some(watch), || run("exec /usr/bin/sleep 30"));
+        assert_eq!(stopped.unwrap_err().message, "Startup interrupted.");
+        assert_eq!(
+            run("kill -KILL $$").unwrap_err().message,
+            "The rule check did not finish."
+        );
+        assert_eq!(
+            run("exec /usr/bin/sleep 30").unwrap_err().message,
+            "The rule check timed out."
+        );
+        for script in ["true", "echo nonsense", r#"printf '{"Ok":null}x'"#] {
+            assert_eq!(run(script).unwrap_err().message, "Invalid rule reply.");
+        }
+        assert_eq!(
+            run("exec /usr/bin/head -c 65537 /dev/zero")
+                .unwrap_err()
+                .message,
+            "Oversized rule reply."
+        );
+    }
+
+    #[test]
+    fn the_rule_check_ends_with_the_program_that_started_it() {
+        const FILE: &str = "SANDYARD_TEST_RULE_CHECK_PID";
+        if let Some(file) = std::env::var_os(FILE) {
+            // The program in the middle: this same test, started and killed by the part below.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(r#"echo $$ >"$0.new" && /usr/bin/mv "$0.new" "$0" && exec /usr/bin/sleep 60"#)
+                .arg(file);
+            let _ = rule_reply(cmd, vec![], Duration::from_secs(60));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let mut middle = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor::tests::the_rule_check_ends_with_the_program_that_started_it",
+            ])
+            .env(FILE, &file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let soon = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        soon("the rule check starts", &|| file.exists());
+        let pid = fs::read_to_string(&file).unwrap().trim().to_owned();
+        let lives = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        assert!(lives());
+        middle.kill().unwrap();
+        middle.wait().unwrap();
+        soon("the rule check ends with it", &|| !lives());
+    }
 
     #[test]
     fn stop_interrupts_git_while_it_waits_for_input() {

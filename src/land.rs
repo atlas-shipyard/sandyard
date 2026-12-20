@@ -32,15 +32,14 @@ use crate::yards::{self, YardLock};
 const MAX_NAMES: usize = 20;
 /// Ignored files, repositories, pipes and empty folders.
 const BY_HAND: &str = "Git cannot put this aside. Move it away by hand.";
-const OVERLOOKED: &str = "not as your last commit has it, and Git does not see that. Move it away by \
-    hand.";
+const OVERLOOKED: &str = "not as Git has it, and Git does not see that. Move it away by hand.";
 const STAGED: &str = "staged";
 const CONFLICT: &str = "in conflict. Solve this first.";
 // The hint has these parts, each only where it applies. Each command has a line of its own.
 const TOP: &str = "Go to the top folder of your project.";
 const DO_FIRST: &str = " Where it says `Move it away by hand`, do that first.";
-const RESTORE: &str = " For each file that Git does not see, bring back the one of your last \
-    commit after that:\n  `git restore --ignore-skip-worktree-bits FILE`\n  `git \
+const RESTORE: &str = " For each file that Git does not see, bring back the one that \
+    Git has after that:\n  `git restore --ignore-skip-worktree-bits FILE`\n  `git \
     sparse-checkout disable`\nThe second command is only for a sparse checkout, and brings \
     back all of them.";
 /// The first command is there because the second one destroys edits that Git was told to overlook.
@@ -448,19 +447,24 @@ impl Landing {
     /// is compared here before Git may write.
     fn nothing_in_the_way(&self, files: &[Changed]) -> SandyardResult<()> {
         let mut found = self.uncommitted(files)?;
+        // Only moving these away keeps them: the stash has nothing to save, or destroys them. So no
+        // other reason may take the place of this one.
+        let hidden = found.iter().filter(|(_, reason)| *reason == OVERLOOKED);
+        let hidden: BTreeSet<_> = hidden.map(|(name, _)| name.clone()).collect();
         self.places(files, &mut found);
         let old = || files.iter().filter(|f| is_there(&f.old_mode));
         let rest = old().filter(|f| !found.contains_key(&f.name)).collect();
         let overlooked = self.differ(rest)?;
         found.extend(overlooked.into_iter().map(|name| (name, OVERLOOKED.into())));
-        let names = old().filter(|f| found.contains_key(&f.name));
+        let names = old().filter(|f| found.contains_key(&f.name) && !hidden.contains(&f.name));
         for (name, filter) in self.filters(&self.meta.base_commit, names.map(|f| &*f.name))? {
             let filter = quoted(&filter);
             let reason = format!("written by the filter {filter}, which Sandyard does not run");
             found.insert(name, format!("changed here, or {reason}"));
         }
         let staged = self.staged()?;
-        found.extend(staged.clone());
+        let others = staged.iter().filter(|(name, _)| !hidden.contains(*name));
+        found.extend(others.map(|(name, reason)| (name.clone(), reason.clone())));
         if found.is_empty() {
             return Ok(());
         }
@@ -586,16 +590,27 @@ impl Landing {
     /// What Git calls changed or new, and lies at or below a file of the commits.
     /// After an interrupted landing also every other changed or new file, because that landing can
     /// have written files that the commits no longer have.
+    /// And every staged file with an edit that the owner's Git overlooks, because the stash destroys
+    /// that edit.
     fn uncommitted(&self, files: &[Changed]) -> SandyardResult<Found> {
-        let status = "status --porcelain=v1 -z --no-renames --untracked-files=all";
-        let status = self.owner().args(status.split(' ')).read()?;
+        let args = "status --porcelain=v1 -z --no-renames --untracked-files=all";
+        let args = || self.owner().args(args.split(' '));
+        let status = args().read()?;
+        let mut overlooked = edited(&status);
+        let owners;
+        if !overlooked.is_empty() {
+            owners = args().as_the_owner_compares().read()?;
+            let seen = edited(&owners);
+            overlooked.retain(|name| !seen.contains(name));
+        }
         let names: BTreeSet<&[u8]> = files.iter().map(|f| &*f.name).collect();
         // Two letters, a space and the name. A repository in the folder ends with a slash.
         let entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
         Ok(entries
             .map(|e| (e, e[3..].strip_suffix(b"/").unwrap_or(&e[3..])))
-            .filter(|(_, name)| {
+            .filter(|(entry, name)| {
                 self.meta.landing_started.is_some()
+                    || entry[0] != b' ' && overlooked.contains(name)
                     || names.contains(name)
                     || folders_of(name).any(|folder| names.contains(folder))
             })
@@ -603,6 +618,7 @@ impl Landing {
                 let reason = match &entry[..2] {
                     _ if entry.ends_with(b"/") => BY_HAND,
                     b"??" => "a new file",
+                    _ if overlooked.contains(name) => OVERLOOKED,
                     letters if letters.contains(&b'D') => "deleted here",
                     _ => "changed here",
                 };
@@ -762,6 +778,14 @@ fn look_into(root: &Path, name: &[u8], deleted: &BTreeSet<&[u8]>, found: &mut Fo
     if inside.is_empty() {
         found.entry(name.into()).or_insert(BY_HAND.into());
     }
+}
+
+/// The files in the answer of `status` that are not as staged: other content, other rights or another
+/// kind.
+fn edited(status: &[u8]) -> BTreeSet<&[u8]> {
+    let entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+    let entries = entries.filter(|e| matches!(e[1], b'M' | b'T'));
+    entries.map(|e| &e[3..]).collect()
 }
 
 /// `a/b/c` lies in `a` and `a/b`.

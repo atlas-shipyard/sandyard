@@ -100,6 +100,21 @@ fn sockets_and_control_groups_of_the_computer_are_missing() {
     }
 }
 
+#[test]
+fn proc_hides_the_host_control_group() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let command = ["/usr/bin/cat", "/proc/self/cgroup"];
+    let outside = text(limits().output(&command.map(Into::into)));
+    assert_ne!(outside, "0::/\n", "the test needs a parent control group");
+    let plan = yard.plan(&command);
+    let words = without(plan.bwrap_args(), &["--unshare-cgroup"]);
+    assert_eq!(text(start_words(Some(&plan), &words)), outside);
+    assert_eq!(text(start(&plan)), "0::/\n");
+}
+
 /// A shared memory segment of the computer. It is removed at the end, also when the test fails.
 /// The second field is the attachment the test keeps, or null when there is none.
 struct Segment(i32, *mut c_void);
