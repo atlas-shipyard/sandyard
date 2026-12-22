@@ -670,6 +670,58 @@ fn a_killed_starter_ends_the_yard_fail_closed_with_one_record() {
     ));
 }
 
+/// The whole yard ends at this step of the supervisor, which waits there for the end. So no luck
+/// is needed. The code of the command must be there, and without a code the end is a failure.
+fn the_yard_ends_at(step: &str) {
+    let Some(lab) = Lab::new() else { return };
+    let ended = |part: &str| {
+        // Without the planted end the command would run into the time limit.
+        lab.fail(&format!("end yard with {part} {step}"));
+        let mut run = lab.start(&lab.plan("sleep 600; exit 7"));
+        let end = run.finished();
+        run.vanishes(&[]);
+        assert_eq!(lab.run_files(), [""; 0]);
+        let events = run.events();
+        let last = events.last();
+        assert!(
+            matches!(last, Some(LogEvent::End { reason, exit_code, .. })
+                if (*reason, *exit_code) == (end.reason, end.exit_code)),
+            "{events:?}"
+        );
+        let problems = events.iter().filter_map(|e| match e {
+            LogEvent::Problem { message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        assert_eq!(end.nono_audit, NonoAuditStatus::Intact);
+        (end.reason, end.exit_code, problems.collect::<Vec<_>>())
+    };
+    // The shell goes on after its `sleep`, and ends by itself.
+    assert_eq!(
+        ended("sleep"),
+        (EndReason::CommandExited, Some(7), Vec::new())
+    );
+    // A starter that died at the same place has sent no code, and that stays a failure.
+    let died = "The starter in the yard ended before the command.".to_owned();
+    assert_eq!(
+        ended("internal-starter"),
+        (EndReason::SupervisorError, None, vec![died])
+    );
+}
+
+/// The wall has ended when the supervisor asks, and nobody has read the code yet. So it must read
+/// what the starter has sent before it judges the end.
+#[test]
+fn a_yard_that_has_ended_before_the_look_at_the_wall_keeps_the_code_of_its_command() {
+    the_yard_ends_at("AskWall");
+}
+
+/// The wall still runs when the supervisor asks, and has ended when it reads what the starter has
+/// sent.
+#[test]
+fn a_yard_that_ends_between_two_looks_keeps_the_code_of_its_command() {
+    the_yard_ends_at("WallAsked");
+}
+
 #[test]
 fn a_stopped_starter_at_spawn_ends_the_yard_fail_closed_and_keeps_work() {
     let Some(lab) = Lab::new() else { return };

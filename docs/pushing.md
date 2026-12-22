@@ -104,6 +104,14 @@ When `sandyard push off` has returned, no new branch, commit, or pull request of
 
 Both the Git route and the pull-request route check the stored setting (for the same yard, repository, and GitHub App) before connecting or writing a request to GitHub, again after connecting (for the Git route) and after minting a token, and directly before the pull-request `POST`. For a push whose body is still arriving, the Git route holds back the last piece of the body (and the closing chunk, when chunked) and asks again before sending it; if pushing is off, it closes the incomplete connection to GitHub, logs the push as refused, and returns a plain refusal. Any cached push token is forgotten and revoked at the yard's next Git request (a pull request does not do it, nor does the end of the run) if GitHub answers; otherwise it ends by itself within the hour.
 
+A push token is good for one hour, and the Git route replaces it after 50 minutes, at the yard's next Git request. A token that is replaced, or that GitHub has refused, is revoked after the last request that uses it has ended, or at once when the Git route finds pushing switched off. These tokens are not revoked, and stay good at GitHub until their hour is over:
+
+- every token that Sandyard still has when a run ends, whether by itself, by `sandyard stop` or suddenly: the push token, a replaced one that a request still uses, the token of a pull request that is being opened, and one whose revocation is under way;
+- a token that GitHub does not revoke when Sandyard asks for it. For push tokens, `sandyard log` then has a line with the time, the word `error` and how many there were, without any token. It has at most one such line a minute. Failures within that minute are counted in the line that the next Git request after it writes; if no such request comes, they are missing in the log, however long the run goes on;
+- a token whose answer from GitHub was lost on its way, so that Sandyard never had it.
+
+No such token was ever in the yard: only the route outside it had it, in its memory.
+
 Turning pushing back on with `sandyard push on` for the same repository and App works without a new start. A running yard started without pushing, or for another repository or App, needs a new start.
 
 See [Commands](commands.md#sandyard-push) for the full option list and [When Sandyard refuses](refusals.md) for refusal codes.

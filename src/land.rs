@@ -12,16 +12,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use crate::escape::escape_untrusted;
+use crate::escape::{escape_untrusted, shell_name};
 use crate::folders::{anchor, child, pinned};
 use crate::printed::here;
 use crate::report::review_matches;
-use crate::safe_git::{Input, SafeGit, failed};
+use crate::safe_git::{Input, READ_FILE_MODE, SafeGit, failed};
 use crate::types::{
     CopyMetadata, LandResult, ProjectIdentity, Refusal, RefusalKind, SandyardPaths, SandyardResult,
     YardId, YardLayout,
@@ -38,9 +38,10 @@ const CONFLICT: &str = "in conflict. Solve this first.";
 // The hint has these parts, each only where it applies. Each command has a line of its own.
 const TOP: &str = "Go to the top folder of your project.";
 const DO_FIRST: &str = " Where it says `Move it away by hand`, do that first.";
-const RESTORE: &str = " For each file that Git does not see, bring back the one that \
-    Git has after that:\n  `git restore --ignore-skip-worktree-bits FILE`\n  `git \
-    sparse-checkout disable`\nThe second command is only for a sparse checkout, and brings \
+const RESTORE: &str = " After moving each file that Git does not see, restore the staged \
+    copy and clear any flags that hide edits:\n  `git restore --ignore-skip-worktree-bits -- FILE`\n  \
+    `git update-index --no-skip-worktree -- FILE`\n  `git update-index --no-assume-unchanged -- FILE`\n  \
+    `git sparse-checkout disable`\nThe last command is only for a sparse checkout, and brings \
     back all of them.";
 /// The first command is there because the second one destroys edits that Git was told to overlook.
 const PUT_ASIDE: &str = " Put all changes aside and land. It is fine if the first command says \
@@ -65,7 +66,7 @@ pub fn run_land_command(
     yard: Option<&YardId>,
 ) -> SandyardResult<LandResult> {
     let prepare = || {
-        let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
+        let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
         let (layout, lock) = lock(paths, &project, yard)?;
         if let Some(there) = finish_locked(&layout, &lock)? {
             say(&already_landed(&there));
@@ -271,6 +272,13 @@ struct Changed {
     new_mode: String,
 }
 
+/// A file to compare with the folder, from the base commit or the index.
+struct Stored<'a> {
+    name: &'a [u8],
+    mode: &'a str,
+    number: &'a str,
+}
+
 /// Whether a mode stands for a file or for nothing.
 fn is_there(mode: &str) -> bool {
     mode != "000000"
@@ -278,6 +286,17 @@ fn is_there(mode: &str) -> bool {
 
 /// What is in the way, and what it is. A reason that ends with a full stop says what to do.
 type Found = BTreeMap<Vec<u8>, String>;
+
+struct Uncommitted {
+    found: Found,
+    staged: Found,
+    save: Vec<Vec<u8>>,
+}
+
+enum Compare {
+    Base,
+    Index { file_mode: bool },
+}
 
 struct Landing {
     meta: CopyMetadata,
@@ -446,23 +465,39 @@ impl Landing {
     /// of a folder, or a whole folder in the place of a file. So every place that the commits touch
     /// is compared here before Git may write.
     fn nothing_in_the_way(&self, files: &[Changed]) -> SandyardResult<()> {
-        let mut found = self.uncommitted(files)?;
+        let Uncommitted {
+            mut found,
+            staged,
+            save,
+        } = self.uncommitted(files)?;
         // Only moving these away keeps them: the stash has nothing to save, or destroys them. So no
         // other reason may take the place of this one.
         let hidden = found.iter().filter(|(_, reason)| *reason == OVERLOOKED);
         let hidden: BTreeSet<_> = hidden.map(|(name, _)| name.clone()).collect();
         self.places(files, &mut found);
         let old = || files.iter().filter(|f| is_there(&f.old_mode));
-        let rest = old().filter(|f| !found.contains_key(&f.name)).collect();
-        let overlooked = self.differ(rest)?;
+        let rest = old().filter(|f| !found.contains_key(&f.name) && !staged.contains_key(&f.name));
+        let rest = rest
+            .map(|f| Stored {
+                name: &f.name,
+                mode: &f.old_mode,
+                number: &f.old,
+            })
+            .collect();
+        let overlooked = self.differ(rest, Compare::Base)?;
         found.extend(overlooked.into_iter().map(|name| (name, OVERLOOKED.into())));
         let names = old().filter(|f| found.contains_key(&f.name) && !hidden.contains(&f.name));
-        for (name, filter) in self.filters(&self.meta.base_commit, names.map(|f| &*f.name))? {
+        let filters = self.filters(&self.meta.base_commit, names.map(|f| &*f.name))?;
+        let flagged = self.flagged_filters(&filters)?;
+        for (name, filter) in filters {
+            // A flag can hide a real edit even when a filter explains different bytes.
+            if flagged.contains(&name) && found[&name] == OVERLOOKED {
+                continue;
+            }
             let filter = quoted(&filter);
             let reason = format!("written by the filter {filter}, which Sandyard does not run");
             found.insert(name, format!("changed here, or {reason}"));
         }
-        let staged = self.staged()?;
         let others = staged.iter().filter(|(name, _)| !hidden.contains(*name));
         found.extend(others.map(|(name, reason)| (name.clone(), reason.clone())));
         if found.is_empty() {
@@ -495,11 +530,13 @@ impl Landing {
         // first, and the list can have left that out.
         let steps = any(&|r| r.ends_with('.'));
         let land = here("sandyard land");
+        let backup = before_stash(&save);
         let parts = [
             (true, TOP),
             (any(&|r| r.ends_with("by hand.")), DO_FIRST),
             (any(&|r| r == OVERLOOKED), RESTORE),
             (steps, &*format!(" Then run `{land}` again.")),
+            (!steps, &backup),
             (!steps, PUT_ASIDE),
             (!steps, &*format!("  `{land}`\n")),
             (!steps, last),
@@ -551,22 +588,106 @@ impl Landing {
 
     /// Everything that is staged, also in files that the commits do not touch: Git moves the list of
     /// staged files along with the branch.
-    fn staged(&self) -> SandyardResult<Found> {
+    fn staged(&self, entries: &[(&[u8], &[u8])], mut found: Found) -> SandyardResult<Uncommitted> {
+        // A space in the second column says that Git sees no worktree edit.
+        // Even the stricter status misses one with the same size and timestamps.
+        let clean: BTreeSet<_> = entries
+            .iter()
+            .filter_map(|(entry, name)| (entry[1] == b' ').then_some(*name))
+            .collect();
         let staged = "diff-index --cached --raw -z HEAD --".split(' ');
         let staged = self.owner().args(staged).read()?;
         let words: Vec<_> = staged.split(|b| *b == 0).collect();
-        let files = words.as_chunks::<2>().0.iter().map(|[head, name]| {
+        let mut files = Found::new();
+        let mut compare = vec![];
+        for [head, name] in words.as_chunks::<2>().0 {
             // `:OLD_MODE NEW_MODE OLD NEW LETTER`
-            let reason = match line(head) {
-                head if head.ends_with('U') => CONFLICT,
-                head if head.split(' ').take(2).any(|mode| mode.ends_with("160000")) => {
+            let head = std::str::from_utf8(head).map_err(broken)?;
+            let [old, mode, _, number, letter] = head.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(broken("a staged file without its five parts"));
+            };
+            let reason = match letter {
+                "U" => CONFLICT,
+                _ if old == ":160000" || mode == "160000" => {
                     "a staged repository. Run `git restore --staged NAME` for it first."
                 }
                 _ => STAGED,
             };
-            (name.to_vec(), reason.into())
-        });
-        Ok(files.collect())
+            files.insert(name.to_vec(), reason.into());
+            if reason == STAGED
+                && is_there(mode)
+                && (clean.contains(name) || found.get(*name).is_some_and(|r| r == OVERLOOKED))
+            {
+                compare.push(Stored { name, mode, number });
+            }
+        }
+        let mut save = vec![];
+        if !compare.is_empty() {
+            // The stricter status can also have reported just the executable bit.
+            // Only for staged files, let Git ignore it when the owner does.
+            let mode = self.owner().args(READ_FILE_MODE).run()?;
+            let file_mode = match (mode.status_code, mode.stdout.as_slice()) {
+                (0, b"false\n") => false,
+                (0, b"true\n") | (1, b"") => true,
+                _ => return Err(failed("config", &mode)),
+            };
+            if !file_mode {
+                for file in &compare {
+                    if found.get(file.name).is_some_and(|r| r == OVERLOOKED) {
+                        found.remove(file.name);
+                    }
+                }
+            }
+            let different = self.differ(compare, Compare::Index { file_mode })?;
+            let mut filters = BTreeMap::new();
+            if !different.is_empty() {
+                let names = || different.iter().map(Vec::as_slice);
+                filters = self.filters(&self.meta.base_commit, names())?;
+                let attrs = || self.owner().args(["check-attr"]);
+                filters.extend(filters_of(attrs(), names())?);
+                filters.extend(filters_of(attrs().args(["--cached"]), names())?);
+            }
+            let flagged = self.flagged_filters(&filters)?;
+            for name in different {
+                if filters.contains_key(&name)
+                    && !flagged.contains(&name)
+                    && clean.contains(name.as_slice())
+                {
+                    // The filter could explain the difference, but so could an edit
+                    // within the same second. Save the bytes before trusting the stash.
+                    save.push(name);
+                } else {
+                    found.insert(name, OVERLOOKED.into());
+                }
+            }
+        }
+        Ok(Uncommitted {
+            found,
+            staged: files,
+            save,
+        })
+    }
+
+    /// With ls-files -v, S means skip-worktree and lowercase means assume-unchanged.
+    fn flagged_filters(
+        &self,
+        filters: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> SandyardResult<BTreeSet<Vec<u8>>> {
+        if filters.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let list = self.owner().args(["ls-files", "-v", "-z"]).read()?;
+        let entries = list.split(|b| *b == 0);
+        Ok(entries
+            .filter_map(|entry| match entry {
+                [tag, b' ', name @ ..]
+                    if (*tag == b'S' || tag.is_ascii_lowercase()) && filters.contains_key(name) =>
+                {
+                    Some(name.to_vec())
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     /// The place of a new file must be empty, or a folder with nothing but files that the commits
@@ -592,7 +713,7 @@ impl Landing {
     /// have written files that the commits no longer have.
     /// And every staged file with an edit that the owner's Git overlooks, because the stash destroys
     /// that edit.
-    fn uncommitted(&self, files: &[Changed]) -> SandyardResult<Found> {
+    fn uncommitted(&self, files: &[Changed]) -> SandyardResult<Uncommitted> {
         let args = "status --porcelain=v1 -z --no-renames --untracked-files=all";
         let args = || self.owner().args(args.split(' '));
         let status = args().read()?;
@@ -605,9 +726,14 @@ impl Landing {
         }
         let names: BTreeSet<&[u8]> = files.iter().map(|f| &*f.name).collect();
         // Two letters, a space and the name. A repository in the folder ends with a slash.
-        let entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
-        Ok(entries
+        let entries: Vec<_> = status
+            .split(|b| *b == 0)
+            .filter(|e| e.len() > 3)
             .map(|e| (e, e[3..].strip_suffix(b"/").unwrap_or(&e[3..])))
+            .collect();
+        let found = entries
+            .iter()
+            .copied()
             .filter(|(entry, name)| {
                 self.meta.landing_started.is_some()
                     || entry[0] != b' ' && overlooked.contains(name)
@@ -624,15 +750,17 @@ impl Landing {
                 };
                 (name.to_vec(), reason.into())
             })
-            .collect())
+            .collect();
+        self.staged(&entries, found)
     }
 
-    /// Compares the folder with the base, byte by byte. A file is the same if it holds the stored
+    /// Compares the folder with Git, byte by byte. A file is the same if it holds the stored
     /// content, or what Git would write for it, such as other line ends.
-    fn differ(&self, files: Vec<&Changed>) -> SandyardResult<Vec<Vec<u8>>> {
+    fn differ(&self, files: Vec<Stored<'_>>, compare: Compare) -> SandyardResult<Vec<Vec<u8>>> {
         let root = anchor(&self.meta.place.worktree)?;
+        let file_mode = !matches!(compare, Compare::Index { file_mode: false });
         let (mut found, mut converted) = (vec![], vec![]);
-        let numbers: String = files.iter().map(|f| f.old.clone() + "\n").collect();
+        let numbers: String = files.iter().flat_map(|f| [f.number, "\n"]).collect();
         self.receiving()
             .args(["cat-file", "--batch=%(objectsize)"])
             .input(Input::Bytes(numbers.into()))
@@ -643,9 +771,9 @@ impl Landing {
                     let mut size = String::new();
                     pipe.read_line(&mut size).map_err(broken)?;
                     let mut stored = (&mut pipe).take(size.trim_end().parse().map_err(broken)?);
-                    let here = open(&root, &file.name, &file.old_mode);
+                    let here = open(&root, file.name, file.mode, file_mode);
                     match here.map(|here| same(here, &mut stored)) {
-                        Err(_) => found.push(file.name.clone()),
+                        Err(_) => found.push(file.name.to_vec()),
                         Ok(false) => converted.push(file),
                         Ok(true) => (),
                     }
@@ -656,21 +784,41 @@ impl Landing {
             })?;
         // What Git would write for a file: number, line break, content, line break.
         for file in converted {
-            let number = file.old.as_bytes();
+            let number = file.number.as_bytes();
             let written = self
                 .owner()
                 .args(["cat-file", "-z", "--filters", "--batch=%(objectname)"])
-                .input(Input::Bytes([number, b" ", &file.name, b"\0"].concat()))
+                .input(Input::Bytes([number, b" ", file.name, b"\0"].concat()))
                 .read()?;
             let written = written.strip_prefix(&*[number, b"\n"].concat());
             let written = written.and_then(|content| content.strip_suffix(b"\n"));
-            let here = open(&root, &file.name, &file.old_mode).ok();
-            if !here
+            let here = open(&root, file.name, file.mode, file_mode).ok();
+            if here
                 .zip(written)
                 .is_some_and(|(here, written)| same(here, written))
             {
-                found.push(file.name.clone());
+                continue;
             }
+            // With eol=lf or autocrlf=input Git can accept CRLF on add but
+            // never write it on checkout. Only let Git explain extra CRs, as
+            // normalization can also discard edits inside an expanded $Id$.
+            if matches!(compare, Compare::Index { .. })
+                && let Ok(Input::File(mut here)) = open(&root, file.name, file.mode, file_mode)
+                && written.is_some_and(|bytes| only_crlf(&here, bytes))
+            {
+                here.rewind().map_err(broken)?;
+                let path = OsString::from_vec([b"--path=", file.name].concat());
+                let hash = self
+                    .owner()
+                    .args(["hash-object", "--stdin"])
+                    .args([path])
+                    .input(Input::File(here))
+                    .read()?;
+                if hash.trim_ascii() == number {
+                    continue;
+                }
+            }
+            found.push(file.name.to_vec());
         }
         Ok(found)
     }
@@ -681,22 +829,10 @@ impl Landing {
         commit: &str,
         names: impl Iterator<Item = &'n [u8]>,
     ) -> SandyardResult<BTreeMap<Vec<u8>, Vec<u8>>> {
-        let names = names.flat_map(|name| [name, b"\0"].concat()).collect();
-        let output = self
+        let git = self
             .receiving()
-            .args([&format!("--attr-source={commit}"), "check-attr", "-z"])
-            .args(["--stdin", "filter"])
-            .input(Input::Bytes(names))
-            .read()?;
-        // Name, `filter`, value.
-        let words: Vec<_> = output.split(|b| *b == 0).collect();
-        Ok(words
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|w| !matches!(w[2], b"unspecified" | b"unset" | b"set"))
-            .map(|w| (w[0].to_vec(), w[2].to_vec()))
-            .collect())
+            .args([&format!("--attr-source={commit}"), "check-attr"]);
+        filters_of(git, names)
     }
 
     /// Git does the landing. **After it only `rev-parse` may run in the owner's folder:** a project
@@ -788,6 +924,45 @@ fn edited(status: &[u8]) -> BTreeSet<&[u8]> {
     entries.map(|e| &e[3..]).collect()
 }
 
+fn filters_of<'n>(
+    git: SafeGit<'_>,
+    names: impl Iterator<Item = &'n [u8]>,
+) -> SandyardResult<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let names = names.flat_map(|name| [name, b"\0"].concat()).collect();
+    let output = git
+        .args(["-z", "--stdin", "filter"])
+        .input(Input::Bytes(names))
+        .read()?;
+    // Name, `filter`, value.
+    let words: Vec<_> = output.split(|b| *b == 0).collect();
+    Ok(words
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|w| !matches!(w[2], b"unspecified" | b"unset" | b"set"))
+        .map(|w| (w[0].to_vec(), w[2].to_vec()))
+        .collect())
+}
+
+fn before_stash(files: &[Vec<u8>]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        " These files may hold an edit that the stash will lose, or just the output of a filter. \
+         Save them first. Stop if the folder already exists or any copy fails. After applying \
+         the stash, compare the saved files with your project and put back any missing edits.\n  \
+         `mkdir -m 700 ../saved-before-land`\n",
+    );
+    for name in files {
+        text += &format!(
+            "  `cp -pP --parents -- {} ../saved-before-land`\n",
+            shell_name(name)
+        );
+    }
+    text
+}
+
 /// `a/b/c` lies in `a` and `a/b`.
 fn folders_of(name: &[u8]) -> impl Iterator<Item = &[u8]> {
     let ends = name.iter().enumerate().filter(|(_, b)| **b == b'/');
@@ -796,7 +971,7 @@ fn folders_of(name: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Opens a file of the owner, without a link on the way to it. For a link this is its target.
 /// Another kind of file, or one with other rights, is an error.
-fn open(root: &File, name: &[u8], mode: &str) -> io::Result<Box<dyn Read>> {
+fn open(root: &File, name: &[u8], mode: &str, file_mode: bool) -> io::Result<Input> {
     let name = Path::new(OsStr::from_bytes(name));
     let folder = Path::new(".").join(name.parent().unwrap_or(Path::new("")));
     let folder = child(root, &folder)?;
@@ -808,18 +983,39 @@ fn open(root: &File, name: &[u8], mode: &str) -> io::Result<Box<dyn Read>> {
         _ if info.permissions().mode() & 0o100 != 0 => "100755",
         _ => "100644",
     };
-    if kind != mode {
+    if kind != mode && (file_mode || !kind.starts_with("100") || !mode.starts_with("100")) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     if info.is_symlink() {
         let target = fs::read_link(&path)?.into_os_string();
-        return Ok(Box::new(io::Cursor::new(target.into_vec())));
+        return Ok(Input::Bytes(target.into_vec()));
     }
-    Ok(Box::new(File::open(&path)?))
+    Ok(Input::File(File::open(&path)?))
+}
+
+/// The only differences allowed here are CRLF in place of LF.
+fn only_crlf(here: &File, written: &[u8]) -> bool {
+    let mut bytes = BufReader::new(here).bytes();
+    for &expected in written {
+        let Some(Ok(byte)) = bytes.next() else {
+            return false;
+        };
+        if byte != expected
+            && !(expected == b'\n' && byte == b'\r' && matches!(bytes.next(), Some(Ok(b'\n'))))
+        {
+            return false;
+        }
+    }
+    bytes.next().is_none()
 }
 
 /// An error on either side never counts as the same.
-fn same(a: impl Read, b: impl Read) -> bool {
+fn same(a: Input, b: impl Read) -> bool {
+    let a: Box<dyn Read> = match a {
+        Input::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
+        Input::File(file) => Box::new(file),
+        Input::Nothing => return false,
+    };
     let a = BufReader::new(a).bytes().map(|b| b.map_err(|_| "a"));
     let b = BufReader::new(b).bytes().map(|b| b.map_err(|_| "b"));
     a.eq(b)

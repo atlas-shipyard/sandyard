@@ -1,13 +1,14 @@
 //! Observe disk use from outside a running service. Heavy cases need a disposable runner.
 mod helpers;
 use helpers::failpoints::*;
-use sandyard::{reserve::*, types::*};
+use sandyard::{reserve::*, terminal, types::*};
 use std::{
     fs,
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -104,35 +105,231 @@ fn available(path: &Path) -> u64 {
 /// How far below the reserve a yard may get. The monitor looks four times a second, so this
 /// depends on the speed of the disk. A quarter of the default reserve must stay in any case.
 const OVERRUN: u64 = DEFAULT_DISK_RESERVE_BYTES / 4 * 3;
-/// A quarter of a second until the next look, and the rest for the end of the yard. The speed of
-/// the disk does not excuse a monitor that is late.
+/// From the crossing to the order that ends the writer, and to its last write: a quarter of a second
+/// until the next look, and the rest for the end. The speed of the disk does not excuse a monitor
+/// that is late.
 const STOPPED: Duration = Duration::from_secs(3);
+/// From the stop to the end of the launcher. An unfinished copy is removed, and the record of
+/// the end is synced, which can wait until the disk has taken what the yard wrote. The disk gets
+/// [`disk_time`] for that, and the rest may take this long.
+const CLEARED: Duration = Duration::from_secs(30);
+/// As much of that as may pass while nobody waits for the disk. A slow disk does not excuse a
+/// Sandyard that hangs.
+const IDLE: Duration = Duration::from_secs(3);
+/// For a start, and then the disk gets [`disk_time`] for what the yard writes until the crossing.
+const STARTED: Duration = Duration::from_secs(60);
+/// Less than this is a note of Sandyard itself, and not the work of a writer.
+const PIECE: u64 = 1 << 20;
 
-/// Returns the most that was written at one time.
-fn measure(run: &mut Run, path: &Path, reserve: u64, which: &str) -> u64 {
-    let began = Instant::now();
-    let initial = available(path);
-    let mut low = initial;
-    assert!(low > reserve);
-    let mut crossed = None;
-    while run.launcher.try_wait().unwrap().is_none() {
-        low = low.min(available(path));
-        if low < reserve {
-            crossed.get_or_insert_with(Instant::now);
+/// What a very busy disk needs for so many bytes, at 5 MiB in a second.
+fn disk_time(bytes: u64) -> Duration {
+    Duration::from_secs(bytes / (5 << 20))
+}
+
+/// Watches the free space of a disk from outside.
+struct Meter<'a> {
+    path: &'a Path,
+    reserve: u64,
+    initial: u64,
+    low: u64,
+    crossed: Option<Instant>,
+    /// When the last whole [`PIECE`] below the reserve was seen, and how much was free then.
+    last: Option<(Instant, u64)>,
+    /// Who ran in the yard at the crossing, until all of them have the order to end.
+    writers: Vec<i32>,
+    /// When one of them was last seen without that order.
+    free: Option<Instant>,
+    looked: Instant,
+    /// How long somebody waited for the disk since [`Self::stopped`].
+    waited: Duration,
+}
+
+impl<'a> Meter<'a> {
+    fn new(path: &'a Path, reserve: u64) -> Self {
+        let initial = available(path);
+        assert!(initial > reserve);
+        Self {
+            path,
+            reserve,
+            initial,
+            low: initial,
+            crossed: None,
+            last: None,
+            writers: Vec::new(),
+            free: None,
+            looked: Instant::now(),
+            waited: Duration::ZERO,
         }
-        assert!(began.elapsed() < Duration::from_secs(60), "{}", run.err());
+    }
+
+    fn look(&mut self, run: &Run) {
+        let stopped = self.stopped();
+        let before = std::mem::replace(&mut self.looked, Instant::now());
+        let (free, now) = (available(self.path), Instant::now());
+        self.low = self.low.min(free);
+        if free < self.reserve {
+            if self.crossed.is_none() {
+                self.crossed = Some(now);
+                self.writers = writers(run);
+            }
+            if self.last.is_none_or(|(_, last)| free + PIECE <= last) {
+                self.last = Some((now, free));
+            }
+        }
+        if !self.writers.is_empty() {
+            let now = Instant::now();
+            match self.writers.iter().all(|pid| must_end(*pid)) {
+                true => self.writers.clear(),
+                false => self.free = Some(now),
+            }
+        }
+        let writing = self.writing();
+        assert!(writing < STOPPED, "still writing after {writing:?}");
+        if self.stopped() != stopped {
+            self.waited = Duration::ZERO;
+        } else if stopped.is_some() && waits_for_disk(run) {
+            self.waited += self.looked - before;
+        }
+    }
+
+    /// How long the end took so far while nobody waited for the disk.
+    fn idle(&self) -> Duration {
+        let clearing = self.stopped().map(|stopped| self.looked - stopped);
+        clearing.unwrap_or_default().saturating_sub(self.waited)
+    }
+
+    fn written(&self) -> u64 {
+        self.initial - self.low
+    }
+
+    fn below(&self) -> u64 {
+        self.reserve.saturating_sub(self.low)
+    }
+
+    /// The last write, or the last look at a writer without an order if that came later. A writer
+    /// that waits for the disk writes nothing for a while, and a late order must not hide in that.
+    fn stopped(&self) -> Option<Instant> {
+        self.last.map(|(last, _)| last).max(self.free)
+    }
+
+    /// How long the yard could go on below the reserve.
+    fn writing(&self) -> Duration {
+        let both = self.crossed.zip(self.stopped());
+        both.map_or(Duration::ZERO, |(crossed, stopped)| stopped - crossed)
+    }
+}
+
+/// Everybody in the service but the parts of Sandyard outside the yard.
+fn writers(run: &Run) -> Vec<i32> {
+    let ours = |line: &str| {
+        let role = line.split(' ').nth(1);
+        role.is_some_and(|word| word.starts_with("internal-"))
+    };
+    let all = run.processes().into_iter();
+    all.filter(|(_, line)| !ours(line))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Whether the launcher or anybody in the service is in a sleep that only the kernel can end. When a
+/// yard ends, that is a wait for the disk.
+fn waits_for_disk(run: &Run) -> bool {
+    let service = run.processes().into_iter().map(|(pid, _)| pid);
+    service
+        .chain([run.launcher.id() as i32])
+        .any(uninterruptible)
+}
+
+fn uninterruptible(pid: i32) -> bool {
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads.flatten().any(|thread| {
+        let stat = fs::read_to_string(thread.path().join("stat")).unwrap_or_default();
+        // The name before it can have brackets and spaces too.
+        let state = stat.rsplit_once(") ").map(|(_, rest)| rest);
+        state.is_some_and(|state| state.starts_with('D'))
+    })
+}
+
+/// Whether this process has ended or has the order to: a SIGKILL that waits. Behind a slow disk it
+/// can still take a while to go, but it cannot start another write.
+fn must_end(pid: i32) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return true;
+    };
+    let value = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.map(str::trim)
+    };
+    let waits = ["SigPnd:", "ShdPnd:"].iter().any(|name| {
+        let signals = value(name).and_then(|bits| u64::from_str_radix(bits, 16).ok());
+        signals.is_some_and(|bits| bits & (1 << (libc::SIGKILL - 1)) != 0)
+    });
+    // On its way out a process has no memory any more, and is then a zombie for a moment.
+    waits || value("VmSize:").is_none()
+}
+
+#[test]
+fn a_process_must_end_only_after_the_order() {
+    let mut child = Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let pid = child.id() as i32;
+    let before = must_end(pid);
+    child.kill().unwrap();
+    // Not collected yet, so the number is still this child's.
+    until("the order is seen", Duration::from_secs(5), || {
+        must_end(pid)
+    });
+    child.wait().unwrap();
+    assert!(!before, "a process without an order");
+    assert!(must_end(pid));
+}
+
+/// Returns the most that was written at one time. `whole` is what the yard would write if nobody
+/// stopped it.
+fn measure(run: &mut Run, path: &Path, reserve: u64, which: &str, whole: u64) -> u64 {
+    let began = Instant::now();
+    let mut meter = Meter::new(path, reserve);
+    while run.launcher.try_wait().unwrap().is_none() {
+        meter.look(run);
+        let (what, since, limit) = match meter.stopped() {
+            None => {
+                let limit = STARTED + disk_time(meter.initial - reserve);
+                ("no crossing", began, limit)
+            }
+            Some(stopped) => {
+                let limit = CLEARED + disk_time(meter.written());
+                ("no end after the stop", stopped, limit)
+            }
+        };
+        let took = since.elapsed();
+        assert!(took < limit, "{which}: {what} in {took:?}\n{}", run.err());
+        let idle = meter.idle();
+        assert!(
+            idle < IDLE,
+            "{which}: no end after the stop, and {idle:?} of it without a wait for the disk\n{}",
+            run.err()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     // A copy can end so soon after the crossing that no look of this observer fell in between. The
     // reason of the end shows the crossing in any case, and the callers ask for it.
-    let elapsed = crossed.map_or(Duration::ZERO, |crossed: Instant| crossed.elapsed());
+    let since = |start: Option<Instant>| start.map_or(Duration::ZERO, |start| start.elapsed());
+    let elapsed = since(meter.crossed);
+    let clearing = since(meter.stopped());
     let after = available(path);
-    let (written, below) = (initial - low, reserve.saturating_sub(low));
+    let (written, below, writing) = (meter.written(), meter.below(), meter.writing());
+    let idle = meter.idle();
     println!(
-        "{which}: reserve {reserve} bytes, {written} bytes written, at most {below} bytes below the reserve, {after} bytes left at launcher exit, {elapsed:?} after the crossing"
+        "{which}: reserve {reserve} bytes, {written} bytes written, at most {below} bytes below the reserve, {after} bytes left at launcher exit, {elapsed:?} after the crossing: {writing:?} of writing and {clearing:?} of clearing up, {idle:?} of it without a wait for the disk"
     );
     assert!(below < OVERRUN, "{which}: {below} bytes below the reserve");
-    assert!(elapsed < STOPPED, "{which}: {elapsed:?}");
+    // Who has written everything stops without an order. Then nothing shows when the order came, and
+    // a monitor that is late could hide in the time of the clearing up.
+    assert!(
+        written < whole || elapsed < STOPPED,
+        "{which}: nothing was cut short, {elapsed:?}"
+    );
     written
 }
 
@@ -175,8 +372,10 @@ fn fast_project_writer() {
     assert_eq!(refused.refused().kind, RefusalKind::DiskReserveLow);
     assert!(lab.yards().is_empty());
     plan = lab.plan(script);
+    // The yard must not end because of its time while a busy disk still takes the pieces.
+    plan.seconds = 600;
     let mut writer = lab.start(&plan);
-    measure(&mut writer, path, reserve, "project");
+    measure(&mut writer, path, reserve, "project", u64::MAX);
     assert_eq!(writer.finished().reason, EndReason::DiskReserveLow);
     assert!(writer.processes().is_empty());
     let yard = lab.paths().yards_dir.join(&lab.yards()[0]);
@@ -192,6 +391,199 @@ fn fast_project_writer() {
     refused.vanishes(&[]);
 }
 
+/// Nothing can be written to this disk until it is thawed.
+struct Frozen<'a>(Option<&'a Path>, String);
+impl<'a> Frozen<'a> {
+    /// The timer thaws the disk after `limit`, also when nobody is left of a test that was killed.
+    /// Whoever writes to a frozen disk cannot be killed, and would stay until the next boot.
+    fn new(path: &'a Path, limit: Duration) -> Self {
+        let number = fs::metadata(path).unwrap().dev();
+        let unit = format!("sandyard-test-thaw-{}-{number}", std::process::id());
+        let mut timer = Command::new("sudo");
+        timer
+            .args(["-n", "systemd-run", "--quiet", "--collect"])
+            .arg("--timer-property=AccuracySec=100ms")
+            .arg(format!("--on-active={}", limit.as_secs()))
+            .arg(format!("--unit={unit}"))
+            .args(["/usr/sbin/fsfreeze", "--unfreeze"])
+            .arg(path);
+        assert!(timer.status().unwrap().success());
+        let frozen = Self(Some(path), unit);
+        assert!(Self::order("--freeze", path));
+        frozen
+    }
+
+    fn order(what: &str, path: &Path) -> bool {
+        let mut order = Command::new("sudo");
+        order.args(["-n", "fsfreeze", what]).arg(path);
+        order.status().is_ok_and(|status| status.success())
+    }
+
+    fn thaw(&mut self) {
+        if let Some(path) = self.0.take() {
+            assert!(Self::order("--unfreeze", path));
+            self.forget_timer();
+        }
+    }
+
+    /// Only after the thaw. If this fails, the timer finds a disk that is not frozen.
+    fn forget_timer(&self) {
+        let mut stop = Command::new("sudo");
+        stop.args(["-n", "systemctl", "stop"]);
+        let _ = stop.arg(format!("{}.timer", self.1)).status();
+    }
+}
+impl Drop for Frozen<'_> {
+    // Otherwise nobody could unmount it, also when the test has failed.
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            if !Self::order("--unfreeze", path) {
+                eprintln!("Could not thaw the test image");
+            }
+            self.forget_timer();
+        }
+    }
+}
+
+#[test]
+fn a_frozen_disk_thaws_without_its_test() {
+    if !may_flood() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("disk");
+    fs::create_dir(&path).unwrap();
+    let mount = Mounted::sized(path, &dir.path().join("disk.img"), 64 << 20);
+    let limit = Duration::from_secs(5);
+    let began = Instant::now();
+    // As if the test had been killed: nobody but the timer thaws it.
+    let frozen = std::mem::ManuallyDrop::new(Frozen::new(&mount.0, limit));
+    let mut writer = Command::new("touch")
+        .arg(mount.0.join("file"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    // The control: it waits, and this is what the tests count as a wait for the disk.
+    let waits = writer.try_wait().unwrap().is_none() && uninterruptible(writer.id() as i32);
+    let ended = loop {
+        if writer.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if began.elapsed() > limit * 4 {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !ended {
+        drop(std::mem::ManuallyDrop::into_inner(frozen));
+        writer.wait().unwrap();
+    }
+    assert!(waits, "nothing was frozen");
+    assert!(ended, "the disk is still frozen");
+    drop(mount);
+    dir.close().unwrap();
+}
+
+/// Asks for a way into a yard, without waiting for the answer.
+fn ask(way: impl FnOnce() -> SandyardResult<()> + Send + 'static) -> mpsc::Receiver<Refusal> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Err(refusal) = way() {
+            let _ = tx.send(refusal);
+        }
+    });
+    rx
+}
+
+/// The supervisor has notes to write when a yard ends. A disk that does not take them must not
+/// delay the stop of what fills the disk. So here the folder of the run stands still. And while the
+/// notes wait, nobody may get into the yard that has ended: it would take the end from the launcher.
+#[test]
+fn notes_that_wait_for_a_disk_do_not_delay_the_stop() {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let runtime = lab.base.join("runtime");
+    let links = ["bus", "systemd"].map(|name| (name, fs::read_link(runtime.join(name)).unwrap()));
+    let notes = Mounted::sized(runtime.clone(), &lab.base.join("notes.img"), 64 << 20);
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, target) in links {
+        symlink(target, runtime.join(name)).unwrap();
+    }
+    let mount = Mounted::new(&lab);
+    let path = &mount.0;
+    // It waits for the freeze, and the pause bounds what a fast disk takes from a late stop.
+    let mut plan = lab.plan(
+        "echo started; until [ -e go ]; do sleep 0.05; done
+         while dd if=/dev/zero of=output bs=1M count=8 oflag=append conv=notrunc,fsync status=none
+         do sleep 0.02; done",
+    );
+    plan.seconds = 600;
+    let reserve = available(path) - (128 << 20);
+    plan.reserve = Some(reserve);
+    let mut run = lab.start(&plan);
+    run.says("started");
+    // The guide of the yard is written at the start, and then only after a change.
+    std::thread::sleep(Duration::from_secs(1));
+    // Longer than this test looks at the frozen disk.
+    let mut frozen = Frozen::new(&notes.0, Duration::from_secs(120));
+    let yard = lab.paths().yards_dir.join(&lab.yards()[0]);
+    let copy = names(&yard)
+        .into_iter()
+        .find(|s| s.starts_with("copy-") && yard.join(s).is_dir())
+        .unwrap();
+    let mut meter = Meter::new(path, reserve);
+    fs::write(yard.join(copy).join("go"), "").unwrap();
+    let began = Instant::now();
+    let limit = STARTED + disk_time(meter.initial - reserve);
+    let socket = lab.paths().run_socket_path(&RunId::new(&run.name).unwrap());
+    let mut asked = Vec::new();
+    // Long enough that a stop which waits for the notes is late.
+    while meter
+        .crossed
+        .is_none_or(|at| at.elapsed() < STOPPED + Duration::from_secs(2))
+    {
+        meter.look(&run);
+        assert!(began.elapsed() < limit, "no crossing\n{}", run.err());
+        let since = meter.crossed.map(|at| at.elapsed());
+        if asked.is_empty() && since > Some(Duration::from_secs(2)) {
+            let (to_attach, to_exec) = (socket.clone(), socket.clone());
+            let attach = ask(move || terminal::open_attach_session(&to_attach, false).map(drop));
+            let exec = ask(move || {
+                let command = ["true".to_owned()];
+                let channel = terminal::open_exec_session(&to_exec, &command, false, false)?;
+                terminal::run_exec_collect(channel, b"").map(drop)
+            });
+            asked = vec![("attach", attach), ("exec", exec)];
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The control: the notes do wait, or this would show nothing.
+    let waits = run.launcher.try_wait().unwrap().is_none();
+    let answers: Vec<_> = asked
+        .iter()
+        .map(|(way, answer)| (*way, answer.try_recv().ok()))
+        .collect();
+    frozen.thaw();
+    let (below, writing) = (meter.below(), meter.writing());
+    println!("notes: at most {below} bytes below the reserve, {writing:?} of writing");
+    assert!(waits, "the run ended without its notes\n{}", run.err());
+    assert!(below < OVERRUN, "{below} bytes below the reserve");
+    assert_eq!(answers.len(), 2);
+    for (way, answer) in answers {
+        let refusal = answer.unwrap_or_else(|| panic!("{way}: not refused"));
+        assert_eq!(refusal.kind, RefusalKind::YardStopped, "{way}: {refusal}");
+    }
+    assert_eq!(run.finished().reason, EndReason::DiskReserveLow);
+    assert!(run.processes().is_empty());
+    assert!(lab.run_files().is_empty());
+    drop(mount);
+    drop(frozen);
+    drop(notes);
+    run.vanishes(&[]);
+}
+
 /// A normal program does not wait for the disk. Then the yard may end because of its memory first, and
 /// enough space must stay free in both cases.
 #[test]
@@ -204,7 +596,9 @@ fn fast_writer_never_fills_the_disk() {
     let mut plan = lab.plan("dd if=/dev/zero of=output bs=1M count=6144 status=none");
     plan.reserve = Some(DEFAULT_DISK_RESERVE_BYTES);
     let mut writer = lab.start(&plan);
-    measure(&mut writer, &mount.0, DEFAULT_DISK_RESERVE_BYTES, "fast");
+    // The disk has no room for all of it.
+    let reserve = DEFAULT_DISK_RESERVE_BYTES;
+    measure(&mut writer, &mount.0, reserve, "fast", u64::MAX);
     let reason = writer.finished().reason;
     assert!(
         matches!(
@@ -252,7 +646,7 @@ fn an_update_that_does_not_fit_leaves_the_old_copy() {
     plan.yard = Some(lab.yards()[0].clone());
     plan.reserve = Some(reserve);
     let mut run = lab.start(&plan);
-    let written = measure(&mut run, path, reserve, "update");
+    let written = measure(&mut run, path, reserve, "update", SIZE);
     assert!(written >= ROOM, "{written}");
     let refusal = run.refused();
     assert_eq!(refusal.kind, RefusalKind::DiskReserveLow, "{refusal}");
@@ -331,7 +725,7 @@ fn first_clone_is_removed_on_low_disk() {
     let reserve = initial - (512 << 20);
     plan.reserve = Some(reserve);
     let mut clone = lab.start(&plan);
-    let written = measure(&mut clone, path, reserve, "first clone");
+    let written = measure(&mut clone, path, reserve, "first clone", FILE * FILES);
     // The observer looks every 5 ms, so it can miss the last few megabytes.
     assert!(
         (448 << 20..FILE * FILES).contains(&written),
@@ -434,7 +828,6 @@ fn monitor_reports_low_space_four_times_a_second() {
         return;
     }
     use std::io::Write;
-    use std::sync::mpsc;
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mount_point = dir.path().join("disk");

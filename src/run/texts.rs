@@ -416,6 +416,12 @@ pub fn output_may_be_missing() -> &'static str {
      missing, and this program ends with the exit code 1.\n"
 }
 
+/// What `attach` says when the connection broke at the end, and the log gives no reason.
+pub fn end_was_not_told() -> &'static str {
+    "\nThe connection to the run broke before the run could tell its end. So a part of the output may \
+     be missing, and this program ends with the exit code 1.\n"
+}
+
 /// What a launcher says that did not take the output at the end of the run. The reason follows.
 pub fn rest_is_gone() -> String {
     let time = duration(LAST_OUTPUT.as_secs());

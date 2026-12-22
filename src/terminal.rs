@@ -62,6 +62,9 @@ const INTRODUCTION: Duration = Duration::from_secs(5);
 pub(crate) const LAST_OUTPUT: Duration = Duration::from_secs(10);
 /// For the end message of an `exec` whose outputs something else still holds.
 const LAST_WORD: Duration = Duration::from_secs(2);
+/// The most that a pipe can hold (`fs.pipe-max-size`, which a program without rights cannot
+/// pass). All that a command wrote before it exited is in its pipes within so much.
+const PIPE_MOST: usize = 1024 * 1024;
 /// Maximum time a post-handoff connection on `RUN.sock` may take to send its request frame.
 const POST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum time a departing terminal socket is kept open while flushing the remainder of a
@@ -728,12 +731,22 @@ impl TerminalSession {
 
     /// Closes the post-handoff `RUN.sock` listener and unlinks its socket entry.
     pub fn close_listener(&mut self) {
+        drop(self.close_door());
         self.unlink_socket();
+    }
+
+    /// Lets nobody in any more, and never waits for a disk: the socket entry stays, and whoever
+    /// comes to it is refused by the kernel. A request that is in already waits in
+    /// [`Self::try_recv_request`]. After the answer, or when there is no door any more and the
+    /// answer never comes, nobody and nothing else gets in.
+    pub(crate) fn close_door(&mut self) -> Receiver<()> {
+        let (closed, answer) = channel();
         if let Some((orders, bell)) = &mut self.orders
-            && orders.send(Order::CloseDoor).is_ok()
+            && orders.send(Order::CloseDoor(closed)).is_ok()
         {
             let _ = bell.write_all(b".");
         }
+        answer
     }
 
     /// Non-blockingly pops the next validated post-handoff request accepted on `RUN.sock`.
@@ -1030,7 +1043,7 @@ enum Order {
     Rest(Instant, Sender<()>),
     Last(Vec<u8>),
     EnableRequests,
-    CloseDoor,
+    CloseDoor(Sender<()>),
     SetReplay(Box<dyn ReplayTap>, Sender<SandyardResult<()>>),
 }
 
@@ -1211,8 +1224,7 @@ impl Pump {
                     self.send_input_credit(initial);
                 }
                 Ok(Order::Rest(ended, done)) => {
-                    self.door = None;
-                    self.pending_clients.clear();
+                    self.shut_door();
                     self.poll_closing_clients();
                     self.closing_clients.clear();
                     self.requests_enabled = false;
@@ -1223,8 +1235,7 @@ impl Pump {
                     self.end = Some(rest_until(self.waiting, ended, Instant::now()));
                 }
                 Ok(Order::Last(message)) => {
-                    self.door = None;
-                    self.pending_clients.clear();
+                    self.shut_door();
                     self.poll_closing_clients();
                     self.closing_clients.clear();
                     self.requests_enabled = false;
@@ -1243,10 +1254,9 @@ impl Pump {
                         self.requests_enabled = true;
                     }
                 }
-                Ok(Order::CloseDoor) => {
-                    self.door = None;
-                    self.pending_clients.clear();
-                    self.requests_enabled = false;
+                Ok(Order::CloseDoor(closed)) => {
+                    self.shut_door();
+                    let _ = closed.send(());
                 }
                 Ok(Order::SetReplay(mut tap, reply)) => {
                     if self.ready {
@@ -1319,6 +1329,22 @@ impl Pump {
             } else {
                 idx += 1;
             }
+        }
+    }
+
+    /// Whoever has come and has not been heard yet is told that the yard has stopped. A closed
+    /// connection would look like another version of Sandyard.
+    fn shut_door(&mut self) {
+        self.requests_enabled = false;
+        if let Some(door) = &self.door {
+            // SAFETY: takes plain numbers. From here on the kernel lets nobody into the queue.
+            unsafe { libc::shutdown(door.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        self.accept_post_clients();
+        self.door = None;
+        for client in self.pending_clients.drain(..) {
+            let refusal = Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+            write_refusal_best_effort(&client.stream.into(), refusal);
         }
     }
 
@@ -1902,6 +1928,50 @@ impl ExecRelay {
         }
         self.exit_code = Some(code);
         self.finish_deadline = Some(Instant::now() + LAST_OUTPUT);
+    }
+
+    /// The starter has said the exit code of this command.
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exit_code.is_some()
+    }
+
+    /// The yard has ended: its processes are gone, or were given up. Each of these commands that
+    /// had exited gets what still lies in its pipes and then its code. All of them together take at
+    /// most [`LAST_WORD`], so a launcher that does not read, or is stopped, costs that time once. A
+    /// program given up may still write, so each pipe gives at most what it could hold.
+    pub(crate) fn end_with_yard(relays: impl IntoIterator<Item = Self>) {
+        let deadline = Instant::now() + LAST_WORD;
+        let mut buffer = [0u8; 16 * 1024];
+        let mut open: Vec<Self> = relays.into_iter().filter(Self::has_exited).collect();
+        for relay in &mut open {
+            for (kind, file) in &mut relay.outputs {
+                let mut taken = 0;
+                while taken < PIPE_MOST
+                    && let Ok(n @ 1..) = file.read(&mut buffer)
+                {
+                    taken += n;
+                    if relay.client.is_some() {
+                        relay.to_client.extend(frame(*kind, &buffer[..n]));
+                    }
+                }
+            }
+            relay.outputs.clear();
+            relay.finish_deadline = Some(deadline);
+        }
+        open.retain_mut(|relay| !relay.drive(&[]));
+        let mut files = Vec::with_capacity(open.len() * 4);
+        while !open.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            files.clear();
+            for relay in &open {
+                relay.push_poll_fds(&mut files);
+            }
+            if left.is_zero() || wait(&mut files, Some(left), None).is_err() {
+                return;
+            }
+            let mut polled = files.chunks(4);
+            open.retain_mut(|relay| !relay.drive(polled.next().unwrap_or_default()));
+        }
     }
 
     pub(crate) fn next_timeout(&self) -> Option<Duration> {
@@ -4012,6 +4082,42 @@ mod tests {
         assert_eq!(parser.next().unwrap(), None);
     }
 
+    /// One has sent half of its request, and one has only come.
+    #[test]
+    fn whoever_waits_at_the_door_hears_that_the_yard_has_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let socket = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::Unattended, false).unwrap();
+        let lock = try_lock_yard(&yard).unwrap();
+        let place = socket.clone();
+        let launcher = thread::spawn(move || handoff_yard_lock(&place, lock).unwrap());
+        let _lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+        let _launcher = launcher.join().unwrap();
+        session.enable_requests().unwrap();
+        let clients: [_; 2] = std::array::from_fn(|_| UnixStream::connect(&socket).unwrap());
+        (&clients[0]).write_all(&[Kind::Request as u8]).unwrap();
+        let answer = session.close_door();
+        answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        for mut client in clients {
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = [0u8; HEADER];
+            client.read_exact(&mut head).unwrap();
+            let (kind, length) = header(head).unwrap();
+            let mut body = vec![0u8; length];
+            client.read_exact(&mut body).unwrap();
+            let SupervisorMessage::Refused { refusal } = parse(kind, &body).unwrap() else {
+                panic!("no refusal");
+            };
+            assert_eq!(refusal.kind, RefusalKind::YardStopped);
+        }
+        let refusal = open_attach_session(&socket, false).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::YardStopped);
+    }
+
     /// An attach request omitting `paced: true` (for example from an older binary) is refused with
     /// a clear version-mismatch message and does not disconnect the current viewer.
     #[test]
@@ -4066,6 +4172,105 @@ mod tests {
             "refused unpaced attach must not disrupt the current viewer"
         );
         session.send_message(&broken_run()).unwrap();
+    }
+
+    /// A relay whose command wrote `earlier` (still waiting for the launcher) and `rest` (still in
+    /// its pipe), and exited with 3; nothing has driven the relay since.
+    fn exited(earlier: usize, rest: usize) -> (ExecRelay, LauncherChannel, File) {
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        let (mut relay, (stdin, stdout, stderr)) = ExecRelay::new(sup_sock, false, &[]).unwrap();
+        relay.mark_opened();
+        assert!(!relay.drive(&[]));
+        for chunk in vec![b'e'; earlier].chunks(CHUNK) {
+            relay.to_client.extend(frame(Kind::Output, chunk));
+        }
+        let mut stdout = File::from(stdout);
+        stdout.write_all(&vec![b'r'; rest]).unwrap();
+        File::from(stderr).write_all(b"said\n").unwrap();
+        drop(stdin);
+        relay.mark_exited(3);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        (relay, ch, stdout)
+    }
+
+    type Collected = SandyardResult<(RunEnd, Vec<u8>, Vec<u8>)>;
+
+    fn collect(ch: LauncherChannel) -> JoinHandle<Collected> {
+        thread::spawn(move || run_exec_collect(ch, b""))
+    }
+
+    #[test]
+    fn a_command_that_has_exited_keeps_its_output_and_code_when_the_yard_ends() {
+        // More than the socket takes at once, to a launcher that reads.
+        let (relay, ch, stdout) = exited(1024 * 1024, 60 * 1024);
+        drop(stdout);
+        let launcher = collect(ch);
+        let begin = Instant::now();
+        ExecRelay::end_with_yard([relay]);
+        assert!(begin.elapsed() < LAST_WORD, "{:?}", begin.elapsed());
+        let (end, out, err) = launcher.join().unwrap().unwrap();
+        let mut whole = vec![b'e'; 1024 * 1024];
+        whole.extend(vec![b'r'; 60 * 1024]);
+        assert_eq!(
+            (end.reason, end.exit_code, out == whole, &*err),
+            (EndReason::CommandExited, Some(3), true, &b"said\n"[..])
+        );
+
+        // One that still runs ends with the yard, without a code.
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        let (mut relay, _stdio) = ExecRelay::new(sup_sock, false, &[]).unwrap();
+        relay.mark_opened();
+        assert!(!relay.drive(&[]));
+        ExecRelay::end_with_yard([relay]);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let cut = run_exec_collect(ch, b"").unwrap_err();
+        assert_eq!(
+            (cut.kind, &*cut.message),
+            (
+                RefusalKind::YardStopped,
+                "The connection to the yard closed before the command finished."
+            )
+        );
+    }
+
+    #[test]
+    fn launchers_that_do_not_read_cost_the_end_of_the_yard_one_short_time() {
+        let (first, _first_launcher, _) = exited(1024 * 1024, 0);
+        let (second, _second_launcher, _) = exited(1024 * 1024, 0);
+        let begin = Instant::now();
+        ExecRelay::end_with_yard([first, second]);
+        let took = begin.elapsed();
+        assert!(took >= LAST_WORD && took < LAST_WORD * 7 / 4, "{took:?}");
+    }
+
+    #[test]
+    fn a_program_left_behind_that_goes_on_writing_does_not_take_the_code() {
+        let (mut relay, ch, _stdout) = exited(0, 0);
+        // A file in place of the pipe: it never runs dry, however fast the relay reads.
+        let mut endless = tempfile::tempfile().unwrap();
+        endless.write_all(&vec![b'w'; 3 * PIPE_MOST]).unwrap();
+        std::io::Seek::rewind(&mut endless).unwrap();
+        relay.outputs[0].1 = endless;
+        let launcher = collect(ch);
+        let begin = Instant::now();
+        ExecRelay::end_with_yard([relay]);
+        assert!(begin.elapsed() < LAST_WORD, "{:?}", begin.elapsed());
+        let (end, out, err) = launcher.join().unwrap().unwrap();
+        assert_eq!(
+            (end.reason, end.exit_code, &*err),
+            (EndReason::CommandExited, Some(3), &b"said\n"[..])
+        );
+        assert_eq!(out.len(), PIPE_MOST);
     }
 
     #[test]

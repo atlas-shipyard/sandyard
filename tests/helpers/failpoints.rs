@@ -185,6 +185,7 @@ fn supervisor() -> i32 {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SupervisorStartSpec>(&bytes).ok())
         .map(|spec| spec.layout.yard_home);
+    let mut yard_ended = false;
     let outcome = run_with_steps(&args, &mut |step| {
         if step == Step::Folders
             && fail.starts_with("starter ")
@@ -213,21 +214,23 @@ fn supervisor() -> i32 {
             && let Some(part) = part.strip_suffix(&format!(" {step:?}"))
         {
             let pid = process(&unit_name_for_run(&args.run_id), part);
-            // Only this says exactly when the supervisor can see the end. Before it, the process
-            // has no memory and no command line any more.
-            // SAFETY: takes plain numbers.
-            let end = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-            assert!(end >= 0, "{}", std::io::Error::last_os_error());
-            // SAFETY: the kernel has just given this number to us alone.
-            let end = unsafe { OwnedFd::from_raw_fd(end) };
+            let end = open_process(pid);
             kill(pid);
-            let mut ended = [libc::pollfd {
-                fd: end.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            // SAFETY: the list has one live entry.
-            assert_eq!(unsafe { libc::poll(ended.as_mut_ptr(), 1, 30_000) }, 1);
+            wait_for_end(&end);
+        }
+        // Only once, because this step comes again and again.
+        if !yard_ended
+            && let Some(part) = fail.strip_prefix("end yard with ")
+            && let Some(part) = part.strip_suffix(&format!(" {step:?}"))
+        {
+            yard_ended = true;
+            let unit = unit_name_for_run(&args.run_id);
+            until("the part of the yard runs", GONE, || {
+                processes(&unit).iter().any(|(_, line)| called(line, part))
+            });
+            let wall = open_process(process(&unit, "bwrap"));
+            kill(process(&unit, part));
+            wait_for_end(&wall);
         }
         if fail == format!("fill {step:?}") {
             // One gigabyte at once, far faster than the next look of the monitor.
@@ -555,7 +558,9 @@ impl Lab {
 
     /// Lets the next supervisors fail (`fail Copy`), die (`kill Copy`), be stopped (`stop Copy`),
     /// meet a full disk (`fill Copy`, only on a disk made for that), be held after a step until
-    /// [`Lab::release`] (`hold Copy`), or lose a part (`lose nono Checked`) after a step.
+    /// [`Lab::release`] (`hold Copy`), or lose a part (`lose nono Checked`) after a step. With
+    /// `end yard with sleep AskWall`, this program is killed and the step lasts until the whole
+    /// wall has ended.
     pub fn fail(&self, what: &str) {
         // An old `release` from an earlier hold would lift the next hold at once, and an old
         // `hold-over` would say that this hold ran out when it did not.
@@ -821,14 +826,16 @@ fn processes(unit: &str) -> Vec<(i32, String)> {
         .collect()
 }
 
+/// Whether this command line is the program or the role `name`.
+fn called(line: &str, name: &str) -> bool {
+    let mut words = line.split(' ');
+    let program = words.next().unwrap_or_default();
+    program.rsplit('/').next() == Some(name) || words.next() == Some(name)
+}
+
 fn process(unit: &str, name: &str) -> i32 {
     let all = processes(unit);
-    let called = |line: &str| {
-        let mut words = line.split(' ');
-        let program = words.next().unwrap_or_default();
-        program.rsplit('/').next() == Some(name) || words.next() == Some(name)
-    };
-    let found = all.iter().filter(|(_, line)| called(line));
+    let found = all.iter().filter(|(_, line)| called(line, name));
     let first = found.map(|(pid, _)| *pid).min();
     first.unwrap_or_else(|| panic!("{name}: {all:?}"))
 }
@@ -861,6 +868,27 @@ impl Drop for Run {
 fn network(pid: i32) -> Option<u64> {
     let network = fs::metadata(format!("/proc/{pid}/ns/net"));
     network.ok().map(|m| m.ino())
+}
+
+/// For [`wait_for_end`]. Open it before the process can end.
+fn open_process(pid: i32) -> OwnedFd {
+    // SAFETY: takes plain numbers.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    assert!(process >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel has just given this number to us alone.
+    unsafe { OwnedFd::from_raw_fd(process) }
+}
+
+/// Only this says exactly when the supervisor can see the end. Before it, the process has no
+/// memory and no command line any more.
+fn wait_for_end(process: &OwnedFd) {
+    let mut ended = [libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    // SAFETY: the list has one live entry.
+    assert_eq!(unsafe { libc::poll(ended.as_mut_ptr(), 1, 30_000) }, 1);
 }
 
 /// `pid` must be this process or come from [`Run::process`], so that it belongs to the test.

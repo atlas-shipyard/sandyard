@@ -418,6 +418,49 @@ fn nobody_takes_the_end(owner: &Owner, script: &str, stop: bool) -> (String, Opt
     (run, code, last.to_owned())
 }
 
+/// The same for a terminal that came later, and hears of the end only from the log.
+#[test]
+fn an_attached_program_that_nobody_reads_does_not_end_with_the_code_of_the_command() {
+    let Some(owner) = Owner::new() else { return };
+    let script = "import os, time
+print('ready', flush=True)
+while not os.path.exists(os.environ['HOME'] + '/go'): time.sleep(0.05)
+print('x' * 300000)
+print('the answer', flush=True)";
+    let mut first = owner.run(&["--", "/usr/bin/python3", "-c", script]);
+    first.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut first = Guard(first.spawn().unwrap());
+    let mut output = first.0.stdout.take().unwrap();
+    output.read_exact(&mut [0; 6]).unwrap();
+    let run = the_run(&owner);
+
+    let errors = owner.base.join("errors");
+    let mut attach = owner.sandyard();
+    attach.arg("attach").stdin(Stdio::null());
+    attach.stdout(Stdio::piped());
+    attach.stderr(fs::File::create(&errors).unwrap());
+    let mut attach = Guard(attach.spawn().unwrap());
+    let mut output = attach.0.stdout.take().unwrap();
+    output.read_exact(&mut [0; 6]).unwrap();
+    assert_eq!(first.end().code(), Some(REFUSAL_EXIT_CODE));
+    fs::write(owner.home("yard-1").join("go"), "").unwrap();
+    until("the run has ended", PATIENCE, || {
+        !["active", "deactivating"].contains(&&*property(&unit(&run), "ActiveState"))
+    });
+    assert_eq!(dropped(&owner), 1);
+    let mut all = Vec::new();
+    output.read_to_end(&mut all).unwrap();
+    assert!(!all.ends_with(b"the answer\n"), "nothing was dropped");
+    let code = attach.end().code();
+    let said = fs::read_to_string(errors).unwrap();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{said}");
+    let gone = "\nNobody took the rest of the output within 10 s at the end, so it is gone. So this \
+                program ends with the exit code 1.\n\nThe command has ended with the exit code 0.\n";
+    assert!(said.contains(gone), "{said}");
+    assert_eq!(owner.end_in_log(&run), (EndReason::CommandExited, Some(0)));
+    owner.nothing_is_left();
+}
+
 /// A script that calls Sandyard sees only the exit code, and the output is not complete. So the
 /// code is never 0, and the message and the log have the one of the command.
 #[test]

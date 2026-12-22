@@ -607,3 +607,90 @@ fn validate_head_and_detect_replaced_repository() {
         main.project_id
     );
 }
+
+/// No link and no folder above a bind mount tells where it comes from. Needs Bubblewrap.
+#[test]
+fn a_second_mount_of_a_copy_is_no_project() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let (d, paths, main) = fixture();
+    let copy = paths.yards_dir.join("yard-1/copy");
+    ensure_private_dir(copy.parent().unwrap()).unwrap();
+    git(d.path(), &["init", "--template=", copy.to_str().unwrap()]);
+    let program = Path::new(env!("CARGO_BIN_EXE_sandyard"));
+    let land = |mounted: &Path, project: &str| {
+        let mut wall = Command::new("/usr/bin/bwrap");
+        let system = "--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+             --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --clearenv";
+        wall.args(system.split_whitespace());
+        for (name, folder) in [
+            ("HOME", "home"),
+            ("XDG_DATA_HOME", "share"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_RUNTIME_DIR", "runtime"),
+        ] {
+            wall.args(["--setenv", name]).arg(d.path().join(folder));
+        }
+        wall.arg("--bind").args([d.path(), d.path()]);
+        wall.arg("--ro-bind").args([program, program]);
+        wall.arg("--bind").arg(mounted).arg("/var/second");
+        wall.arg("--").arg(program);
+        let output = wall.args(["land", "--project", project]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let refused = "lies in Sandyard's own folder";
+    for (mounted, project) in [
+        (copy.as_path(), "/var/second"),
+        (copy.parent().unwrap(), "/var/second/copy"),
+        (&paths.yards_dir, "/var/second/yard-1/copy"),
+    ] {
+        let said = land(mounted, project);
+        assert!(said.contains(refused), "{mounted:?}: {said}");
+    }
+    // A second mount of the project itself gets further: it only has no yard.
+    let said = land(&main.worktree_root, "/var/second");
+    assert!(said.contains("There is no "), "{said}");
+}
+
+/// On an NTFS disk that takes capital and small letters for the same, neither the path nor the
+/// place on the disk shows that this is a copy. Only the folders above it do. On ext4, the kernel
+/// knows a folder by one name.
+#[test]
+fn a_copy_in_other_letters_is_no_project() {
+    const TEST: &str = "a_copy_in_other_letters_is_no_project";
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        println!("SKIPPED {TEST} mounts a disk, only in a throwaway machine");
+        return;
+    }
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // The same names also exist in the control, on a disk that tells the letters apart.
+    let script = r#"
+set -eu
+truncate -s 64M volume
+/usr/sbin/mkntfs -Q -F -q volume 2>/dev/null
+mkdir mount plain
+sudo lowntfs-3g -o "ignore_case,uid=$(id -u),gid=$(id -g),umask=077" volume mount
+trap 'sudo umount mount' EXIT
+export HOME="$PWD/home" XDG_STATE_HOME="$PWD/state" XDG_CONFIG_HOME="$PWD/config"
+export XDG_RUNTIME_DIR="$PWD/runtime" GIT_CONFIG_NOSYSTEM=1
+umask 077
+for base in mount plain; do
+    mkdir -p "$base/share/sandyard/yards/yard-1" "$base/SHARE/SANDYARD/YARDS/yard-1"
+    git -c gc.auto=0 -c maintenance.auto=false init -q "$base/SHARE/SANDYARD/YARDS/yard-1/copy"
+    echo "== $base"
+    XDG_DATA_HOME="$PWD/$base/share" "$1" land --project "$base/SHARE/SANDYARD/YARDS/yard-1/copy" 2>&1 || true
+done
+"#;
+    let output = Command::new("/bin/sh")
+        .current_dir(d.path())
+        .args(["-c", script, "test", env!("CARGO_BIN_EXE_sandyard")])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stdout).unwrap();
+    let (folded, plain) = said.split_once("== plain").unwrap();
+    assert!(folded.contains("lies in Sandyard's own folder"), "{said}");
+    assert!(plain.contains("There is no yard for the project"), "{said}");
+}

@@ -33,8 +33,8 @@ use helpers::git::{disable_auto_maintenance, git_command, with_no_auto_maintenan
 use helpers::owner::{Owner, end};
 use sandyard::push::github::{ProjectPushConfig, store_app_credentials};
 use sandyard::push::guard::{
-    GIT_LFS, NOT_GIT, NOT_ON_GITHUB, NOT_UNDERSTOOD, OTHER_REF, OTHER_REPOSITORY, PUSH_CERTIFICATE,
-    PUSH_OPTIONS, REF_DELETION, REFUSED_WITH_OTHERS,
+    FORCE_UNKNOWN, GIT_LFS, NOT_GIT, NOT_ON_GITHUB, NOT_UNDERSTOOD, OTHER_REF, OTHER_REPOSITORY,
+    PUSH_CERTIFICATE, PUSH_OPTIONS, REF_DELETION, REFUSED_WITH_OTHERS,
 };
 use sandyard::routes::{
     GIT_ROUTE, Route, RouteHandle, RouteKind, RouteSpec, hand_over, route_link, spawn_route_process,
@@ -250,7 +250,8 @@ struct Minted {
     revoked: bool,
 }
 
-type OneShotHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+type OneShot = Box<dyn FnOnce() + Send>;
+type OneShotHook = Mutex<Option<OneShot>>;
 type MintHook = Mutex<Option<Arc<dyn Fn() + Send + Sync>>>;
 
 #[derive(Default)]
@@ -264,6 +265,13 @@ struct FakeState {
     seen: Mutex<Vec<Seen>>,
     /// Git requests that the fake answered with `401`.
     refused: Mutex<usize>,
+    /// While set, the fake does not revoke a token and answers `500`.
+    keep_tokens: AtomicBool,
+    /// While set, the fake does not answer when it is asked to revoke a token.
+    hold_revocations: AtomicBool,
+    /// The fake refuses the next Git request with this end of its path with `401`, although its
+    /// token is good. It runs the hook before it answers.
+    refuse_next: Mutex<Option<(&'static str, OneShot)>>,
     /// Incremented right after reading an HTTP request's headers (before reading its body).
     head_seen: AtomicUsize,
     /// Run once on the next accepted TCP connection before the TLS handshake starts.
@@ -593,6 +601,17 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
             );
         }
         ("DELETE", "/installation/token") => {
+            let end = Instant::now() + PATIENCE;
+            while state.hold_revocations.load(Ordering::SeqCst) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if state.keep_tokens.load(Ordering::SeqCst) {
+                return reply(stream, 500, "text/plain", auth.as_bytes());
+            }
+            let alive = |bearer| state.valid(bearer);
+            if !auth.strip_prefix("Bearer ").is_some_and(alive) {
+                return reply(stream, 401, "text/plain", b"bad credentials\n");
+            }
             if let Some(bearer) = auth.strip_prefix("Bearer ") {
                 for m in state.minted.lock().unwrap().iter_mut() {
                     if m.token == bearer {
@@ -636,7 +655,13 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
     if !git {
         return reply(stream, 404, "text/plain", b"not here\n");
     }
-    if !token.as_deref().is_some_and(|t| state.valid(t)) {
+    let refuse =
+        (state.refuse_next.lock().unwrap()).take_if(|(path, _)| request.path.ends_with(*path));
+    let refused = refuse.is_some();
+    if let Some((_, hook)) = refuse {
+        hook();
+    }
+    if refused || !token.as_deref().is_some_and(|t| state.valid(t)) {
         *state.refused.lock().unwrap() += 1;
         return reply(stream, 401, "text/plain", b"bad credentials\n");
     }
@@ -827,19 +852,29 @@ impl Guard {
         all
     }
 
+    /// The events of the log up to and with the next one that is `wanted`.
+    fn events_until(&self, wanted: impl Fn(&LogEvent) -> bool) -> Vec<(String, LogEvent)> {
+        let (mut all, end) = (Vec::new(), Instant::now() + PATIENCE);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let Ok(event) = self.events.recv_timeout(left) else {
+                panic!("the event does not come: {all:?}");
+            };
+            let found = wanted(&event.1);
+            all.push(event);
+            if found {
+                return all;
+            }
+        }
+    }
+
     fn traffic(&self) -> Vec<u8> {
         self.traffic.lock().unwrap().clone()
     }
 
     /// One plain request through the proxy, as the yard sends it. Returns the status and body.
     fn raw(&self, head: &str, body: &[u8]) -> (u16, String) {
-        let mut tcp = TcpStream::connect(self.proxy).unwrap();
-        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
-        tcp.write_all(head.as_bytes()).unwrap();
-        let _ = tcp.write_all(body);
-        let mut answer = Vec::new();
-        let _ = tcp.read_to_end(&mut answer);
-        status_and_body(&answer)
+        raw(self.proxy, head, body)
     }
 
     /// Sends `bytes` at once and closes the sending side, then reads every byte of the answer.
@@ -852,6 +887,17 @@ impl Guard {
         let _ = tcp.read_to_end(&mut answer);
         String::from_utf8_lossy(&answer).into_owned()
     }
+}
+
+/// [`Guard::raw`] for another thread, which cannot have the guard.
+fn raw(proxy: SocketAddr, head: &str, body: &[u8]) -> (u16, String) {
+    let mut tcp = TcpStream::connect(proxy).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.write_all(head.as_bytes()).unwrap();
+    let _ = tcp.write_all(body);
+    let mut answer = Vec::new();
+    let _ = tcp.read_to_end(&mut answer);
+    status_and_body(&answer)
 }
 
 /// The status and the body of a raw answer.
@@ -1939,7 +1985,13 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
         third
     );
     assert_eq!(fake.state.tokens().len(), 3);
-    let events = pushes(&guard.events());
+    let events = guard.events();
+    assert_eq!(
+        not_revoked(&events),
+        [""; 0],
+        "a token that is dead already is none that GitHub did not revoke"
+    );
+    let events = pushes(&events);
     assert_eq!(
         events
             .iter()
@@ -1949,6 +2001,259 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
         "{events:#?}"
     );
     assert!(guard.connections.load(Ordering::SeqCst) > 0);
+}
+
+fn refs_request() -> String {
+    format!(
+        "GET http://{GIT_ROUTE}/{OWNER_REPO}.git/info/refs?service=git-receive-pack HTTP/1.1\r\n\
+         Host: {GIT_ROUTE}\r\n\r\n"
+    )
+}
+
+/// Whether the fake revokes `token`: the route asks for it after its answer to the yard.
+fn is_revoked_soon(fake: &Fake, token: &str) -> bool {
+    let end = Instant::now() + PATIENCE;
+    while fake.state.valid(token) {
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// The messages in the log about tokens that GitHub did not revoke.
+fn not_revoked(events: &[(String, LogEvent)]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            LogEvent::Problem { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A token that the route renews is revoked, but only when no request uses it any more: a push
+/// that began with it goes through, although another request has renewed it in the meantime. The
+/// control: until then the fake still takes the old token, and nothing asked to revoke it.
+#[test]
+fn a_renewed_token_is_revoked_when_the_last_push_with_it_has_ended() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    let main = fake.repository(OWNER_REPO, dir.path());
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(1));
+    *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let reference = "refs/heads/agent/yard-1/slow";
+    let command = format!("{ZERO} {main} {reference}\0report-status agent=git/2.43.0\n");
+    let (head, body) = push_request(&[command], &empty_pack());
+
+    // The push has the first token, and waits for the yard with its last bytes.
+    let mut push = TcpStream::connect(guard.proxy).unwrap();
+    push.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (most, rest) = body.split_at(body.len() - 10);
+    push.write_all(&[head.as_bytes(), most].concat()).unwrap();
+    let end = Instant::now() + PATIENCE;
+    while fake.state.head_seen.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < end, "the push is not open at GitHub");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let old = fake.state.tokens().remove(0);
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
+    thread::sleep(Duration::from_secs(2));
+
+    // Another request renews it.
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(fake.state.tokens().len(), 2, "the token was not renewed");
+    thread::sleep(Duration::from_secs(1));
+    let deleted = |fake: &Fake| fake.state.seen().iter().any(|s| s.method == "DELETE");
+    assert!(
+        fake.state.valid(&old) && !deleted(&fake),
+        "the token of a push on its way was revoked"
+    );
+
+    push.write_all(rest).unwrap();
+    let mut answer = Vec::new();
+    let _ = push.read_to_end(&mut answer);
+    let (status, said) = status_and_body(&answer);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(fake.refs(OWNER_REPO)[reference], main);
+    assert!(
+        is_revoked_soon(&fake, &old),
+        "the old token is still good at GitHub"
+    );
+    // The new one stays, and nobody needs a third.
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let tokens = fake.state.tokens();
+    assert_eq!(tokens.len(), 2);
+    assert!(fake.state.valid(&tokens[1]));
+    assert_eq!(not_revoked(&guard.events()), [""; 0]);
+}
+
+/// A token that the route gives up because GitHub refused it with `401` is revoked too: it may
+/// still be good for something else.
+#[test]
+fn a_token_that_github_refused_is_revoked() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let old = fake.state.tokens().remove(0);
+    assert!(fake.state.valid(&old), "the control: the token is good");
+
+    *fake.state.refuse_next.lock().unwrap() = Some(("/info/refs", Box::new(|| ())));
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 200, "{said}");
+    let tokens = fake.state.tokens();
+    assert_eq!(tokens.len(), 2, "a new token for the second try");
+    assert!(
+        is_revoked_soon(&fake, &old),
+        "the refused token is still good at GitHub"
+    );
+    assert!(fake.state.valid(&tokens[1]));
+}
+
+/// GitHub refuses the old token of one connection late, when another connection has renewed it
+/// already. Only the old one is given up: the new one stays, for both and for the next request.
+#[test]
+fn a_late_refusal_of_the_old_token_leaves_the_new_one_alone() {
+    for (path, status) in [("/info/refs", 200), ("/git-receive-pack", 502)] {
+        let dir = tempdir();
+        let fake = Fake::start(dir.path());
+        let main = fake.repository(OWNER_REPO, dir.path());
+        *fake.state.life.lock().unwrap() = Some(Duration::from_secs(1));
+        *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+        let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+        fake.point_at(&paths);
+        let guard = Guard::start(&paths, &project_id);
+        let command = format!("{ZERO} {main} refs/heads/agent/yard-1/late\0report-status\n");
+        let (head, body) = match path {
+            "/info/refs" => (refs_request(), Vec::new()),
+            _ => push_request(&[command], &empty_pack()),
+        };
+        let (arrived, at_github) = mpsc::channel();
+        let (answer, wait) = mpsc::channel();
+        let hook = move || {
+            arrived.send(()).unwrap();
+            wait.recv_timeout(PATIENCE).unwrap();
+        };
+        *fake.state.refuse_next.lock().unwrap() = Some((path, Box::new(hook)));
+
+        let (got, said) = thread::scope(|s| {
+            let proxy = guard.proxy;
+            let late = s.spawn(move || raw(proxy, &head, &body));
+            at_github.recv_timeout(PATIENCE).unwrap();
+            *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
+            thread::sleep(Duration::from_secs(2));
+            assert_eq!(guard.raw(&refs_request(), &[]).0, 200, "{path}");
+            assert_eq!(fake.state.tokens().len(), 2, "{path}: not renewed");
+            answer.send(()).unwrap();
+            late.join().unwrap()
+        });
+        assert_eq!(got, status, "{path}: {said}");
+        assert_eq!(guard.raw(&refs_request(), &[]).0, 200, "{path}");
+        let tokens = fake.state.tokens();
+        assert_eq!(tokens.len(), 2, "{path}: the new token was given up");
+        assert!(is_revoked_soon(&fake, &tokens[0]), "{path}: the old token");
+        assert!(fake.state.valid(&tokens[1]), "{path}: the new token");
+    }
+}
+
+/// After a push the route asks GitHub whether it was a fast-forward. A `401` to that question
+/// gives up the token too, and the push stays what it was.
+#[test]
+fn a_token_refused_after_a_push_is_given_up_and_revoked() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let client = Client::new(dir.path(), guard.proxy);
+    client.ok(dir.path(), &["clone", "-q", REPO_URL, "work"]);
+    let work = dir.path().join("work");
+    let to = "HEAD:refs/heads/agent/yard-1/asked";
+    for name in ["first", "second"] {
+        client.ok(&work, &["commit", "-q", "--allow-empty", "-m", name]);
+        if name == "second" {
+            let refusal: OneShot = Box::new(|| ());
+            *fake.state.refuse_next.lock().unwrap() = Some(("/git-upload-pack", refusal));
+        }
+        client.ok(&work, &["push", "-q", "origin", to]);
+    }
+    assert!(fake.state.refuse_next.lock().unwrap().is_none());
+    let logged = pushes(&guard.events());
+    let last = logged.last().unwrap();
+    assert_eq!(
+        (last.0, last.4, last.5.as_deref()),
+        (ConnectionDecision::Allowed, true, Some(FORCE_UNKNOWN)),
+        "{logged:?}"
+    );
+    let old = fake.state.tokens().remove(0);
+    assert!(
+        is_revoked_soon(&fake, &old),
+        "the refused token is still good at GitHub"
+    );
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let tokens = fake.state.tokens();
+    assert_eq!(tokens.len(), 2);
+    assert!(fake.state.valid(&tokens[1]));
+}
+
+/// When GitHub does not revoke a token, a push goes on, and a refusal stays the same refusal. The
+/// log says that a token stays good, and never which one.
+#[test]
+fn a_failed_revocation_stops_nothing_and_is_logged_without_the_token() {
+    for case in ["renewed", "push off"] {
+        let dir = tempdir();
+        let fake = Fake::start(dir.path());
+        let main = fake.repository(OWNER_REPO, dir.path());
+        *fake.state.life.lock().unwrap() = Some(Duration::from_secs(1));
+        *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+        let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+        fake.point_at(&paths);
+        let guard = Guard::start(&paths, &project_id);
+        assert_eq!(guard.raw(&refs_request(), &[]).0, 200, "{case}");
+        *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
+        thread::sleep(Duration::from_secs(2));
+        fake.state.keep_tokens.store(true, Ordering::SeqCst);
+        let off = case == "push off";
+        if off {
+            fs::remove_file(push_cfg_path(&paths, &project_id)).unwrap();
+        }
+
+        let reference = "refs/heads/agent/yard-1/kept";
+        let command = format!("{ZERO} {main} {reference}\0report-status\n");
+        let (head, body) = push_request(&[command], &empty_pack());
+        let (status, said) = guard.raw(&head, &body);
+        assert_eq!(status, if off { 403 } else { 200 }, "{case}: {said}");
+        assert_eq!(fake.refs(OWNER_REPO).contains_key(reference), !off);
+
+        let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+        let messages = not_revoked(&events);
+        assert!(messages[0].contains("did not revoke"), "{case}");
+        let logged = pushes(&events);
+        let want = match off {
+            true => (ConnectionDecision::Blocked, Some("pushing-disabled")),
+            false => (ConnectionDecision::Allowed, None),
+        };
+        let last = logged.last().expect("the push comes before the message");
+        assert_eq!((last.0, last.5.as_deref()), want, "{case}");
+
+        let tokens = fake.state.tokens();
+        assert_eq!(tokens.len(), if off { 1 } else { 2 }, "{case}");
+        for token in &tokens {
+            assert!(fake.state.valid(token), "the control: the fake kept it");
+            assert!(events.iter().all(|(line, _)| !line.contains(token)));
+            assert!(!contains(&guard.traffic(), token.as_bytes()));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2747,6 +3052,9 @@ fn concurrent_mint_keeps_one_token_and_revokes_extra() {
         let _ = tcp.read_to_end(&mut answer);
         status_and_body(&answer)
     };
+    // GitHub does not answer the revocation of the extra token: neither request waits for it.
+    fake.state.hold_revocations.store(true, Ordering::SeqCst);
+    let began = Instant::now();
     let r1 = req.clone();
     let t1 = thread::spawn(move || send(r1));
     let r2 = req.clone();
@@ -2754,14 +3062,25 @@ fn concurrent_mint_keeps_one_token_and_revokes_extra() {
 
     assert_eq!(t1.join().unwrap().0, 200);
     assert_eq!(t2.join().unwrap().0, 200);
+    let waited = began.elapsed();
+    assert!(
+        waited < Duration::from_secs(10),
+        "a request waited for a revocation: {waited:?}"
+    );
+    fake.state.hold_revocations.store(false, Ordering::SeqCst);
     *fake.state.on_mint.lock().unwrap() = None;
 
     let tokens = fake.state.tokens();
     assert_eq!(tokens.len(), 2, "expected both threads to mint");
-    let valid_now = tokens.iter().filter(|t| fake.state.valid(t)).count();
+    let valid_now = || tokens.iter().filter(|t| fake.state.valid(t)).count();
+    let end = Instant::now() + PATIENCE;
+    while valid_now() > 1 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
-        valid_now, 1,
-        "the extra concurrent token must be revoked immediately"
+        valid_now(),
+        1,
+        "the extra concurrent token must be revoked, and only that one"
     );
 
     fs::remove_file(&cfg_path).unwrap();

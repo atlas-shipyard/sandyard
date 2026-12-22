@@ -8,7 +8,8 @@
 //! 2. make a network with nothing but loopback, and for a normal yard open one port,
 //! 3. give the port to the filter, close the own copy, and wait for the filter's answer,
 //! 4. close every file that the plan does not name,
-//! 5. forbid the kernel's keyrings for the whole yard ([`NO_KEYS`]), and become bubblewrap.
+//! 5. forbid the kernel's keyrings and new mounts for the whole yard ([`REFUSED_CALLS`]), and
+//!    become bubblewrap.
 //!
 //! It is started as `sandyard-wall CHANNEL PLAN...`. CHANNEL is the number of an open file, the
 //! socket to the filter. A yard with no filter has the name of its kind there instead, one of
@@ -92,7 +93,7 @@ fn start(words: &[OsString]) -> Result<Infallible> {
         hand_over(filter, port)?;
     }
     keep_only(&files)?;
-    forbid_keys().map_err(step("forbid the keyrings"))?;
+    forbid_calls().map_err(step("forbid the keyrings and new mounts"))?;
     let error = Command::new(BWRAP).args(plan).env_clear().exec();
     Err(format!("{BWRAP} does not start: {error}"))
 }
@@ -185,7 +186,7 @@ fn keep_only(files: &[RawFd]) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// The keyrings
+// The keyrings and new mounts
 // ---------------------------------------------------------------------------
 
 pub const X86_64: u32 = 0xC000_003E;
@@ -194,16 +195,33 @@ pub const I386: u32 = 0x4000_0003;
 pub const X32: u32 = 0x4000_0000;
 /// The answer of a kernel that has no keyrings. Programs know it and go on without one, while
 /// some take "not permitted" for a failure and stop.
-const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+pub const NO_KEYRING: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+/// The answer to a call that would make a new mount. Programs that mount know it from a process
+/// without the right.
+pub const NOT_PERMITTED: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+
+/// The calls that make a mount which is not yet attached anywhere, with the same number for
+/// x86-64, x32 and 32-bit programs: `open_tree`, `fsopen`, `fspick` and `open_tree_attr` (since
+/// Linux 6.15, not yet named by `libc`). Landlock refuses only to attach a mount, so through these
+/// a yard in a user namespace of its own could open its control group and change the modes and
+/// `user.*` attributes there, such as the one that makes systemd-oomd spare a group. `fsmount`
+/// and `mount_setattr` need a descriptor from one of these to reach a new mount, and are allowed.
+pub const NEW_MOUNTS: [u32; 4] = [
+    libc::SYS_open_tree as u32,
+    libc::SYS_fsopen as u32,
+    libc::SYS_fspick as u32,
+    467,
+];
 
 /// The owner's keyrings belong to the user and not to a namespace, so every process of the owner
 /// can read them, also in a yard. This list for the kernel refuses `add_key`, `request_key` and
-/// `keyctl`, whose numbers follow each other, and every call of an unknown processor type. It
-/// holds for bubblewrap and all that it starts, and nobody can take it off again.
+/// `keyctl`, whose numbers follow each other, the [`NEW_MOUNTS`], and every call of an unknown
+/// processor type. It holds for bubblewrap and all that it starts, also in namespaces made later,
+/// and nobody can take it off again.
 ///
 /// The last two numbers of a line say how many lines to skip when the answer is yes, and when
 /// it is no.
-pub const NO_KEYS: [libc::sock_filter; 12] = [
+pub const REFUSED_CALLS: [libc::sock_filter; 17] = [
     line(LOAD, 4, 0, 0), // the processor type
     line(EQUAL, X86_64, 0, 4),
     line(LOAD, 0, 0, 0), // the number of the call
@@ -214,8 +232,14 @@ pub const NO_KEYS: [libc::sock_filter; 12] = [
     line(LOAD, 0, 0, 0),
     line(AT_LEAST, 286, 0, 2),
     line(ABOVE, 288, 1, 0),
-    line(RETURN, REFUSE, 0, 0),
+    line(RETURN, NO_KEYRING, 0, 0),
+    // Both processor types, with the number of the call loaded.
+    line(EQUAL, NEW_MOUNTS[0], 4, 0),
+    line(EQUAL, NEW_MOUNTS[1], 3, 0),
+    line(EQUAL, NEW_MOUNTS[2], 2, 0),
+    line(EQUAL, NEW_MOUNTS[3], 1, 0),
     line(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
+    line(RETURN, NOT_PERMITTED, 0, 0),
 ];
 
 pub const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -232,8 +256,8 @@ const fn line(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 
 /// The kernel allows this because the process has all rights in its own user namespace. The
 /// other way, `no_new_privs`, would switch off Ubuntu's rule for everything in the yard.
-fn forbid_keys() -> io::Result<()> {
-    let mut lines = NO_KEYS;
+fn forbid_calls() -> io::Result<()> {
+    let mut lines = REFUSED_CALLS;
     let list = libc::sock_fprog {
         len: lines.len() as u16,
         filter: lines.as_mut_ptr(),

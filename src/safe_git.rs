@@ -79,8 +79,9 @@ pub enum Input {
 type Settings = Vec<(OsString, OsString)>;
 
 /// What [`SafeGit::owner`] accepts: the subcommands that Sandyard uses, each with the exact options
-/// that it uses. Every other word with a `-` at its beginning is refused, also a shortened or a
-/// joined spelling. No option here takes its value from the next word, so none can swallow one.
+/// that it uses. Only `--path=` takes a variable suffix. Every other word with a `-` at its
+/// beginning is refused, also a shortened or a joined spelling. No option here takes its value
+/// from the next word, so none can swallow one.
 ///
 /// Together with [`search_settings`] this means: none of these commands runs a program that the
 /// project names, whatever its caller passes or forgets. This holds only for **these** lines. Many
@@ -89,7 +90,8 @@ type Settings = Vec<(OsString, OsString)>;
 const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     ("bundle", &["-q", "--version=2", "--max-count=1"]),
     ("cat-file", &["-z", "--filters", "--batch=%(objectname)"]),
-    ("config", &["--includes", "-z", "--get"]),
+    ("check-attr", &["-z", "--stdin", "--cached"]),
+    ("config", &["--includes", "-z", "--get", "--bool"]),
     ("diff-index", &["--cached", "--raw", "-z"]),
     (
         "diff-tree",
@@ -108,6 +110,8 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     ("grep", &["-q", "-G", "--no-textconv"]),
+    ("hash-object", &["--stdin", "--path="]),
+    ("ls-files", &["-v", "-z"]),
     ("ls-tree", &["-r", "-z", "--full-tree"]),
     (
         "merge",
@@ -139,6 +143,8 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     ),
     ("symbolic-ref", &["-q"]),
 ];
+
+pub(crate) const READ_FILE_MODE: [&str; 4] = ["config", "--bool", "--get", "core.fileMode"];
 
 /// With other values Git overlooks an edit of the owner, and a merge overwrites it.
 const COMPARES_ALL: &[(&str, &str)] = &[
@@ -287,6 +293,9 @@ impl<'a> SafeGit<'a> {
         };
         if self.overlooks {
             protections.retain(|(key, _)| !COMPARES_ALL.iter().any(|(all, _)| key == all));
+        } else if self.args == READ_FILE_MODE {
+            // Report the owner's setting without relaxing any status or merge.
+            protections.retain(|(key, _)| key != "core.fileMode");
         }
         match self.kind {
             Kind::Owner(_) => owner_home(&mut git),
@@ -408,6 +417,11 @@ impl<'a> SafeGit<'a> {
         let words = self.args.get(1..end).unwrap_or_default();
         let is_option = |word: &OsString| word.as_bytes().starts_with(b"-");
         let only = |known: &[&str]| {
+            // Read only standard input. The path selects attributes, never a file to open.
+            if first == "hash-object" {
+                return matches!(&self.args[1..], [input, path]
+                    if input == known[0] && path.as_bytes().starts_with(known[1].as_bytes()));
+            }
             let mut options = words.iter().filter(|w| is_option(w));
             options.all(|o| known.iter().any(|k| o == k))
         };

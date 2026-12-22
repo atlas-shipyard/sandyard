@@ -367,9 +367,10 @@ pub fn role() -> SandyardResult<()> {
         let limits = request.job.limits();
         service::verify_active_cgroup_limits(&limits)?;
         let project = match request.job {
-            Job::Handover | Job::Report | Job::Checkpoint | Job::Undo => {
-                crate::yards::identify_project(&request.project)?
+            Job::Handover | Job::Report => {
+                crate::yards::identify_project_to_use(&request.paths, &request.project)?
             }
+            Job::Checkpoint | Job::Undo => crate::yards::identify_project(&request.project)?,
             Job::Look { .. } => crate::yards::identify_project_of(
                 &request.paths,
                 &request.project,

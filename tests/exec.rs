@@ -612,6 +612,30 @@ fn what_the_command_leaves_behind_does_not_take_its_exit_code() {
     run.ends(&owner);
 }
 
+/// The command ends the agent, and a program that it left behind holds its output, so only the
+/// end of the yard can pass its code on: the relay alone would wait 10 seconds for that output.
+#[test]
+fn a_command_that_exits_as_the_yard_ends_keeps_its_code() {
+    let Some(owner) = Owner::new() else { return };
+    let after = "echo ready; while [ ! -e done ]; do sleep 0.05; done; sleep 0.5";
+    let mut run = Running::of(&mut owner.script(after));
+    let begin = Instant::now();
+    let (code, out, err) = ran(
+        &owner,
+        &["/bin/sh", "-c", "sleep 30 & echo said; touch done; exit 4"],
+    );
+    assert_eq!((code, &*out, &*err), (Some(4), "said\n", ""));
+    assert!(
+        begin.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        begin.elapsed()
+    );
+    let out = wait(run.child.take().unwrap());
+    assert_eq!(out.status.code(), Some(0));
+    intact(&owner);
+    owner.nothing_is_left();
+}
+
 // ---------------------------------------------------------------------------
 // The terminal
 // ---------------------------------------------------------------------------

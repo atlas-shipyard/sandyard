@@ -749,11 +749,16 @@ fn f107_to_f111_real_conda_forge_install_tool_c_build_and_postgres_socket() {
     let Some(owner) = Owner::new() else { return };
 
     // Positive control outside the yard: `installation-ping.prefix.dev` is reachable over TLS.
+    // It has nothing to do with a yard, so one answer that does not come is asked for again.
     let ping_outside = Command::new("/usr/bin/curl")
         .args([
             "-sI",
             "--max-time",
             "15",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
             "https://installation-ping.prefix.dev/",
         ])
         .output()

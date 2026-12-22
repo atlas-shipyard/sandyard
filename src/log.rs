@@ -30,7 +30,7 @@ use crate::yards::{find_existing_yard, identify_project, name_in_commands, wait_
 
 /// Equal decisions share a line for this long.
 const WINDOW_MS: u64 = 60_000;
-/// Only the last line may use this space.
+/// Only the last line may use this space, and the one about the first reason.
 const ROOM_FOR_THE_END: u64 = 4096;
 /// For texts that do not come from a program in the yard.
 const OTHER_TEXT_MAX_CHARS: usize = 300;
@@ -174,6 +174,16 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
     };
     writer.lines.insert(key, line);
     Ok(())
+}
+
+/// Says why the yard was ended, when the last line will only say that the log is not complete. It has
+/// its place also in a full log.
+pub(crate) fn note_first_reason(writer: &mut LogWriter, reason: EndReason) -> SandyardResult<()> {
+    let line = json_line(&LogEvent::Problem {
+        time: Timestamp::now(),
+        message: format!("The first reason for the end: {}.", end_reason(&reason)),
+    })?;
+    writer.write(&line, DEFAULT_LOG_MAX_BYTES)
 }
 
 /// Adds the last line to the log of a run whose supervisor could not write it any more. Returns
@@ -617,6 +627,17 @@ pub fn show(log: &RunLog) -> String {
     out
 }
 
+fn end_reason(reason: &EndReason) -> String {
+    match reason {
+        EndReason::MemoryLimitExceeded => "The yard was ended because memory ran out".into(),
+        _ => serde_json::to_value(reason)
+            .unwrap_or_default()
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
 /// `servers` is the list of the run, if the log still says it.
 fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
     match event {
@@ -813,11 +834,7 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>) -> String {
             nono_audit,
         } => {
             // The same word as in the file, such as `command-exited`.
-            let word = serde_json::to_value(reason).unwrap_or_default();
-            let reason = match reason {
-                EndReason::MemoryLimitExceeded => "The yard was ended because memory ran out",
-                _ => word.as_str().unwrap_or_default(),
-            };
+            let reason = end_reason(reason);
             let code = exit_code.map_or(String::new(), |c| format!(", exit code {c}"));
             let (record, detail) = match nono_audit {
                 NonoAuditStatus::Intact => ("intact", ""),

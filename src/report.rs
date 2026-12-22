@@ -1524,7 +1524,7 @@ pub fn run_diff_command(
 ) -> SandyardResult<ReviewReport> {
     use crate::yards;
     let mut out = screen()?;
-    let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
+    let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
     let layout = yards::find_existing_yard(paths, &project, None, yard)?;
     if json {
         let (locked, lock) =

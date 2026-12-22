@@ -35,7 +35,7 @@ use crate::hints::{
     MAX_HINTS, Moment, blocked_hint, format_owner_hint_at, is_about, same_server,
     write_agent_blocked_file_at,
 };
-use crate::log::{LogWriter, open_run_log, record_event};
+use crate::log::{LogWriter, note_first_reason, open_run_log, record_event};
 use crate::logins::check_no_github_logins;
 use crate::nono::{
     FOR_THE_COMMAND, NameCheck, NonoRecord, build_nono_args, locate_and_verify_nono, place_in_yard,
@@ -113,6 +113,8 @@ fn start_command_time() -> Duration {
 const RECORD_TIME: Duration = Duration::from_millis(100);
 /// How long the killed processes of a yard may take to vanish. Usually it is a moment.
 const VANISH_TIME: Duration = Duration::from_secs(5);
+/// The thread at the door answers at once, and it never waits for a disk.
+const DOOR_TIME: Duration = Duration::from_secs(1);
 /// Short wait for `wall` to become waitable when the starter link closes, so a concurrent
 /// `bwrap` or `nono` death reports its own cause before starter death fails closed.
 const STARTER_WALL_GRACE: Duration = Duration::from_millis(200);
@@ -146,6 +148,10 @@ pub enum Step {
     Started,
     /// The yard has its final name.
     Kept,
+    /// While the yard runs, again and again: the supervisor asks next whether the wall has ended.
+    AskWall,
+    /// It has asked, and reads next what the starter has sent.
+    WallAsked,
     /// The run name has been cleared in `.lock`, right before closing `RUN.ctl`.
     ClosingControl,
     /// Everything in the yard has ended, and the launcher knows it.
@@ -363,11 +369,15 @@ impl Supervisor<'_> {
         let started = self.start();
         let outcome = match started {
             Ok(mut yard) => {
-                let (reason, exit_code) = self
-                    .keep(&mut yard)
-                    .and_then(|()| self.watch(&mut yard))
-                    .unwrap_or_else(|e| (self.explain(e), None));
-                RunOutcome::Finished(self.end(yard, reason, exit_code))
+                let ended = self.keep(&mut yard).and_then(|()| self.watch(&mut yard));
+                let ((reason, exit_code), problem) = match ended {
+                    Ok(end) => (end, None),
+                    Err(e) => {
+                        let (reason, problem) = self.explain(e);
+                        ((reason, None), problem)
+                    }
+                };
+                RunOutcome::Finished(self.end(yard, reason, exit_code, problem))
             }
             Err(refusal) => {
                 // Whatever had been started was dropped with the error. An order to stop reaches
@@ -1266,17 +1276,9 @@ impl Supervisor<'_> {
                     .any(|f| f.revents != 0)
                 || pending_expired;
 
-            for session_ev in self.session.drain_session_events() {
-                let event = match session_ev {
-                    SessionEvent::Attached => LogEvent::Attached {
-                        time: Timestamp::now(),
-                    },
-                    SessionEvent::Detached => LogEvent::Detached {
-                        time: Timestamp::now(),
-                    },
-                };
-                self.journal.add(event)?;
-            }
+            // Until `cause` has looked.
+            self.journal.hold();
+            self.note_sessions()?;
 
             if let Ok(starter_events) = yard
                 .starter
@@ -1325,6 +1327,25 @@ impl Supervisor<'_> {
                 self.journal.add_all(yard.record.drain()?)?;
                 next = Instant::now() + RECORD_TIME;
             }
+        }
+    }
+
+    fn note_sessions(&mut self) -> SandyardResult<()> {
+        let time = Timestamp::now;
+        for event in self.session.drain_session_events() {
+            self.journal.add(match event {
+                SessionEvent::Attached => LogEvent::Attached { time: time() },
+                SessionEvent::Detached => LogEvent::Detached { time: time() },
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Answers the requests that came in before the door was closed, when the yard has ended.
+    fn turn_away(&mut self) {
+        while let Some(request) = self.session.try_recv_request() {
+            let refusal = Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+            write_refusal_best_effort(&request.stream.into(), refusal);
         }
     }
 
@@ -1458,11 +1479,34 @@ impl Supervisor<'_> {
     /// and systemd sends its order to stop to all processes, but to this one first. So this looks
     /// at the possible effects first and at their causes last. Whatever caused an end that is seen
     /// here is then seen too, and the cause wins.
+    ///
+    /// The log can wait for the disk, and a yard that must end is stopped first. So the events of this
+    /// look are written only when there is no cause, and otherwise by [`Self::end`].
     fn cause(&mut self, yard: &mut Yard) -> SandyardResult<Option<(EndReason, Option<i32>)>> {
+        self.journal.hold();
+        let cause = self.look_for_cause(yard)?;
+        if cause.is_none() {
+            self.journal.release()?;
+        }
+        Ok(cause)
+    }
+
+    fn look_for_cause(
+        &mut self,
+        yard: &mut Yard,
+    ) -> SandyardResult<Option<(EndReason, Option<i32>)>> {
+        // The starter sends the exit code of the command before it ends, and the wall ends only
+        // after the starter. So when the wall has ended here, a code that was sent is already in
+        // the link, and the look at the link must come second. The other way around, both could
+        // happen between the two looks, and a command that ended well would count as a starter
+        // that died. A starter that could not send the code within `EXIT_FLUSH_TIME` ends without
+        // it, and then the end is still reported as a failure.
+        self.done(Step::AskWall)?;
+        let mut wall = yard.wall.try_wait()?;
+        self.done(Step::WallAsked)?;
         if let Ok(events) = yard.starter.poll_incoming() {
             self.handle_starter_events(yard, events)?;
         }
-        let mut wall = yard.wall.try_wait()?;
         let mut filter = yard.filter.try_wait()?;
         let mut terminal_closed = self.terminal_closed()?;
         let mut ordered = self.bell.heard();
@@ -1503,32 +1547,59 @@ impl Supervisor<'_> {
     // -----------------------------------------------------------------------
 
     /// An order to stop also kills the parts, so an error is then only what followed from it.
-    /// Otherwise nobody but the events knows more than the reason.
-    fn explain(&mut self, error: Refusal) -> EndReason {
-        self.bell.heard().unwrap_or_else(|| {
-            let reason = reason_of(&error);
-            // A full log has no place for it, and needs no explanation.
-            let _ = self.journal.add(LogEvent::Problem {
-                time: Timestamp::now(),
-                message: error.message,
-            });
-            reason
-        })
+    /// Otherwise nobody but the events knows more than the reason, so the text comes along for the
+    /// log. [`Self::end`] writes it, because the yard still runs here.
+    fn explain(&mut self, error: Refusal) -> (EndReason, Option<String>) {
+        match self.bell.heard() {
+            Some(reason) => (reason, None),
+            None => (reason_of(&error), Some(error.message)),
+        }
+    }
+
+    /// Writes what waited until the stop. Without a place for it, the last line must say so.
+    fn note_held(&mut self, reason: &mut EndReason) {
+        if let Err(e) = self.journal.release().and_then(|()| self.note_sessions()) {
+            *reason = reason_of(&e);
+        }
     }
 
     /// Ends the processes and the network at once, and then collects what they left to say.
-    fn end(&mut self, mut yard: Yard, mut reason: EndReason, exit_code: Option<i32>) -> RunEnd {
+    fn end(
+        &mut self,
+        mut yard: Yard,
+        mut reason: EndReason,
+        exit_code: Option<i32>,
+        problem: Option<String>,
+    ) -> RunEnd {
         let ended = Instant::now();
-        for event in yard.listeners.close_all(&mut yard.starter) {
-            if let Err(e) = self.journal.add(event) {
-                reason = reason_of(&e);
-                break;
-            }
+        let first = reason;
+        let closed = yard.listeners.close_all(&mut yard.starter);
+        // A command that still runs ends with the yard, without a code. One that has exited keeps
+        // its connection until nothing in the yard can write to its output any more.
+        let exited: Vec<ExecRelay> = (yard.execs.drain())
+            .map(|(_, exec)| exec.relay)
+            .filter(ExecRelay::has_exited)
+            .collect();
+        // Nothing before this line may wait for a disk. The end often comes because a disk is nearly
+        // full, and what wrote it full goes on until the yard is stopped.
+        let door = self.session.close_door();
+        let _ = yard.wall.stop();
+        // Then nobody else can come, and the last who came is known.
+        let _ = door.recv_timeout(DOOR_TIME);
+        self.turn_away();
+        self.note_held(&mut reason);
+        if let Some(message) = problem {
+            // A full log has no place for it, and needs no explanation.
+            let _ = self.journal.add(LogEvent::Problem {
+                time: Timestamp::now(),
+                message,
+            });
+        }
+        if let Err(e) = (closed.into_iter()).try_for_each(|event| self.journal.add(event)) {
+            reason = reason_of(&e);
         }
         self.session.close_listener();
-        yard.execs.clear();
         let _ = self.sync_denied_from_disk(Some(&mut yard.filter), true);
-        let _ = yard.wall.stop();
         // The filter and the route process stay until the filter is stopped below.
         let route = yard.routes.as_ref().map(RouteHandle::pid);
         wait_until_alone(
@@ -1537,6 +1608,7 @@ impl Supervisor<'_> {
                 .flatten()
                 .collect::<Vec<_>>(),
         );
+        ExecRelay::end_with_yard(exited);
         let _ = self.sync_denied_from_disk(Some(&mut yard.filter), true);
         let (filter, events) = (&mut yard.filter, &mut yard.events);
         thread::scope(|scope| {
@@ -1560,6 +1632,13 @@ impl Supervisor<'_> {
             let rest = self.session.finish_output(ended);
             let dropped = rest.and_then(|()| self.session.has_let_go());
             self.journal.note_rest(dropped, &mut reason);
+        }
+        // The code of a command that has ended stands in the last line anyway.
+        if reason != first
+            && first != EndReason::CommandExited
+            && let Some(log) = &mut self.journal.file
+        {
+            let _ = note_first_reason(log, first);
         }
         // The last line has its place also when the limit is reached.
         let _ = self.journal.add(LogEvent::End {
@@ -1837,10 +1916,27 @@ struct Journal {
     moment: Moment,
     /// Where an unattended run shows a hint at once.
     errors: Option<File>,
+    /// Events that wait in memory between [`Self::hold`] and [`Self::release`].
+    held: Option<Vec<LogEvent>>,
 }
 
 impl Journal {
+    /// From here on, [`Self::add`] touches no disk.
+    fn hold(&mut self) {
+        self.held.get_or_insert_default();
+    }
+
+    /// Writes what was held, in the same order.
+    fn release(&mut self) -> SandyardResult<()> {
+        let held = self.held.take().unwrap_or_default();
+        held.into_iter().try_for_each(|event| self.add(event))
+    }
+
     fn add(&mut self, event: LogEvent) -> SandyardResult<()> {
+        if let Some(held) = &mut self.held {
+            held.push(event);
+            return Ok(());
+        }
         let hint = blocked_hint(&event, &self.servers);
         let from_nono = matches!(
             event,
@@ -1914,12 +2010,13 @@ impl Journal {
 
     /// Notes whether the rest of the output was dropped. Without a place for that, the last line
     /// must say that the log is not complete: a launcher without its output looks for it there.
+    ///
+    /// An output that did not come to its end is no reason for the end of the yard. A process that
+    /// waits for the disk can hold it open for a long time after the yard was stopped.
     fn note_rest(&mut self, dropped: SandyardResult<bool>, reason: &mut EndReason) {
-        let noted = match dropped {
-            Ok(true) => self.note_dropped(REST_DROPPED),
-            other => other.map(drop),
-        };
-        if let Err(e) = noted {
+        if dropped.unwrap_or(true)
+            && let Err(e) = self.note_dropped(REST_DROPPED)
+        {
             *reason = reason_of(&e);
         }
     }
@@ -2966,8 +3063,139 @@ mod tests {
         assert_eq!(reason, EndReason::CommandExited);
         (0..50).for_each(|_| journal.note_rest(Ok(true), &mut reason));
         assert_eq!(reason, EndReason::LogLimitExceeded);
+    }
+
+    /// The first reason stays, and the log has the lost output beside it.
+    #[test]
+    fn an_output_without_an_end_is_not_the_reason_of_the_end() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut journal = journal(dir.path());
+        let mut reason = EndReason::DiskReserveLow;
         journal.note_rest(Err(internal("planted")), &mut reason);
+        assert_eq!(reason, EndReason::DiskReserveLow);
+        let log = journal.file.as_ref().unwrap().path.clone();
+        let text = fs::read_to_string(log).unwrap();
+        assert!(
+            text.lines().count() == 1 && text.contains(REST_DROPPED),
+            "{text}"
+        );
+    }
+
+    /// The log can lie on the disk that the yard has filled, so nothing goes there before the stop.
+    #[test]
+    fn held_events_and_the_text_of_an_error_are_not_written_before_the_stop() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        s.journal = journal(dir.path());
+        let log = s.journal.file.as_ref().unwrap().path.clone();
+        let written = || {
+            let text = fs::read_to_string(&log).unwrap();
+            let events = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            events.collect::<Vec<LogEvent>>()
+        };
+        s.journal.hold();
+        s.session.record_session_event(SessionEvent::Attached);
+        s.session.record_session_event(SessionEvent::Detached);
+        s.note_sessions().unwrap();
+        let (reason, problem) = s.explain(internal("planted"));
         assert_eq!(reason, EndReason::SupervisorError);
+        assert_eq!(problem.as_deref(), Some("planted"));
+        assert_eq!(written(), []);
+        s.journal.release().unwrap();
+        let events = written();
+        assert!(
+            matches!(
+                &events[..],
+                [LogEvent::Attached { .. }, LogEvent::Detached { .. }]
+            ),
+            "{events:?}"
+        );
+        // An order to stop is the reason, and then the error explains nothing.
+        s.bell.ring.write_all(&[DISK]).unwrap();
+        let (reason, problem) = s.explain(internal("planted"));
+        assert_eq!((reason, problem), (EndReason::DiskReserveLow, None));
+    }
+
+    /// The last line then only says that the log is not complete, so the reason stands above it.
+    #[test]
+    fn a_full_log_at_a_stop_is_told_beside_the_reason_of_the_stop() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        s.journal = journal(dir.path());
+        let line = || LogEvent::Problem {
+            time: Timestamp::from_unix_ms(0),
+            message: "\\".repeat(300),
+        };
+        while s.journal.add(line()).is_ok() {}
+        // Not even a short line has its place then.
+        let short = || LogEvent::Detached {
+            time: Timestamp::from_unix_ms(0),
+        };
+        while s.journal.add(short()).is_ok() {}
+        s.bell.ring.write_all(&[DISK]).unwrap();
+        assert_eq!(s.bell.heard(), Some(EndReason::DiskReserveLow));
+        s.journal.hold();
+        (0..50).for_each(|_| s.journal.add(line()).unwrap());
+        let mut reason = EndReason::DiskReserveLow;
+        s.note_held(&mut reason);
+        assert_eq!(reason, EndReason::LogLimitExceeded);
+        let log = s.journal.file.as_mut().unwrap();
+        note_first_reason(log, EndReason::DiskReserveLow).unwrap();
+        let detail = "\\".repeat(300);
+        let end = LogEvent::End {
+            time: Timestamp::from_unix_ms(0),
+            reason,
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Truncated { detail },
+        };
+        let path = s.journal.file.as_ref().unwrap().path.clone();
+        s.journal.add(end).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        let mut last = text.lines().rev();
+        assert!(last.next().unwrap().contains("log-limit-exceeded"));
+        let told = last.next().unwrap();
+        assert!(
+            told.contains("The first reason for the end: disk-reserve-low."),
+            "{told}"
+        );
+    }
+
+    /// Nobody may get into a yard that has been stopped, also while its socket is still there. And
+    /// whoever came just before that hears it.
+    #[test]
+    fn a_stopped_yard_lets_nobody_in_and_answers_who_waits() {
+        use crate::terminal::{open_attach_session, open_exec_session, run_exec_collect};
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let socket = s.spec.socket_path.clone();
+        s.session.enable_requests().unwrap();
+        let exec = || open_exec_session(&socket, &["true".to_owned()], false, false);
+        let waits = exec().unwrap();
+        // The control: the door is open, and the request comes in.
+        let mut request = [watch(Some(&s.session.request_poll_fd()), libc::POLLIN)];
+        wait(&mut request, Some(Duration::from_secs(5)), None).unwrap();
+        assert_ne!(request[0].revents, 0);
+
+        let answer = s.session.close_door();
+        answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        s.turn_away();
+        let refusal = run_exec_collect(waits, b"").unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::YardStopped);
+        assert_eq!(refusal.message, "The yard is no longer running.");
+
+        assert_eq!(exec().unwrap_err().kind, RefusalKind::YardStopped);
+        let refusal = open_attach_session(&socket, false).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::YardStopped);
+        assert!(socket.exists());
+        s.session.close_listener();
+        assert!(!socket.exists());
     }
 
     /// A killed yard leaves a half line, and a broken line can come at any time.

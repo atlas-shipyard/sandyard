@@ -8,23 +8,23 @@
 - Keeps service-bound API keys outside every yard (`key add|rm|ls`), using
   `systemd-creds --user` where available (otherwise `0600` files), with per-run
   placeholders, response scrubbing, and direct access to bound hosts closed.
-- Adds restricted GitHub pushing and pull requests (`push on|off`) via a GitHub
-  App, active default-branch ruleset checks, `git.sandyard.internal`, and
-  `pulls.sandyard.internal`; `push off` stops the next request and any
-  unfinished push in a running yard.
-- Runs commands or a shell in a running yard (`exec`, `shell`), supports detach
-  and reattach (`attach`) with filtered 256 KiB replay, terminal escape
-  filtering, and paste draining on exit or detach.
+- Adds restricted GitHub pushing and pull requests (`push on|off`) via a GitHub App, active
+  default-branch ruleset checks, `git.sandyard.internal`, and `pulls.sandyard.internal`;
+  `push off` stops the next request and any unfinished push in a running yard. A replaced push
+  token is revoked at GitHub, and the log says when GitHub does not revoke one.
+- Runs commands or a shell in a running yard (`exec`, `shell`), supports detach and reattach
+  (`attach`) with filtered 256 KiB replay, escape filtering, and paste draining on exit or detach.
 - Forwards yard loopback ports to host loopback (`publish`, `unpublish`), mounts
   extra folders read-only (`--read-only`), and passes plain variables (`-e`).
 - Adds `grok` and `omp` presets and automatic key routes for all four presets.
 - Keeps your session and open programs running when a yard runs out of memory.
-- Saves and atomically restores a stopped yard's copy offline without its home
-  or sign-ins (`checkpoint`, `undo`). `delete` refuses while a yard has
-  checkpoints, unless `--force` is given.
-- Installs Sandyard, pinned `nono` `0.83.0`, and pinned `pixi` `0.87.0` with
-  SHA-256 checks in one command (`install.sh`), without Rust, and mounts `pixi`
-  read-only at `/run/pixi/pixi` for rootless tools in `/home/yard/env`.
+- Saves and atomically restores a stopped yard's copy offline without its home or sign-ins
+  (`checkpoint`, `undo`). `delete` refuses while a yard has checkpoints, unless `--force` is given.
+- Refuses the copy of a yard as a project (`run`, `diff`, `land`, `admit`, `push on`). A relative
+  `XDG_*` path counts as unset, so yards are looked for in `~/.local/share/sandyard/yards`.
+- A slow disk no longer delays the stop of a yard. `attach` ends with 1 if output was cut off.
+- Installs Sandyard, pinned `nono` `0.83.0`, and pinned `pixi` `0.87.0` with SHA-256 checks in one
+  command (`install.sh`), without Rust. Mounts `pixi` read-only for tools in `/home/yard/env`.
 
 ## 0.1.0 (not released)
 

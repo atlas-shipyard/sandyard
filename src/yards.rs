@@ -1,13 +1,14 @@
 //! Project/worktree identification, yard locking, atomic staging, and metadata storage.
 
 use crate::folders::{
-    anchor, at, check_removal, child, ensure_private_dir, error, inode, mkdir, owned, pinned,
-    private, refuse, remove_child, trusted,
+    Position, anchor, at, check_removal, child, ensure_private_dir, error, inode, mkdir, owned,
+    pinned, private, refuse, remove_child, trusted,
 };
 use crate::offline::ROLE;
 use crate::printed::{here_for, in_project, set_yard};
 use crate::types::RefusalKind;
 use crate::update::finish_exchange;
+use crate::wall::own_folders;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, TryLockError};
@@ -180,6 +181,82 @@ fn digest(path: &Path) -> String {
 /// Discover without executing Git, loading configuration or parsing line-oriented listings.
 pub fn identify_project(cwd: &Path) -> SandyardResult<ProjectIdentity> {
     discover(cwd).map_err(at(cwd))
+}
+
+/// Like [`identify_project`], for a command that starts a yard, moves work, or gives the right to
+/// push. `ls`, `log`, `stop`, `delete` and `push off` use the other one: they must also reach what
+/// an earlier version did for the copy of a yard.
+pub fn identify_project_to_use(
+    paths: &SandyardPaths,
+    cwd: &Path,
+) -> SandyardResult<ProjectIdentity> {
+    let project = identify_project(cwd)?;
+    refuse_own_place(paths, &project)?;
+    Ok(project)
+}
+
+/// Refuses a project of which the folder or the Git folder lies in Sandyard's own folders. The
+/// agent of a yard can write everything in its copy, also what the Git of the owner obeys there.
+pub(crate) fn refuse_own_place(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+) -> SandyardResult<()> {
+    let Some((folder, place)) = own_place(paths, project)? else {
+        return Ok(());
+    };
+    Err(refuse(format!(
+        "The project {:?} is no project of yours: {folder:?} lies in Sandyard's own folder \
+         {place:?}. The agent of a yard can change everything in its copy, also what Git does \
+         there.",
+        project.worktree_root
+    ))
+    .with_hint(
+        "Use your project folder itself. `sandyard land` brings the work of the yard there. If an \
+         earlier version made a yard for this copy, `sandyard ls` shows it, and only `sandyard \
+         delete --force` with its name ends it.",
+    ))
+}
+
+/// The folder of the project that lies in one of Sandyard's own folders, and that one. Whatever is
+/// unclear about the project is an error.
+pub(crate) fn own_place(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+) -> SandyardResult<Option<(PathBuf, PathBuf)>> {
+    let mut own = own_folders(paths);
+    // Each can be a disk of its own, and then it does not lie in the folder above it.
+    own.extend([paths.yards_dir.clone(), paths.reviews_dir.clone()]);
+    let unclear = |place: &Path, e: io::Error| {
+        refuse(format!(
+            "Sandyard cannot find out where {place:?} really lies: {e}."
+        ))
+        .with_hint("Check that you can open this folder, then try again.")
+    };
+    for folder in [&project.worktree_root, &project.git_common_dir] {
+        // The path finds what is mounted in there, and also counts where nobody can look.
+        if let Some(place) = own.iter().find(|place| folder.starts_with(place)) {
+            return Ok(Some((folder.clone(), place.clone())));
+        }
+        let at = Position::of_place(folder).map_err(|e| unclear(folder, e))?;
+        // Through handles, like the look for the project itself.
+        let above = folder.ancestors().map(|dir| inode(&anchor(dir)?));
+        let above = above.collect::<SandyardResult<Vec<_>>>()?;
+        for place in &own {
+            let is_above = match place.metadata() {
+                // The disk can take one name for another, for example in capital letters.
+                Ok(m) => above.contains(&(m.dev(), m.ino())),
+                // This process cannot enter it, and it has just opened the project.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::ELOOP)) => continue,
+                // `of_place` says where it would be.
+                Err(_) => false,
+            };
+            // The position finds what is mounted elsewhere.
+            if is_above || at.is_in(&Position::of_place(place).map_err(|e| unclear(place, e))?) {
+                return Ok(Some((folder.clone(), place.clone())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn discover(cwd: &Path) -> SandyardResult<ProjectIdentity> {

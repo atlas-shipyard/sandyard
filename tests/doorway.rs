@@ -1240,7 +1240,7 @@ true";
 fn verdict(processor: u32, call: u32) -> u32 {
     let (mut at, mut value) = (0, 0);
     loop {
-        let line = program::NO_KEYS[at];
+        let line = program::REFUSED_CALLS[at];
         at += 1;
         let jump = match u32::from(line.code) {
             program::LOAD => {
@@ -1262,24 +1262,35 @@ fn verdict(processor: u32, call: u32) -> u32 {
 }
 
 #[test]
-fn exactly_three_calls_are_refused() {
-    let refused = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+fn exactly_the_keyrings_and_new_mounts_are_refused() {
+    let refused = program::NO_KEYRING;
     let keys = [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl].map(|n| n as u32);
     // The numbers of 32-bit programs, from <asm/unistd_32.h>.
     let keys_32 = [286, 287, 288];
+    // `open_tree`, `fsopen`, `fspick` and `open_tree_attr`, the same in <asm/unistd_64.h>,
+    // <asm/unistd_x32.h> and <asm/unistd_32.h>.
+    let mounts = [428, 430, 433, 467];
+    assert_eq!(program::NEW_MOUNTS, mounts);
+    let neighbours = [427, 429, 431, 432, 434, 442, 466, 468];
+    for call in neighbours {
+        assert_eq!(verdict(program::X86_64, call), libc::SECCOMP_RET_ALLOW);
+        assert_eq!(verdict(program::I386, call), libc::SECCOMP_RET_ALLOW);
+    }
     // More calls than any kernel has, and the end of the numbers.
     for call in (0..5000).chain(u32::MAX - 5000..=u32::MAX) {
         let plain = call & !program::X32;
-        let answer = |no: bool| if no { refused } else { libc::SECCOMP_RET_ALLOW };
-        assert_eq!(
-            verdict(program::X86_64, call),
-            answer(keys.contains(&plain))
-        );
+        let answer = |keys: bool, mount: bool| match (keys, mount) {
+            (true, _) => refused,
+            (_, true) => program::NOT_PERMITTED,
+            _ => libc::SECCOMP_RET_ALLOW,
+        };
+        let x86_64 = answer(keys.contains(&plain), mounts.contains(&plain));
+        assert_eq!(verdict(program::X86_64, call), x86_64);
         let x32 = call | program::X32;
-        assert_eq!(verdict(program::X86_64, x32), answer(keys.contains(&plain)));
+        assert_eq!(verdict(program::X86_64, x32), x86_64);
         assert_eq!(
             verdict(program::I386, call),
-            answer(keys_32.contains(&call))
+            answer(keys_32.contains(&call), mounts.contains(&call))
         );
         // ARM with 64 bits, and nothing at all.
         for other in [0xC000_00B7, 0] {
@@ -1393,7 +1404,7 @@ fn key_programs(dir: &Path, planted: &Planted) -> Vec<&'static str> {
             assert_eq!(planted.content(), "changed", "{name}");
             planted.reset();
         }
-        set_list(&mut command, program::NO_KEYS.to_vec());
+        set_list(&mut command, program::REFUSED_CALLS.to_vec());
         let out = command.output().unwrap().stdout;
         assert_eq!(String::from_utf8(out).unwrap(), NO_KEYRINGS, "{name}");
         assert_eq!(planted.content(), "planted", "{name}");
@@ -1569,7 +1580,7 @@ fn a_kernel_that_refuses_the_list_stops_the_start() {
     (&ours).write_all(b"Y").unwrap();
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    let wanted = "sandyard-wall: refused: cannot forbid the keyrings: Operation not permitted";
+    let wanted = "sandyard-wall: refused: cannot forbid the keyrings and new mounts: Operation not permitted";
     assert!(err.starts_with(wanted), "{err}");
     assert_eq!(out.status.code(), REFUSED);
 }

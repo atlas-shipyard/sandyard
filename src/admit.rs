@@ -397,7 +397,7 @@ fn admit(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
-    let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
+    let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
     let (layout, _lock) = yards::lock_existing_yard(paths, &project, None, yard)?;
     let state = anchor(&layout.yard_dir)?;
     let root = &project.worktree_root;

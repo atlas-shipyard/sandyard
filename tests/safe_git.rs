@@ -172,9 +172,12 @@ status | filter-clean
 status | file-monitor
 status --ignored --untracked-files=all | submodule-filter
 cat-file --filters OK:data.plain | filter-smudge
+check-attr filter -- data.clean | -
 diff-index --cached HEAD | -
 diff-tree -r OK~1 OK | -
 grep one | -
+hash-object --stdin --path=data.clean | filter-clean
+ls-files | -
 ls-tree -r OK | -
 rev-list OK | -
 rev-list --objects --quiet OK | -
@@ -265,6 +268,16 @@ fn every_command_line_of_sandyard_passes() {
         ("rev-parse --verify HEAD^{commit}".into(), String::new()),
         ("rev-parse --verify refs/heads/main".into(), String::new()),
         ("config --includes -z --get user.name".into(), String::new()),
+        ("config --bool --get core.fileMode".into(), String::new()),
+        ("check-attr -z --stdin filter".into(), "data.clean\0".into()),
+        (
+            "check-attr --cached -z --stdin filter".into(),
+            "data.clean\0".into(),
+        ),
+        (
+            "hash-object --stdin --path=data.clean".into(),
+            "two\n".into(),
+        ),
         (format!("ls-tree -r -z --full-tree {head}"), String::new()),
         (
             format!(
@@ -291,6 +304,7 @@ fn every_command_line_of_sandyard_passes() {
             format!("{head}\n"),
         ),
         ("diff-index --cached --raw -z HEAD --".into(), String::new()),
+        ("ls-files -v -z".into(), String::new()),
         (
             format!(
                 "bundle create -q --version=2 {}/bundle HEAD~1..refs/heads/main",
@@ -341,6 +355,43 @@ fn every_command_line_of_sandyard_passes() {
         assert!(quiet || !output.is_empty(), "{line}");
         assert!(project.ran().is_empty(), "{line}: {:?}", project.ran());
     }
+}
+
+#[test]
+fn reading_index_flags_runs_no_monitor_filter_or_hook() {
+    let (_folder, project) = harmless();
+    let owner = &project.owner;
+    let traps = [
+        "file-monitor",
+        "filter-clean",
+        "filter-smudge",
+        "hook-folder",
+    ];
+    for name in traps {
+        project.arm(name);
+    }
+    // Ordinary Git reads and writes the same files with the traps on.
+    project.write("data.clean", "another line\n");
+    project.must(owner, &["add", "data.clean"]);
+    fs::remove_file(owner.join("data.plain")).unwrap();
+    project.must(owner, &["checkout", "--", "data.plain"]);
+    for name in traps {
+        assert!(project.did_run(name), "{name}: {:?}", project.ran());
+    }
+    project.must(owner, &["update-index", "--skip-worktree", "data.clean"]);
+    project.must(owner, &["update-index", "--assume-unchanged", "data.plain"]);
+    let place = place_of(owner).unwrap();
+    let index = fs::read(owner.join(".git/index")).unwrap();
+    project.clear();
+    let list = SafeGit::owner(&place)
+        .args(["ls-files", "-v", "-z"])
+        .read()
+        .unwrap();
+    let mut names = list.split(|b| *b == 0);
+    assert!(names.clone().any(|n| n == b"S data.clean"));
+    assert!(names.any(|n| n == b"h data.plain"));
+    assert!(project.ran().is_empty(), "{:?}", project.ran());
+    assert_eq!(fs::read(owner.join(".git/index")).unwrap(), index);
 }
 
 /// Git lets some strategies win over `--ff-only`, and an option can keep the branch from moving.
@@ -710,6 +761,10 @@ fn other_commands_are_refused() {
         "cat-file --te HEAD:kept.txt",
         "cat-file -p HEAD",
         "cat-file --batch",
+        "check-attr --all data.clean",
+        "hash-object --stdin --path=data.clean -w",
+        "hash-object --stdin --path=data.clean -- data.clean",
+        "hash-object --path=data.clean data.clean",
         "config -e",
         "config --edit",
         "config edit",
@@ -730,6 +785,8 @@ fn other_commands_are_refused() {
         "grep -O one",
         "grep --textc one",
         "grep -e -- --textconv -- data.plain",
+        "ls-files --refresh",
+        "ls-files --recurse-submodules",
         "ls-tree -l HEAD",
         "merge HEAD",
         "merge --no-ff HEAD",

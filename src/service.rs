@@ -1034,6 +1034,29 @@ fn probe_limits() -> YardLimits {
     }
 }
 
+/// One look at the folder of the group. `found` and `memory` keep what the group had, so that a
+/// group that ends before its process reaches `main` keeps its reason.
+fn group_present(dir: &Path, found: &mut bool, memory: &mut bool) -> bool {
+    let present = dir.is_dir();
+    *found |= present;
+    if present {
+        *memory = dir.join("memory.max").exists();
+    }
+    present
+}
+
+/// The refusal for a probe that had no process in `main` when its time was over.
+fn probe_timeout(found: bool, memory: bool) -> Refusal {
+    if memory {
+        return limits("No probe process in the main subgroup.");
+    }
+    if found {
+        return limits("The control group of the probe has no memory.max.")
+            .with_hint(controller_hint("memory"));
+    }
+    limits("No live probe cgroup.")
+}
+
 /// Starts a small service in the shared slice, as a yard would start, and hands its control group
 /// to `look`. It asks for no place below the shared limit, so a full limit is no missing
 /// protection. The kernel holds the service to that limit all the same.
@@ -1072,9 +1095,7 @@ pub(crate) fn probe_service(
                     .map(|p| Path::new("/sys/fs/cgroup").join(p));
             }
             if let Some(dir) = &group {
-                let present = dir.is_dir();
-                found |= present;
-                memory = dir.join("memory.max").exists();
+                let present = group_present(dir, &mut found, &mut memory);
                 if !present || !dir.ends_with(&unit) {
                     group = None;
                 } else if memory
@@ -1085,16 +1106,10 @@ pub(crate) fn probe_service(
                 }
             }
             if Instant::now() >= deadline {
-                if memory {
-                    return Err(limits("No probe process in the main subgroup."));
-                }
-                if found {
-                    return Err(limits("The control group of the probe has no memory.max.")
-                        .with_hint(controller_hint("memory")));
-                }
-                return Err(limits("No live probe cgroup."));
+                return Err(probe_timeout(found, memory));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            // Each ask of systemd starts a process, so wait longer while there is no group.
+            std::thread::sleep(Duration::from_millis(if group.is_none() { 5 } else { 1 }));
         }
     })();
     // The slice ends with its last service. Between the two steps of somebody else's start, that
@@ -1281,6 +1296,35 @@ mod tests {
             }
             fs::write(file, original).unwrap();
         }
+    }
+
+    /// The service can end before its process reaches `main`. Its group keeps the reason.
+    #[test]
+    fn a_probe_group_that_ends_keeps_the_memory_it_had() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("sandyard-probe:1-2.service");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("memory.max"), "max").unwrap();
+        let (mut found, mut memory) = (false, false);
+        assert!(group_present(&dir, &mut found, &mut memory));
+        assert!(found && memory, "a live group with memory.max is seen");
+        // systemd removes the folder of a service that ended.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!group_present(&dir, &mut found, &mut memory));
+        let ended = probe_timeout(found, memory);
+        assert_eq!(ended.message, "No probe process in the main subgroup.");
+        assert_eq!(ended.hint, None);
+
+        // The two other ends keep their words.
+        let no_controller = probe_timeout(true, false);
+        assert_eq!(
+            no_controller.message,
+            "The control group of the probe has no memory.max."
+        );
+        assert!(no_controller.hint.unwrap().contains("DisableControllers"));
+        let no_group = probe_timeout(false, false);
+        assert_eq!(no_group.message, "No live probe cgroup.");
+        assert_eq!(no_group.hint, None);
     }
 
     const MEMORY: &str = "data=bytearray(112*1024*1024)";

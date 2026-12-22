@@ -224,8 +224,19 @@ struct Snapshot(BTreeMap<PathBuf, (u32, i128, Vec<u8>)>);
 
 impl Snapshot {
     fn of(root: &Path) -> Self {
+        let folders = ["owner", "outside", "moved"].map(|f| root.join(f));
+        Self::of_folders(&folders, &root.join("owner/.git/objects"))
+    }
+
+    /// One folder and all in it.
+    fn whole(folder: &Path) -> Self {
+        assert!(folder.is_dir());
+        Self::of_folders(&[folder.to_owned()], Path::new("/nothing here"))
+    }
+
+    fn of_folders(folders: &[PathBuf], objects: &Path) -> Self {
         let mut found = BTreeMap::new();
-        let mut todo = ["owner", "outside", "moved"].map(|f| root.join(f)).to_vec();
+        let mut todo = folders.to_vec();
         while let Some(path) = todo.pop() {
             let Ok(info) = path.symlink_metadata() else {
                 continue;
@@ -244,7 +255,7 @@ impl Snapshot {
             // The time of the last change counts new rights and a new name too.
             let mut time = i128::from(info.ctime()) * 1_000_000_000 + i128::from(info.ctime_nsec());
             // Git gives an object that it gets a second time a new time.
-            if path.starts_with(root.join("owner/.git/objects")) {
+            if path.starts_with(objects) {
                 time = 0;
             }
             found.insert(path, (info.mode(), time, content));
@@ -481,6 +492,361 @@ fn an_edit_that_git_overlooks_in_a_file_with_a_filter_is_not_lost() {
         let lost: Vec<_> = mine.difference(&now).collect();
         assert!(lost.is_empty(), "staged: {staged}: {lost:?}");
     }
+}
+
+/// A converting filter, as Git LFS does: the folder holds other bytes than Git stores.
+fn converting_filter(p: &TrapProject) {
+    p.write(".gitattributes", "*.big filter=up\n");
+    p.write("old.big", "1\n");
+    p.commit(&p.owner, "filter");
+    p.settings("[filter \"up\"]\n smudge = tr 1 X\n clean = tr X 1\n");
+    fs::remove_file(p.owner.join("old.big")).unwrap();
+    p.must(&p.owner, &["checkout", "-q", "old.big"]);
+    assert_eq!(
+        fs::read_to_string(p.owner.join("old.big")).unwrap(),
+        "X\n",
+        "control: the filter of an ordinary Git runs"
+    );
+}
+
+/// The agent leaves this file alone. Even so, putting the staged version aside
+/// can erase the next edit if Git thinks the two are the same.
+fn hidden_staged_edit(flag: Option<&str>, later: bool) {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    if flag == Some("--assume-unchanged") {
+        p.settings("[core]\n trustctime = false\n");
+    }
+    stage_then_edit(&case, flag, later);
+    let said = case.refused(&[OVERLOOKED]);
+    let (_, stash) = follow(&case, said);
+    assert_eq!(case.head(), case.tip());
+    assert!(bring_back(&case, &stash));
+    assert_eq!(case.content("folder/one.txt"), "8\n2\n3\n");
+    assert_eq!(
+        fs::read_to_string(p.root.join("moved/0")).unwrap(),
+        "9\n2\n3\n"
+    );
+}
+
+fn stage_then_edit(case: &Case, flag: Option<&str>, later: bool) {
+    let p = &case.project;
+    let name = "folder/one.txt";
+    let path = case.owner(name);
+    let write = |content| {
+        p.write(name, content);
+        // Older than the index, so Git can trust the time without reading the bytes.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        file.metadata().unwrap().ctime()
+    };
+    // Retry just the fixture if the clock ticked during git add.
+    for attempt in 0..3 {
+        let staged = write("8\n2\n3\n");
+        p.must(&p.owner, &["add", name]);
+        if let Some(flag) = flag {
+            hide(p, flag);
+        }
+        if later {
+            std::thread::sleep(ANOTHER_SECOND);
+        }
+        let edited = write("9\n2\n3\n");
+        if (edited > staged) == later {
+            break;
+        }
+        assert!(
+            attempt < 2,
+            "could not prepare the edit in the requested second"
+        );
+        hide(p, "--no-skip-worktree");
+        hide(p, "--no-assume-unchanged");
+        p.must(&p.owner, &["restore", "--staged", name]);
+    }
+    assert_eq!(
+        p.must(&p.owner, &["status", "--porcelain"]),
+        "M  folder/one.txt"
+    );
+    assert_eq!(p.must(&p.owner, &["show", ":folder/one.txt"]), "8\n2\n3");
+}
+
+#[test]
+fn staged_edit_hidden_by_assume_unchanged_in_a_later_second() {
+    hidden_staged_edit(Some("--assume-unchanged"), true);
+}
+
+#[test]
+fn staged_edit_with_the_same_size_and_time_in_the_same_second() {
+    hidden_staged_edit(None, false);
+}
+
+#[test]
+fn staged_edit_hidden_by_skip_worktree_in_the_same_second() {
+    hidden_staged_edit(Some("--skip-worktree"), false);
+}
+
+#[test]
+fn staged_edit_hidden_by_skip_worktree_in_a_later_second() {
+    hidden_staged_edit(Some("--skip-worktree"), true);
+}
+
+fn hidden_filtered_edit(flag: &str) {
+    for staged in [false, true] {
+        let case = Case::of(TrapProject::harmless, |p| {
+            p.write(".gitattributes", "*.big filter=same\n");
+            p.write("old.big", "base\n");
+            p.commit(&p.owner, "filter");
+            p.settings("[filter \"same\"]\n smudge = cat\n clean = cat\n");
+        });
+        let p = &case.project;
+        case.agent(|a| put(a, "old.big", "agent\n"));
+        case.diff();
+        if staged {
+            p.write("old.big", "staged\n");
+            p.must(&p.owner, &["add", "old.big"]);
+        }
+        p.must(&p.owner, &["update-index", flag, "old.big"]);
+        p.write("old.big", "owner\n");
+        assert_eq!(p.must(&p.owner, &["diff", "--name-only"]), "");
+        let said = case.refused(&["\"old.big\": not as Git has it, and Git does not see that."]);
+        let (_, stash) = follow(&case, said);
+        assert_eq!(case.head(), case.tip());
+        assert_eq!(
+            fs::read_to_string(p.root.join("moved/0")).unwrap(),
+            "owner\n"
+        );
+        if staged {
+            assert!(!stash.is_empty());
+            assert_eq!(p.must(&p.owner, &["show", "stash^2:old.big"]), "staged");
+        }
+    }
+}
+
+#[test]
+fn filtered_edit_hidden_by_assume_unchanged() {
+    hidden_filtered_edit("--assume-unchanged");
+}
+
+#[test]
+fn filtered_edit_hidden_by_skip_worktree() {
+    hidden_filtered_edit("--skip-worktree");
+}
+
+#[test]
+fn staged_edit_behind_a_converting_filter_and_skip_worktree() {
+    let case = Case::of(TrapProject::harmless, converting_filter);
+    case.agent(AGENT_NEW);
+    case.diff();
+    let p = &case.project;
+    p.write("old.big", "X staged\n");
+    p.must(&p.owner, &["add", "old.big"]);
+    p.must(&p.owner, &["update-index", "--skip-worktree", "old.big"]);
+    p.write("old.big", "X later\n");
+    let said = case.refused(&["\"old.big\": not as Git has it, and Git does not see that."]);
+    // After restore, the filter writes X again. Once the flag is clear, the
+    // owner can save the ambiguous bytes and go on to the stash.
+    let (_, stash) = follow(&case, said);
+    assert_eq!(moved(&case), 1);
+    assert!(bring_back(&case, &stash));
+    assert_eq!(case.content("old.big"), "X staged\n");
+    assert_eq!(
+        fs::read_to_string(p.root.join("moved/0")).unwrap(),
+        "X later\n"
+    );
+}
+
+#[test]
+fn staged_crlf_and_filtered_checkouts_can_be_stashed_without_moving_files() {
+    let case = Case::of(TrapProject::harmless, converting_filter);
+    case.agent(AGENT_NEW);
+    case.diff();
+    let p = &case.project;
+    p.settings("[core]\n autocrlf = true\n");
+    p.write("lines.txt", "one\r\ntwo\r\n");
+    p.write("old.big", "X and more\r\n");
+    p.must(&p.owner, &["add", "lines.txt", "old.big"]);
+    assert_eq!(p.must(&p.owner, &["show", ":lines.txt"]), "one\ntwo");
+    assert_eq!(p.must(&p.owner, &["show", ":old.big"]), "1 and more");
+    let said = case.refused(&["\"lines.txt\": staged", "\"old.big\": staged"]);
+    let (_, stash) = follow(&case, said);
+    assert_eq!(moved(&case), 0);
+    assert!(bring_back(&case, &stash));
+    assert_eq!(case.content("lines.txt"), "one\r\ntwo\r\n");
+    assert_eq!(case.content("old.big"), "X and more\r\n");
+}
+
+#[test]
+fn staged_filter_with_a_same_second_edit_keeps_both_versions() {
+    let case = Case::of(TrapProject::harmless, |p| {
+        p.write(".gitattributes", "*.txt filter=same\n");
+        put(&p.owner, "folder/one.txt", "1\n2\n3\n");
+        p.commit(&p.owner, "filter");
+        p.settings("[filter \"same\"]\n smudge = cat\n clean = cat\n");
+    });
+    case.agent(AGENT_NEW);
+    case.diff();
+    stage_then_edit(&case, None, false);
+    let said = case.refused(&[
+        STAGED,
+        "cp -pP --parents -- folder/one.txt ../saved-before-land",
+    ]);
+    assert!(said.find("cp -pP").unwrap() < said.find("git update-index").unwrap());
+    let (_, stash) = follow(&case, said);
+    assert!(bring_back(&case, &stash));
+    let saved = case.project.root.join("saved-before-land/folder/one.txt");
+    assert_eq!(fs::read_to_string(saved).unwrap(), "9\n2\n3\n");
+    assert_eq!(
+        case.project
+            .must(&case.project.owner, &["show", "stash^2:folder/one.txt"]),
+        "8\n2\n3"
+    );
+}
+
+fn newly_filtered(index: bool) {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    p.settings("[filter \"up\"]\n smudge = tr 1 X\n clean = tr X 1\n");
+    p.write(".gitattributes", "*.bin filter=up\n");
+    p.write("x.bin", "X work\n");
+    // Keep it older than the index so even status with filters off trusts the stat data.
+    File::options()
+        .write(true)
+        .open(case.owner("x.bin"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    p.must(&p.owner, &["add", "x.bin"]);
+    if index {
+        p.must(&p.owner, &["add", ".gitattributes"]);
+        // Only the index still has the filter.
+        p.write(".gitattributes", "# no filter here\n");
+    }
+    assert_eq!(p.must(&p.owner, &["show", ":x.bin"]), "1 work");
+    assert_eq!(
+        p.must(
+            &p.owner,
+            &[
+                "-c",
+                "filter.up.clean=",
+                "status",
+                "--porcelain",
+                "--",
+                "x.bin"
+            ]
+        ),
+        "A  x.bin"
+    );
+    let said = case.refused(&[
+        "\"x.bin\": staged",
+        "cp -pP --parents -- x.bin ../saved-before-land",
+    ]);
+    let (_, stash) = follow(&case, said);
+    assert_eq!(case.head(), case.tip());
+    assert_eq!(moved(&case), 0);
+    assert!(bring_back(&case, &stash));
+    assert_eq!(p.must(&p.owner, &["show", "stash^2:x.bin"]), "1 work");
+    let saved = p.root.join("saved-before-land/x.bin");
+    assert_eq!(fs::read_to_string(saved).unwrap(), "X work\n");
+}
+
+#[test]
+fn staged_filter_new_in_the_worktree_does_not_loop() {
+    newly_filtered(false);
+}
+
+#[test]
+fn staged_filter_new_in_the_index_does_not_loop() {
+    newly_filtered(true);
+}
+
+fn staged_crlf_with_lf_checkout(input: bool) {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    if input {
+        p.settings("[core]\n autocrlf = input\n");
+    } else {
+        p.write(".git/info/attributes", "*.txt text eol=lf\n");
+    }
+    p.write("folder/one.txt", "one\r\ntwo\r\n");
+    p.must(&p.owner, &["add", "folder/one.txt"]);
+    assert_eq!(p.must(&p.owner, &["show", ":folder/one.txt"]), "one\ntwo");
+    let said = case.refused(&[STAGED, "git stash push"]);
+    assert!(!said.contains("saved-before-land"), "{said}");
+    let (_, stash) = follow(&case, said);
+    assert!(bring_back(&case, &stash));
+    assert_eq!(case.content("folder/one.txt"), "one\ntwo\n");
+}
+
+#[test]
+fn staged_crlf_with_autocrlf_input_is_no_edit() {
+    staged_crlf_with_lf_checkout(true);
+}
+
+#[test]
+fn staged_crlf_with_eol_lf_is_no_edit() {
+    staged_crlf_with_lf_checkout(false);
+}
+
+#[test]
+fn crlf_is_still_an_edit_when_git_keeps_the_line_endings() {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    p.settings("[core]\n autocrlf = input\n");
+    p.write(".git/info/attributes", "*.txt -text\n");
+    p.write("folder/one.txt", "one\ntwo\n");
+    p.must(&p.owner, &["add", "folder/one.txt"]);
+    hide(p, "--assume-unchanged");
+    p.write("folder/one.txt", "one\r\ntwo\r\n");
+    assert_eq!(
+        p.must(&p.owner, &["status", "--porcelain"]),
+        "M  folder/one.txt"
+    );
+    let said = case.refused(&[OVERLOOKED]);
+    assert!(!said.contains("git stash push"), "{said}");
+}
+
+#[test]
+fn staged_mode_ignored_by_git_is_no_content_edit() {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    p.settings("[core]\n fileMode = false\n");
+    p.write("folder/one.txt", "mine\n");
+    fs::set_permissions(case.owner("folder/one.txt"), Permissions::from_mode(0o755)).unwrap();
+    p.must(&p.owner, &["add", "folder/one.txt"]);
+    assert!(
+        p.must(&p.owner, &["ls-files", "-s", "folder/one.txt"])
+            .starts_with("100644 ")
+    );
+    let said = case.refused(&[STAGED, "git stash push"]);
+    let (_, stash) = follow(&case, said);
+    assert!(bring_back(&case, &stash));
+    assert_eq!(case.content("folder/one.txt"), "mine\n");
+}
+
+#[test]
+fn ignoring_the_staged_mode_still_checks_the_content() {
+    let case = Case::new(AGENT_NEW);
+    case.project.settings("[core]\n fileMode = false\n");
+    fs::set_permissions(case.owner("folder/one.txt"), Permissions::from_mode(0o755)).unwrap();
+    stage_then_edit(&case, None, false);
+    let said = case.refused(&[OVERLOOKED]);
+    assert!(!said.contains("git stash push"), "{said}");
+}
+
+#[test]
+fn normalizing_line_endings_cannot_hide_an_edit_inside_id() {
+    let case = Case::new(AGENT_NEW);
+    let p = &case.project;
+    p.write(".git/info/attributes", "number.txt ident text eol=lf\n");
+    p.write("number.txt", "$Id: the owner's note $\r\nstaged\r\n");
+    p.must(&p.owner, &["add", "number.txt"]);
+    assert_eq!(p.must(&p.owner, &["show", ":number.txt"]), "$Id$\nstaged");
+    assert_eq!(
+        p.must(&p.owner, &["status", "--porcelain"]),
+        "M  number.txt"
+    );
+    let said = case.refused(&["\"number.txt\": not as Git has it"]);
+    assert!(!said.contains("git stash push"), "{said}");
 }
 
 // ------------------------------------------------------------------ what is in the way
@@ -1256,6 +1622,8 @@ fn follow_with(case: &Case, mut said: String, land: impl Fn() -> Output) -> (Str
             }
             if reason.contains("Git does not see that") {
                 for_file(&said, "git restore --ignore", name);
+                for_file(&said, "git update-index --no-skip-worktree", name);
+                for_file(&said, "git update-index --no-assume-unchanged", name);
             } else if reason.starts_with("a staged repository") {
                 for_file(reason, "git restore --staged", name);
             } else if reason.starts_with("in conflict") {
@@ -1263,6 +1631,18 @@ fn follow_with(case: &Case, mut said: String, land: impl Fn() -> Output) -> (Str
             }
         }
         if !steps {
+            // Follow the backup commands before the first Git command.
+            for command in said.split('`').skip(1).step_by(2) {
+                if command.starts_with("mkdir ") || command.starts_with("cp ") {
+                    let mut words = command.split(' ');
+                    let status = Command::new(words.next().unwrap())
+                        .args(words)
+                        .current_dir(owner)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "{command}");
+                }
+            }
             let before = stashes(case).len();
             // Git says with a 1 that it has found an edit.
             let refresh = case.git(&advice(&said, "git update-index"));
@@ -2710,4 +3090,274 @@ fn diff_and_land_through_both_walls() {
     assert_eq!(case.head(), third);
     assert_eq!(moved(&case), 4);
     assert!(kept(p).contains("not committed\n"));
+}
+
+// ---------------------------------------------------------------------------
+// The copy of a yard is no project
+// ---------------------------------------------------------------------------
+
+const NO_PROJECT: &str = "lies in Sandyard's own folder";
+const USE_THE_PROJECT: &str = "Use your project folder itself. `sandyard land` brings the work of \
+    the yard there.";
+
+/// The commands that start a yard, move work or let a project push, and what each says in the
+/// project itself: it gets past the look at the place.
+const WORKING: [(&[&str], &str); 5] = [
+    (&["land"], "Landed 1 commit"),
+    // The next hurdle differs between computers: the wall helper, or a session of systemd.
+    (&["diff"], ""),
+    (
+        &["admit", "Letter.txt"],
+        "Your last commit already contains this file",
+    ),
+    (
+        &["push", "on", "--app-id", "7", "--key-file", "none.pem"],
+        "has no `remote.origin.url`",
+    ),
+    // The folder is missing, so no yard starts.
+    (
+        &["run", "--read-only", "/nowhere", "--", "/usr/bin/true"],
+        "/nowhere",
+    ),
+];
+
+/// A project with one yard, and one shown commit in it.
+fn with_a_yard() -> Case {
+    Case::new(|copy| put(copy, "folder/one.txt", "agent\n"))
+}
+
+/// What the owner reads after this command in this folder, and its exit code.
+fn typed(root: &Path, folder: &Path, words: &[&str]) -> (Option<i32>, String) {
+    let mut command = program(root, folder, words[0]);
+    let output = command.args(&words[1..]).stdin(Stdio::null()).output();
+    let output = output.unwrap();
+    let said = text(&output.stdout) + &text(&output.stderr);
+    (output.status.code(), said)
+}
+
+/// This command refuses there because the place is no project.
+#[track_caller]
+fn no_project(root: &Path, folder: &Path, words: &[&str]) {
+    let (code, said) = typed(root, folder, words);
+    assert_eq!(code, Some(1), "{words:?}: {said}");
+    for part in [NO_PROJECT, USE_THE_PROJECT] {
+        assert!(said.contains(part), "{words:?}, expected {part:?}:\n{said}");
+    }
+}
+
+/// Every one of these commands refuses in this folder, and the copy stays as it was.
+#[track_caller]
+fn no_command_works_in(case: &Case, folder: &Path) {
+    println!("in {folder:?}");
+    let before = Snapshot::whole(&case.layout.copy_dir);
+    for (words, _) in WORKING {
+        no_project(&case.project.root, folder, words);
+    }
+    before.same(&Snapshot::whole(&case.layout.copy_dir));
+}
+
+/// The agent writes the Git folder of its copy, and the owner's Git would obey what is in there.
+#[test]
+fn the_copy_of_a_yard_is_no_project() {
+    let case = with_a_yard();
+    let (root, copy) = (&case.project.root, &case.layout.copy_dir);
+    // In the project itself each command gets further.
+    for (words, further) in WORKING {
+        let (_, said) = typed(root, &case.project.owner, words);
+        assert!(said.contains(further), "{words:?}: {said}");
+        assert!(!said.contains(NO_PROJECT), "{words:?}: {said}");
+    }
+    let link = root.join("link");
+    symlink(copy, &link).unwrap();
+    for folder in [copy.clone(), copy.join("folder"), link.clone()] {
+        no_command_works_in(&case, &folder);
+        // What takes something back also works in a copy.
+        let (_, said) = typed(root, &folder, &["push", "off"]);
+        assert!(!said.contains(NO_PROJECT), "{said}");
+    }
+    no_project(root, root, &["land", "--project", link.to_str().unwrap()]);
+
+    // A worktree elsewhere still has its Git folder in the copy.
+    let worktree = root.join("worktree");
+    let words = ["worktree", "add", "-q", "-b", "other"];
+    let words = [&words[..], &[worktree.to_str().unwrap()]].concat();
+    case.project.must(copy, &words);
+    no_command_works_in(&case, &worktree);
+
+    // And the other way round: only the worktree lies there.
+    let worktree = case.layout.yard_home.join("worktree");
+    let words = ["worktree", "add", "-q", "-b", "third"];
+    let words = [&words[..], &[worktree.to_str().unwrap()]].concat();
+    case.project.must(&case.project.owner, &words);
+    no_command_works_in(&case, &worktree);
+}
+
+/// No wall locks the Git folder of a repository that the agent makes itself, in its copy or in its
+/// home. Git of the owner would read the file that it names there.
+#[test]
+fn a_repository_that_an_agent_made_gets_nothing() {
+    let case = with_a_yard();
+    let root = &case.project.root;
+    let letter = root.join("outside/letter.txt");
+    let remote = "[remote \"origin\"]\n\turl = https://github.com/example/letter\n";
+    put(root, "outside/letter.txt", remote);
+    let include = format!("[include]\n\tpath = {}\n", letter.display());
+    // Git of the owner does read it in the project itself: only the file with the key is missing.
+    let (push, further) = WORKING[3];
+    let (_, said) = typed(root, &case.project.owner, push);
+    assert!(said.contains(further), "{said}");
+    case.project.settings(&include);
+    let (_, said) = typed(root, &case.project.owner, push);
+    assert!(said.contains("none.pem"), "{said}");
+    for place in [&case.layout.copy_dir, &case.layout.yard_home] {
+        let made = place.join("made");
+        fs::create_dir_all(&made).unwrap();
+        case.project.must(&made, &["init", "-q", "-b", "main"]);
+        let config = made.join(".git/config");
+        let text = fs::read_to_string(&config).unwrap() + &include;
+        fs::write(&config, text).unwrap();
+        for (words, _) in WORKING {
+            no_project(root, &made, words);
+        }
+    }
+}
+
+/// Folders of the owner that are unusual, but lawful.
+#[test]
+fn unusual_folders_of_the_owner_stop_no_project() {
+    let case = with_a_yard();
+    let (root, owner) = (&case.project.root, &case.project.owner);
+    let copy = &case.layout.copy_dir;
+    let land = |folder: &Path, vars: &[(&str, &Path)]| {
+        let mut command = program(root, folder, "land");
+        let output = command.envs(vars.iter().copied()).output().unwrap();
+        text(&output.stdout) + &text(&output.stderr)
+    };
+
+    // The folder of another user, as after `su`, and a circle of links.
+    let closed = root.join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, Permissions::from_mode(0o000)).unwrap();
+    let circle = root.join("circle");
+    symlink(&circle, &circle).unwrap();
+    for (name, place) in [
+        ("XDG_RUNTIME_DIR", closed.join("runtime")),
+        ("XDG_RUNTIME_DIR", circle.clone()),
+        ("XDG_CONFIG_HOME", closed.join("config")),
+        ("XDG_CONFIG_HOME", circle.clone()),
+    ] {
+        println!("{name} {place:?}");
+        let said = land(copy, &[(name, &place)]);
+        assert!(said.contains(NO_PROJECT), "{said}");
+        let said = land(owner, &[(name, &place)]);
+        assert!(!said.contains(NO_PROJECT), "{said}");
+        assert!(!said.contains("cannot find out where"), "{said}");
+    }
+    fs::set_permissions(&closed, Permissions::from_mode(0o700)).unwrap();
+    // The first of them has landed.
+    assert_eq!(case.content("folder/one.txt"), "agent\n");
+
+    // A folder that is a link: neither of its names helps.
+    let real = root.join("elsewhere");
+    fs::rename(root.join("share"), &real).unwrap();
+    symlink(&real, root.join("share")).unwrap();
+    let below = copy.strip_prefix(root.join("share")).unwrap();
+    for place in [real.join(below), copy.clone()] {
+        assert!(land(&place, &[]).contains(NO_PROJECT), "{place:?}");
+    }
+    assert!(!land(owner, &[]).contains(NO_PROJECT));
+
+    // A relative path counts as none, so the folders below the home hold the yards.
+    let home = root.join("home");
+    let named = |folder: &Path| land(folder, &[("XDG_DATA_HOME", Path::new("folder"))]);
+    let said = named(owner);
+    assert!(said.contains("There is no yard for the project"), "{said}");
+    assert!(!owner.join("folder/sandyard").exists());
+    let usual = home.join(".local/share/sandyard/yards/yard-1/copy");
+    folders::ensure_private_dir(&usual).unwrap();
+    case.project.must(&usual, &["init", "-q", "-b", "main"]);
+    assert!(named(&usual).contains(NO_PROJECT));
+
+    // A home that is a project itself holds Sandyard's folders and does not lie in them.
+    case.project.must(&home, &["init", "-q", "-b", "main"]);
+    let said = named(&home);
+    assert!(said.contains("There is no yard for the project"), "{said}");
+}
+
+/// An earlier version made a yard for the copy of a yard. `land` there would write through the
+/// links that the first agent has made, but the owner can still see that yard and delete it.
+#[test]
+fn a_yard_of_a_copy_does_not_land_and_can_be_deleted() {
+    let case = Case::new(|copy| put(copy, "folder/one.txt", "agent\n"));
+    let (p, copy) = (&case.project, &case.layout.copy_dir);
+    let second = in_yard(&case.paths, copy);
+    put(&second.copy_dir, "folder/two.txt", "second\n");
+    p.commit(&second.copy_dir, "agent");
+    let handover = receive(p, &second, "1");
+    show_and_record(&second.copy_meta_file, &handover, &mut vec![]).unwrap();
+
+    let outside = p.root.join("outside");
+    put(&outside, "letter.txt", "only for the owner\n");
+    let log = copy.join(".git/logs/HEAD");
+    let _ = fs::remove_file(&log);
+    symlink(outside.join("letter.txt"), &log).unwrap();
+    let before = (Snapshot::whole(&outside), Snapshot::whole(copy));
+
+    no_project(&p.root, copy, &["land"]);
+    before.0.same(&Snapshot::whole(&outside));
+    before.1.same(&Snapshot::whole(copy));
+
+    let yard = second.yard_id.as_str();
+    let start = |words: &[&str]| {
+        let (code, said) = typed(&p.root, copy, words);
+        assert!(!said.contains(NO_PROJECT), "{words:?}: {said}");
+        (code, said)
+    };
+    let (_, said) = start(&["ls"]);
+    assert!(said.contains(yard), "{said}");
+    let (_, said) = start(&["log", "--yard", yard]);
+    assert!(said.contains("no-log"), "{said}");
+    let (_, said) = start(&["stop", "--yard", yard]);
+    assert!(said.contains("not-running"), "{said}");
+    // The advice is one that the owner can follow here.
+    let (code, said) = start(&["delete", "--yard", yard]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("copy its files out by hand"), "{said}");
+    assert!(!said.contains("sandyard land"), "{said}");
+    let (code, said) = start(&["delete", "--force", "--yard", yard]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!second.yard_dir.exists());
+    before.0.same(&Snapshot::whole(&outside));
+    before.1.same(&Snapshot::whole(copy));
+}
+
+/// Only what lies in Sandyard's folders is refused, not what lies beside them or has such a name.
+#[test]
+fn a_project_beside_the_folders_of_sandyard_works() {
+    for name in [
+        "share/shop",
+        "share/sandyard-notes/yards/shop",
+        "shop/sandyard/yards/1/copy",
+    ] {
+        let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let mut project = TrapProject::harmless(folder.path());
+        let place = project.root.join(name);
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        fs::rename(&project.owner, &place).unwrap();
+        project.owner = place;
+        let paths = SandyardPaths::with_base(&project.root);
+        let layout = in_yard(&paths, &project.owner);
+        let base = project.head(&project.owner);
+        let case = Case {
+            base,
+            project,
+            paths,
+            layout,
+            _folder: folder,
+        };
+        case.agent(|copy| put(copy, "new.txt", "agent\n"));
+        case.diff();
+        case.lands();
+        assert_eq!(case.content("new.txt"), "agent\n", "{name}");
+    }
 }

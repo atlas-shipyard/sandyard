@@ -12,17 +12,16 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::log::read_run_log;
 use crate::printed;
-use crate::run::texts;
+use crate::run::{Dropped, Viewer, search_log, texts};
 use crate::service::{forget_yard_service, run_cleanup_role, service_result};
 use crate::supervisor::running;
 use crate::terminal::{
     ChannelOutcome, ReplayTap, connect_launcher_channel_detachable, open_attach_session,
 };
 use crate::types::{
-    EndReason, LogEvent, ProjectIdentity, REFUSAL_EXIT_CODE, Refusal, RefusalKind, RunEnd, RunId,
-    RunMode, RunOutcome, SandyardPaths, SandyardResult, YardId, escape_control_chars,
+    EndReason, ProjectIdentity, REFUSAL_EXIT_CODE, Refusal, RefusalKind, RunEnd, RunId, RunMode,
+    RunOutcome, SandyardPaths, SandyardResult, YardId, escape_control_chars,
 };
 use crate::unattended::logout_warning_for_detached;
 use crate::yards::{find_existing_yard, identify_project, name_in_commands};
@@ -39,6 +38,10 @@ const BUFFER_PIECE: usize = 4096;
 /// Wait time for an ended run's transient systemd unit to settle when a run finishes while
 /// attached. Matches `run.rs::END_TIME`.
 const END_TIME: Duration = Duration::from_secs(35);
+
+/// How long the log may take to explain why the supervisor let go of this terminal. If the run goes
+/// on, the owner waits this long to hear so.
+const LET_GO_TIME: Duration = Duration::from_secs(3);
 
 /// Message shown to a terminal when a second `sandyard attach` takes its session over.
 pub(crate) const TAKEN_OVER_MESSAGE: &str = "\nThis session was taken by another terminal.\n";
@@ -481,9 +484,17 @@ fn finish_attached(
 
     // If the socket broke without a final message from the supervisor, check whether the run is
     // still alive (for example if the supervisor let go of a stalled viewer) before touching the
-    // service.
+    // service. A supervisor that let go at the end writes that and the end into the log a moment
+    // later.
+    let mut cut = None;
     if end.reason == EndReason::SupervisorError && end.log_path.is_none() {
-        if service_result(run_id).is_err_and(|e| e.kind == RefusalKind::YardRunning) {
+        let log = paths.run_log_path(run_id);
+        let found = search_log(&log, Viewer::Attached, LET_GO_TIME, || {
+            service_result(run_id).is_ok()
+        });
+        if found.end.is_none()
+            && service_result(run_id).is_err_and(|e| e.kind == RefusalKind::YardRunning)
+        {
             tell(&format!(
                 "\nThe connection to run {run_id} closed, and the run goes on.\n\
                  To return: {}\n\
@@ -492,8 +503,10 @@ fn finish_attached(
             ));
             return Ok(REFUSAL_EXIT_CODE);
         }
-        if let Some(logged) = read_end_from_log(&paths.run_log_path(run_id)) {
+        cut = found.dropped.map(Dropped::text);
+        if let Some(logged) = found.end {
             end = logged;
+            cut.get_or_insert_with(|| texts::end_was_not_told().to_owned());
         }
     }
 
@@ -509,13 +522,25 @@ fn finish_attached(
             tell(&texts::warning(&e.message));
         }
     }
-    tell(&texts::end(run_id, RunMode::Interactive, &end, false));
+    if let Some(cut) = &cut {
+        tell(cut);
+    }
+    tell(&texts::end(
+        run_id,
+        RunMode::Interactive,
+        &end,
+        cut.is_some(),
+    ));
     let nothing_to_show = matches!(
         end.reason,
         EndReason::StartRefused | EndReason::CommandNotStarted | EndReason::TerminalClosed
     );
     if !nothing_to_show {
         crate::run::short_report(paths, project, yard);
+    }
+    // A script that saw a 0 would take the shortened output for the whole one.
+    if cut.is_some() {
+        return Ok(REFUSAL_EXIT_CODE);
     }
     Ok(end
         .exit_code
@@ -533,26 +558,6 @@ fn wait_for_service_end(run_id: &RunId) -> Option<EndReason> {
             _ => return None,
         }
     }
-}
-
-fn read_end_from_log(log_path: &Path) -> Option<RunEnd> {
-    let log = read_run_log(log_path).ok()?;
-    log.events.into_iter().find_map(|event| match event {
-        LogEvent::End {
-            reason,
-            exit_code,
-            nono_audit,
-            ..
-        } => Some(RunEnd {
-            reason,
-            exit_code,
-            signal: None,
-            nono_audit,
-            log_path: Some(log_path.to_owned()),
-            blocked_hints: Vec::new(),
-        }),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

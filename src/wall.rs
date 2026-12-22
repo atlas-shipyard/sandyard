@@ -667,7 +667,8 @@ fn end_of_link(link: &Path, target: &Path) -> Option<PathBuf> {
 ///
 /// The kernel keyrings of the owner belong to no mount and no namespace: the wall helper forbids
 /// `keyctl`, `add_key` and `request_key` before it becomes bubblewrap. Their names are in two files
-/// of `/proc`, which are covered here.
+/// of `/proc`, which are covered here. The helper also forbids the calls that open a mount which is
+/// not yet attached (`fsopen`, `fspick`, `open_tree`, `open_tree_attr`).
 pub fn build_mount_plan(inputs: WallInputs) -> SandyardResult<MountPlan> {
     build_mount_plan_showing(inputs, Vec::new())
 }

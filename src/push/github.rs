@@ -43,7 +43,10 @@ use crate::types::{
     ProjectIdentity, RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp,
     YardId, escape_control_chars,
 };
-use crate::yards::{find_existing_yard, identify_project, names, optional, regular, wait_lock};
+use crate::yards::{
+    find_existing_yard, identify_project, identify_project_to_use, names, optional, regular,
+    wait_lock,
+};
 
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_PORT: u16 = 443;
@@ -694,7 +697,7 @@ fn run_push_on_inner(
 ) -> SandyardResult<()> {
     make_process_non_dumpable()?;
     let project_dir = resolve_project_dir(project)?;
-    let project_identity = identify_project(&project_dir)?;
+    let project_identity = identify_project_to_use(paths, &project_dir)?;
     if let Some(explicit_yard) = yard {
         find_existing_yard(paths, &project_identity, None, Some(explicit_yard))?;
     }
@@ -1328,10 +1331,14 @@ fn parse_github_timestamp(raw: &str) -> Result<Timestamp, String> {
     }
 }
 
-pub(crate) fn best_effort_revoke_token(endpoint: &GitHubEndpoint, token: &SecretBytes) {
-    if let Ok(mut resp) = https_json_request(endpoint, "DELETE", "/installation/token", token, None)
-    {
-        resp.zero_body();
+/// Returns whether the token is dead now: GitHub has revoked it, or does not know it any more.
+pub(crate) fn best_effort_revoke_token(endpoint: &GitHubEndpoint, token: &SecretBytes) -> bool {
+    match https_json_request(endpoint, "DELETE", "/installation/token", token, None) {
+        Ok(mut resp) => {
+            resp.zero_body();
+            matches!(resp.status, 204 | 401)
+        }
+        Err(_) => false,
     }
 }
 

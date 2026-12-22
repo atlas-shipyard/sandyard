@@ -45,7 +45,7 @@ use crate::types::{
 use crate::unattended::{detect_run_mode, logout_warning, logout_warning_for_detached};
 use crate::wall::read_only_places;
 use crate::yards::{
-    YardLock, acquire_yard, cleanup_abandoned_temp_dirs, identify_project, name_in_commands,
+    YardLock, acquire_yard, cleanup_abandoned_temp_dirs, identify_project_to_use, name_in_commands,
     read_copy_metadata, yards_in_use,
 };
 
@@ -87,7 +87,7 @@ pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult
     given_variables(&request.env)?;
     let preset = request.preset.map(get_preset).transpose()?;
     clean_up(paths);
-    let project = identify_project(&request.project_dir)?;
+    let project = identify_project_to_use(paths, &request.project_dir)?;
     let yard = request.yard.as_ref();
     let (layout, lock) = acquire_yard(paths, &project, request.preset, yard)?;
     if layout.staging_dir.is_some() && yard.is_none() {
@@ -1033,7 +1033,9 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
     if was_cut_off(start, &outcome) {
         let (run, log) = (&start.run_id, start.paths.run_log_path(&start.run_id));
         // Only a clear answer means that the run has ended.
-        let found = search_log(&log, END_TIME, || service_result(run).is_ok());
+        let found = search_log(&log, Viewer::First, END_TIME, || {
+            service_result(run).is_ok()
+        });
         dropped = found.dropped;
         match (found.end, &dropped) {
             (Some(end), _) => outcome = Ok(RunOutcome::Finished(end)),
@@ -1046,11 +1048,8 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
     }
     let mut outcome = settle(start, outcome);
     if let Ok(RunOutcome::Finished(end)) = &mut outcome {
-        match &dropped {
-            Some(Dropped::During) => tell(&texts::went_on_alone()),
-            Some(Dropped::AtTheEnd) => tell(&texts::rest_is_gone()),
-            Some(Dropped::Perhaps) => tell(texts::output_may_be_missing()),
-            None => (),
+        if let Some(dropped) = dropped {
+            tell(&dropped.text());
         }
         let is_cut = dropped.is_some();
         tell(&texts::end(&start.run_id, start.mode, end, is_cut));
@@ -1233,31 +1232,62 @@ fn was_cut_off(start: &SupervisorStartSpec, outcome: &SandyardResult<RunOutcome>
         )
 }
 
-#[derive(Debug, PartialEq)]
-enum Dropped {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Dropped {
     During,
     AtTheEnd,
     /// The supervisor could not write everything into the log, so a line about it may be missing.
     Perhaps,
 }
 
+impl Dropped {
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::During => texts::went_on_alone(),
+            Self::AtTheEnd => texts::rest_is_gone(),
+            Self::Perhaps => texts::output_may_be_missing().to_owned(),
+        }
+    }
+}
+
 /// What the log says about a run that has cut off its launcher.
 #[derive(Debug)]
-struct Found {
-    dropped: Option<Dropped>,
-    end: Option<RunEnd>,
-    service_ended: bool,
+pub(crate) struct Found {
+    pub dropped: Option<Dropped>,
+    pub end: Option<RunEnd>,
+    pub service_ended: bool,
+}
+
+/// Whose output was perhaps cut off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Viewer {
+    /// The terminal that has started the run.
+    First,
+    /// The last one that was attached. What was dropped before it came is not its own output.
+    Attached,
 }
 
 /// Waits until the log explains why the connection ended, until the service has ended without an
 /// explanation, or until the time is over. The supervisor writes its line a moment after it has
 /// let go.
-fn search_log(log: &Path, limit: Duration, mut service_ended: impl FnMut() -> bool) -> Found {
+pub(crate) fn search_log(
+    log: &Path,
+    viewer: Viewer,
+    limit: Duration,
+    mut service_ended: impl FnMut() -> bool,
+) -> Found {
     let by = Instant::now() + limit;
     loop {
         // In this order: what an ended service has written is there.
         let service_ended = service_ended();
-        let events = read_run_log(log).map_or(Vec::new(), |log| log.events);
+        let mut events = read_run_log(log).map_or(Vec::new(), |log| log.events);
+        if viewer == Viewer::Attached
+            && let Some(came) = events
+                .iter()
+                .rposition(|event| matches!(event, LogEvent::Attached { .. }))
+        {
+            events.drain(..came);
+        }
         let mut dropped = events.iter().find_map(|event| match event {
             LogEvent::Problem { message, .. } if message == texts::OUTPUT_DROPPED => {
                 Some(Dropped::During)
@@ -1923,7 +1953,7 @@ mod tests {
             record_event(&mut log, start).unwrap();
             // One more line at each look, from the third one on.
             let (mut looks, mut lines) = (0, lines.into_iter());
-            let found = search_log(&paths.run_log_path(&run_id), limit, || {
+            let found = search_log(&paths.run_log_path(&run_id), Viewer::First, limit, || {
                 looks += 1;
                 if looks > 2 {
                     match lines.next() {
@@ -1946,8 +1976,25 @@ mod tests {
             assert!(!found.service_ended);
         }
 
+        // What was dropped before a terminal was attached is not missing in that terminal.
+        let run_id = RunId::new("run-0").unwrap();
+        let mut log = crate::log::open_run_log(&paths, &RunId::new("again").unwrap()).unwrap();
+        let bytes = std::fs::read(paths.run_log_path(&run_id)).unwrap();
+        assert!(!bytes.is_empty());
+        std::fs::write(&log.path, &bytes).unwrap();
+        log.bytes_written = bytes.len() as u64;
+        record_event(&mut log, LogEvent::Attached { time }).unwrap();
+        record_event(&mut log, last(EndReason::CommandExited)).unwrap();
+        for (viewer, dropped) in [
+            (Viewer::First, Some(Dropped::During)),
+            (Viewer::Attached, None),
+        ] {
+            let found = search_log(&log.path, viewer, limit, || false);
+            assert_eq!((found.dropped, stopped(&found.end)), (dropped, seven));
+        }
+
         // Without any line, a service that has ended is the end of the search.
-        let found = search_log(&place("nothing"), limit, || true);
+        let found = search_log(&place("nothing"), Viewer::First, limit, || true);
         assert!(found.dropped.is_none() && found.end.is_none() && found.service_ended);
     }
 

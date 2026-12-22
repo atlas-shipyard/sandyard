@@ -88,8 +88,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           # tcpdump is for the doorway. The agent of `complete` makes a folder of Python. Grok Build
-          # comes compressed with brotli.
-          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump python3-venv brotli >/dev/null
+          # comes compressed with brotli. One test of the yards needs a disk that takes capital and
+          # small letters for the same.
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump python3-venv brotli ntfs-3g >/dev/null
           dpkg-query -W bubblewrap
 
       # GitHub keeps the services of its user running without a login. An ordinary computer does
@@ -281,10 +282,12 @@ jobs:
           systemctl --user show -p Version
           cargo test --all-targets -- --show-output 2>&1 | tee target/run-tests.log
           # The small yards of tests/live.rs run only here, so here they must have run. So does the
-          # test of tests/read_only.rs with bind mounts, which needs the rule for Bubblewrap.
+          # test of tests/read_only.rs with bind mounts, which needs the rule for Bubblewrap, and the
+          # test of tests/yards.rs with a disk of its own.
           for test in in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
             in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked \
-            a_bind_mount_does_not_hide_where_a_folder_lies; do
+            a_bind_mount_does_not_hide_where_a_folder_lies \
+            a_copy_in_other_letters_is_no_project; do
             grep -qx "test $test \.\.\. ok" target/run-tests.log || { echo "$test did not pass"; exit 1; }
             if grep "SKIPPED $test" target/run-tests.log; then exit 1; fi
           done

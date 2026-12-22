@@ -122,8 +122,10 @@ pub fn run_delete_command(
     }
     let sign_ins = sign_ins(&layout);
     let copies = count(view.held.len() as u64, "copy", "copies");
+    // Only for the advice.
+    let in_a_yard = matches!(yards::own_place(paths, &project), Ok(Some(_)));
     // Undo replaces a copy, so never recommend it while that copy may hold unique work.
-    if !force && let Some(mut refusal) = view.refusal(&layout.yard_id, dry_run) {
+    if !force && let Some(mut refusal) = view.refusal(&layout.yard_id, dry_run, in_a_yard) {
         match crate::checkpoint::checkpoint_summary(&layout) {
             Ok(None) => {}
             Ok(Some((n, _))) => {
@@ -292,7 +294,7 @@ impl View {
     }
 
     /// Without a clear answer for every copy there is one too.
-    fn refusal(&self, yard: &YardId, dry_run: bool) -> Option<Refusal> {
+    fn refusal(&self, yard: &YardId, dry_run: bool, in_a_yard: bool) -> Option<Refusal> {
         if self.held.is_empty() {
             return None;
         }
@@ -336,12 +338,18 @@ impl View {
             hint += REMOVE_WORKTREES;
             hint += "\n";
         }
-        hint += &format!(
-            "To keep commits, run `{}` and `{}` in the folder of that copy. To keep anything else, \
-             start the agent there again and ask it to commit its files and to merge its branches.",
-            in_that_folder("sandyard diff"),
-            in_that_folder("sandyard land")
-        );
+        if in_a_yard {
+            hint += "This yard was made for the copy of another yard, where `sandyard run`, `diff` \
+                     and `land` refuse. To keep something, copy its files out by hand.";
+        } else {
+            hint += &format!(
+                "To keep commits, run `{}` and `{}` in the folder of that copy. To keep anything \
+                 else, start the agent there again and ask it to commit its files and to merge its \
+                 branches.",
+                in_that_folder("sandyard diff"),
+                in_that_folder("sandyard land")
+            );
+        }
         unsafe_ones.retain(|(held, _)| held.is_gone());
         let mut projects = unsafe_ones
             .iter()
@@ -728,7 +736,10 @@ mod tests {
     #[test]
     fn every_copy_needs_a_clear_answer() {
         let yard = YardId::new("yard-1").unwrap();
-        let code = |view: View| view.refusal(&yard, false).map(|refusal| refusal.code);
+        let code = |view: View| {
+            view.refusal(&yard, false, false)
+                .map(|refusal| refusal.code)
+        };
         assert_eq!(code(view(0, |_| Ok(with(0, 0)))), None);
         assert_eq!(code(view(3, |_| Ok(with(0, 7)))), None);
         let one = |n| Ok(with(u64::from(n == 2), 0));

@@ -498,9 +498,10 @@ impl SandyardPaths {
             )
         })?;
         let env_or = |var: &str, fallback: PathBuf| {
+            // A relative path would name another folder in each project. The XDG rules ignore it.
             std::env::var_os(var)
-                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
                 .unwrap_or(fallback)
         };
         let state_base = env_or("XDG_STATE_HOME", home.join(".local/state"));

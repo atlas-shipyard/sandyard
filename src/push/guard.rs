@@ -18,9 +18,10 @@
 //! an answer that names Git LFS.
 //!
 //! The push token is minted through [`crate::push::github`] when the route has none, or when the
-//! one it has is near its end ([`MintedToken::needs_renewal`]). It is added to the request to
-//! GitHub, outside of the yard, and never goes back to the yard: the route copies no header of
-//! GitHub's answer but its type, and never follows a redirect.
+//! one it has is near its end ([`MintedToken::needs_renewal`]). The old one is revoked when no
+//! request uses it any more. The token is added to the request to GitHub, outside of the yard, and
+//! never goes back to the yard: the route copies no header of GitHub's answer but its type, and
+//! never follows a redirect.
 //!
 //! Each push is logged, allowed or refused, with its reference and both commits (F79). A forced
 //! update is found after the push by asking GitHub whether the old commit lies in the history of
@@ -29,15 +30,14 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::push::github::{
     ActivePushError, GitHubEndpoint, MintedToken, TokenMintRequest, api_endpoint,
     best_effort_revoke_token, git_endpoint, mint_installation_token, verify_active_push,
     verify_active_push_state,
 };
-use crate::secrets::SecretBytes;
 use crate::types::{
     ConnectionDecision, LogEvent, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp,
     YardId,
@@ -58,6 +58,8 @@ const MAX_PUSH_LINES: usize = 4096;
 const MAX_REF: usize = 255;
 /// What the route reads of a refused push before it answers, so that Git sees the answer.
 const MAX_DRAIN: u64 = 64 * 1024 * 1024;
+/// The least time between two lines in the log about tokens that GitHub did not revoke.
+const NOT_REVOKED_REST: Duration = Duration::from_secs(60);
 /// The longest line of a pkt-line stream.
 const MAX_PKT: usize = 65520;
 
@@ -121,7 +123,38 @@ impl GitRoute {
 /// The Git route of one run: its repository, and the push token while it is good.
 pub struct GitState {
     pub route: GitRoute,
-    token: Mutex<Option<MintedToken>>,
+    token: Mutex<Option<Arc<MintedToken>>>,
+    /// Tokens that no new request gets any more. Each is revoked when no request uses it.
+    given_up: Mutex<Vec<Arc<MintedToken>>>,
+    not_revoked: Mutex<NotRevoked>,
+}
+
+/// The failed revocations that the log does not have yet.
+#[derive(Default)]
+struct NotRevoked {
+    count: u64,
+    logged: Option<Instant>,
+}
+
+impl NotRevoked {
+    /// What the log says at `now`, if anything: at most one line in [`NOT_REVOKED_REST`], so that
+    /// many connections cannot fill the log. It never names a token.
+    fn message(&mut self, now: Instant) -> Option<String> {
+        let rests = |last| now.saturating_duration_since(last) < NOT_REVOKED_REST;
+        if self.count == 0 || self.logged.is_some_and(rests) {
+            return None;
+        }
+        self.logged = Some(now);
+        Some(match std::mem::take(&mut self.count) {
+            1 => "GitHub did not revoke a push token of this run when Sandyard asked for it. The \
+                  token never was in the yard, and ends by itself within the hour."
+                .to_owned(),
+            n => format!(
+                "GitHub did not revoke {n} push tokens of this run when Sandyard asked for it. \
+                 They never were in the yard, and each ends by itself within the hour."
+            ),
+        })
+    }
 }
 
 /// Why preparing a request to GitHub failed before sending it.
@@ -137,10 +170,12 @@ impl GitState {
         Self {
             route,
             token: Mutex::new(None),
+            given_up: Mutex::default(),
+            not_revoked: Mutex::default(),
         }
     }
 
-    /// Checks the stored pushing state without decrypting the App key or revoking a cached token.
+    /// Checks the stored pushing state without decrypting the App key or revoking a token.
     fn check_active(&self) -> Result<u64, ActivePushError> {
         verify_active_push_state(
             &self.route.paths,
@@ -152,37 +187,30 @@ impl GitState {
         .map(|(target, _)| target.repository_id)
     }
 
-    /// Checks the stored pushing state, dropping and revoking any cached token on failure.
+    /// Checks the stored pushing state, dropping and revoking every token of the run on failure.
     fn check_active_or_revoke(&self) -> Result<u64, OpenError> {
         self.check_active().map_err(|err| {
-            self.revoke_cached_token();
+            self.revoke_all_tokens();
             OpenError::Refused(err)
         })
     }
 
     /// Verifies that pushing is still on for this yard, repository, and App, then returns a valid
     /// push token (reusing the cached one if still valid for the same repository, or minting a new
-    /// one). On any verification failure, drops and revokes any cached token before returning.
-    fn token(&self) -> Result<SecretBytes, OpenError> {
+    /// one). On any verification failure, drops and revokes every token before returning.
+    ///
+    /// The request holds the token until its connection to GitHub is closed. So a token that is
+    /// renewed meanwhile is not revoked under a push that still uses it.
+    fn token(&self) -> Result<Arc<MintedToken>, OpenError> {
         let repository_id = self.check_active_or_revoke()?;
-        let mut mismatch_token = None;
         {
             let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref existing) = *held {
-                if existing.repository_id() != repository_id {
-                    mismatch_token = held.take();
-                } else if !existing.needs_renewal() {
-                    let bytes = existing.token_bytes().to_vec();
-                    return Ok(SecretBytes::new(bytes));
-                } else {
-                    *held = None;
+                if existing.repository_id() == repository_id && !existing.needs_renewal() {
+                    return Ok(Arc::clone(existing));
                 }
+                self.give_up(held.take());
             }
-        }
-        if let Some(old) = mismatch_token
-            && let Ok(endpoint) = api_endpoint(&self.route.paths)
-        {
-            best_effort_revoke_token(&endpoint, old.token_secret());
         }
         let active = match verify_active_push(
             &self.route.paths,
@@ -193,7 +221,7 @@ impl GitState {
         ) {
             Ok(active) => active,
             Err(err) => {
-                self.revoke_cached_token();
+                self.revoke_all_tokens();
                 return Err(OpenError::Refused(err));
             }
         };
@@ -211,47 +239,80 @@ impl GitState {
         // Re-check once after minting so `sandyard push off` running concurrently does not cache
         // or send the freshly minted token.
         if let Err(err) = self.check_active() {
-            best_effort_revoke_token(&endpoint, minted.token_secret());
-            self.revoke_cached_token();
+            self.revoke(&minted);
+            self.revoke_all_tokens();
             return Err(OpenError::Refused(err));
         }
         // If a concurrent connection already cached a valid token for this repository, reuse it
-        // and revoke our unused one outside the lock so no in-flight request is interrupted and no
-        // extra token stays alive.
-        let (token, discard) = {
-            let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref existing) = *held
-                && existing.repository_id() == minted.repository_id()
-                && !existing.needs_renewal()
-            {
-                (
-                    SecretBytes::new(existing.token_bytes().to_vec()),
-                    Some(minted),
-                )
-            } else {
-                let token = SecretBytes::new(minted.token_bytes().to_vec());
-                (token, held.replace(minted))
-            }
-        };
-        if let Some(old) = discard {
-            best_effort_revoke_token(&endpoint, old.token_secret());
-        }
-        Ok(token)
-    }
-
-    /// Drops any cached token and asks GitHub to revoke it (best effort, never holding the lock).
-    fn revoke_cached_token(&self) {
-        let old = self.token.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(minted) = old
-            && let Ok(endpoint) = api_endpoint(&self.route.paths)
+        // and give up our unused one, so that no extra token stays alive.
+        let minted = Arc::new(minted);
+        let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *held
+            && existing.repository_id() == minted.repository_id()
+            && !existing.needs_renewal()
         {
-            best_effort_revoke_token(&endpoint, minted.token_secret());
+            self.give_up(Some(minted));
+            return Ok(Arc::clone(existing));
+        }
+        self.give_up(held.replace(Arc::clone(&minted)));
+        Ok(minted)
+    }
+
+    /// Asks GitHub to revoke `token` (best effort, never while a lock is held).
+    fn revoke(&self, token: &MintedToken) {
+        let endpoint = api_endpoint(&self.route.paths);
+        if !endpoint.is_ok_and(|e| best_effort_revoke_token(&e, token.token_secret())) {
+            self.not_revoked().count += 1;
         }
     }
 
-    /// Forgets the token, after GitHub has refused it.
-    fn forget_token(&self) {
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Drops the cached token and every one that was given up, and revokes them at once, also
+    /// under a request that still uses one: its permission is gone too.
+    fn revoke_all_tokens(&self) {
+        let cached = self.token.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let given_up = std::mem::take(&mut *self.given_up());
+        for old in cached.into_iter().chain(given_up) {
+            self.revoke(&old);
+        }
+    }
+
+    fn given_up(&self) -> MutexGuard<'_, Vec<Arc<MintedToken>>> {
+        self.given_up.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn not_revoked(&self) -> MutexGuard<'_, NotRevoked> {
+        self.not_revoked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps a token until [`Self::revoke_given_up`]. For one out of the cache the caller still
+    /// holds the lock of the cache, so [`Self::revoke_all_tokens`] finds it in one of the two.
+    fn give_up(&self, old: Option<Arc<MintedToken>>) {
+        self.given_up().extend(old);
+    }
+
+    /// Revokes the given up tokens that no request uses any more. Each connection asks for this
+    /// at its end, so the last one that used a token revokes it.
+    fn revoke_given_up(&self) {
+        let unused: Vec<_> = self
+            .given_up()
+            .extract_if(.., |old| Arc::strong_count(old) == 1)
+            .collect();
+        for old in unused {
+            self.revoke(&old);
+        }
+    }
+
+    /// After a `401`: gives up the token of that request, if it is still the cached one. Another
+    /// connection may have put a new one in its place, which GitHub has not refused.
+    fn forget_token(&self, answer: &Answer) {
+        let refused = &answer.body.inner.get_ref().token;
+        let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        if held
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, refused))
+        {
+            self.give_up(held.take());
+        }
     }
 }
 
@@ -300,6 +361,13 @@ pub fn serve(connection: UnixStream, state: &GitState, log: Log) -> SandyardResu
         Request::ReceivePack => receive_pack(state, log, &head, &mut yard, &mut answer),
     }
     let _ = answer.shutdown(std::net::Shutdown::Write);
+    // Only now: the yard has its answer, so it does not wait for a slow revocation.
+    state.revoke_given_up();
+    let message = state.not_revoked().message(Instant::now());
+    if let Some(message) = message {
+        let time = Timestamp::now();
+        log(&LogEvent::Problem { time, message });
+    }
     Ok(())
 }
 
@@ -1152,7 +1220,27 @@ fn copy_holding_last(
 // GitHub
 // ---------------------------------------------------------------------------
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+/// A connection to GitHub, with the token of its request for as long as it is open.
+struct Tls {
+    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+    token: Arc<MintedToken>,
+}
+
+impl Read for Tls {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Tls {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 /// The answer of GitHub, with its body still to be read.
 struct Answer {
@@ -1174,12 +1262,13 @@ fn open_request(
     state.check_active_or_revoke()?;
     let endpoint =
         git_endpoint(&state.route.paths).map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
-    let mut tls = endpoint
+    let stream = endpoint
         .connect_blocking(GITHUB_IDLE)
         .map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
     // Ask again after the TLS handshake completes so `push off` during a slow handshake refuses
     // before any request byte is written.
     let token = state.token()?;
+    let mut tls = Tls { stream, token };
     let mut request = String::with_capacity(512);
     let _ = write!(
         request,
@@ -1220,7 +1309,7 @@ fn open_request(
     }
     request.push_str("Connection: close\r\nAuthorization: Basic ");
     let mut credential = b"x-access-token:".to_vec();
-    credential.extend_from_slice(token.as_bytes());
+    credential.extend_from_slice(tls.token.token_bytes());
     let mut bytes = request.into_bytes();
     bytes.extend(base64(&credential));
     bytes.extend_from_slice(b"\r\n\r\n");
@@ -1344,7 +1433,7 @@ fn answer_head(
 /// Answers the yard when GitHub did not answer with `200`: its status, never its headers or body.
 fn not_ok(state: &GitState, answer: &Answer, yard: &mut UnixStream) {
     if answer.status == 401 {
-        state.forget_token();
+        state.forget_token(answer);
     }
     let status = if answer.status == 404 { 404 } else { 502 };
     let body = format!(
@@ -1368,7 +1457,7 @@ fn fetch_refs(state: &GitState, log: Log, head: &Head, service: Service, yard: &
         let opened = open_request(state, "GET", &suffix, head, service, Framing::Length(0));
         let answer = opened.and_then(|(_, tls)| read_answer(tls).map_err(OpenError::Gateway));
         match answer {
-            Ok(answer) if answer.status == 401 && tries == 1 => state.forget_token(),
+            Ok(answer) if answer.status == 401 && tries == 1 => state.forget_token(&answer),
             Ok(answer) => break answer,
             Err(OpenError::Refused(err)) => {
                 refuse(state, log, yard, Status::Forbidden, err.code(), None);
@@ -1675,9 +1764,9 @@ fn forward_push(
         Ok(()) => true,
         Err(StreamError::Io) => false,
         Err(StreamError::Refused(err)) => {
-            let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+            let _ = tls.stream.sock.shutdown(std::net::Shutdown::Both);
             drop(tls);
-            state.revoke_cached_token();
+            state.revoke_all_tokens();
             if log_refused_push(state, log, &parsed, err.code()) {
                 send_refusal(yard, Status::Forbidden, err.code(), false, &state.route);
             }
@@ -1814,6 +1903,9 @@ fn ask_fast_forward(state: &GitState, old: &str, new: &str) -> Option<bool> {
     tls.write_all(&body).ok()?;
     tls.flush().ok()?;
     let mut answer = read_answer(tls).ok()?;
+    if answer.status == 401 {
+        state.forget_token(&answer);
+    }
     if answer.status != 200 {
         return None;
     }
@@ -2294,5 +2386,25 @@ mod tests {
         assert_eq!(base64(b"fo"), b"Zm8=");
         assert_eq!(base64(b"foo"), b"Zm9v");
         assert_eq!(base64(b"x-access-token:abc"), b"eC1hY2Nlc3MtdG9rZW46YWJj");
+    }
+
+    /// Many failed revocations give one line at once and one more after a minute, with the number
+    /// of all that came in between.
+    #[test]
+    fn failed_revocations_are_logged_once_a_minute_with_their_number() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut failed = NotRevoked::default();
+        assert_eq!(failed.message(at(0)), None, "nothing has failed");
+        failed.count += 1;
+        let first = failed.message(at(0)).unwrap();
+        assert!(first.contains("did not revoke a push token"), "{first}");
+        for second in 1..60 {
+            failed.count += 1;
+            assert_eq!(failed.message(at(second)), None, "{second}");
+        }
+        let next = failed.message(at(60)).unwrap();
+        assert!(next.contains("did not revoke 59 push tokens"), "{next}");
+        assert_eq!(failed.message(at(200)), None, "all are in the log");
     }
 }
