@@ -41,6 +41,14 @@ h1, h2, h3, strong, b { color: var(--ink); font-weight: 800 }
 h1, h2, h3 { letter-spacing: -.045em; line-height: 1.16; margin: 0 }
 .label { font: 700 13px/1.5 var(--mono); text-transform: uppercase; color: var(--green); letter-spacing: .09em }
 code, pre { font-family: var(--mono); font-size: .92em }
+.command { position: relative; min-width: 0 }
+.command pre { padding-top: 52px }
+.copy {
+  position: absolute; top: 9px; right: 10px; height: 34px; width: auto; padding: 0 13px;
+  font: 750 14px Manrope, sans-serif; border-radius: 6px; border-color: #75948e; color: #a8e9c7;
+}
+.copy:hover { background: #234854; border-color: #a8e9c7 }
+.copy:focus-visible { outline-color: #ffce83; outline-offset: 2px }
 .hills { height: clamp(96px, 11vw, 200px); overflow: hidden; background: center bottom/100% 100% no-repeat var(--ridge); image-rendering: pixelated }
 .hills div { height: 100%; background: center bottom/100% 100% no-repeat var(--forest) }
 .hills { --ridge: url(ridge.png); --forest: url(hills.png) }

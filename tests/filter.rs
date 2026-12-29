@@ -742,7 +742,7 @@ fn a_yard_that_does_not_read_stops_only_its_own_connection() {
         assert_eq!(status, 200);
         other.write_all(b"hello").unwrap();
         other.read_exact(&mut [0; 5]).unwrap();
-        assert!(memory_of(&filter) < 32 * 1024);
+        assert!(memory_of(&filter) < FILTER_MEMORY);
     });
 }
 
@@ -793,7 +793,16 @@ fn when_all_places_are_taken_the_next_connection_is_refused_with_a_reason() {
                 yard
             })
             .collect();
-        assert!(memory_of(&filter) < 32 * 1024, "{}", memory_of(&filter));
+        // More than the buffers of a connection hold, in both directions, so that all are in use.
+        for yard in &mut open {
+            yard.write_all(&[b'x'; 60_000]).unwrap();
+        }
+        for yard in &mut open {
+            yard.read_exact(&mut [0; 60_000]).unwrap();
+        }
+        // The limit leaves out every page of a file, such as the program and its libraries, and what
+        // Linux keeps for the sockets outside the process. Growth there does not make this test red.
+        assert!(memory_of(&filter) < FILTER_MEMORY, "{}", memory_of(&filter));
         for _ in 0..3 {
             assert_eq!(status(&mut filter.send(b"")), 503);
             assert_eq!(filter.event().rule, "too-many-connections");

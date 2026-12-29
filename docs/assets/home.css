@@ -4,7 +4,7 @@
 .hero { position: relative; overflow: hidden }
 .hero > .hills { position: absolute; inset: auto 0 0 }
 .hero > .wrap {
-  position: relative; display: grid; grid-template-columns: 44fr 56fr; align-items: center;
+  position: relative; display: grid; grid-template-columns: 44% 1fr; column-gap: 24px; align-items: center;
   padding-bottom: clamp(20px, 3vw, 56px);
 }
 .lead { padding-bottom: clamp(40px, 3.6vw, 80px) }
@@ -24,8 +24,8 @@ em { font-style: normal; color: var(--green) }
 small { font-size: 14px; display: block; line-height: 1.6; max-width: 34em }
 canvas { display: block; width: 100% }
 .scene {
-  position: relative; aspect-ratio: 275/262; justify-self: end; margin-right: -1%;
-  width: min(103%, max(440px, 103svh - 220px));
+  position: relative; aspect-ratio: 275/262; justify-self: end;
+  width: min(100%, max(440px, 103svh - 220px));
 }
 .scene > * { position: absolute; inset: 0; width: 100%; height: 100% }
 .scene img { image-rendering: pixelated }

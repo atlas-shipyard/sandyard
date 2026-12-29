@@ -3,7 +3,7 @@
 mod helpers;
 
 use helpers::git::git_command;
-use helpers::terminal::{Guard, pipe, send_files, until};
+use helpers::terminal::{Guard, close_others, pipe, send_files, until};
 use sandyard::{
     frames::{Frame, FrameLink},
     starter::*,
@@ -21,6 +21,7 @@ use std::{
             ffi::OsStrExt,
             fs::{MetadataExt, PermissionsExt, symlink},
             net::{SocketAddr, UnixListener, UnixStream},
+            process::CommandExt,
         },
     },
     path::{Path, PathBuf},
@@ -1266,6 +1267,7 @@ impl Run {
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", path.display()))
             .env("HOME", "/");
+        close_others(&mut command);
         let output = link.take_yard_output().unwrap();
         command
             .stdin(Stdio::null())
@@ -1589,6 +1591,49 @@ fn an_import_process_that_dies_or_a_run_that_ends_is_a_failure_with_the_old_ref(
     lab.assert_clean();
 }
 
+/// GitHub's runner and other callers leave files open in what they start. These two tests start the
+/// starter in the two ways of this file, so here they get such files.
+#[test]
+fn files_that_the_caller_left_open_do_not_reach_the_starter() {
+    let tests = [
+        "a_refusal_in_the_middle_of_the_transfer_arrives_and_the_link_goes_on",
+        "only_the_starter_holds_its_two_connections",
+    ];
+    let file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let left_open = |program: &Path, words: &[&str]| {
+        let (reader, writer) = pipe();
+        let mut command = Command::new(program);
+        command.args(words);
+        let files = [(file.as_raw_fd(), 200), (writer.as_raw_fd(), 201)];
+        let leave = move || {
+            for (from, to) in files {
+                // SAFETY: takes plain numbers. The new number stays open in the program.
+                if unsafe { libc::dup2(from, to) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: the function makes only system calls.
+        unsafe { command.pre_exec(leave) };
+        let out = command.output().unwrap();
+        drop((reader, writer));
+        let text = [out.stdout, out.stderr].concat();
+        (out.status, String::from_utf8_lossy(&text).into_owned())
+    };
+    // The control: what is started this way has both files.
+    let look = "readlink /proc/self/fd/200 && test -p /proc/self/fd/201";
+    let (status, text) = left_open(Path::new("/bin/sh"), &["-c", look]);
+    let name = fs::canonicalize(file.path()).unwrap();
+    assert!(
+        status.success() && Path::new(text.trim_end()) == name,
+        "{text}"
+    );
+    let words = ["--exact", tests[0], tests[1]];
+    let (status, text) = left_open(&std::env::current_exe().unwrap(), &words);
+    assert!(status.success() && text.contains("2 passed"), "{text}");
+}
+
 /// Here the test is the supervisor, so it has the other end of both connections. Each closes with
 /// the starter, although the command and the import process go on.
 #[test]
@@ -1615,6 +1660,7 @@ fn only_the_starter_holds_its_two_connections() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(OwnedFd::from(output));
+    close_others(&mut command);
     let mut process = Guard(command.spawn().unwrap());
     drop(command);
     let mut word = [0; 8];
@@ -1660,7 +1706,12 @@ fn only_the_starter_holds_its_two_connections() {
     let nothing = exits.read(&mut [0]).unwrap_err();
     assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
 
+    let stat = || fs::read_to_string(format!("/proc/{importer}/stat")).unwrap();
     send(libc::SIGSTOP);
+    // The order comes back before the process stands still.
+    until("the import process stands still", || {
+        stat().contains(") T ")
+    });
     process.signal(libc::SIGKILL);
     process.end();
     let closed = [exits, link_too].map(|mut connection| {
@@ -1669,7 +1720,7 @@ fn only_the_starter_holds_its_two_connections() {
         connection.set_read_timeout(Some(limit)).unwrap();
         connection.read(&mut [0]).ok()
     });
-    let stat = fs::read_to_string(format!("/proc/{importer}/stat")).unwrap();
+    let stat = stat();
     // Nothing that stands still may stay behind when this fails.
     send(libc::SIGCONT);
     assert!(stat.contains(") T "), "{stat}");

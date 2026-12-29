@@ -50,4 +50,5 @@ td code { overflow-wrap: anywhere }
   th, td { min-width: 0; padding: 10px; font-size: 14px; overflow-wrap: anywhere }
   table:has(th:nth-child(3)) { min-width: 40em }
   td:first-child { width: 36% }
+  table:has(th:nth-child(3)) td:first-child { width: 24% }
 }

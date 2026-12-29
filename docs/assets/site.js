@@ -43,3 +43,42 @@ if (current) {
   const contents = document.querySelector('.contents');
   if (contents && matchMedia('(max-width: 1120px)').matches) contents.open = false;
 }
+
+function offerCopy(pre) {
+  const box = document.createElement('div');
+  box.className = 'command';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'copy';
+  button.textContent = 'Copy';
+  button.setAttribute('aria-live', 'polite');
+  let reset;
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(pre.textContent.trimEnd());
+      button.textContent = 'Copied';
+    } catch {
+      button.textContent = 'Copy failed';
+    }
+    clearTimeout(reset);
+    reset = setTimeout(() => { button.textContent = 'Copy'; }, 2500);
+  };
+  pre.before(box);
+  box.append(pre, button);
+}
+
+// Limit copying to installation sections. The same page also explains how to remove everything.
+if (navigator.clipboard?.writeText) {
+  const sections = new Set([
+    'install-or-update-in-one-command', 'check-the-file-first',
+    'install-from-an-archive', 'build-the-archive-yourself', '1-install-sandyard-nono-and-pixi'
+  ]);
+  let installing = false;
+  for (const part of document.querySelectorAll('main h2, main pre')) {
+    if (part.tagName === 'H2') {
+      installing = sections.has(part.id);
+    } else if (installing || part.closest('#install')) {
+      offerCopy(part);
+    }
+  }
+}

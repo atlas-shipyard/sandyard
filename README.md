@@ -26,7 +26,7 @@ See [Limits](docs/limits.md) for the full list.
 
 ## Install
 
-First install `bubblewrap`, `git`, `curl` and `ca-certificates`, on Ubuntu also `apparmor`, with the package manager of your system ([the commands](docs/install.md#what-you-need)). Then, as your own user, run these commands in an empty folder. The first replaces any `install.sh` there.
+First install `bubblewrap`, `git`, `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, with the package manager of your system ([the commands](docs/install.md#what-you-need)). If you just installed `dbus-user-session`, end all your sessions, wait about ten seconds and sign in again, or restart the computer. Then, as your own user, run these commands in an empty folder. The first replaces any `install.sh` there.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh && sh install.sh

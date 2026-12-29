@@ -65,11 +65,21 @@ pub fn skip_unless_github() -> bool {
     !on_github()
 }
 
-/// What the filter process has in memory, in KiB.
+/// Most memory that a filter with all its connections may need for itself, in KiB. Each of the 256
+/// has two buffers and what is held back, 48 KiB together, and 2 MiB are for everything else. It is
+/// a plain number, so that larger buffers do not raise it.
+pub const FILTER_MEMORY: usize = 14 * 1024;
+
+/// What the filter process needs for itself, in KiB. The pages of the program file do not count:
+/// Linux decides how many of them it shows in the process, and it can drop them at any time. Of a
+/// debug build they are two thirds of the whole, and differ by megabytes between computers.
 pub fn memory_of(filter: &Filter) -> usize {
     let status = fs::read_to_string(format!("/proc/{}/status", filter.handle.pid())).unwrap();
-    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    let part = |name: &str| -> usize {
+        let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    part("RssAnon:") + part("RssShmem:")
 }
 
 pub fn checked(command: &mut Command) -> Vec<u8> {

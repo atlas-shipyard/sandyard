@@ -48,6 +48,18 @@ pub fn read_within(mut socket: &UnixStream, limit: Duration) -> io::Result<usize
     }
 }
 
+/// Closes what the test program itself got from its caller. GitHub's runner leaves files open,
+/// and the starter refuses each file that it was not given.
+pub fn close_others(command: &mut Command) {
+    let close = || {
+        // SAFETY: takes plain numbers.
+        unsafe { libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) };
+        Ok(())
+    };
+    // SAFETY: the function makes only one system call.
+    unsafe { command.pre_exec(close) };
+}
+
 /// Kills a process that a failed test leaves behind.
 pub struct Guard(pub Child);
 

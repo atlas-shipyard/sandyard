@@ -1167,9 +1167,8 @@ fn ctrl_c_during_the_probes_leaves_nothing_behind() {
     }
 }
 
-/// The size of the kernel's table of open files of this process.
-fn file_table(pid: &str) -> u32 {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+/// The size of the kernel's table of open files, from the `status` of a process.
+fn file_table(status: &str) -> u32 {
     let size = status.lines().find_map(|l| l.strip_prefix("FDSize:"));
     size.unwrap().trim().parse().unwrap()
 }
@@ -1179,10 +1178,17 @@ fn file_table(pid: &str) -> u32 {
 #[test]
 fn the_supervisor_has_room_for_its_open_files_before_it_needs_it() {
     let Some(owner) = Owner::new() else { return };
+    // An ordinary process begins with a small table. One file with a high number in its parent makes
+    // it larger, and callers such as GitHub's runner leave files open. So the parent closes them.
+    let ordinary = "import os, subprocess; os.closerange(3, 65536); \
+                    subprocess.run(['/usr/bin/cat', '/proc/self/status'], check=True)";
+    let ordinary = end(Command::new("/usr/bin/python3").args(["-c", ordinary]));
+    assert_eq!(ordinary.0, Some(0), "{}", ordinary.2);
+    assert!(file_table(&ordinary.1) < 256, "{}", ordinary.1);
     let (child, run, _) = waiting(&owner);
-    // An ordinary process of the same program begins with a small table.
-    assert!(file_table(&child.id().to_string()) < 256);
-    assert_eq!(file_table(&property(&unit(&run), "MainPID")), 256);
+    let supervisor = property(&unit(&run), "MainPID");
+    let status = fs::read_to_string(format!("/proc/{supervisor}/status")).unwrap();
+    assert_eq!(file_table(&status), 256);
     let stop = end(owner.sandyard().args(["stop", "--run", &run]));
     assert_eq!(stop.0, Some(0), "{}", stop.2);
     wait(child);

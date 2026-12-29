@@ -6,7 +6,7 @@ A yard is an isolated workspace on this computer with its own copy of a project.
 
 ## Install or update in one command
 
-First install `bubblewrap`, `git`, `curl` and `ca-certificates` on Arch, Omarchy, Debian 13, Ubuntu 24.04 and Ubuntu 26.04. On Ubuntu also install `apparmor`. See [What you need](#what-you-need) for the full list and package commands.
+First install `bubblewrap`, `git`, `curl` and `ca-certificates` on Arch, Omarchy, Debian 13, Ubuntu 24.04 and Ubuntu 26.04. On Ubuntu also install `apparmor`, on Debian also `dbus-user-session`. See [What you need](#what-you-need) for the full list and package commands. If you just installed `dbus-user-session`, end all your sessions, wait about ten seconds and sign in again, or restart the computer.
 
 Run this command in an empty folder, as your own user. It replaces any `install.sh` there and installs or updates Sandyard, `nono` `0.83.0` and `pixi` `0.87.0`. You can also [check the file first](#check-the-file-first).
 
@@ -26,15 +26,15 @@ See [After the installation](#after-the-installation) for new terminals and othe
 
 ## Check the file first
 
-To check `install.sh` against its checksum before it runs, use these commands instead. Stop if either download fails.
+To check `install.sh` against its checksum before it runs, use these commands instead. Each runs only if the one before it succeeded.
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh.sha256 -o install.sh.sha256
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh &&
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh.sha256 -o install.sh.sha256 &&
 sha256sum -c install.sh.sha256 && sh install.sh
 ```
 
-To read `install.sh` before running it, run the first command, inspect `install.sh`, and then run:
+To read `install.sh` before running it, leave out `&& sh install.sh` at the end, inspect `install.sh`, and then run:
 
 ```sh
 sh install.sh
@@ -45,10 +45,10 @@ Comparing `install.sh` with `install.sh.sha256` (and Sandyard's archive with `AR
 ## What you need
 
 - Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session. The installer refuses any other architecture: `"Sandyard runs only on 64-bit PCs (x86_64)."` Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
-- The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor`, alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`:
+- The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`:
   - On Arch or Omarchy: `sudo pacman -S --needed bubblewrap git curl ca-certificates`
   - On both Ubuntu releases: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates apparmor` (`apparmor` holds `/usr/sbin/apparmor_parser`, which `sandyard setup` runs)
-  - On Debian 13: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates`; if you gave root a password in the installer, `sudo` does not work for your user, so run both `apt-get` commands as root (`su -`) without it. No `apparmor` package is needed. Debian 13's Linux 6.12 kernel meets the Linux 6.8 and Landlock v4 minimum that Sandyard and `nono` `0.83.0` need. Its `bubblewrap` 0.12 and `git` packages are also new enough.
+  - On Debian 13: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates dbus-user-session`; if you gave root a password in the installer, `sudo` does not work for your user, so run both `apt-get` commands as root (`su -`) without it. No `apparmor` package is needed. `dbus-user-session` gives your user a message bus. Debian 13's Linux 6.12 kernel meets the Linux 6.8 and Landlock v4 minimum that Sandyard and `nono` `0.83.0` need. Its `bubblewrap` 0.12 and `git` packages are also new enough.
 - No Rust toolchain is needed to install or run Sandyard.
 - To build the archive yourself, use Rust `1.100.1` (pinned in `rust-toolchain.toml`) with Cargo and the standard library licence files, a C compiler with the static C library, and Python 3.11 or newer. On Ubuntu 24.04, `sudo apt-get install build-essential python3` supplies the system build tools. The first build downloads the crates listed in `Cargo.lock` unless already cached.
 

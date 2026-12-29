@@ -49,17 +49,6 @@ fn starter(program: &str, expected: &[String], command: &[&str]) -> Vec<OsString
     all.map(OsString::from).collect()
 }
 
-/// Closes what the test program itself got from its caller. GitHub's runner leaves files open.
-fn close_others(command: &mut Command) {
-    let close = || {
-        // SAFETY: takes plain numbers.
-        unsafe { libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) };
-        Ok(())
-    };
-    // SAFETY: the function makes only one system call.
-    unsafe { command.pre_exec(close) };
-}
-
 /// These files stay open in the program that is started, whatever it is.
 fn keep_open(command: &mut Command, files: Vec<RawFd>) {
     let keep = move || {
