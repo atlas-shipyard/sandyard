@@ -806,8 +806,9 @@ fn a_yard_that_was_killed_for_an_order_says_why_although_its_cleanup_was_cut_off
     }
 }
 
-/// Only the suite of the installed program sets this. A kernel can end a yard too slowly for two ends
-/// in the same tenth of a second, and the test then says so instead of failing.
+/// Only the suite of the installed program sets this, and ci.yml on GitHub's computers. A kernel can
+/// end a yard too slowly for two ends in the same tenth of a second, and the test then says so instead
+/// of failing.
 #[cfg(debug_assertions)]
 const MAY_MISS: &str = "SANDYARD_TEST_SAME_TENTH_MAY_MISS";
 
