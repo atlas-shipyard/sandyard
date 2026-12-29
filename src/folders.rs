@@ -1,20 +1,22 @@
 //! Pin filesystem objects before inspecting or using them.
-use crate::types::{CheckedDir, CheckedFile, Refusal, RefusalKind, SandyardResult};
+use crate::types::{CheckedDir, CheckedFile, Refusal, RefusalKind, SandyardResult, shown_path};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{DirBuilderExt, MetadataExt, PermissionsExt},
 };
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) fn at(path: &Path) -> impl FnOnce(Refusal) -> Refusal + '_ {
     move |e| {
         let action = match e.kind {
             RefusalKind::NotAGitRepository => {
-                "Go to the folder of your project, or use `--project`."
+                "Go to the folder of your project, or run the same command with `--project` and that folder."
             }
             RefusalKind::YardBusy => {
                 "Wait until the run or the other command has ended, or choose another yard."
@@ -26,7 +28,12 @@ pub(crate) fn at(path: &Path) -> impl FnOnce(Refusal) -> Refusal + '_ {
         if e.hint.is_some() {
             e
         } else {
-            e.with_hint(format!("{path:?} — {action}"))
+            let shown = if e.kind == RefusalKind::NotAGitRepository {
+                shown_path(path)
+            } else {
+                format!("{path:?}")
+            };
+            e.with_hint(format!("{shown} — {action}"))
         }
     }
 }
@@ -137,6 +144,125 @@ pub(crate) fn child(dir: &File, path: &Path) -> io::Result<File> {
     resolve(dir.as_raw_fd(), path, 0, BELOW)
 }
 
+/// Waits until the disk has everything that was written to the filesystem of this open folder, also by
+/// other programs: files, their names, and folders.
+pub(crate) fn wait_for_disk(dir: &File) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if only_noted(dir) {
+        return Ok(());
+    }
+    // SAFETY: `dir` is an open folder, and `syncfs` takes only its number.
+    match unsafe { libc::syncfs(dir.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The tests make a great many copies and landings, and each real wait holds up everybody who uses the
+/// disk. So they ask a debug build with `SANDYARD_TEST_DISK` to `skip` it, or to note it in the file that
+/// the variable names with its full path. Without the variable every build waits, and a release build does not know it. Only
+/// the unit tests, which are no program that anybody uses, skip it until they ask for the `real` one.
+#[cfg(debug_assertions)]
+fn only_noted(dir: &File) -> bool {
+    let unless_asked = if cfg!(test) { "skip" } else { "real" };
+    let note = std::env::var_os("SANDYARD_TEST_DISK").unwrap_or(unless_asked.into());
+    if note != "skip" && !Path::new(&note).is_absolute() {
+        return false;
+    }
+    #[cfg(test)]
+    tests::NOTED.with_borrow_mut(|noted| noted.push(dir.metadata().unwrap().dev()));
+    if note != "skip" {
+        let file = File::options().create(true).append(true).open(note);
+        let place = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        writeln!(file.unwrap(), "{}", place.unwrap().display()).unwrap();
+    }
+    true
+}
+
+/// A process of its own that waits for one disk. The kernel looks at no signal during such a wait, so
+/// Ctrl-C would not end a command that waits itself, and a disk that never answers would hold it for ever.
+/// This one can stay behind: it has only the open folder, and no lock of a yard.
+pub(crate) struct DiskWaiter {
+    asks: UnixStream,
+    child: libc::pid_t,
+    #[cfg(debug_assertions)]
+    dir: File,
+}
+
+impl DiskWaiter {
+    /// It hears of the errors since `dir` was opened.
+    pub(crate) fn of(dir: &File) -> io::Result<Self> {
+        let (asks, answers) = UnixStream::pair()?;
+        // SAFETY: after the fork the child makes only system calls that are allowed there in a program with
+        // threads, with files that are open here, and ends.
+        match unsafe { libc::fork() } {
+            -1 => Err(io::Error::last_os_error()),
+            0 => unsafe {
+                // Not 0 or 1, which the connection and the folder get here. A program of Rust has opened
+                // these at its start, but nothing says that they are still open.
+                let dir = libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD, 3);
+                let answers = answers.as_raw_fd();
+                let mut byte = [0_u8];
+                if libc::dup2(answers, 0) == 0
+                    && libc::dup2(dir, 1) == 1
+                    && libc::close_range(2, libc::c_uint::MAX, 0) == 0
+                {
+                    while libc::read(0, byte.as_mut_ptr().cast(), 1) == 1 {
+                        byte[0] = match libc::syncfs(1) {
+                            0 => 0,
+                            // The numbers of Linux end at 133.
+                            _ => *libc::__errno_location() as u8,
+                        };
+                        libc::write(0, byte.as_ptr().cast(), 1);
+                    }
+                }
+                libc::_exit(0)
+            },
+            child => Ok(Self {
+                asks,
+                child,
+                #[cfg(debug_assertions)]
+                dir: dir.try_clone()?,
+            }),
+        }
+    }
+
+    /// Waits until the disk has everything that was written to it, also by other programs. Calls `late`
+    /// when that takes longer than a second.
+    pub(crate) fn wait(&self, late: &mut dyn FnMut()) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        if only_noted(&self.dir) {
+            return Ok(());
+        }
+        let mut asks = &self.asks;
+        asks.write_all(&[1])?;
+        asks.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut answer = [0];
+        loop {
+            match asks.read(&mut answer) {
+                Ok(0) => return Err(io::Error::other("another program has ended the wait")),
+                Ok(_) if answer == [0] => return Ok(()),
+                Ok(_) => return Err(io::Error::from_raw_os_error(answer[0].into())),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    late();
+                    asks.set_read_timeout(None)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for DiskWaiter {
+    /// The end of the connection ends the process. It has answered, or nobody waits for it any more.
+    fn drop(&mut self) {
+        let _ = self.asks.shutdown(std::net::Shutdown::Both);
+        // SAFETY: it is a child of this process, and nobody else asks for it.
+        unsafe { libc::waitpid(self.child, std::ptr::null_mut(), 0) };
+    }
+}
+
 pub(crate) fn open_root_no_follow() -> io::Result<File> {
     resolve(
         libc::AT_FDCWD,
@@ -201,6 +327,20 @@ pub(crate) fn trusted(path: &Path) -> SandyardResult<PathBuf> {
     }
     check(&done, None)?;
     Ok(done)
+}
+
+/// Where a folder of the owner really is. The way to it may lead over a link, for example to a
+/// home on another disk, and this is the one place that follows it: give it the owner's part of a
+/// path, never what Sandyard makes below, which is opened without any link. A part that does not
+/// exist yet keeps its name. Refuses where others could exchange a folder.
+pub(crate) fn real_place(dir: &Path) -> SandyardResult<PathBuf> {
+    let mut there = dir;
+    while !there.try_exists().map_err(error)? {
+        there = there.parent().ok_or_else(|| refuse("missing folder"))?;
+    }
+    let mut real = trusted(there)?;
+    real.extend(dir.strip_prefix(there).map_err(refuse)?);
+    Ok(real)
 }
 
 fn inspect(base: &Path, path: &Path) -> SandyardResult<(File, Metadata)> {
@@ -372,10 +512,9 @@ fn writable(f: &File, m: &Metadata) -> SandyardResult<()> {
     {
         if e.raw_os_error() == Some(libc::EROFS) && m.ino() == 256 && m.mode() & 0o400 == 0 {
             let path = fs::read_link(pinned(f)).map_err(error)?;
-            // Bash ANSI-C quoting keeps arbitrary filename bytes out of shell syntax.
-            let quoted = path.as_os_str().as_bytes().escape_ascii();
+            let quoted = crate::escape::shell_name(path.as_os_str().as_bytes());
             return Err(refuse(format!(
-                "Unreadable read-only subvolume {path:?}. After checking the path, remove it with sudo btrfs subvolume delete -- $'{quoted}'"
+                "Unreadable read-only subvolume {path:?}. After checking the path, remove it with sudo btrfs subvolume delete -- {quoted}"
             )));
         }
         return Err(error(e));
@@ -453,6 +592,14 @@ fn position(info: &[u8], shown: &Path, mounts: &[u8]) -> Option<Position> {
         return Some(Position { disk, inner });
     }
     None
+}
+
+/// The places of all mounts that this process can see.
+pub(crate) fn mount_points() -> io::Result<Vec<PathBuf>> {
+    let mounts = fs::read("/proc/self/mountinfo")?;
+    let lines = mounts.split(|&b| b == b'\n');
+    let points = lines.filter_map(|line| line.split(|&b| b == b' ').nth(4));
+    Ok(points.map(unescape).collect())
 }
 
 /// The list of mounts writes a space, a tab, a line break and `\` as `\` and three digits.
@@ -644,8 +791,14 @@ fn walk(parent: &File, name: &Path, only_look: bool) -> SandyardResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The disks that this thread would have waited for.
+        pub(crate) static NOTED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
     #[test]
     fn wide_directory_uses_bounded_batches() {
         let d = tempfile::tempdir().unwrap();
@@ -664,6 +817,40 @@ mod tests {
         remove_dir_no_follow(&path).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::metadata(source).unwrap().nlink(), 1);
+    }
+
+    /// The folder and the connection can have the numbers 0 and 1 themselves, when somebody has closed those.
+    /// This program runs itself again, because the numbers are one for all of its threads.
+    #[test]
+    fn the_wait_is_for_the_folder_also_when_the_first_numbers_are_free() {
+        use std::os::unix::fs::OpenOptionsExt;
+        const CLOSED: &str = "SANDYARD_TEST_CLOSED";
+        let name =
+            "folders::tests::the_wait_is_for_the_folder_also_when_the_first_numbers_are_free";
+        if std::env::var_os(CLOSED).is_some() {
+            // SAFETY: nobody in this program reads its input or needs the number.
+            unsafe { libc::close(0) };
+            // `syncfs` refuses such a file, and says of a connection that all is well.
+            let dir = File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open("/")
+                .unwrap();
+            assert_eq!(dir.as_raw_fd(), 0);
+            let e = DiskWaiter::of(&dir).unwrap().wait(&mut || ()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .envs([(CLOSED, "1"), ("SANDYARD_TEST_DISK", "real")])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::tools::Owner;
 use crate::types::{
     AllowedServer, CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath,
     ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
-    escape_control_chars,
+    escape_control_chars, shown_path,
 };
 use crate::wall::{SYSTEM_BIN_DIRS, system_places};
 
@@ -51,6 +51,17 @@ pub(crate) fn setting(path: &ProtectedPath) -> Option<Setting> {
         .chain(omp::FILES.iter().copied())
         .chain(cleaned);
     all.find_map(|(name, setting)| (path.relative_path == Path::new(name)).then_some(setting))
+}
+
+/// The version of each agent that its preset was checked with. `docs/agents.md` names it, and
+/// `ci.yml` downloads it.
+pub fn checked_version(kind: PresetKind) -> &'static str {
+    match kind {
+        PresetKind::Claude => claude::CHECKED_VERSION,
+        PresetKind::Codex => codex::CHECKED_VERSION,
+        PresetKind::Grok => grok::CHECKED_VERSION,
+        PresetKind::Omp => omp::CHECKED_VERSION,
+    }
 }
 
 /// Returns the preset specification for `kind`.
@@ -223,15 +234,20 @@ fn test_start_check(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
     ))
 }
 
-/// Checks whether the preset's sign-in file already exists inside `yard_home`.
-///
-/// It asks only for the kind of the file and never opens it. The agent could have put a link
-/// there, which would say something about a file outside the yard, so a link is refused.
+/// Whether the yard has a sign-in for this preset. For OMP nobody can tell, and this says no.
 pub fn has_sign_in(preset: &PresetSpec, yard_home: &Path) -> SandyardResult<bool> {
     // OMP creates the same database with and without a sign-in. Never parse it here.
     if preset.kind == PresetKind::Omp {
         return Ok(false);
     }
+    has_sign_in_file(preset, yard_home)
+}
+
+/// Checks whether the preset's sign-in file already exists inside `yard_home`.
+///
+/// It asks only for the kind of the file and never opens it. The agent could have put a link
+/// there, which would say something about a file outside the yard, so a link is refused.
+pub(crate) fn has_sign_in_file(preset: &PresetSpec, yard_home: &Path) -> SandyardResult<bool> {
     let path = &preset.sign_in_rel_path;
     let stop = |reason: &str| {
         refuse(format!("{:?} {reason}", yard_home.join(path)))
@@ -280,6 +296,8 @@ enum Help {
     Admit(Vec<PathBuf>),
     /// This command names the real program.
     Ask(String),
+    /// The next step in whole sentences.
+    Say(String),
     Install,
 }
 
@@ -287,6 +305,8 @@ enum Help {
 ///
 /// It looks in the tool folders in their order, then in the `bin` of each one, and then where every
 /// yard looks. A program counts only if the yard shows everything on the way to it, see [`walk`].
+/// The one exception is a release of Codex's own installer, see [`codex::open_release`]. A yard
+/// shows it without any setting, and starts it by its real path.
 /// `search` is the `PATH` of the owner, which only helps to say what is missing. Nothing is started.
 pub fn find_agent_program(
     preset: &PresetSpec,
@@ -302,18 +322,21 @@ pub fn find_agent_program(
     places.extend(tools().map(|dir| dir.join("bin")));
     places.extend(SYSTEM_BIN_DIRS.map(PathBuf::from));
     places.extend(places_in(search));
+    if preset.kind == PresetKind::Codex {
+        places.extend(codex::current_places(owner));
+    }
 
     let stop = |reason: String, hint| {
         Refusal::new(RefusalKind::SetupFailed, format!("{reason}.")).with_hint(hint)
     };
     let mut first = None;
     for program in places.iter().map(|place| place.join(name)) {
-        let problem = match look(&program, &shown) {
-            Ok(false) => continue,
-            Ok(true) => return Ok(program),
+        let problem = match look(&program, &shown, owner) {
+            Ok(None) => continue,
+            Ok(Some(start)) => return Ok(start),
             Err(problem) => problem,
         };
-        let hint = advice(problem.help, agent, tool_dirs, owner);
+        let hint = advice(problem.help, agent, name, tool_dirs, owner);
         let reason = format!(
             "A yard cannot start {agent}, because {program:?} {}",
             problem.reason
@@ -321,9 +344,29 @@ pub fn find_agent_program(
         first.get_or_insert(stop(reason, hint));
     }
     Err(first.unwrap_or_else(|| {
-        let hint = advice(Help::Install, agent, tool_dirs, owner);
-        stop(format!("{agent} ({name}) is not installed"), hint)
+        let hint = advice(Help::Install, agent, name, tool_dirs, owner);
+        stop(
+            format!("{agent} ({name}) is not installed where a yard can start it"),
+            hint,
+        )
     }))
+}
+
+/// The release of Codex's own installer that a start would show and start now. A preview names it,
+/// because no setting of the owner does. Nothing is started.
+pub(crate) fn codex_release(
+    preset: PresetKind,
+    tool_dirs: &[CheckedDir],
+    owner: &Owner,
+    search: Option<&OsStr>,
+) -> Option<PathBuf> {
+    // Only Codex has such a release, and nothing is looked for otherwise.
+    let found = (preset == PresetKind::Codex)
+        .then(|| get_preset(preset))?
+        .ok()?;
+    let program = find_agent_program(&found, tool_dirs, owner, search).ok()?;
+    let tools = tool_dirs.iter().map(CheckedDir::path);
+    codex::release_to_show(preset, &program, tools, &owner.home)
 }
 
 /// Says why the agent that the owner's shell starts is not the one in the yard, and what would
@@ -350,11 +393,25 @@ pub fn passed_over(
     if fs::canonicalize(&program).ok()? == fs::canonicalize(chosen).ok()? {
         return None;
     }
-    let problem = look(&program, &shown_places(tool_dirs)).err()?;
+    let is_release = |start: &Path| {
+        let tools = tool_dirs.iter().map(CheckedDir::path);
+        codex::release_to_show(preset.kind, start, tools, &owner.home).is_some()
+    };
+    let problem = match look(&program, &shown_places(tool_dirs), owner) {
+        // The yard could show this release of Codex too.
+        Ok(Some(start)) if is_release(&start) => {
+            return Some(format!(
+                "The first {name} in your PATH is not the one in the yard, because a yard takes \
+                 {chosen:?} first.\nUninstall that one if a yard should start {start:?}."
+            ));
+        }
+        Ok(_) => return None,
+        Err(problem) => problem,
+    };
     Some(format!(
         "The first {name} in your PATH is not the one in the yard, because {program:?} {}.\n{}",
         problem.reason,
-        advice(problem.help, &preset.display_name, tool_dirs, owner)
+        advice(problem.help, &preset.display_name, name, tool_dirs, owner)
     ))
 }
 
@@ -370,9 +427,10 @@ fn places_in(search: Option<&OsStr>) -> impl Iterator<Item = PathBuf> {
     all.filter_map(|dir| fs::canonicalize(dir).ok())
 }
 
-fn advice(help: Help, agent: &str, tool_dirs: &[CheckedDir], owner: &Owner) -> String {
+fn advice(help: Help, agent: &str, name: &str, tool_dirs: &[CheckedDir], owner: &Owner) -> String {
     let install = format!(
-        "Install {agent} in a folder for tools, such as ~/.local/bin, and list it in tool_dirs."
+        "Install {agent} so that `{name}` is in /usr/bin, /usr/local/bin or /bin. If it is in another folder, put that folder in `tool_dirs` in {}.",
+        shown_path(&owner.paths.config_file)
     );
     match help {
         Help::Admit(dirs) => {
@@ -382,6 +440,7 @@ fn advice(help: Help, agent: &str, tool_dirs: &[CheckedDir], owner: &Owner) -> S
             "Run `{command}` outside the yard, and list the folder of the program that it names \
              in tool_dirs."
         ),
+        Help::Say(step) => step,
         Help::Install => install,
     }
 }
@@ -409,11 +468,12 @@ fn admit(dirs: &[PathBuf], tool_dirs: &[CheckedDir], owner: &Owner) -> SandyardR
     ))
 }
 
-/// Says whether the yard can start `program`. `false` means that there is none.
-fn look(program: &Path, shown: &[PathBuf]) -> Result<bool, Problem> {
+/// The path that starts `program` in the yard. `None` means that there is no such program.
+fn look(program: &Path, shown: &[PathBuf], owner: &Owner) -> Result<Option<PathBuf>, Problem> {
     let Some((file, mut hidden)) = walk(program, shown)? else {
-        return Ok(false);
+        return Ok(None);
     };
+    let mut start = program.to_owned();
     if program.ends_with("codex")
         && !hidden.is_empty()
         && let Some(bin) = codex::npm_bin(&file)
@@ -422,6 +482,14 @@ fn look(program: &Path, shown: &[PathBuf]) -> Result<bool, Problem> {
             "is a Node launcher from npm and its package is outside the yard. The native Codex program can run directly",
             Help::Admit(vec![codex::whole_package(bin)]),
         ));
+    }
+    if program.ends_with("codex")
+        && let Some(home) = codex::home_on_the_way(owner, &hidden)
+    {
+        check_release(owner, &home, &file)?;
+        // The yard shows the release, and needs none of the links that lead to it.
+        hidden.clear();
+        start = file.clone();
     }
     let mut script = String::new();
     if let Some(interpreter) = interpreter(&file) {
@@ -437,7 +505,7 @@ fn look(program: &Path, shown: &[PathBuf]) -> Result<bool, Problem> {
         }
     }
     if hidden.is_empty() {
-        return Ok(true);
+        return Ok(Some(start));
     }
     if program.ends_with("codex") {
         hidden = hidden.into_iter().map(codex::whole_package).collect();
@@ -447,6 +515,27 @@ fn look(program: &Path, shown: &[PathBuf]) -> Result<bool, Problem> {
     hidden.dedup_by(|dir, outer| dir.starts_with(outer));
     let reason = format!("{script}needs folders that the yard does not show: {hidden:?}");
     Err(problem(reason, Help::Admit(hidden)))
+}
+
+/// Whether `file`, to which a way through the owner's `~/.codex` leads, is the program of a release
+/// that a yard may show.
+fn check_release(owner: &Owner, home: &Path, file: &Path) -> Result<(), Problem> {
+    let release = codex::release_of(file).filter(|release| release.starts_with(home));
+    let Some(release) = release else {
+        let reason = format!(
+            "leads through {home:?} to {file:?}, which is not the program of a release there. A \
+             yard shows nothing else of that folder, because your sign-in lies in it"
+        );
+        return Err(problem(reason, Help::Say(codex::REPAIR.to_owned())));
+    };
+    let refused = |e: Refusal| {
+        let reason = format!("is a Codex that a yard may not show. {}", e.message);
+        let step = e.hint.unwrap_or_else(|| codex::REPAIR.to_owned());
+        problem(reason, Help::Say(step))
+    };
+    codex::open_release(owner, &release)
+        .map(drop)
+        .map_err(refused)
 }
 
 fn problem(reason: impl Into<String>, help: Help) -> Problem {

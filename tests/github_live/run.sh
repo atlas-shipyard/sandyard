@@ -19,7 +19,7 @@ fi
 repo=${SANDYARD_GITHUB_LIVE_REPO:?name the throwaway repository as OWNER/REPO}
 project=${SANDYARD_GITHUB_LIVE_PROJECT:?name the folder of its clone}
 envfile=${SANDYARD_GITHUB_LIVE_ENV:?name the file that selects the installation under test}
-origin=$($G -C "$project" remote get-url origin)
+origin=$($G -C "$project" --git-dir=.git remote get-url origin)
 if [ "${origin%.git}" != "https://github.com/$repo" ]; then
     echo "Refusing to start: $project is not a clone of $repo." >&2
     exit 2
@@ -130,7 +130,7 @@ part_yard() {
 
 part_offon() {
     say "7. push off and on during a run"
-    local y="off-$stamp" out="$logs/offon.log"
+    local y="off-$stamp" out="$logs/offon.log" out2="$logs/offon-second.log"
     sy run --yard "$y" "${limits[@]}" --time-limit 10m -e YARD_NAME="$y" \
         -- bash -c "$(cat "$here/yard/off-on.sh")" off-on "$repo" >"$out" 2>&1 &
     local run=$!
@@ -147,7 +147,17 @@ part_offon() {
     wait "$run"
     cat "$out"
     check "7. refused while off" grep -q "^push 2 exit=[1-9]" "$out"
-    check "7. works when on again" test "$(ref "agent/$y/work")" = "$(sed -n 's/^push 3 exit=0 commit=//p' "$out")"
+    local push1 after_on
+    push1=$(sed -n 's/^push 1 exit=0 commit=//p' "$out")
+    after_on=$(ref "agent/$y/work")
+    check "7. refused after push on, without a new start" \
+        bash -c 'grep -q "^push 3 exit=[1-9]" "$1" && test -n "$3" && test "$2" = "$3"' _ "$out" "$after_on" "$push1"
+    # Since 0.3 a running yard whose permission was taken away cannot push again until a
+    # new start, also after `push on`. The same yard, started again, pushes once.
+    sy run --yard "$y" "${limits[@]}" --time-limit 10m -e YARD_NAME="$y" \
+        -- bash -c "$(cat "$here/yard/off-on.sh")" off-on "$repo" second >"$out2" 2>&1
+    cat "$out2"
+    check "7. a new start pushes again" test "$(ref "agent/$y/work")" = "$(sed -n 's/^push 4 exit=0 commit=//p' "$out2")"
     sy log --yard "$y" | tee "$logs/offon.sandyard.log"
     sy delete --yard "$y" --force
 }
@@ -250,8 +260,8 @@ part_commands() {
     say "the owner's commands while a yard runs"
     local other="$root/target/live-nopush-$stamp"
     mkdir -p "$other"
-    GIT_CONFIG_GLOBAL=/dev/null $G -C "$other" init -q -b main
-    GIT_CONFIG_GLOBAL=/dev/null $G -C "$other" -c user.name=live -c user.email=live@localhost \
+    GIT_CONFIG_GLOBAL=/dev/null $G -C "$other" --git-dir=.git init -q -b main
+    GIT_CONFIG_GLOBAL=/dev/null $G -C "$other" --git-dir=.git -c user.name=live -c user.email=live@localhost \
         commit -q --allow-empty -m one
     local which dir y out run said
     for which in pushing no-pushing; do

@@ -3,7 +3,7 @@
 //! event that holds an unescaped text is not believed when the log is read.
 
 use sandyard::{log::*, types::*};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 
 /// An escape code, a line break, a quotation mark, a backslash, a character that turns text round
@@ -21,12 +21,14 @@ fn events() -> Vec<LogEvent> {
             time: time(1),
             host: text(),
             port: 443,
+            until_stop: false,
         },
         LogEvent::ServerDenied {
             time: time(2),
             host: text(),
             port: 8443,
             cut: 3,
+            reason: None,
         },
         LogEvent::KeyUsed {
             time: time(3),
@@ -130,6 +132,7 @@ fn written(events: &[LogEvent]) -> (tempfile::TempDir, RunLog, String) {
         version: "0.1.0".to_owned(),
         allowed_servers: Vec::new(),
         limits: YardLimits::default(),
+        shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     };
     record_event(&mut log, start).unwrap();
@@ -139,6 +142,7 @@ fn written(events: &[LogEvent]) -> (tempfile::TempDir, RunLog, String) {
     let end = LogEvent::End {
         time: Timestamp::from_unix_ms(99),
         reason: EndReason::CommandExited,
+        memory_cause: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     };
@@ -146,6 +150,47 @@ fn written(events: &[LogEvent]) -> (tempfile::TempDir, RunLog, String) {
     let file = fs::read_to_string(&log.path).unwrap();
     let read = read_run_log(&log.path).unwrap();
     (dir, read, file)
+}
+
+#[test]
+fn the_log_shows_the_memory_that_was_set() {
+    let shown = |guaranteed_memory_bytes| {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let run = RunId::new("run-1").unwrap();
+        let mut log = open_run_log(&paths, &run).unwrap();
+        let limits = YardLimits {
+            memory_bytes: 256 * 1024 * 1024 + 1024,
+            guaranteed_memory_bytes,
+            ..YardLimits::default()
+        };
+        record_event(
+            &mut log,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(0),
+                run_id: run,
+                yard: YardId::new("yard-1").unwrap(),
+                preset: None,
+                version: "0.1.0".to_owned(),
+                allowed_servers: Vec::new(),
+                limits,
+                shared_cpu_quota_percent: None,
+                rules_checksum: "c0ffee".to_owned(),
+            },
+        )
+        .unwrap();
+        show(&read_run_log(&log.path).unwrap())
+    };
+    let text = shown(None);
+    assert!(text.contains("262145 KiB of memory"), "{text}");
+    assert!(!text.contains("256 MiB of memory"), "{text}");
+    // A log of an earlier version names no guaranteed part, and nobody makes one up.
+    assert!(!text.contains("guaranteed"), "{text}");
+    let text = shown(Some(100 << 20));
+    assert!(
+        text.contains(", 12 h, 100 MiB of the memory guaranteed\n"),
+        "{text}"
+    );
 }
 
 /// The control: the text of a yard is dangerous as it is, so the test cannot pass by accident.
@@ -326,6 +371,126 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
     );
 }
 
+fn log_schema() -> jsonschema::Validator {
+    jsonschema::validator_for(
+        &serde_json::from_str(include_str!("../docs/schema/log.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn summary_schema() -> jsonschema::Validator {
+    let log: Value = serde_json::from_str(include_str!("../docs/schema/log.json")).unwrap();
+    let registry = jsonschema::Registry::new()
+        .add("https://example.invalid/log.json", log)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    jsonschema::options()
+        .with_registry(&registry)
+        .with_base_uri("https://example.invalid/summary.json")
+        .build(&serde_json::from_str(include_str!("../docs/schema/summary.json")).unwrap())
+        .unwrap()
+}
+
+fn allowed_event(until_stop: bool) -> LogEvent {
+    LogEvent::ServerAllowed {
+        time: Timestamp::from_unix_ms(1),
+        host: "extra.example".into(),
+        port: 443,
+        until_stop,
+    }
+}
+
+/// The follow JSON form of a marked and of an ordinary `allow`, checked against `log.json`.
+#[test]
+fn server_allowed_json_forms_match_the_log_schema() {
+    let validator = log_schema();
+    let marked = sandyard::json::to_line(&allowed_event(true)).unwrap();
+    let marked_value: Value = serde_json::from_str(&marked).unwrap();
+    assert_eq!(marked_value["until_stop"], Value::Bool(true));
+    assert!(validator.is_valid(&marked_value), "{marked_value}");
+    let ordinary = sandyard::json::to_line(&allowed_event(false)).unwrap();
+    let ordinary_value: Value = serde_json::from_str(&ordinary).unwrap();
+    assert!(
+        !ordinary_value
+            .as_object()
+            .unwrap()
+            .contains_key("until_stop")
+    );
+    assert!(validator.is_valid(&ordinary_value), "{ordinary_value}");
+    let mut retyped = marked_value.clone();
+    retyped["until_stop"] = json!("yes");
+    assert!(!validator.is_valid(&retyped));
+    let mut extra = marked_value;
+    extra["extra"] = json!(1);
+    assert!(!validator.is_valid(&extra));
+}
+
+/// The JSON form of a `deny` of the owner and of a closing by Sandyard itself, checked against
+/// `log.json`: the first has no reason, the second has one that the schema knows.
+#[test]
+fn server_denied_json_forms_match_the_log_schema() {
+    let validator = log_schema();
+    let denied = |reason| LogEvent::ServerDenied {
+        time: Timestamp::from_unix_ms(1),
+        host: "extra.example".into(),
+        port: 443,
+        cut: 1,
+        reason,
+    };
+    let ordinary: Value =
+        serde_json::from_str(&sandyard::json::to_line(&denied(None)).unwrap()).unwrap();
+    assert!(!ordinary.as_object().unwrap().contains_key("reason"));
+    assert!(validator.is_valid(&ordinary), "{ordinary}");
+    let by_sandyard = denied(Some(ClosedReason::ExclusionsUnread));
+    let by_sandyard: Value =
+        serde_json::from_str(&sandyard::json::to_line(&by_sandyard).unwrap()).unwrap();
+    assert_eq!(by_sandyard["reason"], json!("exclusions-unread"));
+    assert!(validator.is_valid(&by_sandyard), "{by_sandyard}");
+    let mut unknown = by_sandyard;
+    unknown["reason"] = json!("denied-by-nobody");
+    assert!(!validator.is_valid(&unknown));
+}
+
+/// A summary built from a real log, with a marked event and without the field, checked
+/// against `summary.json` (whose events are `log.json`).
+#[test]
+fn summaries_with_and_without_the_until_stop_mark_match_the_summary_schema() {
+    let validator = summary_schema();
+    let summary = |events: &[LogEvent]| {
+        let (_dir, read, _file) = written(events);
+        let values: Vec<Value> = read
+            .events
+            .iter()
+            .map(|event| {
+                let mut value = serde_json::to_value(event).unwrap();
+                value["schema_version"] = json!(1);
+                value
+            })
+            .collect();
+        json!({
+            "schema_version": 1,
+            "data": {
+                "run_id": null, "yard": null, "preset": null, "start": null, "end": null,
+                "reason": null, "exit_code": null, "events": values,
+                "problems": [], "unbelieved_files": 0
+            },
+            "error": null
+        })
+    };
+    let marked = summary(&[allowed_event(true)]);
+    assert!(marked["data"]["events"][1]["until_stop"] == json!(true));
+    assert!(validator.is_valid(&marked), "{marked}");
+    let ordinary = summary(&[allowed_event(false)]);
+    assert!(
+        !ordinary["data"]["events"][1]
+            .as_object()
+            .unwrap()
+            .contains_key("until_stop")
+    );
+    assert!(validator.is_valid(&ordinary), "{ordinary}");
+}
+
 #[test]
 fn a_push_that_github_did_not_take_is_not_called_allowed() {
     let push = |forced, reason: Option<&str>| LogEvent::Push {
@@ -350,4 +515,50 @@ fn a_push_that_github_did_not_take_is_not_called_allowed() {
     );
     assert_eq!(shown.matches("push   allowed: o/r").count(), 1, "{shown}");
     assert!(!shown.contains("not-taken-by-github"), "{shown}");
+}
+
+/// Without an answer of GitHub that says it, nobody here knows what became of a push. The line says
+/// that, and how to look, and a name that the yard chose is safe to copy into a terminal.
+#[test]
+fn a_push_without_an_answer_is_called_neither_taken_nor_not_taken() {
+    let push = |reference: &str, reason: &str| LogEvent::Push {
+        time: Timestamp::from_unix_ms(1),
+        decision: ConnectionDecision::Allowed,
+        repository: "o/r".to_owned(),
+        reference: reference.to_owned(),
+        old_commit: "1".repeat(40),
+        new_commit: "2".repeat(40),
+        forced: false,
+        reason: Some(reason.to_owned()),
+    };
+    let unknown = sandyard::push::guard::TAKEN_UNKNOWN;
+    let events = [
+        push("refs/heads/agent/yard-1/work", unknown),
+        push("refs/heads/agent/yard-1/$(touch${IFS}x);'", unknown),
+        push(
+            "refs/heads/agent/yard-1/known",
+            sandyard::push::guard::NOT_ON_GITHUB,
+        ),
+    ];
+    let (_dir, read, file) = written(&events);
+    assert_eq!(file.matches(unknown).count(), 2, "{file}");
+    let shown = show(&read);
+    let (one, two) = ("1".repeat(40), "2".repeat(40));
+    let line = format!(
+        "push   NOT KNOWN WHETHER GITHUB TOOK IT: o/r, refs/heads/agent/yard-1/work, from {one} \
+         to {two}. GitHub gave no answer that says it. To look: git ls-remote \
+         https://github.com/o/r refs/heads/agent/yard-1/work (it shows {two} if GitHub took \
+         it).\n"
+    );
+    assert!(shown.contains(&line), "{shown}");
+    let quoted =
+        r"git ls-remote https://github.com/o/r 'refs/heads/agent/yard-1/$(touch${IFS}x);'\'''";
+    assert!(shown.contains(quoted), "{shown}");
+    assert_eq!(shown.matches("NOT KNOWN WHETHER").count(), 2, "{shown}");
+    // The control: what GitHub refused is still called that, and nothing here is called allowed.
+    assert_eq!(shown.matches("push   NOT TAKEN BY GITHUB: o/r").count(), 1);
+    assert!(
+        !shown.contains("allowed") && !shown.contains(unknown),
+        "{shown}"
+    );
 }

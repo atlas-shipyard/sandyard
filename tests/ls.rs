@@ -6,6 +6,7 @@ mod helpers;
 use helpers::{
     failpoints::{git, until},
     owner::{Owner, end, wait},
+    queue::without_wait,
 };
 use sandyard::{
     folders::ensure_private_dir,
@@ -112,6 +113,8 @@ fn make_yard_fixture(
 
     if let Some(wt) = worktree {
         let meta = CopyMetadata {
+            offers: Vec::new(),
+            review: None,
             branch: "main".into(),
             base_commit: "1111111111111111111111111111111111111111".into(),
             place: RecordedPlace {
@@ -124,6 +127,8 @@ fn make_yard_fixture(
             reviewed_branch: None,
             places_left_behind: 0,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
@@ -200,6 +205,8 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
 
     let meta_path = yard_dir.join("copy-main.json");
     let mut meta = CopyMetadata {
+        offers: Vec::new(),
+        review: None,
         branch: "main".into(),
         base_commit: base_oid.clone(),
         place: RecordedPlace {
@@ -212,6 +219,8 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
         reviewed_branch: None,
         places_left_behind: 0,
         landing_started: None,
+        landing_unsure: None,
+        landed: None,
         given: Vec::new(),
         taken_over: Vec::new(),
         told: Vec::new(),
@@ -226,12 +235,11 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     // Plant a Git core.fsmonitor trap inside the yard's copy.
     let trap_marker = base.join("git-ran-in-copy");
     let trap_script = base.join("trap-fsmonitor.sh");
-    fs::write(
+    helpers::write(
         &trap_script,
         format!("#!/bin/sh\ntouch '{}'\n", trap_marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&trap_script, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     git(
         &copy_dir,
         &["config", "core.fsmonitor", trap_script.to_str().unwrap()],
@@ -260,8 +268,9 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(!trap_marker.exists());
     let row = row_for(&table_out, "yard-1");
-    assert!(
-        !row.split_whitespace().any(|w| w == "0"),
+    assert_eq!(
+        unlanded_cell(&table_out, "yard-1"),
+        "-",
         "before diff, table should show '-' instead of 0: {row}"
     );
 
@@ -316,7 +325,7 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
         "sandyard ls executed Git inside the yard copy!"
     );
     assert!(table_out.contains("yard-1"), "{table_out}");
-    assert!(table_out.contains(" 2 "), "{table_out}");
+    assert_eq!(unlanded_cell(&table_out, "yard-1"), "2", "{table_out}");
 
     // Simulate landing: meta.base_commit advances to commit2_oid while receiving repo remains on
     // disk. Unlanded commits must now drop to Some(0).
@@ -349,7 +358,10 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
 
     let (code, out, err) = end(sandyard_in(&base).arg("ls"));
     assert_eq!((code, err.as_str()), (Some(0), ""));
-    assert_eq!(out, "No yards.\n");
+    assert_eq!(
+        out,
+        "No yards. A yard is made by the first `sandyard run` in a Git project, for example `sandyard run claude` or `sandyard run -- COMMAND`.\n"
+    );
 
     let (code, out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
     assert_eq!((code, err.as_str()), (Some(0), ""));
@@ -358,24 +370,24 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
 
     // Golden fixture with running, stopped, stale, and broken yards validates against schema.
     let golden: Value = serde_json::from_str(concat!(
-        r#"{"schema_version":1,"yards":["#,
-        r#"{"agent":null,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"#,
-        r#""project":"/projects/one","reason":null,"run":"run-1","started_at":"2026-12-15T01:00:00.000Z","#,
+        r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
+        r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"#,
+        r#""ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/one","reason":null,"run":"run-1","started_at":"2026-12-15T01:00:00.000Z","#,
         r#""state":"running","unlanded_commits":1,"worktree":"/projects/one","#,
         r#""worktrees":["/projects/one"],"yard":"yard-1"},"#,
-        r#"{"agent":"claude","disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-        r#""project":"/projects/two","reason":null,"run":null,"started_at":null,"#,
+        r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#""ports":[],"project":"/projects/two","reason":null,"run":null,"started_at":null,"#,
         r#""state":"stopped","unlanded_commits":null,"worktree":"/projects/two-wt","#,
         r#""worktrees":["/projects/two-wt"],"yard":"claude-1"},"#,
-        r#"{"agent":null,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"#,
-        r#""project":"/projects/three","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
+        r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#""ports":null,"project":"/projects/three","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
         r#""run":"run-9","started_at":"2026-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"#,
         r#""worktree":"/projects/three","worktrees":["/projects/three"],"yard":"stale-1"},"#,
-        r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-        r#""project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#""ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
         r#""state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"broken-1"},"#,
-        r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-        r#""project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#""ports":null,"project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
         r#""state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"unknown-1"}]}"#
     ))
     .unwrap();
@@ -397,6 +409,26 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
     let mut retyped = golden.clone();
     retyped["yards"][0]["unlanded_commits"] = json!("1");
     assert!(!v.is_valid(&retyped));
+
+    // A missing or retyped `ports` fails the schema too.
+    let mut missing_ports = golden.clone();
+    missing_ports["yards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("ports");
+    assert!(!v.is_valid(&missing_ports));
+
+    let mut retyped_ports = golden.clone();
+    retyped_ports["yards"][0]["ports"] = json!("8080:3000");
+    assert!(!v.is_valid(&retyped_ports));
+
+    // Nobody looked at a run of these two, so their list is never known, also not as empty.
+    for (entry, state) in [(3, "broken"), (4, "unknown")] {
+        assert_eq!(golden["yards"][entry]["state"], state);
+        let mut known = golden.clone();
+        known["yards"][entry]["ports"] = json!([]);
+        assert!(!v.is_valid(&known), "{state}");
+    }
 
     let mut wrong_version = golden.clone();
     wrong_version[VERSION_FIELD] = json!(SCHEMA_VERSION + 1);
@@ -680,6 +712,111 @@ fn ls_escapes_hostile_names_and_cuts_long_names_through_binary() {
     assert_eq!(hostile.worktree.as_deref(), Some(hostile_wt.as_str()));
 }
 
+/// A corrupt copy whose name holds a joiner, a blank, a soft hyphen, a filler or a variation
+/// selector: the table hides the sign, JSON keeps the raw file name.
+#[test]
+fn ls_hides_unseen_signs_in_a_copy_name_and_keeps_json() {
+    let signs = [
+        '\u{200d}', '\u{2800}', '\u{a0}', '\u{ad}', '\u{3164}', '\u{fe0f}',
+    ];
+    for sign in signs {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let yard_dir = make_yard_fixture(
+            &paths,
+            "broken-copy",
+            "/projects/copy",
+            Some("/projects/copy"),
+            "",
+        );
+        let file = format!("copy-bad{sign}.json");
+        fs::write(yard_dir.join(&file), "{trunc").unwrap();
+        fs::set_permissions(yard_dir.join(&file), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        assert!(
+            !table_out.contains(sign),
+            "leaked U+{:04X} in {table_out}",
+            sign as u32
+        );
+        assert!(
+            table_out.contains(&format!("\\u{{{:x}}}", sign as u32)),
+            "{table_out}"
+        );
+
+        let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let (_, list) = validate_ls_json(&json_out);
+        let entry = find_entry(&list, "broken-copy");
+        assert!(
+            entry.reason.as_deref().unwrap().contains(&file),
+            "{:?}",
+            entry.reason
+        );
+        assert!(json_out.contains(&file), "{json_out}");
+    }
+}
+
+/// JSON of a worktree with a line break, an escape and a right-to-left mark keeps the raw UTF-8
+/// path, as before this pull request.
+#[test]
+fn ls_json_of_a_worktree_with_a_break_escape_and_mark_is_unchanged() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&base);
+    let yard_dir = make_yard_fixture(&paths, "odd-wt", "/projects/odd", Some("/projects/odd"), "");
+    let raw_utf8 = "/wt/n\n\u{1b}\u{202e}";
+    let meta = CopyMetadata {
+        offers: Vec::new(),
+        review: None,
+        branch: "main".into(),
+        base_commit: "1111111111111111111111111111111111111111".into(),
+        place: RecordedPlace {
+            worktree: PathBuf::from(raw_utf8),
+            git_dir: PathBuf::from("/projects/odd/.git"),
+            common_dir: PathBuf::from("/projects/odd/.git"),
+        },
+        reviewed_commit: None,
+        reviewed_base: None,
+        reviewed_branch: None,
+        places_left_behind: 0,
+        landing_started: None,
+        landing_unsure: None,
+        landed: None,
+        given: Vec::new(),
+        taken_over: Vec::new(),
+        told: Vec::new(),
+        uncommitted_excluded: Vec::new(),
+        secret_warnings: Vec::new(),
+        has_submodules: false,
+        has_git_lfs: false,
+        neutral_author: false,
+    };
+    write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
+
+    let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(table_out.contains(r"/wt/n\n\x1b\u{202e}"), "{table_out}");
+    for line in table_out.lines() {
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+    }
+
+    let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (_, list) = validate_ls_json(&json_out);
+    assert_eq!(
+        find_entry(&list, "odd-wt").worktree.as_deref(),
+        Some(raw_utf8)
+    );
+    assert!(
+        json_out.contains(r#""worktree":"/wt/n\n\u001b\u202e""#),
+        "{json_out}"
+    );
+}
+
 fn spawn_memory_holder(owner: &Owner, project: &Path, yard: Option<&str>, mib: usize) -> Child {
     let script = format!(
         "import os, time\n\
@@ -713,6 +850,95 @@ fn spawn_memory_holder(owner: &Owner, project: &Path, yard: Option<&str>, mib: u
     cmd.spawn().unwrap()
 }
 
+/// A yard whose first start was cut off has only its temporary name `.tmp-NAME`. `ls` shows it as
+/// `interrupted` under `NAME`, the name that `sandyard delete --yard` takes, in the table and in
+/// JSON, and says whether its command may have run. A first start that goes on holds its `.lock` and
+/// is `starting`. One without a `.lock` may just begin and is not shown. The control is the same
+/// first copy once its start lets go of the lock: then it is `interrupted`.
+#[test]
+fn ls_tells_a_cut_first_start_from_one_that_goes_on() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&base);
+    make_yard_fixture(&paths, "named", "/projects/named", None, "");
+    let first = |name: &str| {
+        let yard = make_yard_fixture(&paths, name, &format!("/projects/{name}"), None, "");
+        let stage = paths.yards_dir.join(format!(".tmp-{name}"));
+        fs::rename(yard, &stage).unwrap();
+        stage
+    };
+    let entered = first("entered");
+    fs::write(entered.join("entered"), "").unwrap();
+    first("before");
+    let going_on = first("going-on");
+    let early = first("early");
+    fs::remove_file(early.join(".lock")).unwrap();
+    // A staging folder beside a yard of the same name is no yard of its own.
+    first("twice");
+    make_yard_fixture(&paths, "twice", "/projects/twice", None, "");
+
+    let held = fs::File::open(going_on.join(".lock")).unwrap();
+    held.lock().unwrap();
+    let list = || {
+        let (code, out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        validate_ls_json(&out).1
+    };
+    let shown = |list: &LsOutput| {
+        let mut names: Vec<_> = list
+            .yards
+            .iter()
+            .map(|e| e.yard.as_str().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let listed = list();
+    let all = ["before", "entered", "going-on", "named", "twice"];
+    assert_eq!(shown(&listed), all);
+    let starting = find_entry(&listed, "going-on");
+    assert_eq!(starting.state, YardState::Starting);
+    let reason = starting.reason.as_deref().unwrap();
+    assert!(reason.starts_with("its first start began "), "{reason}");
+    assert!(reason.ends_with(" and still goes on"), "{reason}");
+    for (name, reason) in [
+        (
+            "entered",
+            "its first start was cut off, and its command may have run",
+        ),
+        (
+            "before",
+            "its first start was cut off before its command ran",
+        ),
+    ] {
+        let entry = find_entry(&listed, name);
+        assert_eq!(entry.state, YardState::Interrupted);
+        assert_eq!(entry.reason.as_deref(), Some(reason));
+        let project = format!("/projects/{name}");
+        assert_eq!(entry.project.as_deref(), Some(project.as_str()));
+        assert!(entry.disk_bytes.is_some());
+    }
+    assert_eq!(find_entry(&listed, "twice").state, YardState::Stopped);
+    assert_eq!(find_entry(&listed, "named").state, YardState::Stopped);
+
+    let (code, table, err) = end(sandyard_in(&base).arg("ls"));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    for name in ["entered", "before"] {
+        assert_row_matches_entry(&table, find_entry(&listed, name));
+        assert!(row_for(&table, name).contains("interrupted"), "{table}");
+    }
+    assert!(row_for(&table, "going-on").contains("starting"), "{table}");
+    assert!(!table.contains("early"), "{table}");
+
+    held.unlock().unwrap();
+    let listed = list();
+    assert_eq!(shown(&listed), all);
+    assert_eq!(
+        find_entry(&listed, "going-on").state,
+        YardState::Interrupted
+    );
+}
+
 fn find_entry<'a>(list: &'a LsOutput, yard: &str) -> &'a YardEntry {
     list.yards
         .iter()
@@ -725,6 +951,19 @@ fn row_for<'a>(table: &'a str, yard: &str) -> &'a str {
         .lines()
         .find(|line| line.starts_with(&format!("{yard} ")) || *line == yard)
         .unwrap_or_else(|| panic!("missing row for {yard} in:\n{table}"))
+}
+
+fn unlanded_cell<'a>(table: &'a str, yard: &str) -> &'a str {
+    let at = table
+        .lines()
+        .next()
+        .unwrap()
+        .find("UNLANDED")
+        .unwrap_or_else(|| panic!("no UNLANDED column in:\n{table}"));
+    row_for(table, yard)[at..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("no UNLANDED cell for {yard} in:\n{table}"))
 }
 
 fn assert_row_matches_entry(table: &str, entry: &YardEntry) {
@@ -806,7 +1045,7 @@ fn f47_lists_two_running_yards_and_one_stopped_yard_across_two_projects_and_drop
     owner.nothing_is_left();
 
     let (code, diff_out, err) = end(owner.sandyard().args(["diff", "--yard", "yard-1"]));
-    assert_eq!((code, err.as_str()), (Some(0), ""), "{diff_out}");
+    assert_eq!((code, &*without_wait(err)), (Some(0), ""), "{diff_out}");
     assert!(diff_out.contains("agent work"), "{diff_out}");
 
     // 2. Create a stopped yard (yard-2) in project2.
@@ -917,7 +1156,11 @@ fn f47_lists_two_running_yards_and_one_stopped_yard_across_two_projects_and_drop
     let (code, table_out, err) = end(owner.sandyard().arg("ls"));
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(table_out.starts_with("YARD"), "{table_out}");
-    assert_eq!(table_out.lines().count(), 4, "{table_out}");
+    assert_eq!(table_out.lines().count(), 5, "{table_out}");
+    assert!(
+        table_out.lines().last().unwrap().contains("more yard"),
+        "{table_out}"
+    );
     for (entry, is_running) in [(y1, true), (y2, false), (y3, true)] {
         let row = row_for(&table_out, entry.yard.as_str());
         assert!(row.contains(entry.state.as_str()), "{row}");
@@ -992,7 +1235,7 @@ fn f47_lists_two_running_yards_and_one_stopped_yard_across_two_projects_and_drop
         "--yard",
         "yard-2",
     ]));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!((code, &*without_wait(err)), (Some(0), ""));
 
     let (code, json_out, err) = end(owner.sandyard().args(["ls", "--json"]));
     assert_eq!((code, err.as_str()), (Some(0), ""));
@@ -1005,7 +1248,11 @@ fn f47_lists_two_running_yards_and_one_stopped_yard_across_two_projects_and_drop
     assert!(!table_out.contains("yard-2"), "{table_out}");
     assert!(table_out.contains("yard-1"), "{table_out}");
     assert!(table_out.contains("yard-3"), "{table_out}");
-    assert_eq!(table_out.lines().count(), 3, "{table_out}");
+    assert_eq!(table_out.lines().count(), 4, "{table_out}");
+    assert!(
+        table_out.lines().last().unwrap().contains("more yard"),
+        "{table_out}"
+    );
 
     owner.nothing_is_left();
 }

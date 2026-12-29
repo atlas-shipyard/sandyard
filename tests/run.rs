@@ -4,16 +4,24 @@
 mod helpers;
 
 use helpers::{
-    failpoints::{self, git, skipped},
+    failpoints::{self, git, names, skipped},
     owner::{Owner, end, property, unit, wait, words},
+    queue::without_wait,
     terminal::Window,
 };
 use sandyard::{log::read_run_log, types::*};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
+    ffi::CString,
     fs::{self, File},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+    os::unix::{
+        fs::{MetadataExt, symlink},
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -27,6 +35,7 @@ static BEFORE_MAIN: extern "C" fn() = {
 };
 
 const REFUSED: &str = "sandyard: refused: ";
+const MISSING: &str = "missing-protection\nThese checks of this computer failed: ";
 const OTHER_PROGRAMS: &str = "Other programs that you run can reach into this yard.";
 /// Where the command leaves its mark, seen from the yard and from outside.
 const MARK: &str = "touch ~/ran";
@@ -315,6 +324,175 @@ fn a_new_yard_says_that_the_shell_would_start_another_claude() {
 }
 
 /// What stands on a screen, without the spaces, because a full screen is drawn word by word.
+/// What a Codex from its own installer sees of the folder that it lies in. It tries each name
+/// itself, because a folder that cannot be listed can still have places that can be read.
+const NATIVE: &str = r#"#!/usr/bin/python3 -I
+import errno, os, sys
+codex, *names = sys.argv[sys.argv.index('look') + 1:]
+release = os.path.dirname(os.path.dirname(sys.argv[0]))
+def attempt(action):
+    try: return action() or 'done'
+    except OSError as e: return errno.errorcode[e.errno]
+def word(): return open(release + '/codex-path/word').read()
+for name in names:
+    path = f'{codex}/{name}'
+    print(f'agent: {name}', attempt(lambda: os.listdir(path) and None if os.path.isdir(path) else open(path).close()))
+# The folders above the release cannot be listed in a yard, so the walk begins at both.
+found = {os.path.relpath(os.path.join(at, name), codex)
+         for top in (codex, release) for at, _, files in os.walk(top) for name in files}
+print('agent: files', *sorted(found))
+mounts = [line.split()[4] for line in open('/proc/self/mountinfo')]
+print('agent: mounts', *[os.path.relpath(m, codex) for m in mounts if m.startswith(codex)])
+print('agent: link', attempt(lambda: open(release + '/codex-path/link').close()))
+print('agent: write', attempt(lambda: open(release + '/codex-path/word', 'a').close()))
+print('agent: add', attempt(lambda: open(release + '/new', 'w').close()))
+print('agent: word', word())
+own = os.path.expanduser('~/.codex/auth.json')
+if not os.path.exists(own):
+    os.makedirs(os.path.dirname(own), exist_ok=True)
+    open(own, 'w').write('of the yard')
+    print('agent: waits', flush=True)
+    sys.stdin.readline()
+    print('agent: still', word())
+print('agent: done', flush=True)
+"#;
+
+/// Codex's own installer puts the program below `~/.codex`, where the sign-in of the owner lies too.
+/// The yard shows the one release and nothing else, and needs no setting for it.
+#[test]
+fn codex_from_its_own_installer_starts_and_sees_nothing_else_of_its_folder() {
+    let Some(owner) = Owner::new() else { return };
+    let codex = owner.base.join(".codex");
+    let secrets = [
+        "auth.json",
+        "config.toml",
+        "history.jsonl",
+        "state_5.sqlite",
+        "sessions/one.jsonl",
+        "skills/mine/SKILL.md",
+        "plugins/one",
+        "packages/app-server-daemon/releases/1/bin/codex",
+        "packages/standalone/releases/0.1/bin/codex",
+        "packages/standalone/selection-history",
+    ];
+    for name in secrets {
+        owner.program(&format!(".codex/{name}"), "planted");
+    }
+    let install = |version: &str| {
+        let release = format!(".codex/packages/standalone/releases/{version}");
+        owner.program(&format!("{release}/bin/codex"), NATIVE);
+        owner.program(&format!("{release}/codex-package.json"), "{}");
+        owner.program(&format!("{release}/codex-path/word"), version);
+        let release = owner.base.join(release);
+        symlink("bin/codex", release.join("codex")).unwrap();
+        symlink(codex.join("auth.json"), release.join("codex-path/link")).unwrap();
+        // The installer changes the link in one step.
+        let standalone = codex.join("packages/standalone");
+        symlink(&release, standalone.join(".current.1")).unwrap();
+        fs::rename(standalone.join(".current.1"), standalone.join("current")).unwrap();
+        release
+    };
+    let first = install("0.2");
+    let bin = owner.base.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let link = bin.join("codex");
+    symlink(codex.join("packages/standalone/current/bin/codex"), &link).unwrap();
+    let mut words = vec!["look", codex.to_str().unwrap()];
+    words.extend(secrets);
+    let says = |shown: &str, what: &str, answer: &str| {
+        let line = format!("agent: {what} {answer}");
+        assert!(
+            shown.lines().any(|l| l.trim_end() == line),
+            "{line}: {shown}"
+        );
+    };
+
+    // The control: outside, the same program reads everything and changes its own folder.
+    let outside_home = owner.base.join("outside");
+    fs::create_dir_all(outside_home.join(".codex")).unwrap();
+    fs::write(outside_home.join(".codex/auth.json"), "").unwrap();
+    let program = first.join("bin/codex");
+    let mut outside = Command::new(&program);
+    outside.env_clear().env("HOME", &outside_home).args(&words);
+    let (code, out, err) = end(&mut outside);
+    assert_eq!(code, Some(0), "{err}");
+    for name in secrets {
+        says(&out, name, "done");
+    }
+    for what in ["link", "write", "add"] {
+        says(&out, what, "done");
+    }
+    assert!(out.contains("agent: files auth.json config.toml "), "{out}");
+    fs::remove_file(first.join("new")).unwrap();
+
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let start = |more: &[&str]| {
+        let mut all = vec![];
+        all.extend_from_slice(more);
+        all.extend(["codex", "--"]);
+        all.extend(&words);
+        let mut command = owner.run(&all);
+        command.env("PATH", &path);
+        command
+    };
+    let inside = |shown: &str, version: &str| {
+        for name in secrets {
+            says(shown, name, "ENOENT");
+        }
+        let release = format!("packages/standalone/releases/{version}");
+        let files = [
+            "bin/codex",
+            "codex",
+            "codex-package.json",
+            "codex-path/link",
+            "codex-path/word",
+        ];
+        let files = files.map(|file| format!("{release}/{file}")).join(" ");
+        says(shown, "files", &files);
+        says(shown, "mounts", &release);
+        // It still leads to the sign-in of the owner, and nothing is there.
+        says(shown, "link", "ENOENT");
+        for what in ["write", "add"] {
+            says(shown, what, "EROFS");
+        }
+        says(shown, "word", version);
+    };
+
+    // An update while the yard runs changes nothing in it.
+    let mut window = Window::new(50, 1000);
+    let mut launcher = window.start(&mut start(&[]));
+    let shown = window.read_to("agent: waits\r\n");
+    assert!(
+        shown.contains(&format!("Codex ({})", program.display())),
+        "{shown}"
+    );
+    inside(&shown, "0.2");
+    let second = install("0.3");
+    window.type_in("\r");
+    let shown = window.read_to("agent: done\r\n");
+    says(&shown, "still", "0.2");
+    assert_eq!(launcher.end().code(), Some(0), "{shown}");
+
+    // The next start of the same yard takes the new release.
+    let (code, out, err) = end(&mut start(&["--yard", "codex-1"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let program = second.join("bin/codex");
+    assert!(
+        err.contains(&format!("Codex ({})", program.display())),
+        "{err}"
+    );
+    inside(&out, "0.3");
+
+    // The sign-in of the yard is a file of its own.
+    let own = owner.home("codex-1").join(".codex/auth.json");
+    assert_eq!(fs::read_to_string(own).unwrap(), "of the yard");
+    assert_eq!(
+        fs::read_to_string(codex.join("auth.json")).unwrap(),
+        "planted"
+    );
+    owner.nothing_is_left();
+}
+
 fn screen(shown: &str) -> String {
     let mut text = String::new();
     let mut signs = shown.chars();
@@ -408,7 +586,8 @@ fn an_unattended_run_outlives_its_window_and_stop_ends_it() {
     owner.nothing_is_left();
     let (code, out, _) = end(owner.sandyard().arg("log"));
     assert_eq!(code, Some(0));
-    assert!(out.contains(&format!("Run {run}, yard yard-1")) && out.contains("stopped-by-owner"));
+    let stopped = "  end    The run was stopped, for example by `sandyard stop`, by another";
+    assert!(out.contains(&format!("Run {run}, yard yard-1")) && out.contains(stopped));
 }
 
 /// Nobody takes the output any more, for example after `| head`. There was no terminal.
@@ -475,6 +654,338 @@ time.sleep(60)",
 }
 
 // ---------------------------------------------------------------------------
+// What the agent works with, and whom it reaches
+// ---------------------------------------------------------------------------
+
+/// Every file below this folder, with its number on the disk and its content.
+fn files(root: &Path) -> BTreeMap<PathBuf, (u64, Vec<u8>)> {
+    let (mut all, mut open) = (BTreeMap::new(), vec![root.to_owned()]);
+    while let Some(dir) = open.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let info = path.symlink_metadata().unwrap();
+            if info.is_dir() {
+                open.push(path);
+            } else if info.is_file() {
+                all.insert(path.clone(), (info.ino(), fs::read(path).unwrap()));
+            }
+        }
+    }
+    all
+}
+
+/// The folder of the only copy in this yard.
+fn copy_of(yard: &Path) -> PathBuf {
+    let mut copies = names(yard);
+    copies.retain(|name| name.starts_with("copy-") && !name.contains('.'));
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    yard.join(&copies[0])
+}
+
+#[test]
+fn the_agent_works_in_a_copy_with_its_own_git_folder() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    // The first start can leave a mark in the project. The agent must change nothing after it.
+    assert_eq!(end(&mut owner.script("true")).0, Some(0));
+    let before = files(&project);
+    assert!(before.contains_key(&project.join(".git/HEAD")));
+    assert!(before.contains_key(&project.join("file")));
+
+    let script = "set -e
+        pwd
+        git rev-parse --path-format=absolute --git-dir --git-common-dir
+        test -d .git && test ! -L .git && test ! -e .git/objects/info/alternates
+        echo agent > file; echo agent > new
+        git add . && git commit -qm agent
+        git tag agent-tag && git switch -qc agent-branch
+        git rev-parse HEAD";
+    let (code, out, err) = end(&mut owner.script(script));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let lines: Vec<_> = out.lines().collect();
+    let [folder, own, common, commit] = lines[..] else {
+        panic!("{out}");
+    };
+    assert_ne!(Path::new(folder), project);
+    let expected = format!("{folder}/.git");
+    assert_eq!((own, common), (&*expected, &*expected));
+
+    // The commit, the branch and the tag are in the copy, and the project is as it was.
+    let copy = copy_of(&owner.paths().yards_dir.join("yard-1"));
+    let has = |place: &Path, name: &str| {
+        let mut git = helpers::git::git_command(place);
+        git.args(["rev-parse", "--quiet", "--verify"]);
+        let found = git.arg(format!("{name}^{{commit}}")).output().unwrap();
+        found.status.success()
+    };
+    for name in [commit, "agent-branch", "agent-tag"] {
+        assert!(has(&copy, name), "the control: {name}");
+        assert!(!has(&project, name), "{name}");
+    }
+    assert!(files(&project) == before, "the project has changed");
+    // No file of the copy is one of the project under a second name.
+    let numbers: BTreeSet<_> = before.values().map(|(number, _)| *number).collect();
+    let copied = files(&copy);
+    assert!(copied.contains_key(&copy.join(".git/HEAD")));
+    assert!(copied.values().all(|(number, _)| !numbers.contains(number)));
+    owner.nothing_is_left();
+}
+
+/// A yard shows its home and its copy with write access. A link in their place would lead the agent
+/// out of the yard.
+#[test]
+fn a_yard_folder_that_became_a_link_starts_nothing() {
+    let Some(owner) = Owner::new() else { return };
+    let starts = |when: &str| {
+        let (code, out, err) = end(&mut owner.script("echo inside"));
+        assert_eq!((code, &*out), (Some(0), "inside\n"), "{when}: {err}");
+    };
+    starts("the control before");
+    let keys = owner.base.join(".ssh");
+    fs::create_dir(&keys).unwrap();
+    fs::write(keys.join("id_planted"), "planted").unwrap();
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let aside = owner.base.join("aside");
+    for folder in [yard.join("home"), copy_of(&yard)] {
+        fs::rename(&folder, &aside).unwrap();
+        symlink(&keys, &folder).unwrap();
+        let runs = owner.runs();
+        let script = "echo inside; echo planted > new; echo planted > ~/new";
+        let (code, out, err) = end(&mut owner.script(script));
+        println!("{err}");
+        assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+        assert!(err.contains(&format!("{REFUSED}unsafe-folder\n")), "{err}");
+        assert!(!err.contains("Yard ready"), "{err}");
+        assert_eq!(names(&keys), ["id_planted"]);
+        for run in owner.runs().iter().filter(|run| !runs.contains(run)) {
+            assert_eq!(owner.end_in_log(run).0, EndReason::StartRefused);
+        }
+        fs::remove_file(&folder).unwrap();
+        fs::rename(&aside, &folder).unwrap();
+        starts("the control after");
+    }
+    owner.nothing_is_left();
+}
+
+/// What the filter has logged for this name and port: the decision, its rule, and how many bytes went
+/// out and came in.
+fn logged(
+    events: &[LogEvent],
+    name: &str,
+    asked: u16,
+) -> Vec<(ConnectionDecision, String, [u64; 2])> {
+    let of_the_filter = events.iter().filter_map(|event| match event {
+        LogEvent::Connection {
+            source: EventSource::Filter,
+            host,
+            port,
+            decision,
+            rule,
+            bytes_sent,
+            bytes_received,
+            ..
+        } if host == name && *port == asked => {
+            Some((*decision, rule.clone(), [*bytes_sent, *bytes_received]))
+        }
+        _ => None,
+    });
+    of_the_filter.collect()
+}
+
+fn events_of_the_last_run(owner: &Owner) -> Vec<LogEvent> {
+    let run = owner.runs().pop().unwrap();
+    let log = owner.paths().logs_dir.join(format!("{run}.jsonl"));
+    read_run_log(&log).unwrap().events
+}
+
+/// The filter and nono can both refuse a connection, and nono also writes down what the filter has
+/// answered. The log has each refusal once, with the part that refused.
+#[test]
+fn each_refusal_is_in_the_log_once_with_the_part_that_refused() {
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("allowed_servers = [\"shop.example\"]\n");
+    let script = format!(
+        "{}
+def plain(name):
+    s = socket.create_connection((proxy.hostname, proxy.port), 20)
+    s.sendall(f'GET http://{{name}}/ HTTP/1.1\\r\\nHost: {{name}}\\r\\n'
+              f'Proxy-Authorization: Basic {{login}}\\r\\nConnection: close\\r\\n\\r\\n'.encode())
+    return s.recv(4096).split(b'\\r\\n')[0].decode()
+print(ask('shop.example', 8443).split()[1], plain('shop.example').split()[1])
+print(ask('other.example').split()[1], plain('other.example').split()[1])",
+        failpoints::ASK
+    );
+    let line = |host: &str, port, source: &str, rule: &str| {
+        (host.to_owned(), port, source.to_owned(), rule.to_owned(), 1)
+    };
+    let refused = |words: &[&str], script: &str| {
+        let words = [words, &["--", "/usr/bin/python3", "-c", script]].concat();
+        let (code, out, err) = end(&mut owner.run(&words));
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!out.contains("200"), "{out}");
+        let blocked = |event: LogEvent| match event {
+            LogEvent::Connection {
+                source,
+                host,
+                port,
+                decision: ConnectionDecision::Blocked,
+                rule,
+                count,
+                ..
+            } => Some((host, port, format!("{source:?}"), rule, count)),
+            _ => None,
+        };
+        let events = events_of_the_last_run(&owner).into_iter();
+        let mut found: Vec<_> = events.filter_map(blocked).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(
+        refused(&[], &script),
+        [
+            line("other.example", 80, "Nono", "nono"),
+            line("other.example", 443, "Nono", "nono"),
+            line("shop.example", 80, "Filter", "plain-http"),
+            line("shop.example", 8443, "Filter", "not-on-list"),
+        ]
+    );
+    // In such a yard nono passes every name. The filter takes no `_`, so its own line has no name.
+    let script = format!("{}\nprint(ask('a_b.example'))", failpoints::ASK);
+    assert_eq!(
+        refused(&["--live"], &script),
+        [line("a_b.example", 443, "Filter", "unclear-request")]
+    );
+}
+
+#[test]
+fn a_listed_name_that_points_inside_is_refused() {
+    if !failpoints::outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (host, lan, metadata) = ("host.example", "lan.example", "metadata.example");
+    // The control: outside, the names lead to this computer and to a server in its network. Nobody
+    // answers at the address that clouds use for the data of a machine, so only the name is read.
+    TcpStream::connect((host, port)).unwrap();
+    listener.accept().unwrap();
+    TcpStream::connect((lan, 443)).unwrap();
+    let addresses: Vec<_> = (metadata, 443).to_socket_addrs().unwrap().collect();
+    assert_eq!(addresses, ["169.254.169.254:443".parse().unwrap()]);
+
+    owner.rules(&format!(
+        "allowed_servers = [\"shop.example\", \"{host}:{port}\", \"{lan}\", \"{metadata}\"]\n"
+    ));
+    let script = format!(
+        "{}
+for name, port in (('shop.example', 443), ('{host}', {port}), ('{lan}', 443), ('{metadata}', 443)):
+    print(name, ask(name, port).split()[1])",
+        failpoints::ASK
+    );
+    let (code, out, err) = end(&mut owner.run(&["--", "/usr/bin/python3", "-c", &script]));
+    assert_eq!(code, Some(0), "{err}");
+    // nono says 502 when the filter behind it refuses. The log has the reason.
+    let wanted = format!("shop.example 200\n{host} 502\n{lan} 502\n{metadata} 502\n");
+    assert_eq!(out, wanted, "{err}");
+    // Nobody has come from the yard.
+    listener.set_nonblocking(true).unwrap();
+    let nobody = listener.accept().unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
+    let events = events_of_the_last_run(&owner);
+    let refused = "address-refused".to_owned();
+    let refused = [(ConnectionDecision::Blocked, refused, [0, 0])];
+    for (name, port) in [(host, port), (lan, 443), (metadata, 443)] {
+        assert_eq!(logged(&events, name, port), refused, "{name}");
+    }
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_page_over_plain_http_never_comes_into_the_yard() {
+    if !failpoints::outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    // The control: outside, the server gives its page over plain HTTP on both ports.
+    for port in [80, 8080] {
+        let mut curl = Command::new("/usr/bin/curl");
+        let page = format!("http://shop.example:{port}/page");
+        let (_, out, err) = end(curl.args(["-sSf", "--max-time", "20", &page]));
+        assert_eq!(out, "the page of shop.example\n", "{err}");
+    }
+    owner.rules("allowed_servers = [\"shop.example\", \"shop.example:8080\"]\n");
+    // The first line is the control in the yard: the same page over HTTPS.
+    let script = r#"
+        ask() {
+            way=$1; shift
+            if curl -s --max-time 20 "$@" | grep -q 'the page of shop.example'
+            then echo "$way: page"; else echo "$way: nothing"; fi
+        }
+        ask https -k https://shop.example/page
+        for port in 80 8080; do
+            page="http://shop.example:$port/page"
+            ask "$port direct" --noproxy '*' --resolve "shop.example:$port:51.15.20.30" "$page"
+            ask "$port proxy" -x "$HTTPS_PROXY" "$page"
+            ask "$port tunnel" -p -x "$HTTPS_PROXY" "$page"
+        done"#;
+    let (code, out, err) = end(&mut owner.script(script));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "https: page\n80 direct: nothing\n80 proxy: nothing\n80 tunnel: nothing\n\
+         8080 direct: nothing\n8080 proxy: nothing\n8080 tunnel: nothing\n",
+        "{err}"
+    );
+    let events = events_of_the_last_run(&owner);
+    let https = logged(&events, "shop.example", 443);
+    assert!(https.iter().any(|(.., [sent, _])| *sent > 0), "{https:?}");
+    // Port 8080 is on the list, and a server may speak first there. So the connection opens, and only
+    // the plain words of HTTP are the reason why no byte goes through.
+    let plain = logged(&events, "shop.example", 8080);
+    let refused = |(decision, rule, _): &(ConnectionDecision, String, [u64; 2])| {
+        *decision == ConnectionDecision::Blocked && rule == "plain-http"
+    };
+    assert!(plain.iter().any(refused), "{plain:?}");
+    let http = [plain, logged(&events, "shop.example", 80)].concat();
+    assert!(http.iter().all(|(.., bytes)| *bytes == [0, 0]), "{http:?}");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn allowing_github_gives_no_login_and_a_login_in_the_yard_stops_the_start() {
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("allowed_servers = [\"github.com\"]\n");
+    // The owner has a login in a file and one in a variable. Both are false.
+    let login = "machine github.com login a password planted-login\n";
+    fs::write(owner.base.join(".netrc"), login).unwrap();
+    let look = "env; cat ~/.netrc; echo looked";
+    let (code, out, err) = end(owner.script(look).env("GITHUB_TOKEN", "planted-login"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.ends_with("looked\n"), "{out}");
+    assert!(!out.contains("planted-login"), "{out}");
+    assert!(!out.contains("GITHUB_TOKEN"), "{out}");
+
+    // The agent puts a login into its own home.
+    let write = "echo machine github.com login a password false > ~/.netrc";
+    assert_eq!(end(&mut owner.script(write)).0, Some(0));
+    // Sandyard looks for it at every start, also when GitHub is not on the list any more.
+    for rules in ["allowed_servers = [\"github.com\"]\n", ""] {
+        owner.rules(rules);
+        let (code, out, err) = end(&mut owner.script("echo inside"));
+        assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+        let refused = format!("{REFUSED}github-login-found\n");
+        assert!(err.contains(&refused), "{err}");
+    }
+    // The control: without the login, it starts, also with GitHub on the list.
+    owner.rules("allowed_servers = [\"github.com\"]\n");
+    fs::remove_file(owner.home("yard-1").join(".netrc")).unwrap();
+    let (code, out, err) = end(&mut owner.script("echo inside"));
+    assert_eq!((code, &*out), (Some(0), "inside\n"), "{err}");
+    owner.nothing_is_left();
+}
+
+// ---------------------------------------------------------------------------
 // Sudden ends
 // ---------------------------------------------------------------------------
 
@@ -496,6 +1007,186 @@ fn waiting(owner: &Owner) -> (Child, String, PathBuf) {
 fn kill_supervisor(run: &str) {
     let pid: i32 = property(&unit(run), "MainPID").parse().unwrap();
     failpoints::kill(pid);
+}
+
+// ---------------------------------------------------------------------------
+// The probes before a start, which run side by side
+// ---------------------------------------------------------------------------
+
+/// The live processes below this one, with the time at which each began.
+fn below(pid: u32) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+    {
+        let children = fs::read_to_string(task.unwrap().path().join("children"));
+        for child in children.unwrap_or_default().split_whitespace() {
+            let child: u32 = child.parse().unwrap();
+            found.extend(process(child).map(|(_, began)| (child, began)));
+            found.extend(below(child));
+        }
+    }
+    found
+}
+
+/// The state of a process and when it began.
+fn process(pid: u32) -> Option<(String, String)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let words: Vec<_> = stat.rsplit_once(") ")?.1.split(' ').collect();
+    Some((words[0].into(), words[19].into()))
+}
+
+fn probe_services(launcher: u32) -> String {
+    let mut list = std::process::Command::new("/usr/bin/systemctl");
+    list.args(["--user", "list-units", "--all", "--plain", "--no-legend"]);
+    list.args(["", "hold-"].map(|kind| format!("sandyard-probe:{kind}{launcher}-*")));
+    let list = list.output().unwrap();
+    assert!(list.status.success(), "{list:?}");
+    String::from_utf8(list.stdout).unwrap()
+}
+
+/// No service, folder, process or yard of a start that got no further than its probes.
+fn nothing_of_the_probes(owner: &Owner, launcher: u32, processes: &[(u32, String)]) {
+    assert_eq!(probe_services(launcher), "");
+    let folder = format!("probe-{launcher}");
+    assert!(!owner.paths().runtime_dir.join(folder).exists());
+    for (pid, began) in processes {
+        let now = process(*pid);
+        assert!(now.is_none_or(|(_, other)| other != *began), "{pid}");
+    }
+    assert_eq!(owner.runs(), [""; 0]);
+    let yards = owner.yards();
+    assert!(yards.iter().all(|name| name == ".lock"), "{yards:?}");
+    owner.nothing_is_left();
+}
+
+/// Starts a yard while these probes fail or hang. Returns how long it took and what was said.
+fn refused_by_probes(owner: &Owner, plan: &str) -> (Duration, String) {
+    fs::write(owner.base.join("fail"), plan).unwrap();
+    let begin = Instant::now();
+    let mut command = owner.script(MARK);
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = child.spawn().unwrap();
+    let launcher = child.id();
+    let (code, out, err) = words(wait(child));
+    let took = begin.elapsed();
+    println!("{plan:?} took {took:?}: {err}");
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    nothing_of_the_probes(owner, launcher, &[]);
+    (took, err)
+}
+
+#[test]
+fn a_failed_probe_refuses_the_start_while_the_others_run() {
+    let Some(owner) = Owner::new() else { return };
+    let planted = "failed\n  Planted by a test.\n";
+    for probe in [ProbeKind::Nono, ProbeKind::Limits, ProbeKind::SharedLimit] {
+        let (_, err) = refused_by_probes(&owner, &format!("probe {probe} fails"));
+        let said = format!("{REFUSED}{MISSING}{probe}. {probe}: {planted}");
+        assert!(err.starts_with(&said), "{err}");
+    }
+    // The first one of the list is named first, and also when it is the last one to end.
+    let [nono, limits] = [ProbeKind::Nono, ProbeKind::Limits];
+    let both = format!("{REFUSED}{MISSING}{nono}, {limits}. {nono}: failed\n");
+    for [first, second] in [["fails", "hangs"], ["hangs", "fails"], ["fails", "fails"]] {
+        let plan = format!("probe {nono} {first}\nprobe {limits} {second}");
+        let (_, err) = refused_by_probes(&owner, &plan);
+        assert!(err.starts_with(&both), "{err}");
+    }
+    // Without a plan, the same yard starts.
+    fs::remove_file(owner.base.join("fail")).unwrap();
+    assert_eq!(end(&mut owner.script("true")).0, Some(0));
+}
+
+#[test]
+fn a_probe_that_hangs_ends_at_its_own_time_limit() {
+    let Some(owner) = Owner::new() else { return };
+    for (probe, limit, said) in [
+        (ProbeKind::Nono, 5, "The nono check timed out."),
+        (
+            ProbeKind::Limits,
+            3,
+            "No probe process in the main subgroup.",
+        ),
+        (
+            ProbeKind::SharedLimit,
+            3,
+            "No probe process in the main subgroup.",
+        ),
+    ] {
+        let (took, err) = refused_by_probes(&owner, &format!("probe {probe} hangs"));
+        let said = format!("{REFUSED}{MISSING}{probe}. {probe}: failed\n  {said}\n");
+        // Both waits ran out, and neither may name a cause that only another failure has.
+        let advice = "  Try again when the computer is less busy.";
+        assert!(err.starts_with(&format!("{said}{advice}")), "{err}");
+        assert!(took >= Duration::from_secs(limit), "{took:?}");
+    }
+}
+
+#[test]
+fn ctrl_c_during_the_probes_leaves_nothing_behind() {
+    let Some(owner) = Owner::new() else { return };
+    for probe in [ProbeKind::Nono, ProbeKind::Limits, ProbeKind::SharedLimit] {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            fs::write(owner.base.join("fail"), format!("probe {probe} hangs")).unwrap();
+            let mut command = owner.script(MARK);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let child = command.process_group(0).spawn().unwrap();
+            let launcher = child.id();
+            let mut processes = Vec::new();
+            // The hanging one is in its middle: the stopped yard, or a service that stays.
+            let mut seen = (String::new(), Instant::now());
+            failpoints::until("the probe hangs", Duration::from_secs(20), || {
+                if probe == ProbeKind::Nono {
+                    processes = below(launcher);
+                    let stopped =
+                        |(pid, _): &(u32, String)| process(*pid).is_some_and(|p| p.0 == "T");
+                    return processes.iter().any(stopped);
+                }
+                let now = probe_services(launcher);
+                // Only a service that hangs is there for so long.
+                let name = now.split_whitespace().next().unwrap_or_default().to_owned();
+                if name != seen.0 {
+                    seen = (name, Instant::now());
+                }
+                processes = below(launcher);
+                now.contains(" running ") && seen.1.elapsed() > Duration::from_millis(400)
+            });
+            let begin = Instant::now();
+            // As the terminal does it: to every process of the group.
+            // SAFETY: the launcher leads this group, and nobody has waited for it yet.
+            assert_eq!(unsafe { libc::kill(-(launcher as i32), signal) }, 0);
+            let ended = wait(child);
+            let took = begin.elapsed();
+            println!("{probe}, signal {signal}: ended after {took:?}");
+            assert_eq!(ended.status.signal(), Some(signal), "{ended:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            nothing_of_the_probes(&owner, launcher, &processes);
+        }
+    }
+}
+
+/// The size of the kernel's table of open files of this process.
+fn file_table(pid: &str) -> u32 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let size = status.lines().find_map(|l| l.strip_prefix("FDSize:"));
+    size.unwrap().trim().parse().unwrap()
+}
+
+/// With several threads, each start would wait for the kernel when the table grows (20 to 30 ms on
+/// Debian 13). The table never shrinks, so its size later tells whether the room was made.
+#[test]
+fn the_supervisor_has_room_for_its_open_files_before_it_needs_it() {
+    let Some(owner) = Owner::new() else { return };
+    let (child, run, _) = waiting(&owner);
+    // An ordinary process of the same program begins with a small table.
+    assert!(file_table(&child.id().to_string()) < 256);
+    assert_eq!(file_table(&property(&unit(&run), "MainPID")), 256);
+    let stop = end(owner.sandyard().args(["stop", "--run", &run]));
+    assert_eq!(stop.0, Some(0), "{}", stop.2);
+    wait(child);
+    owner.nothing_is_left();
 }
 
 #[test]
@@ -533,6 +1224,44 @@ fn a_killed_supervisor_leaves_a_reason_also_when_nobody_waited_for_it() {
     owner.nothing_is_left();
 }
 
+/// Its last line stands in the log, and its last message is not sent yet. systemd then only knows that it
+/// was killed, or that this was for memory. The owner hears the end that `log` and `result` show.
+#[test]
+fn an_end_in_the_log_counts_also_when_the_supervisor_could_not_tell_it() {
+    for for_memory in [false, true] {
+        let Some(owner) = Owner::with_patience(120) else {
+            return;
+        };
+        owner.fail("hold ClosingControl");
+        let mut window = Window::new(30, 200);
+        let mut launcher = window.start(&mut owner.script("echo ready; exit 3"));
+        window.read_to("ready\r\n");
+        owner.until_held();
+        let run = owner.runs().pop().unwrap();
+        let last = (EndReason::CommandExited, Some(3));
+        assert_eq!(owner.end_in_log(&run), last);
+        if for_memory {
+            // The mark that systemd-oomd leaves.
+            let group = property(&unit(&run), "ControlGroup");
+            let group = CString::new(format!("/sys/fs/cgroup{group}")).unwrap();
+            let (name, one) = (c"user.oomd_kill".as_ptr(), c"1".as_ptr().cast());
+            // SAFETY: the two names end with a zero, and one byte is there to read.
+            let set = unsafe { libc::setxattr(group.as_ptr(), name, one, 1, 0) };
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        }
+        kill_supervisor(&run);
+        window.read_to(
+            "\r\nThe connection to the run broke before the run could tell its end. So a part of the \
+             output may be missing, and this program ends with the exit code 1.\r\n\
+             \r\nThe command has ended with the exit code 3.\r\n",
+        );
+        assert_eq!(launcher.end().code(), Some(REFUSAL_EXIT_CODE));
+        assert!(!owner.hold_ran_out());
+        assert_eq!(owner.end_in_log(&run), last);
+        owner.nothing_is_left();
+    }
+}
+
 #[test]
 fn when_memory_runs_out_the_owner_hears_exactly_that() {
     if !failpoints::may_flood() {
@@ -548,6 +1277,175 @@ fn when_memory_runs_out_the_owner_hears_exactly_that() {
     let last = owner.end_in_log(&run);
     assert_eq!(last, (EndReason::MemoryLimitExceeded, None));
     owner.nothing_is_left();
+}
+
+/// What systemd knows of the service that looks at the yard for this launcher.
+fn report_service(launcher: u32) -> String {
+    property(&format!("sandyard-offline-{launcher}.service"), "LoadState")
+}
+
+/// That service has ended, and nothing of its work is left.
+fn the_report_has_ended(owner: &Owner, launcher: u32) {
+    assert_eq!(report_service(launcher), "not-found");
+    let reviews = failpoints::names(&owner.paths().reviews_dir);
+    assert!(reviews.is_empty(), "{reviews:?}");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_report_that_fails_or_is_ended_says_so_and_leaves_nothing() {
+    let Some(owner) = Owner::new() else { return };
+    let (code, _, err) = end(&mut owner.script("exit 7"));
+    assert_eq!(code, Some(7), "{err}");
+    assert!(err.ends_with("\nNo new commits.\n"), "{err}");
+
+    // Ctrl-C between the second and the third question.
+    owner.fail("hold check 4");
+    let mut window = Window::new(24, 80);
+    let mut launcher = window.start(&mut owner.run(&["--", "/bin/sh", "-c", "exit 7"]));
+    owner.until_held();
+    let process = launcher.0.id();
+    assert_eq!(report_service(process), "loaded");
+    window.type_in("\x03");
+    window.read_to("There is no short report. You have ended it.");
+    assert_eq!(launcher.end().code(), Some(7));
+    assert!(!owner.hold_ran_out());
+    the_report_has_ended(&owner, process);
+    fs::remove_file(owner.base.join("fail")).unwrap();
+
+    // A question fails: for Git the copy is no repository any more.
+    let child = owner
+        .script("printf broken > .git/HEAD; exit 7")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = child.id();
+    let (code, _, err) = words(wait(child));
+    println!("{err}");
+    assert_eq!(code, Some(7), "{err}");
+    let said = "There is no short report. The offline yard could not export the agent's work \
+                (status 128): ";
+    assert!(err.contains(said), "{err}");
+    assert!(!err.contains("No new commits"), "{err}");
+    the_report_has_ended(&owner, process);
+}
+
+/// Puts the nono back that a test has moved aside, also when the test fails.
+struct Back {
+    aside: PathBuf,
+    new: PathBuf,
+    nono: PathBuf,
+}
+
+impl Back {
+    fn after_moving(nono: &Path) -> Self {
+        let aside = nono.with_file_name("nono.aside");
+        // Else a test that was killed could cost the only right one. No `Back` exists yet, so
+        // nothing is moved here.
+        let left = aside.symlink_metadata().is_ok();
+        assert!(!left, "Put {aside:?} back first.");
+        let back = Self {
+            aside,
+            new: nono.with_file_name("nono.new"),
+            nono: nono.into(),
+        };
+        fs::rename(nono, &back.aside).unwrap();
+        back
+    }
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.new);
+        let _ = fs::rename(&self.aside, &self.nono);
+    }
+}
+
+/// On Ubuntu this exchanges the installed nono, so the workflow runs it alone and first gives the
+/// folder to this user.
+#[test]
+#[ignore = "exchanges the installed nono"]
+fn a_nono_that_is_exchanged_before_or_during_the_report_never_runs() {
+    use std::{io::Write, os::unix::fs::FileExt, os::unix::fs::OpenOptionsExt};
+    let Some(owner) = Owner::new() else { return };
+    let installed = PathBuf::from("/usr/lib/sandyard/nono");
+    let nono = match installed.exists() {
+        true => installed,
+        false => owner.base.join("bin/nono"),
+    };
+    let back = Back::after_moving(&nono);
+    let right = fs::read(&back.aside).unwrap();
+    let put = |content: &[u8]| {
+        let new = &back.new;
+        let mut file = File::options();
+        let mut file = file
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(new)
+            .unwrap();
+        file.write_all(content).unwrap();
+        drop(file);
+        fs::rename(new, &nono).unwrap();
+    };
+    let another = b"#!/bin/sh\necho another program >&2\nexit 1\n";
+    let refused =
+        format!("There is no short report. {nono:?} is not nono 0.83.0: its checksum is ");
+    let said = |child: Child| {
+        let process = child.id();
+        let (code, out, err) = words(wait(child));
+        println!("{err}");
+        assert_eq!(code, Some(7), "{err}");
+        assert!(!format!("{out}{err}").contains("another program"), "{err}");
+        the_report_has_ended(&owner, process);
+        err
+    };
+    let start = |script: &str| {
+        let mut command = owner.script(script);
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+
+    // The control. Then another file in its place before the service begins.
+    put(&right);
+    assert!(said(start("exit 7")).ends_with("\nNo new commits.\n"));
+    let child = start("touch ~/begun; until test -e ~/done; do sleep 0.05; done; exit 7");
+    let home = owner.home("yard-1");
+    failpoints::until("the command runs", Duration::from_secs(60), || {
+        home.join("begun").exists()
+    });
+    put(another);
+    fs::write(home.join("done"), "").unwrap();
+    let err = said(child);
+    assert!(err.contains(&refused), "{err}");
+
+    // Between the second and the third wall.
+    let during = |change: &dyn Fn()| {
+        put(&right);
+        // Then the times of the file are old enough to count.
+        std::thread::sleep(Duration::from_millis(2200));
+        owner.fail("hold check 4");
+        let child = start("exit 7");
+        owner.until_held();
+        change();
+        owner.release();
+        let err = said(child);
+        assert!(!owner.hold_ran_out());
+        err
+    };
+    let err = during(&|| put(another));
+    assert!(err.contains(&refused), "{err}");
+    let err = during(&|| {
+        let time = fs::metadata(&nono).unwrap().modified().unwrap();
+        let file = File::options().write(true).open(&nono).unwrap();
+        file.write_all_at(b"?", right.len() as u64 - 1).unwrap();
+        file.set_modified(time).unwrap();
+    });
+    assert!(err.contains(&refused), "{err}");
+    // The same nono installed again.
+    let err = during(&|| put(&right));
+    assert!(err.ends_with("\nNo new commits.\n"), "{err}");
 }
 
 #[test]
@@ -648,7 +1546,14 @@ fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains(REFUSED), "{err}");
     let damaged_msg = "Cannot use the admission record";
-    let damaged_hint = "If the file is damaged, delete it.";
+    // Without the record nobody knows the agent's changes, so they are saved before it goes.
+    let copy = record.with_extension("");
+    let damaged_hint = format!(
+        "Look at them in the agent's copy {copy:?}, also at those that Git ignores, and save what you want \
+         to keep in a folder of your own. Only then delete the record, ask the agent to rename or \
+         delete these files in its copy, and admit yours again."
+    );
+    let damaged_hint = damaged_hint.as_str();
     assert!(
         err.contains(damaged_msg) && err.contains(damaged_hint),
         "{err}"
@@ -665,7 +1570,7 @@ fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
     let (code, out, err) = end(owner.sandyard().arg("diff"));
     assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
     assert!(
-        err.starts_with("sandyard: refused: unsafe-folder\n")
+        without_wait(&err).starts_with("sandyard: refused: unsafe-folder\n")
             && err.contains(damaged_msg)
             && err.contains(damaged_hint),
         "{err}"
@@ -682,4 +1587,99 @@ fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.starts_with("Risks\n"), "{out}");
     owner.nothing_is_left();
+}
+
+/// The owner's part of a path may lead over a link: a home that was moved to another disk, or
+/// only `~/.local/state`. What Sandyard makes below it may not.
+#[test]
+fn whole_runs_work_behind_a_linked_home_and_a_linked_state_folder() {
+    for linked in ["home", "state"] {
+        let Some(owner) = Owner::new() else { return };
+        let base = owner.base.clone();
+        fs::create_dir(base.join(".local")).unwrap();
+        let state = base.join(".local/state");
+        let (home, runtime, project) = if linked == "home" {
+            symlink(&base, base.join("via")).unwrap();
+            (
+                base.join("via"),
+                base.join("via/runtime"),
+                base.join("via/project"),
+            )
+        } else {
+            fs::create_dir(base.join("moved")).unwrap();
+            symlink(base.join("moved"), &state).unwrap();
+            (base.clone(), base.join("runtime"), base.join("project"))
+        };
+        // The data and the state folder have their usual places below the home.
+        let as_owner = |mut command: Command| {
+            command
+                .env("HOME", &home)
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .current_dir(&project);
+            command
+        };
+        let sandyard = |words: &[&str]| {
+            let mut command = as_owner(owner.sandyard());
+            end(command.args(words))
+        };
+        let run = |words: &[&str]| end(&mut as_owner(owner.run(words)));
+        let (code, _, err) = run(&["--", "true"]);
+        assert_eq!(code, Some(0), "{linked}: {err}");
+
+        for words in [&["log"][..], &["log", "--follow"]] {
+            let (code, out, err) = sandyard(words);
+            assert_eq!(code, Some(0), "{linked} {words:?}: {err}");
+            assert!(out.contains("yard yard-1"), "{linked} {words:?}: {out}");
+        }
+        let (code, out, err) = sandyard(&["ls"]);
+        assert_eq!(code, Some(0), "{linked}: {err}");
+        assert!(out.contains("yard-1"), "{linked}: {out}");
+        let (code, _, err) = run(&["--rm", "--", "true"]);
+        assert_eq!(code, Some(0), "{linked}: {err}");
+        assert!(err.contains("Deleted the yard yard-2"), "{linked}: {err}");
+        let own = base.join(if linked == "home" {
+            ".local/state/sandyard"
+        } else {
+            "moved/sandyard"
+        });
+        // The note about that yard is gone with it, so no later command speaks of it.
+        let notes = failpoints::names(&own.join("throwaway"));
+        assert_eq!(notes, [""; 0], "{linked}");
+        let (code, _, err) = run(&["--", "true"]);
+        assert_eq!(code, Some(0), "{linked}: {err}");
+        assert!(!err.contains("yard-2"), "{linked}: {err}");
+
+        // A link where Sandyard has a folder of its own is followed by nobody. The place it
+        // leads to holds no project, so nothing else would refuse.
+        fs::create_dir(base.join("aside")).unwrap();
+        for (name, options) in [("logs", &[][..]), ("throwaway", &["--rm"][..])] {
+            let elsewhere = base.join("aside").join(name);
+            fs::rename(own.join(name), &elsewhere).unwrap();
+            symlink(&elsewhere, own.join(name)).unwrap();
+            let before = failpoints::names(&elsewhere);
+            let (code, _, err) = run(&[options, &["--", "true"]].concat());
+            assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{linked} {name}: {err}");
+            assert!(
+                err.contains("refused: unsafe-folder\n") && err.contains("symbolic links"),
+                "{linked} {name}: {err}"
+            );
+            if name == "logs" {
+                let (code, out, err) = sandyard(&["log"]);
+                assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{linked}: {out}");
+                assert!(err.contains("refused: unsafe-folder\n"), "{linked}: {err}");
+            }
+            assert_eq!(failpoints::names(&elsewhere), before, "{linked} {name}");
+            fs::remove_file(own.join(name)).unwrap();
+            fs::rename(&elsewhere, own.join(name)).unwrap();
+        }
+
+        let (code, out, err) = sandyard(&["delete", "--force", "--yard", "yard-1"]);
+        assert_eq!(code, Some(0), "{linked}: {out}{err}");
+        let (code, out, err) = sandyard(&["ls"]);
+        assert_eq!(code, Some(0), "{linked}: {err}");
+        assert!(!out.contains("yard-1"), "{linked}: {out}");
+        owner.nothing_is_left_soon();
+    }
 }

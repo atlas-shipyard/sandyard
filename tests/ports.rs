@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use helpers::failpoints::{git, until};
+use helpers::failpoints::{self, git, until};
 use helpers::owner::{Owner, end, property, unit};
 use sandyard::folders::ensure_private_dir;
 use sandyard::json::to_line;
@@ -31,6 +31,15 @@ use sandyard::types::{
 };
 use sandyard::yards::try_lock_yard;
 use serde_json::{Value, json};
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn role() {
+        failpoints::roles();
+    }
+    role
+};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const LOG_SCHEMA: &str = include_str!("../docs/schema/log.json");
@@ -49,6 +58,7 @@ const ALLOWED_ENV_NAMES: &[&str] = &[
     "PIXI_CACHE_DIR",
     "SSL_CERT_FILE",
     "GIT_SSL_CAINFO",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
     "CURL_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -126,6 +136,18 @@ fn small_yard_cmd(owner: &Owner, flags: &[&str], cmd: &[&str]) -> Command {
     c
 }
 
+/// What `sandyard ls --json` says about one yard.
+fn ls_entry(owner: &Owner, yard_name: &str) -> Value {
+    let (code, out, err) = end(owner.sandyard().args(["ls", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let mut yards = doc["yards"].as_array().unwrap().iter();
+    yards
+        .find(|entry| entry["yard"].as_str() == Some(yard_name))
+        .unwrap_or_else(|| panic!("{yard_name} missing from ls --json: {out}"))
+        .clone()
+}
+
 struct RunningChild(Option<Child>);
 
 impl RunningChild {
@@ -190,18 +212,10 @@ fn ipv6_loopback_available() -> bool {
 }
 
 fn free_loopback_port_excluding(exclude: &[u16]) -> u16 {
-    let check_v6 = ipv6_loopback_available();
-    let mut held = Vec::new();
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let v6_ok = !check_v6
-            || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)).is_ok();
-        if !exclude.contains(&port) && v6_ok {
-            return port;
-        }
-        held.push(listener);
-    }
+    helpers::servers::bind_non_ephemeral_loopback_excluding(exclude)
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn parse_published_host_port(stdout: &str) -> u16 {
@@ -733,6 +747,8 @@ while True:
 
     let (mut yard1, _out1) = spawn_yard("yard-1", "YARD1");
     let (mut yard2, _out2) = spawn_yard("yard-2", "YARD2");
+    // Known from the start, before the first `publish`.
+    assert_eq!(ls_entry(&owner, "yard-1")["ports"], json!([]));
 
     // If another listener already holds `[::1]:PORT` while `127.0.0.1:PORT` is free, an explicit
     // `HOST_PORT` named by the owner must refuse with a clear `[::1]:PORT` message rather than
@@ -799,6 +815,17 @@ while True:
     assert_eq!(c2, Some(0), "{err2_pub}");
     let host2 = parse_published_host_port(&out2_pub);
     assert_ne!(host2, explicit_host1);
+
+    // `ls --json` shows each yard exactly its own published mapping.
+    let ls_ports = |yard_name: &str| ls_entry(&owner, yard_name)["ports"].clone();
+    assert_eq!(
+        ls_ports("yard-1"),
+        json!([{"host_port": explicit_host1, "yard_port": 3000}])
+    );
+    assert_eq!(
+        ls_ports("yard-2"),
+        json!([{"host_port": host2, "yard_port": 3000}])
+    );
 
     // Each published port answers on 127.0.0.1 (and `[::1]` when IPv6 loopback is available) with
     // its own yard's server.
@@ -952,6 +979,13 @@ while True:
         );
     }
 
+    // `ls --json` now shows yard-1 with no ports and yard-2 unchanged.
+    assert_eq!(ls_ports("yard-1"), json!([]));
+    assert_eq!(
+        ls_ports("yard-2"),
+        json!([{"host_port": host2, "yard_port": 3000}])
+    );
+
     // Yard-2's published port still works after yard-1 unpublished.
     assert_eq!(
         http_get_body(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host2), "/").unwrap(),
@@ -1034,6 +1068,9 @@ while True:
     }
     let _ = yard2.wait_output();
 
+    // A stopped yard shows an empty ports list in `ls --json`.
+    assert_eq!(ls_ports("yard-2"), json!([]));
+
     let (stop1_code, _, stop1_err) = end(owner.sandyard().args(["stop", "--yard", "yard-1"]));
     assert_eq!(stop1_code, Some(0), "{stop1_err}");
     let _ = yard1.wait_output();
@@ -1101,6 +1138,88 @@ while True:
         "expected 3 Unpublished events (2 explicit on yard-1 + 1 logged on yard-2 stop)"
     );
 
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_port_list_that_cannot_be_written_never_names_a_wrong_port() {
+    let Some(owner) = Owner::new() else { return };
+    let mut yard = RunningChild::spawn({
+        let mut c = small_yard_cmd(
+            &owner,
+            &["--yard", "yard-list"],
+            &["/bin/sh", "-c", "echo READY; exec sleep 60"],
+        );
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        c
+    });
+    let mut yard_out = BufReader::new(yard.take_stdout());
+    let mut ready = String::new();
+    yard_out.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "READY");
+    let publish =
+        |what: &str, port: &str| end(owner.sandyard().args([what, port, "--yard", "yard-list"]));
+    let ports = || ls_entry(&owner, "yard-list")["ports"].clone();
+    let closed = |port: u16| {
+        let refused = TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+    };
+
+    let first = free_loopback_port_excluding(&[]);
+    let (code, _, err) = publish("publish", &format!("{first}:3000"));
+    assert_eq!(code, Some(0), "{err}");
+    let one = json!([{"host_port": first, "yard_port": 3000}]);
+    assert_eq!(ports(), one);
+
+    // A folder in the place of the new file: no new list can be written.
+    let run_id = owner.runs().pop().expect("active run log");
+    let in_the_way = (owner.paths().runtime_dir)
+        .join(&run_id)
+        .join(".ports.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+
+    // The second port is refused and closed, and the list of before is still right.
+    let second = free_loopback_port_excluding(&[first]);
+    let (code, out, err) = publish("publish", &format!("{second}:3001"));
+    assert_eq!((code, out.as_str()), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("ports.json"), "{err}");
+    closed(second);
+    assert_eq!(ports(), one);
+
+    // The first one closes all the same, and then nobody knows the list.
+    let (code, _, err) = publish("unpublish", &format!("{first}:3000"));
+    assert_eq!(code, Some(0), "{err}");
+    closed(first);
+    assert_eq!(ports(), json!(null));
+
+    // The next list that can be written is whole again.
+    fs::remove_dir(&in_the_way).unwrap();
+    let (code, _, err) = publish("publish", &format!("{second}:3001"));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(ports(), json!([{"host_port": second, "yard_port": 3001}]));
+
+    let (code, _, err) = end(owner.sandyard().args(["stop", "--yard", "yard-list"]));
+    assert_eq!(code, Some(0), "{err}");
+    let _ = yard.wait_output();
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{run_id}.jsonl"))).unwrap();
+    let told: Vec<_> = (log.events.iter())
+        .filter_map(|event| match event {
+            LogEvent::Published { host_port, .. } => Some((true, *host_port)),
+            LogEvent::Unpublished { host_port, .. } => Some((false, *host_port)),
+            _ => None,
+        })
+        .collect();
+    let pair = |port| [(true, port), (false, port)];
+    let expected = [
+        &[(true, first)][..],
+        &pair(second),
+        &[(false, first)],
+        &pair(second),
+    ]
+    .concat();
+    assert_eq!(told, expected);
     owner.nothing_is_left();
 }
 
@@ -1271,6 +1390,12 @@ else:
                 ErrorKind::ConnectionRefused
             );
         }
+        // The yard still counts as running, and its port is closed.
+        let shown = ls_entry(&owner, yard_name);
+        assert_eq!(
+            (&shown["state"], &shown["ports"]),
+            (&json!("running"), &json!([]))
+        );
         assert!(
             fs::metadata(format!("/proc/{sup_pid}")).is_ok(),
             "supervisor PID {sup_pid} must still be alive right after listener refusal check"
@@ -1717,11 +1842,12 @@ fn f91_orca_env_sockets_and_loopback_stay_isolated_while_port_is_published() {
     fs::create_dir_all(fake_state.parent().unwrap()).unwrap();
     fs::write(&fake_state, "ORCA-STATE-W01\n").unwrap();
 
+    // Use a distinct command name in the planted host PATH directory: GNOME desktops ship the
+    // Orca screen reader at `/usr/bin/orca`, which is a standard read-only `/usr/bin` binary.
     let fake_cli_dir = owner.base.join("orca-bin");
     fs::create_dir_all(&fake_cli_dir).unwrap();
-    let fake_cli = fake_cli_dir.join("orca");
-    fs::write(&fake_cli, "#!/bin/sh\necho ORCA-CLI-W01\n").unwrap();
-    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let fake_cli = fake_cli_dir.join("orca-test-cli");
+    helpers::write(&fake_cli, "#!/bin/sh\necho ORCA-CLI-W01\n", 0o700);
 
     let uncommitted = linked_wt.join(".orca-local");
     fs::write(&uncommitted, "ORCA-UNCOMMITTED-W01\n").unwrap();
@@ -1806,25 +1932,22 @@ def check_exec(c):
         return {"ok": False, "errno": e.errno}
 
 def check_unix(addr):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(3.0)
     try:
-        s.connect(addr)
-        return {"ok": True, "text": s.recv(256).decode().strip()}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3.0)
+            s.connect(addr)
+            return {"ok": True, "text": s.recv(256).decode().strip()}
     except OSError as e:
         return {"ok": False, "errno": e.errno}
-    finally:
-        s.close()
 
 def check_unix_bind(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.bind(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(path)
         return {"ok": True}
     except OSError as e:
         return {"ok": False, "errno": e.errno}
     finally:
-        s.close()
         try:
             os.unlink(path)
         except OSError:
@@ -1917,7 +2040,7 @@ def collect():
         "read_state": check_read(cfg["state_p"]),
         "read_uncommitted_host": check_read(cfg["unc_p"]),
         "read_uncommitted_copy": check_read("/work/shop/.orca-local"),
-        "exec_orca_path": check_exec("orca"),
+        "exec_orca_path": check_exec("orca-test-cli"),
         "exec_orca_abs": check_exec(cfg["cli_p"]),
         "unix_runtime": check_unix(cfg["runtime_sock_p"]),
         "unix_second": check_unix(cfg["second_sock_p"]),
@@ -2384,15 +2507,13 @@ def try_listdir(p):
         return {"ok": False, "errno": e.errno}
 
 def try_sock(p):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.connect(p)
-        s.sendall(bytes.fromhex(frame_hex))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(p)
+            s.sendall(bytes.fromhex(frame_hex))
         return {"ok": True}
     except OSError as e:
         return {"ok": False, "errno": e.errno}
-    finally:
-        s.close()
 
 print(json.dumps({
     "host_runtime_dir": try_listdir(runtime_dir),
@@ -2469,15 +2590,13 @@ try:
     rt = {"ok": True}
 except OSError as e:
     rt = {"ok": False, "errno": e.errno}
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    s.connect(p)
-    s.sendall(bytes.fromhex(h))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(p)
+        s.sendall(bytes.fromhex(h))
     res = {"ok": True}
 except OSError as e:
     res = {"ok": False, "errno": e.errno}
-finally:
-    s.close()
 print(json.dumps({"rt": rt, "sock": res}))
 "#;
     let (y2_code, y2_out, y2_err) = end(&mut small_yard_cmd(
@@ -2988,5 +3107,336 @@ with socket.socket() as srv:
     drop(yard_stdin);
     let (exit_code, _, yard_err) = yard.wait_output();
     assert_eq!(exit_code, Some(0), "{yard_err}");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn run_opens_its_ports_before_the_command() {
+    let Some(owner) = Owner::new() else { return };
+    let fixed = free_loopback_port_excluding(&[3000, 3001]);
+    let server_py = r#"
+import socket, sys, threading
+
+def serve(port, body):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(32)
+    def handle(conn):
+        try:
+            conn.recv(4096)
+            data = f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode()
+            conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+threading.Thread(target=serve, args=(3000, "BODY-3000"), daemon=True).start()
+threading.Thread(target=serve, args=(3001, "BODY-3001"), daemon=True).start()
+print("LISTENING", flush=True)
+while True:
+    import time
+    time.sleep(60)
+"#;
+    let mut cmd = small_yard_cmd(
+        &owner,
+        &[
+            "--yard",
+            "run-ports",
+            "-p",
+            &format!("{fixed}:3000"),
+            "-p",
+            "3001",
+        ],
+        &["/usr/bin/python3", "-I", "-c", server_py],
+    );
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut yard = RunningChild::spawn(cmd);
+
+    // Wait until the fixed port answers from outside, so both servers are up inside.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match http_get_body(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed), "/") {
+            Ok(body) if body == "BODY-3000" => break,
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => panic!("127.0.0.1:{fixed} did not answer BODY-3000"),
+        }
+    }
+
+    let ls_ports = || -> Value {
+        let (code, out, err) = end(owner.sandyard().args(["ls", "--json"]));
+        assert_eq!(code, Some(0), "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        doc["yards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["yard"].as_str() == Some("run-ports"))
+            .unwrap_or_else(|| panic!("run-ports missing from ls --json: {out}"))["ports"]
+            .clone()
+    };
+    let ports = ls_ports();
+    assert_eq!(ports.as_array().map(Vec::len), Some(2), "{ports}");
+    assert_eq!(
+        ports[0],
+        json!({"host_port": fixed, "yard_port": 3000}),
+        "ls must list the fixed port first"
+    );
+    assert_eq!(ports[1]["yard_port"], json!(3001));
+    let auto = ports[1]["host_port"]
+        .as_u64()
+        .expect("automatic host port is a number");
+    assert_ne!(auto as u16, fixed);
+    assert_eq!(
+        http_get_body(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), auto as u16),
+            "/"
+        )
+        .unwrap(),
+        "BODY-3001"
+    );
+
+    // The note inside the yard names both ports.
+    let run = owner.runs().pop().expect("active run log");
+    let note: Value = serde_json::from_str(
+        &fs::read_to_string(
+            owner
+                .paths()
+                .runtime_dir
+                .join(&run)
+                .join("shown")
+                .join("yard.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        note["ports"],
+        json!([
+            {"host_port": fixed, "yard_port": 3000},
+            {"host_port": auto, "yard_port": 3001}
+        ]),
+        "the yard's note must name both startup ports"
+    );
+
+    // Closing the fixed port leaves only the other one.
+    let (code, _out, err) =
+        end(owner
+            .sandyard()
+            .args(["unpublish", &format!("{fixed}:3000"), "--yard", "run-ports"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(ls_ports(), json!([{"host_port": auto, "yard_port": 3001}]));
+    assert_eq!(
+        TcpStream::connect(("127.0.0.1", fixed)).unwrap_err().kind(),
+        ErrorKind::ConnectionRefused
+    );
+
+    let (stop_code, _stop_out, stop_err) =
+        end(owner.sandyard().args(["stop", "--yard", "run-ports"]));
+    assert_eq!(stop_code, Some(0), "{stop_err}");
+    let (exit_code, stdout, stderr) = yard.wait_output();
+    assert_ne!(exit_code, Some(0), "a stopped run is no success: {stderr}");
+    assert!(
+        stdout.contains("LISTENING") && !stdout.contains("Published:"),
+        "stdout must carry the command's output only: {stdout:?}"
+    );
+    let first = format!("Published: 127.0.0.1:{fixed} -> port 3000 of yard run-ports.");
+    let second = format!("Published: 127.0.0.1:{auto} -> port 3001 of yard run-ports.");
+    let (Some(first_at), Some(second_at)) = (stderr.find(&first), stderr.find(&second)) else {
+        panic!("stderr must name both published ports in order: {stderr:?}");
+    };
+    assert!(
+        first_at < second_at,
+        "Published lines out of order in stderr: {stderr:?}"
+    );
+
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+    assert!(log.problems.is_empty(), "{:?}", log.problems);
+    let kinds: Vec<&str> = log
+        .events
+        .iter()
+        .map(|event| match event {
+            LogEvent::Start { .. } => "start",
+            LogEvent::Published { .. } => "published",
+            LogEvent::Unpublished { .. } => "unpublished",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds[..3],
+        ["start", "published", "published"],
+        "the two published events must follow start: {kinds:?}"
+    );
+    let published: Vec<(u16, u16)> = log
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            LogEvent::Published {
+                host_port,
+                yard_port,
+                ..
+            } => Some((*host_port, *yard_port)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published, vec![(fixed, 3000), (auto as u16, 3001)]);
+    let unpublished: Vec<(u16, u16)> = log
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            LogEvent::Unpublished {
+                host_port,
+                yard_port,
+                ..
+            } => Some((*host_port, *yard_port)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unpublished.len(),
+        2,
+        "unpublish and stop must each log one unpublished: {unpublished:?}"
+    );
+    assert!(unpublished.contains(&(fixed, 3000)) && unpublished.contains(&(auto as u16, 3001)));
+    // The line about the access names the port that the computer chose, too.
+    let accesses = log.events.iter().filter_map(|event| match event {
+        LogEvent::Access { ports, .. } => Some(ports.iter().map(|p| (p.host_port, p.yard_port))),
+        _ => None,
+    });
+    let ports: Vec<Vec<_>> = accesses.map(Iterator::collect).collect();
+    assert_eq!(ports, [[(fixed, 3000), (auto as u16, 3001)]]);
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_start_whose_second_port_is_taken_opens_nothing() {
+    let Some(owner) = Owner::new() else { return };
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let busy = blocker.local_addr().unwrap().port();
+    let port_a = free_loopback_port_excluding(&[3000, 3001, busy]);
+    let mut cmd = small_yard_cmd(
+        &owner,
+        &[
+            "-p",
+            &format!("{port_a}:3000"),
+            "-p",
+            &format!("{busy}:3001"),
+        ],
+        &["sh", "-c", "echo RAN"],
+    );
+    let (code, stdout, stderr) = end(&mut cmd);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{stdout} {stderr}");
+    assert!(
+        stderr.contains(&format!("127.0.0.1:{busy}")),
+        "refusal must name the taken port: {stderr}"
+    );
+    assert!(
+        !stdout.contains("RAN") && !stderr.contains("RAN"),
+        "the command must not run: {stdout:?} {stderr:?}"
+    );
+    // The first port was never left open. Retry: a child forked just now can briefly
+    // hold a copy of the closed socket until it execs.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _rebound = loop {
+        match TcpListener::bind(("127.0.0.1", port_a)) {
+            Ok(listener) => break listener,
+            Err(_e) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("127.0.0.1:{port_a} not bindable again: {e}"),
+        }
+    };
+    drop(blocker);
+    for run in owner.runs() {
+        let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+        assert!(
+            !log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::Published { .. })),
+            "refused start must not log a published event"
+        );
+    }
+    let (ls_code, ls_out, ls_err) = end(owner.sandyard().args(["ls", "--json"]));
+    assert_eq!(ls_code, Some(0), "{ls_err}");
+    let doc: Value = serde_json::from_str(&ls_out).unwrap();
+    assert!(
+        doc["yards"].as_array().is_some_and(Vec::is_empty),
+        "no yard may be left: {ls_out}"
+    );
+    owner.nothing_is_left();
+}
+
+#[test]
+fn no_publish_starts_as_usual() {
+    let Some(owner) = Owner::new() else { return };
+    let mut cmd = small_yard_cmd(&owner, &["--no-publish"], &["true"]);
+    let (code, _out, err) = end(&mut cmd);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("Published:"), "{err}");
+    owner.nothing_is_left();
+}
+
+/// A start can still fail after its ports are open, for example because the copy or the walls
+/// cannot be made. Then the ports close with it, and the log of the run says both.
+#[test]
+fn a_start_that_fails_later_closes_its_ports_and_logs_it() {
+    // Only the test program fails on request.
+    let Some(owner) = Owner::with_patience(60) else {
+        return;
+    };
+    let port = free_loopback_port_excluding(&[3000]);
+    let asked = format!("{port}:3000");
+    let mut start = small_yard_cmd(&owner, &["-p", &asked], &["sh", "-c", "echo RAN"]);
+    for step in ["Copy", "Folders", "Record"] {
+        owner.fail(&format!("fail {step}"));
+        let (code, stdout, stderr) = end(&mut start);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{step}: {stderr}");
+        assert!(stderr.contains("a planted error"), "{step}: {stderr}");
+        assert!(
+            !stderr.contains("Published:") && !stdout.contains("Published:"),
+            "{step}: {stdout:?} {stderr:?}"
+        );
+        assert!(!stdout.contains("RAN"), "{step}: {stdout}");
+        // A sibling test's child can hold a copy of the closed socket until it has started.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
+            assert!(Instant::now() < deadline, "{step}: 127.0.0.1:{port}: {e}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let run = owner.runs().pop().expect("the log of the run");
+        let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+        assert!(log.problems.is_empty(), "{step}: {:?}", log.problems);
+        let told: Vec<_> = (log.events.iter())
+            .filter_map(|event| match event {
+                LogEvent::Start { .. } => Some(("start", 0)),
+                LogEvent::Published { host_port, .. } => Some(("published", *host_port)),
+                LogEvent::Unpublished { host_port, .. } => Some(("unpublished", *host_port)),
+                LogEvent::End { .. } => Some(("end", 0)),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("start", 0),
+            ("published", port),
+            ("unpublished", port),
+            ("end", 0),
+        ];
+        assert_eq!(told, expected, "{step}");
+        owner.nothing_is_left();
+    }
+    // The control: without a failure the same start runs its command.
+    owner.fail("");
+    let (code, stdout, stderr) = end(&mut start);
+    assert_eq!((code, stdout.as_str()), (Some(0), "RAN\n"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Published: 127.0.0.1:{port} -> port 3000 of yard")),
+        "{stderr}"
+    );
     owner.nothing_is_left();
 }

@@ -1,0 +1,1185 @@
+//! A preview is a read of the configuration. Compare it with what really starts.
+
+mod helpers;
+
+use helpers::{
+    failpoints::git,
+    owner::{Owner, approve, end, shared_cpu_max, wait, words},
+};
+use sandyard::{
+    keys::{run_key_add_scoped_with, run_key_add_with},
+    log::read_run_log,
+    project_settings::{Approval, SETTINGS_FILE_NAME},
+    types::{KeyBinding, LogEvent, PresetKind},
+    yards::{acquire_yard, identify_project},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Cursor, Read},
+    net::TcpStream,
+    os::unix::ffi::OsStrExt,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+// Owner hard-links the same programs into each fixture. A concurrent link or unlink
+// changes the inode's change time even in the other fixture. Hold this through Owner::drop
+// so the snapshot still checks every file and directory in the throwaway home.
+static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_sandyard");
+const MARK: &str = "marker-private";
+const RAW: &[&str] = &["--", "/bin/sh", "-c", "echo ENTERED"];
+
+// Change times move only every few milliseconds on some filesystems, so a write made just
+// before the first snapshot can share its change time with the write after it. Wait out
+// such a tick before snapshotting.
+const SNAPSHOT_SETTLE: Duration = Duration::from_millis(20);
+
+// Include the change time and inode so that a transient entry, a rewrite of the same bytes
+// or a replacement counts, and hash the bytes of each regular file and the target of each
+// link, so that a rewrite of the same length in the same tick still counts. Never follow
+// links, in particular the links to the session bus.
+fn snapshot(base: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64, Vec<u8>)> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![base.to_owned()];
+    while let Some(path) = todo.pop() {
+        let m = path.symlink_metadata().unwrap();
+        let content = if m.is_file() {
+            format!("{:x}", Sha256::digest(fs::read(&path).unwrap())).into_bytes()
+        } else if m.file_type().is_symlink() {
+            let mut target = b"link:".to_vec();
+            target.extend_from_slice(fs::read_link(&path).unwrap().as_os_str().as_bytes());
+            target
+        } else {
+            Vec::new()
+        };
+        if m.is_dir() {
+            todo.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+        found.insert(path, (m.ino(), m.len(), m.ctime(), m.ctime_nsec(), content));
+    }
+    found
+}
+
+fn code(err: &str) -> &str {
+    err.lines()
+        .find_map(|l| l.strip_prefix("sandyard: refused: "))
+        .unwrap_or_else(|| panic!("{err}"))
+}
+
+#[track_caller]
+fn preview(base: &Path, command: &mut Command, refused: Option<&str>) -> String {
+    std::thread::sleep(SNAPSHOT_SETTLE);
+    let before = snapshot(base);
+    let (status, out, err) = end(command);
+    assert_eq!(before, snapshot(base), "{err}");
+    for secret in [
+        MARK,
+        "sk-ant-api03-",
+        "sandyard-key-",
+        "PRIVATE KEY",
+        "ENTERED",
+    ] {
+        assert!(
+            !out.contains(secret) && !err.contains(secret),
+            "{out} {err}"
+        );
+    }
+    if let Some(reason) = refused {
+        assert_eq!((status, &*out), (Some(1), ""), "{err}");
+        assert_eq!(code(&err), reason, "{err}");
+        err
+    } else {
+        assert_eq!((status, &*err), (Some(0), ""), "{err}");
+        assert!(out.starts_with("Preview of "), "{out}");
+        assert!(out.contains("Pending at start: port binding, sign-in, executable, protections, capacity and live service checks."));
+        out
+    }
+}
+
+fn guaranteed(preview: &str) -> Option<u64> {
+    let line = preview
+        .lines()
+        .find_map(|l| l.strip_prefix("Guaranteed memory: "))?;
+    Some(line.strip_suffix(" MiB").unwrap().parse().unwrap())
+}
+
+#[test]
+fn empty_storage_and_malformed_arguments() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path();
+    let project = &base.join("project");
+    fs::create_dir(project).unwrap();
+    git(project, &["init", "-q", "--template=", "-b", "main"]);
+    git(
+        project,
+        &[
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "first",
+        ],
+    );
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(PROGRAM);
+        cmd.env_clear()
+            .env("HOME", base)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(project)
+            .arg("run")
+            .args(args);
+        cmd
+    };
+    let mut command = run(&[
+        "--rm",
+        "--dry-run",
+        "-e",
+        "MODE=marker-private",
+        "--",
+        "marker-private",
+    ]);
+    let text = traced_preview(base, &mut command, None, true);
+    assert!(
+        text.contains("new yard yard-1") && text.contains("Supplied and route variables: MODE\n")
+    );
+    let usual = sandyard::types::shown_bytes(sandyard::types::YardLimits::default().memory_bytes);
+    let line = format!("Yard limits: {usual} of memory,");
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("You asked for"), "{text}");
+    assert!(text.contains("128 MiB of temporary space"), "{text}");
+    assert!(
+        !text.contains("134217728 bytes of temporary space"),
+        "{text}"
+    );
+    assert!(text.contains("Shared limits: "), "{text}");
+    assert!(!text.contains("bytes of memory"), "{text}");
+    assert!(text.contains("Disk reserve: 5 GiB\n"), "{text}");
+    assert!(guaranteed(&text).unwrap() <= 768, "{text}");
+    // The whole limit is guaranteed with the option, and then no line tells of a part.
+    let mut command = run(&["--dry-run", "--guarantee-memory", "--", "true"]);
+    let text = traced_preview(base, &mut command, None, true);
+    assert!(text.contains(&line), "{text}");
+    assert_eq!(guaranteed(&text), None, "{text}");
+    // Only before Linux 6.18, and then the number still holds.
+    let mut command = run(&["--dry-run", "--cpus", "0.01", "--", "true"]);
+    let text = traced_preview(base, &mut command, None, true);
+    // SAFETY: takes a plain number. With one or two processors, 0.01 is enough.
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    let said = shared_cpu_max().starts_with("max") && cores > 2;
+    assert_eq!(text.contains("`cpus` of 0.01 is so small"), said, "{text}");
+    assert!(text.contains(" processes, 1% CPU, "), "{text}");
+    let mut command = run(&["--dry-run", "--memory", "32G", "--", "true"]);
+    let text = traced_preview(base, &mut command, None, true);
+    let shared = text
+        .lines()
+        .find_map(|s| s.strip_prefix("Shared limits: "))
+        .unwrap()
+        .split_once(" of memory,")
+        .unwrap()
+        .0;
+    assert!(
+        text.contains(&format!("Yard limits: {shared} of memory,")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "You asked for 32 GiB of memory. The shared limit (`memory` under `[shared]`) caps this yard at {shared}."
+        )),
+        "{text}"
+    );
+    // A request to guarantee a specific amount must never silently get less.
+    let mut command = run(&[
+        "--dry-run",
+        "--memory",
+        "32G",
+        "--guarantee-memory",
+        "--",
+        "true",
+    ]);
+    let err = preview(base, &mut command, Some("shared-limit-exceeded"));
+    assert!(err.contains("exceeds the shared limit"), "{err}");
+    let mut command = run(&["--dry-run", "--memory", "262145KiB", "--", "true"]);
+    let text = traced_preview(base, &mut command, None, true);
+    assert!(
+        text.contains("Yard limits: 262145 KiB of memory,"),
+        "{text}"
+    );
+    assert!(!text.contains("256 MiB of memory"), "{text}");
+    for words in [
+        &["--cpus", MARK, "--dry-run"][..],
+        &["--dry-run", "-p", MARK],
+        &["--dry-run", "--json", MARK],
+        &["--dry-run", "-e", MARK, "--", "true"],
+        &["--dry-run", "--skip-key", MARK, "--", "true"],
+        &["--dry-run", "--yard", "marker-private/", "--", "true"],
+        &["--dry-run=marker-private"],
+        &["--dry-run", "--rm", "--yard", MARK],
+    ] {
+        let mut command = run(words);
+        traced_preview(base, &mut command, Some("invalid-command"), false);
+    }
+    let mut command = run(&["--dry-run", "--memory", MARK]);
+    traced_preview(base, &mut command, Some("invalid-rules"), false);
+    // A command's argument cannot suppress the normal diagnostic.
+    let (status, _, err) = end(&mut run(&["-p", MARK, "--", "echo", "--dry-run"]));
+    assert_eq!(status, Some(1));
+    assert!(err.contains(MARK), "{err}");
+}
+
+#[test]
+fn preview_refuses_without_a_branch_or_a_commit() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path();
+    let project = &base.join("project");
+    fs::create_dir(project).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(PROGRAM);
+        cmd.env_clear()
+            .env("HOME", base)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(project)
+            .arg("run")
+            .args(args);
+        cmd
+    };
+    git(project, &["init", "-q", "--template=", "-b", "main"]);
+    let err = traced_preview(
+        base,
+        &mut run(&["--dry-run", "--", "true"]),
+        Some("unsupported-project"),
+        true,
+    );
+    assert!(
+        err.contains("The branch \"main\" has no commit that Git can read."),
+        "{err}"
+    );
+    git(
+        project,
+        &[
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "first",
+        ],
+    );
+    git(project, &["checkout", "-q", "--detach"]);
+    let err = traced_preview(
+        base,
+        &mut run(&["--dry-run", "--", "true"]),
+        Some("unsupported-project"),
+        true,
+    );
+    assert!(
+        err.contains(
+            "The project is not on a branch, so there is nothing to land the work on later."
+        ),
+        "{err}"
+    );
+    // A start refuses bad limits before it looks at the branch.
+    let err = traced_preview(
+        base,
+        &mut run(&["--dry-run", "--memory", MARK, "--", "true"]),
+        Some("invalid-rules"),
+        false,
+    );
+    assert!(!err.contains("not on a branch"), "{err}");
+}
+
+fn key(owner: &Owner, host: &str, project: Option<PathBuf>) {
+    let binding = KeyBinding {
+        name: "shop".into(),
+        host: host.into(),
+        port: 443,
+        header: "x-api-key".into(),
+        methods: vec!["POST".into()],
+        paths: vec!["/v1/".into()],
+    };
+    let mut input = Cursor::new("marker-private-fake-key-0123456789\n");
+    let paths = owner.paths();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    if let Some(project) = project {
+        run_key_add_scoped_with(
+            &paths,
+            &binding,
+            &[project],
+            false,
+            &mut input,
+            &mut out,
+            &mut err,
+            None,
+            None,
+        )
+        .unwrap();
+    } else {
+        run_key_add_with(
+            &paths, &binding, false, &mut input, &mut out, &mut err, None,
+        )
+        .unwrap();
+    }
+}
+
+fn success(cmd: &mut Command) -> (String, String) {
+    let (status, out, err) = end(cmd);
+    assert_eq!(status, Some(0), "{out}\n{err}");
+    (out, err)
+}
+
+fn refusal(cmd: &mut Command, expected: &str) -> String {
+    let (status, out, err) = end(cmd);
+    assert_eq!((status, &*out), (Some(1), ""), "{err}");
+    assert_eq!(code(&err), expected, "{err}");
+    err
+}
+
+#[test]
+fn configuration_refusals_match_and_binding_waits() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    // Every refusal here is before the account lookup in `resolve`.
+    let same = |words: &[&str], reason: &str| {
+        traced_preview(
+            &owner.base,
+            owner.run(&["--dry-run"]).args(words),
+            Some(reason),
+            false,
+        );
+        let err = refusal(&mut owner.run(words), reason);
+        owner.nothing_is_left();
+        err
+    };
+    let file = project.join(SETTINGS_FILE_NAME);
+    fs::write(&file, "[env]\nMODE = 'marker-private'\n").unwrap();
+    same(RAW, "approval-required");
+    fs::remove_file(file).unwrap();
+    owner.rules("allowed_servers = ['marker-private/']\n");
+    same(RAW, "invalid-rules");
+    owner.rules("[limits]\ntmp_size = '0M'\n");
+    same(RAW, "invalid-rules");
+    owner.rules("");
+    let held = helpers::servers::bind_non_ephemeral_loopback_excluding(&[]);
+    let port = held.local_addr().unwrap().port();
+    let fixed = format!("{port}:3000");
+    let args = ["-p", &fixed, "--", "echo", "ENTERED"];
+    let text = traced_preview(
+        &owner.base,
+        owner.run(&["--dry-run"]).args(args),
+        None,
+        true,
+    );
+    assert!(text.contains(&format!(
+        "Host port {port} -> yard port 3000 (binding pending)"
+    )));
+    let err = refusal(&mut owner.run(&args), "invalid-command");
+    assert!(
+        err.contains(&format!("127.0.0.1:{port}")) && err.contains("os error 98"),
+        "{err}"
+    );
+    drop(held);
+    assert_eq!(success(&mut owner.run(&args)).0, "ENTERED\n");
+    success(owner.sandyard().args(["deny", "api.anthropic.com"]));
+    same(&["claude"], "invalid-rules");
+    key(&owner, "api.anthropic.com", None);
+    same(&["claude"], "key-unassigned");
+}
+
+fn events(owner: &Owner) -> Vec<LogEvent> {
+    let run = owner.runs().pop().unwrap();
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+    assert!(log.problems.is_empty());
+    log.events
+}
+
+#[test]
+fn a_start_reads_grants_and_approvals_again() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let file = project.join(SETTINGS_FILE_NAME);
+    let settings = "allowed_servers = ['shop.example']\n[env]\nMODE = 'marker-private'\n";
+    fs::write(&file, settings).unwrap();
+    approve(&owner, &project, Approval::File);
+    let plan = || traced_preview(&owner.base, owner.run(&["--dry-run"]).args(RAW), None, true);
+    let first = plan();
+    assert!(
+        first.contains("Direct servers: shop.example:443\n") && first.contains("Key routes: none")
+    );
+    key(&owner, "shop.example", Some(project.clone()));
+    let (out, err) = success(&mut owner.run(RAW));
+    assert_eq!(out, "ENTERED\n");
+    assert!(err.contains("MODE=marker-private"));
+    assert!(
+        events(&owner)
+            .iter()
+            .any(|e| matches!(e, LogEvent::Access {routes, ..} if routes == &["shop"]))
+    );
+    let next = plan();
+    assert!(next.contains("Key route: shop -> shop.example:443"));
+    fs::write(&file, settings.replace("private", "privatX")).unwrap();
+    let runs = owner.runs();
+    let err = refusal(&mut owner.run(RAW), "approval-required");
+    assert!(err.contains("marker-privatX"), "{err}");
+    assert_eq!(owner.runs(), runs);
+    // The approval check is in `Asked::read`, before the account lookup.
+    let err = traced_preview(
+        &owner.base,
+        owner.run(&["--dry-run"]).args(RAW),
+        Some("approval-required"),
+        false,
+    );
+    assert!(!err.contains("marker-privatX"));
+    owner.nothing_is_left();
+}
+
+// strace writes down these calls of every process and thread, with their arguments. What is not
+// known to only look is a fault, so no kind of writing has to be listed here.
+const WATCHED: &str = "trace=%file,%network,%process,fchmod,fchown,ftruncate,fallocate,fsetxattr,\
+    fremovexattr,copy_file_range,io_uring_setup,kill,tkill,tgkill,pidfd_send_signal";
+const LOOKS: &[&str] = &[
+    "access",
+    "clone",
+    "clone3",
+    "exit",
+    "exit_group",
+    "faccessat",
+    "faccessat2",
+    "fork",
+    "getcwd",
+    "lstat",
+    "newfstatat",
+    "readlink",
+    "readlinkat",
+    "stat",
+    "statfs",
+    "statx",
+    "vfork",
+    "wait4",
+    "waitid",
+    "chdir",
+    "fchdir",
+];
+/// The question for the home of this account.
+const LOOKUP: [&str; 2] = ["/usr/bin/timeout", "/usr/bin/getent"];
+/// Git, which a preview starts to see the branch and the commit.
+const GIT: &str = "/usr/bin/git";
+
+fn traced(cmd: &Command, log: &Path) -> Command {
+    let mut trace = Command::new("/usr/bin/strace");
+    trace
+        .env_clear()
+        .envs(
+            cmd.get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .args(["-f", "-y", "-qq", "-s", "4096", "-e", "signal=none"])
+        .args(["-e", WATCHED, "-o"])
+        .arg(log)
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    if let Some(folder) = cmd.get_current_dir() {
+        trace.current_dir(folder);
+    }
+    trace
+}
+
+/// The programs that were started, in this order, and every call that does more than look.
+/// What the two programs of `LOOKUP` do themselves does not count.
+fn programs_and_faults(trace: &str) -> (Vec<String>, Vec<String>) {
+    let calls: Vec<(&str, &str, &str)> = trace
+        .lines()
+        .filter_map(|line| {
+            let (pid, call) = line.split_once(' ')?;
+            // The second half of a call that another one interrupted starts with `<... `.
+            let (name, arguments) = call.trim_start().split_once('(')?;
+            let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            name.chars().all(is_name).then_some((pid, name, arguments))
+        })
+        .collect();
+    let path = |arguments: &str| arguments.split('"').nth(1).unwrap_or_default().to_owned();
+    let starts = |name: &str| name.starts_with("execve");
+    let git_timeout = |arguments: &str| path(arguments) == LOOKUP[0] && arguments.contains(GIT);
+    let (mut programs, mut faults, mut in_lookup, mut git_groups) =
+        (vec![], vec![], vec![], vec![]);
+    for (pid, name, arguments) in &calls {
+        if starts(name) {
+            let started = path(arguments);
+            programs.push(started.clone());
+            // Only after this process has become timeout or getent. A later exec of Git is checked.
+            if started == LOOKUP[0] || started == LOOKUP[1] {
+                if !in_lookup.contains(pid) {
+                    in_lookup.push(*pid);
+                }
+            } else {
+                in_lookup.retain(|held| held != pid);
+            }
+            if git_timeout(arguments) && !git_groups.contains(pid) {
+                git_groups.push(*pid);
+            }
+            continue;
+        }
+        let writes = ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"];
+        let only_reads = name.starts_with("open")
+            && (!writes.iter().any(|flag| arguments.contains(flag))
+                || path(arguments) == "/dev/null");
+        if !(LOOKS.contains(name) || only_reads || in_lookup.contains(pid)) {
+            faults.push(format!("{name}({arguments}"));
+        }
+    }
+    // After Git ends, Sandyard kills the group of that timeout child, and no other group.
+    faults.retain(|fault| {
+        let Some(rest) = fault.strip_prefix("kill(-") else {
+            return true;
+        };
+        let Some((group, signal)) = rest.split_once(',') else {
+            return true;
+        };
+        !(signal.contains("SIGKILL") && git_groups.iter().any(|pid| *pid == group.trim()))
+    });
+    (programs, faults)
+}
+
+/// `closed` is a folder that the preview does not open.
+#[track_caller]
+fn traced_preview_beside(
+    closed: Option<&Path>,
+    base: &Path,
+    cmd: &mut Command,
+    refused: Option<&str>,
+    expect_lookup: bool,
+) -> String {
+    // Outside of `base`, whose entries are compared.
+    let log = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let text = preview(base, &mut traced(cmd, log.path()), refused);
+    let trace = String::from_utf8_lossy(&fs::read(log.path()).unwrap()).into_owned();
+    let (programs, faults) = programs_and_faults(&trace);
+    assert_eq!(faults, [""; 0]);
+    if expect_lookup {
+        assert_eq!(programs[0], cmd.get_program().to_str().unwrap());
+        for program in &programs[1..] {
+            assert!(
+                program == LOOKUP[0] || program == LOOKUP[1] || program == GIT,
+                "{programs:?}"
+            );
+        }
+        assert!(programs.iter().any(|program| program == LOOKUP[1]));
+    } else {
+        assert_eq!(programs, [cmd.get_program().to_str().unwrap()]);
+    }
+    if let Some(closed) = closed {
+        // strace adds its path to every open file.
+        assert!(
+            !trace.contains(&format!("<{}", closed.display())),
+            "{trace}"
+        );
+    }
+    text
+}
+
+#[track_caller]
+fn traced_preview(
+    base: &Path,
+    cmd: &mut Command,
+    refused: Option<&str>,
+    expect_lookup: bool,
+) -> String {
+    traced_preview_beside(None, base, cmd, refused, expect_lookup)
+}
+
+/// Each of these must be a fault, otherwise the other tests prove nothing.
+#[test]
+fn the_trace_sees_every_kind_of_writing_and_every_program() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let log = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut control = Command::new("/usr/bin/python3");
+    control
+        .current_dir(dir.path())
+        .args(["-I", "-c", CONTROL])
+        .env("PATH", "/usr/bin:/bin");
+    success(&mut traced(&control, log.path()));
+    let trace = fs::read_to_string(log.path()).unwrap();
+    let (programs, faults) = programs_and_faults(&trace);
+    assert_eq!(programs, ["/usr/bin/python3", "/usr/bin/true"]);
+    for wanted in [
+        "\"thread\", O_WRONLY|O_CREAT",
+        "\"child\", O_WRONLY|O_CREAT",
+        "\"both\", O_RDWR",
+        "mkdir",
+        "rename",
+        "link",
+        "symlink",
+        "chmod",
+        "fchmod",
+        "truncate",
+        "ftruncate",
+        "utime",
+        "setxattr",
+        "unlink",
+        "rmdir",
+        "bind(",
+        "listen(",
+        "connect(",
+        "kill(",
+    ] {
+        let is_seen = |fault: &String| match wanted.starts_with('"') {
+            true => fault.contains(wanted),
+            false => fault.starts_with(wanted),
+        };
+        assert!(faults.iter().any(is_seen), "{wanted}: {faults:#?}");
+    }
+    assert!(trace.contains(&format!("<{}/folder", dir.path().display())));
+}
+
+/// Git is checked like every other program. A write or a network call of Git is a fault, and the
+/// kill of a group is allowed only for the timeout that started that Git.
+#[test]
+fn git_writes_and_other_group_kills_are_faults() {
+    let git_write = "\
+10 execve(\"/usr/bin/timeout\", [\"/usr/bin/timeout\", \"--kill-after=5\", \"300\", \"/usr/bin/git\"], 0x0) = 0
+11 execve(\"/usr/bin/git\", [\"/usr/bin/git\", \"config\"], 0x0) = 0
+11 openat(AT_FDCWD, \"lock\", O_WRONLY|O_CREAT, 0666) = 3
+10 kill(-10, SIGKILL) = 0
+1 kill(-99, SIGKILL) = 0
+";
+    let (_, faults) = programs_and_faults(git_write);
+    assert!(
+        faults
+            .iter()
+            .any(|fault| fault.contains("O_WRONLY|O_CREAT")),
+        "{faults:#?}"
+    );
+    assert!(
+        faults.iter().any(|fault| fault.starts_with("kill(-99")),
+        "{faults:#?}"
+    );
+    assert!(
+        !faults.iter().any(|fault| fault.starts_with("kill(-10")),
+        "{faults:#?}"
+    );
+    let git_network = "\
+11 execve(\"/usr/bin/git\", [\"/usr/bin/git\", \"config\"], 0x0) = 0
+11 socket(AF_UNIX, SOCK_STREAM, 0) = 3
+";
+    let (_, faults) = programs_and_faults(git_network);
+    assert!(
+        faults.iter().any(|fault| fault.starts_with("socket(")),
+        "{faults:#?}"
+    );
+    let before_exec = "\
+12 chdir(\"/tmp\") = 0
+12 socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, [3, 4]) = 0
+12 execve(\"/usr/bin/timeout\", [\"/usr/bin/timeout\", \"5\", \"/usr/bin/getent\"], 0x0) = 0
+";
+    let (_, faults) = programs_and_faults(before_exec);
+    assert!(
+        faults.iter().any(|fault| fault.starts_with("socketpair(")),
+        "{faults:#?}"
+    );
+}
+
+const CONTROL: &str = r#"
+import os, signal, socket, subprocess, threading
+def thread(): open('thread', 'w').close()
+t = threading.Thread(target=thread); t.start(); t.join()
+if not os.fork():
+    open('child', 'w').close()
+    os._exit(0)
+os.wait()
+os.mkdir('folder')
+os.listdir('folder')
+with open('thread', 'r+') as f: os.ftruncate(f.fileno(), 1); os.fchmod(f.fileno(), 0o600)
+os.close(os.open('both', os.O_RDWR | os.O_CREAT))
+os.truncate('thread', 0); os.chmod('thread', 0o600); os.utime('thread')
+try: os.setxattr('thread', 'user.a', b'')
+except OSError: pass
+os.link('thread', 'hard'); os.symlink('thread', 'soft'); os.rename('hard', 'moved')
+os.unlink('moved'); os.rmdir('folder')
+s = socket.create_server(('127.0.0.1', 0))
+socket.create_connection(s.getsockname()).close()
+os.kill(os.getpid(), 0)
+subprocess.run(['/usr/bin/true'], check=True)
+"#;
+
+#[test]
+fn preview_leaves_recovery_login_and_services_alone() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let paths = owner.paths();
+    let agent = owner.program("tools/claude", "#!/bin/sh\necho ENTERED\n");
+    owner.rules(&format!("tool_dirs = [{:?}]\n", agent.parent().unwrap()));
+    let identity = identify_project(&project).unwrap();
+    let (yard, lock) = acquire_yard(&paths, &identity, Some(PresetKind::Claude), None).unwrap();
+    let yard = sandyard::yards::finalize_staging_yard(&yard).unwrap();
+    drop(lock);
+    // Even a metadata-only login check would reject a directory in place of the sign-in.
+    fs::create_dir_all(yard.yard_home.join(".claude/.credentials.json")).unwrap();
+    let (stage, lock) = acquire_yard(&paths, &identity, None, None).unwrap();
+    let unfinished = stage.staging_dir.unwrap();
+    fs::write(unfinished.join("entered"), "waiting").unwrap();
+    drop(lock);
+    let plan = |args: &[&str], reason, expect_lookup: bool| {
+        traced_preview_beside(
+            Some(&yard.yard_home),
+            &owner.base,
+            owner
+                .sandyard()
+                .args(["run", "--dry-run", "-p", "3000"])
+                .args(args),
+            reason,
+            expect_lookup,
+        )
+    };
+    let text = plan(&["--yard", "claude-1", "claude"], None, true);
+    assert!(text.contains("existing yard claude-1") && text.contains("Recovery at start"));
+    assert!(plan(&["--rm", "claude"], None, true).contains("new yard claude-2"));
+    // `--skip-key` with an unknown name is refused while the rules are loaded,
+    // before the account lookup.
+    plan(
+        &["--rm", "--skip-key", MARK, "claude"],
+        Some("invalid-command"),
+        false,
+    );
+    plan(
+        &["--yard", "claude-1", "--skip-key", MARK, "claude"],
+        Some("invalid-command"),
+        false,
+    );
+    let state = paths.yards_dir.with_file_name("upgrade").join("state");
+    let current = fs::read(&state).unwrap();
+    fs::write(&state, "migrating\n").unwrap();
+    assert!(plan(&["--rm", "claude"], Some("upgrade-blocked"), false).contains("interrupted"));
+    fs::write(state, current).unwrap();
+    let err = refusal(
+        &mut owner.run(&["--yard", "claude-1", "claude"]),
+        "unsafe-folder",
+    );
+    assert!(
+        err.contains(".credentials.json") && err.contains("is not an ordinary file"),
+        "{err}"
+    );
+    assert!(!unfinished.exists());
+    owner.nothing_is_left();
+}
+
+// The rule check for a push grant must run only at launch. Give the real starter a loopback
+// stand-in, a fresh signing key and a test certificate. No repository is contacted.
+const GITHUB: &str = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, ssl, subprocess, sys, threading, time
+from pathlib import Path
+def openssl(args):
+    subprocess.run(['openssl', *args.split()], check=True, stderr=subprocess.PIPE)
+openssl('req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=TestCA -keyout ca.key -out ca.pem')
+openssl('req -new -newkey rsa:2048 -nodes -subj /CN=api.github.com -keyout server.key -out server.csr')
+Path('ext').write_text('subjectAltName=DNS:api.github.com,DNS:github.com\n')
+openssl('x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out server.pem')
+openssl('genrsa -out app.pem 2048')
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def reply(self, status, data):
+        with open('requests','a') as out: print(self.path, file=out)
+        body = json.dumps(data).encode() if data else b''
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        assert self.path == '/app/installations/8/access_tokens'
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.reply(201, dict(token='marker-private-token', repository_selection='selected',
+            expires_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(time.time()+3600)),
+            permissions=dict(request['permissions'],metadata='read'), repositories=[dict(id=7,name='repo')]))
+    def do_DELETE(self):
+        self.reply(204,None)
+    def do_GET(self):
+        path = self.path.split('?')[0].removeprefix('/repos/owner/repo')
+        self.reply(200, {
+            '':dict(id=7,full_name='owner/repo',default_branch='main',fork=False),
+            '/installation':dict(id=8,app_id=9),
+            '/rulesets':[dict(id=42,target='branch')],
+            '/rulesets/42':dict(id=42,name='main',target='branch',enforcement='active',
+                current_user_can_bypass='never',conditions=dict(ref_name=dict(include=['~DEFAULT_BRANCH'],exclude=[])),
+                rules=[dict(type='update')]),
+            '/rules/branches/main':[dict(type='update',ruleset_id=42)]
+        }[path])
+
+server = HTTPServer(('127.0.0.1',0),Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain('server.pem','server.key')
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+print(server.server_port,flush=True)
+sys.stdin.read()
+server.shutdown()
+server.server_close()
+"#;
+
+struct Github(std::process::Child);
+
+impl Drop for Github {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let result = self.0.wait();
+        if !std::thread::panicking() {
+            assert!(result.unwrap().success());
+        }
+    }
+}
+
+fn pushing(owner: &Owner, project: &Path) -> Github {
+    use sandyard::push::github::{ProjectPushConfig, store_app_for_test};
+    use std::os::unix::fs::DirBuilderExt;
+    let server = Command::new("/usr/bin/python3")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-I", "-c", GITHUB])
+        .current_dir(&owner.base)
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut github = Github(server);
+    let mut port = String::new();
+    BufReader::new(github.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    let paths = owner.paths();
+    let ca = owner.base.join("ca.pem");
+    fs::write(
+        paths.config_file.with_file_name("test-github"),
+        format!("127.0.0.1:{port} {}\n", ca.display()),
+    )
+    .unwrap();
+    let id = identify_project(project).unwrap();
+    let pem = fs::read(owner.base.join("app.pem")).unwrap();
+    store_app_for_test(
+        &paths,
+        9,
+        Some(&pem),
+        None,
+        &[(&id.project_id, &id.grant_id)],
+    )
+    .unwrap();
+    let config = ProjectPushConfig {
+        project_id: id.project_id.clone(),
+        repository: "owner/repo".into(),
+        repository_id: 7,
+        installation_id: 8,
+        app_id: 9,
+        all_yards: true,
+        enabled_yards: Default::default(),
+        disabled_yards: Default::default(),
+    };
+    let dir = paths.yards_dir.with_file_name("push").join("projects");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    helpers::write(
+        &dir.join(format!("{}.json", id.project_id)),
+        serde_json::to_vec(&config).unwrap(),
+        0o600,
+    );
+    github
+}
+
+// Both the stand-in agent and the raw command return their guide and serve one request on
+// each port. Reading the guide first tells the test that the servers are listening.
+const JOB: &str = r#"
+import socket,sys
+assert '--dry-run' in sys.argv
+servers = [socket.create_server(('127.0.0.1', p)) for p in (3000,3001)]
+print(open('/run/sandyard/yard.json').read().strip(), flush=True)
+for s in servers:
+    s.settimeout(20)
+    with s.accept()[0] as c:
+        c.sendall(str(s.getsockname()[1]).encode())
+"#;
+
+/// A yard shows the folders of `tool_dirs` too, so a preview must not say that it shows none.
+#[test]
+fn a_preview_names_the_tool_folders() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let dry_run = || {
+        let mut command = owner.run(&[]);
+        command.args(["--dry-run", "--", "/usr/bin/true"]);
+        preview(&owner.base, &mut command, None)
+    };
+    let none = dry_run();
+    assert!(none.contains("\nRead-only folders: none\n"), "{none}");
+    let tool = owner.program("tools/a-tool", "#!/bin/sh\n");
+    let folder = tool.parent().unwrap();
+    owner.rules(&format!("tool_dirs = [{folder:?}]\n"));
+    let text = dry_run();
+    let line = format!("\nTool folder, read-only: {folder:?}\n");
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("Read-only folders: none"), "{text}");
+}
+
+#[test]
+fn live_preset_and_raw_command_match_their_starts() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let tree = owner.base.join("linked");
+    git(
+        &project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            tree.to_str().unwrap(),
+        ],
+    );
+    let tool = owner.program("tools/claude", &format!("#!/usr/bin/python3 -I\n{JOB}"));
+    owner.rules(&format!("tool_dirs = [{:?}]\n", tool.parent().unwrap()));
+    let docs = owner.base.join("manual");
+    fs::create_dir(&docs).unwrap();
+    let settings = "preset = 'claude'\nlive = true\nallowed_servers = ['blocked.example','direct.example:8443','api.anthropic.com']\n\
+        publish = ['9999']\n[env]\nMODE = 'marker-private'\n[limits]\nmemory = '384MiB'\n";
+    fs::write(tree.join(SETTINGS_FILE_NAME), settings).unwrap();
+    let approval = approve(&owner, &tree, Approval::File);
+    let digest = approval
+        .lines()
+        .find_map(|l| l.strip_prefix("SHA-256: "))
+        .unwrap();
+    success(owner.sandyard().args(["deny", "blocked.example"]));
+    key(&owner, "api.anthropic.com", Some(project.clone()));
+    let _github = pushing(&owner, &project);
+    let requests = owner.base.join("requests");
+    for live in [true, false] {
+        let preset = live.then_some(PresetKind::Claude);
+        let identity = identify_project(&tree).unwrap();
+        let (layout, lock) = acquire_yard(&owner.paths(), &identity, preset, None).unwrap();
+        helpers::write(
+            &layout.yard_rules_file,
+            "allowed_servers = ['yard.example']\n",
+            0o600,
+        );
+        let yard = sandyard::yards::finalize_staging_yard(&layout).unwrap();
+        drop(lock);
+
+        let free = helpers::servers::bind_non_ephemeral_loopback_excluding(&[3000, 3001]);
+        let fixed = free.local_addr().unwrap().port();
+        let mapping = format!("{fixed}:3000");
+        let run = |dry: bool| {
+            let mut cmd = owner.run(&[]);
+            cmd.current_dir(&tree);
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            cmd.arg("--read-only").arg(&docs).args([
+                "-e",
+                "TYPED=marker-private-typed",
+                "-p",
+                &mapping,
+                "-p",
+                "3001",
+            ]);
+            if live {
+                cmd.args(["claude", "--"]);
+            } else {
+                cmd.args(["--no-live", "--", "/usr/bin/python3", "-I", "-c", JOB]);
+            }
+            cmd.args(["--dry-run", "marker-private-argument"]);
+            cmd
+        };
+        let text = traced_preview(&owner.base, &mut run(true), None, true);
+        assert!(!requests.exists());
+        drop(free);
+        let mut child = run(false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        if line.is_empty() {
+            panic!("no guide: {}", words(wait(child)).2);
+        }
+        let guide: Value = serde_json::from_str(&line).unwrap();
+        let auto = u16::try_from(guide["ports"][1]["host_port"].as_u64().unwrap()).unwrap();
+        assert_ne!(auto, fixed);
+        for (host, inside) in [(fixed, "3000"), (auto, "3001")] {
+            let mut socket = TcpStream::connect(("127.0.0.1", host)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut answer = [0; 4];
+            socket.read_exact(&mut answer).unwrap();
+            assert_eq!(answer, inside.as_bytes());
+        }
+        let (status, _, message) = words(wait(child));
+        assert_eq!(status, Some(0), "{message}");
+        owner.nothing_is_left();
+        assert!(
+            fs::read_to_string(&requests)
+                .unwrap()
+                .contains("rules/branches/main")
+        );
+        fs::remove_file(&requests).unwrap();
+        for port in [fixed, auto] {
+            assert_eq!(
+                TcpStream::connect(("127.0.0.1", port)).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+        }
+        let warning = if live {
+            "only Sandyard's filter checks the names"
+        } else {
+            "Both nono and Sandyard's filter check each name"
+        };
+        assert!(text.contains(warning) && message.contains(warning));
+        assert!(
+            message.contains("MODE=marker-private")
+                && message.contains("TYPED=marker-private-typed")
+        );
+        assert!(text.contains("Push: on\nPull requests: on\n"));
+        assert_eq!(guide["push"], true);
+        assert_eq!(guide["pull_requests"], true);
+        assert_eq!(guide["read_only_folders"], json!(["/var/ro/manual"]));
+        assert!(text.contains(&format!(
+            "Read-only: {:?} -> \"{}\"",
+            docs,
+            guide["read_only_folders"][0].as_str().unwrap()
+        )));
+        assert!(text.contains(&format!("existing yard {}.", yard.yard_id)));
+        let records = events(&owner);
+        let LogEvent::Start {
+            preset: started,
+            allowed_servers,
+            limits,
+            shared_cpu_quota_percent,
+            ..
+        } = &records[0]
+        else {
+            panic!()
+        };
+        assert_eq!(*started, preset);
+        assert!(text.contains(&format!(
+            "Agent: {}\n",
+            started.map_or("raw command", |p| p.as_str())
+        )));
+        let servers = allowed_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(servers.contains("yard.example:443") && servers.contains("direct.example:8443"));
+        assert!(
+            text.contains(&format!("Direct servers: {servers}\n")),
+            "{text}"
+        );
+        assert_eq!(guide["servers"], json!(allowed_servers));
+        assert_eq!(limits.memory_bytes, 512 << 20);
+        let without = shared_cpu_max().starts_with("max");
+        assert_eq!(shared_cpu_quota_percent.is_none(), without);
+        assert_eq!(
+            text.contains(" of memory, no CPU limit\n"),
+            without,
+            "{text}"
+        );
+        let cpu = shared_cpu_quota_percent.map_or(limits.cpu_quota_percent, |shared| {
+            limits.cpu_quota_percent.min(shared)
+        });
+        assert!(text.contains(&format!(
+            "Yard limits: {} of memory, {} processes, {}% CPU, {}, {} of temporary space\n",
+            sandyard::types::shown_bytes(limits.memory_bytes),
+            limits.max_processes,
+            cpu,
+            sandyard::types::duration(limits.runtime_limit_secs),
+            sandyard::types::shown_bytes(limits.tmpfs_size_bytes)
+        )));
+        let denied: Vec<_> = records
+            .iter()
+            .filter_map(|e| match e {
+                LogEvent::ServerDenied { host, port, .. } => Some(format!("{host}:{port}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denied, ["blocked.example:443"]);
+        assert!(text.contains(&format!(
+            "Excluded by owner denial: {} (project).",
+            denied[0]
+        )));
+        let access = records
+            .iter()
+            .find(|e| matches!(e, LogEvent::Access { .. }))
+            .unwrap();
+        let LogEvent::Access {
+            live: actual,
+            variables,
+            routes,
+            ports,
+            settings,
+            ..
+        } = access
+        else {
+            unreachable!()
+        };
+        assert_eq!(*actual, live);
+        assert!(text.contains(if live { "Live: on\n" } else { "Live: off\n" }));
+        assert_eq!(settings.as_deref(), Some(digest));
+        assert!(text.contains(&format!("Approved settings: {digest}\n")));
+        assert_eq!(guide["variables"], json!(variables));
+        assert!(
+            text.contains(&format!(
+                "Supplied and route variables: {}\n",
+                variables.join(", ")
+            )),
+            "{text}"
+        );
+        assert_eq!(guide["routes"], json!(["shop"]));
+        assert_eq!(routes.len(), 3);
+        for route in ["shop", "push", "pulls"] {
+            assert!(routes.iter().any(|r| r == route));
+        }
+        assert!(text.contains("Key route: shop -> api.anthropic.com:443\n"));
+        assert_eq!(ports.len(), 2);
+        assert_eq!((ports[0].host_port, ports[0].yard_port), (fixed, 3000));
+        assert_eq!((ports[1].host_port, ports[1].yard_port), (auto, 3001));
+        let mappings: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("Host port "))
+            .collect();
+        assert_eq!(
+            mappings,
+            [
+                format!("Host port {fixed} -> yard port 3000 (binding pending)"),
+                "Host port automatic -> yard port 3001 (binding pending)".into()
+            ]
+        );
+        for p in ports {
+            assert!(
+                message.contains(&format!(
+                    "Published: 127.0.0.1:{} -> port {} of yard",
+                    p.host_port, p.yard_port
+                )),
+                "{message}"
+            );
+        }
+    }
+}

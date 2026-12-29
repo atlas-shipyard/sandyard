@@ -2,7 +2,7 @@
 # $1: OWNER/REPO, $2: seconds to wait.
 set -u
 # Every Git call with automatic maintenance off, as for every test here.
-G='git -c maintenance.auto=false -c gc.auto=0'
+G='git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git'
 url="https://github.com/$1"
 branch="agent/$YARD_NAME/work"
 $G fetch -q "$url" main || exit 1

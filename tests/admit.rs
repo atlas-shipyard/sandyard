@@ -1,8 +1,11 @@
 //! End-to-end admission with a private home, project and copy.
 
+#[path = "helpers/locks.rs"]
+mod locks;
 #[path = "helpers/git.rs"]
 mod test_git;
 
+use locks::wait_until_lock_free;
 use sandyard::{admit::read_admissions, copy::create_initial_copy, types::SandyardPaths, yards};
 use sha2::{Digest, Sha256};
 use std::{
@@ -117,6 +120,7 @@ fn admission() {
     create_initial_copy(&project, copy, &layout.copy_meta_file).unwrap();
     cli(".env", "Another command of Sandyard uses the yard");
     drop(lock);
+    wait_until_lock_free(&layout.yard_dir.join(".lock"));
     assert!(!copy.join(".env").exists());
     let temp = layout.yard_dir.join(".admit-tmp");
     // Every command that takes the lock of the yard clears it, also a start.
@@ -128,6 +132,7 @@ fn admission() {
         }
         assert!(!temp.exists());
     }
+    wait_until_lock_free(&layout.yard_dir.join(".lock"));
     fs::write(&temp, "private leftover").unwrap();
     cli(".env/", "end with a file name");
     assert!(!temp.exists());
@@ -274,6 +279,28 @@ fn admission() {
     cli(".env", "expected private single-link");
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
     cli(".env", "");
+    // The way out of the refusal, step by step. Without the record a file that is the same in both places is
+    // in the way too, and it stays until the agent has moved it.
+    fs::write(&record, b"{").unwrap();
+    cli(
+        ".env",
+        "Only then delete the record, ask the agent to rename or delete these files in its copy, and admit \
+         yours again.",
+    );
+    fs::remove_file(&record).unwrap();
+    assert_eq!(
+        fs::read(&env).unwrap(),
+        fs::read(owner.join(".env")).unwrap()
+    );
+    cli(".env", "did not come from admit");
+    assert_eq!(fs::read(&env).unwrap(), b"fake-new");
+    let moved = copy.join("moved.env");
+    fs::rename(&env, &moved).unwrap();
+    cli(".env", "");
+    assert_eq!(fs::read(&env).unwrap(), b"fake-new");
+    assert_eq!(fs::read(&moved).unwrap(), b"fake-new");
+    fs::remove_file(&moved).unwrap();
+    fs::write(&record, &valid).unwrap();
     fs::write(root.join("outside"), "marker").unwrap();
     assert_eq!(fs::read(owner.join("../outside")).unwrap(), b"marker");
     cli("sub/../.env", "The path goes up again after a folder name.");

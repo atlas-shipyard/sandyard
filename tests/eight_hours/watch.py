@@ -74,6 +74,111 @@ def fingerprint(folder):
     return found.hexdigest()
 
 
+def _proc_stats(pid):
+    """RSS bytes, open file descriptor count (None if non-dumpable), and thread count for one process."""
+    rss, threads = 0, 0
+    with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as file:
+        for line in file:
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1]) << 10
+            elif line.startswith("Threads:"):
+                threads = int(line.split()[1])
+    try:
+        fds = len(os.listdir(f"/proc/{pid}/fd"))
+    except PermissionError:
+        try:
+            out = subprocess.run(["sudo", "-n", "ls", "-1", f"/proc/{pid}/fd"],
+                                 capture_output=True, text=True, timeout=5, check=False)
+            fds = len([line for line in out.stdout.splitlines() if line.strip()]) if out.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            fds = None
+    except OSError:
+        fds = None
+    return rss, fds, threads
+
+
+def sample_yard(home, run):
+    """Reads RSS, open files, and threads for supervisor, filter, keepers, total processes, and log size.
+
+    The open files of a role are None when nobody could count those of one of its processes. A sum that leaves one
+    out would look like a whole one.
+    """
+    result = {role: {"rss": 0, "fds": 0, "threads": 0} for role in judge.GROWTH_ROLES}
+    processes = 0
+    try:
+        group = third.group_of(run)
+    except (OSError, RuntimeError):
+        group = None
+    if group and os.path.isdir(group):
+        for folder, _, _ in os.walk(group):
+            procs_path = os.path.join(folder, "cgroup.procs")
+            if not os.path.isfile(procs_path):
+                continue
+            try:
+                with open(procs_path, encoding="ascii") as file:
+                    pids = [int(line) for line in file if line.strip()]
+            except OSError:
+                continue
+            for pid in pids:
+                processes += 1
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as file:
+                        words = file.read().decode(errors="replace").split("\0")
+                    role = judge.role_of(words)
+                    if role is None:
+                        continue
+                    rss, fds, threads = _proc_stats(pid)
+                except OSError:
+                    continue
+                result[role]["rss"] += rss
+                known = result[role]["fds"]
+                result[role]["fds"] = None if fds is None or known is None else known + fds
+                result[role]["threads"] += threads
+    for role in result.values():
+        role["fds"] = role["fds"] or None  # None of its processes was there.
+    result["processes"] = processes
+    log_path = home.path("state/sandyard/logs", f"{run}.jsonl")
+    try:
+        result["sandyard_log_bytes"] = os.stat(log_path).st_size
+    except OSError:
+        result["sandyard_log_bytes"] = 0
+    return result
+
+
+def sand_files_bytes(home):
+    """Total size of Sandyard's own files, excluding append-only logs and agent project/home trees."""
+    total = 0
+    for rel in ("config/sandyard", "runtime/sandyard", "share/sandyard/runs"):
+        top = home.path(rel)
+        if not os.path.isdir(top):
+            continue
+        for place, _, files in os.walk(top):
+            for name in files:
+                try:
+                    s = os.lstat(os.path.join(place, name))
+                    if stat.S_ISREG(s.st_mode):
+                        total += s.st_size
+                except OSError:
+                    pass
+    yards = home.path("share/sandyard/yards")
+    if os.path.isdir(yards):
+        for yard_name in os.listdir(yards):
+            yard_dir = os.path.join(yards, yard_name)
+            if not os.path.isdir(yard_dir):
+                continue
+            for name in os.listdir(yard_dir):
+                if name.startswith("copy-") or name == "home":
+                    continue
+                path = os.path.join(yard_dir, name)
+                try:
+                    s = os.lstat(path)
+                    if stat.S_ISREG(s.st_mode):
+                        total += s.st_size
+                except OSError:
+                    pass
+    return total
+
+
 class Watch:
     def __init__(self, home, folder, lists, times, *, long=True, online=True, rehearsal=False, files=None,
                  lookup="{}.github.io", servers=(), limits=None):
@@ -85,6 +190,7 @@ class Watch:
         self.clock, self.looked_at = judge.Clock(times, lists, online), 0.0
         self.jobs, self.round, self.rounds, self.round_at = [], None, 0, None
         self.stop, self.last_tick, self.number, self.guardian = None, None, 0, None
+        self.last_measure = None
         self.pool = concurrent.futures.ThreadPoolExecutor(4)
         self.record, self.full = open(os.path.join(folder, "events.jsonl"), "xb", buffering=0), None
 
@@ -231,6 +337,9 @@ class Watch:
             self.last_tick = now
             self.tick()
             self.plan()
+        if self.times.get("measure") and (self.last_measure is None or now - self.last_measure >= self.times["measure"]):
+            self.last_measure = now
+            self.measure()
         if now - self.last_look >= self.times["look"]:
             self.last_look = now
             self.look_around()
@@ -250,6 +359,19 @@ class Watch:
             side.yard.send(do="ping", number=self.number)
         self.event("tick", mono=now, boot=time.clock_gettime(time.CLOCK_BOOTTIME), fresh=fresh)
         self.clock.tick(self.events[-1])
+
+    def measure(self):
+        """Records the age measurements of each yard and Sandyard's own files."""
+        yards = {}
+        for side in self.sides.values():
+            if side.yard is not None and side.yard.run is not None and not side.closed:
+                yards[side.agent] = sample_yard(self.home, side.yard.run)
+        try:
+            record_bytes = os.stat(os.path.join(self.folder, "events.jsonl")).st_size
+        except OSError:
+            record_bytes = 0
+        self.event("measure", mono=time.monotonic(), at=self.clock.awake, yards=yards,
+                   sandyard_files_bytes=sand_files_bytes(self.home), record_bytes=record_bytes)
 
     def look_around(self):
         for side in self.sides.values():

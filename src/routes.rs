@@ -14,8 +14,8 @@
 //! A key route (Part 3) is `NAME.key.sandyard.internal` for a key that `sandyard key add` keeps
 //! outside every yard. The yard gets a placeholder, fresh for each run, and the route puts the real
 //! key in only after it has checked, at that moment and for that one request, the placeholder of
-//! this run and this key, and the binding of the key as it is stored now. It sends the request
-//! over HTTPS that it has verified itself, and nothing else.
+//! this run and this key, and the project's grant and the binding of the key as they are stored
+//! now. It sends the request over HTTPS that it has verified itself, and nothing else.
 //!
 //! What a run has is its plan ([`RoutePlan`]): the routes, the variables that tell the agent
 //! about them, and the servers that only a key route may reach. The plan is made in the same way
@@ -46,8 +46,9 @@ use crate::push;
 use crate::push::guard::{GitRoute, GitState};
 use crate::terminal::{receive_files, send_files};
 use crate::types::{
-    AllowedServer, ConnectionDecision, KeyBinding, LogEvent, PresetKind, Refusal, RefusalKind,
-    RouteRoleArgs, Rules, RunId, SandyardPaths, SandyardResult, Timestamp, YardId,
+    AllowedServer, ConnectionDecision, EventSource, KeyBinding, LogEvent, PresetKind,
+    ProjectIdentity, Refusal, RefusalKind, RouteRoleArgs, Rules, RunId, SandyardPaths,
+    SandyardResult, StartAccess, StoredKey, Timestamp, ToldKey, ToldPush, ToldRoutes, YardId,
 };
 
 /// The ending of every route name. `.internal` is reserved for private use and never exists on
@@ -72,8 +73,12 @@ pub const PUSHING_CLOSED: [(&str, u16); 3] = [
     ("ssh.github.com", 22),
 ];
 
-/// Connections that the route process serves at the same moment. The next one is closed.
+/// Connections that the route process serves at the same moment. The next one is closed, with
+/// a line in the log that has the rule [`ROUTE_BUSY`].
 pub const MAX_ROUTE_CONNECTIONS: usize = 64;
+/// The rule in the log for a connection that the route process closed unanswered, because it
+/// has no room for one more.
+pub const ROUTE_BUSY: &str = "route-busy";
 /// The longest route name that the filter hands over.
 const MAX_NAME: usize = 253;
 /// What the route process reads of a request head before it answers on its own.
@@ -107,9 +112,14 @@ pub enum RouteKind {
     /// `git.sandyard.internal`, served by [`push::guard`]. The yard pushes only its own
     /// branches; the project and the owner's folders tell the route where the App is stored.
     Git {
+        /// The number of the permission that the start took over. Without it nothing is allowed.
+        #[serde(default)]
+        generation: Option<u64>,
         repository: String,
         yard: YardId,
         project_id: String,
+        /// The grant that the start check found. A route without it does not start.
+        grant_id: String,
         paths: SandyardPaths,
         #[serde(default)]
         app_id: Option<u64>,
@@ -124,6 +134,8 @@ pub enum RouteKind {
         port: u16,
         placeholder: Placeholder,
         yard: YardId,
+        /// The project that needs the key's grant at every use. A route without it does not start.
+        grant_id: String,
         paths: SandyardPaths,
         /// The run's `own_addresses`: the addresses of this computer that only the rules know,
         /// for example a public address behind NAT. As for the filter, the server is never one
@@ -167,10 +179,25 @@ pub struct RoutePlan {
     /// Servers that this run reaches only through a key route (F69). They are taken out of the
     /// list of nono and of the filter, whatever the rules say.
     pub bound_servers: Vec<AllowedServer>,
-    /// The repository of a yard with pushing, for the rule check at step 4 of a start (F76).
-    pub pushing: Option<String>,
+    /// The resolved pushing target (including its GitHub App ID and repository/installation IDs).
+    pub pushing_target: Option<push::github::PushTarget>,
     /// The key route serving the run's preset model API host, if one is bound.
     pub preset_key: Option<PresetKeyRoute>,
+    /// What each name of `--skip-key` does in this run.
+    pub skipped: Vec<(String, SkippedKey)>,
+    /// The header of each key route, in the order of the key routes.
+    pub key_headers: Vec<String>,
+}
+
+/// What it means for a run to do without a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkippedKey {
+    /// The run would not have used it.
+    NotUsed,
+    /// No other key serves its server.
+    NoOther(AllowedServer),
+    /// These keys of the run serve its server.
+    Others(AllowedServer, Vec<String>),
 }
 
 impl RoutePlan {
@@ -209,16 +236,63 @@ impl RoutePlan {
         servers.iter().filter(|s| !bound(s)).cloned().collect()
     }
 
-    /// Step 4 of a start: a yard with pushing starts only when the rule check passes. `check` is
-    /// [`push::github::check_rule`]; a test gives another one.
+    /// What this plan makes the launcher say, for the start file.
+    pub fn told(&self) -> ToldRoutes {
+        let keys = self.routes.iter().filter_map(|route| match &route.kind {
+            RouteKind::Key {
+                key, host, port, ..
+            } => Some((key, host, *port)),
+            _ => None,
+        });
+        let keys = keys.zip(&self.key_headers);
+        ToldRoutes {
+            keys: keys
+                .map(|((key, host, port), header)| ToldKey {
+                    key: key.clone(),
+                    host: host.clone(),
+                    port,
+                    header: header.clone(),
+                })
+                .collect(),
+            variables: self.variable_names(),
+            push: self.pushing_target.as_ref().map(|target| ToldPush {
+                repository: target.repository.clone(),
+                app_id: target.app_id,
+                generation: target.generation,
+            }),
+        }
+    }
+
+    /// Refuses when this plan of the supervisor is not the one that the owner was told.
+    pub fn check_told(&self, told: &ToldRoutes) -> SandyardResult<()> {
+        if self.told() == *told {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            RefusalKind::YardBusy,
+            "The keys or the permission to push changed while this run started, so its first \
+             message is no longer true. The agent has not started.",
+        )
+        .with_hint("Start it again."))
+    }
+
+    /// Step 4 of a start: a yard with pushing starts only when the rule check passes for the
+    /// planned route's GitHub App. Gives how many short-lived tokens of the check GitHub did not
+    /// revoke when asked.
     pub fn check_pushing(
         &self,
         paths: &SandyardPaths,
-        check: impl FnOnce(&SandyardPaths, &str) -> SandyardResult<()>,
-    ) -> SandyardResult<()> {
-        match &self.pushing {
-            Some(repository) => check(paths, repository),
-            None => Ok(()),
+        check: impl FnOnce(&SandyardPaths, u64, &str, Option<(u64, u64)>) -> SandyardResult<u32>,
+    ) -> SandyardResult<u32> {
+        match &self.pushing_target {
+            Some(target) => check(
+                paths,
+                target.app_id,
+                &target.repository,
+                (target.installation_id > 0 && target.repository_id > 0)
+                    .then_some((target.installation_id, target.repository_id)),
+            ),
+            None => Ok(0),
         }
     }
 
@@ -237,84 +311,137 @@ impl RoutePlan {
     }
 }
 
-/// The routes of the yard `yard` of the project `project_id`, read from the settings outside of
-/// every yard. Nothing is sent anywhere: the rule check of a yard with pushing is
-/// [`RoutePlan::check_pushing`].
-///
-/// `rules` are the run's effective rules, with its preset. A stored key whose host and port are on
-/// their `allowed_servers` gets a key route, and only then: that server is then taken out of the
-/// list of nono and of the filter (F69). The route refuses the server's address as the filter does,
-/// with the same `own_addresses`. Each call makes new placeholders; the launcher uses only the
-/// names.
-pub fn plan_routes(
+impl ToldRoutes {
+    /// `servers` without the ones that this run reaches only through a route, or with pushing on
+    /// not at all: what [`RoutePlan::without_bound`] says of the plan that this was told of.
+    pub fn without_bound(&self, servers: &[AllowedServer]) -> Vec<AllowedServer> {
+        let of_a_key = |s: &AllowedServer| {
+            let mut keys = self.keys.iter();
+            keys.any(|key| key.host == s.host && key.port == s.port)
+        };
+        let of_pushing = |s: &AllowedServer| {
+            self.push.is_some() && PUSHING_CLOSED.contains(&(s.host.as_str(), s.port))
+        };
+        let bound = |s: &&AllowedServer| of_a_key(s) || of_pushing(s);
+        servers.iter().filter(|s| !bound(s)).cloned().collect()
+    }
+}
+
+fn attach_push_routes(
+    plan: &mut RoutePlan,
     paths: &SandyardPaths,
     project_id: &str,
     yard: &YardId,
-    rules: &Rules,
-) -> SandyardResult<RoutePlan> {
-    let mut plan = RoutePlan::default();
-    plan_key_routes(paths, yard, rules, &mut plan)?;
-    if let Some(target) = push::github::push_target_for_yard(paths, project_id, yard)? {
-        let repository = target.repository;
-        let app_id = Some(target.app_id);
-        plan.add(
-            GIT_ROUTE,
-            RouteKind::Git {
-                repository: repository.clone(),
-                yard: yard.clone(),
-                project_id: project_id.to_owned(),
-                paths: paths.clone(),
-                app_id,
-            },
-        )?;
-        plan.add(
-            PULLS_ROUTE,
-            RouteKind::Pulls(push::pr::PullRequestRoute {
-                repository: repository.clone(),
-                project_id: project_id.to_owned(),
-                yard_id: yard.clone(),
-                paths: paths.clone(),
-                app_id,
-            }),
-        )?;
-        plan.variables.push((
-            push::pr::PULLS_URL_ENV.to_owned(),
-            format!("http://{PULLS_ROUTE}/"),
-        ));
-        plan.pushing = Some(repository);
-        // F78: no way to GitHub but the route. Git over SSH, on port 22 or GitHub's port 443 for
-        // SSH, is taken out of nono's list and the filter's, whatever the rules say.
-        for (host, port) in PUSHING_CLOSED {
-            plan.bound_servers.push(AllowedServer {
-                host: host.to_owned(),
-                port,
-            });
-        }
+    target: push::github::PushTarget,
+) -> SandyardResult<()> {
+    let repository = target.repository.clone();
+    let app_id = Some(target.app_id);
+    plan.add(
+        GIT_ROUTE,
+        RouteKind::Git {
+            generation: target.generation,
+            repository: repository.clone(),
+            yard: yard.clone(),
+            project_id: project_id.to_owned(),
+            grant_id: target.grant_id.clone(),
+            paths: paths.clone(),
+            app_id,
+        },
+    )?;
+    plan.add(
+        PULLS_ROUTE,
+        RouteKind::Pulls(push::pr::PullRequestRoute {
+            generation: target.generation,
+            repository: repository.clone(),
+            project_id: project_id.to_owned(),
+            grant_id: target.grant_id.clone(),
+            yard_id: yard.clone(),
+            paths: paths.clone(),
+            app_id,
+        }),
+    )?;
+    plan.variables.push((
+        push::pr::PULLS_URL_ENV.to_owned(),
+        format!("http://{PULLS_ROUTE}/"),
+    ));
+    plan.pushing_target = Some(target);
+    // F78: no way to GitHub but the route. Git over SSH, on port 22 or GitHub's port 443 for
+    // SSH, is taken out of nono's list and the filter's, whatever the rules say.
+    for (host, port) in PUSHING_CLOSED {
+        plan.bound_servers.push(AllowedServer {
+            host: host.to_owned(),
+            port,
+        });
     }
-    #[cfg(any(test, debug_assertions))]
-    test_routes(paths, &mut plan)?;
-    Ok(plan)
+    Ok(())
 }
 
-/// Like [`plan_routes`], plus preset model API key activation.
+/// The routes of the yard `yard` of `project`, read from the settings outside of every yard, under
+/// the upgrade guard that the start already has. Nothing is sent anywhere: the rule check of a yard
+/// with pushing is [`RoutePlan::check_pushing`].
 ///
-/// When `preset` has a model API host (`api.anthropic.com:443` for Claude Code,
-/// `api.openai.com:443` for Codex) and a stored key is bound to that host, its key route is
-/// activated automatically (even when the host is not on `rules.allowed_servers`), direct
-/// `CONNECT` to that host stays closed (`F69`), and any preset-specific environment variables
-/// (`ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for Claude Code) are
-/// added with the same placeholder that the route process checks.
-pub fn plan_routes_for_preset(
+/// `rules` are the run's effective rules, with its preset. A key gets a route only when the project
+/// has its grant and its server is on their `allowed_servers` or is the model API host of `preset`.
+/// That server is then taken out of the list of nono and of the filter (F69). The route refuses the
+/// server's address as the filter does, with the same `own_addresses`. The preset's own variables
+/// (such as `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` for Claude Code) get the placeholder that
+/// the route process checks. Each call makes new placeholders; the launcher uses only the names.
+///
+/// A key of 0.2 that belongs to no project yet refuses the start that it matches. `skip_keys` are
+/// the names that this run does without, as if they were not stored.
+pub fn plan_project_routes(
     paths: &SandyardPaths,
-    project_id: &str,
+    project: &ProjectIdentity,
     yard: &YardId,
     rules: &Rules,
     preset: Option<PresetKind>,
+    skip_keys: &[String],
 ) -> SandyardResult<RoutePlan> {
-    let mut plan = plan_routes(paths, project_id, yard, rules)?;
-    if let Some(kind) = preset {
-        attach_preset_key_route(paths, yard, rules, kind, &mut plan)?;
+    plan_routes_of_start(paths, project, yard, rules, preset, skip_keys, false)
+}
+
+/// The same for a yard that may be a new one, which takes no pushing over from an earlier yard with
+/// its name.
+pub(crate) fn plan_routes_of_start(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    yard: &YardId,
+    rules: &Rules,
+    preset: Option<PresetKind>,
+    skip_keys: &[String],
+    is_new: bool,
+) -> SandyardResult<RoutePlan> {
+    let mut plan = RoutePlan::default();
+    let grant_id = &project.grant_id;
+    let run_keys = keys_of_run(paths, grant_id, rules, preset, skip_keys, &mut plan.skipped)?;
+    for binding in &run_keys {
+        if rules.allowed_servers.contains(&server_of(binding)) {
+            add_key_route(paths, grant_id, yard, rules, binding, &mut plan)?;
+        }
     }
+    if let Some(target) = push::apps::push_target_for_start(paths, project, yard, is_new)? {
+        attach_push_routes(&mut plan, paths, &project.project_id, yard, target)?;
+    }
+    #[cfg(any(test, debug_assertions))]
+    test_routes(paths, &mut plan)?;
+    if let Some(kind) = preset {
+        attach_preset_key_route(paths, grant_id, yard, rules, kind, &run_keys, &mut plan)?;
+    }
+    Ok(plan)
+}
+
+/// The supervisor's own plan. It refuses the start when the launcher has told the owner another one,
+/// for example because a grant was given or taken away since.
+pub fn plan_told_routes(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    yard: &YardId,
+    rules: &Rules,
+    preset: Option<PresetKind>,
+    access: &StartAccess,
+) -> SandyardResult<RoutePlan> {
+    let plan = plan_project_routes(paths, project, yard, rules, preset, &access.skip_keys)?;
+    plan.check_told(&access.routes)?;
     Ok(plan)
 }
 
@@ -422,8 +549,7 @@ impl RouteHandle {
 
 impl Drop for RouteHandle {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = crate::supervisor::end_group(&mut self.child);
     }
 }
 
@@ -452,7 +578,8 @@ pub fn spawn_route_process(
         .current_dir("/")
         .stdin(spec_end)
         .stdout(OwnedFd::from(routes_end))
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     // The Git, pull-request, and key routes read a secret at each use.
     let reads_secrets = |r: &Route| {
         matches!(
@@ -499,7 +626,7 @@ pub fn spawn_route_process(
     if said == READY {
         return Ok(handle);
     }
-    let _ = handle.child.kill();
+    let _ = crate::supervisor::end_group(&mut handle.child);
     Err(serde_json::from_slice(&said)
         .unwrap_or_else(|_| internal("The route process ended before it was ready.".to_owned())))
 }
@@ -556,7 +683,10 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
             .try_clone_to_owned()
             .map_err(io_error)?,
     );
-    let prepared = prepare(args);
+    let prepared = prepare(args).and_then(|(spec, link, events)| {
+        let guard = route_guard(&spec)?;
+        Ok((spec, link, events, guard))
+    });
     let line = match &prepared {
         Ok(_) => READY.to_vec(),
         Err(refusal) => {
@@ -567,19 +697,29 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
     };
     let _ = told.write_all(&line);
     drop(told);
-    let (spec, link, events) = prepared?;
+    let (spec, link, events, _guard) = prepared?;
+    serve_link(&spec, &link, events);
+    Ok(())
+}
+
+/// Serves the connections that come over `link`, until its other end is closed.
+fn serve_link(spec: &RouteSpec, link: &UnixStream, events: File) {
     // The Git route keeps its push token in memory, for every connection of the run.
     let git = spec.routes.iter().find_map(|route| match &route.kind {
         RouteKind::Git {
+            generation,
             repository,
             yard,
             project_id,
+            grant_id,
             paths,
             app_id,
         } => Some(Arc::new(GitState::new(GitRoute {
+            generation: *generation,
             repository: repository.clone(),
             yard: yard.clone(),
             project_id: project_id.clone(),
+            grant_id: grant_id.clone(),
             paths: paths.clone(),
             app_id: *app_id,
         }))),
@@ -590,7 +730,7 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
     let mut name = [0u8; MAX_NAME];
     loop {
         // Ends when the filter is gone, or sends something that is not one name and one file.
-        let (size, [connection]) = match receive_files::<1>(&link, &mut name) {
+        let (size, [connection]) = match receive_files::<1>(link, &mut name) {
             Ok(received) => received,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -603,13 +743,15 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
         };
         if busy.fetch_add(1, Ordering::SeqCst) >= MAX_ROUTE_CONNECTIONS {
             busy.fetch_sub(1, Ordering::SeqCst);
+            // Closed unanswered, but not without its line: the filter has logged it as allowed.
+            write_event(&events, &busy_event(&name));
             continue;
         }
-        let (done, events, git) = (Arc::clone(&busy), Arc::clone(&events), git.clone());
+        let (done, for_lines, git) = (Arc::clone(&busy), Arc::clone(&events), git.clone());
         let started = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                serve(&route, git.as_deref(), connection, &events);
+                serve(&route, git.as_deref(), connection, &for_lines);
                 done.fetch_sub(1, Ordering::SeqCst);
             });
         // The service has no room for another thread just now, for example because the agent
@@ -617,9 +759,48 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
         // The closure with the connection was dropped, so the yard sees the connection close.
         if started.is_err() {
             busy.fetch_sub(1, Ordering::SeqCst);
+            write_event(&events, &busy_event(&name));
         }
     }
-    Ok(())
+}
+
+/// The line for a connection to `route` that is closed unanswered for lack of room. It is a
+/// refused connection like those of the filter, whose pipe it goes through. So the log joins
+/// equal lines of a minute into one line with a count, and a yard that asks again and again
+/// makes the log no longer.
+fn busy_event(route: &str) -> LogEvent {
+    LogEvent::Connection {
+        time: Timestamp::now(),
+        source: EventSource::Filter,
+        host: route.to_owned(),
+        port: ROUTE_PORT,
+        decision: ConnectionDecision::Blocked,
+        rule: ROUTE_BUSY.to_owned(),
+        address: None,
+        bytes_sent: 0,
+        bytes_received: 0,
+        count: 1,
+    }
+}
+
+fn route_guard(spec: &RouteSpec) -> SandyardResult<Option<crate::upgrade::Guard>> {
+    let mut owner = None;
+    for route in &spec.routes {
+        let paths = match &route.kind {
+            RouteKind::Git { paths, .. } | RouteKind::Key { paths, .. } => paths,
+            RouteKind::Pulls(pr) => &pr.paths,
+            #[cfg(any(test, debug_assertions))]
+            RouteKind::Text { .. } => continue,
+        };
+        if owner.is_some_and(|previous| previous != paths) {
+            return Err(internal("The routes have different owner folders.".into()));
+        }
+        owner = Some(paths);
+    }
+    match owner {
+        Some(paths) => crate::upgrade::before(paths, crate::upgrade::Operation::RouteHelper),
+        None => Ok(None),
+    }
 }
 
 fn prepare(args: &RouteRoleArgs) -> SandyardResult<(RouteSpec, UnixStream, File)> {
@@ -650,11 +831,11 @@ fn prepare(args: &RouteRoleArgs) -> SandyardResult<(RouteSpec, UnixStream, File)
             host,
             port,
             placeholder,
+            grant_id,
             ..
         } = &route.kind
         {
-            keys::validate_key_name(key)?;
-            check_planned_key(key, host, *port, placeholder)?;
+            check_planned_key(key, grant_id, host, *port, placeholder)?;
         }
     }
     let link = UnixStream::from(take_fd(args.handoff_fd)?);
@@ -943,15 +1124,13 @@ fn key_variable(name: &str) -> String {
 /// Adds one stored key binding as a key route in `plan`, returning its route name and placeholder.
 fn add_key_route(
     paths: &SandyardPaths,
+    grant_id: &str,
     yard: &YardId,
     rules: &Rules,
     binding: &KeyBinding,
     plan: &mut RoutePlan,
 ) -> SandyardResult<(String, Placeholder)> {
-    let server = AllowedServer {
-        host: binding.host.clone(),
-        port: binding.port,
-    };
+    let server = server_of(binding);
     let name = format!("{}.{KEY_ROUTE_DOMAIN}", key_label(&binding.name)?);
     let placeholder = Placeholder::new(&binding.host)?;
     let variable = key_variable(&binding.name);
@@ -974,10 +1153,12 @@ fn add_key_route(
             port: binding.port,
             placeholder: placeholder.clone(),
             yard: yard.clone(),
+            grant_id: grant_id.to_owned(),
             paths: paths.clone(),
             own_addresses: rules.own_addresses.clone(),
         },
     )?;
+    plan.key_headers.push(binding.header.clone());
     plan.variables.push((url, format!("http://{name}")));
     plan.variables.push((variable, placeholder.0.clone()));
     // F69: the yard reaches this server only through the route.
@@ -987,52 +1168,182 @@ fn add_key_route(
     Ok((name, placeholder))
 }
 
-/// Adds a key route for each stored key whose server is on the run's list of servers.
-fn plan_key_routes(
+fn server_of(binding: &KeyBinding) -> AllowedServer {
+    AllowedServer {
+        host: binding.host.clone(),
+        port: binding.port,
+    }
+}
+
+/// The keys that this run may use: granted to its project, and bound to a listed server or to the
+/// model API host of its preset. The keys of other projects count nowhere, so they take neither a
+/// server nor a variable from this run, and never make the choice for a preset unclear.
+fn keys_of_run(
     paths: &SandyardPaths,
-    yard: &YardId,
+    grant_id: &str,
     rules: &Rules,
-    plan: &mut RoutePlan,
-) -> SandyardResult<()> {
-    let servers = &rules.allowed_servers;
-    for binding in keys::list_key_bindings(paths)? {
-        let server = AllowedServer {
-            host: binding.host.clone(),
-            port: binding.port,
-        };
-        if !servers.contains(&server) {
+    preset: Option<PresetKind>,
+    skip_keys: &[String],
+    skipped: &mut Vec<(String, SkippedKey)>,
+) -> SandyardResult<Vec<KeyBinding>> {
+    let stored = keys::list_stored_keys(paths)?;
+    for name in skip_keys {
+        // After a wrong name the run would use the very key that it must not use.
+        let is_stored = stored.iter().any(|key| key.binding.name == *name);
+        if !is_stored && !keys::is_key_listed(paths, name)? {
+            return Err(Refusal::new(
+                RefusalKind::InvalidCommand,
+                format!(
+                    "There is no key `{}` to skip.",
+                    escape_untrusted(name.as_bytes(), 64)
+                ),
+            )
+            .with_hint("See the names with `sandyard key ls`."));
+        }
+    }
+    let preset_server = preset.and_then(presets::key_server);
+    let (mut found, mut left_out) = (Vec::new(), Vec::new());
+    for key in stored {
+        let server = server_of(&key.binding);
+        let matches =
+            rules.allowed_servers.contains(&server) || preset_server.as_ref() == Some(&server);
+        match key_use(&key, matches, grant_id, skip_keys) {
+            KeyUse::None => (),
+            KeyUse::Skipped => left_out.push(key.binding),
+            KeyUse::Unassigned => return Err(unassigned(paths, &key.binding.name)),
+            KeyUse::Granted => found.push(key.binding),
+        }
+    }
+    for name in skip_keys {
+        if skipped.iter().any(|(done, _)| done == name) {
             continue;
         }
-        add_key_route(paths, yard, rules, &binding, plan)?;
+        let what = match left_out.iter().find(|key| key.name == *name) {
+            None => SkippedKey::NotUsed,
+            Some(key) => {
+                let server = server_of(key);
+                let others = found.iter().filter(|other| server_of(other) == server);
+                let others: Vec<_> = others.map(|other| other.name.clone()).collect();
+                match others.is_empty() {
+                    true => SkippedKey::NoOther(server),
+                    false => SkippedKey::Others(server, others),
+                }
+            }
+        };
+        skipped.push((name.clone(), what));
     }
-    Ok(())
+    Ok(found)
+}
+
+/// What a stored key is to a run, for a server that the run reaches or would reach.
+enum KeyUse {
+    /// Not for this server, or granted to other projects only.
+    None,
+    /// The run does without it, as if it were not stored.
+    Skipped,
+    /// It belongs to no project yet, so the run would have to assign it first.
+    Unassigned,
+    /// Granted to the run's project: the run uses it.
+    Granted,
+}
+
+fn key_use(key: &StoredKey, matches: bool, grant_id: &str, skip_keys: &[String]) -> KeyUse {
+    let is_unassigned = key.projects.is_none();
+    if !matches || !(is_unassigned || keys::key_allows_project(key, grant_id)) {
+        KeyUse::None
+    } else if skip_keys.contains(&key.binding.name) {
+        KeyUse::Skipped
+    } else if is_unassigned {
+        KeyUse::Unassigned
+    } else {
+        KeyUse::Granted
+    }
+}
+
+/// A stored key that a run of `grant_id` without `skip_keys` would use for `server`, so that
+/// opening `server` directly would put a key in play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyOfServer {
+    /// Granted to the project.
+    Granted(String),
+    /// It belongs to no project yet and would have to be assigned first.
+    Unassigned(String),
+}
+
+/// The first key of `stored` that a run would use for `server`, as a start decides it: the same
+/// grants and the same `skip_keys`. The keys of other projects and skipped keys count nowhere.
+pub(crate) fn key_of_server(
+    stored: &[StoredKey],
+    grant_id: &str,
+    skip_keys: &[String],
+    server: &AllowedServer,
+) -> Option<KeyOfServer> {
+    stored.iter().find_map(|key| {
+        let matches = server_of(&key.binding) == *server;
+        let name = || key.binding.name.clone();
+        match key_use(key, matches, grant_id, skip_keys) {
+            KeyUse::None | KeyUse::Skipped => None,
+            KeyUse::Unassigned => Some(KeyOfServer::Unassigned(name())),
+            KeyUse::Granted => Some(KeyOfServer::Granted(name())),
+        }
+    })
+}
+
+/// The refusal for a key without a project. After an interrupted update `key grant` would be
+/// refused too, so it then names what finishes the update.
+fn unassigned(paths: &SandyardPaths, name: &str) -> Refusal {
+    let refusal = keys::unassigned_key_refusal(name);
+    match keys::load_stored_key(paths, name).map_err(|stopped| stopped.hint) {
+        Err(Some(finish)) => refusal.with_hint(format!(
+            "Its last update was interrupted. {finish} Or pass `--skip-key {name}` for one run."
+        )),
+        _ => refusal,
+    }
+}
+
+/// The model server of `preset`, when this run reaches it through a key: exactly one key is bound
+/// to it that the run may use. [`attach_preset_key_route`] then makes the route.
+pub(crate) fn server_of_preset_key(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    preset: PresetKind,
+    skip_keys: &[String],
+) -> SandyardResult<Option<AllowedServer>> {
+    // Without a listed server, only the keys for the preset's server are left.
+    let (no_list, skipped) = (Rules::default(), &mut Vec::new());
+    let grant_id = &project.grant_id;
+    let keys = keys_of_run(paths, grant_id, &no_list, Some(preset), skip_keys, skipped)?;
+    Ok(match &*keys {
+        [key] => Some(server_of(key)),
+        _ => None,
+    })
 }
 
 /// Attaches the key route and preset-specific environment variables for `preset`'s model API host.
 fn attach_preset_key_route(
     paths: &SandyardPaths,
+    grant_id: &str,
     yard: &YardId,
     rules: &Rules,
     preset: PresetKind,
+    run_keys: &[KeyBinding],
     plan: &mut RoutePlan,
 ) -> SandyardResult<()> {
     let Some(target) = presets::key_server(preset) else {
         return Ok(());
     };
-    let matching: Vec<KeyBinding> = keys::list_key_bindings(paths)?
-        .into_iter()
-        .filter(|b| b.host == target.host && b.port == target.port)
-        .collect();
+    let matching: Vec<&KeyBinding> = run_keys.iter().filter(|b| server_of(b) == target).collect();
     let binding = match matching.as_slice() {
         [] => return Ok(()),
-        [one] => one,
+        [one] => *one,
         many => {
             let names: Vec<&str> = many.iter().map(|b| b.name.as_str()).collect();
             return Err(Refusal::new(
                 RefusalKind::InvalidRules,
                 format!(
                     "More than one key is bound to {target} ({}), so Sandyard cannot choose one \
-                     for the `{preset}` preset. Remove the extra key with `sandyard key rm`.",
+                     for the `{preset}` preset. Revoke one with `sandyard key revoke`, or leave it out of this run \
+                     with `--skip-key`.",
                     names.join(", ")
                 ),
             ));
@@ -1046,7 +1357,7 @@ fn attach_preset_key_route(
     });
     let (route_name, placeholder) = match existing {
         Some(found) => found,
-        None => add_key_route(paths, yard, rules, binding, plan)?,
+        None => add_key_route(paths, grant_id, yard, rules, binding, plan)?,
     };
     let route_url = format!("http://{route_name}");
     let extra_vars =
@@ -1078,10 +1389,13 @@ fn attach_preset_key_route(
 /// What the route process checks of a key route in its plan, before it says `ready`.
 fn check_planned_key(
     key: &str,
+    grant_id: &str,
     host: &str,
     port: u16,
     placeholder: &Placeholder,
 ) -> SandyardResult<()> {
+    keys::validate_key_name(key)?;
+    keys::validate_project_id(grant_id)?;
     let random = PLACEHOLDER_BYTES * 2;
     let text = placeholder.as_str();
     let random_part = text.get(text.len().saturating_sub(random)..).unwrap_or("");
@@ -1115,6 +1429,8 @@ enum KeyRefusal {
     Path,
     /// The key is no longer stored.
     Missing,
+    /// The project no longer has the grant for the key.
+    Grant,
     /// The key is now bound to another server than when the run started.
     Rebound,
     /// The server could not be reached.
@@ -1139,6 +1455,7 @@ impl KeyRefusal {
             Self::Method => "key-method",
             Self::Path => "key-path",
             Self::Missing => "key-missing",
+            Self::Grant => "grant-required",
             Self::Rebound => "key-rebound",
             Self::Server => "key-server",
             Self::Tls => "key-tls",
@@ -1174,8 +1491,8 @@ impl KeyRequest {
     }
 }
 
-/// Serves one request on a key route: reads it, checks it at this moment against the key as it
-/// is stored now, and only then opens the verified connection and puts the key in. Every refusal
+/// Serves one request on a key route: reads it, checks it against the key as it is stored now, opens
+/// the verified connection, checks it again and only then puts the key in. Every refusal
 /// is answered and logged here; a request is never sent without its event in the log.
 fn serve_key(route: &Route, mut connection: UnixStream, events: &Mutex<File>) {
     let RouteKind::Key { key, host, .. } = &route.kind else {
@@ -1208,13 +1525,22 @@ fn serve_key(route: &Route, mut connection: UnixStream, events: &Mutex<File>) {
             return drain(&mut connection);
         }
     };
-    let prepared = match check_key_request(route, &request) {
-        Ok(prepared) => prepared,
+    // First without the key: a request that is refused costs no connection.
+    let checked = match check_key_request(route, &request, granted_binding) {
+        Ok(checked) => checked,
         Err((why, path)) => return refuse(&mut connection, &path, why),
     };
-    let mut server = match connect_key_server(route, &prepared.binding) {
+    let mut server = match connect_key_server(route, &checked.binding) {
         Ok(server) => server,
-        Err(why) => return refuse(&mut connection, &prepared.path, why),
+        Err(why) => return refuse(&mut connection, &checked.path, why),
+    };
+    // The connection can take seconds. Everything is asked once more, now with the key, so that
+    // nothing goes out that the owner has taken away or changed meanwhile.
+    let prepared = check_key_request(route, &request, keys::load_key_for_project)
+        .and_then(|checked| prepare_key_request(&request, checked));
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err((why, path)) => return refuse(&mut connection, &path, why),
     };
     // No request without its event: if the log cannot be written, nothing is sent.
     if !log(ConnectionDecision::Allowed, &prepared.path, None) {
@@ -1274,9 +1600,17 @@ impl Drop for KeyBytes {
     }
 }
 
-/// A request that has passed every check, with the key in it.
-struct Prepared {
+/// A request that has passed every check, and what was read of the key for it.
+struct Checked<S> {
     binding: KeyBinding,
+    path: String,
+    target: String,
+    given: Given,
+    secret: S,
+}
+
+/// The same request with the key in it.
+struct Prepared {
     /// The path pattern for the log: the bound beginning that the path matched.
     path: String,
     /// The request as it goes to the server, with the key.
@@ -1284,18 +1618,34 @@ struct Prepared {
     secret: crate::secrets::SecretBytes,
 }
 
-/// The checks at the moment of insertion. The key and its binding are read now, together, under
-/// the lock of the key store, and every check is made against them: a key that was taken away or
-/// bound to another server since the start is refused, and a changed key is used as it is now.
-fn check_key_request(
+/// The binding of a key that the project may use now. The key itself is not read.
+fn granted_binding(
+    paths: &SandyardPaths,
+    key: &str,
+    grant_id: &str,
+) -> SandyardResult<(KeyBinding, ())> {
+    let stored = keys::load_stored_key(paths, key)?;
+    match keys::key_allows_project(&stored, grant_id) {
+        true => Ok((stored.binding, ())),
+        false => Err(keys::missing_grant_refusal(key)),
+    }
+}
+
+/// The checks at the moment of insertion. The grant of the project, the key and its binding are
+/// read now, together, under the lock of the key store, and every check is made against them: a
+/// grant or a key that was taken away, or a key that was bound to another server since the start, is
+/// refused, and a changed key is used as it is now. `load` reads it, with the key or without.
+fn check_key_request<S>(
     route: &Route,
     request: &KeyRequest,
-) -> Result<Prepared, (KeyRefusal, String)> {
+    load: impl FnOnce(&SandyardPaths, &str, &str) -> SandyardResult<(KeyBinding, S)>,
+) -> Result<Checked<S>, (KeyRefusal, String)> {
     let RouteKind::Key {
         key,
         host,
         port,
         placeholder,
+        grant_id,
         paths,
         ..
     } = &route.kind
@@ -1313,10 +1663,23 @@ fn check_key_request(
     if hosts.len() != 1 || !own_host(hosts[0]) {
         return Err(no_path(KeyRefusal::Host));
     }
-    // The key and its binding, as they are stored now.
-    let (binding, secret) = match keys::load_key_for_use(paths, key) {
+    // The key and its binding, as they are stored now. Without the grant the key is not even read.
+    let (binding, secret) = match load(paths, key, grant_id) {
         Ok(loaded) => loaded,
         Err(refusal) if refusal.kind == RefusalKind::InternalError => {
+            return Err(no_path(KeyRefusal::Internal));
+        }
+        Err(refusal)
+            if matches!(
+                refusal.kind,
+                RefusalKind::GrantRequired | RefusalKind::KeyUnassigned
+            ) =>
+        {
+            return Err(no_path(KeyRefusal::Grant));
+        }
+        // The key is there, but it could not be read at this moment. Nothing is missing, and the
+        // owner is not told to add the key again.
+        Err(refusal) if not_read_at_the_moment(&refusal, paths, key) => {
             return Err(no_path(KeyRefusal::Internal));
         }
         Err(_) => return Err(no_path(KeyRefusal::Missing)),
@@ -1351,18 +1714,54 @@ fn check_key_request(
     if checked.is_err() {
         return Err(refused(KeyRefusal::Path));
     }
-    let secret_ok =
-        !secret.is_empty() && secret.as_bytes().iter().all(|b| (0x21..=0x7e).contains(b));
-    if !secret_ok {
-        return Err(refused(KeyRefusal::Internal));
-    }
-    let wire = upstream_request(request, &binding, &target, given, secret.as_bytes());
-    Ok(Prepared {
+    Ok(Checked {
         binding,
         path,
-        wire,
+        target,
+        given,
         secret,
     })
+}
+
+/// Whether a refusal to load a key is about this moment and not about a key that is gone: another
+/// command held the key store for too long, or the key still has its record and its secret, and
+/// `systemd-creds` did not decrypt it, as with a busy security chip. Of the refusals of the kind
+/// `MissingProtection`, only those about `systemd-creds` or the kernel leave both in their place:
+/// a key that was removed, one whose update was interrupted and one without its secret do not.
+fn not_read_at_the_moment(refusal: &Refusal, paths: &SandyardPaths, key: &str) -> bool {
+    match refusal.kind {
+        RefusalKind::YardBusy => true,
+        RefusalKind::MissingProtection => {
+            use crate::secrets::{SecretScope, secret_exists_scoped};
+            match keys::load_stored_key(paths, key) {
+                Ok(_) => secret_exists_scoped(paths, SecretScope::ApiKey, key).unwrap_or(false),
+                // Another request or command took the key store meanwhile, and it may wait for
+                // the same chip: that is no missing key either.
+                Err(busy) => busy.kind == RefusalKind::YardBusy,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Puts the key into a checked request.
+fn prepare_key_request(
+    request: &KeyRequest,
+    checked: Checked<crate::secrets::SecretBytes>,
+) -> Result<Prepared, (KeyRefusal, String)> {
+    let Checked {
+        binding,
+        path,
+        target,
+        given,
+        secret,
+    } = checked;
+    // `key add` stores no such key. One that an older version stored is still refused here.
+    if !keys::is_sendable_key(secret.as_bytes()) {
+        return Err((KeyRefusal::Internal, path));
+    }
+    let wire = upstream_request(request, &binding, &target, given, secret.as_bytes());
+    Ok(Prepared { path, wire, secret })
 }
 
 /// The methods that a key route can serve at all; a binding may name fewer.
@@ -2099,6 +2498,15 @@ fn base64_of(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<u8> {
     out
 }
 
+/// Base64 as most programs write it, with the `=` at the end.
+pub(crate) fn base64_std(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(&base64_of(bytes, BASE64)).into_owned();
+    while !text.len().is_multiple_of(4) {
+        text.push('=');
+    }
+    text
+}
+
 /// Masks the key in an answer that comes in parts. It holds back only an end that could be the
 /// beginning of a form of the key, and masks that end too when the answer ends or is cut there:
 /// the key is scrubbed before anything is cut or passed on.
@@ -2378,18 +2786,18 @@ fn io_error(e: io::Error) -> Refusal {
 }
 
 #[cfg(test)]
+fn route_test_project(dir: &std::path::Path) -> crate::types::ProjectIdentity {
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::create_dir(dir.join(".git/refs")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    crate::yards::identify_project(dir).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     const SECRET: &[u8] = b"sk-made-up-0123456789abcdefghijklmnopqrstuvwxyz-KEY";
-
-    fn base64_std(bytes: &[u8]) -> String {
-        let mut text = String::from_utf8(base64_of(bytes, BASE64)).unwrap();
-        while !text.len().is_multiple_of(4) {
-            text.push('=');
-        }
-        text
-    }
 
     fn holds(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
@@ -2579,7 +2987,7 @@ mod tests {
         for p in [&a, &b, &other] {
             let random = &p.as_str()[p.as_str().len() - 32..];
             assert!(random.bytes().all(|c| c.is_ascii_hexdigit()));
-            check_planned_key("k", "model.example.com", 443, p).unwrap();
+            check_planned_key("k", &"a".repeat(64), "model.example.com", 443, p).unwrap();
         }
         assert_eq!(format!("{a:?}"), "Placeholder(..)");
         assert!(a.is(a.as_str().as_bytes()));
@@ -2714,30 +3122,203 @@ mod tests {
         );
     }
 
+    /// The log of a run leaves out the same servers as the run itself, by what was told of it.
+    #[test]
+    fn what_was_told_leaves_out_the_same_servers() {
+        let server = |host: &str, port| AllowedServer {
+            host: host.to_owned(),
+            port,
+        };
+        let listed = [
+            server("api.anthropic.com", 443),
+            server("api.anthropic.com", 8443),
+            server("github.com", 22),
+            server("github.com", 443),
+            server("ssh.github.com", 22),
+            server("ssh.github.com", 443),
+        ];
+        let mut told = ToldRoutes::default();
+        assert_eq!(told.without_bound(&listed), listed);
+        told.keys.push(ToldKey {
+            key: "model".to_owned(),
+            host: "api.anthropic.com".to_owned(),
+            port: 443,
+            header: "x-api-key".to_owned(),
+        });
+        assert_eq!(told.without_bound(&listed), listed[1..]);
+        told.push = Some(ToldPush {
+            repository: "owner/repository".to_owned(),
+            app_id: 1,
+            generation: None,
+        });
+        let direct = [listed[1].clone(), listed[3].clone()];
+        assert_eq!(told.without_bound(&listed), direct);
+    }
+
     #[test]
     fn the_rule_check_runs_only_for_a_yard_with_pushing() {
         let paths = SandyardPaths::with_base(Path::new("/nonexistent"));
         let mut plan = RoutePlan::default();
         let asked = std::cell::RefCell::new(Vec::new());
-        let check = |_: &SandyardPaths, repository: &str| {
-            asked.borrow_mut().push(repository.to_owned());
-            Err(Refusal::new(RefusalKind::InvalidRules, "no rule"))
-        };
+        let check =
+            |_: &SandyardPaths, app_id: u64, repository: &str, known: Option<(u64, u64)>| {
+                asked
+                    .borrow_mut()
+                    .push((app_id, repository.to_owned(), known));
+                Err(Refusal::new(RefusalKind::InvalidRules, "no rule"))
+            };
         assert!(plan.check_pushing(&paths, check).is_ok());
         assert!(asked.borrow().is_empty());
-        plan.pushing = Some("owner/repo".to_owned());
+        plan.pushing_target = Some(push::github::PushTarget {
+            generation: Some(1),
+            grant_id: "1".repeat(64),
+            repository: "owner/repo".to_owned(),
+            repository_id: 5001,
+            installation_id: 91,
+            app_id: 777,
+        });
         let refused = plan.check_pushing(&paths, check).unwrap_err();
         assert_eq!(refused.message, "no rule");
-        assert_eq!(*asked.borrow(), ["owner/repo"]);
+        assert_eq!(
+            *asked.borrow(),
+            [(777, "owner/repo".to_owned(), Some((91, 5001)))]
+        );
+    }
+
+    #[test]
+    fn a_changed_permission_to_push_is_not_the_told_one() {
+        let target = |repository: &str, app_id, generation| push::github::PushTarget {
+            generation,
+            grant_id: "1".repeat(64),
+            repository: repository.to_owned(),
+            repository_id: 5001,
+            installation_id: 91,
+            app_id,
+        };
+        let plans = [
+            None,
+            Some(target("owner/repo", 777, Some(1))),
+            Some(target("owner/repo", 777, Some(2))),
+            Some(target("owner/repo", 777, None)),
+            Some(target("owner/repo", 778, Some(1))),
+            Some(target("owner/other", 777, Some(1))),
+        ]
+        .map(|pushing_target| RoutePlan {
+            pushing_target,
+            ..Default::default()
+        });
+        for (i, launcher) in plans.iter().enumerate() {
+            for (k, supervisor) in plans.iter().enumerate() {
+                let checked = supervisor.check_told(&launcher.told());
+                assert_eq!(checked.is_ok(), i == k, "{i} {k}");
+                if let Err(refused) = checked {
+                    assert_eq!(refused.kind, RefusalKind::YardBusy);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_has_the_test_routes() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            paths.config_file.with_file_name("test-routes"),
+            "local SANDYARD_TEST_LOCAL ok",
+        )
+        .unwrap();
+        let project = route_test_project(dir.path());
+        let yard = YardId::new("dev").unwrap();
+        let rules = Rules::default();
+        let plan = plan_project_routes(&paths, &project, &yard, &rules, None, &[]).unwrap();
+        assert_eq!(plan.names(), ["local.sandyard.internal"]);
+    }
+
+    /// A refusal of `systemd-creds` is about this moment while the key is still there, also when
+    /// the key store is busy at the second look. A key that is gone stays missing.
+    #[test]
+    fn a_busy_key_store_at_the_second_look_is_no_missing_key() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let binding = KeyBinding {
+            name: "model".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+            header: "x-api-key".to_owned(),
+            methods: vec![],
+            paths: vec!["/v1/".to_owned()],
+        };
+        keys::run_key_add_with(
+            &paths,
+            &binding,
+            false,
+            &mut &b"made-up-key\n"[..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(Path::new("/nonexistent/systemd-creds")),
+        )
+        .unwrap();
+        let not_decrypted = Refusal::new(RefusalKind::MissingProtection, "made up");
+        assert!(not_read_at_the_moment(&not_decrypted, &paths, "model"));
+        assert!(!not_read_at_the_moment(&not_decrypted, &paths, "gone"));
+        // Another request holds the key store for longer than this one waits for it.
+        let store = File::open(keys::keys_dir_path(&paths).unwrap()).unwrap();
+        store.lock().unwrap();
+        assert!(not_read_at_the_moment(&not_decrypted, &paths, "model"));
+        drop(store);
+        assert!(!not_read_at_the_moment(&not_decrypted, &paths, "gone"));
+    }
+
+    #[test]
+    fn legacy_route_file_uses_owner_folders_for_the_guard() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        // The start before a route helper has done this.
+        crate::upgrade::require(&paths).unwrap();
+        let (git_kind, _) = GIT_ROUTE.split_once('.').unwrap();
+        let old = serde_json::json!({"run_id":"run-1","routes":[
+          {"name":GIT_ROUTE,"kind":{"kind":git_kind,"repository":"o/r","yard":"dev","project_id":"p","paths":paths,"app_id":42}},
+          {"name":PULLS_ROUTE,"kind":{"kind":"pulls","repository":"o/r","yard_id":"dev","project_id":"p","paths":paths,"app_id":42}}
+        ]});
+        // A route for pushing without the grant that the start found does not start.
+        assert!(serde_json::from_value::<RouteSpec>(old.clone()).is_err());
+        let mut old = old;
+        old["routes"][0]["kind"]["grant_id"] = "g".into();
+        assert!(serde_json::from_value::<RouteSpec>(old.clone()).is_err());
+        old["routes"][1]["kind"]["grant_id"] = "g".into();
+        let mut spec: RouteSpec = serde_json::from_value(old).unwrap();
+        assert!(matches!(
+            spec.routes[0].kind,
+            RouteKind::Git {
+                generation: None,
+                ..
+            }
+        ));
+        let RouteKind::Pulls(pr) = &spec.routes[1].kind else {
+            panic!()
+        };
+        assert_eq!(pr.generation, None);
+        assert!(route_guard(&spec).unwrap().is_some());
+        let RouteKind::Git { paths: owner, .. } = &mut spec.routes[0].kind else {
+            panic!()
+        };
+        *owner = SandyardPaths::with_base(Path::new("/nonexistent"));
+        assert!(
+            matches!(route_guard(&spec),Err(e) if e.message=="The routes have different owner folders.")
+        );
     }
 
     #[test]
     fn a_plan_takes_each_route_name_once_and_only_below_sandyard_internal() {
         let mut plan = RoutePlan::default();
         let git = || RouteKind::Git {
+            generation: None,
             repository: "o/r".to_owned(),
             yard: YardId::new("yard-1").unwrap(),
             project_id: "0".repeat(64),
+            grant_id: "0".repeat(64),
             paths: SandyardPaths::with_base(Path::new("/nonexistent")),
             app_id: None,
         };
@@ -2746,5 +3327,115 @@ mod tests {
         assert!(plan.add("git.example.com", git()).is_err());
         assert!(plan.add("GIT2.sandyard.internal", git()).is_err());
         assert_eq!(plan.names(), [GIT_ROUTE]);
+    }
+
+    /// The route process serves [`MAX_ROUTE_CONNECTIONS`] at once and closes each further one
+    /// unanswered. Every one of those has a line with the rule [`ROUTE_BUSY`], and the log of the
+    /// run joins them into one line with a count, so asking again and again fills nothing. A
+    /// connection that comes when a place is free again is served, without such a line.
+    #[test]
+    fn a_connection_beyond_the_limit_is_closed_with_one_counted_line_in_the_log() {
+        const NAME: &str = "echo.sandyard.internal";
+        const BEYOND: usize = 3;
+        let wait = Some(Duration::from_secs(10));
+        let spec = RouteSpec {
+            run_id: RunId::new("run-route-limit-test").unwrap(),
+            routes: vec![Route {
+                name: NAME.to_owned(),
+                kind: RouteKind::Text {
+                    text: "the text".to_owned(),
+                },
+            }],
+        };
+        let (filter_end, route_end) = route_link().unwrap();
+        let (filter_end, route_end) = (UnixStream::from(filter_end), UnixStream::from(route_end));
+        let (mut lines, pipe) = UnixStream::pair().unwrap();
+        lines.set_read_timeout(wait).unwrap();
+        let (log_spec, pipe) = (spec.clone(), File::from(OwnedFd::from(pipe)));
+        let serving = thread::spawn(move || serve_link(&log_spec, &route_end, pipe));
+        let hand = || {
+            let (yard, route) = UnixStream::pair().unwrap();
+            yard.set_read_timeout(wait).unwrap();
+            hand_over(&filter_end, NAME, &route).unwrap();
+            yard
+        };
+        let answer = |mut yard: UnixStream| {
+            let mut said = String::new();
+            yard.read_to_string(&mut said).unwrap();
+            said
+        };
+
+        // These ask nothing yet, so each keeps its place for `HEAD_TIME`.
+        let mut held: Vec<UnixStream> = (0..MAX_ROUTE_CONNECTIONS).map(|_| hand()).collect();
+        let beyond: Vec<UnixStream> = (0..BEYOND).map(|_| hand()).collect();
+        let mut events = Vec::new();
+        let mut text = Vec::new();
+        while events.len() < BEYOND {
+            let mut byte = [0u8; 1];
+            lines
+                .read_exact(&mut byte)
+                .expect("a closed connection without its line");
+            text.push(byte[0]);
+            if byte[0] == b'\n' {
+                events.push(serde_json::from_slice::<LogEvent>(&text).unwrap());
+                text.clear();
+            }
+        }
+        for event in &events {
+            assert!(
+                matches!(event, LogEvent::Connection {
+                    source: EventSource::Filter, host, port: ROUTE_PORT,
+                    decision: ConnectionDecision::Blocked, rule, count: 1, ..
+                } if host == NAME && rule == ROUTE_BUSY),
+                "{event:?}"
+            );
+        }
+        // Nothing was said to them. A test beside this one may hold a copy of the closed end for
+        // a moment, so the end of the connection itself is not waited for.
+        for mut yard in beyond {
+            yard.set_nonblocking(true).unwrap();
+            let said = yard.read(&mut [0u8; 1]);
+            assert!(
+                matches!(&said, Ok(0))
+                    || matches!(&said, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "{said:?}"
+            );
+        }
+
+        // The control: with a free place the next connection is served, and no line says busy.
+        let mut first = held.remove(0);
+        first.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+        assert!(answer(first).contains("the text"));
+        let mut next = hand();
+        next.write_all(b"GET /b HTTP/1.1\r\n\r\n").unwrap();
+        assert!(answer(next).contains("the text"));
+        lines
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(
+            lines.read(&mut [0u8; 1]).is_err(),
+            "a line for a served one"
+        );
+
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let mut log = crate::log::open_run_log(&paths, &spec.run_id).unwrap();
+        for event in events {
+            crate::log::record_event(&mut log, event).unwrap();
+        }
+        let written: Vec<LogEvent> = std::fs::read_to_string(&log.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            matches!(&written[..], [LogEvent::Connection { rule, count, .. }]
+                if rule == ROUTE_BUSY && *count == BEYOND as u64),
+            "{written:?}"
+        );
+
+        drop(held);
+        filter_end.shutdown(std::net::Shutdown::Both).unwrap();
+        serving.join().unwrap();
     }
 }

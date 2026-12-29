@@ -1,47 +1,46 @@
 # Changelog
 
-## 0.2.0 (not released)
+## 0.5.0
 
-- Lists yards (`ls`, `ls --json`), streams live logs (`log --follow`, `--json`),
-  revokes servers and cuts open connections in running yards (`deny`), allows
-  servers live in `--live` yards (`run --live`), and writes JSON diffs (`diff --json`).
-- Keeps service-bound API keys outside every yard (`key add|rm|ls`), using
-  `systemd-creds --user` where available (otherwise `0600` files), with per-run
-  placeholders, response scrubbing, and direct access to bound hosts closed.
-- Adds restricted GitHub pushing and pull requests (`push on|off`) via a GitHub App, active
-  default-branch ruleset checks, `git.sandyard.internal`, and `pulls.sandyard.internal`;
-  `push off` stops the next request and any unfinished push in a running yard. A replaced push
-  token is revoked at GitHub, and the log says when GitHub does not revoke one.
-- Runs commands or a shell in a running yard (`exec`, `shell`), supports detach and reattach
-  (`attach`) with filtered 256 KiB replay, escape filtering, and paste draining on exit or detach.
-- Forwards yard loopback ports to host loopback (`publish`, `unpublish`), mounts
-  extra folders read-only (`--read-only`), and passes plain variables (`-e`).
-- Adds `grok` and `omp` presets and automatic key routes for all four presets.
-- Keeps your session and open programs running when a yard runs out of memory.
-- Saves and atomically restores a stopped yard's copy offline without its home or sign-ins
-  (`checkpoint`, `undo`). `delete` refuses while a yard has checkpoints, unless `--force` is given.
-- Refuses the copy of a yard as a project (`run`, `diff`, `land`, `admit`, `push on`). A relative
-  `XDG_*` path counts as unset, so yards are looked for in `~/.local/share/sandyard/yards`.
-- A slow disk no longer delays the stop of a yard. `attach` ends with 1 if output was cut off.
-- Installs Sandyard, pinned `nono` `0.83.0`, and pinned `pixi` `0.87.0` with SHA-256 checks in one
-  command (`install.sh`), without Rust. Mounts `pixi` read-only for tools in `/home/yard/env`.
+Sandyard runs Claude Code, Codex, Grok Build, OMP or a command of your choice in a yard.
+Each yard gets its own Git copy of your branch, including its history.
 
-## 0.1.0 (not released)
+- Preview access with `sandyard run --dry-run claude`. Start with `sandyard run claude`,
+  review commits with `sandyard diff` and bring them onto your branch with `sandyard land`.
+- Git over HTTPS works in a yard, with the servers that you allow.
+- The yard hides your home and other projects. You choose which servers, key routes,
+  files and tool folders the agent can use. A missing required protection stops the start.
+- Yards share a memory limit. Each yard has its own CPU limit. On Linux 6.18 and later,
+  yards also share a CPU limit. On older kernels your programs get priority under load.
+  On a typical 16 GB computer ten yards can start together. The usual per-yard limit
+  is 6 GiB when Linux reports at least 15 GiB, capped by the shared limit. A yard can
+  end when memory runs short.
+- `sandyard check` checks the protections. `sandyard prove` tries them with local examples.
+  `sandyard prove --ten` also runs ten pretend agents together.
+- Yards share your kernel and user account. The agent can read its yard's subscription
+  sign-in and send data to allowed servers. Landed code runs outside the yard.
+  Read [Limits of a yard](docs/limits.md) before trusting a project.
+- Supported on x86_64 Linux with `systemd --user` on Arch, Omarchy, Debian 13 desktop
+  and server, Ubuntu 24.04 and Ubuntu 26.04. Ubuntu needs `sandyard setup` after
+  installation and every update.
 
-- Runs coding agents inside an isolated Linux workspace (a yard) with its own
-  Git copy of your project, on Arch, Omarchy, and Ubuntu 24.04 (`x86_64`).
-- Built-in presets for Claude Code and Codex, plus `--` for other CLI tools.
-- Hides your home folder and other projects, locks Git hooks and agent config,
-  and keeps uncommitted files out until admitted with `sandyard admit`.
-- Allows only listed HTTPS servers (`sandyard allow`), blocks plain HTTP and
-  local or private addresses, and logs connection decisions outside the yard.
-- Enforces per-yard and shared memory, CPU, process, disk-reserve, and time
-  limits, and supports unattended runs (`sandyard run --unattended`, `stop`).
-- Lets you review and fast-forward agent commits (`sandyard diff`, `land`)
-  with security-sensitive changes listed first, and guards unlanded work on
-  `sandyard delete`.
-- Shows what a run was allowed to do and what was blocked (`sandyard log`).
-- Checks every protection of this computer (`sandyard check`), and on Ubuntu
-  installs its small system rule (`sandyard setup`).
-- Adds read-only tool folders, and a script that installs, updates, and removes
-  Sandyard.
+## 0.4.0 (source only, never released)
+
+- `run --dry-run`, `prune` and `allow --until-stop`; `delete`, `prune` and the next start keep
+  landed work that you took back. Debian 13.
+
+## 0.3.0 (source only, never released)
+
+- Project settings in `.sandyard.toml` after `approve`; keys and GitHub Apps only for the projects
+  that you name. `sync`, `run --rm`, `run -p` and a lasting `deny`. Ubuntu 26.04.
+
+## 0.2.0 (source only, never released)
+
+- `ls`, `log --follow`, `deny`, `run --live`, `exec`, `shell`, `attach`, `publish`, `checkpoint`
+  and `undo`. API keys outside every yard (`key add`), pushing through a GitHub App (`push on`),
+  presets for Grok Build and OMP, and `install.sh` with pinned `nono` and `pixi`.
+
+## 0.1.0 (source only, never released)
+
+- Yards with their own Git copy, presets for Claude Code and Codex, the list of servers, limits,
+  `diff`, `land`, `check` and, on Ubuntu, `setup`.

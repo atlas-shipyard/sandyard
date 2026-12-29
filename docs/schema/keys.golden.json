@@ -1,0 +1,1 @@
+{"schema_version":1,"data":{"keys":[{"header":"x-api-key","host":"api.example.com","methods":["POST"],"name":"model","paths":["/v1/messages"],"port":443,"projects":null,"state":"ready","unassigned":true}],"unretired_legacy":[]},"error":null}

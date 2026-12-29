@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use ring::digest;
 use sandyard::push::github::{
-    GitHubEndpoint, MintedToken, TokenMintRequest, mint_installation_token,
-    mint_pull_request_token_for_yard, mint_push_token_for_yard, push_target_for_yard,
+    GitHubEndpoint, MintedToken, TokenMintRequest, load_app_key, mint_installation_token,
+    mint_token_for_yard, push_target_for_project,
 };
-use sandyard::secrets::{SecretScope, make_process_non_dumpable, read_scoped};
+use sandyard::secrets::make_process_non_dumpable;
 use sandyard::types::{SandyardPaths, YardId};
 use sandyard::yards::identify_project;
 use serde_json::{Value, json};
@@ -1128,7 +1128,7 @@ fn run() -> Result<Vec<String>, String> {
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = identify_project(Path::new(&here)).map_err(|e| e.message)?;
     let yard = YardId::new("live-test").map_err(|e| e.message)?;
-    let target = push_target_for_yard(&paths, &project.project_id, &yard)
+    let target = push_target_for_project(&paths, &project, &yard)
         .map_err(|e| e.message)?
         .ok_or("pushing is not on for the project in this folder")?;
     if target.repository != repo {
@@ -1140,8 +1140,8 @@ fn run() -> Result<Vec<String>, String> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bypass"] => {
             // As the rule check asks: a token with `administration: read` only.
-            let key = read_scoped(&paths, SecretScope::GitHubApp, "private-key")
-                .map_err(|e| e.message)?;
+            let creds = Path::new("/usr/bin/systemd-creds");
+            let key = load_app_key(&paths, target.app_id, creds).map_err(|e| e.message)?;
             let endpoint = GitHubEndpoint::github_com().map_err(|e| e.message)?;
             let request =
                 TokenMintRequest::for_rule_check(target.installation_id, target.repository_id);
@@ -1186,7 +1186,7 @@ fn run() -> Result<Vec<String>, String> {
         ["delete", ref branches @ ..] => {
             let token = Token {
                 name: "push",
-                minted: mint_push_token_for_yard(&paths, &project.project_id, &yard)
+                minted: mint_token_for_yard(&paths, &project, &yard, false)
                     .map_err(|e| e.message)?,
             };
             for branch in branches {
@@ -1207,7 +1207,7 @@ fn run() -> Result<Vec<String>, String> {
         ["close", ref numbers @ ..] => {
             let token = Token {
                 name: "pull request",
-                minted: mint_pull_request_token_for_yard(&paths, &project.project_id, &yard)
+                minted: mint_token_for_yard(&paths, &project, &yard, true)
                     .map_err(|e| e.message)?,
             };
             for number in numbers {
@@ -1225,12 +1225,12 @@ fn run() -> Result<Vec<String>, String> {
         ["direct", pr_head] => {
             let push = Token {
                 name: "push",
-                minted: mint_push_token_for_yard(&paths, &project.project_id, &yard)
+                minted: mint_token_for_yard(&paths, &project, &yard, false)
                     .map_err(|e| e.message)?,
             };
             let pull = Token {
                 name: "pull request",
-                minted: mint_pull_request_token_for_yard(&paths, &project.project_id, &yard)
+                minted: mint_token_for_yard(&paths, &project, &yard, true)
                     .map_err(|e| e.message)?,
             };
             for token in [&push, &pull] {

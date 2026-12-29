@@ -14,7 +14,7 @@ use std::process::Command;
 
 use crate::folders::{Position, anchor, euid, open_checked_dir, owned, pinned, refuse, trusted};
 use crate::types::{CheckedDir, ProjectIdentity, Refusal, SandyardPaths, SandyardResult};
-use crate::wall::{check_tool_place, own_folders};
+use crate::wall::{own_folders, tool_place};
 
 /// The hidden folders of a home that are allowed, with everything below them. The folders above
 /// the last three also hold settings and sign-ins.
@@ -49,9 +49,56 @@ fn unknown(place: &Path, e: io::Error) -> Refusal {
 /// A place by its own name, and the folders that really hold it.
 type Place = (PathBuf, Vec<Id>);
 
+/// Which rule refuses a folder. The words after its name come with it, and the next step depends on
+/// who asks: the owner has named a tool folder, and nobody has named a release of Codex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Fault {
+    Mount,
+    /// It is missing, or belongs to others, or others can write to it.
+    Unfit,
+    Link,
+    Mixed,
+    Secret,
+    /// A yard has no such place.
+    Place,
+    YardsOwn,
+    SandyardsOwn,
+}
+
+pub(crate) type Refused = (Fault, String);
+
+/// The refusal of a folder of `tool_dirs`.
+pub(crate) fn no_tool_folder(dir: &Path, (fault, reason): Refused) -> Refusal {
+    let step = match fault {
+        Fault::Mount => "Unmount it, or choose a folder without a mount.",
+        Fault::Unfit => {
+            "Name a folder that exists and belongs to you. Nobody else may write to it or to a \
+             folder above it: chmod go-w takes that right away."
+        }
+        Fault::Link => "Name the real folder, if it holds only tools.",
+        Fault::Mixed => "Name only the folder that holds the tool.",
+        Fault::Secret => {
+            "Keys and sign-ins can lie there. Use a usual place such as ~/.local/bin, or a \
+             folder of your home that does not begin with a dot, such as ~/tools."
+        }
+        Fault::Place => {
+            "Use a folder below /home, /root, /var or /work. A yard has no other place for it."
+        }
+        Fault::YardsOwn => {
+            "A yard has its own home at /home/yard and its copy at /work/shop. Install the \
+             program in /usr/local/bin instead."
+        }
+        Fault::SandyardsOwn => "Choose a folder that neither contains them nor lies in them.",
+    };
+    refuse(format!("The tool folder {dir:?} {reason}")).with_hint(step)
+}
+
 /// What each tool folder is compared with, see [`Owner::add`], and Sandyard's own folders.
 #[derive(Debug)]
 pub struct Owner {
+    /// The real place of `HOME`, where the owner's programs are installed. The home that the system
+    /// knows can be another one, and only its secrets count.
+    pub(crate) home: PathBuf,
     mixed: Vec<Place>,
     secrets: Vec<Place>,
     pub(crate) paths: SandyardPaths,
@@ -71,6 +118,7 @@ impl Owner {
         paths: &SandyardPaths,
     ) -> SandyardResult<Self> {
         let mut owner = Self {
+            home: PathBuf::new(),
             mixed: Vec::new(),
             secrets: Vec::new(),
             paths: paths.clone(),
@@ -78,13 +126,16 @@ impl Owner {
         let place = |name: &str| {
             let dir = PathBuf::from(var(name).unwrap_or_default());
             // Every program takes an empty variable as none, but there is always a home.
-            let is_none = name != "HOME" && dir.as_os_str().is_empty();
-            if !dir.is_absolute() && !is_none {
+            // A relative XDG path counts as not set, as the XDG rules say.
+            if name != "HOME" && (dir.as_os_str().is_empty() || !dir.is_absolute()) {
+                return Ok(None);
+            }
+            if !dir.is_absolute() {
                 let reason = format!("{name} is {dir:?}, which is no full path");
                 let hint = format!("Set {name} to the full path of the folder.");
                 return Err(refuse(reason).with_hint(hint));
             }
-            Ok((!is_none).then_some(dir))
+            Ok(Some(dir))
         };
         let mut usual = Vec::new();
         let mut add_usual = |dir: &Path, names: &str| {
@@ -107,6 +158,8 @@ impl Owner {
             add_usual(&home.join(".local/share"), DATA);
             homes.push(home);
         }
+        // `HOME` stands last.
+        owner.home = homes.last().cloned().unwrap_or_default();
         for home in homes {
             owner.add(home, &usual, true)?;
         }
@@ -156,45 +209,40 @@ impl Owner {
 
     /// Opens a tool folder, if the rule allows it.
     pub(crate) fn open(&self, dir: &Path) -> SandyardResult<CheckedDir> {
-        let stop = |reason: String, step: &str| {
-            Err(refuse(format!("The tool folder {dir:?} {reason}")).with_hint(step))
-        };
-        let unfit = |reason: String| {
-            const STEP: &str = "Name a folder that exists and belongs to you. Nobody else may \
-                 write to it or to a folder above it: chmod go-w takes that right away.";
-            refuse(format!("The tool folder {dir:?} cannot be used: {reason}")).with_hint(STEP)
-        };
+        self.open_in(dir, None)
+            .map_err(|refused| no_tool_folder(dir, refused))
+    }
+
+    /// [`Owner::open`] for a folder that may lie in the secret place with the name `around`, and
+    /// may still not be or hold it. All other rules stay. The caller says which folder there holds
+    /// only a program: this is for [`crate::presets::codex::open_release`] alone.
+    pub(crate) fn open_in(&self, dir: &Path, around: Option<&Path>) -> Result<CheckedDir, Refused> {
+        let unfit = |reason: String| (Fault::Unfit, format!("cannot be used: {reason}"));
         // All of them come along, also one that holds a vault of the owner.
         if let Some(place) = mount_in(dir).map_err(|e| unfit(e.to_string()))? {
-            return stop(
-                format!("is a mount, or has one inside: {place}"),
-                "Unmount it, or choose a folder without a mount.",
-            );
+            let reason = format!("is a mount, or has one inside: {place}");
+            return Err((Fault::Mount, reason));
         }
         let real = trusted(dir).map_err(|e| unfit(e.message))?;
         if real != dir {
-            return stop(
-                format!("lies behind a link or `..`, and is really {real:?}"),
-                "Name the real folder, if it holds only tools.",
-            );
+            let reason = format!("lies behind a link or `..`, and is really {real:?}");
+            return Err((Fault::Link, reason));
         }
         let own = ids(dir).map_err(|e| unfit(e.to_string()))?;
         let mut mixed = self.mixed.iter();
         if let Some((place, _)) = mixed.find(|(_, real)| real.contains(&own[0])) {
-            return stop(
-                format!("is or holds {place:?}, where more than tools can lie"),
-                "Name only the folder that holds the tool.",
-            );
+            let reason = format!("is or holds {place:?}, where more than tools can lie");
+            return Err((Fault::Mixed, reason));
         }
-        let touches = |(_, secret): &&Place| own.contains(&secret[0]) || secret.contains(&own[0]);
+        let touches = |(place, secret): &&Place| {
+            let lies_in = own.contains(&secret[0]) && around != Some(place.as_path());
+            lies_in || secret.contains(&own[0])
+        };
         if let Some((place, _)) = self.secrets.iter().find(touches) {
-            return stop(
-                format!("is, holds or lies in the real place of {place:?}"),
-                "Keys and sign-ins can lie there. Use a usual place such as ~/.local/bin, or a \
-                 folder of your home that does not begin with a dot, such as ~/tools.",
-            );
+            let reason = format!("is, holds or lies in the real place of {place:?}");
+            return Err((Fault::Secret, reason));
         }
-        check_tool_place(dir, &self.paths)?;
+        tool_place(dir, &self.paths)?;
         let above = dir.parent().unwrap_or(dir);
         open_checked_dir(above, dir.file_name().unwrap_or_default().as_ref())
             .map_err(|e| unfit(e.message))
@@ -414,4 +462,35 @@ fn mount_in(dir: &Path) -> io::Result<Option<String>> {
 /// open folders with their paths again and shows them for reading only.
 pub fn validate_tool_dirs(dirs: &[PathBuf], owner: &Owner) -> SandyardResult<Vec<CheckedDir>> {
     dirs.iter().map(|dir| owner.open(dir)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`crate::presets::codex::open_release`] asks for a folder in `~/.codex`. Neither `~/.codex`
+    /// nor a folder that holds it is one.
+    #[test]
+    fn the_exception_is_only_for_what_lies_in_the_secret_place() {
+        // Nobody else can write above it, as they can in `/tmp`.
+        let base = tempfile::tempdir_in("target").unwrap();
+        let home = fs::canonicalize(base.path()).unwrap();
+        let (outer, around) = (home.join("settings"), home.join(".codex"));
+        let real = outer.join("codex");
+        for dir in [&real.join("release"), &home.join(".other/release")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &around).unwrap();
+        let var = |name: &str| (name == "HOME").then(|| home.clone().into());
+        let paths = SandyardPaths::with_base(Path::new("/var/none"));
+        let owner = Owner::new(&home, var, &paths).unwrap();
+        let fault = |dir: &Path, around| owner.open_in(dir, around).map(drop).map_err(|e| e.0);
+
+        let release = real.join("release");
+        assert_eq!(fault(&release, Some(&around)), Ok(()));
+        assert_eq!(fault(&release, None), Err(Fault::Secret));
+        for dir in [&real, &outer, &home.join(".other/release")] {
+            assert_eq!(fault(dir, Some(&around)), Err(Fault::Secret), "{dir:?}");
+        }
+    }
 }

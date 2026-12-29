@@ -16,6 +16,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -31,7 +32,7 @@ use crate::types::{Refusal, RefusalKind, SandyardPaths, SandyardResult, escape_c
 use crate::yards::{names, optional, regular, wait_lock};
 
 /// Production path to `systemd-creds`. Never resolved through an untrusted `PATH`.
-const SYSTEMD_CREDS_BIN: &str = "/usr/bin/systemd-creds";
+pub(crate) const SYSTEMD_CREDS_BIN: &str = "/usr/bin/systemd-creds";
 
 /// Maximum plaintext secret size accepted by the store (64 KiB).
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -56,6 +57,13 @@ const BACKEND_PIN_SYSTEMD_CREDS_USER: &[u8] = b"systemd-creds-user\n";
 const HEADER_SYSTEMD_CREDS: &[u8] = b"sandyard-secret-v1:systemd-creds\n";
 const HEADER_RAW: &[u8] = b"sandyard-secret-v1:raw\n";
 
+/// `CRED_AES256_GCM_BY_NULL` (`058469da-f6f5-4324-8005-49da0f8ea2fb`): systemd's zero-key
+/// credential header UUID. Refused on both encrypt and decrypt even on systemd 256-258 where
+/// `systemd-creds` does not accept `--refuse-null`.
+const SYSTEMD_CRED_NULL_KEY_UUID: [u8; 16] = [
+    0x05, 0x84, 0x69, 0xda, 0xf6, 0xf5, 0x43, 0x24, 0x80, 0x05, 0x49, 0xda, 0x0f, 0x8e, 0xa2, 0xfb,
+];
+
 /// How a stored secret was written on host disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageMode {
@@ -67,7 +75,7 @@ pub enum StorageMode {
 }
 
 /// Distinct namespaces inside `~/.local/share/sandyard/secrets/` so user-chosen key names
-/// (`sandyard key add NAME`) can never collide with Sandyard's GitHub App private key.
+/// (`sandyard key add`) can never collide with Sandyard's GitHub App private key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretScope {
     /// Private key of the owner's GitHub App (`sandyard push on`).
@@ -114,17 +122,21 @@ impl fmt::Debug for SecretBytes {
 
 impl PartialEq for SecretBytes {
     fn eq(&self, other: &Self) -> bool {
-        // Constant-time length + byte comparison so callers comparing placeholders or secrets
-        // do not leak prefix matches through timing.
-        if self.0.len() != other.0.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&a, &b) in self.0.iter().zip(&other.0) {
-            diff |= a ^ b;
-        }
-        std::hint::black_box(diff) == 0
+        ct_bytes_eq(&self.0, &other.0)
     }
+}
+
+fn ct_bytes_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+    // Constant-time length + byte comparison so callers comparing placeholders or secrets do not
+    // leak prefix matches through timing.
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in lhs.iter().zip(rhs) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 impl Eq for SecretBytes {}
@@ -197,68 +209,99 @@ fn scoped_name(scope: SecretScope, name: &str) -> SandyardResult<String> {
     Ok(full)
 }
 
-/// Returns the expected path of the `secrets` directory (`~/.local/share/sandyard/secrets`)
-/// derived from [`SandyardPaths`].
-pub fn secrets_dir_path(paths: &SandyardPaths) -> SandyardResult<PathBuf> {
+/// Returns the expected path of `<data_dir>/<root>` derived from [`SandyardPaths`].
+pub(crate) fn data_subdir_path(paths: &SandyardPaths, root: &str) -> SandyardResult<PathBuf> {
     let base = paths
         .yards_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| refuse("invalid Sandyard data directory"))?;
-    Ok(base.join("secrets"))
+    Ok(base.join(root))
 }
 
-/// Resolves symlinks only in the XDG prefix above `sandyard/secrets`, verifying that every
-/// ancestor from `/` down to that prefix is owned by root or the current user and cannot be
-/// written by other users. Below that prefix, symlinks are refused. A broken symlink in the XDG
-/// prefix is refused rather than treated as missing.
-fn resolved_secrets_dir_path(paths: &SandyardPaths) -> SandyardResult<(PathBuf, bool)> {
-    let raw = secrets_dir_path(paths)?;
+/// Returns the expected path of the `secrets` directory (`~/.local/share/sandyard/secrets`)
+/// derived from [`SandyardPaths`].
+pub fn secrets_dir_path(paths: &SandyardPaths) -> SandyardResult<PathBuf> {
+    data_subdir_path(paths, "secrets")
+}
+
+pub(crate) fn sync_dir_fd(dir: &File, dir_path: &Path) -> SandyardResult<()> {
+    File::open(pinned(dir))
+        .and_then(|opened| opened.sync_all())
+        .map_err(error)
+        .map_err(at(dir_path))
+}
+
+/// Resolves symlinks only in the XDG prefix above `sandyard/<root>`, verifying that every ancestor
+/// from `/` down to that prefix is owned by root or the current user and not writable by others.
+fn resolved_data_dir_path(paths: &SandyardPaths, root: &str) -> SandyardResult<(PathBuf, bool)> {
+    let raw = data_subdir_path(paths, root)?;
     let xdg_prefix = raw
         .ancestors()
         .nth(2)
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| refuse("invalid secrets directory path"))?;
+        .ok_or_else(|| refuse("invalid data directory path"))?;
     let mut existing = xdg_prefix;
     while let Err(e) = existing.symlink_metadata() {
         let above = existing.parent().filter(|p| !p.as_os_str().is_empty());
         let above = above.filter(|_| e.kind() == ErrorKind::NotFound);
         existing = above.ok_or_else(|| at(&raw)(error(e)))?;
     }
-    let prefix_exists = existing == xdg_prefix;
     let tail = raw.strip_prefix(existing).map_err(refuse)?;
     Ok((
         trusted(existing).map_err(at(&raw))?.join(tail),
-        prefix_exists,
+        existing == xdg_prefix,
     ))
 }
 
-/// Creates (if needed) and pins the `0700` `secrets` directory, verifying every ancestor along
-/// the path via [`ensure_private_dir`].
-fn ensure_secrets_dir(paths: &SandyardPaths) -> SandyardResult<(PathBuf, File)> {
-    let (dir_path, _) = resolved_secrets_dir_path(paths)?;
-    let checked = ensure_private_dir(&dir_path)?;
-    let fd: File = checked.into_fd().into();
+pub(crate) fn ensure_data_subdir(
+    paths: &SandyardPaths,
+    root: &str,
+    sub: Option<&str>,
+) -> SandyardResult<(PathBuf, File)> {
+    let root_existed = open_existing_data_subdir(paths, root, None)?.1.is_some();
+    let target_existed = sub.map_or(Ok(root_existed), |s| {
+        Ok(open_existing_data_subdir(paths, root, Some(s))?.1.is_some())
+    })?;
+    let (root_path, _) = resolved_data_dir_path(paths, root)?;
+    let dir_path = sub.map_or_else(|| root_path.clone(), |s| root_path.join(s));
+    let fd: File = ensure_private_dir(&dir_path)?.into_fd().into();
     private(&fd).map_err(at(&dir_path))?;
+    if !target_existed && let Some(parent) = dir_path.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        sync_dir_fd(&anchor(parent)?, parent)?;
+    }
+    if sub.is_some()
+        && !root_existed
+        && let Some(dp) = root_path.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        sync_dir_fd(&anchor(dp)?, dp)?;
+    }
     Ok((dir_path, fd))
 }
 
-/// Opens an existing `secrets` directory without creating anything, verifying `RESOLVE_NO_SYMLINKS`
-/// below the XDG prefix, ownership, and exact `0700` permissions.
-fn open_existing_secrets_dir(paths: &SandyardPaths) -> SandyardResult<(PathBuf, Option<File>)> {
-    let (dir_path, prefix_exists) = resolved_secrets_dir_path(paths)?;
+pub(crate) fn open_existing_data_subdir(
+    paths: &SandyardPaths,
+    root: &str,
+    sub: Option<&str>,
+) -> SandyardResult<(PathBuf, Option<File>)> {
+    let (mut dir_path, prefix_exists) = resolved_data_dir_path(paths, root)?;
+    let depth = if let Some(s) = sub {
+        dir_path.push(s);
+        3
+    } else {
+        2
+    };
     if !prefix_exists {
         return Ok((dir_path, None));
     }
     let prefix = dir_path
         .ancestors()
-        .nth(2)
-        .ok_or_else(|| refuse("invalid secrets directory path"))?;
-    let base = anchor(prefix)?;
-    let rel = dir_path.strip_prefix(prefix).map_err(refuse)?;
-    let mut cur = base;
+        .nth(depth)
+        .ok_or_else(|| refuse("invalid data directory path"))?;
+    let mut cur = anchor(prefix)?;
     let mut cur_path = prefix.to_path_buf();
-    for part in rel.components() {
+    for part in dir_path.strip_prefix(prefix).map_err(refuse)?.components() {
         let name = Path::new(part.as_os_str());
         cur_path.push(name);
         match child(&cur, name) {
@@ -282,6 +325,14 @@ fn open_existing_secrets_dir(paths: &SandyardPaths) -> SandyardResult<(PathBuf, 
     }
     private(&cur).map_err(at(&dir_path))?;
     Ok((dir_path, Some(cur)))
+}
+
+fn ensure_secrets_dir(paths: &SandyardPaths) -> SandyardResult<(PathBuf, File)> {
+    ensure_data_subdir(paths, "secrets", None)
+}
+
+fn open_existing_secrets_dir(paths: &SandyardPaths) -> SandyardResult<(PathBuf, Option<File>)> {
+    open_existing_data_subdir(paths, "secrets", None)
 }
 
 /// Stores `secret` under `name` inside the secret store, encrypting with `systemd-creds --user`
@@ -372,6 +423,9 @@ pub fn remove_secret(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> 
 
     let file_path = dir_path.join(name);
     let Some(entry) = optional(&dir, name).map_err(at(&file_path))? else {
+        // Nothing is taken away, but an unlink of an earlier run whose sync failed is made
+        // lasting here.
+        lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
         return Ok(false);
     };
     let m = entry.metadata().map_err(error).map_err(at(&file_path))?;
@@ -382,7 +436,7 @@ pub fn remove_secret(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> 
     fs::remove_file(pinned(&dir).join(name))
         .map_err(error)
         .map_err(at(&file_path))?;
-    let _ = lock_file.sync_all();
+    lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
     Ok(true)
 }
 
@@ -414,6 +468,42 @@ pub fn list_secrets(paths: &SandyardPaths) -> SandyardResult<Vec<String>> {
             .map_err(at(&file_path))?;
         regular(&entry).map_err(at(&file_path))?;
         out.push(entry_name);
+    }
+    Ok(out)
+}
+
+/// The names in `scope` that are plain files in a store pinned to `systemd-creds --user`, as an
+/// upgrade of the system leaves the keys that were stored before it. They are refused when read,
+/// until they are stored again. Only the header of each file is read, no byte of a secret.
+pub(crate) fn list_scoped_plain_in_pinned_store(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+) -> SandyardResult<Vec<String>> {
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(Vec::new());
+    };
+    if !check_store_pinned_systemd_creds(&dir, &dir_path)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry_name in names(&dir).map_err(at(&dir_path))? {
+        let Some(name) = entry_name.strip_prefix(scope.prefix()) else {
+            continue;
+        };
+        let file_path = dir_path.join(&entry_name);
+        let entry = child(&dir, Path::new(&entry_name))
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        regular(&entry).map_err(at(&file_path))?;
+        let mut file = File::open(pinned(&entry))
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        let head = secret_file_head(&mut file)
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        if head == SecretFileHead::Plain {
+            out.push(name.to_owned());
+        }
     }
     Ok(out)
 }
@@ -505,70 +595,281 @@ pub fn read_scoped_with_creds_bin(
     read_secret_with_creds_bin(paths, &full, creds_bin)
 }
 
+/// Reads the secret `name` in `scope` for the command that stores it again: also a plain file in a
+/// store pinned to `systemd-creds --user`, which [`read_scoped`] refuses. What is read here is only
+/// put back or compared; what a yard uses is read with [`read_scoped`].
+pub(crate) fn read_scoped_to_replace(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+    creds_bin: &Path,
+) -> SandyardResult<SecretBytes> {
+    let full = scoped_name(scope, name)?;
+    let captured =
+        capture_secret_entry(paths, &full)?.ok_or_else(|| missing_secret_refusal(&full))?;
+    let (_, secret) = captured.decode(creds_bin, true)?;
+    Ok(secret)
+}
+
+/// Raw on-disk secret envelope captured quickly under a store lock so `systemd-creds` decryption
+/// runs outside the lock and the file identity + contents can be re-verified afterward.
+pub(crate) struct CapturedSecret {
+    full_name: String,
+    pub(crate) file_path: PathBuf,
+    store_pinned: bool,
+    dev: u64,
+    ino: u64,
+    raw: ZeroVec,
+    /// The owner's runtime folder for `systemd-creds`, for a process without an environment.
+    runtime: Option<PathBuf>,
+}
+
+impl CapturedSecret {
+    pub(crate) fn is_unencrypted_in_pinned_store(&self) -> bool {
+        self.store_pinned && self.raw.0.starts_with(HEADER_RAW)
+    }
+
+    /// Whether `other` is this same file with the same bytes, read again: nothing was replaced or
+    /// changed in between. Nothing is decrypted.
+    pub(crate) fn is_same_file(&self, other: &CapturedSecret) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.store_pinned == other.store_pinned
+            && ct_bytes_eq(&self.raw.0, &other.raw.0)
+    }
+
+    /// Decodes (and decrypts via `creds_bin` when needed) outside any store lock.
+    /// When `allow_raw_in_pinned` is `false`, an unencrypted `raw` file inside a store pinned to
+    /// `systemd-creds --user` is refused.
+    pub(crate) fn decode(
+        &self,
+        creds_bin: &Path,
+        allow_raw_in_pinned: bool,
+    ) -> SandyardResult<(StorageMode, SecretBytes)> {
+        make_process_non_dumpable()?;
+        if let Some(ciphertext) = self.raw.0.strip_prefix(HEADER_SYSTEMD_CREDS) {
+            let decrypted = systemd_creds_decrypt_with_retry(
+                creds_bin,
+                &self.full_name,
+                ciphertext,
+                self.runtime.as_deref(),
+            )
+            .map_err(|err| {
+                if let CredsCallError::Spawn(reason) = &err {
+                    return Refusal::new(
+                        RefusalKind::MissingProtection,
+                        format!(
+                            "Could not start systemd-creds to decrypt {:?} ({reason}).",
+                            self.file_path
+                        ),
+                    )
+                    .with_hint("Restore systemd-creds and retry.");
+                }
+                if matches!(err, CredsCallError::NullKeyRefused) {
+                    return at(&self.file_path)(null_key_refusal(CredsStep::Read(
+                        escape_control_chars(&self.full_name, false).as_str(),
+                    )));
+                }
+                let varlink_present =
+                    systemd_creds_varlink_present(Path::new(SYSTEMD_CREDS_VARLINK_SOCKET));
+                at(&self.file_path)(creds_refusal(
+                    CredsStep::Read(escape_control_chars(&self.full_name, false).as_str()),
+                    err.reason(),
+                    self.store_pinned,
+                    varlink_present,
+                ))
+            })?;
+            if decrypted.is_empty() || decrypted.len() > MAX_SECRET_BYTES {
+                return Err(at(&self.file_path)(refuse(
+                    "decrypted secret has an invalid length",
+                )));
+            }
+            Ok((StorageMode::SystemdCredsUser, decrypted))
+        } else if let Some(plaintext) = self.raw.0.strip_prefix(HEADER_RAW) {
+            if self.store_pinned && !allow_raw_in_pinned {
+                let refusal = refuse(
+                    "unencrypted secret file found inside a store pinned to `systemd-creds --user`",
+                );
+                // A key that was stored before this computer could encrypt. The command that
+                // stores it again is named; the names of keys have no characters to escape.
+                let refusal = match self.full_name.strip_prefix(SecretScope::ApiKey.prefix()) {
+                    Some(key) => refusal.with_hint(format!(
+                        "Store the key encrypted: run `sandyard key add {key} --host HOST --header \
+                         HEADER --path PREFIX` again, with the same key or a new one."
+                    )),
+                    None => refusal,
+                };
+                return Err(at(&self.file_path)(refusal));
+            }
+            if plaintext.is_empty() || plaintext.len() > MAX_SECRET_BYTES {
+                return Err(at(&self.file_path)(refuse(
+                    "secret file has an invalid length",
+                )));
+            }
+            Ok((
+                StorageMode::PrivateFile,
+                SecretBytes::new(plaintext.to_vec()),
+            ))
+        } else {
+            Err(at(&self.file_path)(refuse(
+                "secret file does not have a valid Sandyard secret header",
+            )))
+        }
+    }
+}
+
+pub(crate) fn capture_scoped_secret(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+) -> SandyardResult<Option<CapturedSecret>> {
+    let full = scoped_name(scope, name)?;
+    capture_secret_entry(paths, &full)
+}
+
+fn capture_secret_entry(
+    paths: &SandyardPaths,
+    name: &str,
+) -> SandyardResult<Option<CapturedSecret>> {
+    make_process_non_dumpable()?;
+    validate_secret_name(name)?;
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(None);
+    };
+    let store_pinned = check_store_pinned_systemd_creds(&dir, &dir_path)?;
+    let file_path = dir_path.join(name);
+    let found = match child(&dir, Path::new(name)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(at(&file_path)(error(e))),
+    };
+    let meta = regular(&found).map_err(at(&file_path))?;
+    let open = File::open(pinned(&found))
+        .map_err(error)
+        .map_err(at(&file_path))?;
+    let mut raw = read_whole(open, MAX_ENVELOPE_BYTES)
+        .map_err(error)
+        .map_err(at(&file_path))?;
+    if raw.len() as u64 > MAX_ENVELOPE_BYTES {
+        zero_slice(&mut raw);
+        return Err(at(&file_path)(refuse("secret file exceeds size limit")));
+    }
+    Ok(Some(CapturedSecret {
+        full_name: name.to_owned(),
+        file_path,
+        store_pinned,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        raw: ZeroVec(raw),
+        runtime: paths.runtime_dir.parent().map(Path::to_path_buf),
+    }))
+}
+
+/// Encrypted (or raw private-file) secret envelope prepared outside store locks so publishing only
+/// performs fast local staging, `fsync`, and atomic `rename` under lock.
+pub(crate) struct PreparedSecret {
+    full_name: String,
+    mode: StorageMode,
+    envelope: ZeroVec,
+}
+
+impl PreparedSecret {
+    pub(crate) fn mode(&self) -> StorageMode {
+        self.mode
+    }
+}
+
+pub(crate) fn prepare_scoped_secret(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+    secret: &[u8],
+    creds_bin: &Path,
+) -> SandyardResult<PreparedSecret> {
+    make_process_non_dumpable()?;
+    let full_name = scoped_name(scope, name)?;
+    if secret.is_empty() {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            "A secret cannot be empty.",
+        ));
+    }
+    if secret.len() > MAX_SECRET_BYTES {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("Secret exceeds the {MAX_SECRET_BYTES}-byte limit."),
+        ));
+    }
+    let store_pinned = match open_existing_secrets_dir(paths)? {
+        (dir_path, Some(dir)) => check_store_pinned_systemd_creds(&dir, &dir_path)?,
+        (_, None) => false,
+    };
+    let (mode, envelope) = build_envelope_with(
+        creds_bin,
+        creds_bin == Path::new(SYSTEMD_CREDS_BIN),
+        Path::new(SYSTEMD_CREDS_VARLINK_SOCKET),
+        &full_name,
+        secret,
+        store_pinned,
+    )?;
+    Ok(PreparedSecret {
+        full_name,
+        mode,
+        envelope: ZeroVec(envelope),
+    })
+}
+
+pub(crate) fn commit_prepared_scoped_secret(
+    paths: &SandyardPaths,
+    prepared: &PreparedSecret,
+    replace_existing: bool,
+) -> SandyardResult<StorageMode> {
+    make_process_non_dumpable()?;
+    let (dir_path, dir) = ensure_secrets_dir(paths)?;
+    private(&dir).map_err(at(&dir_path))?;
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_lock(&lock_file, "the folder of secrets")?;
+
+    let store_pinned = check_store_pinned_systemd_creds(&dir, &dir_path)?;
+    if store_pinned && prepared.mode == StorageMode::PrivateFile {
+        return Err(Refusal::new(
+            RefusalKind::MissingProtection,
+            "Refusing to write an unencrypted private secret file into a store pinned to `systemd-creds --user`.",
+        ));
+    }
+    write_atomic_locked(
+        &dir,
+        &dir_path,
+        &prepared.full_name,
+        &prepared.envelope.0,
+        replace_existing,
+        || Ok(()),
+    )?;
+    if prepared.mode == StorageMode::SystemdCredsUser && !store_pinned {
+        write_atomic_locked(
+            &dir,
+            &dir_path,
+            BACKEND_MARKER_FILE,
+            BACKEND_PIN_SYSTEMD_CREDS_USER,
+            true,
+            || Ok(()),
+        )?;
+    }
+    lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
+    Ok(prepared.mode)
+}
+
 fn read_secret_inner(
     paths: &SandyardPaths,
     name: &str,
     creds_bin: &Path,
 ) -> SandyardResult<SecretBytes> {
-    make_process_non_dumpable()?;
-    validate_secret_name(name)?;
-    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
-        return Err(missing_secret_refusal(name));
-    };
-    let file_path = dir_path.join(name);
-    let found = match child(&dir, Path::new(name)) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(missing_secret_refusal(name)),
-        Err(e) => return Err(at(&file_path)(error(e))),
-    };
-    regular(&found).map_err(at(&file_path))?;
-
-    let mut raw = Vec::new();
-    let open = File::open(pinned(&found))
-        .map_err(error)
-        .map_err(at(&file_path))?;
-    if let Err(e) = open.take(MAX_ENVELOPE_BYTES + 1).read_to_end(&mut raw) {
-        zero_slice(&mut raw);
-        return Err(at(&file_path)(error(e)));
-    }
-    if raw.len() as u64 > MAX_ENVELOPE_BYTES {
-        zero_slice(&mut raw);
-        return Err(at(&file_path)(refuse("secret file exceeds size limit")));
-    }
-
-    let result = if let Some(ciphertext) = raw.strip_prefix(HEADER_SYSTEMD_CREDS) {
-        let decrypted = systemd_creds_decrypt_with_retry(
-            creds_bin,
-            name,
-            ciphertext,
-            paths.runtime_dir.parent(),
-        )
-        .map_err(|err| {
-            at(&file_path)(refuse(format!(
-                "encrypted secret `{}` could not be decrypted ({})",
-                escape_control_chars(name, false),
-                err.reason(),
-            )))
-        })?;
-        if decrypted.is_empty() || decrypted.len() > MAX_SECRET_BYTES {
-            return Err(at(&file_path)(refuse(
-                "decrypted secret has an invalid length",
-            )));
-        }
-        Ok(decrypted)
-    } else if let Some(plaintext) = raw.strip_prefix(HEADER_RAW) {
-        if plaintext.is_empty() || plaintext.len() > MAX_SECRET_BYTES {
-            zero_slice(&mut raw);
-            return Err(at(&file_path)(refuse("secret file has an invalid length")));
-        }
-        Ok(SecretBytes::new(plaintext.to_vec()))
-    } else {
-        Err(at(&file_path)(refuse(
-            "secret file does not have a valid Sandyard secret header",
-        )))
-    };
-    zero_slice(&mut raw);
-    result
+    let captured =
+        capture_secret_entry(paths, name)?.ok_or_else(|| missing_secret_refusal(name))?;
+    let (_, decrypted) = captured.decode(creds_bin, false)?;
+    Ok(decrypted)
 }
 
 fn missing_secret_refusal(name: &str) -> Refusal {
@@ -639,7 +940,7 @@ fn store_secret_inner_with(
         secret,
         store_pinned,
     )?;
-    let write_res = write_atomic_locked(&dir, &dir_path, name, &envelope, after_half);
+    let write_res = write_atomic_locked(&dir, &dir_path, name, &envelope, true, after_half);
     zero_slice(&mut envelope);
     write_res?;
     if mode == StorageMode::SystemdCredsUser && !store_pinned {
@@ -648,10 +949,11 @@ fn store_secret_inner_with(
             &dir_path,
             BACKEND_MARKER_FILE,
             BACKEND_PIN_SYSTEMD_CREDS_USER,
+            true,
             || Ok(()),
         )?;
     }
-    let _ = lock_file.sync_all();
+    lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
     Ok(mode)
 }
 
@@ -684,20 +986,63 @@ fn check_store_pinned_systemd_creds(dir: &File, dir_path: &Path) -> SandyardResu
             .map_err(error)
             .map_err(at(&file_path))?;
         regular(&entry).map_err(at(&file_path))?;
-        let mut head = Vec::new();
-        File::open(pinned(&entry))
-            .map_err(error)
-            .map_err(at(&file_path))?
-            .take(HEADER_SYSTEMD_CREDS.len() as u64)
-            .read_to_end(&mut head)
+        let mut file = File::open(pinned(&entry))
             .map_err(error)
             .map_err(at(&file_path))?;
-        if head.as_slice() == HEADER_SYSTEMD_CREDS {
+        let head = secret_file_head(&mut file)
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        if head == SecretFileHead::Encrypted {
             return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+/// What the header of a secret file says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretFileHead {
+    /// Encrypted with `systemd-creds --user`.
+    Encrypted,
+    /// A plain secret follows.
+    Plain,
+    /// Neither header.
+    Other,
+}
+
+/// Reads the header of a secret file, and no byte of a plain secret. The plain header is shorter
+/// than the encrypted one, so only its length is read first, and the rest only when what was read
+/// is the beginning of the encrypted header. What was read is overwritten: a file without a header
+/// may hold anything. The commands that only list keys call this too, and they can be dumped.
+fn secret_file_head(file: &mut impl Read) -> io::Result<SecretFileHead> {
+    let mut fill = |buffer: &mut [u8]| -> io::Result<usize> {
+        let mut done = 0;
+        while done < buffer.len() {
+            match file.read(&mut buffer[done..]) {
+                Ok(0) => break,
+                Ok(read) => done += read,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    };
+    let mut head = ZeroVec(vec![0u8; HEADER_SYSTEMD_CREDS.len()]);
+    let (first, rest) = head.0.split_at_mut(HEADER_RAW.len());
+    if fill(first)? < first.len() {
+        return Ok(SecretFileHead::Other);
+    }
+    if first == HEADER_RAW {
+        return Ok(SecretFileHead::Plain);
+    }
+    if first != &HEADER_SYSTEMD_CREDS[..HEADER_RAW.len()] {
+        return Ok(SecretFileHead::Other);
+    }
+    if fill(rest)? == rest.len() && rest == &HEADER_SYSTEMD_CREDS[HEADER_RAW.len()..] {
+        return Ok(SecretFileHead::Encrypted);
+    }
+    Ok(SecretFileHead::Other)
 }
 
 fn raw_envelope(secret: &[u8]) -> Vec<u8> {
@@ -725,7 +1070,36 @@ fn systemd_creds_major_version(creds_bin: &Path) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-fn creds_refusal(action: &str, detail: &str, store_pinned: bool, varlink_present: bool) -> Refusal {
+/// What Sandyard asked `systemd-creds --user` to do when it did not work.
+#[derive(Clone, Copy)]
+enum CredsStep<'a> {
+    /// Storing a key: `encrypt the key`, or `verify roundtrip decryption`.
+    Store(&'a str),
+    /// Reading the stored secret `name`. What `systemd-creds` says is free text that does not tell
+    /// a busy chip from a damaged file, so both are named.
+    Read(&'a str),
+}
+
+fn creds_refusal(
+    step: CredsStep<'_>,
+    detail: &str,
+    store_pinned: bool,
+    varlink_present: bool,
+) -> Refusal {
+    let (subject, action, also, ending): (String, &str, &str, &str) = match step {
+        CredsStep::Store(action) => (
+            "`systemd-creds --user`".to_string(),
+            action,
+            "",
+            " No key was stored, and Sandyard does not fall back to the private file in this case.",
+        ),
+        CredsStep::Read(name) => (
+            format!("The encrypted secret `{name}`"),
+            "be decrypted",
+            ", or the stored secret is damaged",
+            " No key was read.",
+        ),
+    };
     let mut hint = "Wait and try again once TPM2 is free, or inspect `systemd-analyze has-tpm2`, `systemctl status systemd-creds.socket`, and `journalctl -u 'systemd-creds@*'`.".to_string();
     if !store_pinned {
         hint.push_str(
@@ -742,10 +1116,38 @@ fn creds_refusal(action: &str, detail: &str, store_pinned: bool, varlink_present
     Refusal::new(
         RefusalKind::MissingProtection,
         format!(
-            "`systemd-creds --user` could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy.{context} No key was stored, and Sandyard does not fall back to the private file in this case."
+            "{subject} could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy{also}.{context}{ending}"
         ),
     )
     .with_hint(hint)
+}
+
+fn null_key_refusal(step: CredsStep<'_>) -> Refusal {
+    match step {
+        CredsStep::Store(action) => Refusal::new(
+            RefusalKind::MissingProtection,
+            format!(
+                "`systemd-creds --user` produced an unencrypted null-key credential while trying \
+                 to {action}. No key was stored, and Sandyard does not fall back to the private \
+                 file in this case."
+            ),
+        )
+        .with_hint(
+            "Configure a host or TPM2 credential key for `systemd-creds --user` (for example \
+             with `systemd-creds setup`) instead of using the null key.",
+        ),
+        CredsStep::Read(name) => Refusal::new(
+            RefusalKind::MissingProtection,
+            format!(
+                "The stored secret `{name}` uses systemd's unencrypted null-key credential format \
+                 and was refused. No key was read."
+            ),
+        )
+        .with_hint(
+            "Remove and re-add this secret once `systemd-creds --user` has a host or TPM2 \
+             credential key.",
+        ),
+    }
 }
 
 fn build_envelope_with(
@@ -801,12 +1203,15 @@ fn build_envelope_with(
         Err(CredsCallError::UnsupportedUserOption) if !store_pinned => {
             return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
         }
-        Err(CredsCallError::Failed(_)) if !require_creds => {
+        Err(CredsCallError::Failed(_) | CredsCallError::Spawn(_)) if !require_creds => {
             return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
+        }
+        Err(CredsCallError::NullKeyRefused) => {
+            return Err(null_key_refusal(CredsStep::Store("encrypt the key")));
         }
         Err(err) => {
             return Err(creds_refusal(
-                "encrypt the key",
+                CredsStep::Store("encrypt the key"),
                 err.reason(),
                 store_pinned,
                 varlink_present,
@@ -817,8 +1222,11 @@ fn build_envelope_with(
     // Verify roundtrip decryption before committing so an unreadable blob can never be saved.
     let roundtrip =
         systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext, None).map_err(|err| {
+            if matches!(err, CredsCallError::NullKeyRefused) {
+                return null_key_refusal(CredsStep::Store("verify roundtrip decryption"));
+            }
             creds_refusal(
-                "verify roundtrip decryption",
+                CredsStep::Store("verify roundtrip decryption"),
                 err.reason(),
                 store_pinned,
                 varlink_present,
@@ -838,8 +1246,11 @@ fn build_envelope_with(
 }
 
 enum CredsCallError {
+    Spawn(String),
     TimedOut,
     UnsupportedUserOption,
+    UnsupportedOption(&'static str),
+    NullKeyRefused,
     Failed(String),
 }
 
@@ -848,9 +1259,60 @@ impl CredsCallError {
         match self {
             Self::TimedOut => "timed out",
             Self::UnsupportedUserOption => "--user option is unsupported",
-            Self::Failed(msg) => msg.as_str(),
+            Self::UnsupportedOption(opt) => opt,
+            Self::NullKeyRefused => "refused unencrypted null-key credential",
+            Self::Spawn(msg) | Self::Failed(msg) => msg.as_str(),
         }
     }
+}
+
+fn decode_base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Returns true if `ciphertext` begins with systemd's `CRED_AES256_GCM_BY_NULL` UUID, either in
+/// raw binary form or standard/URL-safe Base64 form (with optional ASCII whitespace).
+fn is_systemd_null_key_credential(ciphertext: &[u8]) -> bool {
+    if ciphertext.starts_with(&SYSTEMD_CRED_NULL_KEY_UUID) {
+        return true;
+    }
+    // 24 non-whitespace Base64 characters decode to 18 bytes, covering the 16-byte UUID header.
+    let mut chars = [0u8; 24];
+    let mut count = 0usize;
+    for &b in ciphertext {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(val) = decode_base64_value(b) else {
+            return false;
+        };
+        chars[count] = val;
+        count += 1;
+        if count == chars.len() {
+            break;
+        }
+    }
+    if count < chars.len() {
+        return false;
+    }
+    let mut decoded = [0u8; 18];
+    for i in 0..6 {
+        let a = chars[i * 4];
+        let b = chars[i * 4 + 1];
+        let c = chars[i * 4 + 2];
+        let d = chars[i * 4 + 3];
+        decoded[i * 3] = (a << 2) | (b >> 4);
+        decoded[i * 3 + 1] = (b << 4) | (c >> 2);
+        decoded[i * 3 + 2] = (c << 6) | d;
+    }
+    decoded[..16] == SYSTEMD_CRED_NULL_KEY_UUID
 }
 
 fn backoff_for_attempt(attempt: usize) -> Duration {
@@ -877,8 +1339,13 @@ fn systemd_creds_encrypt_with_retry(
             Err(CredsCallError::UnsupportedUserOption) => {
                 return Err(CredsCallError::UnsupportedUserOption);
             }
-            Err(CredsCallError::Failed(msg)) if !retry_on_failure => {
-                return Err(CredsCallError::Failed(msg));
+            Err(CredsCallError::NullKeyRefused) => {
+                return Err(CredsCallError::NullKeyRefused);
+            }
+            Err(err @ (CredsCallError::Failed(_) | CredsCallError::Spawn(_)))
+                if !retry_on_failure =>
+            {
+                return Err(err);
             }
             Err(err) => {
                 last_err = err;
@@ -910,6 +1377,9 @@ fn systemd_creds_decrypt_with_retry(
             Err(CredsCallError::UnsupportedUserOption) => {
                 return Err(CredsCallError::UnsupportedUserOption);
             }
+            Err(CredsCallError::NullKeyRefused) => {
+                return Err(CredsCallError::NullKeyRefused);
+            }
             Err(err) => {
                 last_err = err;
                 if attempt + 1 < MAX_CREDS_ATTEMPTS {
@@ -928,21 +1398,28 @@ fn systemd_creds_encrypt_with_timeout(
     timeout: Duration,
 ) -> Result<Vec<u8>, CredsCallError> {
     let name_arg = format!("--name={name}");
-    let out = run_creds_subprocess(
-        creds_bin,
-        &[
-            "--user",
-            "--no-ask-password",
-            "encrypt",
-            &name_arg,
-            "-",
-            "-",
-        ],
-        plaintext,
-        timeout,
-    )?;
+    let mut use_no_ask_password = true;
+    let out = loop {
+        let mut args = vec!["--user"];
+        if use_no_ask_password {
+            args.push("--no-ask-password");
+        }
+        args.extend(["encrypt", name_arg.as_str(), "-", "-"]);
+        match run_creds_subprocess(creds_bin, &args, plaintext, timeout) {
+            Ok(out) => break out,
+            Err(CredsCallError::UnsupportedOption("--no-ask-password")) if use_no_ask_password => {
+                use_no_ask_password = false;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     if out.is_empty() {
         return Err(CredsCallError::Failed("empty encrypted output".to_owned()));
+    }
+    if is_systemd_null_key_credential(&out) {
+        let mut out = out;
+        zero_slice(&mut out);
+        return Err(CredsCallError::NullKeyRefused);
     }
     Ok(out)
 }
@@ -954,27 +1431,45 @@ fn systemd_creds_decrypt_with_timeout(
     timeout: Duration,
     runtime: Option<&Path>,
 ) -> Result<SecretBytes, CredsCallError> {
+    if is_systemd_null_key_credential(ciphertext) {
+        return Err(CredsCallError::NullKeyRefused);
+    }
     let name_arg = format!("--name={name}");
-    let out = run_creds_in(
-        creds_bin,
-        &[
-            "--user",
-            "--no-ask-password",
-            "--refuse-null",
-            "--newline=no",
-            "decrypt",
-            &name_arg,
-            "-",
-            "-",
-        ],
-        ciphertext,
-        timeout,
-        runtime,
-    )?;
+    let mut use_no_ask_password = true;
+    let mut use_refuse_null = true;
+    let out = loop {
+        let mut args = vec!["--user"];
+        if use_no_ask_password {
+            args.push("--no-ask-password");
+        }
+        if use_refuse_null {
+            args.push("--refuse-null");
+        }
+        args.extend(["--newline=no", "decrypt", name_arg.as_str(), "-", "-"]);
+        match run_creds_in(creds_bin, &args, ciphertext, timeout, runtime) {
+            Ok(out) => break out,
+            Err(CredsCallError::UnsupportedOption("--no-ask-password")) if use_no_ask_password => {
+                use_no_ask_password = false;
+            }
+            Err(CredsCallError::UnsupportedOption("--refuse-null")) if use_refuse_null => {
+                use_refuse_null = false;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     Ok(SecretBytes::new(out))
 }
 
 struct ZeroVec(Vec<u8>);
+
+/// Reads at most one byte more than `most`, so that the caller can tell when it is too long. The
+/// buffer has its full size from the start: one that grows would leave smaller ones with a part of
+/// the secret behind. After an error it is overwritten.
+pub(crate) fn read_whole(source: impl Read, most: u64) -> io::Result<Vec<u8>> {
+    let mut all = ZeroVec(Vec::with_capacity(most as usize + 1));
+    source.take(most + 1).read_to_end(&mut all.0)?;
+    Ok(all.take())
+}
 
 impl ZeroVec {
     fn take(mut self) -> Vec<u8> {
@@ -1029,9 +1524,20 @@ fn run_creds_in(
     {
         cmd.env("XDG_RUNTIME_DIR", runtime);
     }
+    // SAFETY: `pre_exec` runs in the child right before `execve` and calls only async-signal-safe
+    // `setsid` to detach any controlling terminal (`/dev/tty`), so older `systemd-creds` versions
+    // without `--no-ask-password` cannot prompt interactively on a TTY.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .spawn()
-        .map_err(|e| CredsCallError::Failed(format!("spawn failed: {e}")))?;
+        .map_err(|e| CredsCallError::Spawn(format!("spawn failed: {e}")))?;
 
     let mut stdin = child
         .stdin
@@ -1053,10 +1559,7 @@ fn run_creds_in(
     // buffer (64 KiB) can never deadlock. `ZeroVec` guarantees partial plaintext bytes are zeroed
     // even if a timeout detaches this thread before it finishes.
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut buf = ZeroVec(Vec::new());
-        stdout
-            .take(MAX_ENVELOPE_BYTES + 1)
-            .read_to_end(&mut buf.0)?;
+        let buf = ZeroVec(read_whole(stdout, MAX_ENVELOPE_BYTES)?);
         if timed_out_reader.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
@@ -1111,10 +1614,16 @@ fn run_creds_in(
     if !status.success() {
         zero_slice(&mut out);
         let err_lower = String::from_utf8_lossy(&err_head).to_ascii_lowercase();
-        if (err_lower.contains("unrecognized option") || err_lower.contains("unknown option"))
-            && err_lower.contains("--user")
-        {
-            return Err(CredsCallError::UnsupportedUserOption);
+        if err_lower.contains("unrecognized option") || err_lower.contains("unknown option") {
+            if err_lower.contains("--user") {
+                return Err(CredsCallError::UnsupportedUserOption);
+            }
+            if args.contains(&"--no-ask-password") && err_lower.contains("--no-ask-password") {
+                return Err(CredsCallError::UnsupportedOption("--no-ask-password"));
+            }
+            if args.contains(&"--refuse-null") && err_lower.contains("--refuse-null") {
+                return Err(CredsCallError::UnsupportedOption("--refuse-null"));
+            }
         }
         let status_msg = match status.code() {
             Some(code) => format!("exited with status {code}"),
@@ -1155,18 +1664,28 @@ pub(crate) fn remove_leftover(dir: &File, dir_path: &Path, temp_name: &str) -> S
         .map_err(at(&path))
 }
 
-fn write_atomic_locked(
+pub(crate) fn write_atomic_locked(
     dir: &File,
     dir_path: &Path,
     name: &str,
     envelope: &[u8],
+    allow_replace: bool,
     after_half: impl FnOnce() -> io::Result<()>,
 ) -> SandyardResult<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
     private(dir).map_err(at(dir_path))?;
 
-    // If an existing destination entry is present, refuse to overwrite a directory or symlink.
+    // If an existing destination entry is present, refuse to overwrite a directory or symlink, or
+    // refuse outright when `allow_replace` is false.
     let file_path = dir_path.join(name);
     if let Some(existing) = optional(dir, name).map_err(at(&file_path))? {
+        if !allow_replace {
+            return Err(at(&file_path)(refuse(
+                "destination secret already exists and will not be overwritten",
+            )));
+        }
         let m = existing.metadata().map_err(error).map_err(at(&file_path))?;
         owned(&m).map_err(at(&file_path))?;
         if !m.is_file() {
@@ -1178,9 +1697,15 @@ fn write_atomic_locked(
     remove_leftover(dir, dir_path, &temp_name)?;
 
     let temp_pinned = pinned(dir).join(&temp_name);
-    let dest_pinned = pinned(dir).join(name);
+    let old_c = CString::new(temp_name.as_str()).map_err(refuse)?;
+    let new_c = CString::new(name).map_err(refuse)?;
+    let flags = if allow_replace {
+        0
+    } else {
+        libc::RENAME_NOREPLACE
+    };
 
-    let replace = || -> io::Result<()> {
+    let publish = || -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1199,11 +1724,23 @@ fn write_atomic_locked(
         after_half()?;
         f.write_all(second)?;
         f.sync_all()?;
-        fs::rename(&temp_pinned, &dest_pinned)
+        let fd = dir.as_raw_fd();
+        // SAFETY: `dir` is an open verified directory file descriptor that outlives the call, and
+        // `old_c` and `new_c` are valid NUL-terminated single-component filenames with no `/`.
+        let rc = unsafe { libc::renameat2(fd, old_c.as_ptr(), fd, new_c.as_ptr(), flags) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     };
 
-    if let Err(e) = replace() {
+    if let Err(e) = publish() {
         let _ = fs::remove_file(&temp_pinned);
+        if !allow_replace && e.kind() == ErrorKind::AlreadyExists {
+            return Err(at(&file_path)(refuse(
+                "destination secret already exists and will not be overwritten",
+            )));
+        }
         return Err(Refusal::new(
             RefusalKind::InternalError,
             format!("{file_path:?} is unchanged: {e}"),
@@ -1245,6 +1782,109 @@ mod tests {
             .write_all(body.as_bytes())
             .unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    /// Gives its bytes as a file does, and counts how many were taken.
+    struct Counted<'a>(&'a [u8], usize);
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let size = buffer.len().min(self.0.len() - self.1);
+            buffer[..size].copy_from_slice(&self.0[self.1..self.1 + size]);
+            self.1 += size;
+            Ok(size)
+        }
+    }
+
+    #[test]
+    fn the_header_of_a_plain_secret_is_read_without_a_byte_of_the_secret() {
+        let read = |bytes: &[u8]| {
+            let mut file = Counted(bytes, 0);
+            let head = secret_file_head(&mut file).unwrap();
+            (head, file.1)
+        };
+        let plain = raw_envelope(b"made-up-key-0123456789");
+        assert_eq!(
+            read(&plain),
+            (SecretFileHead::Plain, HEADER_RAW.len()),
+            "bytes of the plain secret were read"
+        );
+        // The control: an encrypted file is known by its whole, longer header.
+        let encrypted = [HEADER_SYSTEMD_CREDS, b"bWFkZS11cA=="].concat();
+        assert_eq!(
+            read(&encrypted),
+            (SecretFileHead::Encrypted, HEADER_SYSTEMD_CREDS.len())
+        );
+        for other in [
+            &b""[..],
+            b"sandyard-secret-v1:raw",
+            b"sandyard-secret-v1:systemd-creds",
+            b"sandyard-secret-v1:system-creds\nabc",
+            b"something else that is long enough for both headers",
+        ] {
+            let (head, taken) = read(other);
+            assert_eq!(head, SecretFileHead::Other, "{other:?}");
+            assert!(taken <= HEADER_SYSTEMD_CREDS.len());
+        }
+        // In a store: a plain file does not pin it, an encrypted one does, as before.
+        let (_tmp, paths) = test_paths();
+        let none = Path::new("/nonexistent/systemd-creds");
+        store_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "plain", b"made-up-key", none)
+            .unwrap();
+        let (dir_path, dir) = ensure_secrets_dir(&paths).unwrap();
+        assert!(!check_store_pinned_systemd_creds(&dir, &dir_path).unwrap());
+        assert!(
+            list_scoped_plain_in_pinned_store(&paths, SecretScope::ApiKey)
+                .unwrap()
+                .is_empty()
+        );
+        let file = dir_path.join("api-key.encrypted");
+        fs::write(&file, &encrypted).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_store_pinned_systemd_creds(&dir, &dir_path).unwrap());
+        assert_eq!(
+            list_scoped_plain_in_pinned_store(&paths, SecretScope::ApiKey).unwrap(),
+            ["plain"]
+        );
+    }
+
+    /// Gives so many bytes in pieces, and notes where the first byte is at each one. In a buffer that
+    /// grows, it moves.
+    struct Pieces(Vec<usize>, usize, usize);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(700).min(self.1);
+            buf[..n].fill(b'k');
+            if n > 0 {
+                self.0.push(buf.as_ptr() as usize - self.2);
+            }
+            self.1 -= n;
+            self.2 += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_secret_is_read_into_one_buffer() {
+        let mut pieces = Pieces(Vec::new(), 64 * 1024, 0);
+        let all = read_whole(&mut pieces, 64 * 1024).unwrap();
+        assert_eq!(all, vec![b'k'; 64 * 1024]);
+        assert!(pieces.0.len() > 90);
+        let first = all.as_ptr() as usize;
+        assert!(pieces.0.iter().all(|&place| place == first), "it has moved");
+        // The control: in a buffer that grows, it moves.
+        let (mut pieces, mut grown) = (Pieces(Vec::new(), 64 * 1024, 0), Vec::new());
+        pieces.read_to_end(&mut grown).unwrap();
+        assert!(
+            pieces
+                .0
+                .iter()
+                .any(|&place| place != grown.as_ptr() as usize)
+        );
+        // One byte too many shows, and no more is read.
+        let mut pieces = Pieces(Vec::new(), 5000, 0);
+        assert_eq!(read_whole(&mut pieces, 1000).unwrap().len(), 1001);
     }
 
     #[test]
@@ -1564,7 +2204,12 @@ mod tests {
         );
 
         // Pinned store failure names pinning rather than host socket presence.
-        let pinned_err = creds_refusal("encrypt the key", "timed out", true, false);
+        let pinned_err = creds_refusal(
+            CredsStep::Store("encrypt the key"),
+            "timed out",
+            true,
+            false,
+        );
         assert!(pinned_err.message.contains("already pinned"));
         assert!(!pinned_err.message.contains("This host provides"));
         assert!(!pinned_err.message.contains("Hint:"));
@@ -1578,6 +2223,75 @@ mod tests {
             "pinned refusal hint must not mention the private file: {:?}",
             pinned_err.hint
         );
+    }
+
+    #[test]
+    fn a_stored_secret_that_systemd_creds_cannot_decrypt_is_a_missing_protection() {
+        let (tmp, paths) = test_paths();
+        // Made-up bytes behind the header of an encrypted secret: the stand-in answers, and
+        // nothing is asked of the credential service of this computer.
+        let mut on_disk = HEADER_SYSTEMD_CREDS.to_vec();
+        on_disk.extend(b"made-up-ciphertext");
+        ensure_secrets_dir(&paths).unwrap();
+        let damaged = secrets_dir_path(&paths).unwrap().join("api-key.busy");
+        fs::write(&damaged, &on_disk).unwrap();
+        fs::set_permissions(&damaged, Permissions::from_mode(0o600)).unwrap();
+
+        let busy = tmp.path().join("creds-busy");
+        write_test_script(
+            &busy,
+            "#!/bin/sh\necho \"Failed to decrypt: Device is still busy after 5 attempts\" >&2\nexit 1\n",
+        );
+        let err =
+            read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "busy", &busy).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+        for needle in [
+            "The encrypted secret `api-key.busy` could not be decrypted after 3 tries",
+            "Failed to decrypt: Device is still busy after 5 attempts",
+            "may be unavailable or busy, or the stored secret is damaged",
+            "No key was read.",
+        ] {
+            assert!(
+                err.message.contains(needle),
+                "no {needle:?} in: {}",
+                err.message
+            );
+        }
+        assert!(
+            !err.message.contains("No key was stored"),
+            "nothing was stored: {}",
+            err.message
+        );
+        // The store is pinned here, so no private file is offered as a way around it.
+        let hint = err.hint.as_deref().expect("refusal must set Refusal::hint");
+        assert!(
+            hint.contains("Wait and try again once TPM2 is free"),
+            "{hint}"
+        );
+        assert!(!hint.contains("private file"), "{hint}");
+
+        // What the stand-in said of a damaged file is the answer of a file that cannot be
+        // decrypted: the same kind, and the words do not call it busy alone.
+        let broken = tmp.path().join("creds-broken");
+        write_test_script(
+            &broken,
+            "#!/bin/sh\necho \"Failed to decrypt: io.systemd.System\" >&2\nexit 1\n",
+        );
+        let err =
+            read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "busy", &broken).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+        assert!(
+            err.message.contains("or the stored secret is damaged"),
+            "{}",
+            err.message
+        );
+
+        // Positive control: the same file is read when the stand-in decrypts it.
+        let fine = tmp.path().join("creds-fine");
+        write_test_script(&fine, "#!/bin/sh\ncat >/dev/null; echo made-up-plaintext\n");
+        let read = read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "busy", &fine).unwrap();
+        // What the stand-in printed, with its last newline.
+        assert_eq!(read.as_bytes(), b"made-up-plaintext\n");
     }
 
     #[test]
@@ -1637,6 +2351,11 @@ mod tests {
             Err(CredsCallError::UnsupportedUserOption) => {
                 panic!("unexpected UnsupportedUserOption")
             }
+            Err(CredsCallError::UnsupportedOption(opt)) => {
+                panic!("unexpected UnsupportedOption({opt})")
+            }
+            Err(CredsCallError::NullKeyRefused) => panic!("unexpected NullKeyRefused"),
+            Err(CredsCallError::Spawn(msg)) => panic!("unexpected spawn failure: {msg}"),
             Err(CredsCallError::TimedOut) => panic!("unexpected timeout"),
             Ok(_) => panic!("child exited 1 without reading stdin and must fail"),
         }
@@ -1654,9 +2373,16 @@ mod tests {
             SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::UnsupportedUserOption) => (),
+            Err(CredsCallError::UnsupportedOption(opt)) => {
+                panic!("expected UnsupportedUserOption, got UnsupportedOption({opt})")
+            }
+            Err(CredsCallError::NullKeyRefused) => {
+                panic!("expected UnsupportedUserOption, got NullKeyRefused")
+            }
             Err(CredsCallError::Failed(msg)) => {
                 panic!("expected UnsupportedUserOption, got Failed({msg:?})")
             }
+            Err(CredsCallError::Spawn(msg)) => panic!("unexpected spawn failure: {msg}"),
             Err(CredsCallError::TimedOut) => {
                 panic!("expected UnsupportedUserOption, got TimedOut")
             }
@@ -1709,8 +2435,314 @@ mod tests {
             Err(CredsCallError::UnsupportedUserOption) => {
                 panic!("unexpected UnsupportedUserOption")
             }
+            Err(CredsCallError::UnsupportedOption(opt)) => {
+                panic!("unexpected UnsupportedOption({opt})")
+            }
+            Err(CredsCallError::NullKeyRefused) => panic!("unexpected NullKeyRefused"),
+            Err(CredsCallError::Spawn(msg)) => panic!("unexpected spawn failure: {msg}"),
             Err(CredsCallError::TimedOut) => panic!("unexpected timeout"),
             Ok(_) => panic!("child exiting 0 without reading stdin must not succeed"),
         }
+    }
+
+    #[test]
+    fn systemd_creds_257_without_no_ask_password_or_refuse_null_encrypts_decrypts_and_detaches_tty()
+    {
+        use std::os::unix::net::UnixListener;
+
+        let (tmp, paths) = test_paths();
+        let sock_path = tmp.path().join("io.systemd.Credentials");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let creds_257 = tmp.path().join("systemd-creds-257");
+        write_test_script(
+            &creds_257,
+            r#"#!/usr/bin/python3 -I
+import base64, errno, os, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    sys.stdout.write("systemd 257 (257.13-1~deb13u1)\n")
+    sys.exit(0)
+for opt in ("--no-ask-password", "--refuse-null"):
+    if opt in args:
+        sys.stderr.write(f"systemd-creds: unrecognized option '{opt}'\n")
+        sys.exit(1)
+if "--user" not in args:
+    sys.stderr.write("missing --user\n")
+    sys.exit(2)
+# Verify setsid() started a new session (works even when the test runner has no controlling
+# terminal) and detached any controlling terminal so the process cannot open /dev/tty.
+if os.getsid(0) != os.getpid():
+    sys.stderr.write(f"setsid() did not create a new session: sid={os.getsid(0)} pid={os.getpid()}\n")
+    sys.exit(8)
+try:
+    fd = os.open("/dev/tty", os.O_RDWR)
+    os.close(fd)
+    sys.stderr.write("controlling tty unexpectedly present\n")
+    sys.exit(9)
+except OSError as e:
+    if e.errno not in (errno.ENXIO, errno.ENOENT):
+        sys.stderr.write(f"unexpected /dev/tty errno: {e.errno}\n")
+        sys.exit(10)
+
+data = sys.stdin.buffer.read()
+if "encrypt" in args:
+    # Simple reversible non-null-key mock ciphertext (host-scoped UUID + inverted bytes).
+    header = bytes.fromhex("55b9ed1d38594d43a8319d2ebb332ac6")
+    ct = bytes(b ^ 0x5a for b in data)
+    sys.stdout.buffer.write(base64.b64encode(header + ct))
+elif "decrypt" in args:
+    if "--newline=no" not in args:
+        sys.stderr.write("missing --newline=no\n")
+        sys.exit(3)
+    raw = base64.b64decode(data.strip(), validate=True)
+    header = bytes.fromhex("55b9ed1d38594d43a8319d2ebb332ac6")
+    if not raw.startswith(header):
+        sys.stderr.write("bad header\n")
+        sys.exit(4)
+    sys.stdout.buffer.write(bytes(b ^ 0x5a for b in raw[len(header):]))
+else:
+    sys.exit(5)
+"#,
+        );
+
+        let marker = b"planted-debian13-secret-88412";
+        let mode = store_secret_with_policy_paths(
+            &paths,
+            "api-key.deb13",
+            marker,
+            &creds_257,
+            true,
+            &sock_path,
+        )
+        .unwrap();
+        assert_eq!(mode, StorageMode::SystemdCredsUser);
+
+        let on_disk = fs::read(secrets_dir_path(&paths).unwrap().join("api-key.deb13")).unwrap();
+        assert!(on_disk.starts_with(HEADER_SYSTEMD_CREDS));
+        assert!(
+            !on_disk.windows(marker.len()).any(|w| w == marker),
+            "plaintext secret must not appear on disk"
+        );
+
+        let loaded = read_secret_with_creds_bin(&paths, "api-key.deb13", &creds_257).unwrap();
+        assert_eq!(loaded.as_bytes(), marker);
+    }
+
+    #[test]
+    fn systemd_creds_258_keeps_no_ask_password_when_only_refuse_null_is_absent() {
+        let (tmp, paths) = test_paths();
+        let sock_path = tmp.path().join("absent.Credentials");
+        let creds_258 = tmp.path().join("systemd-creds-258");
+        write_test_script(
+            &creds_258,
+            r#"#!/usr/bin/python3 -I
+import base64, sys
+
+args = sys.argv[1:]
+if "--refuse-null" in args:
+    sys.stderr.write("systemd-creds: unrecognized option '--refuse-null'\n")
+    sys.exit(1)
+if "--user" not in args or "--no-ask-password" not in args:
+    sys.stderr.write("missing required --user or --no-ask-password\n")
+    sys.exit(2)
+data = sys.stdin.buffer.read()
+if "encrypt" in args:
+    sys.stdout.buffer.write(base64.b64encode(b"MOCK258:" + data))
+elif "decrypt" in args:
+    raw = base64.b64decode(data.strip(), validate=True)
+    assert raw.startswith(b"MOCK258:")
+    sys.stdout.buffer.write(raw[len(b"MOCK258:"):])
+else:
+    sys.exit(3)
+"#,
+        );
+
+        let mode = store_secret_with_policy_paths(
+            &paths,
+            "api-key.s258",
+            b"secret-258",
+            &creds_258,
+            false,
+            &sock_path,
+        )
+        .unwrap();
+        assert_eq!(mode, StorageMode::SystemdCredsUser);
+        let loaded = read_secret_with_creds_bin(&paths, "api-key.s258", &creds_258).unwrap();
+        assert_eq!(loaded.as_bytes(), b"secret-258");
+    }
+
+    #[test]
+    fn refuses_systemd_null_key_credentials_on_encrypt_and_decrypt_without_refuse_null() {
+        let (tmp, paths) = test_paths();
+        let missing_sock = tmp.path().join("absent.Credentials");
+
+        // Real systemd CRED_AES256_GCM_BY_NULL Base64 prefix and raw binary header.
+        let null_b64 = b"BYRp2vb1QySABUnaD46i+yAAAAABAAAADAAAABAA\n";
+        assert!(is_systemd_null_key_credential(null_b64));
+        assert!(is_systemd_null_key_credential(
+            b"\n  BYRp2vb1\nQySABUnaD46i+yAAAAABAAAADAAAABAA"
+        ));
+        let mut null_raw = SYSTEMD_CRED_NULL_KEY_UUID.to_vec();
+        null_raw.extend_from_slice(b"rest-of-payload");
+        assert!(is_systemd_null_key_credential(&null_raw));
+        // Real CRED_AES256_GCM_BY_HOST_SCOPED Base64 prefix must not trigger the null-key guard.
+        assert!(!is_systemd_null_key_credential(
+            b"VbntHThZTUOoMZ0uuzMqxikAAAABAAAADAAAABAA"
+        ));
+
+        // 1. Encrypt returning a null-key credential must be refused directly by
+        //    `systemd_creds_encrypt_with_timeout` (both Base64 and raw binary) and by
+        //    `store_secret_with_policy_paths` without ever reaching decrypt or falling back to
+        //    PrivateFile, with its own refusal message (no "3 tries" or "Wait and try again").
+        let decrypt_sentinel = tmp.path().join("decrypt-invoked");
+        let null_enc_bin = tmp.path().join("creds-null-enc");
+        write_test_script(
+            &null_enc_bin,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"systemd 257\"; exit 0; fi\ncase \"$*\" in *decrypt*) touch '{}' ;; esac\ncat >/dev/null\nprintf 'BYRp2vb1QySABUnaD46i+yAAAAABAAAADAAAABAA\\n'\n",
+                decrypt_sentinel.display()
+            ),
+        );
+        match systemd_creds_encrypt_with_timeout(
+            &null_enc_bin,
+            "api-key.nullenc",
+            b"must-not-store-null-key",
+            SYSTEMD_CREDS_TIMEOUT,
+        ) {
+            Err(CredsCallError::NullKeyRefused) => (),
+            Ok(_) => panic!("systemd_creds_encrypt_with_timeout must refuse Base64 null-key"),
+            Err(other) => panic!("expected NullKeyRefused, got {}", other.reason()),
+        }
+
+        let null_enc_raw_bin = tmp.path().join("creds-null-enc-raw");
+        write_test_script(
+            &null_enc_raw_bin,
+            "#!/usr/bin/python3 -I\nimport sys\nsys.stdin.buffer.read()\nsys.stdout.buffer.write(bytes.fromhex('058469daf6f54324800549da0f8ea2fb') + b'payload')\n",
+        );
+        match systemd_creds_encrypt_with_timeout(
+            &null_enc_raw_bin,
+            "api-key.nullenc-raw",
+            b"must-not-store-null-key-raw",
+            SYSTEMD_CREDS_TIMEOUT,
+        ) {
+            Err(CredsCallError::NullKeyRefused) => (),
+            Ok(_) => panic!("systemd_creds_encrypt_with_timeout must refuse raw null-key"),
+            Err(other) => panic!("expected NullKeyRefused, got {}", other.reason()),
+        }
+
+        let err = store_secret_with_policy_paths(
+            &paths,
+            "api-key.nullenc",
+            b"must-not-store-null-key",
+            &null_enc_bin,
+            true,
+            &missing_sock,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+        assert!(err.message.contains("null-key"), "{err}");
+        assert!(!err.message.contains("3 tries"), "{err}");
+        assert!(!err.message.contains("busy"), "{err}");
+        let hint = err.hint.as_deref().unwrap_or("");
+        assert!(!hint.contains("Wait and try again"), "{hint}");
+        assert!(hint.contains("systemd-creds setup"), "{hint}");
+        assert!(
+            !decrypt_sentinel.exists(),
+            "encrypt null-key check must refuse before roundtrip decrypt"
+        );
+        assert!(!secret_exists(&paths, "api-key.nullenc").unwrap());
+
+        // 2. Decrypting a stored null-key envelope must be refused BEFORE invoking `systemd-creds`,
+        //    even if the binary lacks `--refuse-null` and would otherwise output plaintext.
+        ensure_secrets_dir(&paths).unwrap();
+        let sdir = secrets_dir_path(&paths).unwrap();
+        for (name, payload) in [
+            ("nullb64", null_b64.as_slice()),
+            ("nullraw", null_raw.as_slice()),
+        ] {
+            let mut env_bytes = HEADER_SYSTEMD_CREDS.to_vec();
+            env_bytes.extend_from_slice(payload);
+            let path = sdir.join(format!("api-key.{name}"));
+            fs::write(&path, &env_bytes).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+
+            let sentinel = tmp.path().join(format!("invoked-{name}"));
+            let permissive_bin = tmp.path().join(format!("creds-permissive-{name}"));
+            write_test_script(
+                &permissive_bin,
+                &format!(
+                    "#!/bin/sh\ntouch '{}'\ncat >/dev/null\necho leaked-null-plaintext\n",
+                    sentinel.display()
+                ),
+            );
+            let err =
+                read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, name, &permissive_bin)
+                    .unwrap_err();
+            assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+            assert!(err.message.contains("null-key"), "{err}");
+            assert!(!err.message.contains("3 tries"), "{err}");
+            assert!(!err.message.contains("busy"), "{err}");
+            let hint = err.hint.as_deref().unwrap_or("");
+            assert!(!hint.contains("Wait and try again"), "{hint}");
+            assert!(
+                !sentinel.exists(),
+                "null-key credential must be rejected before spawning systemd-creds"
+            );
+        }
+    }
+
+    #[test]
+    fn unrecognized_option_fallback_never_drops_required_flags_or_masks_other_errors() {
+        let (tmp, paths) = test_paths();
+        let missing_sock = tmp.path().join("absent.Credentials");
+
+        // Generic error mentioning `--no-ask-password` without unrecognized/unknown option must
+        // never retry without `--no-ask-password`.
+        let calls_file = tmp.path().join("generic-calls");
+        let generic_bin = tmp.path().join("creds-generic");
+        write_test_script(
+            &generic_bin,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho \"policy failed for --no-ask-password\" >&2\nexit 1\n",
+                calls_file.display()
+            ),
+        );
+        let err = store_secret_with_policy_paths(
+            &paths,
+            "api-key.generic",
+            b"secret",
+            &generic_bin,
+            false,
+            &missing_sock,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+        let recorded = fs::read_to_string(&calls_file).unwrap();
+        for line in recorded.lines() {
+            assert!(
+                line.contains("--no-ask-password"),
+                "non-option error must never drop --no-ask-password: {recorded}"
+            );
+        }
+
+        // Unrecognized `--newline=no` must never be dropped.
+        ensure_secrets_dir(&paths).unwrap();
+        let mut on_disk = HEADER_SYSTEMD_CREDS.to_vec();
+        on_disk.extend_from_slice(b"VbntHThZTUOoMZ0uuzMqxikAAAABAAAADAAAABAA");
+        let p = secrets_dir_path(&paths).unwrap().join("api-key.newline");
+        fs::write(&p, &on_disk).unwrap();
+        fs::set_permissions(&p, Permissions::from_mode(0o600)).unwrap();
+
+        let bad_newline = tmp.path().join("creds-bad-newline");
+        write_test_script(
+            &bad_newline,
+            "#!/bin/sh\necho \"systemd-creds: unrecognized option '--newline=no'\" >&2\nexit 1\n",
+        );
+        let err = read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "newline", &bad_newline)
+            .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
+        assert!(err.message.contains("--newline=no"), "{err}");
     }
 }

@@ -6,7 +6,11 @@ use super::{
 use crate::{routes::PresetKeyRoute, types::*};
 use std::{fs, path::Path};
 
-const HINT: &str = "If a connection fails, read /run/sandyard/blocked for the blocked server and the command to allow it.";
+pub const CHECKED_VERSION: &str = "19.6.1";
+
+const HINT: &str = "If a connection fails, read /run/sandyard/blocked for the blocked server \
+    and the command to allow it. \
+    Read /run/sandyard/yard.txt for this yard's current limits and access.";
 const CONFIG: &str = r#"
 bash:
   direnv: "off"

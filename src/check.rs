@@ -10,6 +10,7 @@ use std::process::Output;
 use std::time::{Duration, Instant};
 
 use crate::escape::escape_untrusted;
+use crate::terminal::{LateEnd, asked_to_end, end_if_asked};
 use crate::types::*;
 use crate::{doorway, folders, nono, wall};
 
@@ -32,11 +33,79 @@ fn report(kind: ProbeKind, result: SandyardResult<String>) -> ProbeReport {
     ProbeReport { kind, status }
 }
 
-pub fn check_supported_system(path: &Path) -> ProbeReport {
-    report(ProbeKind::System, system(path))
+pub(crate) const SYSTEM_HINT: &str =
+    "Use Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC.";
+
+/// For a failure that names no cause with a repair of its own.
+pub(crate) const REPORT: &str =
+    "Run `sandyard check` again. If it fails the same way, report the problem with this message.";
+
+pub(crate) const WSL_REFUSAL: &str = "Sandyard does not support Linux inside Windows (WSL 2).";
+
+/// Microsoft names `/proc/sys/kernel/osrelease` and `/proc/version` as the files that hold
+/// "Microsoft" or "WSL" (https://github.com/microsoft/WSL/issues/423). systemd reads osrelease
+/// and treats those two strings as WSL, and not the lowercase "microsoft" of some cloud kernels
+/// (`src/basic/virt.c`, systemd-detect-virt). systemd recognises Hyper-V by the processor and
+/// the firmware tables, not by osrelease. When the kernel files contradict each other, this is
+/// not WSL.
+fn says_wsl(text: &str) -> bool {
+    text.contains("Microsoft") || text.contains("WSL")
 }
 
-fn system(path: &Path) -> SandyardResult<String> {
+fn read_sign(path: &Path) -> Option<String> {
+    const LIMIT: u64 = 65536;
+    let mut text = String::new();
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
+}
+
+fn linux_inside_windows(osrelease: &Path, version: &Path) -> bool {
+    let Some(release) = read_sign(osrelease) else {
+        return false;
+    };
+    let Some(version) = read_sign(version) else {
+        return false;
+    };
+    let release_wsl = says_wsl(&release);
+    let version_wsl = says_wsl(&version);
+    // Both kernel files must agree.
+    if release_wsl != version_wsl {
+        return false;
+    }
+    release_wsl
+}
+
+pub(crate) fn refuse_wsl() -> SandyardResult<()> {
+    refuse_wsl_at(
+        Path::new("/proc/sys/kernel/osrelease"),
+        Path::new("/proc/version"),
+    )
+}
+
+pub(crate) fn refuse_wsl_at(osrelease: &Path, version: &Path) -> SandyardResult<()> {
+    if linux_inside_windows(osrelease, version) {
+        Err(Refusal::new(RefusalKind::UnsupportedSystem, WSL_REFUSAL).with_hint(SYSTEM_HINT))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn check_supported_system(path: &Path) -> ProbeReport {
+    report(
+        ProbeKind::System,
+        system(path, std::env::consts::ARCH, usize::BITS),
+    )
+}
+
+fn system(path: &Path, arch: &str, pointer_bits: u32) -> SandyardResult<String> {
     const LIMIT: u64 = 65536;
     let damaged = |reason: String| {
         missing(reason).with_hint("Restore /etc/os-release from the package of your system.")
@@ -89,9 +158,12 @@ fn system(path: &Path) -> SandyardResult<String> {
     let (id, version) = (field("ID=")?, field("VERSION_ID=")?);
     let name = if id.is_empty() { "unknown" } else { &id };
     let space = if version.is_empty() { "" } else { " " };
-    let description = format!("{name}{space}{version} ({})", std::env::consts::ARCH);
-    if cfg!(all(target_arch = "x86_64", target_pointer_width = "64"))
-        && (matches!(id.as_str(), "arch" | "omarchy") || (id == "ubuntu" && version == "24.04"))
+    let description = format!("{name}{space}{version} ({arch})");
+    if arch == "x86_64"
+        && pointer_bits == 64
+        && (matches!(id.as_str(), "arch" | "omarchy")
+            || (id == "debian" && version == "13")
+            || (id == "ubuntu" && matches!(version.as_str(), "24.04" | "26.04")))
     {
         Ok(description)
     } else {
@@ -102,6 +174,25 @@ fn system(path: &Path) -> SandyardResult<String> {
 /// The probes of one check use the same folder in turn. A killed check leaves it behind. The next
 /// one removes it, but only when the name is exact and no process has that number, or this one.
 pub(crate) fn with_probe_dir<T>(
+    runtime: &Path,
+    probe: impl FnOnce(&Path) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    let missing = |dir: &&Path| matches!(dir.try_exists(), Ok(false));
+    let made: Vec<_> = runtime.ancestors().take_while(missing).collect();
+    let result = in_probe_dir(runtime, probe);
+    // The runtime folder of a session is always there. Without one, everything down to Sandyard's
+    // folder is new, and no yard can start, so nothing else would take it away again. In a session
+    // Sandyard's folder stays: another start may be about to use it.
+    if made.len() > 1 {
+        for dir in made {
+            // Only an empty folder goes. One that is not there does not keep the one above it.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    result
+}
+
+fn in_probe_dir<T>(
     runtime: &Path,
     probe: impl FnOnce(&Path) -> SandyardResult<T>,
 ) -> SandyardResult<T> {
@@ -157,6 +248,17 @@ fn check_pixi() -> SandyardResult<String> {
         "pixi {} checksum matched",
         crate::conda::PIXI_REQUIRED_VERSION
     ))
+}
+
+/// True when a debug test asked this probe to fail or to hang, with a line like `probe nono hangs`.
+pub(crate) fn planted(probe: ProbeKind, how: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(home) = std::env::var_os("HOME") {
+        let plan = fs::read_to_string(Path::new(&home).join("fail")).unwrap_or_default();
+        return plan.lines().any(|l| l == format!("probe {probe} {how}"));
+    }
+    let _ = (probe, how);
+    false
 }
 
 fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
@@ -223,12 +325,17 @@ fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
         doorway::accept_doorway(handoff).map_err(problem)?;
         Ok(port)
     });
+    if planted(ProbeKind::Nono, "hangs") {
+        // SAFETY: the helper is not waited for yet, so its group still has this number.
+        unsafe { libc::kill(-(yard.pid() as i32), libc::SIGSTOP) };
+    }
     // The guard stops and reaps the helper on every early return, including a full pipe.
     let end = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = yard.try_wait()? {
             break status;
         }
+        asked_to_end()?;
         if Instant::now() >= end {
             return Err(missing("The nono check timed out.").with_hint(doorway::BUSY));
         }
@@ -242,6 +349,9 @@ fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
         }
         Ok(bytes)
     };
+    if planted(ProbeKind::Nono, "fails") {
+        return Err(missing("Planted by a test."));
+    }
     let stderr = read(err)?;
     let said = String::from_utf8_lossy(&stderr).into_owned();
     // After the handover, the helper or bubblewrap can still fail before nono starts.
@@ -254,7 +364,38 @@ fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
         stdout: read(out)?,
         stderr,
     })
-    .map_err(|e| e.with_hint(doorway::advice(&said)))
+}
+
+/// What `check` says about nono. `setup` is the advice for a nono that is missing or wrong, on
+/// Ubuntu where `sandyard setup` installs it. A right one that fails in a yard keeps the advice of
+/// `probe`, and `checked` replaces it when the setup is not complete.
+fn nono_report<T>(
+    found: SandyardResult<T>,
+    setup: Option<impl FnOnce() -> String>,
+    probe: impl FnOnce(T) -> SandyardResult<()>,
+    checked: impl Fn(ProbeReport) -> ProbeReport,
+) -> ProbeReport {
+    let result = match found {
+        Ok(binary) => probe(binary).map(|()| "nono protected a folder in an offline yard".into()),
+        Err(error) if error.kind == RefusalKind::NonoVerificationFailed => match setup {
+            Some(advice) => return report(ProbeKind::Nono, Err(error.with_hint(advice()))),
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    checked(report(ProbeKind::Nono, result))
+}
+
+/// The line `bubblewrap`. What the program itself lacks comes first and keeps its advice: a yard
+/// that does not start names it less well, and `sandyard setup` installs no bubblewrap.
+fn bubblewrap_report(
+    program: SandyardResult<()>,
+    yard: impl FnOnce() -> ProbeReport,
+) -> ProbeReport {
+    match program {
+        Ok(()) => yard(),
+        Err(refusal) => report(ProbeKind::Bubblewrap, Err(refusal)),
+    }
 }
 
 pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckReport {
@@ -275,46 +416,50 @@ pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckRepo
         }
         probe
     };
-    let inner = |result: SandyardResult<String>| {
-        if ubuntu
-            && let Err(error) = &result
-            && error.kind == RefusalKind::NonoVerificationFailed
-        {
-            let hint = if crate::setup::can_install_nono() {
-                "Run `sandyard setup`.".into()
-            } else {
-                crate::setup::nono_advice()
-            };
-            return report(ProbeKind::Nono, result.map_err(|e| e.with_hint(hint)));
-        }
-        checked(report(ProbeKind::Nono, result))
-    };
+    // Every probe puts away what it has started, also when somebody presses Ctrl-C.
+    let _late = LateEnd::hold();
     std::thread::scope(|scope| {
+        // The service probes wait for systemd and the kernel most of their time, so they run beside
+        // the others. Each keeps its own time limit. All of them must end before the report. A
+        // refusal names them in the order of `ProbeKind::ALL_REQUIRED`, whichever failed first.
+        let services = scope.spawn(|| (crate::service::probe(rules), crate::budget::probe(rules)));
         let nono_binary = scope.spawn(nono::locate_and_verify_nono);
         let pixi = scope.spawn(check_pixi);
         let wall_probe = wall::probe();
-        let doorway_probe = checked(doorway::probe_at(&paths.runtime_dir));
-        let service_probe = crate::service::probe(rules);
+        let doorway_probe = bubblewrap_report(wall::check_bubblewrap(), || {
+            checked(doorway::probe_at(&paths.runtime_dir))
+        });
         let safe_git_probe = crate::safe_git::probe(&paths.runtime_dir);
         let own_addresses = crate::address::probe(&rules.own_addresses);
-        let shared_limit = crate::budget::probe(rules);
         let disk_reserve = crate::reserve::probe(&paths.yards_dir, rules.disk_reserve_bytes);
-        let nono_res = nono_binary
-            .join()
-            .unwrap_or_else(|_| Err(missing("The nono check stopped before finishing.")))
-            .and_then(|binary| {
-                with_probe_dir(&paths.runtime_dir, |base| probe_yard(base, binary))?;
-                Ok("nono protected a folder in an offline yard".into())
-            });
+        let nono_res = nono_report(
+            nono_binary
+                .join()
+                .unwrap_or_else(|_| Err(missing("The nono check stopped before finishing."))),
+            ubuntu.then_some(|| {
+                if crate::setup::can_install_nono() {
+                    crate::setup::advice()
+                } else {
+                    crate::setup::nono_advice()
+                }
+            }),
+            |binary| with_probe_dir(&paths.runtime_dir, |base| probe_yard(base, binary)),
+            checked,
+        );
         let pixi_res = pixi
             .join()
             .unwrap_or_else(|_| Err(missing("The pixi check stopped before finishing.")));
+        let (service_probe, shared_limit) = services.join().unwrap_or_else(|_| {
+            let stopped = || Err(missing("The service check stopped before finishing."));
+            let kinds = [ProbeKind::Limits, ProbeKind::SharedLimit];
+            kinds.map(|kind| report(kind, stopped())).into()
+        });
         CheckReport {
             probes: vec![
                 system,
                 wall_probe,
                 doorway_probe,
-                inner(nono_res),
+                nono_res,
                 report(ProbeKind::Pixi, pixi_res),
                 service_probe,
                 safe_git_probe,
@@ -330,7 +475,9 @@ pub fn require_all_protections(
     paths: &SandyardPaths,
     rules: Option<&Rules>,
 ) -> SandyardResult<CheckReport> {
-    require(run_all_probes(paths, rules))
+    let report = run_all_probes(paths, rules);
+    asked_to_end()?;
+    require(report)
 }
 
 fn require(report: CheckReport) -> SandyardResult<CheckReport> {
@@ -343,17 +490,35 @@ fn require(report: CheckReport) -> SandyardResult<CheckReport> {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let reason = report
-        .probes
-        .iter()
-        .find(|p| p.kind == *first)
+    let probe = report.probes.iter().find(|p| p.kind == *first);
+    let reason = probe
         .map(line)
         .unwrap_or_else(|| format!("{first} was not checked."));
-    Err(missing(format!("Missing protections: {names}. {reason}"))
-        .with_hint("Run `sandyard check`."))
+    let setup = probe
+        .and_then(|p| explanation(p).1)
+        .is_some_and(|help| help.contains("`sandyard setup`"));
+    let next = match setup {
+        true => {
+            "`sandyard setup` asks for your password. After it, run `sandyard check` for the \
+             full list."
+        }
+        false => "Run `sandyard check` for the full list.",
+    };
+    Err(missing(format!(
+        "These checks of this computer failed: {names}. {reason}"
+    ))
+    .with_hint(next))
 }
 
 fn line(probe: &ProbeReport) -> String {
+    let (detail, advice) = explanation(probe);
+    match advice {
+        Some(help) => format!("{}: failed\n  {detail}\n  {help}", probe.kind),
+        None => format!("{}: passed ({detail})", probe.kind),
+    }
+}
+
+pub(crate) fn explanation(probe: &ProbeReport) -> (String, Option<String>) {
     use ProbeKind::*;
     let kind = probe.kind;
     // Sandyard's own sentences have the names in quotes, so these two signs stay as they are.
@@ -362,33 +527,47 @@ fn line(probe: &ProbeReport) -> String {
         shown.replace("\\\"", "\"").replace("\\\\", "\\")
     };
     match &probe.status {
-        ProbeStatus::Pass { detail } => format!("{kind}: passed ({})", safe(detail)),
+        ProbeStatus::Pass { detail } => (safe(detail), None),
         ProbeStatus::Fail { reason, hint } => {
+            // A failure with a repair of its own says it where it is made. What stands here must
+            // be true for every other failure of the line.
             let help = hint.as_deref().unwrap_or(match kind {
-                System => "Use Arch, Omarchy or Ubuntu 24.04 on a 64-bit PC.",
-                Kernel => "Use Linux 6.8 or newer.",
-                Bubblewrap | Nono | Pixi => "Install Sandyard again.",
-                Limits => {
-                    "Remove boot options that switch off cgroup version 2 or its memory controller, \
-                     and restart the computer."
-                }
-                Git => "Do not use Sandyard with this version of Git, and report the problem.",
+                System => SYSTEM_HINT,
                 OwnAddresses => "Do not use Sandyard here, and report the problem.",
-                SharedLimit => crate::budget::OTHER_LIMITS,
-                DiskReserve => crate::reserve::MAKE_ROOM,
+                Kernel | Bubblewrap | Nono | Pixi | Limits | Git | SharedLimit | DiskReserve => {
+                    REPORT
+                }
             });
-            format!("{kind}: failed\n  {}\n  {}", safe(reason), safe(help))
+            (safe(reason), Some(safe(help)))
         }
     }
 }
 
+pub(crate) fn collect(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
+    let rules = crate::rules::load_rules_of_the_files(paths, None)?;
+    let report = run_all_probes(paths, Some(&rules));
+    end_if_asked();
+    Ok(report)
+}
+
+/// A run writes its log in this folder and stops where it cannot, and no probe of the list looks
+/// at it. Opened as a run opens it.
+pub(crate) fn log_folder(paths: &SandyardPaths) -> SandyardResult<()> {
+    // Says why a link on the way is not followed, where the walk would only name the link. Only
+    // of the owner's part, above `sandyard/logs`.
+    if let Some(owners) = paths.logs_dir.ancestors().nth(2) {
+        folders::real_place(owners).map_err(folders::at(&paths.logs_dir))?;
+    }
+    folders::ensure_private_dir(&paths.logs_dir).map(drop)
+}
+
 pub fn run_check_command(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
-    let rules = crate::rules::load_effective_rules(paths, None, None, &RunOverrides::default())?;
-    let report = run_all_probes(paths, Some(&rules.rules));
+    let report = collect(paths)?;
     for probe in &report.probes {
         // A closed output must not hide the result, which is also the exit code.
         let _ = writeln!(io::stdout(), "{}", line(probe));
     }
+    log_folder(paths)?;
     Ok(report)
 }
 
@@ -418,6 +597,40 @@ mod tests {
     }
 
     #[test]
+    fn a_look_without_a_session_leaves_no_folder_behind() {
+        fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let state = dir.path().join("state");
+        let runtime = state.join("run/sandyard");
+        let look = |ends: bool| {
+            let seen = with_probe_dir(&runtime, |base| {
+                assert!(base.is_dir());
+                ends.then_some(()).ok_or_else(|| missing("no"))
+            });
+            assert_eq!(seen.is_ok(), ends);
+        };
+        for ends in [true, false] {
+            look(ends);
+            assert!(!state.exists());
+        }
+        // One of the new folders is already gone. The one above it goes all the same.
+        let gone = with_probe_dir(&runtime, |_| {
+            fs::remove_dir_all(&runtime).unwrap();
+            Ok(())
+        });
+        assert!(gone.is_err() && !state.exists());
+        // What was there before stays, also when it is empty.
+        fs::create_dir(&state).unwrap();
+        look(true);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        // In a session only the last folder is new.
+        fs::create_dir(state.join("run")).unwrap();
+        look(true);
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+        dir.close().unwrap();
+    }
+
+    #[test]
     fn a_reason_is_shown_as_it_was_written() {
         let reason = "\"/a\\b\": unexpected \"etc\x1b\" in the empty root";
         let refusal = Refusal::new(RefusalKind::UnsafeFolder, reason).with_hint("Do \"it\".");
@@ -432,6 +645,34 @@ mod tests {
             probes: ProbeKind::ALL_REQUIRED
                 .map(|kind| report(kind, Ok("working".into())))
                 .into(),
+        }
+    }
+
+    #[test]
+    fn inspection_matches_every_plain_probe_and_its_status() {
+        let mut checks = passing();
+        for i in 0..=checks.probes.len() {
+            if i > 0 {
+                let probe = &mut checks.probes[i - 1];
+                *probe = report(
+                    probe.kind,
+                    Err(Refusal::new(RefusalKind::MissingProtection, "missing")),
+                );
+            }
+            let data = crate::json_commands::check_data(&checks);
+            assert_eq!(crate::cli::check_status(&checks) == 0, i == 0);
+            let rows = data["checks"].as_array().unwrap();
+            assert_eq!(rows.len(), checks.probes.len());
+            for (probe, row) in checks.probes.iter().zip(rows) {
+                assert_eq!(row["passed"], probe.is_passed());
+                let name = row["name"].as_str().unwrap();
+                let detail = row["detail"].as_str().unwrap();
+                let rendered = match row["advice"].as_str() {
+                    None => format!("{name}: passed ({detail})"),
+                    Some(help) => format!("{name}: failed\n  {detail}\n  {help}"),
+                };
+                assert_eq!(rendered, line(probe));
+            }
         }
     }
 
@@ -460,7 +701,7 @@ mod tests {
             assert_eq!(refusal.kind, RefusalKind::MissingProtection);
             assert_eq!(
                 refusal.message.split_once(". ").unwrap().0,
-                format!("Missing protections: {kind}")
+                format!("These checks of this computer failed: {kind}")
             );
             assert!(refusal.message.contains("removed"));
             assert!(!marker.exists());
@@ -475,12 +716,9 @@ mod tests {
         for probe in &mut checks.probes[8..] {
             *probe = report(probe.kind, Err(missing("removed")));
         }
-        assert!(
-            require(checks)
-                .unwrap_err()
-                .message
-                .starts_with("Missing protections: kernel, git, shared-limit, disk-reserve.")
-        );
+        assert!(require(checks).unwrap_err().message.starts_with(
+            "These checks of this computer failed: kernel, git, shared-limit, disk-reserve."
+        ));
     }
 
     #[test]
@@ -489,25 +727,101 @@ mod tests {
         let dir = tempfile::tempdir_in("target/tmp").unwrap();
         let file = dir.path().join("os-release");
         let marker = dir.path().join("started");
+        let check = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let mut checks = passing();
+            checks.probes[0] = check_supported_system(&file);
+            start(checks, &marker)
+        };
+        assert_eq!(
+            SYSTEM_HINT,
+            "Use Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
+        );
+        for text in [
+            "ID=ubuntu\nVERSION_ID=24.04",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"",
+        ] {
+            check(text).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+        }
+        // The same Debian file must fail on other targets, including the x32 ABI.
+        for (arch, bits) in [("aarch64", 64), ("x86", 32), ("x86_64", 32)] {
+            check("ID=debian\nVERSION_ID=13").unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            let mut checks = passing();
+            checks.probes[0] = report(ProbeKind::System, system(&file, arch, bits));
+            assert_eq!(
+                explanation(&checks.probes[0]).1.as_deref(),
+                Some(SYSTEM_HINT)
+            );
+            let refusal = start(checks, &marker).unwrap_err();
+            assert_eq!(refusal.kind, RefusalKind::MissingProtection);
+            assert!(
+                refusal
+                    .message
+                    .contains(&format!("Unsupported system debian 13 ({arch}).")),
+                "{refusal}"
+            );
+            assert!(!marker.exists());
+        }
         for (text, name) in [
-            ("ID=debian", "debian"),
-            ("ID=ubuntu\nVERSION_ID=\"26.04\"", "ubuntu 26.04"),
+            ("ID=debian", "Unsupported system debian ("),
+            ("ID=debian\nVERSION_ID=12", "Unsupported system debian 12 ("),
+            ("ID=debian\nVERSION_ID=14", "Unsupported system debian 14 ("),
+            ("ID_LIKE=debian\nVERSION_ID=13", "unknown 13"),
+            ("ID=debian\nID=debian\nVERSION_ID=13", "Repeated ID="),
+            (
+                "ID=debian\nVERSION_ID=13\nVERSION_ID=13",
+                "Repeated VERSION_ID=",
+            ),
+            ("ID=ubuntu\nVERSION_ID=\"26.10\"", "ubuntu 26.10"),
+            ("ID=ubuntu\nVERSION_ID=26.04.1", "ubuntu 26.04.1"),
+            ("ID=ubuntu\nVERSION_ID=24.10", "ubuntu 24.10"),
+            ("ID=ubuntu", "Unsupported system ubuntu ("),
+            ("ID_LIKE=ubuntu\nVERSION_ID=26.04", "unknown 26.04"),
+            ("ID=ubuntu\nID=ubuntu\nVERSION_ID=26.04", "Repeated ID="),
+            (
+                "ID=ubuntu\nVERSION_ID=26.04\nVERSION_ID=26.04",
+                "Repeated VERSION_ID=",
+            ),
             ("ID=another\nID_LIKE=arch", "another"),
             ("ID=evil\x1b\nID_LIKE=ubuntu", "evil\\x1b"),
         ] {
-            std::fs::write(&file, "ID=omarchy").unwrap();
-            let mut checks = passing();
-            checks.probes[0] = check_supported_system(&file);
-            start(checks.clone(), &marker).unwrap();
+            check("ID=omarchy").unwrap();
             std::fs::remove_file(&marker).unwrap();
-            std::fs::write(&file, text).unwrap();
-            checks.probes[0] = check_supported_system(&file);
-            let refusal = start(checks, &marker).unwrap_err();
+            let refusal = check(text).unwrap_err();
             assert_eq!(refusal.kind, RefusalKind::MissingProtection);
             assert!(refusal.message.contains(name), "{refusal}");
             assert!(!marker.exists());
         }
         dir.close().unwrap();
+    }
+
+    #[test]
+    fn setup_is_advised_for_nono_only_where_it_can_help() {
+        let setup = || Some(|| "Run `sandyard setup`.".to_owned());
+        // What a right nono says where it cannot work, with a complete installation.
+        let output = Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+            stdout: vec![],
+            stderr: b"nono: Sandbox initialization failed: this kernel".to_vec(),
+        };
+        let complete = |probe| probe;
+        let refused = |()| nono::judge_probe(&output);
+        let shown = line(&nono_report(Ok(()), setup(), refused, complete));
+        assert!(shown.contains("this kernel"), "{shown}");
+        assert!(shown.ends_with(nono::NO_KNOWN_REPAIR), "{shown}");
+        // A missing or wrong program: setup installs the right one.
+        let wrong = Refusal::new(RefusalKind::NonoVerificationFailed, "wrong checksum")
+            .with_hint("Install the program.");
+        let unused = |()| unreachable!();
+        let found = Err(wrong.clone());
+        let shown = line(&nono_report(found, setup(), unused, complete));
+        assert!(shown.ends_with("\n  Run `sandyard setup`."), "{shown}");
+        // Without `sandyard setup`, the advice of the check of the program stays.
+        let none = None::<fn() -> String>;
+        let shown = line(&nono_report(Err(wrong), none, unused, complete));
+        assert!(shown.ends_with("\n  Install the program."), "{shown}");
     }
 
     #[test]
@@ -537,14 +851,181 @@ mod tests {
         assert!(shown.contains("boot option"), "{shown}");
         assert!(!shown.contains("boot options"), "{shown}");
 
-        let no_cgroup = report(
+        // A failure without advice of its own gets none that guesses a cause.
+        let other = report(
             ProbeKind::Limits,
             Err(Refusal::new(
                 RefusalKind::LimitsNotEnforced,
-                "No live probe cgroup.",
+                "Invalid systemd reply.",
             )),
         );
-        let shown = line(&no_cgroup);
-        assert!(shown.contains("boot options"), "{shown}");
+        let shown = line(&other);
+        assert!(shown.ends_with(&format!("\n  {REPORT}")), "{shown}");
+    }
+
+    #[test]
+    fn a_failure_without_advice_of_its_own_gets_none_that_guesses_a_cause() {
+        use ProbeKind::*;
+        for kind in [
+            Kernel,
+            Bubblewrap,
+            Nono,
+            Pixi,
+            Limits,
+            Git,
+            SharedLimit,
+            DiskReserve,
+        ] {
+            let probe = report(kind, Err(missing("The check stopped before finishing.")));
+            assert_eq!(explanation(&probe).1.as_deref(), Some(REPORT), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_missing_bubblewrap_is_said_on_its_own_line_with_its_own_advice() {
+        let yard = || {
+            report(
+                ProbeKind::Bubblewrap,
+                Err(missing("A yard does not start.")),
+            )
+        };
+        let shown = line(&bubblewrap_report(Ok(()), yard));
+        assert!(shown.contains("A yard does not start."), "{shown}");
+        let gone = missing("Cannot start /usr/bin/bwrap: gone")
+            .with_hint("Install the package bubblewrap.");
+        let probe = bubblewrap_report(Err(gone), || unreachable!());
+        assert_eq!(
+            line(&probe),
+            "bubblewrap: failed\n  Cannot start /usr/bin/bwrap: gone\n  Install the package bubblewrap."
+        );
+    }
+
+    #[test]
+    fn a_start_that_needs_setup_says_that_setup_asks_for_the_password() {
+        let next = |hint: &str| {
+            let mut checks = passing();
+            checks.probes[2] = report(ProbeKind::Bubblewrap, Err(missing("no").with_hint(hint)));
+            require(checks).unwrap_err().hint.unwrap()
+        };
+        let other = next("Install the package bubblewrap.");
+        assert_eq!(other, "Run `sandyard check` for the full list.");
+        for hint in [
+            "Run `sandyard setup`.",
+            "Switch it on. Then run `sandyard setup`.",
+        ] {
+            assert_eq!(
+                next(hint),
+                "`sandyard setup` asks for your password. After it, run `sandyard check` for the \
+                 full list."
+            );
+        }
+    }
+
+    fn answer(dir: &Path, osrelease: &str, version: &str) -> SandyardResult<()> {
+        let place = tempfile::tempdir_in(dir).unwrap();
+        let release = place.path().join("osrelease");
+        let proc_version = place.path().join("version");
+        fs::write(&release, osrelease).unwrap();
+        fs::write(&proc_version, version).unwrap();
+        let result = refuse_wsl_at(&release, &proc_version);
+        place.close().unwrap();
+        result
+    }
+
+    fn refused_as_wsl(result: SandyardResult<()>) {
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::UnsupportedSystem);
+        assert_eq!(refusal.message, WSL_REFUSAL);
+        assert_eq!(refusal.hint.as_deref(), Some(SYSTEM_HINT));
+    }
+
+    #[test]
+    fn wsl_is_recognised_only_when_the_kernel_signs_agree() {
+        fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let wsl1_release = "4.4.0-22621-Microsoft\n";
+        let wsl1_version = "Linux version 4.4.0-22621-Microsoft (Microsoft@Microsoft.com)\n";
+        refused_as_wsl(answer(dir.path(), wsl1_release, wsl1_version));
+        answer(
+            dir.path(),
+            "4.4.0-22621-generic\n",
+            "Linux version 4.4.0-22621-generic (buildd@lcy01)\n",
+        )
+        .unwrap();
+
+        let wsl2_release = "6.6.87.2-microsoft-standard-WSL2\n";
+        let wsl2_version = "Linux version 6.6.87.2-microsoft-standard-WSL2 (oe-user@oe-host)\n";
+        refused_as_wsl(answer(dir.path(), wsl2_release, wsl2_version));
+        answer(
+            dir.path(),
+            "6.6.87.2-generic\n",
+            "Linux version 6.6.87.2-generic (buildd@lcy01)\n",
+        )
+        .unwrap();
+
+        // A renamed WSL 2 kernel that still carries WSL, as Microsoft asked for that mark.
+        refused_as_wsl(answer(
+            dir.path(),
+            "6.6.87.2-custom-WSL2\n",
+            "Linux version 6.6.87.2-custom-WSL2 (owner@host)\n",
+        ));
+        answer(
+            dir.path(),
+            "6.6.87.2-custom\n",
+            "Linux version 6.6.87.2-custom (owner@host)\n",
+        )
+        .unwrap();
+
+        // Hyper-V as a normal virtual machine keeps the distribution kernel.
+        answer(
+            dir.path(),
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02-amd64-051)\n",
+        )
+        .unwrap();
+        refused_as_wsl(answer(dir.path(), wsl2_release, wsl2_version));
+
+        // systemd left lowercase "microsoft" out, because some cloud kernels carry it.
+        answer(
+            dir.path(),
+            "6.8.0-1018-azure\n",
+            "Linux version 6.8.0-1018-azure (buildd@bos02-amd64-021)\n",
+        )
+        .unwrap();
+        answer(
+            dir.path(),
+            "5.4.0-microsoft-cloud\n",
+            "Linux version 5.4.0-microsoft-cloud (buildd@cloud)\n",
+        )
+        .unwrap();
+        refused_as_wsl(answer(dir.path(), wsl1_release, wsl1_version));
+
+        answer(
+            dir.path(),
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02-amd64-051) #1 SMP KVM\n",
+        )
+        .unwrap();
+        refused_as_wsl(answer(dir.path(), wsl2_release, wsl2_version));
+
+        answer(
+            dir.path(),
+            "7.0.0-48-generic\n",
+            "Linux version 7.0.0-48-generic (buildd@lcy02-amd64-070)\n",
+        )
+        .unwrap();
+        refused_as_wsl(answer(dir.path(), wsl1_release, wsl1_version));
+
+        // Signs that contradict each other: not WSL.
+        answer(dir.path(), wsl2_release, "Linux version 6.8.0-51-generic\n").unwrap();
+        answer(dir.path(), "6.8.0-51-generic\n", wsl2_version).unwrap();
+        answer(
+            dir.path(),
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic\n",
+        )
+        .unwrap();
+        refuse_wsl().unwrap();
+        dir.close().unwrap();
     }
 }

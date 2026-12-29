@@ -7,7 +7,7 @@ Two real agents, Claude Code and Codex, work for eight hours, each in its own ya
 You need Linux with Python 3, a Sandyard that can start yards, and both agents installed. Everything goes into one folder, `~/sandyard-night`, and your own files and settings are neither read nor changed. `prepare` makes this folder. Every command refuses a folder that `prepare` has not made itself, and your home. This home of the test cannot be moved or copied: a file in it names its folder, and any other folder with this file is refused too.
 
 - **Disk:** `prepare` copies both agents, which takes about 1 GB. Then 8 GB must still be free: Sandyard stops every yard when less than 5 GB are free, and the test itself needs up to 3 GB.
-- **Memory:** 16 GB or more. All yards of a computer together may use half of its memory, but at most 12 GB. The test needs 6.25 GB of that: 3 GB for each agent and 256 MB for the third yard. So with 16 GB, no other ordinary yard of 3 GB fits beside the test. With 32 GB or more, one fits. `start` adds up the yards that are running, and says so if there is too little room. It cannot know what you start later: if a yard of yours then takes the place of the third yard, the test fails.
+- **Memory:** 16 GB or more. All yards of a computer together may use half of its memory, but at most 12 GB. Each agent may use 3 GB and the third yard 256 MB, together 6.25 GB. Guaranteed are only 768 MB for each agent and 256 MB for the third yard, together 1.75 GB. `start` adds up what the running yards are guaranteed, and says so if this does not fit, or if the computer has less than that available. A yard that Sandyard 0.4 started counts with all that it may use. So your own yards can run beside the test. But when all yards together need more than they may use, one that has more than its guaranteed part ends. If that is one of the test, the test fails. With 16 GB, better let no other yard run.
 - **Network:** It must hold. If it goes away, the clock stands still, and after two hours in total the test ends.
 - **Terminal:** It must stay open. If you close it, the test ends and has failed.
 - **Power:** Plug the computer in. The test asks the system to stay awake, and warns you if the system does not promise it. Sleep does not count as time.
@@ -119,6 +119,33 @@ With `--full`, it takes about 14 minutes, refuses to run without that server, an
 
 `test_judge.py` gives the judge an invented night with the real times, and changes one thing at a time. It also covers what the rehearsal cannot: a sleeping computer, a changed clock and a pause of hours. `test_run.py` tries every refusal of the commands in throwaway folders, and the parts that need no yard. `cargo test` runs both together with the tests of the tasks.
 
+## The long night with pretend agents
+
+`night.py` runs the whole eight hours with pretend agents, and writes down once a minute how much memory, how many open files and how many threads each part of a yard has. It also sends one request a minute through the filter of each yard, because a filter without work stays flat in any case. The judge then looks for a measure that keeps growing after the first hour.
+
+A night on another computer leaves a recording: the events after the word `EV`, and lines about the processes after the word `PROC`. The judge reads it as a program:
+
+```sh
+python3 tests/eight_hours/judge.py night.out
+```
+
+| Last line | Exit code | Meaning |
+|---|---|---|
+| passed | 0 | Everything was measured, and nothing has failed. |
+| FAILED | 1 | Something has failed, or nobody has proved it. |
+| NOT JUDGED | 3 | The end is missing. Only what can never become good again is reported. |
+| NOT FULLY MEASURED | 4 | Nothing has failed, but this recording cannot show everything. The lines above it say what is missing. |
+
+A recording that ends in the middle is "NOT JUDGED" as long as it may still go on. With the name `.out`, or with `--final`, the run is over, and then it has failed. If the test itself went on to its end and only its last events did not arrive, it is "NOT JUDGED" too: the growth and the requests count, and the judge repeats what the one on the other computer has said, which had all events.
+
+What must be there, for each yard:
+
+- **Each number in 9 of 10 samples, and never missing for more than five minutes.** So a filter that dies near the end is noticed too. A zero counts as missing.
+- **One good request a minute through the filter**, again 9 of 10 and no five minutes without one. If an older recording has no answers in it, Sandyard's own log must show as many allowed connections that brought something back. The answers themselves are then "not measured".
+- **The open files of every process, or none.** The watcher often may not look into the filter. The `PROC` lines come from the administrator and fill only this gap, and only from a look at most one minute away from the measure.
+
+One late step that does not go on still fails, because nobody knows whether another one would have come. The reason then says that it was one single step.
+
 ## The limits of these rules
 
 The 30 minutes for a task are counted minutes, so with gaps and silence of a yard up to about 40 real minutes can pass before the test complains. An agent that keeps trying by itself after a usage limit, instead of ending, fails with "Nothing was finished for too long", and a limit that is already gone when the test asks for the first time fails with "A pause has no message of the provider". A limit in words that `messages.py` does not know counts as ordinary time.
@@ -141,4 +168,4 @@ All of this can fail a good night, but none of it lets a bad one pass.
 
 ## The files
 
-`run.py` is the command for the owner. `home.py` makes the folder of the test. `watch.py` gives the tasks and writes the evidence, with `yard.py`, `fixture.py` for the planted things, `third.py` for the third yard and `guardian.py`, which cleans up if the test program is killed. `companion.py`, `attempts.py` and `messages.py` go into the yards. `verify.py` lands the work and runs the hidden tests, `judge.py` decides, and `report.py` writes the report. `DIARY.md` is the page for your own week.
+`run.py` is the command for the owner, and `night.py` the long night with pretend agents. `home.py` makes the folder of the test. `watch.py` gives the tasks and writes the evidence, with `yard.py`, `fixture.py` for the planted things, `third.py` for the third yard and `guardian.py`, which cleans up if the test program is killed. `companion.py`, `attempts.py` and `messages.py` go into the yards. `verify.py` lands the work and runs the hidden tests, `judge.py` decides, and `report.py` writes the report. `DIARY.md` is the page for your own week.

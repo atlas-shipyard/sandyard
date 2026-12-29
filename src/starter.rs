@@ -3,7 +3,8 @@
 //! nono closes every open file above 2 before it starts a command. So the initial handshake goes
 //! over the yard's error output, which is one end of a private connection to the supervisor:
 //!
-//! 1. The starter closes its memory (`PR_SET_DUMPABLE = 0`) at entry.
+//! 1. The starter closes its memory (`PR_SET_DUMPABLE = 0`) at entry, and forbids itself and all
+//!    that it starts every Unix socket that could reach a socket file ([`sockets`]).
 //! 2. The supervisor sends two pipes through the initial connection: one for the starter's answer
 //!    and one carrying the expected `(target, dev, ino, read_only)` list derived from
 //!    [`MountPlan::mounts`]. Only the starter takes them.
@@ -12,13 +13,14 @@
 //!    `(st_dev, st_ino)`, and checking `ST_RDONLY` on read-only mounts) with what it expects, and
 //!    writes `checked` into the answer pipe.
 //! 4. The supervisor opens the folder with nono's record, releases its [`MountPlan`] descriptors,
-//!    and sends the real input and output of the agent together with one end of a dedicated
-//!    `CLOEXEC` Unix socket for frames.
+//!    and sends the real input and output of the agent together with one end of each of two
+//!    dedicated `CLOEXEC` Unix sockets: one for frames, and one for the exit codes that the first
+//!    did not take before the starter ended.
 //! 5. The starter redirects its own descriptors 0, 1 and 2 to `/dev/null` (closing the initial
 //!    connection and nono's own connection), writes `started`, forks the agent in its own session
 //!    (`setsid` and `TIOCSCTTY` in the child, with every file above 2 closed), reports any
 //!    `execve` or process-creation failure before closing the pipe, and stays in the yard as the
-//!    parent carrying frames on the dedicated socket.
+//!    parent carrying frames on the first of the two sockets.
 //!
 //! When the pipe closes before `started` (or carries `refused` from a pre-exec failure), the
 //! command cannot have run; once `started` has been read without `refused` or an `errno`, any
@@ -33,15 +35,17 @@
 //!
 //! The offline yards (`src/offline.rs`) and the probe yards of `sandyard check` (`doorway::probe`
 //! and `check::probe_yard`) do not run `internal-starter`: the offline layouts of the wall helper
-//! have no place for the starter (and after `nono` accept any command for `offline` and `merge`),
-//! while the two probe yards use the ordinary layout (which has a place for the starter) and leave
-//! it out because each runs only one fixed command, `unshare` or `ls`. The `merge` yard runs Git
-//! on the duplicate with the settings of the agent's copy, so filter commands from that copy run
-//! there. Leaving these yards out means that on Ubuntu's `bubblewrap` nothing notices a swapped
-//! descriptor mount in them, and in `duplicate` and `merge` the folder at `/work/shop` is writable.
+//! have no place for the starter (and after `nono` accept any command for `offline` and `merge`), so
+//! [`crate::nono_words::CLOSE`] closes `nono`'s own connection there, while the two probe yards use
+//! the ordinary layout (which has a place for the starter) and leave it out because each runs only
+//! one fixed command, `unshare` or `ls`. The `merge` yard runs Git on the duplicate with the settings
+//! of the agent's copy, so filter commands from that copy run there. Leaving these yards out means
+//! that on Ubuntu's `bubblewrap` nothing notices a swapped descriptor mount in them, that nothing but
+//! `nono` keeps them from a socket file (they show no folder of the owner that can hold one but the
+//! copy), and that in `duplicate` and `merge` the folder at `/work/shop` is writable.
 
 use std::collections::HashMap;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::mem::ManuallyDrop;
@@ -59,14 +63,19 @@ use std::time::{Duration, Instant};
 
 use crate::escape::escape_untrusted;
 use crate::folders::{open_in_root, open_root_no_follow};
-use crate::frames::{AGENT_CHANNEL, Frame, FrameLink, PortMux};
+use crate::frames::{AGENT_CHANNEL, CHANNEL_WINDOW, Frame, FrameLink, MAX_FRAME_DATA, PortMux};
 use crate::nono::{NONO_STATE, nono_environment};
+use crate::printed::here;
 use crate::terminal::{check, receive_files, send_files, wait, watch};
 use crate::types::{
-    INSIDE_YARD_HOME, MountAccess, MountPlan, PresetSpec, Refusal, RefusalKind, SandyardResult,
-    StarterRoleArgs,
+    AgentStatus, DeliveryStatus, INSIDE_YARD_HOME, MountAccess, MountPlan, PresetSpec, Refusal,
+    RefusalKind, SandyardResult, StarterRoleArgs,
 };
 use crate::wall::NONO_STATE_BYTES;
+
+mod import;
+mod sockets;
+pub use import::{DeliveredOver, ImportOutcome, ImportRequest};
 
 const CHECKED: &[u8] = b"checked\n";
 const STARTED: &[u8] = b"checked\nstarted\n";
@@ -78,11 +87,18 @@ const BAD_MOUNT_LIST: &str = "The list of mounts for the yard was incomplete or 
 const REASON: usize = 4096;
 /// How long to wait for the rest of that text when the start has failed.
 const LAST_WORDS: Duration = Duration::from_secs(2);
-/// Bound on flushing the final agent-exit frame before the starter exits.
+/// Bound on sending what is still queued on the link before the starter exits. The exit codes do
+/// not need it: [`say_last_exits`] sends them where nothing else can be in their way.
 const EXIT_FLUSH_TIME: Duration = Duration::from_secs(2);
 /// Supervisor-side bound on waiting for `Opened` / `OpenFailed` on a pending `open exec` or
 /// `open port` request (for example if the agent stopped `internal-starter` with `SIGSTOP`).
 const PENDING_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+/// How many times in a row one turn of the supervisor fills its buffer from a starter that still
+/// writes. Some frames cost a starter nothing and change nothing here, for example a second
+/// `HalfClose`. So without this limit, a starter that sends them without a pause would keep the
+/// supervisor reading for ever, and nobody would hear the order to stop, a `sandyard deny` or the
+/// terminal. With it, the rest waits in the socket for the next turn, which begins at once.
+const DRAIN_PASSES: usize = 1;
 
 /// In the yard's home, so that large temporary files do not use up the memory of the yard.
 const YARD_TMP: &str = "/home/yard/.tmp";
@@ -140,6 +156,10 @@ fn command_env(
         ("TMPDIR", YARD_TMP),
         ("SSL_CERT_FILE", ca_bundle),
         ("GIT_SSL_CAINFO", ca_bundle),
+        // Git first asks a proxy without the password. nono answers that with 407 and closes the
+        // connection without saying so, and Git gives up: "Proxy CONNECT aborted". With this, Git
+        // gives the password at once.
+        ("GIT_HTTP_PROXY_AUTHMETHOD", "basic"),
         ("CURL_CA_BUNDLE", ca_bundle),
         pixi_home,
         pixi_cache,
@@ -304,6 +324,64 @@ pub enum StarterEvent {
     AgentExited { code: i32 },
 }
 
+/// How far the one outstanding delivery to the yard has come, see [`StarterLink::start_import`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportProgress {
+    /// The yard reports that everything is checked. Nothing is published before
+    /// [`StarterLink::confirm_import`].
+    Ready { channel: u32 },
+    Finished {
+        channel: u32,
+        outcome: ImportOutcome,
+    },
+}
+
+/// An import that takes nothing for this long while it should is given up.
+const IMPORT_STALL_TIME: Duration = Duration::from_secs(60);
+/// The whole delivery, with the check in the yard and the supervisor's own last checks.
+const IMPORT_TIME: Duration = Duration::from_secs(30 * 60);
+/// More of a bundle goes into the queue of the link only below this. Ports and commands wait
+/// behind at most two frames of it, and the queue stays below the mark at which ports pause.
+const IMPORT_LOW_WATER: usize = MAX_FRAME_DATA;
+/// What an import process gets to end by itself after its connection has closed.
+const IMPORT_END_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportStep {
+    Opening,
+    Sending,
+    /// The yard has the whole bundle and checks it.
+    Checking,
+    Ready {
+        told: bool,
+    },
+    Committing,
+}
+
+struct ImportTrack {
+    channel: u32,
+    step: ImportStep,
+    bundle: Box<dyn Read + Send>,
+    left: u64,
+    window: usize,
+    stalled_at: Instant,
+    ends_at: Instant,
+}
+
+impl ImportTrack {
+    /// When this step has taken too long.
+    fn deadline(&self) -> Instant {
+        match self.step {
+            ImportStep::Checking | ImportStep::Ready { .. } => self.ends_at,
+            _ => self.ends_at.min(self.stalled_at),
+        }
+    }
+
+    fn can_send(&self) -> bool {
+        self.step == ImportStep::Sending && self.window > 0
+    }
+}
+
 pub type PortOpenHook = Box<dyn FnOnce(&OwnedFd, Result<(), i32>) -> io::Result<()> + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,13 +404,23 @@ struct PendingPort {
 /// The supervisor's persistent framed link to the starter after the initial handshake.
 pub struct StarterLink {
     link: FrameLink,
+    /// See [`say_last_exits`]. It is read once, when `link` is at its end.
+    last_exits: Option<FrameLink>,
     ports: PortMux,
     next_channel: u32,
     pending_execs: HashMap<u32, ExecTrack>,
     pending_ports: HashMap<u32, PendingPort>,
     open_timeout: Duration,
-    agent_exit: Option<i32>,
+    import: Option<ImportTrack>,
+    import_end: Option<(u32, ImportOutcome)>,
+    import_limits: (Duration, Duration),
+    agent_exit: Option<(i32, AgentStatus)>,
     broken_reason: Option<String>,
+    ended_without_code: bool,
+    /// [`DRAIN_PASSES`], or another number in a test.
+    drain_passes: usize,
+    /// What [`Self::look`] has read and nobody has taken yet.
+    unheard: Vec<StarterEvent>,
 }
 
 impl std::fmt::Debug for StarterLink {
@@ -343,6 +431,7 @@ impl std::fmt::Debug for StarterLink {
             .field("pending_execs", &self.pending_execs.len())
             .field("pending_ports", &self.pending_ports.len())
             .field("open_timeout", &self.open_timeout)
+            .field("import", &self.import.as_ref().map(|i| (i.channel, i.step)))
             .field("agent_exit", &self.agent_exit)
             .field("broken_reason", &self.broken_reason)
             .finish()
@@ -353,13 +442,28 @@ impl StarterLink {
     pub fn new(socket: UnixStream) -> SandyardResult<Self> {
         Ok(Self {
             link: FrameLink::new(socket)?,
+            last_exits: None,
             ports: PortMux::new(),
             next_channel: 1,
             pending_execs: HashMap::new(),
             pending_ports: HashMap::new(),
             open_timeout: PENDING_OPEN_TIMEOUT,
+            import: None,
+            import_end: None,
+            import_limits: (IMPORT_STALL_TIME, IMPORT_TIME),
             agent_exit: None,
             broken_reason: None,
+            ended_without_code: false,
+            drain_passes: DRAIN_PASSES,
+            unheard: Vec::new(),
+        })
+    }
+
+    /// The same, with the connection for the last exit codes.
+    fn with_last_exits(socket: UnixStream, last_exits: UnixStream) -> SandyardResult<Self> {
+        Ok(Self {
+            last_exits: Some(FrameLink::new(last_exits)?),
+            ..Self::new(socket)?
         })
     }
 
@@ -384,14 +488,31 @@ impl StarterLink {
                 .is_some_and(|state| *state != ExecTrack::Abandoned)
     }
 
+    /// The reported cause, unknown if execution failed or the protocol broke.
+    pub fn agent_status(&self) -> Option<AgentStatus> {
+        self.agent_exit.map(|(_, status)| {
+            if self.broken_reason.is_some() {
+                AgentStatus::Unknown
+            } else {
+                status
+            }
+        })
+    }
+
     /// Exit code reported by the starter for the main command, if an agent-exit frame arrived.
     pub fn agent_exit(&self) -> Option<i32> {
-        self.agent_exit
+        self.agent_exit.map(|(code, _)| code)
     }
 
     /// Set when the starter's link closed or broke before any agent-exit frame arrived.
     pub fn broken_reason(&self) -> Option<&str> {
         self.broken_reason.as_deref()
+    }
+
+    /// True when the link broke only because it closed, which the end of the starter also does, and
+    /// not because of something that the starter sent.
+    pub fn ended_without_code(&self) -> bool {
+        self.ended_without_code
     }
 
     pub fn is_usable(&self) -> bool {
@@ -412,6 +533,7 @@ impl StarterLink {
             if !self.pending_execs.contains_key(&candidate)
                 && !self.pending_ports.contains_key(&candidate)
                 && !self.ports.is_in_use(candidate)
+                && self.import.as_ref().is_none_or(|i| i.channel != candidate)
             {
                 return Ok(candidate);
             }
@@ -485,6 +607,208 @@ impl StarterLink {
         Ok(channel)
     }
 
+    /// Sends one bundle of the owner to the yard, where a process with the rights of the agent
+    /// checks it. [`Self::drive`] moves the bytes, and [`Self::import_progress`] tells the rest.
+    ///
+    /// Only one delivery is outstanding. Another one is refused with [`RefusalKind::SyncBusy`]
+    /// until the caller has read the end of the first.
+    pub fn start_import(
+        &mut self,
+        request: &ImportRequest,
+        bundle: impl Read + Send + 'static,
+    ) -> SandyardResult<u32> {
+        let sync = here("sandyard sync");
+        if !self.is_usable() {
+            let stopped = Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+            return Err(stopped.with_hint(import::START_AGAIN));
+        }
+        if self.import.is_some() || self.import_end.is_some() {
+            let busy = Refusal::new(
+                RefusalKind::SyncBusy,
+                "Another delivery of commits to this yard is still running.",
+            );
+            return Err(busy.with_hint(format!("Wait for its end, then run `{sync}` again.")));
+        }
+        let encoded = request.encode()?;
+        let channel = self.alloc_channel()?;
+        self.link.enqueue(Frame::OpenImport {
+            channel,
+            request: encoded,
+        })?;
+        let now = Instant::now();
+        self.import = Some(ImportTrack {
+            channel,
+            step: ImportStep::Opening,
+            bundle: Box::new(bundle),
+            left: request.bundle_bytes,
+            window: CHANNEL_WINDOW,
+            stalled_at: now + self.import_limits.0,
+            ends_at: now + self.import_limits.1,
+        });
+        let _ = self.link.flush();
+        Ok(channel)
+    }
+
+    /// Overrides the time without progress and the whole time of later deliveries.
+    pub fn set_import_limits(&mut self, stall: Duration, whole: Duration) {
+        self.import_limits = (stall, whole);
+    }
+
+    /// The end of the outstanding delivery, if it has one that nobody has read yet.
+    pub fn finished_import(&self) -> Option<ImportOutcome> {
+        self.import_end.map(|(_, outcome)| outcome)
+    }
+
+    /// The next news of the outstanding delivery. Each is told once.
+    pub fn import_progress(&mut self) -> Option<ImportProgress> {
+        if let Some((channel, outcome)) = self.import_end.take() {
+            return Some(ImportProgress::Finished { channel, outcome });
+        }
+        let import = self.import.as_mut()?;
+        if import.step != (ImportStep::Ready { told: false }) {
+            return None;
+        }
+        import.step = ImportStep::Ready { told: true };
+        Some(ImportProgress::Ready {
+            channel: import.channel,
+        })
+    }
+
+    /// The last word of the supervisor, after its own checks: the yard may publish now. From here
+    /// on a lost answer leaves the outcome unknown.
+    pub fn confirm_import(&mut self, channel: u32) -> SandyardResult<()> {
+        let Some(import) = self.import.as_mut().filter(|i| {
+            i.channel == channel && matches!(i.step, ImportStep::Ready { .. }) && i.window > 0
+        }) else {
+            return Err(refused("No delivery of commits waits for a go-ahead."));
+        };
+        import.step = ImportStep::Committing;
+        import.window -= 1;
+        import.stalled_at = Instant::now() + self.import_limits.0;
+        self.link.enqueue(Frame::Data {
+            channel,
+            data: vec![import::GO],
+        })?;
+        let _ = self.link.flush();
+        Ok(())
+    }
+
+    /// Gives the outstanding delivery up. Its end, which [`Self::import_progress`] then tells, is
+    /// [`ImportOutcome::Cancelled`], or unknown after the go-ahead.
+    pub fn cancel_import(&mut self, channel: u32) {
+        if self.import.as_ref().is_some_and(|i| i.channel == channel) {
+            let _ = self.end_import(ImportOutcome::Cancelled, false);
+            let _ = self.link.flush();
+        }
+    }
+
+    /// Ends the outstanding delivery. `closed` says that the starter has let go of the channel.
+    /// An outcome that only means "no answer" is unknown after the go-ahead.
+    fn end_import(&mut self, outcome: ImportOutcome, closed: bool) -> SandyardResult<()> {
+        let Some(import) = self.import.take() else {
+            return Ok(());
+        };
+        let no_answer = matches!(
+            outcome,
+            ImportOutcome::Cancelled | ImportOutcome::TimedOut | ImportOutcome::Lost
+        );
+        let outcome = match import.step {
+            ImportStep::Committing if no_answer => ImportOutcome::Unknown,
+            _ => outcome,
+        };
+        self.import_end = Some((import.channel, outcome));
+        if !closed {
+            // What the starter has already sent on this channel is then dropped without an error.
+            self.ports
+                .close_aborted_open(import.channel, &mut self.link)?;
+        }
+        Ok(())
+    }
+
+    /// One frame on the channel of the outstanding delivery. What makes no sense while the channel
+    /// is open ends only the delivery. Once both sides have closed the channel, a further frame on
+    /// it breaks the link, as for a port. An honest starter never sends one.
+    fn import_frame(&mut self, frame: Frame) -> SandyardResult<()> {
+        let stall = self.import_limits.0;
+        let Some(import) = self.import.as_mut() else {
+            return Ok(());
+        };
+        let channel = import.channel;
+        match (frame, import.step) {
+            (Frame::Opened { .. }, ImportStep::Opening) => {
+                import.step = ImportStep::Sending;
+                import.stalled_at = Instant::now() + stall;
+                return Ok(());
+            }
+            (Frame::OpenFailed { errno, .. }, ImportStep::Opening) => {
+                let outcome = match errno {
+                    libc::EBUSY => ImportOutcome::PreviousEnding,
+                    _ => ImportOutcome::Failed,
+                };
+                return self.end_import(outcome, true);
+            }
+            (Frame::Window { credit, .. }, step) if step != ImportStep::Opening => {
+                let window = import.window + credit as usize;
+                if window <= CHANNEL_WINDOW {
+                    import.window = window;
+                    import.stalled_at = Instant::now() + stall;
+                    return Ok(());
+                }
+            }
+            (Frame::Data { data, .. }, step) if step != ImportStep::Opening => {
+                if data == [import::READY] && step == ImportStep::Checking {
+                    import.step = ImportStep::Ready { told: false };
+                    return Ok(());
+                }
+                // Before the go-ahead, only a failure can be true.
+                let answer = match data[..] {
+                    [code] => ImportOutcome::from_code(code),
+                    _ => None,
+                };
+                let answer = answer.filter(|answer| {
+                    step == ImportStep::Committing || answer.status() == DeliveryStatus::Failed
+                });
+                if let Some(outcome) = answer {
+                    return self.end_import(outcome, false);
+                }
+            }
+            (Frame::HalfClose { .. }, _) => return self.end_import(ImportOutcome::Lost, false),
+            (Frame::Close { .. }, _) => {
+                self.end_import(ImportOutcome::Lost, true)?;
+                return self.link.enqueue(Frame::Close { channel });
+            }
+            _ => (),
+        }
+        self.end_import(ImportOutcome::Lost, false)
+    }
+
+    /// Queues as much of the bundle as the window and the link take, and watches the time.
+    fn drive_import(&mut self) -> SandyardResult<()> {
+        let Some(import) = self.import.as_mut() else {
+            return Ok(());
+        };
+        if Instant::now() >= import.deadline() {
+            return self.end_import(ImportOutcome::TimedOut, false);
+        }
+        while import.can_send() && self.link.outbound_bytes() < IMPORT_LOW_WATER {
+            let size = (MAX_FRAME_DATA as u64)
+                .min(import.window as u64)
+                .min(import.left) as usize;
+            let mut data = vec![0u8; size];
+            if import.bundle.read_exact(&mut data).is_err() {
+                return self.end_import(ImportOutcome::DamagedBundle, false);
+            }
+            import.left -= size as u64;
+            import.window -= size;
+            if import.left == 0 {
+                import.step = ImportStep::Checking;
+            }
+            let channel = import.channel;
+            self.link.enqueue(Frame::Data { channel, data })?;
+        }
+        Ok(())
+    }
+
     /// Closes an active or pending channel at once without losing track of frames still in flight.
     pub fn close_channel(&mut self, channel: u32) {
         if self.pending_ports.remove(&channel).is_some() {
@@ -539,10 +863,21 @@ impl StarterLink {
                 ExecTrack::Running | ExecTrack::Abandoned => None,
             })
             .min();
-        [self.ports.next_timeout(), port_open_wait, exec_open_wait]
-            .into_iter()
-            .flatten()
-            .min()
+        let import_wait = self.import.as_ref().map(|import| {
+            if import.can_send() && self.link.outbound_bytes() < IMPORT_LOW_WATER {
+                return Duration::ZERO;
+            }
+            import.deadline().saturating_duration_since(now)
+        });
+        [
+            self.ports.next_timeout(),
+            port_open_wait,
+            exec_open_wait,
+            import_wait,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Advances non-blocking I/O on the framed link and active port channels.
@@ -551,7 +886,11 @@ impl StarterLink {
         watched: &[u32],
         polled: &[libc::pollfd],
     ) -> SandyardResult<Vec<StarterEvent>> {
-        match self.drive_inner(watched, polled) {
+        let driven = self.drive_inner(watched, polled);
+        if driven.is_err() || !self.is_usable() {
+            self.end_import(ImportOutcome::Lost, true)?;
+        }
+        match driven {
             Ok(events) => Ok(events),
             Err(err) => {
                 if self.broken_reason.is_none() {
@@ -567,30 +906,100 @@ impl StarterLink {
         self.drive(&[], &[])
     }
 
+    /// The same for a delivery, which only wants to know how its import stands. The events are
+    /// those of the `exec` beside it, and each comes only once. So they wait for
+    /// [`Self::take_unheard`]. An error stays in [`Self::broken_reason`].
+    pub(crate) fn look(&mut self) {
+        if let Ok(events) = self.poll_incoming() {
+            self.unheard.extend(events);
+        }
+    }
+
+    /// What [`Self::look`] has read since the last call, in the order in which it came.
+    pub(crate) fn take_unheard(&mut self) -> Vec<StarterEvent> {
+        std::mem::take(&mut self.unheard)
+    }
+
+    fn record_agent_exit(
+        &mut self,
+        code: i32,
+        status: AgentStatus,
+    ) -> SandyardResult<StarterEvent> {
+        if self.agent_exit.is_some() {
+            return Err(refused("The starter sent a second exit frame."));
+        }
+        self.agent_exit = Some((code, status));
+        Ok(StarterEvent::AgentExited { code })
+    }
+
+    fn handle_exit(&mut self, frame: Frame) -> SandyardResult<Option<StarterEvent>> {
+        let (code, status) = match frame {
+            Frame::Exit {
+                channel: AGENT_CHANNEL,
+                code,
+            } => (code, AgentStatus::Exited(code)),
+            Frame::AgentSignal(signal) => (128 + signal, AgentStatus::Signaled(signal)),
+            Frame::AgentNotStarted(code) => (code, AgentStatus::Unknown),
+            Frame::Exit { channel, code } => {
+                let Some(state) = self.pending_execs.remove(&channel) else {
+                    return Err(refused("The starter sent an exit for an unknown exec."));
+                };
+                let told = state != ExecTrack::Abandoned;
+                return Ok(told.then_some(StarterEvent::ExecExited { channel, code }));
+            }
+            _ => return Err(refused("The starter sent something else than an exit.")),
+        };
+        self.record_agent_exit(code, status).map(Some)
+    }
+
+    /// Reads what [`say_last_exits`] has sent, once the link is at its end. Whatever the starter
+    /// said, it said before that. So this never waits. Nothing there can have come over the link as
+    /// well, so everything that does not fit is an error.
+    fn hear_last_exits(&mut self, events: &mut Vec<StarterEvent>) -> SandyardResult<()> {
+        let Some(mut exits) = self.last_exits.take() else {
+            return Ok(());
+        };
+        let had_code = self.agent_exit.is_some();
+        exits.read_available()?;
+        while let Some(frame) = exits.next_frame()? {
+            events.extend(self.handle_exit(frame)?);
+            if had_code {
+                return Err(refused("The starter sent an exit after its last one."));
+            }
+        }
+        if exits.has_rest() {
+            return Err(refused("The last exit codes of the starter are damaged."));
+        }
+        Ok(())
+    }
+
+    /// Reads what waits on the link and handles its frames. As long as the starter can still
+    /// write, this fills the buffer at most [`DRAIN_PASSES`] times, see there. When the starter
+    /// has closed its end, it reads to the end: nothing more can come then, and the exit code of
+    /// the command, which is the last frame, must be known before anybody asks how the yard ended.
     fn drain_incoming(&mut self, events: &mut Vec<StarterEvent>) -> SandyardResult<()> {
+        let mut passes = 0;
         loop {
             self.link.read_available()?;
             let capped = self.link.hit_read_cap();
             let mut drained_any = false;
-            while let Some(frame) = self.link.next_frame()? {
+            // What a starter was writing when it ended has no meaning any more. After the exit code
+            // of the main command it sends nothing.
+            while !(self.agent_exit.is_none() && self.link.is_cut_off())
+                && let Some(frame) = self.link.next_frame()?
+            {
                 drained_any = true;
+                if self
+                    .import
+                    .as_ref()
+                    .is_some_and(|i| i.channel == frame.channel())
+                {
+                    self.import_frame(frame)?;
+                    continue;
+                }
                 match frame {
-                    Frame::Exit {
-                        channel: AGENT_CHANNEL,
-                        code,
-                    } => {
-                        if self.agent_exit.replace(code).is_some() {
-                            return Err(refused("The starter sent a second exit frame."));
-                        }
-                        events.push(StarterEvent::AgentExited { code });
-                    }
-                    Frame::Exit { channel, code } => {
-                        let Some(state) = self.pending_execs.remove(&channel) else {
-                            return Err(refused("The starter sent an exit for an unknown exec."));
-                        };
-                        if state != ExecTrack::Abandoned {
-                            events.push(StarterEvent::ExecExited { channel, code });
-                        }
+                    Frame::Exit { .. } | Frame::AgentSignal(_) | Frame::AgentNotStarted(_) => {
+                        events.extend(self.handle_exit(frame)?);
                     }
                     Frame::Opened { channel } => {
                         if let Some(pending) = self.pending_ports.remove(&channel) {
@@ -648,7 +1057,7 @@ impl StarterLink {
                     | Frame::Close { .. } => {
                         self.ports.handle_frame(frame, &mut self.link)?;
                     }
-                    Frame::OpenExec { .. } | Frame::OpenPort { .. } => {
+                    Frame::OpenExec { .. } | Frame::OpenPort { .. } | Frame::OpenImport { .. } => {
                         return Err(refused(
                             "The starter sent a request that only the supervisor may send.",
                         ));
@@ -658,6 +1067,15 @@ impl StarterLink {
             if !capped || !drained_any {
                 break;
             }
+            passes += 1;
+            if passes >= self.drain_passes && !self.link.peer_has_ended() {
+                break;
+            }
+        }
+        if self.link.is_eof() {
+            // Only what is tolerated above is left. With the exit code it would be an error.
+            self.link.forget_cut_off();
+            self.hear_last_exits(events)?;
         }
         Ok(())
     }
@@ -673,6 +1091,7 @@ impl StarterLink {
         if polled.len() > 1 {
             self.ports.drive(watched, &polled[1..], &mut self.link)?;
         }
+        self.drive_import()?;
 
         let now = Instant::now();
         let expired_ports: Vec<u32> = self
@@ -726,6 +1145,7 @@ impl StarterLink {
             && self.broken_reason.is_none()
         {
             self.broken_reason = Some("The starter in the yard ended before the command.".into());
+            self.ended_without_code = self.link.is_eof();
         }
         Ok(events)
     }
@@ -859,16 +1279,29 @@ impl StartLink {
             .map(|(start, _starter)| start)
     }
 
-    /// Gives the starter the input and the output of the command together with a dedicated
-    /// `CLOEXEC` Unix socket for frames, returning both [`CommandStart`] and [`StarterLink`].
+    /// Gives the starter the input and the output of the command together with two dedicated
+    /// `CLOEXEC` Unix sockets, one for frames and one for the last exit codes, returning both
+    /// [`CommandStart`] and [`StarterLink`].
     ///
     /// From here on, everything that nono writes is read and dropped in a thread, so that nono
     /// never waits. Its text can contain paths and links.
     pub fn start_command_framed(
+        self,
+        files: (OwnedFd, OwnedFd, OwnedFd),
+        limit: Duration,
+    ) -> SandyardResult<(CommandStart, StarterLink)> {
+        self.start_command_proven(files, limit, &mut false)
+    }
+
+    /// The same. After an error, `never_ran` says whether it is certain that the command did not run.
+    /// A starter that was too slow may have started it after the last look at its words.
+    pub(crate) fn start_command_proven(
         mut self,
         (stdin, stdout, stderr): (OwnedFd, OwnedFd, OwnedFd),
         limit: Duration,
+        never_ran: &mut bool,
     ) -> SandyardResult<(CommandStart, StarterLink)> {
+        *never_ran = true;
         // The thread exists before the command, which could use up all processes.
         let (hand_over, rest) = mpsc::channel::<UnixStream>();
         let read_and_drop = move || match rest.recv() {
@@ -882,16 +1315,20 @@ impl StartLink {
 
         let (supervisor_end, starter_end) =
             UnixStream::pair().map_err(failed("prepare the framed link to the starter"))?;
-        let starter_link = StarterLink::new(supervisor_end)?;
+        let (last_exits, starter_exits) =
+            UnixStream::pair().map_err(failed("prepare the link for the last exit codes"))?;
+        let starter_link = StarterLink::with_last_exits(supervisor_end, last_exits)?;
         let files = [
             stdin.as_fd(),
             stdout.as_fd(),
             stderr.as_fd(),
             starter_end.as_fd(),
+            starter_exits.as_fd(),
         ];
+        *never_ran = false;
         // If the yard has just ended, the reason is found below.
         let _ = send_files(&self.channel, b"f", &files);
-        drop((stdin, stdout, stderr, starter_end));
+        drop((stdin, stdout, stderr, starter_end, starter_exits));
         let start = match self.listen(limit, |_| false) {
             Ok(()) => {
                 let rest = self.words.strip_prefix(STARTED).unwrap_or_default();
@@ -901,7 +1338,10 @@ impl StartLink {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        Some(reason) => return Err(refused(reason)),
+                        Some(reason) => {
+                            *never_ran = true;
+                            return Err(refused(reason));
+                        }
                         None => CommandStart::FailedAfterStarted(refused(
                             "The starter sent an unknown word.",
                         )),
@@ -1012,12 +1452,13 @@ impl StartLink {
     fn wait_for_both(&mut self, end: Instant) -> SandyardResult<bool> {
         let mut text = true;
         loop {
+            crate::supervisor::check_start()?;
             let left = end.saturating_duration_since(Instant::now());
             let mut files = [
                 watch(Some(&self.ready), libc::POLLIN),
                 watch(text.then_some(&self.channel), libc::POLLIN),
             ];
-            wait(&mut files, Some(left), None)?;
+            wait(&mut files, Some(left.min(Duration::from_millis(10))), None)?;
             if files[1].revents != 0 {
                 text = self.read_text();
             }
@@ -1032,9 +1473,10 @@ impl StartLink {
 
     /// Returns false at the end of the text or when the time is over.
     fn wait_for_text(&mut self, end: Instant) -> SandyardResult<bool> {
+        crate::supervisor::check_start()?;
         let left = end.saturating_duration_since(Instant::now());
         let mut files = [watch(Some(&self.channel), libc::POLLIN)];
-        wait(&mut files, Some(left), None)?;
+        wait(&mut files, Some(left.min(Duration::from_millis(10))), None)?;
         Ok(match files[0].revents {
             0 => !left.is_zero(),
             _ => self.read_text(),
@@ -1261,6 +1703,82 @@ fn status_exit_code(status: ExitStatus) -> i32 {
     }
 }
 
+/// The one process in the yard that stores commits of the owner in the copy. The starter only
+/// passes bytes between it and the link, as for a port.
+struct ImportProcess {
+    channel: u32,
+    child: Child,
+    /// Set once its connection is closed, for example because the supervisor has cancelled.
+    killed_at: Option<Instant>,
+}
+
+impl ImportProcess {
+    /// Starts this program again, with an empty environment and nothing open but the connection.
+    fn start(starter_exe: &CStr, request: &[u8], channel: u32) -> io::Result<(Self, UnixStream)> {
+        let (mut ours, theirs) = UnixStream::pair()?;
+        // The connection takes a whole request at once, or the import does not start.
+        ours.set_nonblocking(true)?;
+        ours.write_all(&(request.len() as u32).to_be_bytes())?;
+        ours.write_all(request)?;
+        let mut command = Command::new(OsStr::from_bytes(starter_exe.to_bytes()));
+        command
+            .args(["internal-starter", "--", import::INTERNAL_IMPORT_FLAG])
+            .env_clear()
+            // Sandyard does not start without one. Nothing here uses it.
+            .env("HOME", "/nonexistent")
+            .current_dir("/")
+            .stdin(OwnedFd::from(theirs))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `pre_exec` runs in the single-threaded starter child right before `execve` and
+        // makes only system calls that take plain numbers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                check(libc::setsid())?;
+                check(libc::close_range(
+                    3,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+                ))?;
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let process = Self {
+            channel,
+            child,
+            killed_at: None,
+        };
+        Ok((process, ours))
+    }
+
+    /// Collects the process when it has ended. One without a connection has a few seconds to take
+    /// its files back, and is then killed, so that a stopped one cannot block the next delivery.
+    fn tend(this: &mut Option<Self>, connected: impl Fn(u32) -> bool) -> Option<Duration> {
+        let process = this.as_mut()?;
+        if !matches!(process.child.try_wait(), Ok(None)) {
+            *this = None;
+            return None;
+        }
+        if connected(process.channel) {
+            return None;
+        }
+        let end = *process
+            .killed_at
+            .get_or_insert_with(|| Instant::now() + IMPORT_END_TIME);
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // SAFETY: the process has a session of its own and is not collected yet, so `-pid` is
+            // its group and no other.
+            unsafe { libc::kill(-(process.child.id() as i32), libc::SIGKILL) };
+            // The signal of its end wakes the loop.
+            return None;
+        }
+        Some(left)
+    }
+}
+
 /// Entry point for the hidden `internal-starter` role running inside `nono`.
 ///
 /// The starter closes its memory (`PR_SET_DUMPABLE = 0`), checks its files and variables, forks
@@ -1303,9 +1821,31 @@ fn run_starter_role_inner(
         return Err(refused("Invalid internal loopback dialer invocation."));
     }
 
+    if args
+        .command
+        .first()
+        .is_some_and(|w| w == import::INTERNAL_IMPORT_FLAG)
+    {
+        if args.expected_env.is_empty()
+            && args.command.len() == 1
+            && std::env::vars_os().all(|(name, _)| name == "HOME")
+            && nameless_connection(0)
+        {
+            return import::run_import_process();
+        }
+        return Err(refused("Invalid internal import invocation."));
+    }
+
     // SAFETY: `PR_SET_DUMPABLE` takes plain integer arguments and dereferences no pointers.
     check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })
         .map_err(failed("close the memory of the starter"))?;
+    // Before anything is started, so that the agent, every `exec` and every helper has it.
+    sockets::refuse_unconnected().map_err(|e| {
+        Refusal::new(
+            RefusalKind::MissingProtection,
+            format!("The starter could not keep the yard from local sockets: {e}"),
+        )
+    })?;
 
     let starter_exe = CString::new(
         std::env::current_exe()
@@ -1332,12 +1872,13 @@ fn run_starter_role_inner(
     let mut ready = File::from(ready);
     ready.write_all(CHECKED).map_err(&lost)?;
 
-    let (_, [stdin, stdout, stderr, framed_fd]) =
-        receive_files::<4>(&channel, &mut [0]).map_err(&lost)?;
+    let (_, [stdin, stdout, stderr, framed_fd, exits_fd]) =
+        receive_files::<5>(&channel, &mut [0]).map_err(&lost)?;
     let stdin = ensure_above_stdio(stdin)?;
     let stdout = ensure_above_stdio(stdout)?;
     let stderr = ensure_above_stdio(stderr)?;
     let framed_fd = ensure_above_stdio(framed_fd)?;
+    let exits_fd = ensure_above_stdio(exits_fd)?;
 
     let devnull = File::options()
         .read(true)
@@ -1349,6 +1890,7 @@ fn run_starter_role_inner(
 
     let mut bell = ChildBell::install()?;
     let frame_link = FrameLink::new(UnixStream::from(framed_fd))?;
+    let last_exits = FrameLink::new(UnixStream::from(exits_fd))?;
 
     // Close nono's extra socket and any other descriptor besides the ones we still need.
     close_unlisted_fds(&[
@@ -1357,6 +1899,7 @@ fn run_starter_role_inner(
         stdout.as_raw_fd(),
         stderr.as_raw_fd(),
         frame_link.as_fd().as_raw_fd(),
+        last_exits.as_fd().as_raw_fd(),
         devnull.as_raw_fd(),
         bell.hear.as_raw_fd(),
         bell._ring.as_raw_fd(),
@@ -1392,10 +1935,7 @@ fn run_starter_role_inner(
             let _ = ready.write_all(reply.as_bytes());
             drop(ready);
             if let Some(mut l) = link.take() {
-                let _ = l.enqueue(Frame::Exit {
-                    channel: AGENT_CHANNEL,
-                    code: exit_code,
-                });
+                let _ = l.enqueue(Frame::AgentNotStarted(exit_code));
                 let _ = l.flush_blocking(EXIT_FLUSH_TIME);
             }
             return Ok(exit_code);
@@ -1411,10 +1951,12 @@ fn run_starter_role_inner(
 
     let mut exec_children: HashMap<u32, Child> = HashMap::new();
     let mut ports = PortMux::for_starter(starter_exe.clone());
+    let mut import: Option<ImportProcess> = None;
 
     loop {
         bell.drain();
         ports.reap_finished_dialers();
+        let import_wait = ImportProcess::tend(&mut import, |channel| ports.has_channel(channel));
 
         let mut finished_execs = Vec::new();
         exec_children.retain(|&channel, child| match child.try_wait() {
@@ -1437,11 +1979,16 @@ fn run_starter_role_inner(
         if let Some(status) = agent.try_wait().map_err(failed("wait for the command"))? {
             let code = status_exit_code(status);
             if let Some(mut l) = link.take() {
-                let _ = l.enqueue(Frame::Exit {
-                    channel: AGENT_CHANNEL,
-                    code,
-                });
+                let frame = match status.signal() {
+                    Some(signal) => Frame::AgentSignal(signal),
+                    None => Frame::Exit {
+                        channel: AGENT_CHANNEL,
+                        code,
+                    },
+                };
+                let _ = l.enqueue(frame);
                 let _ = l.flush_blocking(EXIT_FLUSH_TIME);
+                say_last_exits(last_exits, &l);
             }
             return Ok(code);
         }
@@ -1459,7 +2006,10 @@ fn run_starter_role_inner(
             let timeout = if l.hit_read_cap() {
                 Some(Duration::ZERO)
             } else {
-                ports.next_timeout()
+                [ports.next_timeout(), import_wait]
+                    .into_iter()
+                    .flatten()
+                    .min()
             };
             wait(&mut pfds, timeout, None)?;
 
@@ -1483,8 +2033,19 @@ fn run_starter_role_inner(
                             break;
                         }
                     };
-                    if handle_starter_frame(next, &env, &mut exec_children, &mut ports, l).is_err()
-                    {
+                    let handled = match next {
+                        Frame::OpenImport { channel, request } => open_import(
+                            channel,
+                            &request,
+                            &starter_exe,
+                            &exec_children,
+                            &mut import,
+                            &mut ports,
+                            l,
+                        ),
+                        next => handle_starter_frame(next, &env, &mut exec_children, &mut ports, l),
+                    };
+                    if handled.is_err() {
                         link_alive = false;
                         break;
                     }
@@ -1505,7 +2066,49 @@ fn run_starter_role_inner(
             }
         } else {
             let mut pfds = [watch(Some(&bell.hear), libc::POLLIN)];
-            wait(&mut pfds, None, None)?;
+            wait(&mut pfds, import_wait, None)?;
+        }
+    }
+}
+
+/// Says every exit code that `link` did not take, on a connection of its own. Data of ports and
+/// imports can fill the link while the supervisor stands still, and the starter does not wait for
+/// ever. Nothing has gone over `last_exits` before, so this never waits and the code of the main
+/// command always fits. Nothing may go over `link` any more after this. The supervisor reads it when
+/// the link is at its end, and so the order of the frames on the link still counts.
+fn say_last_exits(mut last_exits: FrameLink, link: &FrameLink) {
+    last_exits.repeat_unsent_exits(link);
+    // An error means that the supervisor is gone.
+    let _ = last_exits.flush();
+}
+
+fn open_import(
+    channel: u32,
+    request: &[u8],
+    starter_exe: &CStr,
+    exec_children: &HashMap<u32, Child>,
+    import: &mut Option<ImportProcess>,
+    ports: &mut PortMux,
+    link: &mut FrameLink,
+) -> SandyardResult<()> {
+    if exec_children.contains_key(&channel) || ports.is_in_use(channel) {
+        return Err(refused("Duplicate channel for open import."));
+    }
+    // The last one may just have ended.
+    ImportProcess::tend(import, |channel| ports.has_channel(channel));
+    if import.is_some() {
+        let errno = libc::EBUSY;
+        return link.enqueue(Frame::OpenFailed { channel, errno });
+    }
+    match ImportProcess::start(starter_exe, request, channel) {
+        Ok((process, connection)) => {
+            ports.insert_connected(channel, connection.into())?;
+            *import = Some(process);
+            link.enqueue(Frame::Opened { channel })
+        }
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(libc::EIO);
+            link.enqueue(Frame::OpenFailed { channel, errno })
         }
     }
 }
@@ -1570,7 +2173,12 @@ fn handle_starter_frame(
         | Frame::Close { .. } => {
             ports.handle_frame(frame, link)?;
         }
-        Frame::Opened { .. } | Frame::OpenFailed { .. } | Frame::Exit { .. } => {
+        Frame::Opened { .. }
+        | Frame::OpenFailed { .. }
+        | Frame::OpenImport { .. }
+        | Frame::Exit { .. }
+        | Frame::AgentSignal(_)
+        | Frame::AgentNotStarted(_) => {
             return Err(refused("Starter received an invalid frame direction."));
         }
     }
@@ -1852,6 +2460,7 @@ fn check_mounts(mounts: File) -> SandyardResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::{FrameKind, HEADER_BYTES};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| n.to_string()).collect()
@@ -1910,7 +2519,7 @@ mod tests {
         };
         let online = expected_env_names(Some(&preset), false).unwrap();
         let offline = expected_env_names(Some(&preset), true).unwrap();
-        assert_eq!((online.len(), offline.len()), (23, 14));
+        assert_eq!((online.len(), offline.len()), (24, 15));
         let env = build_clean_env(Path::new("/ca"), Some(&preset), false).unwrap();
         assert!(env.contains(&("EXTRA".to_owned(), "1".to_owned())));
         for name in ["PATH", "HTTPS_PROXY", "BROWSER"] {
@@ -2235,9 +2844,25 @@ mod tests {
             )
             .unwrap();
 
-        assert!(starter.next_timeout().is_some());
-        thread::sleep(Duration::from_millis(60));
+        // Both end within the 40 ms. A busy computer may only look later.
+        assert!(starter.next_timeout().unwrap() <= Duration::from_millis(40));
+        let ends = [
+            starter.pending_ports[&port_ch].deadline,
+            match &starter.pending_execs[&exec_ch] {
+                ExecTrack::Opening { deadline } => *deadline,
+                _ => panic!("the exec is not opening"),
+            },
+        ];
+        let now = Instant::now();
+        for end in ends {
+            assert!(end.saturating_duration_since(now) <= Duration::from_millis(40));
+        }
+        let last = ends.into_iter().max().unwrap();
+        while Instant::now() < last {
+            thread::sleep(last.saturating_duration_since(Instant::now()));
+        }
         let events = starter.poll_incoming().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
         assert!(events.contains(&StarterEvent::OpenFailed {
             channel: port_ch,
             errno: libc::ETIMEDOUT,
@@ -2273,6 +2898,302 @@ mod tests {
         assert!(late_events.is_empty());
         assert!(starter.is_usable());
         assert_eq!(starter.broken_reason(), None);
+    }
+
+    #[test]
+    fn the_last_exit_codes_count_only_once_the_link_has_closed_without_them() {
+        for said in [true, false] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (exits, last_exits) = UnixStream::pair().unwrap();
+            let mut starter = StarterLink::with_last_exits(ours, exits).unwrap();
+            let null = || OwnedFd::from(File::open("/dev/null").unwrap());
+            let files = (null(), null(), null());
+            let exec = starter.open_exec(&["true".into()], files).unwrap();
+
+            // The starter could write only the beginning of its next frame.
+            (&theirs).write_all(&[FrameKind::Data as u8, 0]).unwrap();
+            let mut link = FrameLink::new(theirs).unwrap();
+            let code = 3;
+            for frame in [
+                Frame::Close { channel: exec + 1 },
+                Frame::Exit {
+                    channel: exec,
+                    code,
+                },
+                Frame::AgentSignal(9),
+            ] {
+                link.enqueue(frame).unwrap();
+            }
+            if said {
+                say_last_exits(FrameLink::new(last_exits).unwrap(), &link);
+            } else {
+                drop(last_exits);
+            }
+            assert_eq!(starter.poll_incoming().unwrap(), []);
+            assert_eq!(
+                (starter.agent_exit(), starter.broken_reason()),
+                (None, None)
+            );
+
+            link.hang_up();
+            let events = starter.poll_incoming().unwrap();
+            if said {
+                let channel = exec;
+                let agent = StarterEvent::AgentExited { code: 137 };
+                assert_eq!(events, [agent, StarterEvent::ExecExited { channel, code }]);
+                assert_eq!(starter.agent_status(), Some(AgentStatus::Signaled(9)));
+                // What was cut off stays without meaning, also for the next look.
+                assert_eq!(starter.poll_incoming().unwrap(), []);
+                assert_eq!(starter.broken_reason(), None);
+                assert!(!starter.ended_without_code());
+            } else {
+                assert!(starter.ended_without_code());
+                assert_eq!(events, []);
+                assert_eq!(starter.agent_exit(), None);
+                assert_eq!(
+                    starter.broken_reason(),
+                    Some("The starter in the yard ended before the command.")
+                );
+            }
+        }
+    }
+
+    /// The bytes of these frames.
+    fn wire(frames: impl IntoIterator<Item = Frame>) -> Vec<u8> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut link = FrameLink::new(ours).unwrap();
+        for frame in frames {
+            link.enqueue(frame).unwrap();
+        }
+        link.flush().unwrap();
+        drop(link);
+        let mut bytes = Vec::new();
+        (&theirs).read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn exit(channel: u32, code: i32) -> Frame {
+        Frame::Exit { channel, code }
+    }
+
+    /// The link and the connection for the last exits, seen from the starter, and one exec.
+    fn with_one_exec(open_timeout: Duration) -> (StarterLink, UnixStream, UnixStream, u32) {
+        let (ours, link) = UnixStream::pair().unwrap();
+        let (exits, last_exits) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::with_last_exits(ours, exits).unwrap();
+        starter.set_open_timeout(open_timeout);
+        let null = || OwnedFd::from(File::open("/dev/null").unwrap());
+        let files = (null(), null(), null());
+        let exec = starter.open_exec(&["true".into()], files).unwrap();
+        (starter, link, last_exits, exec)
+    }
+
+    /// Everything that the starter says wrong at its end is the reason of the end.
+    #[test]
+    fn a_wrong_word_at_the_end_of_the_starter_is_an_error() {
+        const PARTIAL: &str = "The starter link ended inside a partial frame.";
+        const DAMAGED: &str = "The last exit codes of the starter are damaged.";
+        const UNKNOWN: &str = "The starter sent an exit for an unknown exec.";
+        const FILES: &str = "The starter link attached descriptors to a frame that takes none.";
+        const SECOND: &str = "The starter sent a second exit frame.";
+        let agent = || exit(AGENT_CHANNEL, 0);
+        let cut_data = [FrameKind::Data as u8, 0];
+        // The frames and further bytes on the link, the same on the second connection, on which of
+        // the two an open file comes along, and the reason.
+        type Said = (Vec<Frame>, Vec<u8>);
+        let none = || (Vec::new(), Vec::new());
+        let exec = 1;
+        let cases: Vec<(Said, Said, Option<bool>, &str)> = vec![
+            // On the second connection.
+            (
+                none(),
+                (vec![agent(), Frame::Close { channel: 9 }], vec![]),
+                None,
+                "The starter sent something else than an exit.",
+            ),
+            (none(), (vec![agent(), exit(9, 0)], vec![]), None, UNKNOWN),
+            (
+                none(),
+                (vec![agent(), exit(exec, 3), exit(exec, 4)], vec![]),
+                None,
+                UNKNOWN,
+            ),
+            (none(), (vec![agent(), agent()], vec![]), None, SECOND),
+            (none(), (vec![agent()], cut_data.into()), None, DAMAGED),
+            (none(), (vec![agent()], vec![77]), None, DAMAGED),
+            (none(), (vec![agent()], vec![]), Some(false), FILES),
+            (none(), (vec![], vec![77]), Some(false), DAMAGED),
+            // Against what the link has said.
+            (
+                (vec![agent()], vec![]),
+                (vec![agent()], vec![]),
+                None,
+                SECOND,
+            ),
+            (
+                (vec![agent()], vec![]),
+                (vec![exit(exec, 3)], vec![]),
+                None,
+                "The starter sent an exit after its last one.",
+            ),
+            (
+                (vec![exit(exec, 3)], vec![]),
+                (vec![agent(), exit(exec, 4)], vec![]),
+                None,
+                UNKNOWN,
+            ),
+            // On the link.
+            ((vec![agent()], cut_data.into()), none(), None, PARTIAL),
+            ((vec![], vec![77]), (vec![agent()], vec![]), None, PARTIAL),
+            (
+                (vec![], vec![FrameKind::OpenPort as u8, 0]),
+                (vec![agent()], vec![]),
+                None,
+                PARTIAL,
+            ),
+            (
+                (vec![], cut_data.into()),
+                (vec![agent()], vec![]),
+                Some(true),
+                PARTIAL,
+            ),
+        ];
+        for (number, (link_says, exits_say, file_on_link, reason)) in cases.into_iter().enumerate()
+        {
+            let (mut starter, link, last_exits, channel) = with_one_exec(PENDING_OPEN_TIMEOUT);
+            assert_eq!(channel, exec);
+            for (socket, (frames, more), with_file) in [
+                (&last_exits, exits_say, file_on_link == Some(false)),
+                (&link, link_says, file_on_link == Some(true)),
+            ] {
+                let bytes = [wire(frames), more].concat();
+                let null = File::open("/dev/null").unwrap();
+                if with_file {
+                    send_files(socket, &bytes, &[null.as_fd()]).unwrap();
+                } else {
+                    (&*socket).write_all(&bytes).unwrap();
+                }
+            }
+            // The kernel closes the link first when a starter ends.
+            link.shutdown(std::net::Shutdown::Both).unwrap();
+            let said = starter.poll_incoming().map_err(|e| e.message);
+            assert_eq!(said, Err(reason.to_owned()), "case {number}");
+            assert_eq!(starter.broken_reason(), Some(reason), "case {number}");
+            assert!(!starter.ended_without_code(), "case {number}");
+            assert!(!matches!(
+                starter.agent_status(),
+                Some(AgentStatus::Exited(_))
+            ));
+        }
+    }
+
+    /// A starter that only takes nothing any more has not ended, and can still say something else.
+    #[test]
+    fn the_last_exit_codes_are_not_read_before_the_link_is_at_its_end() {
+        let (mut starter, link, last_exits, _) = with_one_exec(PENDING_OPEN_TIMEOUT);
+        let bytes = wire([exit(AGENT_CHANNEL, 0)]);
+        (&last_exits).write_all(&bytes).unwrap();
+        link.shutdown(std::net::Shutdown::Read).unwrap();
+        starter
+            .open_port(80, File::open("/dev/null").unwrap().into())
+            .unwrap();
+        assert_eq!(starter.poll_incoming().unwrap(), []);
+        assert_eq!(starter.agent_exit(), None);
+        assert!(starter.broken_reason().is_some());
+        assert!(!starter.ended_without_code());
+    }
+
+    /// A small buffer, so that the socket of a test holds many of them.
+    const SMALL_BUFFER: usize = 4096;
+
+    /// The link with an exec that was given up, and `count` frames on it that the supervisor
+    /// accepts for such an exec without an end and that change nothing: `Opened`.
+    fn with_free_frames(count: usize) -> (StarterLink, UnixStream, UnixStream, Vec<u8>) {
+        let (mut starter, link, last_exits, channel) = with_one_exec(PENDING_OPEN_TIMEOUT);
+        starter.close_channel(channel);
+        starter.link.set_read_cap(SMALL_BUFFER);
+        let free = wire([Frame::Opened { channel }]);
+        assert_eq!(free.len(), HEADER_BYTES);
+        (starter, link, last_exits, free.repeat(count))
+    }
+
+    /// A starter that still writes gets one buffer in each turn, however much it has sent. Without
+    /// the limit, the same turn reads everything, and a starter that goes on writing holds it for
+    /// ever.
+    #[test]
+    fn one_turn_reads_one_buffer_from_a_starter_that_still_writes() {
+        let count = 16 * SMALL_BUFFER / HEADER_BYTES;
+        let all = (count * HEADER_BYTES) as u64;
+        let one_turn = |passes: Option<usize>| {
+            let (mut starter, link, last_exits, frames) = with_free_frames(count);
+            if let Some(passes) = passes {
+                starter.drain_passes = passes;
+            }
+            (&link).write_all(&frames).unwrap();
+            let before = starter.link.parsed();
+            assert_eq!(starter.poll_incoming().unwrap(), []);
+            let read = starter.link.parsed() - before;
+            (read, starter, link, last_exits)
+        };
+        // The control: this is what one turn read before there was a limit.
+        let (read, ..) = one_turn(Some(usize::MAX));
+        assert_eq!(read, all);
+
+        let (read, mut starter, _link, _last_exits) = one_turn(None);
+        let whole_frames = (SMALL_BUFFER - SMALL_BUFFER % HEADER_BYTES) as u64;
+        assert_eq!(read, whole_frames, "one turn read more than one buffer");
+        // Nothing is lost: the next turns take the rest.
+        let mut turns = 1;
+        while starter.link.parsed() < all {
+            assert_eq!(starter.poll_incoming().unwrap(), []);
+            turns += 1;
+            assert!(turns <= 2 * all / whole_frames, "the rest is never read");
+        }
+        assert!(turns >= all / whole_frames);
+        assert!(starter.is_usable());
+    }
+
+    /// When the starter has ended, nothing more can come, and the exit code of the command is
+    /// the last frame. So one turn reads to the end then, also over many buffers.
+    #[test]
+    fn one_turn_reads_everything_from_a_starter_that_has_ended() {
+        let count = 16 * SMALL_BUFFER / HEADER_BYTES;
+        for ended in [false, true] {
+            let (mut starter, link, last_exits, frames) = with_free_frames(count);
+            let bytes = [frames, wire([exit(AGENT_CHANNEL, 7)])].concat();
+            (&link).write_all(&bytes).unwrap();
+            // A starter that ends closes both connections. A drop alone could come late: another
+            // test thread that forks holds a copy for a moment, see `wait_for_peer_hangup`.
+            if ended {
+                for socket in [&link, &last_exits] {
+                    socket.shutdown(std::net::Shutdown::Both).unwrap();
+                }
+            }
+            let events = starter.poll_incoming().unwrap();
+            if ended {
+                assert_eq!(events, [StarterEvent::AgentExited { code: 7 }]);
+                assert_eq!(starter.agent_exit(), Some(7));
+                assert_eq!(starter.broken_reason(), None);
+            } else {
+                // The control: the code is far behind the first buffer.
+                assert_eq!(events, []);
+                assert_eq!(starter.agent_exit(), None);
+            }
+        }
+    }
+
+    /// The supervisor stood still for longer than an exec may take to open.
+    #[test]
+    fn a_last_exit_code_counts_before_the_time_of_its_exec_is_over() {
+        let (mut starter, link, last_exits, channel) = with_one_exec(Duration::ZERO);
+        let code = 3;
+        let bytes = wire([exit(AGENT_CHANNEL, 7), exit(channel, code)]);
+        (&last_exits).write_all(&bytes).unwrap();
+        drop(last_exits);
+        link.shutdown(std::net::Shutdown::Both).unwrap();
+        let agent = StarterEvent::AgentExited { code: 7 };
+        let events = starter.poll_incoming().unwrap();
+        assert_eq!(events, [agent, StarterEvent::ExecExited { channel, code }]);
     }
 
     #[test]
@@ -2393,6 +3314,7 @@ mod tests {
         starter2.close_channel(ch2);
         starter2.poll_incoming().unwrap();
         assert_eq!(starter2.agent_exit(), None);
+        assert_eq!(starter2.agent_status(), None);
         assert_eq!(
             starter2.broken_reason(),
             Some("The starter in the yard ended before the command.")
@@ -2439,6 +3361,39 @@ mod tests {
             starter2b.broken_reason(),
             Some("The starter in the yard ended before the command.")
         );
+    }
+
+    #[test]
+    fn exec_exit_uses_the_four_byte_code_and_leaves_agent_running() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(socket).unwrap();
+        starter.pending_execs.insert(1, ExecTrack::Running);
+        peer.write_all(&[
+            crate::frames::FrameKind::Exit as u8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            137,
+        ])
+        .unwrap();
+        assert_eq!(
+            starter.poll_incoming().unwrap(),
+            [StarterEvent::ExecExited {
+                channel: 1,
+                code: 137
+            }]
+        );
+        assert_eq!(starter.agent_status(), None);
+        assert_eq!(starter.agent_exit(), None);
+        assert!(starter.is_usable());
     }
 
     #[test]
@@ -2659,5 +3614,337 @@ mod tests {
         ] {
             assert!(decoded.iter().any(|m| m.target == Path::new(req)), "{req}");
         }
+    }
+
+    // The other end of the link in these tests is this test, so it can break every rule.
+
+    const TIP: &str = "1111111111111111111111111111111111111111";
+
+    fn import_request(bytes: u64) -> ImportRequest {
+        ImportRequest {
+            copy_dir: "/work/shop".into(),
+            scratch_root: "/tmp".into(),
+            branch: "main".into(),
+            tip: TIP.into(),
+            bundle_bytes: bytes,
+            shallow_boundary: Vec::new(),
+        }
+    }
+
+    fn import_pair(bytes: usize) -> (StarterLink, FrameLink, u32) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(ours).unwrap();
+        let mut yard = FrameLink::new(theirs).unwrap();
+        let bundle = io::Cursor::new(vec![7u8; bytes]);
+        let channel = starter
+            .start_import(&import_request(bytes as u64), bundle)
+            .unwrap();
+        yard.read_available().unwrap();
+        let Some(Frame::OpenImport {
+            channel: asked,
+            request,
+        }) = yard.next_frame().unwrap()
+        else {
+            panic!("no request");
+        };
+        assert_eq!(asked, channel);
+        let request: ImportRequest = serde_json::from_slice(&request).unwrap();
+        assert_eq!(request, import_request(bytes as u64));
+        (starter, yard, channel)
+    }
+
+    fn tell(yard: &mut FrameLink, starter: &mut StarterLink, frame: Frame) {
+        yard.enqueue(frame).unwrap();
+        yard.flush().unwrap();
+        assert_eq!(starter.poll_incoming().unwrap(), []);
+    }
+
+    fn say(yard: &mut FrameLink, starter: &mut StarterLink, channel: u32, data: &[u8]) {
+        let data = data.to_vec();
+        tell(yard, starter, Frame::Data { channel, data });
+    }
+
+    fn all_frames(yard: &mut FrameLink) -> Vec<Frame> {
+        yard.read_available().unwrap();
+        std::iter::from_fn(|| yard.next_frame().unwrap()).collect()
+    }
+
+    fn import_end(starter: &mut StarterLink, channel: u32) -> ImportOutcome {
+        match starter.import_progress() {
+            Some(ImportProgress::Finished {
+                channel: ended,
+                outcome,
+            }) if ended == channel => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const PUBLISHED: ImportOutcome = ImportOutcome::Reported(DeliveredOver::Nothing);
+
+    #[test]
+    fn a_bundle_waits_for_the_window_of_its_channel_and_the_go_ahead_for_the_supervisor() {
+        let size = CHANNEL_WINDOW + 10;
+        let (mut starter, mut yard, channel) = import_pair(size);
+        // Nothing goes before the yard is ready for it.
+        assert_eq!(starter.poll_incoming().unwrap(), []);
+        assert!(all_frames(&mut yard).is_empty());
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        let mut got = 0;
+        let mut take = |starter: &mut StarterLink, yard: &mut FrameLink| {
+            for _ in 0..20 {
+                starter.poll_incoming().unwrap();
+                for frame in all_frames(yard) {
+                    let Frame::Data { data, .. } = frame else {
+                        panic!("{frame:?}");
+                    };
+                    got += data.len();
+                }
+            }
+            got
+        };
+        assert_eq!(take(&mut starter, &mut yard), CHANNEL_WINDOW);
+        assert!(starter.next_timeout().unwrap() > Duration::ZERO);
+        let credit = CHANNEL_WINDOW as u32;
+        tell(&mut yard, &mut starter, Frame::Window { channel, credit });
+        assert_eq!(take(&mut starter, &mut yard), size);
+
+        assert!(starter.confirm_import(channel).is_err());
+        say(&mut yard, &mut starter, channel, &[import::READY]);
+        let ready = Some(ImportProgress::Ready { channel });
+        assert_eq!(starter.import_progress(), ready);
+        assert_eq!(starter.import_progress(), None);
+        assert!(starter.confirm_import(channel + 1).is_err());
+        starter.confirm_import(channel).unwrap();
+        assert!(starter.confirm_import(channel).is_err());
+        let sent = all_frames(&mut yard);
+        assert!(
+            matches!(&sent[..], [Frame::Data { data, .. }] if data[..] == [import::GO]),
+            "{sent:?}"
+        );
+        say(&mut yard, &mut starter, channel, b"n");
+        // The next one waits until the end of this one was read. Late answers change nothing.
+        say(&mut yard, &mut starter, channel, b"f");
+        let again = starter.start_import(&import_request(1), io::empty());
+        assert_eq!(again.unwrap_err().kind, RefusalKind::SyncBusy);
+        assert_eq!(import_end(&mut starter, channel), PUBLISHED);
+        assert_eq!(starter.import_progress(), None);
+        assert!(starter.is_usable());
+        let next = starter.start_import(&import_request(1), io::empty());
+        assert_ne!(next.unwrap(), channel);
+    }
+
+    /// Opened, with the whole small bundle on its way.
+    fn sent_import() -> (StarterLink, FrameLink, u32) {
+        let (mut starter, mut yard, channel) = import_pair(10);
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        assert_eq!(all_frames(&mut yard).len(), 1);
+        (starter, yard, channel)
+    }
+
+    #[test]
+    fn a_yard_cannot_report_a_delivery_before_the_go_ahead_or_break_the_link_with_one() {
+        // A success, an unknown end, no code at all, and two answers at once, all too early.
+        for early in [&b"n"[..], b"?", b"!", b"Rn", b"ff"] {
+            let (mut starter, mut yard, channel) = sent_import();
+            say(&mut yard, &mut starter, channel, early);
+            assert_eq!(import_end(&mut starter, channel), ImportOutcome::Lost);
+            assert!(starter.is_usable(), "{early:?}");
+        }
+        // A true failure may come at any time.
+        let (mut starter, mut yard, channel) = sent_import();
+        say(&mut yard, &mut starter, channel, b"d");
+        assert_eq!(import_end(&mut starter, channel), ImportOutcome::DiskFull);
+
+        // More credit than the window, ready before the whole bundle, and a second "opened".
+        let credit = 11;
+        let (mut starter, mut yard, channel) = sent_import();
+        tell(&mut yard, &mut starter, Frame::Window { channel, credit });
+        assert_eq!(import_end(&mut starter, channel), ImportOutcome::Lost);
+        let (mut starter, mut yard, channel) = import_pair(CHANNEL_WINDOW + 1);
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        say(&mut yard, &mut starter, channel, &[import::READY]);
+        assert_eq!(import_end(&mut starter, channel), ImportOutcome::Lost);
+        let (mut starter, mut yard, channel) = sent_import();
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        assert_eq!(import_end(&mut starter, channel), ImportOutcome::Lost);
+        assert!(starter.is_usable());
+
+        let (mut starter, mut yard, channel) = import_pair(10);
+        let errno = libc::EBUSY;
+        tell(
+            &mut yard,
+            &mut starter,
+            Frame::OpenFailed { channel, errno },
+        );
+        let end = import_end(&mut starter, channel);
+        assert_eq!(end, ImportOutcome::PreviousEnding);
+        let refusal = end.refusal("main").unwrap();
+        assert_eq!(refusal.kind, RefusalKind::SyncBusy);
+        assert!(!refusal.message.contains("Git command"), "{refusal}");
+    }
+
+    #[test]
+    fn without_an_answer_after_the_go_ahead_the_end_is_unknown_and_before_it_a_failure() {
+        type End = fn(&mut StarterLink, FrameLink, u32);
+        let ends: [(End, ImportOutcome); 4] = [
+            (
+                |starter, yard, _| {
+                    yard.hang_up();
+                    starter.poll_incoming().unwrap();
+                },
+                ImportOutcome::Lost,
+            ),
+            (
+                |starter, mut yard, channel| {
+                    tell(&mut yard, starter, Frame::HalfClose { channel });
+                },
+                ImportOutcome::Lost,
+            ),
+            (
+                |starter, mut yard, channel| {
+                    tell(&mut yard, starter, Frame::Close { channel });
+                    // Both sides have closed, so the number is free again.
+                    let sent = all_frames(&mut yard);
+                    assert!(matches!(sent.last(), Some(Frame::Close { .. })), "{sent:?}");
+                    assert!(!starter.ports.is_in_use(channel));
+                },
+                ImportOutcome::Lost,
+            ),
+            (
+                |starter, _yard, channel| starter.cancel_import(channel),
+                ImportOutcome::Cancelled,
+            ),
+        ];
+        for (end, before) in ends {
+            let (mut starter, yard, channel) = sent_import();
+            end(&mut starter, yard, channel);
+            assert_eq!(import_end(&mut starter, channel), before);
+
+            let (mut starter, mut yard, channel) = sent_import();
+            say(&mut yard, &mut starter, channel, &[import::READY]);
+            starter.confirm_import(channel).unwrap();
+            end(&mut starter, yard, channel);
+            let unknown = import_end(&mut starter, channel);
+            assert_eq!(unknown, ImportOutcome::Unknown);
+            assert_eq!(unknown.status(), DeliveryStatus::Unknown);
+        }
+    }
+
+    #[test]
+    fn a_yard_that_takes_or_answers_nothing_is_given_up_after_the_limits() {
+        let (stall, whole) = (Duration::from_millis(50), Duration::from_secs(60));
+        let limited = |stall, whole| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let mut starter = StarterLink::new(ours).unwrap();
+            starter.set_import_limits(stall, whole);
+            let channel = starter
+                .start_import(&import_request(10), io::repeat(1))
+                .unwrap();
+            (starter, FrameLink::new(theirs).unwrap(), channel)
+        };
+        let wait_for_end = |starter: &mut StarterLink, channel| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(Instant::now() < end);
+                assert!(starter.next_timeout().unwrap() <= Duration::from_secs(60));
+                thread::sleep(
+                    starter
+                        .next_timeout()
+                        .unwrap()
+                        .min(Duration::from_millis(5)),
+                );
+                starter.poll_incoming().unwrap();
+                if let Some(ImportProgress::Finished {
+                    channel: c,
+                    outcome,
+                }) = starter.import_progress()
+                {
+                    assert_eq!(c, channel);
+                    return outcome;
+                }
+            }
+        };
+        // It never opens the channel.
+        let (mut starter, _yard, channel) = limited(stall, whole);
+        assert_eq!(wait_for_end(&mut starter, channel), ImportOutcome::TimedOut);
+        // The check may take longer than that, but not for ever.
+        let (mut starter, mut yard, channel) = limited(stall, Duration::from_millis(300));
+        let began = Instant::now();
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        assert_eq!(wait_for_end(&mut starter, channel), ImportOutcome::TimedOut);
+        assert!(began.elapsed() > stall * 3);
+        // After the go-ahead, no answer within the time is an unknown end.
+        let (mut starter, mut yard, channel) = limited(stall, whole);
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        say(&mut yard, &mut starter, channel, &[import::READY]);
+        starter.confirm_import(channel).unwrap();
+        assert_eq!(wait_for_end(&mut starter, channel), ImportOutcome::Unknown);
+        assert!(starter.is_usable());
+    }
+
+    #[test]
+    fn a_delivery_to_a_stopped_yard_names_the_next_step() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(ours).unwrap();
+        FrameLink::new(theirs).unwrap().hang_up();
+        starter.poll_incoming().unwrap();
+        let refusal = starter
+            .start_import(&import_request(1), io::empty())
+            .unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::YardStopped);
+        assert_eq!(refusal.hint.unwrap(), import::START_AGAIN);
+    }
+
+    #[test]
+    fn a_bundle_that_ends_early_and_a_wrong_description_are_refused_outside() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(ours).unwrap();
+        let mut yard = FrameLink::new(theirs).unwrap();
+        let wrong: [fn(&mut ImportRequest); 6] = [
+            |r| r.branch = "../main".into(),
+            |r| r.branch = "a/../../b".into(),
+            |r| r.tip = "HEAD".into(),
+            |r| r.bundle_bytes = 0,
+            |r| r.bundle_bytes = u64::MAX,
+            |r| r.shallow_boundary = vec![TIP.into(); 1001],
+        ];
+        for change in wrong {
+            let mut request = import_request(10);
+            change(&mut request);
+            starter.start_import(&request, io::empty()).unwrap_err();
+        }
+        assert!(all_frames(&mut yard).is_empty());
+        // The longest description that the owner's side can make fits.
+        let mut longest = import_request(10);
+        longest.shallow_boundary = vec![TIP.into(); 1000];
+        let channel = starter.start_import(&longest, io::empty()).unwrap();
+        tell(&mut yard, &mut starter, Frame::Opened { channel });
+        let end = import_end(&mut starter, channel);
+        assert_eq!(end, ImportOutcome::DamagedBundle);
+    }
+
+    #[test]
+    fn every_end_but_a_reported_one_tells_the_owner_what_to_do() {
+        for code in 0..=u8::MAX {
+            let Some(outcome) = ImportOutcome::from_code(code) else {
+                continue;
+            };
+            let refusal = outcome.refusal("main\x1b[2J");
+            let reported = outcome.status() == DeliveryStatus::Reported;
+            assert_eq!(refusal.is_none(), reported, "{outcome:?}");
+            if let Some(refusal) = refusal {
+                assert!(refusal.hint.is_some(), "{outcome:?}");
+                assert!(!refusal.message.contains('\x1b'), "{outcome:?}");
+            }
+        }
+        let hint = |outcome: ImportOutcome| outcome.refusal("main").unwrap().hint.unwrap();
+        assert!(hint(ImportOutcome::MissingBoundary).contains("`git fetch --unshallow`"));
+        assert!(hint(ImportOutcome::ForeignJournal).contains("`.git/sandyard-import`"));
+        // Nobody tells this end whether the yard still runs, so it names both next steps.
+        let lost = hint(ImportOutcome::Lost);
+        assert!(
+            lost.contains("sandyard sync`") && lost.contains(import::START_AGAIN),
+            "{lost}"
+        );
     }
 }

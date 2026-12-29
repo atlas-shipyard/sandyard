@@ -9,12 +9,7 @@ use sandyard::{
     tools::Owner,
     types::*,
 };
-use std::{
-    env, fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-    process::Command,
-};
+use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command};
 use yard::Yard;
 
 fn preset() -> PresetSpec {
@@ -60,7 +55,8 @@ fn only_the_two_servers_and_the_yard_account() {
 fn codex_gets_the_blocked_server_instructions() {
     let p = preset();
     let hint = "If a download or a connection fails, read /run/sandyard/blocked. It names \
-                each blocked server and the command the owner can use to allow it.";
+                each blocked server and the command the owner can use to allow it. \
+                Read /run/sandyard/yard.txt for this yard's current limits and access.";
     assert_eq!(p.blocked_hint_instruction, hint);
     let instruction = format!("developer_instructions={hint:?}");
     assert!(
@@ -192,8 +188,7 @@ fn refusal_explains_that_preset_files_are_restored() {
 
 fn plant(path: &Path, data: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, data).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::write(path, data, 0o755);
 }
 
 #[test]
@@ -203,11 +198,7 @@ fn without_a_terminal_or_account_refuse_before_starting() {
     let program = tools.join("codex");
     let marker = yard.base.join("started");
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    let src = program.with_extension("src");
-    fs::write(&src, format!("#!/bin/sh\ntouch {marker:?}\n")).unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
-    helpers::install(&src, &program);
-    fs::remove_file(&src).unwrap();
+    helpers::write(&program, format!("#!/bin/sh\ntouch {marker:?}\n"), 0o755);
     assert!(
         Command::new(&program)
             .env_clear()
@@ -315,6 +306,431 @@ fn program_selection_does_not_run_shims_or_node() {
     );
 }
 
+/// A false home with Codex as its own installer leaves it, and with the things of the owner that lie
+/// beside it. `~/.codex` can be a link, and then `real` is where it leads.
+struct Native {
+    yard: Yard,
+    home: std::path::PathBuf,
+    /// `~/.codex/packages/standalone`.
+    standalone: std::path::PathBuf,
+    release: std::path::PathBuf,
+}
+
+const RELEASE: &str = "0.177.3-x86_64-unknown-linux-musl";
+
+impl Native {
+    fn new() -> Self {
+        Self::behind(".codex")
+    }
+
+    fn behind(real: &str) -> Self {
+        let yard = Yard::new();
+        let home = yard.base.join("owner");
+        let codex = home.join(real);
+        fs::create_dir_all(&codex).unwrap();
+        if real != ".codex" {
+            symlink(&codex, home.join(".codex")).unwrap();
+        }
+        for name in ["auth.json", "config.toml", "sessions/one", "state.sqlite"] {
+            plant(&codex.join(name), "planted");
+        }
+        let standalone = codex.join("packages/standalone");
+        let release = standalone.join("releases").join(RELEASE);
+        for name in ["bin/codex", "codex-path/rg", "codex-resources/bwrap"] {
+            plant(&release.join(name), "#!/bin/sh\n");
+        }
+        plant(&release.join("codex-package.json"), "{}");
+        symlink("bin/codex", release.join("codex")).unwrap();
+        let native = Self {
+            yard,
+            home,
+            standalone,
+            release,
+        };
+        native.select(&native.release);
+        fs::create_dir_all(native.home.join(".local/bin")).unwrap();
+        let link = native.home.join(".local/bin/codex");
+        symlink(
+            native
+                .home
+                .join(".codex/packages/standalone/current/bin/codex"),
+            link,
+        )
+        .unwrap();
+        native
+    }
+
+    /// Sets the link `current`, as the installer does.
+    fn select(&self, release: &Path) {
+        let current = self.standalone.join("current");
+        let _ = fs::remove_file(&current);
+        symlink(release, current).unwrap();
+    }
+
+    fn owner(&self) -> Owner {
+        let home = |k: &str| (k == "HOME").then(|| self.home.clone().into());
+        Owner::new(&self.home, home, &SandyardPaths::with_base(&self.yard.base)).unwrap()
+    }
+
+    fn find(&self) -> SandyardResult<std::path::PathBuf> {
+        let search = self.home.join(".local/bin");
+        find_agent_program(&preset(), &[], &self.owner(), Some(search.as_os_str()))
+    }
+
+    /// The control: outside of a yard, the owner's shell starts what the link leads to.
+    fn starts_outside(&self) -> bool {
+        let link = self.home.join(".local/bin/codex");
+        Command::new(link).env_clear().status().unwrap().success()
+    }
+
+    /// The message, and the next step, which must have `step`.
+    fn refused(&self, step: &str) -> String {
+        assert!(self.starts_outside());
+        let e = self.find().unwrap_err();
+        assert_eq!(e.kind, RefusalKind::SetupFailed);
+        let hint = e.hint.unwrap();
+        assert!(hint.contains(step), "{hint}");
+        // Nobody has listed a tool folder here.
+        for text in [&e.message, &hint] {
+            assert!(
+                !text.contains("tool folder") && !text.contains("tool_dirs"),
+                "{text}"
+            );
+        }
+        e.message
+    }
+}
+
+#[test]
+fn codex_from_its_own_installer_is_found_without_a_setting() {
+    for real in [".codex", "settings/codex"] {
+        let native = Native::behind(real);
+        assert!(native.starts_outside());
+        let program = native.release.join("bin/codex");
+        assert_eq!(native.find().unwrap(), program, "{real}");
+        // A terminal from before the installation does not know the folder of the link yet.
+        let owner = native.owner();
+        let found = find_agent_program(&preset(), &[], &owner, None).unwrap();
+        assert_eq!(found, program, "{real}");
+        // The folder of the link can be a tool folder, for example because of another agent.
+        let tools = [yard::open(&native.home.join(".local/bin")).unwrap()];
+        let found = find_agent_program(&preset(), &tools, &owner, None).unwrap();
+        assert_eq!(found, program, "{real}");
+        // Releases from before the folder `bin` have the program at their top.
+        fs::remove_file(native.release.join("codex")).unwrap();
+        fs::rename(&program, native.release.join("codex")).unwrap();
+        fs::remove_dir(native.release.join("bin")).unwrap();
+        let found = find_agent_program(&preset(), &[], &owner, None).unwrap();
+        assert_eq!(found, native.release.join("codex"), "{real}");
+    }
+
+    // Only `HOME` counts, as for the installer. The home that the system knows is not searched.
+    let native = Native::new();
+    let other = native.yard.base.join("other");
+    fs::create_dir(&other).unwrap();
+    let paths = SandyardPaths::with_base(&native.yard.base);
+    let home = |k: &str| (k == "HOME").then(|| other.clone().into());
+    let owner = Owner::new(&native.home, home, &paths).unwrap();
+    let e = find_agent_program(&preset(), &[], &owner, None).unwrap_err();
+    assert!(e.message.contains("is not installed where"), "{e}");
+    let bin = native.home.join(".local/bin");
+    find_agent_program(&preset(), &[], &owner, Some(bin.as_os_str())).unwrap_err();
+
+    // A program of the system still comes first, and the message says how to change that.
+    let native = Native::new();
+    let system = Path::new("/usr/bin/true");
+    let search = native.home.join(".local/bin");
+    let note = passed_over(
+        &preset(),
+        &[],
+        &native.owner(),
+        Some(search.as_os_str()),
+        system,
+    );
+    let note = note.unwrap();
+    let native = format!(
+        "a yard should start {:?}.",
+        native.release.join("bin/codex")
+    );
+    assert!(
+        note.contains("a yard takes \"/usr/bin/true\" first") && note.ends_with(&native),
+        "{note}"
+    );
+}
+
+/// The folder of the program itself can stand in `PATH`, without the link of the installer.
+#[test]
+fn a_release_in_the_path_is_named_when_the_system_comes_first() {
+    let native = Native::new();
+    let search = native.standalone.join("current/bin");
+    let system = Path::new("/usr/bin/true");
+    let search = Some(search.as_os_str());
+    let note = passed_over(&preset(), &[], &native.owner(), search, system).unwrap();
+    assert!(
+        note.contains("a yard takes \"/usr/bin/true\" first"),
+        "{note}"
+    );
+}
+
+#[test]
+fn only_a_release_of_codex_itself_is_shown() {
+    let outside = "which is not the program of a release there";
+    let again = "Run Codex's own installer again";
+
+    // The link leads to another place, also to the whole `~/.codex` or to another package of it.
+    for place in ["tools/any", ".codex", ".codex/packages/daemon/releases/1"] {
+        let native = Native::new();
+        let place = native.home.join(place);
+        plant(&place.join("bin/codex"), "#!/bin/sh\n");
+        native.select(&place);
+        let message = native.refused(again);
+        assert!(message.contains(outside), "{place:?}: {message}");
+        assert!(
+            message.contains("your sign-in lies in it"),
+            "{place:?}: {message}"
+        );
+        native.select(&native.release);
+        native.find().unwrap();
+    }
+
+    // The release itself is a link that leads out.
+    let native = Native::new();
+    let elsewhere = native.home.join("elsewhere");
+    fs::rename(&native.release, &elsewhere).unwrap();
+    symlink(&elsewhere, &native.release).unwrap();
+    assert!(native.refused(again).contains(outside));
+
+    // The same folders below another one of `~/.codex` are not those of the installer.
+    let native = Native::new();
+    let decoy = native
+        .home
+        .join(".codex/other/packages/standalone/releases/1");
+    plant(&decoy.join("bin/codex"), "#!/bin/sh\n");
+    native.select(&decoy);
+    let message = native.refused(again);
+    let reason = format!("The Codex release {decoy:?} is not in the folder of the releases");
+    assert!(message.contains(&reason), "{message}");
+    // Others could change the program.
+    use std::os::unix::fs::PermissionsExt;
+    let native = Native::new();
+    let open = fs::Permissions::from_mode(0o777);
+    fs::set_permissions(native.standalone.join("releases"), open).unwrap();
+    let message = native.refused("chmod go-w");
+    assert!(message.contains("others can write to"), "{message}");
+
+    // `~/.codex` leads into another secret place.
+    let native = Native::behind(".dots/codex");
+    let message = native.refused("Move it out of there");
+    assert!(
+        message.contains(".dots") && message.contains("is, holds or lies in"),
+        "{message}"
+    );
+}
+
+/// The name of a release comes from the disk, and the list of mounts writes some letters in another
+/// way.
+#[test]
+fn a_release_whose_name_cannot_be_shown_is_refused_with_its_reason() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for name in ["1\n2", "1\t2", "1\x1b[31m", "1\u{202e}2"].map(str::as_bytes) {
+        for name in [name, b"1\xff2"] {
+            let native = Native::new();
+            let release = native.release.with_file_name(OsStr::from_bytes(name));
+            fs::rename(&native.release, &release).unwrap();
+            native.select(&release);
+            let message = native.refused("Run Codex's own installer again");
+            assert!(
+                message.contains("has letters in its path that cannot be shown"),
+                "{message}"
+            );
+            assert!(
+                !message.contains(['\n', '\t', '\x1b', '\u{202e}']),
+                "{message:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_with_something_of_a_person_is_refused() {
+    let step = "Delete this file, or move it away if you need it. Or delete the whole folder";
+    for name in [
+        "auth.json",
+        "bin/auth.json.bak",
+        "codex-resources/AUTH.JSON",
+        "codex-resources/deep/auth.json",
+        "bin/.credentials.json",
+        ".env",
+        ".env.local",
+        "config.toml",
+        "any/environments.toml",
+        "hooks.json",
+        "history.jsonl",
+        "state_5.sqlite",
+        "state_5.sqlite-wal",
+        "any/one.sqlite3",
+        "one.db",
+        "one.db-journal",
+    ] {
+        let native = Native::new();
+        native.find().unwrap();
+        plant(&native.release.join(name), "planted");
+        let message = native.refused(step);
+        assert!(
+            message.contains(&format!("holds {name:?}. Codex keeps")),
+            "{name}: {message}"
+        );
+    }
+
+    // The sign-in under another name. It can itself be a link.
+    for (is_link, name) in [
+        (false, "auth.json"),
+        (false, ".credentials.json"),
+        (true, "auth.json"),
+    ] {
+        let native = Native::new();
+        let sign_in = native.home.join(".codex").join(name);
+        plant(&sign_in, "planted");
+        let real = native.home.join("real-sign-in");
+        if is_link {
+            fs::rename(&sign_in, &real).unwrap();
+            symlink(&real, &sign_in).unwrap();
+        }
+        let real = if is_link { real } else { sign_in };
+        native.find().unwrap();
+        fs::hard_link(real, native.release.join("codex-path/NOTICE")).unwrap();
+        let message = native.refused(step);
+        assert!(
+            message.contains("\"codex-path/NOTICE\", which is your sign-in"),
+            "{message}"
+        );
+    }
+
+    // A new version of Codex may bring anything else. A link shows nothing in a yard.
+    let native = Native::new();
+    for name in [
+        "LICENSE",
+        "README.md",
+        "skills/one/SKILL.md",
+        "plugins/one/plugin.json",
+        "rules/one",
+        "prompts/one.md",
+        "agents/one.md",
+        "new/libsqlite.so",
+        "auth.json.d/one",
+    ] {
+        plant(&native.release.join(name), "of the release");
+    }
+    let sign_in = native.home.join(".codex/auth.json");
+    symlink(&sign_in, native.release.join("new/link")).unwrap();
+    // The look does not go through a linked folder either.
+    symlink(
+        native.home.join(".codex"),
+        native.release.join("new/folder"),
+    )
+    .unwrap();
+    native.find().unwrap();
+}
+
+/// Another `CODEX_HOME` is a folder like any other: the owner lists it, and then it starts.
+#[test]
+fn a_release_of_another_codex_home_starts_from_its_tool_folder() {
+    let native = Native::new();
+    let release = native.home.join("cx/packages/standalone/releases/1");
+    let bin = release.join("bin");
+    plant(&bin.join("codex"), "#!/bin/sh\n");
+    let search = Some(bin.as_os_str());
+    let owner = native.owner();
+    for dir in [&bin, &release] {
+        let tools = [yard::open(dir).unwrap()];
+        let found = find_agent_program(&preset(), &tools, &owner, search).unwrap();
+        assert_eq!(found, bin.join("codex"));
+    }
+    fs::remove_file(native.standalone.join("current")).unwrap();
+    let e = find_agent_program(&preset(), &[], &owner, search).unwrap_err();
+    assert!(e.message.contains("needs folders"), "{e}");
+}
+
+/// The exception is only for the program that `sandyard run codex` starts. No list opens it.
+#[test]
+fn the_folders_of_codex_stay_closed_for_every_list() {
+    let native = Native::new();
+    let owner = native.owner();
+    let codex = native.home.join(".codex");
+    for dir in [
+        &native.release,
+        &native.release.join("bin"),
+        &native.standalone,
+        &codex.join("sessions"),
+        &codex,
+    ] {
+        let e = sandyard::tools::validate_tool_dirs(std::slice::from_ref(dir), &owner).unwrap_err();
+        let expected =
+            format!("The tool folder {dir:?} is, holds or lies in the real place of {codex:?}");
+        assert_eq!(e.message, expected);
+    }
+    // The control: a folder beside it is no secret.
+    let tools = native.home.join("tools");
+    fs::create_dir(&tools).unwrap();
+    sandyard::tools::validate_tool_dirs(&[tools], &owner).unwrap();
+    // Another agent that a link leads there gets nothing either.
+    let link = native.home.join(".local/bin/claude");
+    symlink(native.release.join("bin/codex"), link).unwrap();
+    let claude = get_preset(PresetKind::Claude).unwrap();
+    let search = native.home.join(".local/bin");
+    find_agent_program(&claude, &[], &owner, Some(search.as_os_str())).unwrap_err();
+}
+
+/// The whole program, up to the last answer before a yard: without a sign-in and a terminal it
+/// refuses only after it has found Codex.
+#[test]
+fn a_start_and_a_preview_know_codex_from_its_own_installer() {
+    let native = Native::new();
+    let sandyard = |words: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("HOME", &native.home)
+            .env("PATH", native.home.join(".local/bin"))
+            .env("XDG_RUNTIME_DIR", &native.yard.home)
+            .current_dir(&native.yard.copy)
+            .args(words)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let line = format!(
+        "Codex from its own installer, shown read-only: {:?}\n",
+        native.release
+    );
+    let (code, shown, err) = sandyard(&["run", "--dry-run", "codex"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains(&line), "{shown}");
+    let (_, other, _) = sandyard(&["run", "--dry-run", "claude"]);
+    assert!(
+        other.starts_with("Preview") && !other.contains(".codex"),
+        "{other}"
+    );
+    let (code, _, err) = sandyard(&["run", "codex"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    assert!(
+        err.starts_with("sandyard: refused: sign-in-required\n"),
+        "{err}"
+    );
+
+    // With a sign-in in the release, neither says that it would be shown.
+    plant(&native.release.join("auth.json"), "planted");
+    let (code, shown, err) = sandyard(&["run", "--dry-run", "codex"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!shown.contains("own installer"), "{shown}");
+    let (_, _, err) = sandyard(&["run", "codex"]);
+    assert!(
+        err.starts_with("sandyard: refused: setup-failed\n")
+            && err.contains("holds \"auth.json\". Codex keeps a sign-in"),
+        "{err}"
+    );
+}
+
 // Run the same writes on the very same paths before and after the read-only mounts.
 const WRITES: &str = r#"
 import errno, sys
@@ -371,7 +787,8 @@ def challenge():
         request = whole(conn)
         assert request.startswith(b'CONNECT auth.openai.com:443 '), request
         conn.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
-        with tls.wrap_socket(conn,server_side=True) as link:
+        link = tls.wrap_socket(conn,server_side=True)
+        try:
             request = whole(link)
             # Codex can ask for the token before its code is read from the screen. Nobody has
             # signed in, so the answer is "not yet", as the real server gives it.
@@ -382,6 +799,12 @@ def challenge():
                 status = b'200 OK'
                 body = b'{"device_auth_id":"fake","user_code":"TEST-1234","interval":"30"}'
             link.sendall(b'HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n'%(status,len(body))+body)
+            try:
+                link.unwrap()
+            except OSError:
+                pass
+        finally:
+            link.close()
 
 def screen(args, word):
     pid, fd = pty.fork()
@@ -465,11 +888,6 @@ fn real_codex_in_an_offline_yard() {
         return;
     };
     assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    assert!(
-        fs::read_to_string("/etc/os-release")
-            .unwrap()
-            .contains("ID=ubuntu")
-    );
     let mut yard = Yard::new();
     let program = program.to_str().unwrap();
     yard.tools.push(Path::new(program).parent().unwrap().into());
@@ -530,11 +948,6 @@ fn real_codex_in_an_offline_yard() {
 fn codex_welcome_screen_and_stop() {
     use helpers::{failpoints, owner, terminal::Window};
     assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    assert!(
-        fs::read_to_string("/etc/os-release")
-            .unwrap()
-            .contains("ID=ubuntu")
-    );
     let program = std::path::PathBuf::from(env::var_os("SANDYARD_TEST_CODEX").unwrap());
     let tools = program.parent().unwrap();
     let owner = owner::Owner::new().unwrap();
@@ -595,15 +1008,28 @@ fn key_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-fn add_test_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) {
+/// A repository with no commit, as the project that gets the grants.
+fn new_project(dir: &Path) -> ProjectIdentity {
+    fs::create_dir_all(dir).unwrap();
+    let made = helpers::git::git_command(dir).args(["init", "-q"]).status();
+    assert!(made.unwrap().success());
+    sandyard::yards::identify_project(dir).unwrap()
+}
+
+/// `sandyard key add --project PROJECT`, with the key on its standard input.
+fn add_test_key(paths: &SandyardPaths, project: &Path, binding: &KeyBinding, key: &str) {
+    // A start that comes later finds no older store.
+    sandyard::upgrade::require(paths).unwrap();
     let mut input = std::io::Cursor::new(format!("{key}\n").into_bytes());
-    sandyard::keys::run_key_add_with(
+    sandyard::keys::run_key_add_scoped_with(
         paths,
         binding,
+        &[project.to_owned()],
         false,
         &mut input,
         &mut std::io::sink(),
         &mut std::io::sink(),
+        None,
         None,
     )
     .unwrap();
@@ -634,13 +1060,13 @@ fn var_value<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
 fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
     use sandyard::folders::ensure_private_dir;
     use sandyard::presets::apply_key_route_command;
-    use sandyard::routes::plan_routes_for_preset;
+    use sandyard::routes::plan_project_routes;
 
     let dir = key_tempdir();
     let paths = SandyardPaths::with_base(dir.path());
     ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
     let yard_id = YardId::new("codex-1").unwrap();
-    let project_id = "cd".repeat(32);
+    let project = new_project(&dir.path().join("project"));
     let p = preset();
     let rules = Rules {
         allowed_servers: p.default_servers.clone(),
@@ -648,12 +1074,13 @@ fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
     };
 
     // Without any key: nothing changes and sign-in servers stay on the list.
-    let none = plan_routes_for_preset(
+    let none = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Codex),
+        &[],
     )
     .unwrap();
     assert!(none.routes.is_empty());
@@ -668,15 +1095,17 @@ fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
     // Codex activates the key route automatically while keeping api.openai.com closed directly.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &openai_binding("openai", "Authorization"),
         "sk-proj-madeup-test-key-for-codex-plan",
     );
-    let plan = plan_routes_for_preset(
+    let plan = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Codex),
+        &[],
     )
     .unwrap();
     let key_route = plan.preset_key().expect("active Codex key route");
@@ -733,22 +1162,24 @@ fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
     }
 
     // A non-preset run without api.openai.com on its server list does not get the key route (K02).
-    let non_preset = plan_routes_for_preset(&paths, &project_id, &yard_id, &rules, None).unwrap();
+    let non_preset = plan_project_routes(&paths, &project, &yard_id, &rules, None, &[]).unwrap();
     assert!(non_preset.routes.is_empty());
     assert!(non_preset.preset_key().is_none());
 
     // Custom header uses env_http_headers instead of env_key.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &openai_binding("openai", "X-API-Key"),
         "sk-proj-madeup-custom-hdr",
     );
-    let custom_plan = plan_routes_for_preset(
+    let custom_plan = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Codex),
+        &[],
     )
     .unwrap();
     let mut custom_cmd = p.command.clone();
@@ -771,15 +1202,17 @@ fn codex_key_route_plan_activates_automatically_and_closes_direct_host() {
     // Two keys bound to api.openai.com:443 refuse as ambiguous.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &openai_binding("openai-two", "Authorization"),
         "sk-proj-madeup-two",
     );
-    let err = plan_routes_for_preset(
+    let err = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Codex),
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::InvalidRules);
@@ -1088,7 +1521,12 @@ fn codex_uses_key_route_and_never_sends_sign_in_token() {
     let paths = owner.paths();
     ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
     let real_key = "sk-proj-MADEUP-OPENAI-REAL-KEY-1234567890abcdef1234567890";
-    add_test_key(&paths, &openai_binding("openai", "Authorization"), real_key);
+    add_test_key(
+        &paths,
+        &owner.base.join("project"),
+        &openai_binding("openai", "Authorization"),
+        real_key,
+    );
     fs::write(
         paths.config_file.with_file_name("test-github"),
         format!("{tls_addr} {}\n", pki_dir.path().join("ca.pem").display()),

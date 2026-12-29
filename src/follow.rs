@@ -17,17 +17,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::escape::escape_untrusted;
-use crate::folders::{open_checked_dir, open_checked_file};
+use crate::folders::{open_checked_dir, open_checked_file, optional_anchor};
+use crate::hints::Moment;
 use crate::json::write_line;
-use crate::log::{RunLog, show};
+use crate::log::{RunLog, ServerState, show, show_seeded};
 use crate::service::service_result;
 use crate::supervisor::running;
 use crate::types::{
-    AllowedServer, CheckedFile, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_NAME_MAX_CHARS, EndReason,
-    LogEvent, NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
-    Timestamp, YardId,
+    CheckedFile, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_NAME_MAX_CHARS, EndReason, LogEvent,
+    NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp, YardId,
+    count,
 };
-use crate::yards::{find_existing_yard, identify_project, name_in_commands};
+use crate::yards::{find_yard_to_look_at, identify_project, name_in_commands};
 use serde::Serialize;
 
 /// For texts that do not come from a program in the yard (matches `src/log.rs`).
@@ -62,6 +63,16 @@ fn no_log(reason: &str) -> Refusal {
     Refusal::with_code(RefusalKind::InternalError, "no-log", reason)
 }
 
+fn missing_log(run_id: Option<&RunId>) -> Refusal {
+    match run_id {
+        Some(run_id) => no_log(&format!("There is no log of run {run_id}.")).with_hint(
+            "Check the name in the start message. A stopped yard keeps its runs in the folder of the logs; `sandyard ls` shows a run name only while that yard runs.",
+        ),
+        None => no_log("There is no log of this run.")
+            .with_hint("Without `--run`, `sandyard log` shows the last run of the yard."),
+    }
+}
+
 /// Shows each event as it is written, and ends when the run's end record arrives (or when the run
 /// ends without one). With `json`, writes one JSON object per line through [`crate::json`].
 pub fn run_follow_command(
@@ -71,10 +82,11 @@ pub fn run_follow_command(
     run_id: Option<&RunId>,
     json: bool,
 ) -> SandyardResult<()> {
+    // A link that leads nowhere is no missing folder, whichever log is asked for.
+    optional_anchor(&paths.logs_dir)?;
     let (path, strange, target_yard, target_run) = resolve_log_path(paths, project, yard, run_id)?;
     if path.symlink_metadata().is_err() {
-        return Err(no_log("There is no log of this run.")
-            .with_hint("Without `--run`, `sandyard log` shows the newest run of this project."));
+        return Err(missing_log(run_id));
     }
     let checked = open_log(&path)?;
     let file = File::open(checked.fd_path()).map_err(failed("open the log"))?;
@@ -117,7 +129,7 @@ fn resolve_log_path(
         }
         (None, None) => {
             let project = identify_project(project.unwrap_or(Path::new(".")))?;
-            let layout = find_existing_yard(paths, &project, None, None)?;
+            let layout = find_yard_to_look_at(paths, &project, None)?;
             let (path, strange, active_run) = active_or_newest_log(paths, &layout.yard_id)?;
             Ok((path, strange, Some(layout.yard_id), active_run))
         }
@@ -190,6 +202,10 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
             }
             _ => strange += 1,
         }
+    }
+    // As for `sandyard log`: the record of the yard knows which run came last.
+    if let Some(path) = crate::log::recorded_last_log(paths, yard) {
+        return Ok((path, strange));
     }
     newest.map(|(_, path)| (path, strange)).ok_or_else(none)
 }
@@ -395,6 +411,16 @@ fn believed(line: &[u8]) -> Option<LogEvent> {
     if matches!(event, LogEvent::FileBlock { .. }) {
         return None;
     }
+    if matches!(
+        event,
+        LogEvent::End {
+            reason,
+            memory_cause: Some(_),
+            ..
+        } if reason != EndReason::MemoryLimitExceeded
+    ) {
+        return None;
+    }
     let escaped = |(text, max): (&mut String, usize)| {
         let rest = text.replace(['\\', '"'], "");
         text.chars().count() <= max + MARK_CHARS
@@ -461,7 +487,20 @@ fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
             .chain(reason.iter_mut())
             .map(other)
             .collect(),
-        LogEvent::Published { .. }
+        LogEvent::Access {
+            variables,
+            routes,
+            settings,
+            ..
+        } => variables
+            .iter_mut()
+            .chain(routes)
+            .chain(settings.iter_mut())
+            .map(other)
+            .collect(),
+        LogEvent::Retained { detail, .. } => vec![other(detail)],
+        LogEvent::Sync { .. }
+        | LogEvent::Published { .. }
         | LogEvent::Unpublished { .. }
         | LogEvent::Exec { .. }
         | LogEvent::Attached { .. }
@@ -507,6 +546,7 @@ fn dummy_end() -> LogEvent {
     LogEvent::End {
         time: Timestamp::from_unix_ms(0),
         reason: EndReason::CommandExited,
+        memory_cause: None,
         exit_code: None,
         nono_audit: NonoAuditStatus::Intact,
     }
@@ -514,7 +554,8 @@ fn dummy_end() -> LogEvent {
 
 struct TextFormatter {
     dummy_end_text: String,
-    start: Option<(LogEvent, usize)>,
+    /// The servers of the run, from the start event and every `allow` and `deny` so far.
+    state: ServerState,
 }
 
 impl TextFormatter {
@@ -525,7 +566,7 @@ impl TextFormatter {
         });
         Self {
             dummy_end_text,
-            start: None,
+            state: ServerState::default(),
         }
     }
 
@@ -537,70 +578,30 @@ impl TextFormatter {
             });
         }
         if matches!(event, LogEvent::Start { .. }) {
-            let full = show(&RunLog {
-                events: vec![event.clone(), dummy_end()],
-                problems: Vec::new(),
-            });
-            let text = full
-                .strip_suffix(&self.dummy_end_text)
-                .unwrap_or(&full)
-                .to_owned();
-            self.start = Some((event, text.len()));
-            return text;
-        }
-        if let Some((start, start_len)) = &mut self.start {
-            let changed = if let LogEvent::Start {
-                allowed_servers, ..
-            } = start
-            {
-                match &event {
-                    LogEvent::ServerAllowed { host, port, .. } => {
-                        let added = AllowedServer {
-                            host: host.clone(),
-                            port: *port,
-                        };
-                        if allowed_servers.contains(&added) {
-                            false
-                        } else {
-                            allowed_servers.push(added);
-                            true
-                        }
-                    }
-                    LogEvent::ServerDenied { host, port, .. } => {
-                        let before = allowed_servers.len();
-                        allowed_servers.retain(|s| !(s.host == *host && s.port == *port));
-                        allowed_servers.len() != before
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if changed {
-                let full_start = show(&RunLog {
-                    events: vec![start.clone(), dummy_end()],
-                    problems: Vec::new(),
-                });
-                *start_len = full_start
-                    .strip_suffix(&self.dummy_end_text)
-                    .unwrap_or(&full_start)
-                    .len();
-            }
-            let full = show(&RunLog {
-                events: vec![start.clone(), event, dummy_end()],
-                problems: Vec::new(),
-            });
-            let body = full.strip_suffix(&self.dummy_end_text).unwrap_or(&full);
-            body.get(*start_len..).unwrap_or(body).to_owned()
-        } else {
+            self.state = ServerState::default();
+            self.state.apply(&event);
             let full = show(&RunLog {
                 events: vec![event, dummy_end()],
                 problems: Vec::new(),
             });
-            full.strip_suffix(&self.dummy_end_text)
+            return full
+                .strip_suffix(&self.dummy_end_text)
                 .unwrap_or(&full)
-                .to_owned()
+                .to_owned();
         }
+        let seed = self.state.clone();
+        self.state.apply(&event);
+        // Follow prints while the run goes on, until the End. A live Access then opens a name at once.
+        let live = seed.live() || matches!(&event, LogEvent::Access { live: true, .. });
+        let moment = Moment::of_run(live);
+        show_seeded(
+            &RunLog {
+                events: vec![event],
+                problems: Vec::new(),
+            },
+            &seed,
+            moment,
+        )
     }
 }
 
@@ -705,22 +706,11 @@ impl<'a, W: Write> FollowState<'a, W> {
             write_note(
                 &mut self.out,
                 self.json,
-                &format!(
-                    "Not believed: {} more lines are ignored as well.",
-                    self.extra_problems
-                ),
+                &format!("Not believed: {}", more_ignored(self.extra_problems)),
             )?;
         }
         if self.strange > 0 {
-            write_note(
-                &mut self.out,
-                self.json,
-                &format!(
-                    "Not believed: {} files in the folder of the logs do not say whose run they \
-                     belong to. To see one: sandyard log --run NAME",
-                    self.strange
-                ),
-            )?;
+            write_note(&mut self.out, self.json, &strange_files(self.strange))?;
         }
         flush_out(&mut self.out)
     }
@@ -738,7 +728,10 @@ impl<'a, W: Write> FollowState<'a, W> {
     fn process_line(&mut self, line: &[u8], monitor: &mut impl RunMonitor) -> SandyardResult<()> {
         self.line_number += 1;
         match believed(line) {
-            Some(event) if matches!(event, LogEvent::Start { .. }) == (self.line_number == 1) => {
+            Some(event)
+                if matches!(event, LogEvent::Start { .. }) == (self.line_number == 1)
+                    && !matches!(event, LogEvent::Retained { .. }) =>
+            {
                 if let LogEvent::Start { yard, run_id, .. } = &event {
                     monitor.on_start(yard, run_id);
                 }
@@ -1058,17 +1051,52 @@ fn follow_source(
     }
 }
 
+fn more_ignored(more: u64) -> String {
+    let noun = count(more, "line", "lines");
+    let noun = noun
+        .split_once(' ')
+        .map(|(_, word)| word)
+        .unwrap_or("lines");
+    let verb = if more == 1 { "is" } else { "are" };
+    format!("{more} more {noun} {verb} ignored as well.")
+}
+
+fn strange_files(strange: usize) -> String {
+    let (says, belongs) = match strange {
+        1 => ("does not say", "it belongs"),
+        _ => ("do not say", "they belong"),
+    };
+    format!(
+        "Not believed: {} in the folder of the logs {says} whose run {belongs} to. \
+         To see one: sandyard log --run NAME",
+        count(strange as u64, "file", "files")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::folders::ensure_private_dir;
     use crate::json::{SCHEMA_VERSION, VERSION_FIELD, to_line};
     use crate::log::{open_run_log, read_run_log, record_event};
-    use crate::types::{ConnectionDecision, EventSource, PresetKind, YardLimits};
+    use crate::types::{AllowedServer, ConnectionDecision, EventSource, PresetKind, YardLimits};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::os::unix::fs::symlink;
     use std::sync::mpsc;
+
+    #[test]
+    fn one_ignored_line_and_one_strange_file_use_the_singular() {
+        assert_eq!(more_ignored(1), "1 more line is ignored as well.");
+        assert_eq!(more_ignored(2), "2 more lines are ignored as well.");
+        let one = strange_files(1);
+        let said = "1 file in the folder of the logs does not say whose run it belongs to. ";
+        assert!(one.contains(said), "{one}");
+        assert!(!one.contains("1 files"), "{one}");
+        let two = strange_files(2);
+        let said = "2 files in the folder of the logs do not say whose run they belong to. ";
+        assert!(two.contains(said), "{two}");
+    }
 
     fn test_dir() -> tempfile::TempDir {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -1095,6 +1123,7 @@ mod tests {
                 port: 443,
             }],
             limits: YardLimits::default(),
+            shared_cpu_quota_percent: None,
             rules_checksum: "c0ffee".to_owned(),
         }
     }
@@ -1147,12 +1176,14 @@ mod tests {
                 time: t(4),
                 host: "extra.example".to_owned(),
                 port: 443,
+                until_stop: false,
             },
             LogEvent::ServerDenied {
                 time: t(5),
                 host: "extra.example".to_owned(),
                 port: 443,
                 cut: 2,
+                reason: None,
             },
             LogEvent::KeyUsed {
                 time: t(6),
@@ -1203,17 +1234,39 @@ mod tests {
                 shell: false,
                 exit_code: Some(-1),
             },
+            LogEvent::Access {
+                time: t(13),
+                live: true,
+                variables: vec!["COLOR".into()],
+                routes: vec!["git.sandyard.internal".into()],
+                ports: vec![crate::publish::PublishedPort {
+                    host_port: 8080,
+                    yard_port: 80,
+                }],
+                settings: None,
+            },
+            LogEvent::Sync {
+                time: t(13),
+                status: crate::types::DeliveryStatus::Reported,
+            },
+            LogEvent::Retained {
+                time: t(13),
+                reason: EndReason::CommandExited,
+                detail: "Uncommitted work remains.".into(),
+            },
             LogEvent::Attached { time: t(13) },
             LogEvent::Detached { time: t(14) },
             LogEvent::End {
                 time: t(15),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
             LogEvent::End {
                 time: t(16),
                 reason: EndReason::StartRefused,
+                memory_cause: None,
                 exit_code: None,
                 nono_audit: NonoAuditStatus::Unavailable {
                     detail: "not-started".to_owned(),
@@ -1224,9 +1277,82 @@ mod tests {
 
     #[test]
     fn cli_accepts_log_follow_and_json() {
-        assert!(crate::cli::parse_args(["sandyard", "log", "--follow"]).is_ok());
-        assert!(crate::cli::parse_args(["sandyard", "log", "--follow", "--json"]).is_ok());
-        assert!(crate::cli::parse_args(["sandyard", "log", "--json"]).is_err());
+        assert!(matches!(
+            crate::cli::parse_args(["sandyard", "log", "--follow"])
+                .unwrap()
+                .command,
+            crate::cli::Command::Log {
+                follow: true,
+                json: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            crate::cli::parse_args(["sandyard", "log", "--follow", "--json"])
+                .unwrap()
+                .command,
+            crate::cli::Command::Log {
+                follow: true,
+                json: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            crate::cli::parse_args(["sandyard", "log", "--json"])
+                .unwrap()
+                .command,
+            crate::cli::Command::Log {
+                json: true,
+                follow: false,
+                ..
+            }
+        ));
+    }
+
+    /// `log --follow` of a stopped yard takes the same log as `sandyard log`: the one of the last
+    /// run that the record names, and without a record the one with the greatest start time.
+    #[test]
+    fn follow_takes_the_log_of_the_last_run_also_after_the_clock_went_back() {
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for record in [true, false] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let (paths, yard, [first, second]) =
+                crate::log::runs_across_a_clock_step(dir.path(), record);
+            let (path, strange, active) = active_or_newest_log(&paths, &yard).unwrap();
+            assert_eq!((strange, active), (0, None));
+            assert_eq!(path, if record { second } else { first }, "{record}");
+        }
+    }
+
+    #[test]
+    fn retention_detail_is_checked_before_display() {
+        let event = LogEvent::Retained {
+            time: Timestamp::from_unix_ms(1),
+            reason: EndReason::CommandExited,
+            detail: "Keep this yard.\nInjected".into(),
+        };
+        let bytes = serde_json::to_vec(&event).unwrap();
+        assert!(believed(&bytes).is_none());
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let paths = crate::types::SandyardPaths::with_base(dir.path());
+        let run = RunId::new("run-1").unwrap();
+        let mut writer = crate::log::open_run_log(&paths, &run).unwrap();
+        crate::log::record_event(&mut writer, sample_start()).unwrap();
+        // Only after the end is it known whether the yard stays.
+        assert!(crate::log::record_event(&mut writer, event).is_err());
+        let path = writer.path.clone();
+        drop(writer);
+        crate::log::finish_run_log(&paths, &run, EndReason::CommandExited, Some(0)).unwrap();
+        crate::log::note_retained(&paths, &run, "Keep this yard.\nInjected").unwrap();
+        let log = crate::log::read_run_log(&path).unwrap();
+        assert!(log.problems.is_empty());
+        let shown = crate::log::show(&log);
+        assert!(
+            shown.contains("Keep this yard.") && !shown.contains("\nInjected"),
+            "{shown}"
+        );
+        let event = &log.events[2];
+        assert!(believed(&serde_json::to_vec(&event).unwrap()).is_some());
     }
 
     #[test]
@@ -1291,6 +1417,7 @@ mod tests {
         let end = LogEvent::End {
             time: Timestamp::parse_rfc3339("2026-12-15T01:02:04.000Z").unwrap(),
             reason: EndReason::CommandExited,
+            memory_cause: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         };
@@ -1489,6 +1616,7 @@ mod tests {
             &to_line(&LogEvent::End {
                 time: Timestamp::from_unix_ms(16),
                 reason: EndReason::StartRefused,
+                memory_cause: None,
                 exit_code: None,
                 nono_audit: NonoAuditStatus::Unavailable {
                     detail: "not-started".to_owned(),
@@ -1561,6 +1689,7 @@ mod tests {
                 host: "shop.example".to_owned(),
                 port: 443,
                 cut: 1,
+                reason: None,
             },
         )
         .unwrap();
@@ -1586,6 +1715,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(7),
                 host: "extra.example".to_owned(),
                 port: 443,
+                until_stop: false,
             },
         )
         .unwrap();
@@ -1626,6 +1756,7 @@ mod tests {
             LogEvent::End {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -1679,6 +1810,7 @@ mod tests {
             LogEvent::End {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -1812,6 +1944,7 @@ mod tests {
             LogEvent::End {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -1940,7 +2073,7 @@ mod tests {
 
         let link = paths.run_log_path(&RunId::new("linked").unwrap());
         symlink(paths.run_log_path(&RunId::new("real").unwrap()), &link).unwrap();
-        assert!(
+        assert_eq!(
             run_follow_command(
                 &paths,
                 None,
@@ -1948,12 +2081,14 @@ mod tests {
                 Some(&RunId::new("linked").unwrap()),
                 false
             )
-            .is_err()
+            .unwrap_err()
+            .code,
+            "unsafe-folder"
         );
 
         let hard = paths.run_log_path(&RunId::new("hard").unwrap());
         fs::hard_link(paths.run_log_path(&RunId::new("real").unwrap()), &hard).unwrap();
-        assert!(
+        assert_eq!(
             run_follow_command(
                 &paths,
                 None,
@@ -1961,7 +2096,9 @@ mod tests {
                 Some(&RunId::new("hard").unwrap()),
                 false
             )
-            .is_err()
+            .unwrap_err()
+            .code,
+            "unsafe-folder"
         );
     }
 
@@ -1977,6 +2114,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(15),
                 host: "extra.example".to_owned(),
                 port: 443,
+                until_stop: false,
             },
         )
         .unwrap();
@@ -1987,6 +2125,7 @@ mod tests {
                 host: "extra.example".to_owned(),
                 port: 443,
                 cut: 1,
+                reason: None,
             },
         )
         .unwrap();
@@ -1995,6 +2134,7 @@ mod tests {
             LogEvent::End {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2036,6 +2176,7 @@ mod tests {
             LogEvent::End {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2221,6 +2362,7 @@ mod tests {
         let end_json = serde_json::to_string(&LogEvent::End {
             time: Timestamp::from_unix_ms(30),
             reason: EndReason::CommandExited,
+            memory_cause: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -2280,6 +2422,7 @@ mod tests {
         let end_bytes = serde_json::to_vec(&LogEvent::End {
             time: Timestamp::from_unix_ms(30),
             reason: EndReason::SupervisorError,
+            memory_cause: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Unavailable {
                 detail: "The supervisor of the yard was killed.".to_owned(),
@@ -2399,6 +2542,7 @@ mod tests {
                         LogEvent::End {
                             time: Timestamp::from_unix_ms(20),
                             reason: EndReason::CommandExited,
+                            memory_cause: None,
                             exit_code: Some(0),
                             nono_audit: NonoAuditStatus::Intact,
                         },
@@ -2589,5 +2733,144 @@ mod tests {
             RunStatus::Alive
         );
         assert_eq!(tracker.status(), RunStatus::Ended);
+    }
+
+    #[test]
+    fn the_live_view_follows_the_until_stop_mark_through_all_four_rules() {
+        let allowed = |host: &str, until_stop: bool| LogEvent::ServerAllowed {
+            time: Timestamp::from_unix_ms(1),
+            host: host.into(),
+            port: 443,
+            until_stop,
+        };
+        let mut formatter = TextFormatter::new();
+        let start = formatter.format_event(sample_start());
+        assert!(start.contains("servers  shop.example:443"), "{start}");
+
+        // `until_stop: true` for a server that is not on the list: added and marked.
+        let text = formatter.format_event(allowed("extra.example", true));
+        assert!(
+            text.contains("allow  extra.example, port 443, until this run stops."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Open only until this run stops: extra.example:443. This access ends when the run stops."
+            ),
+            "{text}"
+        );
+        // The run goes on: no end and nothing about nono's record, which only the real end has.
+        let end = formatter.format_event(dummy_end());
+        assert!(end.contains("record of nono: intact"), "{end}");
+        assert!(!text.contains("  end  "), "{text}");
+        assert!(!text.contains("record of nono"), "{text}");
+
+        // An ordinary `allow` for a marked server: the mark goes, the server stays.
+        let text = formatter.format_event(allowed("extra.example", false));
+        assert!(
+            text.contains("allow  extra.example, port 443, while the yard runs."),
+            "{text}"
+        );
+        assert!(!text.contains("Open only until this run stops"), "{text}");
+
+        // `until_stop: true` for a server already on the list without a mark: no mark.
+        let text = formatter.format_event(allowed("shop.example", true));
+        assert!(!text.contains("Open only until this run stops"), "{text}");
+
+        // Marked again, then denied: the server and its mark go.
+        let text = formatter.format_event(allowed("other.example", true));
+        assert!(
+            text.contains("Open only until this run stops: other.example:443."),
+            "{text}"
+        );
+        let text = formatter.format_event(LogEvent::ServerDenied {
+            time: Timestamp::from_unix_ms(2),
+            host: "other.example".into(),
+            port: 443,
+            cut: 1,
+            reason: None,
+        });
+        assert!(!text.contains("Open only until this run stops"), "{text}");
+        // The denial is on the list no more: a later blocked decision says so.
+        let text = formatter.format_event(LogEvent::Connection {
+            time: Timestamp::from_unix_ms(3),
+            source: EventSource::Nono,
+            host: "other.example".into(),
+            port: 443,
+            decision: ConnectionDecision::Blocked,
+            rule: "nono".into(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        });
+        assert!(text.contains("Not on the list."), "{text}");
+    }
+
+    #[test]
+    fn follow_of_a_live_run_says_allow_opens_the_name_at_once() {
+        let mut formatter = TextFormatter::new();
+        let _ = formatter.format_event(sample_start());
+        let _ = formatter.format_event(LogEvent::Access {
+            time: Timestamp::from_unix_ms(2),
+            live: true,
+            variables: vec![],
+            routes: vec![],
+            ports: vec![],
+            settings: None,
+        });
+        let text = formatter.format_event(LogEvent::Connection {
+            time: Timestamp::from_unix_ms(3),
+            source: EventSource::Filter,
+            host: "other.example".into(),
+            port: 443,
+            decision: ConnectionDecision::Blocked,
+            rule: "not-on-list".into(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        });
+        assert!(
+            text.contains(
+                "To allow it at once, while this --live yard runs: sandyard allow other.example"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("from the next start"), "{text}");
+    }
+
+    #[test]
+    fn believed_rejects_memory_cause_on_non_memory_end() {
+        let bogus = serde_json::to_vec(&LogEvent::End {
+            time: Timestamp::from_unix_ms(2_000),
+            reason: EndReason::StoppedByOwner,
+            memory_cause: Some(crate::types::MemoryCause::OwnLimit),
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+        })
+        .unwrap();
+        assert!(believed(&bogus).is_none());
+
+        // Positive controls: non-memory end without cause, and memory end with cause.
+        let plain_stop = serde_json::to_vec(&LogEvent::End {
+            time: Timestamp::from_unix_ms(2_000),
+            reason: EndReason::StoppedByOwner,
+            memory_cause: None,
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+        })
+        .unwrap();
+        assert!(believed(&plain_stop).is_some());
+
+        let mem_end = serde_json::to_vec(&LogEvent::End {
+            time: Timestamp::from_unix_ms(2_000),
+            reason: EndReason::MemoryLimitExceeded,
+            memory_cause: Some(crate::types::MemoryCause::OwnLimit),
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+        })
+        .unwrap();
+        assert!(believed(&mem_end).is_some());
     }
 }

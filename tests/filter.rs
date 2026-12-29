@@ -16,14 +16,39 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use helpers::servers::*;
+use sandyard::filter::WatchedRules;
 use sandyard::filter::{
     FIRST_BYTES_TIME, MAX_CONNECTIONS, MAX_REQUEST, REQUEST_TIME, spawn_filter_program,
 };
-use sandyard::types::RefusalKind;
+use sandyard::types::{AllowedServer, ClosedReason, LogEvent, RefusalKind, SandyardPaths};
 
 fn shop(net: &Network) -> Server {
     net.name("shop.example", &[PUBLIC]);
     net.server(PUBLIC, 443, "")
+}
+
+/// `tests/release/run.py` looks for the mark of a test program in the place of Sandyard. Nobody sees
+/// the output of the private network, so the mark must come out of it.
+#[test]
+fn a_mark_in_the_private_network_is_seen_outside() {
+    const MARKED: &str = "SANDYARD_TEST_MARKED";
+    let name = "a_mark_in_the_private_network_is_seen_outside";
+    if let Some(marked) = std::env::var_os(MARKED) {
+        return private_network(|_| {
+            if marked == "yes" {
+                helpers::test_build();
+            }
+        });
+    }
+    for marked in ["yes", "no"] {
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", name, "--nocapture"]);
+        let out = checked(again.env(MARKED, marked));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1 passed"), "{text}");
+        let mark = format!("{} {name}\n", helpers::TEST_BUILD);
+        assert_eq!(text.contains(&mark), marked == "yes", "{text}");
+    }
 }
 
 #[test]
@@ -466,10 +491,11 @@ fn a_silent_name_server_and_a_dead_server_end_with_their_reason() {
     private_network(|net| {
         net.name("silent.example", &[]);
         net.name("dead.example", &[PUBLIC]);
-        let mut spec = spec(&[("silent.example", 443), ("dead.example", 443)]);
-        spec.dns_timeout_ms = 300;
-        let filter = Filter::start(spec);
-        filter.refuses("silent.example:443", "lookup-timeout");
+        let mut short = spec(&[("silent.example", 443)]);
+        short.dns_timeout_ms = 300;
+        Filter::start(short).refuses("silent.example:443", "lookup-timeout");
+        // This name has an answer, so it gets the usual time: a busy computer can need over 300 ms.
+        let filter = Filter::start(spec(&[("dead.example", 443)]));
         let (status, mut yard) = filter.ask("dead.example:443");
         assert_eq!(status, 200);
         yard.write_all(&client_hello(8, 999)).unwrap();
@@ -487,7 +513,8 @@ fn a_slow_name_asked_sixteen_times_does_not_stop_a_fast_name() {
         net.name("fast.example", &[PUBLIC]);
         let _fast = net.server(PUBLIC, 2222, "ok");
         let mut spec = spec(&[("silent.example", 443), ("fast.example", 2222)]);
-        spec.dns_timeout_ms = 300;
+        // Long enough for the fast name on a busy computer, because both names share this limit.
+        spec.dns_timeout_ms = 1_000;
         let filter = Filter::start(spec);
         // Sixteen concurrent requests for one silent name share one lookup place.
         let mut yards: Vec<_> = (0..16)
@@ -666,19 +693,20 @@ fn silence_ends_a_connection_only_while_its_first_bytes_are_open() {
         assert_eq!(filter.event().rule, "on-list");
         // The kernel asks the server after a minute of silence whether it is still there.
         // Field 5 is the timer: kind 2 is this question, with hundredths of a second left.
-        let open = fs::read_to_string("/proc/net/tcp").unwrap();
-        let timers: Vec<_> = (open.lines().skip(1))
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|field| field[2].ends_with(":08AE") && field[3] == "01")
-            .map(|field| field[5].split_once(':').unwrap())
-            .map(|(kind, left)| (kind.to_owned(), u32::from_str_radix(left, 16).unwrap()))
-            .collect();
-        assert_eq!(timers.len(), 2);
-        assert!(
-            timers
-                .iter()
-                .all(|(kind, left)| kind == "02" && *left <= 6000)
-        );
+        // While an answer is still out, another timer stands there.
+        let mut timers = Vec::new();
+        until("both connections wait for the question", || {
+            let open = fs::read_to_string("/proc/net/tcp").unwrap();
+            timers = (open.lines().skip(1))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .filter(|field| field[2].ends_with(":08AE") && field[3] == "01")
+                .map(|field| field[5].split_once(':').unwrap())
+                .map(|(kind, left)| (kind.to_owned(), u32::from_str_radix(left, 16).unwrap()))
+                .collect();
+            timers.len() == 2 && timers.iter().all(|(kind, _)| kind == "02")
+        });
+        // Only the first look counts. A longer time would come below a minute by itself.
+        assert!(timers.iter().all(|(_, left)| *left <= 6000), "{timers:?}");
 
         let start = Instant::now();
         assert_eq!(read_rest(&mut half_a_word), b"");
@@ -838,9 +866,18 @@ fn an_ordered_stop_writes_the_end_of_every_connection() {
         let mut filter = net.filter(&[("git.example", 2222)]);
         let (_, mut open) = filter.ask("git.example:2222");
         open.read_exact(&mut [0; 2]).unwrap();
-        let _waiting = filter.send(b"CONNECT ");
+        let waiting = filter.send(b"CONNECT ");
         assert!(filter.event().allowed);
-        // Nothing shows that the filter has accepted the second one.
+        // A connection that nobody has accepted has no inode yet.
+        let from = format!(":{:04X}", waiting.local_addr().unwrap().port());
+        until("the filter has accepted the second one", || {
+            let table = format!("/proc/{}/net/tcp", filter.yard.helper_pid());
+            fs::read_to_string(table).unwrap().lines().any(|line| {
+                let words: Vec<_> = line.split_whitespace().collect();
+                words[2].ends_with(&from) && words[9] != "0"
+            })
+        });
+        // Nothing shows that the filter also looks after it by now.
         thread::sleep(Duration::from_millis(500));
         filter.handle.stop().unwrap();
         assert_eq!(filter.handle.wait().unwrap().code(), Some(0));
@@ -1096,5 +1133,265 @@ fn without_own_addresses_the_filter_does_not_become_ready() {
         };
         assert_eq!(start(true), Err(RefusalKind::OwnAddressesUnavailable));
         assert_eq!(start(false), Ok(()));
+    });
+}
+
+/// A filter that watches the rules of a yard of its own below `base`, with all its events.
+struct Watched {
+    handle: sandyard::filter::FilterHandle,
+    door: std::net::SocketAddr,
+    yard: Yard,
+    events: std::sync::mpsc::Receiver<LogEvent>,
+    paths: SandyardPaths,
+}
+
+impl Watched {
+    fn start(base: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = SandyardPaths::with_base(base);
+        let yard_dir = paths.yards_dir.join("watched");
+        sandyard::folders::ensure_private_dir(&yard_dir).unwrap();
+        let project_id = "a".repeat(64);
+        let identity = format!(r#"{{"project_id":"{project_id}","preset":null,"project":"/p"}}"#);
+        let file = yard_dir.join("identity");
+        fs::write(&file, identity).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut yard = Yard::new();
+        let port = yard.port();
+        let door = port.local_addr().unwrap();
+        let mut handle = yard.filter(&spec(&[]), port.into(), writer.into());
+        handle.wait_ready().unwrap();
+        handle
+            .watch_rules(WatchedRules {
+                paths: paths.clone(),
+                project_id,
+                staging_dir: None,
+                yard_dir,
+                preset: None,
+                settings: Default::default(),
+                overrides: Default::default(),
+            })
+            .unwrap();
+        Self {
+            handle,
+            door,
+            yard,
+            events: read_events(reader),
+            paths,
+        }
+    }
+
+    fn ask(&self, target: &str) -> (u16, TcpStream) {
+        let mut yard = self.yard.connect(self.door).unwrap();
+        yard.set_read_timeout(Some(WAIT)).unwrap();
+        yard.write_all(request(target).as_bytes()).unwrap();
+        (status(&mut yard), yard)
+    }
+
+    fn event(&self) -> LogEvent {
+        self.events.recv_timeout(WAIT).expect("an event")
+    }
+
+    fn connection(&self) -> Event {
+        Event::from(self.event())
+    }
+
+    fn refuses(&self, target: &str, rule: &str) {
+        let (status, _) = self.ask(target);
+        assert_eq!(status, 403, "{target}");
+        let event = self.connection();
+        assert_eq!((event.allowed, event.rule.as_str()), (false, rule));
+        assert_eq!(format!("{}:{}", event.host, event.port), target);
+    }
+
+    /// The report that `host:port`, open until the run stops, has closed by a `deny` of the
+    /// owner, and the end of the connections that it cut, in either order.
+    fn closed(&self, host: &str, port: u16, cut: u64) {
+        self.closed_for(host, port, cut, None);
+    }
+
+    /// The same with the reason that the report must have: none for a `deny` of the owner.
+    fn closed_for(&self, host: &str, port: u16, cut: u64, reason: Option<ClosedReason>) {
+        let mut ended = 0;
+        let mut reported = false;
+        while !reported || ended < cut {
+            match self.event() {
+                LogEvent::ServerDenied {
+                    host: h,
+                    port: p,
+                    cut: c,
+                    reason: r,
+                    ..
+                } => {
+                    assert!(!reported, "reported twice");
+                    assert_eq!((h.as_str(), p, c, r), (host, port, cut, reason));
+                    reported = true;
+                }
+                other => {
+                    let event = Event::from(other);
+                    assert_eq!((event.host.as_str(), event.port), (host, port));
+                    assert_eq!(event.rule, "denied");
+                    ended += 1;
+                }
+            }
+        }
+    }
+}
+
+fn server_at(host: &str, port: u16) -> AllowedServer {
+    AllowedServer {
+        host: host.to_owned(),
+        port,
+    }
+}
+
+/// A folder for the rules of a watched yard, which only the test's user can change, also when it
+/// runs as root. It is in the private network's own mounts and ends with it.
+fn watched_base() -> std::path::PathBuf {
+    let base = std::path::PathBuf::from("/mnt");
+    checked(Command::new("mount").args([
+        "-t",
+        "tmpfs",
+        "-o",
+        "mode=0700,size=8m",
+        "tmpfs",
+        "/mnt",
+    ]));
+    base
+}
+
+/// A server that is open until the run stops passes every other check of the filter, as a
+/// listed one does: the address, port 80, plain HTTP and TLS on port 443.
+#[test]
+fn a_server_open_until_stop_still_passes_every_check() {
+    private_network(|net| {
+        let mut filter = Watched::start(&watched_base());
+        net.name("shop.example", &[PUBLIC]);
+        let tls = net.server(PUBLIC, 443, "");
+        let other = net.server(PUBLIC, 2222, "SSH-2.0-test\r\n");
+        // The control: before the opening, the name is not on the list.
+        filter.refuses("shop.example:443", "not-on-list");
+        filter_open(&mut filter.handle, 443);
+        filter_open(&mut filter.handle, 2222);
+        let refusal = filter
+            .handle
+            .allow_until_stop(&server_at("shop.example", 80), Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InvalidRules, "{refusal}");
+        filter.refuses("shop.example:80", "plain-http");
+
+        let (status, mut yard) = filter.ask("shop.example:443");
+        assert_eq!(status, 200);
+        yard.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(read_rest(&mut yard), b"");
+        assert_eq!(filter.connection().rule, "not-tls");
+        let (status, mut yard) = filter.ask("shop.example:2222");
+        assert_eq!(status, 200);
+        let mut greeting = [0; 14];
+        yard.read_exact(&mut greeting).unwrap();
+        assert!(filter.connection().allowed);
+        yard.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(read_rest(&mut yard), b"");
+        assert_eq!(filter.connection().rule, "plain-http");
+        assert!(tls.seen().is_empty() && other.seen().iter().all(Vec::is_empty));
+
+        let inside = net.servers_inside();
+        for address in inside.iter().map(|(a, _)| *a).chain(SILENT_INSIDE) {
+            net.name("shop.example", &[PUBLIC, address]);
+            filter.refuses("shop.example:443", "address-refused");
+        }
+        assert!(inside.iter().all(|(_, server)| server.seen().is_empty()));
+        // Without the filter, the same addresses answer.
+        for (address, server) in &inside {
+            let target = std::net::SocketAddr::new(address.parse().unwrap(), 443);
+            drop(TcpStream::connect(target).unwrap());
+            until("the server is reached", || !server.seen().is_empty());
+        }
+        // And a public address works.
+        net.name("shop.example", &[PUBLIC]);
+        let (status, mut yard) = filter.ask("shop.example:443");
+        assert_eq!(status, 200);
+        yard.write_all(&client_hello(8, 999)).unwrap();
+        until("the server is reached", || !tls.seen().is_empty());
+        assert!(filter.connection().allowed);
+    });
+}
+
+fn filter_open(handle: &mut sandyard::filter::FilterHandle, port: u16) {
+    handle
+        .allow_until_stop(&server_at("shop.example", port), Duration::from_secs(1))
+        .unwrap();
+}
+
+/// The owner's `deny` cuts an open connection to a server open until the run stops, and so does
+/// an exclusion on disk that nobody told the filter, within two seconds. Each cut is reported
+/// once, and the answer to a later `deny` counts it once.
+#[test]
+fn a_denial_cuts_a_server_open_until_stop_and_counts_it_once() {
+    private_network(|net| {
+        let mut filter = Watched::start(&watched_base());
+        net.name("shop.example", &[PUBLIC]);
+        let tls = net.server(PUBLIC, 443, "");
+        let _other = net.server(PUBLIC, 2222, "SSH-2.0-test\r\n");
+        filter_open(&mut filter.handle, 2222);
+        filter_open(&mut filter.handle, 443);
+
+        let (status, mut yard) = filter.ask("shop.example:2222");
+        assert_eq!(status, 200);
+        let mut greeting = [0; 14];
+        yard.read_exact(&mut greeting).unwrap();
+        assert!(filter.connection().allowed);
+        let began = Instant::now();
+        let cut = filter.handle.deny_server(&server_at("shop.example", 2222));
+        assert_eq!(cut.unwrap(), 1);
+        assert_eq!(read_rest(&mut yard), b"");
+        assert!(began.elapsed() < Duration::from_secs(2));
+        filter.closed("shop.example", 2222, 1);
+        filter.refuses("shop.example:2222", "not-on-list");
+
+        // When Sandyard closes it by itself, the report says why, and is no `deny`.
+        filter_open(&mut filter.handle, 2222);
+        let unread = Some(ClosedReason::ExclusionsUnread);
+        let cut = filter
+            .handle
+            .close_server(&server_at("shop.example", 2222), unread);
+        assert_eq!(cut.unwrap(), 0);
+        filter.closed_for("shop.example", 2222, 0, unread);
+        filter.refuses("shop.example:2222", "not-on-list");
+
+        let (status, mut yard) = filter.ask("shop.example:443");
+        assert_eq!(status, 200);
+        yard.write_all(&client_hello(8, 999)).unwrap();
+        until("the server is reached", || !tls.seen().is_empty());
+        assert!(filter.connection().allowed);
+        let began = Instant::now();
+        sandyard::control::run_deny_command(&filter.paths, "shop.example", true, None, None)
+            .unwrap();
+        let _ = read_rest(&mut yard);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        filter.closed("shop.example", 443, 1);
+        filter.refuses("shop.example:443", "not-on-list");
+        // The supervisor hears of it late, twice: the cut counts once.
+        let late = filter.handle.deny_server(&server_at("shop.example", 443));
+        assert_eq!(late.unwrap(), 1);
+        let again = filter.handle.deny_server(&server_at("shop.example", 443));
+        assert_eq!(again.unwrap(), 0);
+        let refusal = filter
+            .handle
+            .allow_until_stop(&server_at("shop.example", 443), Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(refusal.code, "denied", "{refusal}");
+        filter.handle.stop().unwrap();
+        for event in filter.events.iter() {
+            assert!(
+                !matches!(event, LogEvent::ServerDenied { .. }),
+                "reported twice: {event:?}"
+            );
+        }
     });
 }

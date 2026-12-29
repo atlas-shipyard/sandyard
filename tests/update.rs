@@ -4,21 +4,32 @@
 mod helpers;
 
 use helpers::{
-    failpoints::{GONE, Lab, Run, git, names, roles, until},
-    owner::{Owner, end},
+    failpoints::{GONE, Lab, Run, git, names, roles},
+    hang_git::hang_git_asking,
+    owner::{self, Owner, end, property, unit},
+    queue::without_wait,
     terminal::Window,
 };
-use sandyard::{supervisor::Step, types::*, yards::read_copy_metadata};
+use sandyard::{
+    copy::create_initial_copy,
+    project_settings::{Approval, SETTINGS_FILE_NAME},
+    supervisor::Step,
+    types::*,
+    update::update_copy,
+    wall::protected_paths_for_run,
+    yards::{self, read_copy_metadata},
+};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    os::unix::process::CommandExt,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -57,7 +68,12 @@ fn head(dir: &Path) -> String {
     git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
-/// A new commit of the owner with this content.
+/// The owner approves the settings as they are now. Without this, every start refuses them.
+fn approve(lab: &Lab) {
+    owner::approve(lab, &project(lab), Approval::File);
+}
+
+/// A new commit of the owner with this content. Settings are approved too.
 fn commit(lab: &Lab, name: &str, text: &str) -> String {
     let project = project(lab);
     let path = project.join(name);
@@ -65,6 +81,9 @@ fn commit(lab: &Lab, name: &str, text: &str) -> String {
     fs::write(path, text).unwrap();
     git(&project, &["add", "--", name]);
     git(&project, &["commit", "-qm", &format!("The owner's {name}")]);
+    if name == SETTINGS_FILE_NAME {
+        approve(lab);
+    }
     head(&project)
 }
 
@@ -216,14 +235,29 @@ fn delete(owner: &Owner) -> (Option<i32>, String, String) {
         // Only a slow look says that it is still looking.
         let slow = "Sandyard is still looking for work in the yard. Ctrl-C ends this command, and \
                     nothing is lost.\n";
-        let said = |text: &str| text.replace(slow, "");
-        let first = "`sandyard delete` would refuse, because";
-        let last = "the rules of the yard.\nNothing was changed.\n";
-        let expected = said(&err).replacen("Nothing was deleted, because", first, 1);
-        let expected = expected.replacen("the rules of the yard.\n", last, 1);
-        assert_eq!(said(&dry_err), expected);
+        let said = |text: &str| without_wait(text).replace(slow, "");
+        assert_eq!(said(&dry_err), foretold(&said(&err)));
     }
     (code, out, err)
+}
+
+/// What `delete --dry-run` says when `delete` refuses with the text `err`.
+fn foretold(err: &str) -> String {
+    // Nothing in the copies speaks against it, but something that is saved in the yard does.
+    if let Some((code, rest)) = err.split_once("\nNothing was deleted. ") {
+        let (why, advice) = rest.split_once('\n').unwrap();
+        return format!(
+            "{code}\n`sandyard delete` would refuse. {why}\nNothing was changed.\n{advice}"
+        );
+    }
+    let first = "`sandyard delete` would refuse, because";
+    let expected = err.replacen("Nothing was deleted, because", first, 1);
+    // The line ends there, or it goes on with the number of checkpoints. After it comes the advice.
+    let Some((before, after)) = expected.split_once("the rules of the yard.") else {
+        return expected;
+    };
+    let (saved, advice) = after.split_once('\n').unwrap();
+    format!("{before}the rules of the yard.{saved}\nNothing was changed.\n{advice}")
 }
 
 /// What the owner types in their own shell, with their own Git. An error is what it said.
@@ -259,6 +293,18 @@ fn commands(message: &str) -> Vec<&str> {
 fn subjects(dir: &Path) -> Vec<String> {
     let all = git(dir, &["log", "--format=%s"]);
     all.lines().map(str::to_owned).collect()
+}
+
+/// What `ls -A` says in a copy with exactly these entries. A yard also shows each protected path.
+fn listed_in_a_yard(entries: &[&str]) -> String {
+    let mut names: BTreeSet<String> = entries.iter().map(|&name| name.into()).collect();
+    for path in protected_paths_for_run(None).unwrap() {
+        if path.root == ProtectedRoot::Copy {
+            let first = path.relative_path.iter().next().unwrap();
+            names.insert(first.to_str().unwrap().into());
+        }
+    }
+    names.into_iter().map(|name| name + "\n").collect()
 }
 
 /// A file outside of every yard that a trap makes when it runs in the wrong place.
@@ -322,6 +368,48 @@ fn new_commits_come_into_the_copy_and_without_one_nothing_is_done() {
     assert_eq!(newest, "Merge the new commits of the project");
     let who = git(&copy(&owner), &["log", "-1", "--format=%an %ae"]);
     assert_eq!(who, "Owner owner@example.invalid\n");
+}
+
+/// Every wall of an update needs the checked nono, but only its first one computes the checksum.
+#[test]
+fn an_update_reads_nono_once_and_not_for_each_wall() {
+    let Some(owner) = Owner::new() else { return };
+    let done = owner.home("yard-1").join("done");
+    // What the supervisor has read when the command runs, with the programs that it has started.
+    let read_by_a_start = || {
+        let before = owner.runs();
+        let _ = fs::remove_file(&done);
+        let script = "echo ready > ~/ready; until test -e ~/done; do sleep 0.05; done";
+        let ready = owner.home("yard-1").join("ready");
+        let _ = fs::remove_file(&ready);
+        let mut command = owner.script(script);
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        helpers::failpoints::until("the command runs", GONE, || ready.exists());
+        let run = owner.runs().into_iter().find(|run| !before.contains(run));
+        let supervisor = property(&unit(&run.unwrap()), "MainPID");
+        let io = fs::read_to_string(format!("/proc/{supervisor}/io")).unwrap();
+        fs::write(&done, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        let read = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        read.unwrap().parse::<f64>().unwrap()
+    };
+    agent(
+        &owner,
+        "echo agent > agent; git add agent; git commit -qm Agent",
+    );
+    let nono = fs::metadata("target/nono/nono").unwrap().len() as f64;
+    // The control: a start without a new commit has no wall of an update.
+    let nothing_new = read_by_a_start() / nono;
+    commit(&owner, "file", "one\ntwo\n");
+    let with_a_commit = read_by_a_start() / nono;
+    println!("a start read {nothing_new:.2} times the size of nono, and {with_a_commit:.2} times");
+    assert_eq!(
+        subjects(&copy(&owner))[0],
+        "Merge the new commits of the project"
+    );
+    let more = with_a_commit - nothing_new;
+    assert!((1.0..1.5).contains(&more), "{more:.2}");
 }
 
 #[test]
@@ -393,9 +481,9 @@ fn a_run_that_nobody_hears_gets_the_new_commits_too() {
     drop(command);
     child.wait().unwrap();
     let seen = owner.home("yard-1").join("seen");
-    until("the command runs", GONE, || seen.exists());
+    let text = helpers::line("the command runs", GONE, &seen, || {});
     owner.nothing_is_left_soon();
-    assert_eq!(fs::read_to_string(seen).unwrap(), "two\n");
+    assert_eq!(text, "two\n");
 }
 
 /// A run in the background lets go of a launcher that takes nothing. But during an update there is
@@ -688,6 +776,38 @@ fn work_on_two_branches_can_land_after_a_conflict() {
     assert!(shown.contains("  \"main\" (1 commit)\n"), "{shown}");
 }
 
+/// A start in a moved project makes a new yard, and says that the old one is still there.
+#[test]
+fn a_start_in_a_moved_project_names_the_old_yard() {
+    let Some(owner) = Owner::new() else { return };
+    let (old, now) = (project(&owner), owner.base.join("moved"));
+    agent(&owner, "echo a > a; git add a; git commit -qm Agent");
+    fs::rename(&old, &now).unwrap();
+    let yards = || names(&owner.paths().yards_dir);
+    let start = || {
+        let (code, out, err) = end(owner.script("ls").current_dir(&now));
+        assert_eq!(code, Some(0), "{out}{err}");
+        println!("{err}");
+        assert!(!out.contains("a\n"), "{out}");
+        err
+    };
+    let said = format!(
+        "The yard yard-1 was made for this project at its old place {}, and can hold work",
+        old.display()
+    );
+    let err = start();
+    assert!(err.contains(&said), "{err}");
+    assert!(err.contains("\nThis start makes a new yard.\n"), "{err}");
+    let has = |name: &str| yards().iter().any(|yard| yard == name);
+    assert!(has("yard-1") && has("yard-2"), "{:?}", yards());
+    // It has a yard now, so the next start says nothing.
+    assert!(!start().contains("old place"));
+    fs::rename(&now, &old).unwrap();
+    assert!(sandyard(&owner, "diff").contains("Commits (1)\n"));
+    sandyard(&owner, "land");
+    assert_eq!(subjects(&old)[0], "Agent");
+}
+
 /// What the agent has not committed, and the owner's commits change it too.
 #[test]
 fn files_in_the_way_stop_the_start() {
@@ -928,7 +1048,7 @@ fn a_protected_file_that_the_owner_has_changed_does_not_stop_the_agents_merge() 
         &owner,
         "git merge -q yours/main 2>/dev/null && exit 1; true",
     );
-    let way = "git restore --staged --source=yours/main -- .mcp.json";
+    let way = "git --literal-pathspecs restore --staged --source=yours/main -- .mcp.json";
     assert!(
         err.contains(
             "cannot write to these protected files, and your commits change them: .mcp.json. So"
@@ -1173,8 +1293,7 @@ fn a_hostile_copy_reaches_nothing_outside() {
     let honest = fs::read_to_string(&config).unwrap();
     fs::write(&config, honest + &evil).unwrap();
     let hook = outside.join("post-merge");
-    fs::write(&hook, format!("#!/bin/sh\n{touch}\n")).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::write(&hook, format!("#!/bin/sh\n{touch}\n"), 0o755);
     let before = content(&outside);
 
     // The control: the owner's own Git in this folder runs them.
@@ -1245,7 +1364,8 @@ fn an_endless_filter_is_ended_and_the_old_copy_stays() {
     fs::write(inside.join(".git/info/attributes"), "file filter=slow\n").unwrap();
     let before = content(&inside);
     commit(&lab, "file", "two\n");
-    plan.seconds = 6;
+    // The supervisor ends the run itself when this time is over. systemd would do it only later.
+    plan.seconds = 20;
     let mut run = lab.start(&plan);
     let refusal = run.refused();
     assert_eq!(refusal.code, "time-limit", "{refusal}");
@@ -1417,6 +1537,170 @@ fn a_new_copy_that_is_interrupted_is_finished_by_the_next_start() {
     }
 }
 
+/// The child of the rewritten-branch test: bring the owner's new commit into the copy.
+fn update_after_owner_commit(base: &Path) {
+    let paths = SandyardPaths::with_base(base);
+    let project = yards::identify_project(&base.join("project")).unwrap();
+    let yard = fs::read_dir(&paths.yards_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.join("copy.json").exists()
+                || path.read_dir().unwrap().any(|e| {
+                    e.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("copy-")
+                })
+        })
+        .expect("yard");
+    let copy = fs::read_dir(&yard)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("copy-")
+                && path.extension().is_none()
+        })
+        .expect("copy");
+    let yard_id = YardId::new(yard.file_name().unwrap().to_str().unwrap()).unwrap();
+    let layout = YardLayout {
+        yard_id: yard_id.clone(),
+        yard_dir: yard.clone(),
+        staging_dir: None,
+        yard_home: yard.join("home"),
+        yard_rules_file: yard.join("rules.toml"),
+        copy_dir: copy.clone(),
+        copy_meta_file: copy.with_extension("json"),
+        review_repo_dir: paths.review_repo_dir(&yard_id),
+        is_first_start: false,
+    };
+    let run_id = RunId::new(format!("update-force-{}", std::process::id())).unwrap();
+    let spec = SupervisorStartSpec {
+        access: Default::default(),
+        read_only: Vec::new(),
+        env: Vec::new(),
+        run_id: run_id.clone(),
+        paths: paths.clone(),
+        project,
+        layout,
+        effective_rules: EffectiveRules {
+            rules: Rules::default(),
+            preset: None,
+            checksum_sha256: String::new(),
+        },
+        preset: None,
+        command: vec!["true".into()],
+        mode: RunMode::Unattended,
+        has_tty: false,
+        resolve: false,
+        resolve_command: String::new(),
+        place: Default::default(),
+        live: false,
+        socket_path: paths.run_socket_path(&run_id),
+    };
+    let scratch = base.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let mut said = String::new();
+    let result = update_copy(&spec, &scratch, &mut |_| Ok(()), &mut |text| said += text);
+    match result {
+        Ok(()) => {
+            println!("{said}");
+            std::process::exit(0);
+        }
+        Err(refusal) => {
+            eprintln!("{}", refusal.message);
+            if let Some(hint) = refusal.hint {
+                eprintln!("{hint}");
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// A Git that cannot count must not look as if the owner had rewritten the branch.
+#[test]
+fn a_git_ended_by_force_is_not_taken_for_a_rewritten_branch() {
+    if let Some(base) = env::var_os("SANDYARD_UPDATE_FORCE") {
+        update_after_owner_commit(Path::new(&base));
+        return;
+    }
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = folder.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q", "--template=", "-b", "main"]);
+    git(&project, &["config", "user.name", "Owner"]);
+    git(&project, &["config", "user.email", "owner@example.invalid"]);
+    fs::write(project.join("file"), "one\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-q", "-m", "first"]);
+    let paths = SandyardPaths::with_base(&base);
+    let identity = yards::identify_project(&project).unwrap();
+    let (stage, lock) = yards::acquire_yard(&paths, &identity, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    create_initial_copy(&identity, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    drop(lock);
+    let recorded = read_copy_metadata(&layout.copy_meta_file)
+        .unwrap()
+        .base_commit;
+    fs::write(project.join("file"), "two\n").unwrap();
+    git(&project, &["add", "file"]);
+    git(&project, &["commit", "-q", "-m", "second"]);
+    let now = head(&project);
+    let (mut child, tracer) = hang_git_asking(
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "a_git_ended_by_force_is_not_taken_for_a_rewritten_branch",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("SANDYARD_UPDATE_FORCE", &base)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0),
+        vec![
+            "rev-list".into(),
+            "--count".into(),
+            recorded,
+            "--not".into(),
+            now,
+            "--".into(),
+        ],
+    );
+    let Some(git_pid) = tracer.found() else {
+        let saw = tracer.end();
+        let _ = child.wait();
+        panic!("no Git asked: {saw}");
+    };
+    unsafe {
+        // SAFETY: `git_pid` is the Git this test left stopped, and SIGKILL takes only that pid.
+        libc::kill(git_pid, libc::SIGKILL);
+    }
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut out = String::new();
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut out).unwrap();
+    std::io::Read::read_to_string(&mut stderr, &mut err).unwrap();
+    let output = child.wait();
+    tracer.join();
+    let said = out + &err;
+    let failed = output
+        .as_ref()
+        .map(|status| !status.success())
+        .unwrap_or(true);
+    println!("{said}\n");
+    assert!(
+        !said.contains("was rewritten"),
+        "a Git that was ended by force counted as a rewritten branch: {said}"
+    );
+    assert!(failed, "{said}");
+    assert!(said.contains("did not end by itself"), "{said}");
+}
+
 // ------------------------------------------------------------------ another or a rewritten branch
 
 /// What the agent can leave, as the last step of a script, and nothing of it may get lost.
@@ -1547,10 +1831,11 @@ fn a_rewritten_branch_is_refused_while_the_agent_has_anything() {
     assert_eq!(out, "Rewritten\n");
     assert!(err.contains("so it has a new copy now"), "{err}");
     // The work that was undone with `reset` and `branch -D`.
-    assert!(
-        err.contains("commits that no branch named any more."),
-        "{err}"
-    );
+    let (_, holds) = err
+        .split_once("The old copy is kept, because it holds ")
+        .unwrap();
+    let (number, _) = holds.split_once(" commits that no branch names").unwrap();
+    assert!(number.parse::<u32>().unwrap() > 1, "{err}");
 }
 
 /// The agent moves its work onto the branch as it is now, and the owner's commits stay where they
@@ -1821,8 +2106,8 @@ fn an_old_commit_that_the_owners_git_has_deleted_stops_nothing() {
     assert_eq!(
         commands(&err)[1..],
         [
-            "git restore --staged --source=yours/main -- .claude/new",
-            "git rm -q --cached --ignore-unmatch -- .claude/settings.json",
+            "git --literal-pathspecs restore --staged --source=yours/main -- .claude/new",
+            "git --literal-pathspecs rm -q --cached --ignore-unmatch -- .claude/settings.json",
         ],
         "{err}"
     );
@@ -2022,6 +2307,8 @@ fn taking_over_names_exactly_the_files_that_the_owner_has_changed() {
     commit(&owner, ".claude/settings.json", "{\"owner\": 1}\n");
     let trap = ".claude/it's;touch sprung;\u{1b}[2J";
     commit(&owner, trap, "1\n");
+    // As a pattern this name also means the agent's own file.
+    commit(&owner, ".claude/[m]ine.md", "owner\n");
     git(&project, &["rm", "-q", ".claude/old"]);
     git(&project, &["commit", "-qm", "Nothing old"]);
     let (_, err) = resolve(&owner, "true");
@@ -2030,9 +2317,9 @@ fn taking_over_names_exactly_the_files_that_the_owner_has_changed() {
     assert_eq!(
         lines,
         [
-            "git restore --staged --source=yours/main -- $'.claude/it\\'s;touch sprung;\\x1b[2J' \
-             .claude/settings.json",
-            "git rm -q --cached --ignore-unmatch -- .claude/old",
+            "git --literal-pathspecs restore --staged --source=yours/main -- '.claude/[m]ine.md' \
+             $'.claude/it\\x27s;touch sprung;\\x1b[2J' .claude/settings.json",
+            "git --literal-pathspecs rm -q --cached --ignore-unmatch -- .claude/old",
         ]
     );
     let script = format!(
@@ -2045,8 +2332,8 @@ fn taking_over_names_exactly_the_files_that_the_owner_has_changed() {
     let (out, _) = resolve(&owner, &script);
     assert_eq!(
         out,
-        "agent\n{\"owner\": 1}\n\".claude/it's;touch sprung;\\033[2J\"\n.claude/mine.md\n\
-         .claude/settings.json\n"
+        "agent\n{\"owner\": 1}\n.claude/[m]ine.md\n\".claude/it's;touch sprung;\\033[2J\"\n\
+         .claude/mine.md\n.claude/settings.json\n"
     );
     sandyard(&owner, "diff");
     sandyard(&owner, "land");
@@ -2212,6 +2499,251 @@ fn delete_counts_the_agents_commits_and_not_those_that_resolve_has_given() {
     deleted();
 }
 
+/// The commits of a landing that the owner takes back are work of the agent again: `delete` keeps
+/// them, and so does the next start. Then they can land once more.
+#[test]
+fn a_landing_that_the_owner_takes_back_is_work_again() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    let before = head(&project);
+    let script = "for n in 1 2; do echo $n > work; git add work; git commit -qm \"Work $n\"; done";
+    agent(&owner, script);
+    sandyard(&owner, "diff");
+    sandyard(&owner, "land");
+    let landed = head(&project);
+    let saved = Saved::new(&owner);
+    // The control: `delete` has nothing against the yard as long as the branch has the commits.
+    let preview = || end(owner.sandyard().args(["delete", "--dry-run"]));
+    assert_eq!(preview().0, Some(0));
+
+    git(&project, &["reset", "-q", "--hard", &before]);
+    let refuses = || {
+        let (code, out, err) = delete(&owner);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(err.contains("refused: unlanded-commits\n"), "{err}");
+        err
+    };
+    let err = refuses();
+    let line = format!(
+        "    2 commits that had landed, up to {landed}. No branch and no tag of yours has them any \
+         more, for example after a reset, an amend, a squash or a rebase\n"
+    );
+    assert!(err.contains(&line), "{err}");
+    assert!(!err.contains("sandyard diff"), "{err}");
+    // The command of the message is enough for a deletion.
+    let (_, way) = err.split_once("back, run `").unwrap();
+    let (way, _) = way.split_once('`').unwrap();
+    shell(&owner, way).unwrap();
+    assert_eq!(preview().0, Some(0), "{way}");
+    git(
+        &project,
+        &["branch", "-qD", &format!("taken-back-{}", &landed[..12])],
+    );
+
+    let (out, err) = agent(&owner, "cat work");
+    assert_eq!(out, "2\n");
+    let news = "The agent's copy still has 2 commits that had landed and that your branch does not \
+                have any more, so `sandyard diff` shows this work again.";
+    assert!(err.contains(news), "{err}");
+    let meta = note(&owner);
+    assert_eq!((&meta.base_commit, meta.given.len()), (&before, 0));
+    assert!(refuses().contains("    2 commits not landed, in \"main\" (2)\n"));
+    // Said once.
+    let (_, err) = agent(&owner, "true");
+    assert!(!err.contains("had landed"), "{err}");
+    assert!(sandyard(&owner, "diff").contains("Commits (2)\n"));
+    assert!(sandyard(&owner, "land").starts_with("Landed 2 commits "));
+    assert_eq!(head(&project), landed);
+
+    // Only one of the two is taken back, and `--resolve` was not needed.
+    saved.bring_back(&owner);
+    git(&project, &["reset", "-q", "--hard", "HEAD~"]);
+    let (out, err) = resolve(&owner, "cat work");
+    assert_eq!(out, "2\n");
+    assert!(err.contains("still has 1 commit that had landed"), "{err}");
+    assert_eq!(note(&owner).base_commit, head(&project));
+}
+
+/// The owner's branch loses a landing, and with it a commit of the owner from before and one from after.
+/// The next start brings back only the agent's, on top of what the owner has now, from a copy whose
+/// settings are hostile.
+#[test]
+fn a_landing_that_went_with_commits_of_the_owner_comes_back_alone() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(
+        &owner,
+        ".gitattributes",
+        "* filter=evil merge=evil diff=evil\n",
+    );
+    let base = commit(&owner, "both", "1\n2\n3\n4\n5\n");
+    // With times that no commit of the agent has.
+    let dated = |name: &str| {
+        commit(&owner, name, "1\n");
+        let date = "--date=2001-02-03T04:05:06Z";
+        git(&project, &["commit", "-q", "--amend", "--no-edit", date]);
+    };
+    dated("before");
+    agent(&owner, "sed -i s/1/one/ both; git commit -qam Agent");
+    sandyard(&owner, "diff");
+    sandyard(&owner, "land");
+    let landed = head(&project);
+    dated("after");
+    agent(&owner, "test -f before; test -f after");
+
+    // Inside a yard it cannot make the mark. A word about that would be no clear answer for `delete`.
+    let (mark, touch) = trap(&owner);
+    let touch = format!("{touch} 2>/dev/null");
+    let outside = owner.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    for name in ["post-checkout", "post-merge", "reference-transaction"] {
+        let hook = format!("#!/bin/sh\n{touch}\n");
+        helpers::write(&outside.join(name), hook, 0o755);
+    }
+    let evil = format!(
+        "[core]\n\tfsmonitor = \"{touch}; false\"\n\thooksPath = {}\n[filter \"evil\"]\n\t\
+         clean = \"{touch}; cat\"\n\tsmudge = \"{touch}; cat\"\n[merge \"evil\"]\n\t\
+         driver = \"{touch}; git merge-file %A %O %B\"\n",
+        outside.display()
+    );
+    let config = copy(&owner).join(".git/config");
+    let honest = fs::read_to_string(&config).unwrap();
+    fs::write(&config, honest + &evil).unwrap();
+    // The control: the owner's own Git in this folder runs them.
+    let inside = copy(&owner);
+    let _ = helpers::git::git_command(&inside).args(["status"]).output();
+    assert!(mark.exists());
+    fs::remove_file(&mark).unwrap();
+
+    git(&project, &["reset", "-q", "--hard", &base]);
+    let now = commit(&owner, "both", "1\n2\n3\n4\nfive\n");
+    let script = "cat both; git log --format=%s -n 2; test ! -e before; test ! -e after";
+    let (out, err) = agent(&owner, script);
+    println!("{err}");
+    assert_eq!(out, "one\n2\n3\n4\nfive\nAgent\nThe owner's both\n");
+    assert!(!mark.exists());
+    assert!(err.contains("still has 1 commit that had landed"), "{err}");
+    let others = "\n2 other commits that your branch does not have any more did not come back. ";
+    assert!(err.contains(others), "{err}");
+    assert_eq!(head(&project), now);
+    // The command of the message has everything as it was.
+    let [way] = commands(&err)[..] else {
+        panic!("{err}")
+    };
+    shell(&owner, way).unwrap();
+    let branch = format!("taken-back-{}", &landed[..12]);
+    assert_eq!(git(&project, &["rev-parse", &branch]).trim(), landed);
+    git(&project, &["branch", "-qD", &branch]);
+
+    // It is work of the agent again, and lands once more.
+    let (code, _, err) = delete(&owner);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(
+        err.contains("    1 commit not landed, in \"main\" (1)\n"),
+        "{err}"
+    );
+    assert!(sandyard(&owner, "diff").contains("Commits (1)\n"));
+    sandyard(&owner, "land");
+    assert_eq!(subjects(&project)[..2], ["Agent", "The owner's both"]);
+    assert!(!project.join("before").exists() && !project.join("after").exists());
+    let (code, out, err) = end(owner.sandyard().args(["delete", "--dry-run"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!mark.exists());
+}
+
+/// A new copy does not get back what the owner has made and taken back. When landed commits go with
+/// it, the start names them, and its command keeps them.
+#[test]
+fn a_new_copy_without_landed_commits_says_so() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "echo 1 > work; git add work; git commit -qm Work");
+    sandyard(&owner, "diff");
+    sandyard(&owner, "land");
+    let landed = head(&project);
+    commit(&owner, "secret", "1\n");
+    agent(&owner, "true");
+    let both = Saved::new(&owner);
+    let named = || {
+        let holders = || git(&project, &["branch", "--contains", &landed]);
+        assert_eq!(holders(), "", "the control");
+        let (_, err) = agent(&owner, "true");
+        assert_eq!(head(&copy(&owner)), head(&project));
+        let news = format!(
+            "The new copy does not have 1 commit that had landed, up to {landed}. No branch and no \
+             tag of yours has them any more, "
+        );
+        assert!(err.contains(&news), "{err}");
+        let [way] = commands(&err)[..] else {
+            panic!("{err}")
+        };
+        // The owner knows it now, so it does not keep the yard any more.
+        let (code, out, err) = end(owner.sandyard().args(["delete", "--dry-run"]));
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert_eq!(note(&owner).landed, None);
+        shell(&owner, way).unwrap();
+        let name = format!("taken-back-{}", &landed[..12]);
+        assert_eq!(holders(), format!("  {name}\n"));
+        git(&project, &["branch", "-qD", &name]);
+        assert!(!copy(&owner).join("secret").exists());
+    };
+    git(&project, &["reset", "-q", "--hard", "HEAD~2"]);
+    git(&project, &["switch", "-qc", "next"]);
+    named();
+    git(&project, &["switch", "-q", "main"]);
+    git(&project, &["branch", "-qD", "next"]);
+    // Another commit in the place of the landed one, with the same change.
+    both.bring_back(&owner);
+    git(&project, &["reset", "-q", "--hard", "HEAD~"]);
+    git(&project, &["commit", "-q", "--amend", "-m", "Again"]);
+    let (_, _, err) = delete(&owner);
+    assert!(err.contains("refused: unlanded-commits\n"), "{err}");
+    named();
+
+    // Only the owner's own commit is gone. Nobody needs a word about it, and `delete` neither.
+    both.bring_back(&owner);
+    git(&project, &["reset", "-q", "--hard", "HEAD~"]);
+    let (_, err) = agent(&owner, "ls");
+    assert!(err.contains("so it has a new copy now"), "{err}");
+    assert!(!err.contains("had landed"), "{err}");
+    both.bring_back(&owner);
+    git(&project, &["reset", "-q", "--hard", "HEAD~"]);
+    let (code, out, err) = delete(&owner);
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+/// A new copy takes the place of one whose commits have landed. While nobody can wait for the disk of
+/// the project, the old copy stays.
+#[test]
+fn an_old_copy_with_landed_commits_stays_until_the_disk_has_them() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "echo 1 > work; git add work; git commit -qm Work");
+    sandyard(&owner, "diff");
+    sandyard(&owner, "land");
+    let landed = head(&project);
+    // The `land` of an older Sandyard has not waited.
+    let mut old = note(&owner);
+    old.landed.as_mut().unwrap().on_disk = false;
+    let file = copy(&owner).with_extension("json");
+    sandyard::yards::write_copy_metadata(&file, &old).unwrap();
+    git(&project, &["switch", "-qc", "next"]);
+    let packs = project.join(".git/objects/pack");
+    assert_eq!(names(&packs), [""; 0], "Git needs what is in it");
+    // Git goes on without its packs, and nobody can open the folder to wait for its disk.
+    fs::set_permissions(&packs, fs::Permissions::from_mode(0o000)).unwrap();
+    let number = fs::metadata(copy(&owner)).unwrap().ino();
+    let err = refused(&owner, "git-failed");
+    fs::set_permissions(&packs, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("/objects/pack\": Permission denied"), "{err}");
+    assert!(err.contains("The agent's copy is as it was."), "{err}");
+    assert_eq!(fs::metadata(copy(&owner)).unwrap().ino(), number);
+    assert_eq!(head(&copy(&owner)), landed);
+    let (_, err) = agent(&owner, "true");
+    assert!(err.contains("so it has a new copy now"), "{err}");
+    assert_ne!(fs::metadata(copy(&owner)).unwrap().ino(), number);
+}
+
 /// The note of a landing that has begun is about the owner's project. It outlives a new copy.
 #[test]
 fn a_new_copy_remembers_an_unfinished_landing_and_warns_of_secrets() {
@@ -2255,6 +2787,45 @@ fn an_answer_that_is_not_clear_counts_as_work() {
     agent(&owner, "true");
 }
 
+/// The largest file that can be admitted, and one byte of the agent after it. The start of the file is
+/// still the owner's, but the byte is only in the copy.
+#[test]
+fn one_byte_after_the_largest_admitted_file_is_work() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "true");
+    let largest = 16 << 20;
+    let file = fs::File::create(project.join("sample.bin")).unwrap();
+    file.set_len(largest).unwrap();
+    shell(&owner, "sandyard admit sample.bin").unwrap();
+    let inside = copy(&owner).join("sample.bin");
+    let dry = || end(owner.sandyard().args(["delete", "--dry-run"]));
+    // The control: as admitted, it is no work.
+    let (code, out, err) = dry();
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let mut longer = fs::File::options().append(true).open(&inside).unwrap();
+    std::io::Write::write_all(&mut longer, b"x").unwrap();
+    drop(longer);
+    let one = "1 file new and not committed";
+    let (code, out, err) = delete(&owner);
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("refused: uncommitted-work"), "{err}");
+    assert!(err.contains(one), "{err}");
+    git(&project, &["switch", "-qc", "other"]);
+    let err = refused(&owner, "unlanded-commits");
+    assert!(err.contains(one), "{err}");
+    let kept = fs::read(&inside).unwrap();
+    assert_eq!((kept.len() as u64, kept.last()), (largest + 1, Some(&b'x')));
+
+    // Without that byte the start replaces the copy as always.
+    let same = fs::File::options().write(true).open(&inside).unwrap();
+    same.set_len(largest).unwrap();
+    drop(same);
+    let (_, err) = agent(&owner, "test ! -e sample.bin");
+    assert!(err.contains("so it has a new copy now"), "{err}");
+}
+
 #[test]
 fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
     let Some(owner) = Owner::new() else { return };
@@ -2294,8 +2865,11 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
         );
         assert!(out.ends_with(&format!("{other}\n")), "{out}");
         if name == "my.env" {
-            let gone = "What Git ignores went with the old one:\n  a.log\n  build/\nThe files";
-            assert!(err.contains(gone), "{err}");
+            let kept = "The old copy is kept, because it holds 2 entries that Git ignores (\"a.log\", \
+                        \"build/\"). To get it back, run `git switch main` and then `sandyard undo`. What \
+                        the agent's copy holds by then is kept in the same way.\n\
+                        The files that you had admitted went with the old one.";
+            assert!(err.contains(kept), "{err}");
         }
         assert!(
             err.contains(&format!("Run `sandyard admit` again for:\n  {name}\n")),
@@ -2335,6 +2909,493 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
     assert!(!mark.exists());
 }
 
+/// The names in the folder of the checkpoints. Without the folder there is none.
+fn saved_copies(lab: &Lab) -> Vec<String> {
+    let store = lab.paths().yards_dir.join("yard-1/checkpoints");
+    if store.exists() {
+        names(&store)
+    } else {
+        vec![]
+    }
+}
+
+/// What the agent leaves behind that is no work, each alone. What the owner reads about it, and whether
+/// `delete` asks for it.
+const NO_WORK: [(&str, &str, bool); 3] = [
+    (
+        "git commit -q --allow-empty -m Lost; git reset -q --hard HEAD~1",
+        "1 commit that no branch names",
+        true,
+    ),
+    (
+        "mkdir build; echo built > build/mark-of-the-old-copy",
+        "1 entry that Git ignores (\"build/\")",
+        false,
+    ),
+    ("mkdir -p a/b", "1 empty folder (\"a/b\")", false),
+];
+
+#[test]
+fn an_old_copy_with_anything_is_kept_and_undo_brings_it_back() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    commit(&owner, ".gitignore", "build/\n");
+    agent(&owner, "true");
+    let saved = Saved::new(&owner);
+    for (script, holds, stops_delete) in NO_WORK {
+        for rewritten in [false, true] {
+            println!("{holds}, rewritten: {rewritten}");
+            work(&owner, script);
+            let before = content(&copy(&owner));
+            if rewritten {
+                git(&project, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+            } else {
+                git(&project, &["switch", "-qc", "other"]);
+            }
+            // No yard sees the old copy. The control is the same search from outside.
+            let mark = "mark-of-the-old-copy";
+            let find = format!("find / -name {mark} -not -path '/proc/*' 2>/dev/null || true");
+            let (out, err) = agent(&owner, &format!("{find}; ls -A"));
+            assert_eq!(out, listed_in_a_yard(&[".git", ".gitignore", "file"]));
+            assert_eq!(
+                store.join("000001/build").join(mark).exists(),
+                script.contains(mark)
+            );
+            let kept = format!("The old copy is kept, because it holds {holds}. ");
+            assert!(err.contains(&kept), "{err}");
+            assert_eq!(head(&copy(&owner)), head(&project));
+            assert_eq!(saved_copies(&owner), ["000001", "000001.json"]);
+            assert_eq!(content(&store.join("000001")), before);
+
+            let (code, out, err) = end(owner.sandyard().args(["delete", "--dry-run"]));
+            if stops_delete {
+                assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+                assert!(err.contains("refused: uncommitted-work\n"), "{err}");
+            } else {
+                assert_eq!(code, Some(0), "{out}{err}");
+                assert!(
+                    out.contains("An old copy that was kept for the branch \"main\""),
+                    "{out}"
+                );
+            }
+            if !rewritten {
+                let (code, _, err) = end(owner.sandyard().arg("undo"));
+                assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+                assert!(err.contains("an old copy for the branch \"main\""), "{err}");
+                git(&project, &["switch", "-q", "main"]);
+            }
+            sandyard(&owner, "undo");
+            assert_eq!(content(&copy(&owner)), before);
+            assert_eq!(saved_copies(&owner), [""; 0]);
+            if !rewritten {
+                // On its own branch it stays, and the agent goes on in it.
+                let (_, err) = agent(&owner, "true");
+                assert!(!err.contains("new copy"), "{err}");
+                assert_eq!(content(&copy(&owner)), before);
+                git(&project, &["branch", "-qD", "other"]);
+            }
+            saved.bring_back(&owner);
+        }
+    }
+    // With nothing but a file that Git ignores in the old copy, the yard can really go.
+    work(&owner, NO_WORK[1].0);
+    git(&project, &["switch", "-qc", "other"]);
+    agent(&owner, "true");
+    let (code, out, err) = delete(&owner);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!store.exists());
+}
+
+#[test]
+fn an_old_copy_with_nothing_is_replaced_and_not_kept() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "true");
+    for change in [
+        &["switch", "-qc", "other"][..],
+        &["commit", "-q", "--amend", "-m", "Rewritten"],
+    ] {
+        git(&project, change);
+        let (_, err) = agent(&owner, "true");
+        assert!(err.contains("so it has a new copy now.\n"), "{err}");
+        assert_eq!(head(&copy(&owner)), head(&project));
+        assert!(!owner.paths().yards_dir.join("yard-1/checkpoints").exists());
+    }
+}
+
+/// Three changes in a row, in a yard with a checkpoint of the owner. That one is never counted, and
+/// fits on every branch, as before.
+#[test]
+fn two_old_copies_stay_beside_the_checkpoint_of_the_owner() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "true");
+    sandyard(&owner, "checkpoint");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let own = content(&store.join("000001"));
+    let mut old = vec![];
+    let mut news = String::new();
+    for (number, branch) in ["one", "two", "three"].into_iter().enumerate() {
+        work(&owner, &format!("echo {number} > build"));
+        old.push(content(&copy(&owner)));
+        git(&project, &["switch", "-qc", branch]);
+        news = agent(&owner, "true").1;
+        let goes = "The oldest one goes now: from the branch \"main\", with 1 entry that Git ignores \
+                    (\"build\").";
+        assert_eq!(news.contains(goes), branch == "three", "{news}");
+        let next = "so the next one takes the place of the one from the branch";
+        assert_eq!(news.contains(next), branch != "one", "{news}");
+    }
+    assert!(
+        news.contains("of the one from the branch \"one\", with"),
+        "{news}"
+    );
+    let all = [
+        "000001",
+        "000001.json",
+        "000003",
+        "000003.json",
+        "000004",
+        "000004.json",
+    ];
+    assert_eq!(saved_copies(&owner), all);
+    assert_eq!(content(&store.join("000001")), own);
+
+    git(&project, &["switch", "-q", "one"]);
+    sandyard(&owner, "undo");
+    assert_eq!(content(&copy(&owner)), old[1]);
+    // It is no longer there twice, so now the owner's own one is the newest on this branch.
+    assert_eq!(saved_copies(&owner), [all[0], all[1], all[4], all[5]]);
+    sandyard(&owner, "undo");
+    assert_eq!(content(&copy(&owner)), own);
+    // The copy that was there has a file that Git ignores, so it is kept by the same rule.
+    let kept = ["000005", "000005.json"];
+    let left = [all[0], all[1], all[4], all[5], kept[0], kept[1]];
+    assert_eq!(saved_copies(&owner), left);
+    assert_eq!(content(&store.join("000005")), old[1]);
+}
+
+/// The start says at its beginning how to get the old copy back, and in the same run the agent makes a
+/// commit. Then `undo` changes the two copies, and nothing is gone.
+#[test]
+fn undo_after_a_run_keeps_the_commit_of_that_run() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "echo built > build");
+    let old = content(&copy(&owner));
+    git(&project, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    let (_, err) = agent(
+        &owner,
+        "echo work > work; git add work; git commit -qm 'Work of this run'",
+    );
+    assert!(err.contains("`sandyard undo` brings it back"), "{err}");
+    let present = content(&copy(&owner));
+    let out = sandyard(&owner, "undo");
+    let kept = "The copy that was there is kept, because it holds 1 commit not landed. To get it back, \
+                run `sandyard undo --checkpoint 000002`.\n";
+    assert!(out.ends_with(kept), "{out}");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    assert_eq!(content(&copy(&owner)), old);
+    assert_eq!(saved_copies(&owner), ["000002", "000002.json"]);
+    assert_eq!(content(&store.join("000002")), present);
+    let (code, _, err) = delete(&owner);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(
+        err.contains("`sandyard undo --checkpoint 000002 --yard yard-1`"),
+        "{err}"
+    );
+
+    // The command of the message brings the work back, and it can land.
+    shell(&owner, "sandyard undo --checkpoint 000002").unwrap();
+    assert_eq!(content(&copy(&owner)), present);
+    assert_eq!(content(&store.join("000003")), old);
+    shell(&owner, "sandyard diff && sandyard land").unwrap();
+    assert_eq!(subjects(&project)[0], "Work of this run");
+}
+
+/// A checkpoint of the owner is what `undo` takes, also when an old copy with a commit is older. That one
+/// stays within reach: from `undo`, and from the next start.
+#[test]
+fn a_checkpoint_of_the_owner_hides_no_old_copy() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "true");
+    work(&owner, NO_WORK[0].0);
+    let old = content(&copy(&owner));
+    let rewrite = |text: &str| git(&project, &["commit", "-q", "--amend", "-m", text]);
+    rewrite("Second");
+    agent(&owner, "true");
+    sandyard(&owner, "checkpoint");
+    let out = sandyard(&owner, "undo");
+    assert!(out.starts_with("Restored checkpoint 000002 "), "{out}");
+    let way = "An old copy from the branch \"main\", with 1 commit that no branch names, is kept too. To \
+               get it back, run `sandyard undo --checkpoint 000001`.\n";
+    assert!(out.ends_with(way), "{out}");
+    work(&owner, "echo 1 > build");
+    rewrite("Third");
+    let (_, err) = agent(&owner, "true");
+    let there =
+        "The yard keeps an old copy from the branch \"main\", with 1 commit that no branch names. ";
+    let way = " To get it back, run `sandyard undo --checkpoint 000001`. This command deletes it";
+    assert!(err.contains(there) && err.contains(way), "{err}");
+    assert!(!err.contains("at most"), "{err}");
+    shell(&owner, "sandyard undo --checkpoint 000001").unwrap();
+    assert_eq!(content(&copy(&owner)), old);
+    assert_eq!(
+        saved_copies(&owner),
+        ["000002", "000002.json", "000003", "000003.json"]
+    );
+}
+
+/// `undo` has kept a copy whose commit is nowhere else. Three more old copies do not push it out. One
+/// start says that it is there, `prune` names it, and the command of the start brings it back.
+#[test]
+fn work_that_undo_has_kept_outlives_later_old_copies() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "true");
+    sandyard(&owner, "checkpoint");
+    agent(
+        &owner,
+        "echo work > work; git add work; git commit -qm 'Work of this run'",
+    );
+    let present = content(&copy(&owner));
+    sandyard(&owner, "undo");
+    let there = "The yard keeps an old copy from the branch \"main\", with 1 commit not landed. ";
+    let way = "To get it back, run `git switch main` and then `sandyard undo --checkpoint 000002`.";
+    for (n, branch) in ["one", "two", "three"].into_iter().enumerate() {
+        work(&owner, &format!("echo {n} > build"));
+        git(&project, &["switch", "-qc", branch]);
+        let (_, err) = agent(&owner, "true");
+        assert_eq!(err.contains(there), n == 0, "{err}");
+        assert_eq!(err.contains(way), n == 0, "{err}");
+    }
+    let left = ["000001", "000002", "000004", "000005"];
+    let left = left.map(|id| [id.to_owned(), format!("{id}.json")]);
+    assert_eq!(saved_copies(&owner), left.concat());
+    let list = sandyard(&owner, "prune");
+    let place = owner.paths().yards_dir.join("yard-1/checkpoints/000002");
+    let named = format!(
+        ": 000002, an old copy from the branch \"main\", with 1 commit not landed. This command deletes \
+         000002 for good: chmod -R u+rwX {0} && rm -rf {0} {0}.json\n",
+        place.display()
+    );
+    assert!(list.contains(&named), "{list}");
+    shell(
+        &owner,
+        "git switch -q main && sandyard undo --checkpoint 000002",
+    )
+    .unwrap();
+    assert_eq!(content(&copy(&owner)), present);
+    shell(&owner, "sandyard diff && sandyard land").unwrap();
+    assert_eq!(subjects(&project)[0], "Work of this run");
+}
+
+/// `delete` gives the lock of the yard away for its look. The copy has no work then, but before `delete`
+/// has the lock again, an `undo` in another terminal has brought back one with a commit. The program of
+/// `delete` stands still for so long.
+#[test]
+fn delete_notices_an_undo_during_its_look() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "echo built > build");
+    git(&project, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    agent(
+        &owner,
+        "echo work > work; git add work; git commit -qm 'Work of this run'",
+    );
+    let present = content(&copy(&owner));
+    sandyard(&owner, "undo");
+    assert_eq!(saved_copies(&owner), ["000002", "000002.json"]);
+
+    let lock = owner.paths().yards_dir.join("yard-1/.lock");
+    let file = format!(":{}", fs::metadata(&lock).unwrap().ino());
+    // Who holds it. This only reads, because a lock of its own could be in the way.
+    let holders = || {
+        let locks = fs::read_to_string("/proc/locks").unwrap();
+        let words = locks
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>());
+        let held = words.filter(|words| words[1] == "FLOCK" && words[5].ends_with(&file));
+        held.map(|words| words[4].to_owned()).collect::<Vec<_>>()
+    };
+    let mut delete = owner.sandyard();
+    delete.arg("delete");
+    let child = delete
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let own = child.id().to_string();
+    let send = |signal| {
+        // SAFETY: the child of this test has not been waited for, so the number is still its own.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+    };
+    let begin = Instant::now();
+    let wait = |what: &str, is_there: &dyn Fn() -> bool| {
+        while !is_there() {
+            assert!(begin.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait("the look has the lock", &|| {
+        holders().iter().any(|holder| *holder != own)
+    });
+    send(libc::SIGSTOP);
+    wait("the look has ended", &|| holders().is_empty());
+    let undone = end(owner.sandyard().args(["undo", "--checkpoint", "000002"]));
+    send(libc::SIGCONT);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(undone.0, Some(0), "{undone:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    println!("{err}");
+    assert_eq!(output.status.code(), Some(REFUSAL_EXIT_CODE), "{err}");
+    let used = "The yard was used while Sandyard looked for work in it. Nothing was deleted.";
+    assert!(err.contains(used), "{err}");
+    assert_eq!(content(&copy(&owner)), present);
+    // Nothing happens the next time, and `delete` sees the commit.
+    let (code, _, err) = self::delete(&owner);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(err.contains("1 commit not landed"), "{err}");
+}
+
+/// Nobody can repair a broken note without a backup. The message has the way out for that too.
+#[test]
+fn delete_with_force_takes_a_yard_with_a_broken_note() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "true");
+    let mut broken = note(&owner);
+    broken.base_commit = "HEAD".into();
+    let file = copy(&owner).with_extension("json");
+    yards::write_copy_metadata(&file, &broken).unwrap();
+    let err = refused(&owner, "unsafe-folder");
+    let way = "`sandyard delete --force --yard yard-1` deletes the yard with all its work.";
+    assert!(err.contains(way), "{err}");
+    let (code, _, err) = delete(&owner);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    shell(&owner, "sandyard delete --force --yard yard-1").unwrap();
+    assert!(!owner.paths().yards_dir.join("yard-1").exists());
+}
+
+/// `undo` was killed right after the exchange. Everything that it leaves then is made here by hand, and
+/// the next command finishes it: the old copy is the agent's copy, and no longer kept beside it.
+#[test]
+fn an_old_copy_is_not_there_twice_after_a_killed_undo() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, ".gitignore", "build\n");
+    agent(&owner, "echo built > build");
+    let old = content(&copy(&owner));
+    git(&project, &["commit", "-q", "--amend", "-m", "Second"]);
+    agent(&owner, "true");
+    let place = copy(&owner);
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let beside = |end: &str| {
+        let name = place.file_name().unwrap().to_str().unwrap();
+        place.with_file_name(format!("{name}{end}"))
+    };
+    let next = beside(".new-next");
+    Saved::duplicate(&store.join("000001"), &next);
+    let number = next.metadata().unwrap().ino();
+    let note = fs::read(store.join("000001.json")).unwrap();
+    let note: serde_json::Value = serde_json::from_slice(&note).unwrap();
+    for (end, text) in [
+        ("merged", note["meta"].to_string()),
+        ("back", "000001".into()),
+    ] {
+        let file = beside(&format!(".new-{number}.{end}"));
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // The two folders change their names.
+    let aside = owner.base.join("aside");
+    fs::rename(&place, &aside).unwrap();
+    fs::rename(&next, &place).unwrap();
+    fs::rename(&aside, &next).unwrap();
+
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("has no checkpoint for this worktree"), "{err}");
+    assert_eq!(content(&copy(&owner)), old);
+    assert_eq!(saved_copies(&owner), [""; 0]);
+    // One more start keeps it once.
+    let (_, err) = agent(&owner, "true");
+    assert!(err.contains("The old copy is kept"), "{err}");
+    assert_eq!(saved_copies(&owner).len(), 2);
+}
+
+#[test]
+fn an_old_copy_that_is_kept_survives_a_kill_after_each_step() {
+    let Some(lab) = Lab::new() else { return };
+    let start = |script: &str| -> Run {
+        let mut plan = lab.plan(script);
+        plan.yard = lab.yards().first().cloned();
+        lab.start(&plan)
+    };
+    commit(&lab, ".gitignore", "build\n");
+    assert_eq!(start("true").finished().exit_code, Some(0));
+    let (code, _, err) = end(lab.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{err}");
+    let yard = lab.paths().yards_dir.join("yard-1");
+    let store = yard.join("checkpoints");
+    let own = content(&store.join("000001"));
+    let steps = [Step::Duplicated, Step::Exchanged, Step::Noted, Step::Copy];
+    for (number, step) in steps.into_iter().enumerate() {
+        println!("{step:?}");
+        let inside = copy(&lab);
+        fs::write(inside.join("build"), format!("{number}\n")).unwrap();
+        fs::create_dir(inside.join("empty")).unwrap();
+        let before = content(&inside);
+        let branch = format!("b{number}");
+        git(&project(&lab), &["switch", "-qc", &branch]);
+        lab.fail(&format!("kill {step:?}"));
+        let mut run = start("echo started");
+        let (code, _) = run.end();
+        assert_eq!((code, run.out()), (Some(REFUSAL_EXIT_CODE), String::new()));
+        run.vanishes(&[]);
+        // Whole in one of its three places, whatever lies beside it.
+        let id = format!("{:06}", number + 2);
+        let places = [
+            store.join(&id),
+            yard.join(
+                names(&yard)
+                    .into_iter()
+                    .find(|n| n.starts_with("copy-"))
+                    .unwrap(),
+            ),
+        ];
+        let next = names(&yard)
+            .into_iter()
+            .filter(|n| n.ends_with(".swap-next"));
+        let places = places.into_iter().chain(next.map(|n| yard.join(n)));
+        let whole = places
+            .filter(|p| p.exists() && content(p) == before)
+            .count();
+        assert_eq!(whole, 1, "{step:?}: {:?}", names(&yard));
+
+        lab.fail("");
+        let mut run = start("ls -A; git branch --show-current");
+        assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+        let listed = listed_in_a_yard(&[".git", ".gitignore", "file"]);
+        assert_eq!(run.out(), format!("{listed}{branch}\n"));
+        // This also looks for leftovers.
+        assert_eq!(note(&lab).branch, branch);
+        assert_eq!(content(&store.join(&id)), before);
+        assert_eq!(content(&store.join("000001")), own);
+        let mut all = vec!["000001".to_owned(), "000001.json".to_owned()];
+        for id in (number + 1).max(2)..number + 3 {
+            all.extend([format!("{id:06}"), format!("{id:06}.json")]);
+        }
+        assert_eq!(saved_copies(&lab), all, "{step:?}");
+    }
+}
+
 /// The owner must hear what has happened to the copy, also when the same start fails later.
 #[test]
 fn the_news_of_an_update_comes_before_an_error_of_the_same_start() {
@@ -2355,7 +3416,9 @@ fn the_news_of_an_update_comes_before_an_error_of_the_same_start() {
     let refusal = run.refused();
     assert_eq!(refusal.message, "a planted error");
     let err = run.err();
-    let news = "went with the old one:\n  notes\n";
+    let news = "The old copy is kept, because it holds 1 entry that Git ignores (\"notes\"). \
+                `sandyard undo` brings it back, but the next start on the rewritten branch puts a new \
+                copy in its place again. What the agent's copy holds by then is kept in the same way.\n";
     assert!(err.contains(news), "{err}");
     assert_eq!(run.out(), "");
 }
@@ -2478,4 +3541,706 @@ fn the_time_of_a_start() {
         agent(&owner, "true");
         println!("without {without:?}, with {:?}", begin.elapsed());
     }
+}
+
+#[test]
+fn project_settings_are_taken_over_before_resolving_a_conflict() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "live = false\n");
+    agent(&owner, "echo agent >file; git commit -qam Agent");
+    commit(&owner, "file", "owner\n");
+    commit(&owner, ".sandyard.toml", "live = true\n");
+    refused(&owner, "git-conflict");
+    let (out, err) = resolve(
+        &owner,
+        "git log -1 --format=%s
+        git merge -q yours/main >/dev/null && exit 1 || test $? = 1
+        git diff --name-only --diff-filter=U
+        echo both >file; git add file; git commit -qm Both",
+    );
+    assert_eq!(
+        out, "Take over the protected files of the project\nfile\n",
+        "{err}"
+    );
+    assert_eq!(
+        agent(&owner, "cat file .sandyard.toml").0,
+        "both\nlive = true\n"
+    );
+}
+
+#[test]
+fn project_settings_take_the_owner_version_after_an_index_commit() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "# first\n# middle\n# last\n");
+    agent(
+        &owner,
+        "blob=$(printf '# agent\\n# middle\\n# last\\n' | git hash-object -w --stdin)
+        git update-index --cacheinfo 100644,$blob,.sandyard.toml
+        git commit -qm Agent",
+    );
+    let new = "# first\n# middle\n# owner\n";
+    commit(&owner, ".sandyard.toml", new);
+    assert_eq!(agent(&owner, "cat .sandyard.toml").0, new);
+}
+
+#[test]
+fn project_settings_created_by_the_agent_stay_writable_until_the_owner_commits() {
+    let Some(owner) = Owner::new() else { return };
+    fs::write(project(&owner).join(".sandyard.toml"), "# local\n").unwrap();
+    approve(&owner);
+    agent(
+        &owner,
+        "test ! -e .sandyard.toml; echo first >.sandyard.toml",
+    );
+    agent(
+        &owner,
+        "echo second >.sandyard.toml; git add .sandyard.toml; git commit -qm Agent",
+    );
+    commit(&owner, "file", "unrelated\n");
+    agent(
+        &owner,
+        "grep -qx second .sandyard.toml; echo third >.sandyard.toml; git commit -qam Third",
+    );
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    let (out, _) = resolve(
+        &owner,
+        "cat .sandyard.toml
+        git --literal-pathspecs restore --staged --source=yours/main -- .sandyard.toml
+        git commit -qm Takeover
+        git merge -q yours/main >/dev/null",
+    );
+    assert_eq!(out, "# owner\n");
+    assert_eq!(agent(&owner, "cat .sandyard.toml").0, "# owner\n");
+}
+
+#[test]
+fn project_settings_uncommitted_work_survives_both_start_modes() {
+    for setup in [
+        "",
+        "git add .sandyard.toml",
+        "git add .sandyard.toml; git commit -qm Agent; echo changed >>.sandyard.toml",
+        "git add .sandyard.toml; git commit -qm Agent; git update-index --assume-unchanged .sandyard.toml; echo hidden >>.sandyard.toml",
+        "echo .sandyard.toml >.gitignore; git check-ignore -q .sandyard.toml",
+    ] {
+        let Some(owner) = Owner::new() else { return };
+        agent(&owner, &format!("echo agent >.sandyard.toml; {setup}"));
+        commit(&owner, ".sandyard.toml", "# owner\n");
+        let before = content(&copy(&owner));
+        let plain = refused(&owner, "uncommitted-work");
+        let (code, out, err) = end(&mut owner.run(&["--resolve", "--", "echo", "started"]));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(out.is_empty());
+        let file = copy(&owner).join(".sandyard.toml");
+        let words = format!(
+            "sandyard: refused: uncommitted-work\n\
+             Sandyard would replace .sandyard.toml, which the agent has changed or made and not \
+             committed.\nThe agent did not start. Nothing is lost: your commits are in your \
+             project, and the agent's copy is as it was.\nMove this file out of the agent's copy, \
+             and then start again:\n  {}\n",
+            file.display()
+        );
+        for message in [plain, err] {
+            assert!(message.ends_with(&words), "{message}");
+        }
+        assert_eq!(before, content(&copy(&owner)));
+        owner.nothing_is_left();
+        // The way that the message names leads out, and not only once.
+        fs::rename(&file, owner.base.join("moved")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(resolve(&owner, "cat .sandyard.toml").0, "# owner\n");
+        }
+    }
+}
+
+/// Stages this content for the file, which also works when the file itself is locked.
+fn stage(content: &str) -> String {
+    format!(
+        "blob=$(echo '{content}' | git hash-object -w --stdin)
+         git update-index --add --cacheinfo 100644,$blob,.sandyard.toml\n"
+    )
+}
+
+#[test]
+fn project_settings_that_sandyard_put_there_are_no_work_of_the_agent() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "# owner 1\n");
+    agent(&owner, &(stage("# agent") + "git commit -qm Agent"));
+    commit(&owner, ".sandyard.toml", "# owner 2\n");
+    refused(&owner, "git-conflict");
+    // The agent does not merge, and the file is the owner's each time.
+    for _ in 0..2 {
+        assert_eq!(resolve(&owner, "cat .sandyard.toml").0, "# owner 2\n");
+        refused(&owner, "git-conflict");
+    }
+    // It is now the version of neither the base nor the owner's present commit.
+    commit(&owner, ".sandyard.toml", "# owner 3\n");
+    // The run ends when the agent has followed only half of the advice.
+    let way = "git --literal-pathspecs restore --staged --source=yours/main -- .sandyard.toml";
+    let (out, err) = resolve(&owner, &format!("cat .sandyard.toml; {way}"));
+    assert_eq!(out, "# owner 3\n");
+    assert_eq!(commands(&err), [way]);
+    let merge = "git status --porcelain; git commit -qm Yours; git merge -q yours/main";
+    assert_eq!(resolve(&owner, merge).0, "M  .sandyard.toml\n");
+    let (out, _) = agent(&owner, "cat .sandyard.toml; git status --porcelain");
+    assert_eq!(out, "# owner 3\n");
+}
+
+/// Nothing is lost when the owner has committed the agent's draft, letter for letter.
+#[test]
+fn project_settings_that_the_owner_has_taken_from_the_agent_do_not_stop_a_start() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo '# draft' >.sandyard.toml");
+    commit(&owner, ".sandyard.toml", "# draft\n");
+    let merge = "cat .sandyard.toml; git merge -q yours/main";
+    assert_eq!(resolve(&owner, merge).0, "# draft\n");
+    let (out, _) = agent(&owner, "cat .sandyard.toml; git status --porcelain");
+    assert_eq!(out, "# draft\n");
+}
+
+/// Tries to write to the settings, and prints the number of the error.
+const WRITE: &str = r#"python3 -I -c "
+try:
+    open('.sandyard.toml', 'a').write('agent')
+except OSError as err:
+    print(err.errno)"
+"#;
+
+/// The owner's Git cleans up a commit that no branch has any more.
+fn delete_commit(project: &Path, old: &str) {
+    git(project, &["reflog", "expire", "--expire=now", "--all"]);
+    git(project, &["gc", "-q", "--prune=now"]);
+    let gone = helpers::git::git_command(project)
+        .args(["cat-file", "-e", old])
+        .output();
+    assert!(!gone.unwrap().status.success(), "the control");
+}
+
+#[test]
+fn project_settings_do_not_stop_a_start_when_the_old_base_is_gone() {
+    let locked = format!("{}\n", libc::EROFS);
+    let write_and_read = format!("{WRITE}cat .sandyard.toml");
+    for has_work in [false, true] {
+        let Some(owner) = Owner::new() else { return };
+        let project = project(&owner);
+        let old = commit(&owner, ".sandyard.toml", "# owner 1\n");
+        let work = "echo agent >new; git add new; git commit -qm Agent";
+        agent(&owner, if has_work { work } else { "true" });
+        fs::write(project.join(".sandyard.toml"), "# owner 2\n").unwrap();
+        git(&project, &["commit", "-qa", "--amend", "-m", "Again"]);
+        approve(&owner);
+        delete_commit(&project, &old);
+        if has_work {
+            refused(&owner, "unlanded-commits");
+            for _ in 0..2 {
+                let (out, _) = resolve(&owner, &write_and_read);
+                assert_eq!(out, format!("{locked}# owner 2\n"));
+            }
+        } else {
+            let (out, err) = agent(&owner, &write_and_read);
+            assert_eq!(out, format!("{locked}# owner 2\n"));
+            assert!(err.contains("so it has a new copy now."), "{err}");
+        }
+    }
+
+    // Nobody knows any more that the owner never had the file, and the agent has made one.
+    for (and_then, status) in [
+        ("", "?? .sandyard.toml\n"),
+        ("git add .sandyard.toml; git commit -qm Agent", ""),
+    ] {
+        let Some(owner) = Owner::new() else { return };
+        let project = project(&owner);
+        let old = commit(&owner, "file", "two\n");
+        agent(
+            &owner,
+            &format!("echo '# agent' >.sandyard.toml; {and_then}"),
+        );
+        git(&project, &["commit", "-q", "--amend", "-m", "Again"]);
+        delete_commit(&project, &old);
+        for _ in 0..2 {
+            let (out, _) = resolve(&owner, "cat .sandyard.toml; git status --porcelain");
+            assert_eq!(out, format!("# agent\n{status}"));
+        }
+    }
+}
+
+/// These starts replace nothing in the copy. With the advice for a file in the way, the copy would
+/// lose what holds it, and what Git ignores would go with it.
+#[test]
+fn project_settings_do_not_hide_why_another_branch_stops_a_start() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".gitignore", "ignored\n");
+    agent(&owner, "echo keep >ignored; echo '# agent' >.sandyard.toml");
+    git(&project(&owner), &["switch", "-qc", "other"]);
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    let plain = refused(&owner, "unlanded-commits");
+    let (code, out, err) = end(&mut owner.run(&["--resolve", "--", "echo", "started"]));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    for message in [plain, err] {
+        let reason = "You are on the branch \"other\" now, and not on \"main\" any more";
+        assert!(message.contains(reason), "{message}");
+        assert!(
+            message.contains("1 file new and not committed"),
+            "{message}"
+        );
+        assert!(!message.contains("Move this file"), "{message}");
+    }
+    assert_eq!(
+        fs::read_to_string(copy(&owner).join("ignored")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[test]
+fn project_settings_do_not_hide_that_the_branch_was_rewritten() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    commit(&owner, "file", "two\n");
+    agent(&owner, "echo '# agent' >.sandyard.toml");
+    fs::write(project.join(".sandyard.toml"), "# owner\n").unwrap();
+    git(&project, &["add", ".sandyard.toml"]);
+    git(&project, &["commit", "-q", "--amend", "-m", "Again"]);
+    approve(&owner);
+    let plain = refused(&owner, "unlanded-commits");
+    assert!(
+        plain.contains("was rewritten since the agent started"),
+        "{plain}"
+    );
+    assert!(!plain.contains("Move this file"), "{plain}");
+    // With --resolve the script would run, so the file is in its way.
+    let (code, out, err) = end(&mut owner.run(&["--resolve", "--", "echo", "started"]));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(
+        err.contains("Sandyard would replace .sandyard.toml"),
+        "{err}"
+    );
+    let kept = fs::read_to_string(copy(&owner).join(".sandyard.toml")).unwrap();
+    assert_eq!(kept, "# agent\n");
+}
+
+#[test]
+fn project_settings_do_not_hide_that_the_agent_is_in_the_middle_of_a_merge() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo '# agent' >.sandyard.toml");
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    work(&owner, "git rev-parse HEAD >.git/MERGE_HEAD");
+    let plain = refused(&owner, "uncommitted-work");
+    assert!(
+        plain.contains("The agent is in the middle of a merge"),
+        "{plain}"
+    );
+    assert!(!plain.contains("Move this file"), "{plain}");
+}
+
+#[test]
+fn project_settings_of_the_agent_are_not_removed_with_those_of_the_owner() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    agent(&owner, "true");
+    // Only from outside, because the file is locked.
+    work(&owner, "echo '# agent' >.sandyard.toml");
+    git(&project(&owner), &["rm", "-q", ".sandyard.toml"]);
+    git(&project(&owner), &["commit", "-qm", "No settings"]);
+    owner::approve(&owner, &project(&owner), Approval::Absent);
+    let plain = refused(&owner, "uncommitted-work");
+    let reason = "Sandyard would replace or remove .sandyard.toml, which the agent has";
+    assert!(plain.contains(reason), "{plain}");
+}
+
+/// Nothing looks at what is staged before an update. So this shows that it is never lost.
+#[test]
+fn project_settings_that_are_only_staged_stay_staged() {
+    let staged = "git show :.sandyard.toml; cat .sandyard.toml";
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "# owner 1\n");
+    agent(&owner, &stage("# agent"));
+    // The owner's commit has nothing to do with the file.
+    commit(&owner, "file", "two\n");
+    assert_eq!(agent(&owner, staged).0, "# agent\n# owner 1\n");
+    commit(&owner, ".sandyard.toml", "# owner 2\n");
+    refused(&owner, "uncommitted-work");
+    assert_eq!(resolve(&owner, staged).0, "# agent\n# owner 2\n");
+
+    // The file holds what the agent has committed, and another version is staged.
+    let Some(owner) = Owner::new() else { return };
+    agent(
+        &owner,
+        &(stage("# agent 1")
+            + "git commit -qm Agent; echo '# agent 1' >.sandyard.toml\n"
+            + &stage("# agent 2")),
+    );
+    commit(&owner, "file", "two\n");
+    assert_eq!(agent(&owner, staged).0, "# agent 2\n# agent 1\n");
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    refused(&owner, "git-conflict");
+    assert_eq!(resolve(&owner, staged).0, "# agent 2\n# owner\n");
+}
+
+#[test]
+fn project_settings_ignored_by_git_still_stop_delete() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".gitignore", ".sandyard.toml\n");
+    agent(&owner, "echo agent >.sandyard.toml");
+    for folder in [false, true] {
+        if folder {
+            work(
+                &owner,
+                "rm .sandyard.toml; mkdir .sandyard.toml; echo agent >.sandyard.toml/child",
+            );
+        }
+        let (code, out, err) = delete(&owner);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(err.contains("refused: uncommitted-work\n"), "{err}");
+        copy(&owner);
+    }
+}
+
+#[test]
+fn project_settings_lock_follows_the_owner_even_after_an_agent_deletion_commit() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".sandyard.toml", "# owner\n");
+    agent(
+        &owner,
+        "git rm -q --cached .sandyard.toml; git commit -qm Removed",
+    );
+    assert_eq!(agent(&owner, WRITE).0, format!("{}\n", libc::EROFS));
+    let file = copy(&owner).join(".sandyard.toml");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "# owner\n");
+    fs::write(file, "agent").unwrap();
+}
+
+// ------------------------------------------------------------------ commits delivered by a sync
+
+/// What a sync leaves behind: the owner's present commit as an offer in the note, and in the copy
+/// under the delivery ref. A sync also takes back the review. This leaves that to `land`'s checks.
+fn deliver(owner: &Owner) -> String {
+    let project = project(owner);
+    let tip = head(&project);
+    let mut meta = note(owner);
+    meta.offers.retain(|known| *known != tip);
+    meta.offers.push(tip.clone());
+    let file = copy(owner).with_extension("json");
+    sandyard::yards::write_copy_metadata(&file, &meta).unwrap();
+    fetch_delivery(owner);
+    tip
+}
+
+fn fetch_delivery(owner: &Owner) {
+    let from = project(owner);
+    work(
+        owner,
+        &format!(
+            "git fetch -q {} +main:refs/sandyard/yours/main",
+            from.display()
+        ),
+    );
+}
+
+/// `land` refuses, and the owner's branch stays where it is.
+fn no_land(owner: &Owner, code: &str) {
+    let before = head(&project(owner));
+    let (exit, out, err) = end(owner.sandyard().arg("land"));
+    assert_eq!((exit, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains(&format!("refused: {code}\n")), "{err}");
+    assert_eq!(head(&project(owner)), before);
+}
+
+/// Delivery alone never moves the base. A merge or a rebase onto the delivered commit does, once
+/// `diff` has checked it, and `land` takes nothing without a fresh review.
+#[test]
+fn a_delivered_commit_becomes_the_base_only_when_the_agent_has_it() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo a > agent; git add agent; git commit -qm Work");
+    let base = note(&owner).base_commit;
+    assert!(sandyard(&owner, "diff").contains("Work"));
+    let tip = commit(&owner, "file", "two\n");
+    assert_eq!(deliver(&owner), tip);
+    // Stopped before the agent merged it, with a forged delivery ref.
+    work(&owner, "git update-ref refs/sandyard/yours/main HEAD");
+    no_diff(&owner);
+    assert_eq!(note(&owner).base_commit, base);
+    no_land(&owner, "branch-moved");
+    fetch_delivery(&owner);
+    let saved = Saved::new(&owner);
+    for (way, count) in [("merge --no-edit", 2), ("rebase", 1)] {
+        println!("{way}");
+        saved.bring_back(&owner);
+        work(&owner, &format!("git {way} -q refs/sandyard/yours/main"));
+        no_land(&owner, "branch-moved");
+        // A start before the review: nothing new goes in, and nothing is merged twice.
+        let number = copy(&owner).metadata().unwrap().ino();
+        let (_, err) = agent(&owner, "true");
+        assert!(!err.contains("sandyard: Your"), "{err}");
+        assert_eq!(copy(&owner).metadata().unwrap().ino(), number);
+        let shown = sandyard(&owner, "diff");
+        assert!(shown.contains(&format!("Commits ({count})\n")), "{shown}");
+        assert!(!shown.contains("The owner's file"), "{shown}");
+        let meta = note(&owner);
+        assert_eq!(meta.base_commit, tip);
+        assert!(meta.offers.is_empty(), "{meta:?}");
+        let landed = sandyard(&owner, "land");
+        assert!(
+            landed.starts_with(&format!("Landed {count} commit")),
+            "{landed}"
+        );
+        assert_eq!(head(&project(&owner)), head(&copy(&owner)));
+        let (_, err) = agent(&owner, "true");
+        assert!(!err.contains("sandyard: Your"), "{err}");
+    }
+}
+
+/// The owner amends a delivered commit that the agent has merged, or goes on with a conflict. The
+/// start refuses and keeps both sides, and `--resolve` gives the agent the owner's branch beside its
+/// own while the base stays the old one.
+#[test]
+fn a_rewritten_or_conflicting_delivery_stops_the_start_and_keeps_both() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "true");
+    let base = note(&owner).base_commit;
+    let first = commit(&owner, "file", "owner\n");
+    deliver(&owner);
+    work(
+        &owner,
+        "git merge -q refs/sandyard/yours/main; echo agent > file; git commit -qam Agent",
+    );
+    let saved = Saved::new(&owner);
+
+    fs::write(project.join("file"), "owner, amended\n").unwrap();
+    git(&project, &["commit", "-q", "--amend", "-am", "Amended"]);
+    let amended = deliver(&owner);
+    let err = refused(&owner, "unlanded-commits");
+    assert!(err.contains("Your branch \"main\" was rewritten"), "{err}");
+    let way = format!("git rebase --onto yours/main {first}");
+    let (_, err) = resolve(&owner, "true");
+    assert_eq!(commands(&err), [&way], "{err}");
+    let inside = copy(&owner);
+    assert_eq!(git(&inside, &["rev-parse", "yours/main"]).trim(), amended);
+    assert_eq!(fs::read_to_string(inside.join("file")).unwrap(), "agent\n");
+    let meta = note(&owner);
+    assert_eq!(meta.base_commit, base);
+    assert!(meta.given.contains(&first), "{meta:?}");
+
+    saved.bring_back(&owner);
+    let next = commit(&owner, "file", "owner 2\n");
+    deliver(&owner);
+    let err = refused(&owner, "git-conflict");
+    assert!(err.contains("change the same lines:\n  file\n"), "{err}");
+    let (_, err) = resolve(&owner, "true");
+    assert!(err.contains(AS_A_BRANCH), "{err}");
+    assert_eq!(
+        git(&copy(&owner), &["rev-parse", "yours/main"]).trim(),
+        next
+    );
+    assert_eq!(note(&owner).base_commit, base);
+}
+
+/// Two deliveries, and the agent has merged only the first. It stays the base, with a review in
+/// between or without one, and the start brings exactly the second.
+#[test]
+fn an_earlier_delivery_stays_the_base_when_a_later_one_is_not_merged() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo a > agent; git add agent; git commit -qm Work");
+    sandyard(&owner, "diff");
+    let first = commit(&owner, "one", "1\n");
+    deliver(&owner);
+    work(&owner, "git merge -q --no-edit refs/sandyard/yours/main");
+    let second = commit(&owner, "two", "2\n");
+    deliver(&owner);
+    let saved = Saved::new(&owner);
+    for review_first in [true, false] {
+        saved.bring_back(&owner);
+        if review_first {
+            no_diff(&owner);
+            let meta = note(&owner);
+            assert_eq!(
+                (meta.base_commit, meta.offers),
+                (first.clone(), vec![second.clone()])
+            );
+        }
+        let (out, err) = agent(&owner, "cat two");
+        assert_eq!(out, "2\n");
+        assert!(
+            err.contains("Your new commit is in the agent's copy now."),
+            "{err}"
+        );
+        let meta = note(&owner);
+        assert_eq!(meta.base_commit, second);
+        no_land(&owner, "unreviewed-commit");
+        assert!(meta.offers.is_empty(), "{meta:?}");
+        let shown = sandyard(&owner, "diff");
+        assert!(shown.contains("Commits (3)\n"), "{shown}");
+        assert!(!shown.contains("The owner's"), "{shown}");
+        assert!(sandyard(&owner, "land").starts_with("Landed 3 commits"));
+    }
+}
+
+/// The owner takes back a delivered commit that the agent has merged. The start goes on, and every
+/// review names that commit.
+#[test]
+fn a_delivery_that_the_owner_takes_back_is_named_by_the_review() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    agent(&owner, "echo a > agent; git add agent; git commit -qm Work");
+    let base = note(&owner).base_commit;
+    let secret = commit(&owner, "secret", "1\n");
+    deliver(&owner);
+    work(&owner, "git merge -q --no-edit refs/sandyard/yours/main");
+    git(&project, &["reset", "-q", "--hard", &base]);
+    let (_, err) = agent(&owner, "true");
+    assert!(!err.contains("sandyard: Your"), "{err}");
+    for _ in 0..2 {
+        let shown = sandyard(&owner, "diff");
+        assert!(shown.starts_with(&taken_back(&secret)), "{shown}");
+    }
+    let meta = note(&owner);
+    assert_eq!(meta.base_commit, base);
+    assert!(
+        meta.given.contains(&secret) && meta.offers.is_empty(),
+        "{meta:?}"
+    );
+}
+
+#[test]
+fn rollback_with_a_delivery_checks_for_agent_work() {
+    let Some(owner) = Owner::new() else { return };
+    let repo = project(&owner);
+    commit(&owner, "back", "taken back");
+    agent(&owner, "true");
+    let base = note(&owner).base_commit;
+    commit(&owner, "next", "offered");
+    deliver(&owner);
+    let saved = Saved::new(&owner);
+    work(
+        &owner,
+        "git switch -qc topic refs/sandyard/yours/main; git commit --allow-empty -qm Mine",
+    );
+    git(&repo, &["reset", "-q", "--hard", "HEAD~2"]);
+    refused(&owner, "unlanded-commits");
+    let (_, _, err) = delete(&owner);
+    assert!(err.contains("refused: unlanded-commits"), "{err}");
+    // The agent already moved its own work onto the earlier commit.
+    saved.bring_back(&owner);
+    work(
+        &owner,
+        "git reset -q --hard HEAD~; echo mine >mine; git add mine; git commit -qm Mine",
+    );
+    git(&repo, &["reset", "-q", "--hard", "HEAD~2"]);
+    let mine = head(&copy(&owner));
+    let (_, err) = agent(&owner, "cat mine");
+    assert!(
+        err.contains(
+            "Your branch went back to an earlier commit, and the agent's copy knows that now."
+        ),
+        "{err}"
+    );
+    assert_eq!(head(&copy(&owner)), mine);
+    assert_eq!(note(&owner).base_commit, head(&repo));
+    saved.bring_back(&owner);
+    git(&repo, &["reset", "-q", "--hard", "HEAD~2"]);
+    let (_, err) = agent(&owner, "true");
+    assert!(err.contains("new copy now"), "{err}");
+    assert_eq!(note(&owner).base_commit, head(&repo));
+    saved.bring_back(&owner);
+    git(&repo, &["switch", "-qc", "other", &base]);
+    agent(&owner, "true");
+    assert_eq!(note(&owner).branch, "other");
+    git(&repo, &["switch", "-q", "main"]);
+    saved.bring_back(&owner);
+    let (code, out, err) = delete(&owner);
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+#[test]
+fn an_unmerged_amendment_can_conflict_on_restart() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "true");
+    let base = note(&owner).base_commit;
+    commit(&owner, "file", "first\n");
+    deliver(&owner);
+    let repo = project(&owner);
+    fs::write(repo.join("file"), "amended\n").unwrap();
+    git(&repo, &["commit", "-qam", "Replacement", "--amend"]);
+    let replacement = deliver(&owner);
+    assert_eq!(head(&copy(&owner)), base);
+    work(&owner, "echo mine >file; git commit -qam Mine");
+    refused(&owner, "git-conflict");
+    let (_, err) = resolve(&owner, "true");
+    assert!(err.contains(AS_A_BRANCH), "{err}");
+    assert_eq!(note(&owner).base_commit, base);
+    work(&owner, "git switch -q yours/main");
+    no_diff(&owner);
+    assert_eq!(note(&owner).base_commit, base);
+    assert_eq!(head(&copy(&owner)), replacement);
+    work(&owner, "git switch -q main");
+    assert_eq!(
+        fs::read_to_string(copy(&owner).join("file")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn delete_recognizes_a_landing_without_the_new_record() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo mine >file; git commit -qam Mine");
+    sandyard(&owner, "diff");
+    let mut meta = note(&owner);
+    sandyard(&owner, "land");
+    meta.landing_started = meta.reviewed_commit.clone();
+    meta.review = None;
+    sandyard::yards::write_copy_metadata(&copy(&owner).with_extension("json"), &meta).unwrap();
+    let (code, out, err) = delete(&owner);
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+#[test]
+fn merging_a_replaced_offer_later_still_warns() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "true");
+    let old = commit(&owner, "secret", "removed\n");
+    deliver(&owner);
+    work(&owner, "git branch aside refs/sandyard/yours/main");
+    let repo = project(&owner);
+    git(&repo, &["rm", "-q", "secret"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--amend",
+            "-m",
+            "Replacement",
+        ],
+    );
+    deliver(&owner);
+    work(
+        &owner,
+        "git merge -q --ff-only refs/sandyard/yours/main; echo work >agent; git add agent; git commit -qm Work",
+    );
+    sandyard(&owner, "diff");
+    assert!(note(&owner).offers.is_empty());
+    assert!(note(&owner).given.contains(&old));
+    work(&owner, "git merge -q --no-edit aside");
+    let shown = sandyard(&owner, "diff");
+    assert!(shown.starts_with(&taken_back(&old)), "{shown}");
+}
+
+#[test]
+fn a_clean_branch_stays_at_the_base_while_head_is_on_the_delivery() {
+    let Some(owner) = Owner::new() else { return };
+    agent(&owner, "echo mine >file");
+    let base = note(&owner).base_commit;
+    commit(&owner, "file", "owner\n");
+    resolve(&owner, "git restore file; git switch -q yours/main");
+    no_diff(&owner);
+    assert_eq!(note(&owner).base_commit, base);
+    deliver(&owner);
+    work(&owner, "git switch -q --detach refs/sandyard/yours/main");
+    no_diff(&owner);
+    assert_eq!(note(&owner).base_commit, base);
+    work(
+        &owner,
+        "git switch -q main; git merge -q --ff-only refs/sandyard/yours/main; echo done >file; git commit -qam Done",
+    );
+    assert!(sandyard(&owner, "diff").contains("Done"));
 }

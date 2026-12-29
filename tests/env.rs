@@ -434,6 +434,41 @@ fn a_harmless_variable_reaches_the_agent_and_is_the_only_change() {
     owner.nothing_is_left();
 }
 
+/// The guide says how a program of a tool folder is started, and its example must work as it stands
+/// there. Only the home of the reader is another one.
+#[test]
+fn the_example_of_the_guide_finds_a_program_in_a_tool_folder() {
+    let guide = include_str!("../docs/guide.md");
+    let line = |start: &str| {
+        let mut lines = guide.lines().filter(|line| line.starts_with(start));
+        let line = lines.next().unwrap_or_else(|| panic!("no line {start:?}"));
+        assert_eq!(lines.next(), None);
+        line
+    };
+    let rule = line("tool_dirs = [\"/home/you/");
+    let script = line("sandyard run -- sh -c 'export PATH=");
+    let script = script.split('\'').nth(1).unwrap();
+    let Some(owner) = Owner::new() else { return };
+    let here = |text: &str| text.replace("/home/you", owner.base.to_str().unwrap());
+    let rule = here(rule);
+    let folder = rule.split('"').nth(1).unwrap().to_owned();
+    let program = PathBuf::from(folder).join("bin/cargo");
+    let name = program.strip_prefix(&owner.base).unwrap().to_str().unwrap();
+    owner.program(name, "#!/bin/sh\necho \"planted $1\"\n");
+    owner.rules(&format!("{rule}\n"));
+    let said = |script: &str| end(&mut owner.script(script));
+
+    // The control: the folder is there, but the name alone does not lead to it.
+    let (_, out, err) = said("command -v cargo; echo \"$PATH\"");
+    assert!(!out.contains(owner.base.to_str().unwrap()), "{out}{err}");
+    let (code, out, err) = said(&format!("{} full", program.display()));
+    assert_eq!((code, &*out), (Some(0), "planted full\n"), "{err}");
+
+    let (code, out, err) = said(&here(script));
+    assert_eq!((code, &*out), (Some(0), "planted --version\n"), "{err}");
+    owner.nothing_is_left();
+}
+
 /// A value is in the run that was given it, and nowhere afterwards: not in the log of the run,
 /// and not in a later run of the same yard. An empty value is a value.
 #[test]

@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "data": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "statement",
+        "version",
+        "system",
+        "time",
+        "program_sha256",
+        "server",
+        "counts",
+        "groups_without_answer",
+        "promises",
+        "not_claimed"
+      ],
+      "properties": {
+        "statement": {
+          "const": "This is true for this computer today."
+        },
+        "version": {
+          "type": "string"
+        },
+        "system": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string"
+        },
+        "program_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "server": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "held",
+            "not_held",
+            "not_tested",
+            "invalid"
+          ],
+          "properties": {
+            "held": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_held": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_tested": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "invalid": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "groups_without_answer": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "promises": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "group",
+              "promise",
+              "result",
+              "reason",
+              "control",
+              "milliseconds"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "group": {
+                "type": "string"
+              },
+              "promise": {
+                "type": "string"
+              },
+              "result": {
+                "enum": [
+                  "held",
+                  "not held",
+                  "not tested",
+                  "invalid"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "control": {
+                "enum": [
+                  "outside",
+                  "inside",
+                  null
+                ]
+              },
+              "milliseconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "not_claimed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "group",
+              "limit"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "group": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "ten": {
+          "description": "Only with --ten.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "statement",
+            "results"
+          ],
+          "properties": {
+            "statement": {
+              "const": "These were pretend agents, not real ones."
+            },
+            "results": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "result",
+                  "reason"
+                ],
+                "properties": {
+                  "name": {
+                    "enum": [
+                      "ten-at-once",
+                      "greedy-yard",
+                      "delay-outside",
+                      "nothing-left"
+                    ]
+                  },
+                  "result": {
+                    "enum": [
+                      "held",
+                      "not held",
+                      "not tested",
+                      "invalid"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "data": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "error": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

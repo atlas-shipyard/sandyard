@@ -9,6 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::escape::escape_untrusted;
+use crate::filter::UNCLEAR_REQUEST;
 use crate::nono::NO_SIGN_IN_RULE;
 use crate::printed::here;
 use crate::routes::{PUSHING_CLOSED, is_route_name};
@@ -93,22 +94,24 @@ pub(crate) fn hint_for_shown(
     let mut allow_command = String::new();
     let reason = match (rule, server) {
         (NO_SIGN_IN_RULE, _) => {
-            "The request came without the sign-in of the yard's proxy. Most programs ask again \
+            "The request came without a valid sign-in for the yard's proxy. Most programs ask again \
              with it."
         }
         // A route is never allowed: a run has the routes of its plan, and no others. nono writes
         // down its own refusal of such a name in a yard without `--live`.
         ("route-unavailable", _) => "This route of the run does not answer now.",
+        ("route-busy", _) => {
+            "This route of the run serves as many connections as it can, so one more was closed \
+             without an answer."
+        }
         _ if is_route_name(host) => {
             "No route of this run has this name and port. Routes are not allowed with \
              `sandyard allow`."
         }
         ("route-unknown", _) => "No route of this run has this name and port.",
         // With pushing on, Git over SSH to GitHub is closed for the whole run (F78).
-        ("key-route-only", _)
-            if PUSHING_CLOSED
-                .iter()
-                .any(|(name, closed)| host.eq_ignore_ascii_case(name) && port == *closed) =>
+        ("key-route-only", Some(server))
+            if PUSHING_CLOSED.contains(&(server.host.as_str(), server.port)) =>
         {
             "Git over SSH to GitHub is closed while pushing is on, also when the rules list it. \
              Git reaches GitHub only over the run's Git route, which `.gitconfig` in the yard \
@@ -119,6 +122,9 @@ pub(crate) fn hint_for_shown(
         }
         _ if port == 80 => "Port 80 is not encrypted and is never allowed.",
         ("nono" | "not-on-list", None) if is_localhost => "This name is never allowed.",
+        (UNCLEAR_REQUEST, None) if !host.is_empty() => {
+            "This is no name of a server that can be allowed."
+        }
         ("nono" | "not-on-list", None) => "This is no name of a server that can be allowed.",
         ("nono" | "not-on-list", Some(server)) if never(&server.host) => {
             "This name is never allowed."
@@ -177,8 +183,8 @@ pub fn format_owner_hint_at(hint: &BlockedHint, moment: Moment) -> String {
 }
 
 /// `by` says who has refused, for the log, which has the decisions of both.
-pub(crate) fn hint_for_owner(hint: &BlockedHint, by: &str) -> String {
-    hint_for_owner_at(hint, by, Moment::NextStart)
+pub(crate) fn hint_for_owner(hint: &BlockedHint, by: &str, moment: Moment) -> String {
+    hint_for_owner_at(hint, by, moment)
 }
 
 fn hint_for_owner_at(hint: &BlockedHint, by: &str, moment: Moment) -> String {

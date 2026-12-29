@@ -182,7 +182,11 @@ mod tests {
     #[test]
     fn what_is_no_object_or_has_its_own_version_is_refused() {
         for bad in [json!([1]), json!("text"), json!(3), json!(null)] {
-            assert!(to_line(&bad).is_err(), "{bad}");
+            assert_eq!(
+                to_line(&bad).unwrap_err().message,
+                "Data for a program must be one JSON object.",
+                "{bad}"
+            );
         }
         assert!(to_line(&json!({"schema_version": 7})).is_err());
         assert_eq!(

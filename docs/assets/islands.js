@@ -3,17 +3,14 @@
 (async () => {
   const find = selector => document.querySelector(selector);
   const sprites = {};
-  for (const image of document.querySelectorAll('.island img')) {
-    sprites[image.src.split('/').pop().split('.')[0]] = image;
-  }
-  for (const name of ['home', 'listed', 'unlisted']) {
+  for (const name of ['yard', 'trees', 'bot', 'gate', 'home', 'listed', 'unlisted', 'ground', 'plot', 'kit']) {
     sprites[name] = new Image();
     sprites[name].src = 'assets/' + name + '.png';
   }
   await Promise.all(Object.values(sprites).map(image => image.decode()));
 
-  const hero = find('.island canvas');
-  const forest = find('.horizon div');
+  const hero = find('.scene canvas');
+  const forest = find('.hero .hills div');
   const pause = find('#pause');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const ink = '#282935', ivory = '#fff6cf', amber = '#ffb434', mint = '#8cf5bb';
@@ -24,11 +21,34 @@
   const arc = x => 4 * x * (1 - x);
   const dark = () => find('#theme').getAttribute('aria-pressed') === 'true';
 
-  let pen;
+  // Every scene is drawn at its source size and then enlarged by a whole
+  // number, so that all its pixels stay equally large at any width.
+  const buffers = new Map();
+  let pen, sheet;
   function begin(canvas) {
-    pen = canvas.getContext('2d');
+    if (!buffers.has(canvas)) {
+      const buffer = document.createElement('canvas');
+      buffer.width = canvas.width;
+      buffer.height = canvas.height;
+      buffers.set(canvas, buffer);
+    }
+    sheet = canvas;
+    pen = buffers.get(canvas).getContext('2d');
     pen.imageSmoothingEnabled = false;
-    pen.clearRect(0, 0, canvas.width, canvas.height);
+    pen.clearRect(0, 0, buffers.get(canvas).width, buffers.get(canvas).height);
+  }
+
+  function finish() {
+    const buffer = buffers.get(sheet);
+    const scale = Math.max(1, Math.min(6, Math.ceil(sheet.clientWidth * devicePixelRatio / buffer.width - .02)));
+    if (sheet.width !== buffer.width * scale) {
+      sheet.width = buffer.width * scale;
+      sheet.height = buffer.height * scale;
+    }
+    const screen = sheet.getContext('2d');
+    screen.imageSmoothingEnabled = false;
+    screen.clearRect(0, 0, sheet.width, sheet.height);
+    screen.drawImage(buffer, 0, 0, sheet.width, sheet.height);
   }
 
   function box(x, y, w, h, color) {
@@ -67,12 +87,12 @@
   }
 
   // Assemble the head, body, hands and feet from the original robot.
-  function robot(x, y, { look = 0, blink = false, step = 0, lift = 0, shrug = false } = {}) {
+  function robot(x, y, { look = 0, blink = false, step = 0, lift = 0, shrug = false, second = false, mood = '' } = {}) {
     x = round(x);
     y = round(y);
     box(x + 1, y + 44, 42, 6, '#19392650');
     const part = (sx, sy, w, h, dx, dy) =>
-      pen.drawImage(sprites.bot, sx, sy, w, h, x + round(dx), y + round(dy), w, h);
+      pen.drawImage(second ? sprites.kit : sprites.bot, sx + (second ? 38 : 0), sy, w, h, x + round(dx), y + round(dy), w, h);
     part(10, 43, 9, 5, 10, 43 - Math.max(step, 0));
     part(25, 43, 9, 5, 25, 43 + Math.min(step, 0));
     y -= round(abs(step)*.53);
@@ -94,7 +114,18 @@
     part(0, 0, 44, 32, dx, dy);
     box(x+dx+10, y+dy+17, 20, 7, ink);
     for (const eye of [13,24]) {
-      box(x+dx+eye+look, y+dy+(blink ? 21 : 18), 3, blink ? 1 : 6, ivory);
+      const ex = x+dx+eye+look, ey = y+dy;
+      if (mood === 'angry') {
+        const inner = eye < 20 ? 1 : 0;
+        box(ex-1, ey+19, 5, 4, '#ff5a3c');
+        box(ex-1 + (inner ? 0 : 3), ey+19, 2, 1, ink);
+        box(ex-1 + (inner ? 3 : 0), ey+18, 2, 1, ink);
+      } else if (mood === 'dizzy') {
+        for (let i = 0; i < 5; i++) {
+          box(ex-1+i, ey+18+i, 1, 1, ivory);
+          box(ex+3-i, ey+18+i, 1, 1, ivory);
+        }
+      } else box(ex, ey+(blink ? 21 : 18), 3, blink ? 1 : 6, ivory);
     }
   }
 
@@ -137,74 +168,307 @@
     }
   }
 
-  function drawHero(t) {
-    begin(hero);
-    const cycle = t * 2*PI/15;
-    cloud(6 + 8*sin(cycle), 12 + cos(cycle));
-    cloud(164 - 6*sin(cycle), 26, .65);
-    stamp('yard', 0, 0);
-    grove(.8*sin(cycle*3) + .36*sin(cycle*5));
+  // The start scene. The big yard, the second yard and the owner's house are
+  // drawn from the far one to the near one. Each part of the story has its own
+  // clock, so that the still picture can show all three at once.
+  const LOOP = 18;
+  const big = { x: -4, y: 62, half: 80, back: 17, front: 59 };
+  const small = { x: 92, y: 110, half: 60, back: 27, front: 49 };
+  const house = { x: 134, y: 5 };
 
-    const out = phase(t, 3.5, 5.5);
-    const back = phase(t, 8.2, 10.25);
-    const walk = ease(out) - ease(back);
-    const bump = arc(phase(t,5.5,5.98));
-    const stride = sin(PI*6*(out+back));
-    const working = t < 2.2 || t > 10.3 && t < 12.4 || t > 14.7;
-    const shrug = t > 6.8 && t < 7.65;
-    const recoil = ease(phase(t,5.55,6.25)) * (1 - ease(back));
-    const x = 78 + 29*walk - 4*bump - 9*recoil;
-    const y = 41 + 15*walk - 2*bump - 8*recoil;
-    robot(x, y, {
-      look: working ? -2 : t < 6.3 ? 2 : t < 8 ? 0 : -2,
-      blink: [1.1,3.2,5.55,7.28,9.9,11.6,14.35].some(at => t >= at && t < at+.14),
-      lift: working ? 2 + 2*sin(t*18) : t > 12.35 && t < 14 ? 5 : 0,
-      step: 5*stride, shrug
-    });
-    terminal(t, working);
-    if (t >= 2.3 && t < 3.4) bubble(108, 19, '?');
-    if (t >= 5.54 && t < 6.5) bubble(142, 34 - 3*bump, '!');
-    if (shrug) {
-      for (const side of [-1,1]) {
-        box(x+20+side*30,y+20,4,2,ink);
-        box(x+20+side*32,y+24,3,2,ink);
+  function rail(yard, from, to, top, dx = 0, dy = 0) {
+    const falls = to > from;
+    const x = falls ? from : to;
+    pen.drawImage(sprites.kit, falls ? 10 : 24, 0, 13, 41,
+      yard.x + x + 4 + dx, yard.y + top - (falls ? 0 : 10) + dy, 13, 41);
+  }
+
+  function post(yard, x, top, dx = 0, dy = 0) {
+    pen.drawImage(sprites.kit, 0, 0, 9, 25, yard.x + x - 4 + dx, yard.y + top + dy, 9, 25);
+  }
+
+  function backFence(yard, opening) {
+    for (const side of [-1, 1]) {
+      for (let d = 0; d < yard.half; d += 20) {
+        const x = 100 + side*d;
+        if (opening && side > 0 && (d === 20 || d === 40)) continue;
+        if (side > 0) rail(yard, x, x + 20, yard.back + d/2);
+        else rail(yard, x, x - 20, yard.back + d/2 + 10);
       }
     }
-    // A butterfly leads the agent to the rail, then flies on without it.
-    if (t > 1.55 && t < 7) {
-      const u = phase(t,1.55,7);
-      const bx = 114 + u*93 + sin(t*4)*4;
-      const by = 63 - 36*sin(PI*u) + 10*sin(3*t);
-      const wing = sin(t*21) > 0 ? 5 : 3;
-      for (const side of [-1,1]) {
-        const wx = side < 0 ? bx-wing : bx;
-        frame(wx,by-4,wing+1,5,'#b98bfb');
-        box(wx+1,by-3,wing-1,1,'#fae3ff');
-        box(bx+side*2,by+1,2,2,'#8057a9');
+    for (let d = yard.half - 20; d >= 0; d -= 20) {
+      for (const side of [-1, 1]) {
+        if (opening && side > 0 && d === 40) continue;
+        post(yard, 100 + side*d, yard.back + d/2);
       }
-      box(bx,by-2,1,5,ink);
     }
-    if (t > 12.3 && t < 14.68) {
-      const rise = ease(phase(t,12.3,12.9));
-      const drop = ease(phase(t,14,14.68));
-      const px = 92 + rise*26 - drop*7;
-      const py = 78 - rise*13 + drop*20 - arc(rise)*12;
-      pen.save();
-      pen.beginPath();
-      pen.rect(0,0,200,96);
-      pen.clip();
-      parcel(px,py + 12*drop);
-      pen.restore();
-      if (rise === 1 && !drop) {
-        for (let i = 0; i < 4; i++) {
-          const angle = i*PI/2+t;
-          spark(px+11+20*cos(angle),py+8+16*sin(angle),2,ivory);
+  }
+
+  // `shake` moves the left side, but not its corner posts.
+  function frontFence(yard, shake = 0) {
+    const left = 100 - yard.half, right = 100 + yard.half;
+    const push = x => x > left && x < 100 ? -round(shake) : 0;
+    for (let d = 0; d < yard.half; d += 20) {
+      const top = yard.front + d/2;
+      const hit = push(left + d + 10);
+      rail(yard, left + d, left + d + 20, top, hit, round(-hit/2));
+      rail(yard, right - d, right - d - 20, top + 10);
+    }
+    for (let d = 0; d <= yard.half; d += 20) {
+      const top = yard.front + d/2;
+      const hit = push(left + d);
+      post(yard, left + d, top, hit, round(-hit/2));
+      if (d < yard.half) post(yard, right - d, top);
+    }
+  }
+
+  // Two leaves between the posts of the big yard. Open, they swing outwards.
+  function gate(open) {
+    const leaf = (x, y, slope, length) => {
+      for (let i = 0; i < length; i++) {
+        const top = y + i*slope;
+        for (const dy of [7, 15]) {
+          box(x+i, top+dy-1, 1, 5, ink);
+          box(x+i, top+dy, 1, 3, '#ffe0a0');
         }
       }
+      for (let i = 1; i < length-1; i += 5) {
+        frame(x+i, y+i*slope+5, 4, 17, '#ffcf7c');
+        box(x+i+1, y+i*slope+6, 1, 14, '#fff0c4');
+      }
+    };
+    const { x, y } = big;
+    if (open < .5) {
+      leaf(x+124, y+29, .5, 16);
+      leaf(x+140, y+37, .5, 16);
+      frame(x+138, y+46, 5, 5, mint);
+    } else {
+      leaf(x+123, y+27, -.5, 11);
+      leaf(x+156, y+44, -.5, 11);
     }
-    stamp('gate', 0, 0);
-    if (working) box(65,88,6,1, sin(9*t)>0 ? mint : '#789497');
   }
+
+  function person(x, y, { step = 0, look = 0 } = {}) {
+    x = round(x);
+    y = round(y);
+    const part = (sy, h, dx = 0, dy = 0, sx = 0, w = 14) =>
+      pen.drawImage(sprites.kit, 84+sx, sy, w, h, x+sx+dx, y+sy+dy, w, h);
+    box(x, y+25, 14, 3, '#19392650');
+    part(20, 7, 0, -Math.max(0, step), 0, 7);
+    part(20, 7, 0, Math.min(0, step), 7, 7);
+    const bob = abs(step) > 1 ? -1 : 0;
+    part(11, 9, 0, bob);
+    part(0, 11, look, bob);
+  }
+
+  function badge(x, y, good) {
+    const color = good ? '#1f7a5c' : '#c63f2a';
+    for (const [i, w] of [7,11,13,15,15,17,17,17,17,17,17,15,15,13,11,7].entries()) {
+      box(x + (17-w)/2 - 1, y+i, w+2, 1, ink);
+      if (i && i < 15) box(x + (17-w)/2, y+i, w, 1, color);
+    }
+    if (good) {
+      for (let i = 0; i < 4; i++) box(x+3+i, y+7+i, 3, 2, ivory);
+      for (let i = 0; i < 7; i++) box(x+7+i, y+9-i, 2, 3, ivory);
+    } else {
+      for (let i = 0; i < 7; i++) {
+        box(x+4+i, y+4+i, 3, 1, ivory);
+        box(x+4+i, y+10-i, 3, 1, ivory);
+      }
+    }
+  }
+
+  // The commits as a paper that opens above the parcel.
+  function paper(x, y, open, scan) {
+    const h = round(54*open);
+    if (h < 4) return;
+    pen.save();
+    pen.beginPath();
+    pen.rect(x-4, y+54-h, 54, h+3);
+    pen.clip();
+    frame(x, y, 44, 54, ivory);
+    frame(x-3, y, 50, 6, '#e6b872');
+    box(x+5, y+10, 21, 3, ink);
+    for (let i = 0; i < 6; i++) {
+      const line = y+18+i*5;
+      const minus = i === 1 || i === 4;
+      const color = minus ? '#b5462c' : '#297f6a';
+      if (scan > i/6 && scan < 1) box(x+3, line-2, 38, 5, '#ffe7a0');
+      box(x+5, line, 5, 1, color);
+      if (!minus) box(x+7, line-2, 1, 5, color);
+      box(x+13, line, [23,14,25,19,11,21][i], 2, color);
+    }
+    pen.restore();
+  }
+
+  function worker(t, busy, second) {
+    return {
+      look: -2, second,
+      lift: busy ? 2 + 2*sin(t*18) : 0,
+      blink: [1.1, 3.2, 8.7, 11.6, 14.4, 17.2].some(at => t >= at && t < at+.14)
+    };
+  }
+
+  function drawYards(work, trouble, home, time = work) {
+    begin(hero);
+    const cycle = time*2*PI/LOOP;
+    if (dark()) {
+      for (const [x,y,r] of [[22,30,1],[70,12,0],[104,40,0],[128,8,1],[48,62,0],[10,96,0],[268,140,1],[132,60,0],[276,20,0]]) {
+        spark(x, y, sin(cycle*4 + x) > .2 ? r : 0, '#7fa39f');
+      }
+    }
+    cloud(12 + 6*sin(cycle), 42 + cos(cycle));
+    cloud(44 - 6*sin(cycle), 8, .75);
+    cloud(6 + 5*cos(cycle), 214, .7);
+
+    // The house. Its door opens for the owner.
+    const walksOut = ease(phase(home, 11.7, 13.1));
+    const walksIn = ease(phase(home, 15.7, 17.3));
+    const out = home >= 11.5 && home < 17.45;
+    for (let i = 0; i < 3; i++) {
+      const s = (time*.5 + i)%3;
+      box(house.x + 88 + s*4, house.y + 2 - s*5, 5-s, 3, dark() ? '#65928c' : '#adcac2');
+    }
+    stamp('home', house.x, house.y);
+    if (home > 11.4 && home < 12.1 || home > 16.9 && home < 17.5) {
+      box(house.x+56, house.y+58, 9, 19, '#20262f');
+      box(house.x+57, house.y+60, 3, 17, '#ffcf7c');
+    }
+    pen.drawImage(sprites.kit, 99, 0, 74, 46, big.x + 136, big.y + 28, 74, 46);
+
+    // The owner waits at the gate, reads, and carries the work home.
+    const reads = home > 13.1 && home < 15.7;
+    const open = ease(phase(home, 13.2, 13.7)) * (1 - ease(phase(home, 15.3, 15.6)));
+    const place = walksOut - walksIn;
+    const step = place > 0 && place < 1 ? 3*sin(home*13) : 0;
+    // From the door down to the bridge, then along its middle.
+    const path = clamp(place/.2), deck = clamp((place-.2)/.8);
+    const px = house.x + 53 - 3*path - 38*deck;
+    const py = house.y + 54 + 12*path + 19*deck;
+    const carried = home >= 15.6;
+    const mine = () => {
+      if (!out) return;
+      person(px, py, { step, look: reads ? -1 : 0 });
+      if (carried) {
+        const y = py + 13 - (abs(step) > 1 ? 1 : 0);
+        frame(px-1, y, 16, 12, '#f59940');
+        box(px, y+1, 14, 3, '#ffe099');
+        box(px+5, y+1, 4, 10, '#ffebae');
+      }
+    };
+    mine();
+
+    stamp('ground', big.x, big.y);
+    // The trees stand on the left here, so that the gate is free.
+    const wind = .8*sin(cycle*3) + .36*sin(cycle*5);
+    const trees = (sx, sw, dx, dy) => {
+      for (let y = 12; y < 82; y += 4) {
+        const sway = round(wind*(74-y)/35);
+        pen.drawImage(sprites.trees, sx, y, sw, 4, big.x+sx+dx+sway, big.y+y+dy, sw, 4);
+      }
+    };
+    backFence(big, true);
+    const swing = phase(home, 15.35, 15.5) * (1 - phase(home, 16.4, 16.5));
+    gate(swing);
+    post(big, 120, 27);
+    post(big, 160, 47);
+    trees(126, 52, -104, 2);
+
+    // The first agent works, then carries its commit to the gate.
+    const go = ease(phase(work, 12.1, 13));
+    const back = ease(phase(work, 15.9, 16.9));
+    const at = go - back;
+    const busy = work < 3.5 || work > 5.1 && work < 11.9 || work > 17;
+    const done = phase(work, 3.6, 4.2);
+    const glance = work > 7.7 && work < 8.6;
+    const pose = worker(work, busy && !glance);
+    if (glance) pose.look = 2;
+    if (!busy) pose.look = at > .9 ? 1 : done && work < 5 ? 2 : at > 0 ? 2*Math.sign(1 - 2*phase(work, 15.8, 16)) : -2;
+    if (at > 0 && at < 1) pose.step = 5*sin(work*14);
+    if (work > 3.6 && work < 4.9 || go > 0 && go < 1) pose.lift = 5;
+    const rx = big.x + 78 + 8*at, ry = big.y + 42 - 6*at;
+    const made = phase(home, 3.6, 4.2);
+    const box2 = home >= 12 ? ease(phase(home, 12.1, 13)) : 0;
+    const gx = big.x + 118 + 11*box2 - 25*(1-ease(made));
+    const gy = big.y + 76 - 15*box2 - 14*arc(made) - 4*arc(box2);
+    robot(rx, ry, pose);
+    pen.save();
+    pen.translate(big.x, big.y + 1);
+    terminal(work, busy);
+    pen.restore();
+    // What stands at the gate follows the clock of the way home.
+    const ready = home > 3.6 && home < 15.6;
+    if (ready) parcel(gx, gy);
+    if (home > 4.1 && home < 5) {
+      for (let i = 0; i < 4; i++) {
+        const angle = i*PI/2 + home*2;
+        spark(gx+11+19*cos(angle), gy+8+15*sin(angle), 2, ivory);
+      }
+    }
+    frontFence(big);
+    pen.drawImage(sprites.gate, 50, 77, 25, 18, big.x+50, big.y+77, 25, 18);
+    if (busy) box(big.x+65, big.y+88, 6, 1, sin(9*work) > 0 ? mint : '#789497');
+
+    // The second agent runs at its fence three times.
+    stamp('plot', small.x + 20, small.y + 36);
+    backFence(small);
+    const angry = trouble > 5.6 && trouble < 10.3;
+    const dizzy = trouble >= 10.3 && trouble < 11.5;
+    let run = 0, shake = 0, struck = 0;
+    for (const at of [7, 8.2, 9.4]) {
+      run = Math.max(run, ease(phase(trouble, at-.5, at)) * (1 - ease(phase(trouble, at+.12, at+.6))*(at === 9.4 ? 1 : .6)));
+      const since = trouble - at;
+      if (since >= 0 && since < .8) {
+        shake = 3*(1 - since/.8)*cos(since*22);
+        struck = 1 - since/.8;
+      }
+    }
+    if (trouble > 7 && trouble < 9.4) run = Math.max(run, .4);
+    const calm = trouble < 4.8 || trouble > 11.6;
+    const bx = small.x + 80 - 24*run, by = small.y + 34 + 8*run;
+    const second = calm ? worker(trouble*1.07, true, true) : {
+      second: true, mood: angry ? 'angry' : dizzy ? 'dizzy' : '',
+      look: angry ? -1 : dizzy ? 0 : trouble < 5.2 ? 2 : -2,
+      step: angry && trouble > 6.4 ? 4*sin(trouble*26) : 0,
+      lift: angry ? 4 + 2*sin(trouble*24) : 0
+    };
+    pen.save();
+    pen.translate(small.x - 1, small.y - 6);
+    terminal(trouble*1.07, calm);
+    pen.restore();
+    robot(bx, by, second);
+    if (dizzy) {
+      for (let i = 0; i < 3; i++) {
+        const angle = trouble*5 + i*2*PI/3;
+        spark(bx+21+20*cos(angle), by+2+5*sin(angle), 2, '#ffd34f');
+      }
+    }
+    frontFence(small, shake);
+    if (struck) {
+      for (let i = 0; i < 7; i++) {
+        const angle = i*.9 + 1.4;
+        const r = 8 + 20*(1-struck);
+        spark(small.x+66+r*cos(angle)*1.2, small.y+78+r*sin(angle)*.8, struck > .5 ? 2 : 1, i%2 ? '#ffd34f' : '#ff8a3c');
+      }
+    }
+    if (trouble > 5.5 && trouble < 6.6) bubble(bx+36, by-14, '!');
+    const refused = phase(trouble, 7, 7.2) * (1 - phase(trouble, 11.3, 11.5));
+    if (refused) badge(small.x+44 - round(shake), small.y+78 + round(6*(1-refused)), false);
+
+    // The paper lies in front of everything while the owner reads it.
+    if (reads) {
+      const wx = big.x + 92, wy = big.y - 44;
+      paper(wx, wy, open, phase(home, 13.7, 14.7));
+      if (home > 14.7 && open > .9) badge(wx+34, wy+42 - round(3*(1-phase(home, 14.7, 14.85))), true);
+    }
+    if (home > 17.3) {
+      for (const [dx,dy,r] of [[50,44,3],[78,50,2],[62,38,2]]) spark(house.x+dx, house.y+dy-round(6*phase(home,17.3,18)), r, '#ffd34f');
+    }
+    finish();
+  }
+  const drawHero = t => drawYards(t, t, t);
+  // A yard at work, one held by its fence, and a commit under review.
+  const drawStill = () => drawYards(2.2, 9.42, 15, 2);
 
   function folder(x, y) {
     frame(x, y, 27, 19, '#cb7336');
@@ -233,7 +497,7 @@
     box(165,123,56,10,'#ffbd60');
     box(165,123,56,2,ivory);
     if (open <= 0) return;
-    // Unpack the report from the parcel. The warning comes into view first.
+    // Unpack the report from the parcel. The risks come into view first.
     const h = round(54 * open);
     pen.save();
     pen.beginPath();
@@ -242,9 +506,8 @@
     const y = 125-h;
     frame(173,y,39,55,ivory);
     frame(170,y,45,6,'#e6b872');
-    frame(177,y+9,31,10,'#ab4024');
-    box(180,y+10,2,4,ivory);
-    box(180,y+15,2,2,ivory);
+    frame(177,y+9,31,10,'#1f7a5c');
+    for (const [dx,dy] of [[0,2],[1,3],[2,2],[3,1]]) box(180+dx,y+11+dy,1,2,ivory);
     box(186,y+13,19,2,ivory);
     for (let i = 0; i < 5; i++) {
       const line = y+23+5*i;
@@ -260,9 +523,10 @@
 
   function drawStory(canvas, position) {
     begin(canvas);
-    const chapter = Math.min(2, floor(position));
+    const chapter = Math.min(3, floor(position));
     const u = position - chapter;
-    const arrival = chapter ? ease(phase(u,0,.1)) : 1;
+    // The review and the landing share one picture, so nothing moves between them.
+    const arrival = chapter === 1 || chapter === 2 ? ease(phase(u,0,.1)) : 1;
     const departure = chapter < 2 ? ease(phase(u,.9,1)) : 0;
     const shift = round(155*(1-arrival+departure));
     cloud(12+18*sin(position*PI),45,.75);
@@ -286,7 +550,7 @@
     pen.translate(0,66);
     stamp('yard',0,0);
     grove(sin(position*PI*3));
-    const reach = chapter === 2 ? ease(phase(u,.07,.25)) : 0;
+    const reach = chapter === 3 ? 1 : chapter === 2 ? ease(phase(u,.07,.25)) : 0;
     robot(71+27*reach,42+9*reach, {look:2,step:sin(4*PI*reach)*4});
     stamp('gate',0,0);
     pen.restore();
@@ -316,16 +580,23 @@
         }
       }
     } else {
-      const inspect = ease(phase(u,.35,.46))*(1-ease(phase(u,.58,.67)));
-      const move = ease(phase(u,.24,.35));
-      const land = ease(phase(u,.71,.89));
-      if (u > .08) {
+      const landing = chapter === 3;
+      const inspect = landing ? 1 - ease(phase(u,.06,.18)) : ease(phase(u,.42,.56));
+      const move = landing ? 1 : ease(phase(u,.26,.4));
+      const land = landing ? ease(phase(u,.22,.46)) : 0;
+      if (landing || u > .08) {
         table(inspect);
         if (inspect < .2) {
           parcel(127+54*move+45*land,137-29*move-33*land-11*arc(move)-8*arc(land));
         }
+        if (land === 1) {
+          const rise = round(3*ease(phase(u,.46,.54)));
+          badge(238,58-rise,true);
+          for (const [x,y] of [[222,70],[262,66],[232,48]]) spark(x,y-rise,2,'#ffd34f');
+        }
       }
     }
+    finish();
   }
 
   const stage = find('.stage canvas');
@@ -335,14 +606,9 @@
   const mobile = matchMedia('(max-width: 880px), (max-height: 540px)');
   // Desktop progress is the viewport centre measured in chapters. Smaller
   // screens have their own stages, played from the side they enter from.
-  const progress = [.1,.1,.1];
-  const direction = [1,1,1];
+  const progress = [.1,.1,.1,.1];
+  const direction = [1,1,1,1];
 
-  function highlight(position) {
-    const review = chapters[2].querySelectorAll('code');
-    review[0].classList.toggle('active', position >= 2.3 && position < 2.7);
-    review[1].classList.toggle('active', position >= 2.7);
-  }
   let previous = -1;
 
   function updateStory(dt) {
@@ -353,20 +619,18 @@
         if (rect.top > innerHeight - rect.height*.3) return;
         const next = Math.max(.1, Math.min(.89, progress[i]+direction[i]*dt/5));
         drawStory(canvas,i+next);
-        if (i === 2) highlight(i+next);
         if (progress[i] === next) return;
         progress[i] = next;
         request();
       });
     } else if (visible.has(stage)) {
       const bounds = story.getBoundingClientRect();
-      const position = clamp((innerHeight/2-bounds.top)/bounds.height)*3;
+      const position = clamp((innerHeight/2-bounds.top)/bounds.height)*4;
       if (position === previous) return;
       previous = position;
       drawStory(stage,position);
-      const active = Math.min(2, floor(position));
+      const active = Math.min(3, floor(position));
       chapters.forEach((section,i) => section.classList.toggle('current',i === active));
-      highlight(position);
     }
   }
 
@@ -471,6 +735,7 @@
       const [x,y] = [[50,52],[220,60],[216,62],[184,39],[55,54]][attempt];
       denied(x,y-3*bounce);
     }
+    finish();
   }
 
   function select(index, animate = true) {
@@ -494,10 +759,54 @@
     menu.append(button);
   });
   choices.replaceWith(menu);
-  display.hidden = false;
+
+  // The three sentences below the scene say what happens in it. Each one is
+  // also a button that brings its part of the story.
+  const beats = [...document.querySelectorAll('.beats li')];
+  const starts = [0, 5.4, 11.5], ends = [5.4, 11.5, LOOP];
+  let told = -2;
+  function tell(t) {
+    const now = t < 0 ? -1 : t < starts[1] ? 0 : t < starts[2] ? 1 : 2;
+    if (now >= 0) beats[now].style.setProperty('--told', ((t-starts[now])/(ends[now]-starts[now])).toFixed(3));
+    if (now === told) return;
+    told = now;
+    beats.forEach((beat, i) => beat.classList.toggle('now', i === now));
+  }
+  // While the scene plays, no part is marked for a screen reader. Only the
+  // visitor changes the mark, by choosing a part or by stopping the scene.
+  function mark() {
+    beats.forEach((beat, i) => {
+      if (stopped() && i === told) beat.firstElementChild.setAttribute('aria-current', 'true');
+      else beat.firstElementChild.removeAttribute('aria-current');
+    });
+  }
+  beats.forEach((beat, i) => {
+    const button = document.createElement('button');
+    button.append(...beat.childNodes);
+    button.onclick = () => {
+      // Without motion, show the moment that says most.
+      time = stopped() ? [2.2, 9.42, 15][i] : starts[i];
+      drawHero(time);
+      tell(time);
+      mark();
+      last = 0;
+      request();
+    };
+    beat.append(button);
+  });
+
+  // A command types itself once, when its step is read for the first time.
+  const typing = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      entry.target.classList.add('typed');
+      typing.unobserve(entry.target);
+    }
+  }, { rootMargin: '0px 0px -18% 0px' });
+  document.querySelectorAll('.shell').forEach(shell => typing.observe(shell));
 
   const visible = new Set();
-  let last = 0, time = 0, pending = 0;
+  let last = 0, time = 0, pending = 0, lowered = 0;
   const stopped = () => reduced.matches || pause.getAttribute('aria-pressed') === 'true';
 
   // Queue one paint at most. Only scenes with unfinished motion request
@@ -512,8 +821,9 @@
     last = now;
     if (stopped() || document.hidden) return;
     if (visible.has(forest)) {
-      const offset = Math.min(scrollY * .04, 30);
-      forest.style.transform = 'translateY(' + round(offset) + 'px)';
+      const offset = round(Math.min(scrollY * .04, 30));
+      if (offset !== lowered) forest.style.transform = 'translateY(' + offset + 'px)';
+      lowered = offset;
     }
     updateStory(dt);
     if (visible.has(game) && elapsed < 2) {
@@ -522,8 +832,9 @@
       request();
     }
     if (visible.has(hero)) {
-      time = (time + dt) % 15;
+      time = (time + dt) % LOOP;
       drawHero(time);
+      tell(time);
       request();
     }
   }
@@ -547,9 +858,22 @@
   observer.observe(stage);
   scenes.forEach(canvas => observer.observe(canvas));
   observer.observe(hero);
-  addEventListener('resize', request);
+  addEventListener('resize', () => {
+    previous = -1;
+    // A new width can need another whole number for the pixels.
+    if (stopped()) {
+      if (reduced.matches) drawStill();
+      else drawHero(time);
+      drawAttempt();
+      scenes.forEach((canvas,i) => drawStory(canvas,i+progress[i]));
+    }
+    request();
+  });
   new MutationObserver(() => {
     previous = -1;
+    // Clouds and stars have their own colours in the dark.
+    if (reduced.matches) drawStill();
+    else drawHero(time);
     request();
   }).observe(find('#theme'), { attributes: true });
   observer.observe(forest);
@@ -564,23 +888,30 @@
   pause.onclick = () => {
     const paused = document.documentElement.classList.toggle('paused');
     pause.setAttribute('aria-pressed', paused);
+    mark();
     last = 0;
     request();
   };
   reduced.onchange = () => {
     if (reduced.matches) {
-      drawHero(0);
+      drawStill();
+      tell(-1);
       forest.style.transform = '';
+      lowered = 0;
       elapsed = 2;
       drawAttempt();
     }
+    mark();
     previous = -1;
     request();
   };
+  // Filled before it is shown, so that no screen reader reads it out by itself.
   select(0, false);
-  drawStory(stage,0);
-  scenes.forEach((canvas,i) => drawStory(canvas,i+.1));
-  drawHero(0);
+  display.hidden = false;
+  if (reduced.matches) drawStill();
+  else drawHero(0);
   pause.hidden = false;
   document.documentElement.classList.add('animated');
+  drawStory(stage,0);
+  scenes.forEach((canvas,i) => drawStory(canvas,i+.1));
 })();

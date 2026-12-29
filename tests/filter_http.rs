@@ -301,8 +301,10 @@ fn in_nono(net: &Network, filter: &Filter, names: &[&str], command: &[&str]) -> 
         "workdir": {"access": "readwrite"},
         "filesystem": {"read": ["/usr", base.join("ca.pem")]},
         "network": {"allow_domain": names},
+        // No mounts, as in a real yard. With them, nono ends the command when the host removes a folder
+        // that it covers, and systemd removes /run/user/UID 10 seconds after the last logout.
         "linux": {"isolate": {
-            "network": true, "ipc": true, "uts": true, "mounts": true, "loopback": true
+            "network": true, "ipc": true, "uts": true, "mounts": false, "loopback": true
         }}
     });
     let file = base.join("profile.json");

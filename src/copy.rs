@@ -75,6 +75,10 @@ const SECRET_NAMES: &[&str] = &[
 /// Examples that projects commit on purpose.
 const NOT_SECRET: &[&str] = &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 
+/// The first line of the list of committed files whose names look like secrets.
+pub(crate) const COMMITTED_SECRETS_TITLE: &str =
+    "Committed, so the agent can read these files. Their names look like secrets:";
+
 /// Inspects the owner's repository using the safe Git command to collect current branch,
 /// HEAD commit, uncommitted/ignored exclusions, committed secret warnings, submodules, and LFS.
 pub fn inspect_owner_repo(project: &ProjectIdentity) -> SandyardResult<OwnerRepoSummary> {
@@ -138,6 +142,8 @@ pub fn create_initial_copy(
         ensure_private_dir(&unfinished)?;
         clone(&found, &unfinished)?;
         let meta = CopyMetadata {
+            offers: Vec::new(),
+            review: None,
             branch: found.branch,
             base_commit: found.head_commit,
             place: found.place,
@@ -146,6 +152,8 @@ pub fn create_initial_copy(
             reviewed_branch: None,
             places_left_behind: 0,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: vec![],
             taken_over: vec![],
             told: vec![],
@@ -417,6 +425,38 @@ fn matches_name(pattern: &[u8], name: &[u8]) -> bool {
 
 /// Names of committed files that typically hold a secret, in any commit that the agent receives.
 fn secrets(place: &RecordedPlace, commit: &str) -> SandyardResult<Vec<String>> {
+    let no_check = || Ok::<(), Refusal>(());
+    let commits = SafeGit::owner(place)
+        .args(["rev-list", commit])
+        .time_limit(LONG)
+        .read()?;
+    secret_warnings(place, commit, commits, &no_check)
+}
+
+/// Names of committed files that typically hold a secret, only among the commits of `tip`
+/// that `base` does not have.
+pub(crate) fn new_secrets(
+    place: &RecordedPlace,
+    tip: &str,
+    base: &str,
+    check: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<Vec<String>> {
+    // `--ignore-missing` keeps the whole history when the owner's Git has deleted `base`,
+    // which is the safe side.
+    let commits = SafeGit::owner(place)
+        .check(check)
+        .args(["rev-list", "--ignore-missing", tip, "--not", base])
+        .time_limit(LONG)
+        .read()?;
+    secret_warnings(place, tip, commits, check)
+}
+
+fn secret_warnings(
+    place: &RecordedPlace,
+    tip: &str,
+    commits: Vec<u8>,
+    check: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<Vec<String>> {
     let in_any_folder = |names: &[&str], magic: &str| -> Vec<String> {
         names
             .iter()
@@ -430,13 +470,14 @@ fn secrets(place: &RecordedPlace, commit: &str) -> SandyardResult<Vec<String>> {
     .concat();
     let git = || {
         SafeGit::owner(place)
+            .check(check)
             .args([
                 "diff-tree",
                 "-r",
                 "-z",
                 "--name-only",
                 "--no-renames",
-                "--diff-filter=A",
+                "--diff-filter=d",
             ])
             .time_limit(LONG)
     };
@@ -444,19 +485,11 @@ fn secrets(place: &RecordedPlace, commit: &str) -> SandyardResult<Vec<String>> {
         let names = output.split(|b| *b == 0).filter(|n| !n.is_empty());
         names.map(<[u8]>::to_vec).collect()
     };
-    let now = names(
-        git()
-            .args([EMPTY_TREE, commit, "--"])
-            .args(&wanted)
-            .read()?,
-    );
+    let now = names(git().args([EMPTY_TREE, tip, "--"]).args(&wanted).read()?);
 
-    // Every file of the history was added once, compared with one of the parents of a commit (-m)
-    // or in a commit without a parent (--root). One process looks at all commits.
-    let commits = SafeGit::owner(place)
-        .args(["rev-list", commit])
-        .time_limit(LONG)
-        .read()?;
+    // Every file of the history shows up when it is added or changed, compared with one of the
+    // parents of a commit (-m) or in a commit without a parent (--root). One process looks at
+    // all commits.
     let history = git()
         .args(["--stdin", "-m", "--root", "--no-commit-id", "--"])
         .args(&wanted)
@@ -464,8 +497,12 @@ fn secrets(place: &RecordedPlace, commit: &str) -> SandyardResult<Vec<String>> {
         .read()?;
     let before = names(history);
 
-    // All of these have the name of a secret, so none is left out, however many there are.
-    let lines = now.iter().map(|name| format!("\"{}\"", show_path(name)));
+    // Only files added or changed by the commits in `commits` count. Of those, the ones the
+    // tree of `tip` still has are plain, and the rest were removed again.
+    let lines = before
+        .iter()
+        .filter(|name| now.contains(*name))
+        .map(|name| format!("\"{}\"", show_path(name)));
     let older = before.difference(&now);
     let older = older.map(|name| format!("\"{}\" (only in an older commit)", show_path(name)));
     Ok(lines.chain(older).collect())
@@ -526,11 +563,7 @@ pub fn start_message(
         "You have admitted, so the agent could read:",
         &admitted,
     );
-    list(
-        &mut text,
-        "Committed, so the agent can read these files. Their names look like secrets:",
-        &meta.secret_warnings,
-    );
+    list(&mut text, COMMITTED_SECRETS_TITLE, &meta.secret_warnings);
     for (wanted, line) in [
         (
             meta.has_submodules,
@@ -693,5 +726,114 @@ mod tests {
         commit("two");
         let refusal = clone(&found, &folder.path().join("moved")).unwrap_err();
         assert_eq!(refusal.kind, RefusalKind::BranchMoved);
+    }
+
+    #[test]
+    fn new_secrets_names_only_what_the_new_commits_bring() {
+        let folder = tempfile::tempdir().unwrap();
+        let owner = folder.path().canonicalize().unwrap().join("owner");
+        let git_dir = owner.join(".git");
+        let run_git = |args: &[&str], input: Input| -> String {
+            let out = SafeGit::own(&git_dir)
+                .args(args)
+                .input(input)
+                .read()
+                .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        run_git(
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--template=",
+                owner.to_str().unwrap(),
+            ],
+            Input::Nothing,
+        );
+        run_git(&["config", "user.name", "Owner"], Input::Nothing);
+        run_git(
+            &["config", "user.email", "owner@example.invalid"],
+            Input::Nothing,
+        );
+        let blob = run_git(
+            &["hash-object", "-w", "--stdin"],
+            Input::Bytes(b"secret\n".to_vec()),
+        );
+        let changed_blob = run_git(
+            &["hash-object", "-w", "--stdin"],
+            Input::Bytes(b"a real key now\n".to_vec()),
+        );
+        let tree = |entries: &[&str]| {
+            let lines = entries
+                .iter()
+                .map(|name| format!("100644 blob {blob}\t{name}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            run_git(&["mktree"], Input::Bytes(format!("{lines}\n").into_bytes()))
+        };
+        let commit = |entries: &[&str], parent: Option<&str>, message: &str| {
+            let tree_oid = tree(entries);
+            let mut args = vec!["commit-tree", &tree_oid];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            args.extend(["-m", message]);
+            run_git(&args, Input::Nothing)
+        };
+        let changed_tree = |entries: &[(&str, &str)]| {
+            let lines = entries
+                .iter()
+                .map(|(name, oid)| format!("100644 blob {oid}\t{name}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            run_git(&["mktree"], Input::Bytes(format!("{lines}\n").into_bytes()))
+        };
+        let changed_commit = |entries: &[(&str, &str)], parent: &str, message: &str| {
+            let tree_oid = changed_tree(entries);
+            run_git(
+                &["commit-tree", &tree_oid, "-p", parent, "-m", message],
+                Input::Nothing,
+            )
+        };
+        let base = commit(&["old.env"], None, "base");
+        // The next commit only changes `old.env`, to another blob.
+        let changed_only = changed_commit(&[("old.env", &changed_blob)], &base, "change old.env");
+        let added_env = commit(&["old.env", ".env"], Some(&base), "add .env");
+        let added_key = commit(
+            &["old.env", ".env", "server.key"],
+            Some(&added_env),
+            "add the key",
+        );
+        let removed_key = commit(&["old.env", ".env"], Some(&added_key), "remove the key");
+        let tip = commit(
+            &["old.env", ".env", ".env.example"],
+            Some(&removed_key),
+            "add an example",
+        );
+        run_git(&["update-ref", "refs/heads/main", &tip], Input::Nothing);
+
+        let project = crate::yards::identify_project(&owner).unwrap();
+        let place = record_place(&project).unwrap();
+        let ok = || Ok::<(), Refusal>(());
+        assert_eq!(
+            new_secrets(&place, &tip, &base, &ok).unwrap(),
+            vec!["\".env\"", "\"server.key\" (only in an older commit)",]
+        );
+        // A secret file of the base that a new commit only changes is named too.
+        assert_eq!(
+            new_secrets(&place, &changed_only, &base, &ok).unwrap(),
+            vec!["\"old.env\""]
+        );
+        // A base that the repository does not have counts the whole history.
+        assert_eq!(
+            new_secrets(&place, &tip, &"0".repeat(40), &ok).unwrap(),
+            vec![
+                "\".env\"",
+                "\"old.env\"",
+                "\"server.key\" (only in an older commit)",
+            ]
+        );
     }
 }

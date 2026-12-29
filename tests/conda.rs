@@ -72,8 +72,7 @@ fn f106_pixi_in_yard_is_pinned_readonly_and_non_writable() {
     // Use a private copy so parallel tests executing `target/pixi/pixi` cannot cause ETXTBSY.
     let bin_pixi = owner.base.join("bin/pixi");
     fs::remove_file(&bin_pixi).unwrap();
-    fs::copy(target_pixi(), &bin_pixi).unwrap();
-    fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&target_pixi(), &bin_pixi);
 
     // Positive control outside the yard: pinned pixi prints its version and a throwaway copy
     // is writable.
@@ -167,7 +166,10 @@ fn f106_missing_tampered_symlinked_or_writable_pixi_refuses_start() {
 
         let (code, _, err) = end(&mut owner.run(&["--", "/usr/bin/touch", mark.to_str().unwrap()]));
         assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
-        assert!(err.contains("Missing protections: pixi."), "{err}");
+        assert!(
+            err.contains("These checks of this computer failed: pixi."),
+            "{err}"
+        );
         assert!(err.contains(expected_err), "{err}");
         assert!(!mark.exists(), "command must not run when pixi check fails");
     };
@@ -286,7 +288,8 @@ fn f106_concurrent_copy_and_pixi_failures_leave_nothing_behind() {
     let bad_tmp = lab.base.join("bad-pixi");
     fs::write(&bad_tmp, &bad).unwrap();
     fs::set_permissions(&bad_tmp, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&bad_tmp, &bin_pixi).unwrap();
+    helpers::install(&bad_tmp, &bin_pixi);
+    fs::remove_file(&bad_tmp).unwrap();
 
     let objects = lab.base.join("project/.git/objects");
     let objects_aside = lab.base.join("objects-aside");
@@ -718,8 +721,8 @@ except OSError as e:
     assert e.errno in (errno.EROFS, errno.EACCES), e
 
 # 2. Named Unix socket bind/connect must be refused with EACCES (af_unix_mediation).
-s = socket.socket(socket.AF_UNIX)
 try:
+    s = socket.socket(socket.AF_UNIX)
     s.bind("/tmp/yard-f111.sock")
     raise AssertionError("unexpected named AF_UNIX bind")
 except OSError as e:
@@ -737,6 +740,154 @@ PY
             "host home must not gain {hidden}"
         );
     }
+
+    owner.nothing_is_left();
+}
+
+/// F138 released-profile control: repeats the named Unix socket refusal across ordinary and live
+/// yards (bind in `/tmp`, `/home/yard`, and `$TMPDIR`, plus connect to a live outside listener
+/// mounted read-only), with live outside controls before and after.
+#[test]
+fn f138_named_unix_socket_refused_in_ordinary_and_live_yards() {
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    let Some(owner) = Owner::new() else { return };
+    let ro_dir = owner.base.join("rs");
+    fs::create_dir(&ro_dir).unwrap();
+    let sock_path = ro_dir.join("s");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop.clone();
+    let hits_bg = hits.clone();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(mut conn) = stream {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = conn.write_all(b"outside-pong\n");
+            }
+        }
+    });
+
+    // Positive controls outside the yard:
+    // 1. Live outside listener answers an outside client.
+    let ping_outside = || {
+        let mut s = UnixStream::connect(&sock_path).unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "outside-pong\n");
+    };
+    ping_outside();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Creating, listening on, and connecting to a fresh named Unix socket succeeds outside.
+    let ctrl_sock = owner.base.join("rs/ctrl");
+    let out_sock = Command::new("/usr/bin/python3")
+        .arg("-c")
+        .arg(
+            "import os, socket, sys\n\
+             p = sys.argv[1]\n\
+             srv = socket.socket(socket.AF_UNIX)\n\
+             srv.bind(p)\n\
+             srv.listen(1)\n\
+             cli = socket.socket(socket.AF_UNIX)\n\
+             cli.connect(p)\n\
+             conn, _ = srv.accept()\n\
+             cli.sendall(b'hi')\n\
+             assert conn.recv(8) == b'hi'\n\
+             cli.close(); conn.close(); srv.close()\n\
+             os.unlink(p)\n\
+             print('outside-bind-ok')\n",
+        )
+        .arg(&ctrl_sock)
+        .output()
+        .unwrap();
+    assert!(out_sock.status.success(), "{out_sock:?}");
+    assert!(
+        String::from_utf8_lossy(&out_sock.stdout).contains("outside-bind-ok"),
+        "{out_sock:?}"
+    );
+
+    let probe = r#"
+import errno, os, socket
+
+tmpdir = os.environ.get("TMPDIR", "")
+assert tmpdir == "/home/yard/.tmp", f"unexpected TMPDIR={tmpdir!r}"
+
+for path in ("/tmp/f138.sock", "/home/yard/f138.sock", os.path.join(tmpdir, "f138.sock")):
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(path)
+        raise AssertionError(f"unexpected AF_UNIX bind succeeded at {path}")
+    except OSError as e:
+        assert e.errno == errno.EACCES, f"bind {path}: expected EACCES, got {e.errno} ({e})"
+        print(f"refused-bind:{path}:{e.errno}")
+    finally:
+        if s:
+            s.close()
+
+c = None
+try:
+    c = socket.socket(socket.AF_UNIX)
+    c.connect("/var/ro/rs/s")
+    raise AssertionError("unexpected AF_UNIX connect succeeded to /var/ro/rs/s")
+except OSError as e:
+    assert e.errno == errno.EACCES, f"connect /var/ro/rs/s: expected EACCES, got {e.errno} ({e})"
+    print(f"refused-connect:/var/ro/rs/s:{e.errno}")
+finally:
+    if c:
+        c.close()
+"#;
+
+    let ro_arg = ro_dir.to_str().unwrap();
+    for (label, mode_flags) in [("ordinary", &[][..]), ("live", &["--live"][..])] {
+        let mut args: Vec<&str> = mode_flags.to_vec();
+        args.extend([
+            "--read-only",
+            ro_arg,
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            probe,
+        ]);
+        let (code, out, err) = end(&mut owner.run(&args));
+        assert_eq!(code, Some(0), "{label}: stdout={out}\nstderr={err}");
+        for expected in [
+            format!("refused-bind:/tmp/f138.sock:{}", libc::EACCES),
+            format!("refused-bind:/home/yard/f138.sock:{}", libc::EACCES),
+            format!("refused-bind:/home/yard/.tmp/f138.sock:{}", libc::EACCES),
+            format!("refused-connect:/var/ro/rs/s:{}", libc::EACCES),
+        ] {
+            assert!(
+                out.contains(&expected),
+                "{label}: missing {expected} in {out}"
+            );
+        }
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "no yard may reach the outside listener"
+    );
+    // Post-refusal positive control: listener still answers outside.
+    ping_outside();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock_path);
+    server.join().unwrap();
 
     owner.nothing_is_left();
 }
@@ -811,15 +962,16 @@ fn f107_to_f111_real_conda_forge_install_tool_c_build_and_postgres_socket() {
     assert_ne!(code2, Some(0));
     assert!(err2.contains(CONDA_SERVER), "{err2}");
 
-    // In yard-1: install a tool (`jq`, `ffmpeg`), a C library (`pkg-config`, `json-c`), and
-    // `postgresql` (once).
+    // In yard-1: install a tool (`jq`, `ffmpeg`), `pkg-config` (for building against `libavutil`
+    // from `ffmpeg`, which neither Ubuntu nor Arch ships in `/usr/include`), and `postgresql`
+    // (once).
     let install_script = r#"
 set -eu
 pixi global install jq
 test -x /home/yard/env/bin/jq
 /home/yard/env/bin/jq --version
 test "$(/home/yard/env/bin/jq -n '1 + 2')" = "3"
-pixi add --manifest-path /home/yard/env/dev/pixi.toml ffmpeg pkg-config json-c postgresql
+pixi add --manifest-path /home/yard/env/dev/pixi.toml ffmpeg pkg-config postgresql
 "#;
     let run_big = |script: &str, time_limit: &str| {
         let mut cmd = owner.sandyard();
@@ -881,27 +1033,27 @@ probe=$("$ENV_PREFIX/bin/ffprobe" -v error -show_entries format=format_name -of 
 test "$probe" = "flac"
 
 # F110: C program negative control without /home/yard/env, then positive build + run with it.
-cat >/tmp/test_json.c <<'EOF'
-#include <json-c/json.h>
+# Arch ships json-c headers in /usr/include (pulled in by cryptsetup), so build against libavutil
+# from the pixi-installed ffmpeg instead: neither Ubuntu nor Arch ships libavutil headers by default.
+cat >/tmp/test_avutil.c <<'EOF'
+#include <libavutil/avutil.h>
 #include <stdio.h>
 int main(void) {
-    struct json_object *obj = json_object_new_object();
-    json_object_object_add(obj, "n", json_object_new_int(42));
-    printf("yard=ok n=%d\n", json_object_get_int(json_object_object_get(obj, "n")));
-    json_object_put(obj);
+    printf("yard=ok avutil=%u\n", avutil_version());
     return 0;
 }
 EOF
-if /usr/bin/gcc /tmp/test_json.c -o /tmp/fail 2>/tmp/gcc_err; then
+if /usr/bin/gcc /tmp/test_avutil.c -o /tmp/fail 2>/tmp/gcc_err; then
     echo "expected gcc without /home/yard/env to fail" >&2
     exit 1
 fi
-grep -F "json-c/json.h" /tmp/gcc_err
+grep -F "libavutil/avutil.h" /tmp/gcc_err
 export PKG_CONFIG_PATH="$ENV_PREFIX/lib/pkgconfig"
-/usr/bin/gcc /tmp/test_json.c -o /tmp/ok \
-    $("$ENV_PREFIX/bin/pkg-config" --cflags --libs json-c) \
+/usr/bin/gcc /tmp/test_avutil.c -o /tmp/ok \
+    $("$ENV_PREFIX/bin/pkg-config" --cflags --libs libavutil) \
     "-Wl,-rpath,$ENV_PREFIX/lib"
-test "$(/tmp/ok)" = "yard=ok n=42"
+ldd /tmp/ok | grep -F "$ENV_PREFIX/lib/libavutil.so"
+/tmp/ok | grep -Eq '^yard=ok avutil=[0-9]+$'
 
 # F107: direct probe to installation-ping.prefix.dev is refused and logged blocked.
 if curl -fsSL --max-time 10 https://installation-ping.prefix.dev/ >/dev/null 2>&1; then
@@ -909,46 +1061,39 @@ if curl -fsSL --max-time 10 https://installation-ping.prefix.dev/ >/dev/null 2>&
     exit 1
 fi
 
-# F111: PostgreSQL installed with pixi starts but cannot be reached over its named Unix socket.
+# F111: PostgreSQL installed with pixi cannot make its local Unix socket, so it does not start.
 mkdir -p /home/yard/pgdata /home/yard/pgsock
 if ! "$ENV_PREFIX/bin/initdb" -D /home/yard/pgdata --auth=trust >/tmp/initdb.log 2>&1; then
     cat /tmp/initdb.log >&2
     exit 1
 fi
-"$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k /home/yard/pgsock -h '' >/home/yard/pg.log 2>&1 &
+if timeout 60 "$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k /home/yard/pgsock -h '' \
+    >/home/yard/pg.log 2>&1; then
+    echo "PostgreSQL ended without an error" >&2
+    exit 1
+fi
+socket=/home/yard/pgsock/.s.PGSQL.5432
+if test -e "$socket" \
+    || ! grep -qF "could not create Unix socket for address \"$socket\": Permission denied" /home/yard/pg.log; then
+    cat /home/yard/pg.log >&2
+    exit 1
+fi
+
+# Without a local socket it works over the loopback address, which each yard has for itself.
+"$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k '' -h 127.0.0.1 >/home/yard/pg-tcp.log 2>&1 &
 pg_pid=$!
 i=0
-while [ "$i" -lt 50 ]; do
-    [ -S /home/yard/pgsock/.s.PGSQL.5432 ] && break
-    kill -0 "$pg_pid" 2>/dev/null || break
+until answer=$("$ENV_PREFIX/bin/psql" -h 127.0.0.1 -d postgres -Atc "SELECT 6 * 7" 2>/tmp/psql_err); do
     i=$((i + 1))
-    sleep 0.1
+    if [ "$i" -ge 100 ] || ! kill -0 "$pg_pid" 2>/dev/null; then
+        cat /tmp/psql_err /home/yard/pg-tcp.log >&2
+        exit 1
+    fi
+    sleep 0.2
 done
-if test -S /home/yard/pgsock/.s.PGSQL.5432; then
-    if "$ENV_PREFIX/bin/psql" -h /home/yard/pgsock -d postgres -c "SELECT 1" >/dev/null 2>/tmp/psql_err; then
-        kill "$pg_pid" 2>/dev/null || true
-        wait "$pg_pid" 2>/dev/null || true
-        echo "expected local Unix socket connection to fail in ordinary yard" >&2
-        exit 1
-    fi
-    if ! grep -qiE "permission denied|operation not permitted" /tmp/psql_err; then
-        echo "unexpected psql error:" >&2
-        cat /tmp/psql_err >&2 || true
-        cat /home/yard/pg.log >&2 || true
-        kill "$pg_pid" 2>/dev/null || true
-        wait "$pg_pid" 2>/dev/null || true
-        exit 1
-    fi
-else
-    wait "$pg_pid" 2>/dev/null || true
-    if ! grep -qiE "could not bind Unix address" /home/yard/pg.log \
-        || ! grep -qiE "permission denied|operation not permitted" /home/yard/pg.log; then
-        cat /home/yard/pg.log >&2 || true
-        exit 1
-    fi
-fi
-kill "$pg_pid" 2>/dev/null || true
-wait "$pg_pid" 2>/dev/null || true
+test "$answer" = 42
+kill "$pg_pid"
+wait "$pg_pid"
 "#;
     let (code, out, err) = run_big(verify_script, "300s");
     assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");

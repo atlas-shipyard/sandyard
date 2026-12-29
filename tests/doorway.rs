@@ -17,24 +17,26 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::os::unix::thread::JoinHandleExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use helpers::needs::{self, Need};
 use helpers::servers::{self, Killed, WAIT, private_network, read_events, until};
+use helpers::terminal::read_within;
 use sandyard::doorway::*;
 use sandyard::filter::{FilterHandle, spawn_filter_program};
 use sandyard::folders::open_checked_file;
 use sandyard::nono::*;
-use sandyard::nono_words::{DOORWAY_PORT, PROGRAM, STARTER};
+use sandyard::nono_words::{CLOSE, DOORWAY_PORT, PROGRAM, STARTER};
 use sandyard::types::*;
 use sandyard::wall::{build_mount_plan, open_root_dir};
-use yard::{Yard, can_start, skipped};
+use yard::{Yard, can_start_with, skipped};
 
 const DOOR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, DOORWAY_PORT);
 /// Not below `/run/sandyard`, which the command can read.
@@ -46,6 +48,11 @@ const NAME: &str = "shop.example";
 // ---------------------------------------------------------------------------
 // A yard that is started like the supervisor will do it
 // ---------------------------------------------------------------------------
+
+/// Here the tests start the wall helper themselves, not bubblewrap.
+fn can_start() -> bool {
+    can_start_with(&[Need::BuiltHelper])
+}
 
 /// The installed helper, which Ubuntu's rule knows, or the one that Cargo has just built.
 fn helper() -> PathBuf {
@@ -66,11 +73,7 @@ fn run_file(dir: &Path, name: &str, target: &str) -> VerifiedMount {
 fn plan(yard: &Yard, names: &[&str], command: &[&str]) -> MountPlan {
     // It stands for the starter, which is a part of its own: it only starts the command.
     let starter = yard.base.join("starter");
-    let src = starter.with_extension("src");
-    fs::write(&src, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
-    helpers::install(&src, &starter);
-    fs::remove_file(&src).unwrap();
+    helpers::write(&starter, "#!/bin/sh\nshift\nexec \"$@\"\n", 0o700);
 
     let mut rules = EffectiveRules {
         rules: Rules::default(),
@@ -113,7 +116,9 @@ fn plan(yard: &Yard, names: &[&str], command: &[&str]) -> MountPlan {
 }
 
 fn nono_command(nono: &str, offline: bool, command: &[&str]) -> Vec<OsString> {
-    let command: Vec<_> = STARTER.iter().chain(command).map(Into::into).collect();
+    // As the supervisor and `offline.rs` start it.
+    let before = if offline { &CLOSE[..] } else { &STARTER };
+    let command: Vec<_> = before.iter().chain(command).map(Into::into).collect();
     let args = build_nono_args(Path::new(PROFILE), offline, &command);
     [vec![nono.into()], args].concat()
 }
@@ -379,7 +384,7 @@ fn every_change_of_the_plan_is_refused() {
         refused("no nono", &with(place("/usr/lib/sandyard/nono"), other));
     }
     let before = &words[..place("--") + 1];
-    let offline = nono_command(PROGRAM[0], true, &[]);
+    let offline = nono_command(PROGRAM[0], true, &["/usr/bin/true"]);
     refused("nono without the filter", &[before, &offline].concat());
     let mut bare = before.to_vec();
     refused("no command", &bare);
@@ -478,7 +483,8 @@ fn a_missing_file_of_the_plan_stops_the_start() {
 fn without_a_private_network_nothing_starts() {
     // Cargo's copy of the helper has no permission on Ubuntu, also where the rule is loaded.
     let own = env!("CARGO_BIN_EXE_sandyard-wall");
-    let ubuntu = Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").exists();
+    let ubuntu = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|s| s.trim() == "1");
     let mut command = Command::new(own);
     if !ubuntu {
         // Here every user may make one, so a limit forbids it for this one start.
@@ -521,7 +527,8 @@ fn check_command() -> Vec<OsString> {
 #[test]
 fn without_bubblewrap_nothing_starts() {
     let missing = !Path::new("/usr/bin/bwrap").exists();
-    if missing && !can_start() {
+    // Not `can_start`: that asks for bubblewrap, which is what is missing here.
+    if missing && !can_start_with(&[]) {
         return;
     }
     let mut command = Command::new(helper());
@@ -529,6 +536,10 @@ fn without_bubblewrap_nothing_starts() {
     if !missing {
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
             // The workflow runs this test once before it installs bubblewrap.
+            return;
+        }
+        // `unshare` hides bubblewrap from the helper.
+        if needs::skip(&[Need::PrivateNetwork]) {
             return;
         }
         cause = "Permission denied";
@@ -661,6 +672,51 @@ fn the_filter_does_not_wait_for_ever() {
     assert!(refusal.message.contains("in time"), "{refusal:?}");
 }
 
+/// Interrupts `thread` every 50 ms for `time`, or until it has ended. In the kernel, a stop of the
+/// process or the end of a child of another thread does the same to a wait with a time limit.
+fn interrupt<T>(thread: &std::thread::JoinHandle<T>, time: Duration) {
+    extern "C" fn nothing(_: libc::c_int) {}
+    let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler does nothing, and no other test uses this signal.
+    assert_ne!(
+        unsafe { libc::signal(libc::SIGUSR2, handler) },
+        libc::SIG_ERR
+    );
+    let begin = Instant::now();
+    while begin.elapsed() < time && !thread.is_finished() {
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: the thread is not joined yet, so its handle is valid, also when it has ended.
+        assert_eq!(
+            unsafe { libc::pthread_kill(thread.as_pthread_t(), libc::SIGUSR2) },
+            0
+        );
+    }
+}
+
+#[test]
+fn interruptions_neither_end_nor_prolong_the_wait_for_the_port() {
+    let wait_for = |handoff: UnixStream| {
+        std::thread::spawn(move || receive_and_verify_doorway(&handoff, std::process::id()))
+    };
+    // It still hears the helper, here its end.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let waiting = wait_for(theirs);
+    interrupt(&waiting, Duration::from_millis(500));
+    drop(ours);
+    let refusal = waiting.join().unwrap().unwrap_err();
+    assert!(refusal.message.contains("ended before"), "{refusal:?}");
+
+    // And the limit of 10 seconds is the one of the whole wait.
+    let (_ours, theirs) = UnixStream::pair().unwrap();
+    let begin = Instant::now();
+    let waiting = wait_for(theirs);
+    interrupt(&waiting, 2 * WAIT);
+    assert!(waiting.is_finished(), "it waits for ever");
+    let refusal = waiting.join().unwrap().unwrap_err();
+    assert!(refusal.message.contains("in time"), "{refusal:?}");
+    assert!(begin.elapsed() >= WAIT, "{:?}", begin.elapsed());
+}
+
 /// The same with two real helpers, through the filter program.
 #[test]
 fn the_port_of_another_real_yard_is_refused() {
@@ -743,6 +799,42 @@ sys.stdout.flush(); open('/work/shop/go').read()"
     }
 }
 
+/// Waits for a packet up to the time limit of the socket. An interruption is not taken for silence:
+/// the other tests of this process start programs, whose end can interrupt this thread.
+fn listen(socket: &UdpSocket) -> io::Result<usize> {
+    loop {
+        match socket.recv(&mut [0; 9]) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            heard => return heard,
+        }
+    }
+}
+
+#[test]
+fn an_interruption_is_not_taken_for_silence() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let address = socket.local_addr().unwrap();
+    let listening = std::thread::spawn(move || listen(&socket));
+    interrupt(&listening, Duration::from_millis(500));
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.send_to(b"hello", address).unwrap();
+    assert_eq!(listening.join().unwrap().unwrap(), 5);
+
+    // The same for the end of a connection. And interruptions do not prolong the limit.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let reading = std::thread::spawn(move || read_within(&theirs, WAIT));
+    interrupt(&reading, Duration::from_millis(500));
+    assert!(!reading.is_finished(), "an interruption ended it");
+    drop(ours);
+    assert_eq!(reading.join().unwrap().unwrap(), 0);
+    let (_ours, theirs) = UnixStream::pair().unwrap();
+    let reading = std::thread::spawn(move || read_within(&theirs, Duration::from_secs(1)));
+    interrupt(&reading, WAIT);
+    let end = reading.join().unwrap().unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::WouldBlock);
+}
+
 #[test]
 fn without_the_proxy_variables_nothing_opens() {
     if !can_start() {
@@ -803,7 +895,7 @@ except OSError as e: print('no lookup')",
         assert!(refusals.contains(line), "{out}");
     }
     assert_eq!((lines.len(), lines[4]), (5, "no lookup"), "{out}");
-    let nothing = udp.recv(&mut [0; 9]).unwrap_err();
+    let nothing = listen(&udp).unwrap_err();
     assert_eq!(nothing.kind(), ErrorKind::WouldBlock);
     filter.heard_nothing();
 }
@@ -880,9 +972,8 @@ fn exactly_the_files_of_the_plan_stay_open() {
     // Bubblewrap: the three standard files, and at most two of its own.
     let files = open_files(pid);
     assert!((3..=5).contains(&files.len()), "{files:?}");
-    near.set_read_timeout(Some(WAIT)).unwrap();
     assert_eq!(
-        (&near).read(&mut [0]).unwrap(),
+        read_within(&near, WAIT).unwrap(),
         0,
         "the connection is closed"
     );
@@ -1076,7 +1167,8 @@ fn the_probe_starts_a_yard_and_notices_what_is_missing() {
     open_root_dir(&programs.join("root")).unwrap();
     let before = checks_left();
     let report = probe_in(&programs);
-    let ubuntu = Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").exists();
+    let ubuntu = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|s| s.trim() == "1");
     let ProbeStatus::Pass { detail } = &report.status else {
         panic!("{report:?}");
     };
@@ -1094,11 +1186,7 @@ fn the_probe_starts_a_yard_and_notices_what_is_missing() {
     // Other programs in the place of the helper.
     let reason_of = |program: &str| {
         let place = empty.join("sandyard-wall");
-        let src = place.with_extension("src");
-        fs::write(&src, program).unwrap();
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
-        helpers::install(&src, &place);
-        fs::remove_file(&src).unwrap();
+        helpers::write(&place, program, 0o700);
         match probe_in(&empty).status {
             ProbeStatus::Fail { reason, .. } => reason,
             other => panic!("{other:?}"),
@@ -1236,15 +1324,15 @@ true";
 // The keyrings of the owner
 // ---------------------------------------------------------------------------
 
-/// What the kernel answers to a call, by the list of the helper.
-fn verdict(processor: u32, call: u32) -> u32 {
+/// What the kernel answers to a call with this first argument, by the list of the helper.
+fn verdict(processor: u32, call: u32, first: u32) -> u32 {
     let (mut at, mut value) = (0, 0);
     loop {
         let line = program::REFUSED_CALLS[at];
         at += 1;
         let jump = match u32::from(line.code) {
             program::LOAD => {
-                value = [call, processor][line.k as usize / 4];
+                value = [call, processor, 0, 0, first][line.k as usize / 4];
                 continue;
             }
             program::AND => {
@@ -1262,39 +1350,72 @@ fn verdict(processor: u32, call: u32) -> u32 {
 }
 
 #[test]
-fn exactly_the_keyrings_and_new_mounts_are_refused() {
+fn exactly_the_keyrings_new_mounts_and_unneeded_sockets_are_refused() {
     let refused = program::NO_KEYRING;
     let keys = [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl].map(|n| n as u32);
-    // The numbers of 32-bit programs, from <asm/unistd_32.h>.
-    let keys_32 = [286, 287, 288];
+    // `io_uring_setup` has the same number everywhere.
+    let keys = [&keys[..], &[425]].concat();
+    // The numbers of 32-bit programs, from <asm/unistd_32.h>. `socketcall` hides the family.
+    let keys_32 = [102, 286, 287, 288, 425];
     // `open_tree`, `fsopen`, `fspick` and `open_tree_attr`, the same in <asm/unistd_64.h>,
     // <asm/unistd_x32.h> and <asm/unistd_32.h>.
     let mounts = [428, 430, 433, 467];
     assert_eq!(program::NEW_MOUNTS, mounts);
-    let neighbours = [427, 429, 431, 432, 434, 442, 466, 468];
+    let sockets = [libc::SYS_socket, libc::SYS_socketpair].map(|n| n as u32);
+    let sockets_32 = [359, 360];
+    let neighbours = [424, 426, 427, 429, 431, 432, 434, 442, 466, 468];
+    let vsock = libc::AF_VSOCK as u32;
     for call in neighbours {
-        assert_eq!(verdict(program::X86_64, call), libc::SECCOMP_RET_ALLOW);
-        assert_eq!(verdict(program::I386, call), libc::SECCOMP_RET_ALLOW);
+        for processor in [program::X86_64, program::I386] {
+            assert_eq!(verdict(processor, call, vsock), libc::SECCOMP_RET_ALLOW);
+        }
     }
     // More calls than any kernel has, and the end of the numbers.
     for call in (0..5000).chain(u32::MAX - 5000..=u32::MAX) {
         let plain = call & !program::X32;
-        let answer = |keys: bool, mount: bool| match (keys, mount) {
-            (true, _) => refused,
-            (_, true) => program::NOT_PERMITTED,
-            _ => libc::SECCOMP_RET_ALLOW,
+        for (family, no_family) in [
+            (vsock, program::NO_FAMILY),
+            (libc::AF_INET as u32, libc::SECCOMP_RET_ALLOW),
+        ] {
+            let answer = |keys: bool, mount: bool, socket: bool| match (keys, mount, socket) {
+                (true, ..) => refused,
+                (_, true, _) => program::NOT_PERMITTED,
+                (.., true) => no_family,
+                _ => libc::SECCOMP_RET_ALLOW,
+            };
+            let x86_64 = answer(
+                keys.contains(&plain),
+                mounts.contains(&plain),
+                sockets.contains(&plain),
+            );
+            assert_eq!(verdict(program::X86_64, call, family), x86_64);
+            let x32 = call | program::X32;
+            assert_eq!(verdict(program::X86_64, x32, family), x86_64);
+            assert_eq!(
+                verdict(program::I386, call, family),
+                answer(
+                    keys_32.contains(&call),
+                    mounts.contains(&call),
+                    sockets_32.contains(&call)
+                )
+            );
+            // ARM with 64 bits, and nothing at all.
+            for other in [0xC000_00B7, 0] {
+                assert_eq!(verdict(other, call, family), refused);
+            }
+        }
+    }
+    // Every family of Linux and many that it does not have yet: Unix, IPv4 and IPv6 pass.
+    for family in (0..5000).chain(u32::MAX - 5000..=u32::MAX) {
+        let wanted = match family {
+            1 | 2 | 10 => libc::SECCOMP_RET_ALLOW,
+            _ => program::NO_FAMILY,
         };
-        let x86_64 = answer(keys.contains(&plain), mounts.contains(&plain));
-        assert_eq!(verdict(program::X86_64, call), x86_64);
-        let x32 = call | program::X32;
-        assert_eq!(verdict(program::X86_64, x32), x86_64);
-        assert_eq!(
-            verdict(program::I386, call),
-            answer(keys_32.contains(&call), mounts.contains(&call))
-        );
-        // ARM with 64 bits, and nothing at all.
-        for other in [0xC000_00B7, 0] {
-            assert_eq!(verdict(other, call), refused);
+        for call in sockets {
+            assert_eq!(verdict(program::X86_64, call, family), wanted, "{family}");
+        }
+        for call in sockets_32 {
+            assert_eq!(verdict(program::I386, call, family), wanted, "{family}");
         }
     }
 }
@@ -1372,22 +1493,31 @@ update -38
 add -38
 ";
 
+/// The four kinds of system calls, each with the option that builds `keys.c` for it. The second of
+/// the two for 32 bits runs only where the first one does, because it would crash elsewhere.
+const WAYS: [(&str, &str); 4] = [
+    ("plain", "-m64"),
+    ("x32", "-DX32"),
+    ("32-bit", "-m32"),
+    ("int80", "-DINT80"),
+];
+
+fn build(dir: &Path, (name, option): (&str, &str)) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/doorway/keys.c");
+    let program = dir.join(name);
+    let options = "-O1 -nostdlib -static -ffreestanding -fno-stack-protector -o";
+    let mut cc = Command::new("cc");
+    cc.arg(option).args(options.split(' '));
+    servers::checked(cc.args([&program, &source]));
+    program
+}
+
 /// The program `keys.c` in all ways that this kernel can run. Each is tried here without the list
 /// of the helper, as the control, and then with it.
 fn key_programs(dir: &Path, planted: &Planted) -> Vec<&'static str> {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/doorway/keys.c");
     let mut programs = Vec::new();
-    for (name, option) in [
-        ("plain", "-m64"),
-        ("x32", "-DX32"),
-        ("32-bit", "-m32"),
-        ("int80", "-DINT80"),
-    ] {
-        let program = dir.join(name);
-        let options = "-O1 -nostdlib -static -ffreestanding -fno-stack-protector -o";
-        let mut cc = Command::new("cc");
-        cc.arg(option).args(options.split(' '));
-        servers::checked(cc.args([&program, &source]));
+    for way in WAYS {
+        let (name, program) = (way.0, build(dir, way));
         let mut command = Command::new(&program);
         command.args(planted.words());
         let out = match command.output() {
@@ -1525,27 +1655,213 @@ fn the_names_of_the_keys_are_out_of_reach() {
     assert_eq!(wall.done(), "Permission denied\n".repeat(2));
 }
 
-/// A program can use a key by its number through such a socket. Only nono refuses it.
+/// Whether this computer lets a program make a ring of `io_uring`. Where the owner has switched them
+/// off, the control cannot show one, and the test says so.
+fn rings_are_allowed() -> bool {
+    // The setting is there since Linux 6.6. Without it, rings are always allowed.
+    let setting = fs::read_to_string("/proc/sys/kernel/io_uring_disabled");
+    let allowed = setting.as_ref().map_or(true, |s| s.trim() == "0");
+    if !allowed {
+        skipped("the control of the ring cannot run here: kernel.io_uring_disabled is not 0");
+    }
+    allowed
+}
+
+/// The list of the helper alone, on the real kernel, with every kind of system call.
 #[test]
-fn no_yard_gets_a_crypto_socket_of_the_kernel() {
+fn the_list_alone_refuses_every_unneeded_socket() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut ways = 0;
+    let ring = if rings_are_allowed() { 0 } else { -1 };
+    for way in WAYS {
+        let (name, program) = (way.0, build(dir.path(), way));
+        for (family, kind, needed) in [
+            (libc::AF_UNIX, libc::SOCK_STREAM, true),
+            (libc::AF_INET, libc::SOCK_STREAM, true),
+            (libc::AF_INET6, libc::SOCK_STREAM, true),
+            (libc::AF_INET, libc::SOCK_DGRAM, true),
+            (libc::AF_VSOCK, libc::SOCK_STREAM, false),
+            (libc::AF_ALG, libc::SOCK_SEQPACKET, false),
+            (libc::AF_NETLINK, libc::SOCK_RAW, false),
+        ] {
+            let mut command = Command::new(&program);
+            command.args([family, kind].map(|n| n.to_string()));
+            let control = match command.output() {
+                Ok(out) => String::from_utf8(out.stdout).unwrap(),
+                // See `key_programs`.
+                Err(e) if name == "32-bit" && e.raw_os_error() == Some(libc::ENOEXEC) => {
+                    assert!(!servers::on_github());
+                    return;
+                }
+                Err(e) => panic!("{name}: {e}"),
+            };
+            set_list(&mut command, program::REFUSED_CALLS.to_vec());
+            let said = String::from_utf8(command.output().unwrap().stdout).unwrap();
+            let last = match name {
+                "plain" | "x32" => "upper half",
+                _ => "socketcall",
+            };
+            // Most kernels do not know the numbers of x32. All others make each of these sockets,
+            // and a pair only of the first kind.
+            let unknown = format!("socket -38\npair -38\n{last} -38\nring -38\n");
+            if name != "x32" || control != unknown {
+                let pair = if family == libc::AF_UNIX { 0 } else { -95 };
+                let made = format!("socket 0\npair {pair}\n{last} 0\nring {ring}\n");
+                assert_eq!(control, made, "the control: {name}, family {family}");
+            }
+            let hidden = |text: &str| text.replace("socketcall 0", "socketcall -38");
+            let wanted = if needed {
+                hidden(&control).replace(&format!("ring {ring}"), "ring -38")
+            } else if last == "socketcall" {
+                "socket -97\npair -97\nsocketcall -38\nring -38\n".to_owned()
+            } else {
+                format!("socket -97\npair -97\n{last} -97\nring -38\n")
+            };
+            assert_eq!(said, wanted, "{name}, family {family}");
+        }
+        ways += 1;
+    }
+    assert_eq!(ways, WAYS.len());
+}
+
+/// Makes one socket of each kind, and connects none. Then it makes a ring of `io_uring`, which could
+/// make sockets too.
+const SOCKETS: &str = "
+import ctypes, errno, socket
+for name, kind in (('UNIX', 'STREAM'), ('INET', 'STREAM'), ('INET6', 'STREAM'),
+                   ('VSOCK', 'STREAM'), ('ALG', 'SEQPACKET'), ('NETLINK', 'RAW')):
+    try:
+        socket.socket(getattr(socket, 'AF_' + name), getattr(socket, 'SOCK_' + kind)).close()
+        print(name, 'made')
+    except OSError as e: print(name, errno.errorcode[e.errno])
+libc = ctypes.CDLL(None, use_errno=True)
+ring = libc.syscall(425, 1, ctypes.create_string_buffer(120))
+print('ring', 'made' if ring >= 0 else errno.errorcode[ctypes.get_errno()])
+";
+const ORDINARY: &str = "UNIX made\nINET made\nINET6 made\n";
+
+/// Runs the script on this computer, where every kind of socket must work, and a ring.
+fn sockets_outside() {
+    let out = Command::new("python3").args(["-I", "-c", SOCKETS]).output();
+    let said = String::from_utf8(out.unwrap().stdout).unwrap();
+    let ring = if rings_are_allowed() { "made" } else { "EPERM" };
+    let all = format!("{ORDINARY}VSOCK made\nALG made\nNETLINK made\nring {ring}\n");
+    assert_eq!(said, all, "the control");
+}
+
+/// nono asks on its terminal whether a command may open one more file. So the helper starts in a
+/// session of its own, which has no terminal, also when `sandyard check` runs in the owner's window.
+/// Here a script takes the place of the helper, so no yard starts.
+#[test]
+fn the_helper_starts_without_the_terminal_of_the_program_that_starts_it() {
+    let yard = Yard::new();
+    let script = yard.base.join("session");
+    let words = "#!/bin/sh\nread -r all </proc/$$/stat\nset -- ${all##*) }\necho $$ $4 $5\n";
+    helpers::write(&script, words, 0o700);
+    let plan = build_mount_plan(yard.inputs(&[]).unwrap()).unwrap();
+    let (_ours, theirs) = create_handoff_socketpair().unwrap();
+    let (mut output, writer) = io::pipe().unwrap();
+    let mut process = spawn_wall_program(&script, plan, theirs, writer.into()).unwrap();
+    let mut said = String::new();
+    output.read_to_string(&mut said).unwrap();
+    process.wait().unwrap();
+    assert_eq!(said, format!("{0} {0} 0\n", process.pid()));
+}
+
+/// Both kinds of yards with the real helper and bubblewrap, but with this script in the place of
+/// nono. So only the list of the helper is there to refuse something.
+#[test]
+fn without_nono_the_helper_alone_refuses_every_unneeded_socket() {
     if !can_start() {
         return;
     }
-    let script = "import socket
-try: socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET); print('open')
-except OSError as e: print(e.strerror)";
-    let control = Command::new("python3").args(["-I", "-c", script]).output();
-    assert_eq!(control.unwrap().stdout, b"open\n", "the control");
+    sockets_outside();
     let yard = Yard::new();
-    let (mut wall, _filter) = start(&yard, &[], &python(script));
-    assert_eq!(wall.done(), "Operation not permitted\n");
+    let script = format!("#!/usr/bin/python3 -I{SOCKETS}");
+    helpers::write(&yard.base.join("script"), &script, 0o700);
+    let refused = "VSOCK EAFNOSUPPORT\nALG EAFNOSUPPORT\nNETLINK EAFNOSUPPORT\nring ENOSYS\n";
+    let wanted = format!("{ORDINARY}{refused}");
+
+    let mut inputs = yard.inputs(&[]).unwrap();
+    inputs
+        .run_files
+        .push(run_file(&yard.base, "script", PROGRAM[1]));
+    inputs.inner_command = nono_command(PROGRAM[1], false, &[]);
+    let mut wall = Wall::start(build_mount_plan(inputs).unwrap());
+    let mut filter = wall.filter(&[]);
+    if let Err(refusal) = filter.handle.wait_ready() {
+        panic!("{refusal:?}: {}", wall.refused());
+    }
+    assert_eq!(wall.done(), wanted);
+
+    // The plan of `offline.rs`, which `offline_plan` checks word by word. As there, each mount has a
+    // handle of its own: Bubblewrap 0.11 closes a handle as soon as it is mounted.
+    let (script, profile) = (yard.base.join("script"), yard.base.join("profile"));
+    helpers::write(&profile, "{}", 0o600);
+    let files = [&yard.root, &profile, &script, &yard.copy].map(|p| File::open(p).unwrap());
+    let handles = files.each_ref().map(AsRawFd::as_raw_fd);
+    let [root, profile, script, copy] = handles;
+    let mut words = format!(
+        "offline --ro-bind-fd {root} / --die-with-parent --unshare-pid --unshare-ipc --unshare-uts \
+         --hostname yard --chdir /work/shop --clearenv --setenv HOME /run/nono-home \
+         --setenv XDG_STATE_HOME /run/nono-state --setenv TMPDIR /tmp --proc /proc \
+         --ro-bind /dev/null /proc/keys --ro-bind /dev/null /proc/key-users --dev /dev \
+         --size 65536 --tmpfs /dev/shm --remount-ro /dev --ro-bind /usr /usr"
+    );
+    for dir in ["etc", "home", "root", "run", "tmp", "var", "work"] {
+        words.push_str(&format!(" --size 65536 --tmpfs /{dir}"));
+    }
+    for name in "passwd group nsswitch.conf ld.so.cache alternatives".split(' ') {
+        words.push_str(&format!(" --ro-bind-try /etc/{name} /etc/{name}"));
+    }
+    words.push_str(&format!(
+        " --remount-ro /etc --dir /run/sandyard --size 65536 --tmpfs /run/nono-home \
+         --size 65536 --tmpfs /run/nono-state --ro-bind-fd {profile} /run/profile.json \
+         --ro-bind-fd {script} {} --remount-ro /run --dir /work/shop --remount-ro /work \
+         --ro-bind-fd {copy} /work/shop --",
+        PROGRAM[1]
+    ));
+    let mut command = Command::new(helper());
+    command.args(words.split_whitespace());
+    command.args(nono_command(PROGRAM[1], true, &["/usr/bin/true"]));
+    // SAFETY: the closure only clears a flag of files that stay open until `output` returns.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in handles {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), wanted, "{error}");
+    assert!(out.status.success(), "{error}");
+}
+
+/// A program can use a key by its number through a socket of the kernel's crypto, and reach the
+/// host of a virtual machine through another. nono refuses them too, and its answer comes first.
+#[test]
+fn a_yard_gets_ordinary_sockets_and_no_others() {
+    if !can_start() {
+        return;
+    }
+    sockets_outside();
+    let yard = Yard::new();
+    let (mut wall, _filter) = start(&yard, &[], &python(SOCKETS));
+    let refused = "VSOCK EPERM\nALG EPERM\nNETLINK EPERM\nring EPERM\n";
+    assert_eq!(wall.done(), format!("{ORDINARY}{refused}"));
 }
 
 #[test]
 fn a_kernel_that_refuses_the_list_stops_the_start() {
     // Only a process with `no_new_privs` can forbid something to the helper, and that switches
     // off Ubuntu's rule. So this runs where no rule is needed.
-    if Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").exists() {
+    if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|s| s.trim() == "1")
+    {
         return;
     }
     let line = |code: u32, k: u32, jt, jf| libc::sock_filter {
@@ -1580,7 +1896,7 @@ fn a_kernel_that_refuses_the_list_stops_the_start() {
     (&ours).write_all(b"Y").unwrap();
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    let wanted = "sandyard-wall: refused: cannot forbid the keyrings and new mounts: Operation not permitted";
+    let wanted = "sandyard-wall: refused: cannot forbid the keyrings, new mounts and other sockets: Operation not permitted";
     assert!(err.starts_with(wanted), "{err}");
     assert_eq!(out.status.code(), REFUSED);
 }
@@ -1592,6 +1908,7 @@ fn ordinary_work_goes_on() {
     }
     let script = helpers::git::with_no_auto_maintenance_sh(
         "export HOME=/home/yard NODE_NO_WARNINGS=1
+command -v node >/dev/null || { echo 'This test needs Node.js, and this computer has none.' >&2; exit 1; }
 echo two > file; git add file; git commit -qm second; git log --format=%s
 python3 -I -c 'import ssl, sqlite3, subprocess; subprocess.run([\"echo\", \"python\"])'
 node -e 'console.log(require(\"child_process\").execSync(\"echo node\").toString().trim())'
@@ -1659,10 +1976,12 @@ impl Drop for Capture {
 fn outside() -> Option<MutexGuard<'static, ()>> {
     static TURN: Mutex<()> = Mutex::new(());
     let there = std::env::var_os("SANDYARD_TEST_OUTSIDE").is_some();
-    if can_start() && !there {
+    // Once: each call prints its own line.
+    let can = can_start();
+    if can && !there {
         skipped("only ci.yml makes the network outside");
     }
-    (can_start() && there).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
+    (can && there).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 #[test]
@@ -1708,7 +2027,7 @@ attempt(lambda: send(socket.AF_INET6, ('{v6}', 53)))"
         let before = capture.packets();
         let address = SocketAddr::new(address.parse().unwrap(), 443);
         TcpStream::connect_timeout(&address, WAIT).unwrap();
-        assert!(capture.packets() > before);
+        until("the capture has seen it", || capture.packets() > before);
     }
 }
 

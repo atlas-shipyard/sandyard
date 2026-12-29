@@ -2,6 +2,25 @@
 
 This page says what Sandyard gives to each coding agent in a yard: which servers it may reach, where its sign-in file is, which files and folders it cannot change, and which settings Sandyard sets.
 
+## What every yard locks
+
+In every yard, also one of a plain command, these places cannot be changed by the agent, whether your project has them or not:
+
+- In the copy of your project, the files `.git/config`, `.git/config.worktree`, `.git/commondir` and `.mcp.json`, and the folders `.git/hooks`, `.git/info`, `.agents`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.grok`, `.opencode` and `.windsurf`.
+- In the home of the yard, the files `.gitconfig`, `.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`, `.inputrc`, `.profile`, `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, `.zlogout`, `.zshenv.zwc`, `.zprofile.zwc`, `.zshrc.zwc`, `.zlogin.zwc` and `.zlogout.zwc`, and the folders `.config/git` and `.config/fish`.
+
+Each agent below has its own locks on top of these.
+
+Whichever agent you start, the yard also locks `.sandyard.toml` in the copy of your project, if the commit of yours that the agent's copy starts from has this file, or if Sandyard cannot check that commit. If the file is missing, Sandyard does not make one. The agent can change a file of this name that only it has made.
+
+## Several yards and their sign-ins
+
+Each yard has a sign-in of its own, which no other yard can read. A yard that you keep stays signed in: stop it, start it again the next day with `--yard NAME`, and the sign-in is still there, until you delete the yard or the maker of the agent ends the sign-in.
+
+With an API key that is stored [outside the yards](keys.md), Claude Code, Codex, Grok Build and OMP need no sign-in. You grant the key to a project once, and it serves every yard of this project.
+
+Each yard needs a sign-in only the first time you use it. On a computer with 16 GB of memory, ten agents should fit if most are waiting or writing. With eight agents waiting, two runs of `vite build` on an ordinary TypeScript project can already take the yards above [90% of their shared limit](settings.md#how-yards-share-the-memory), where Sandyard can end a yard. On a computer with eight processors, even two large Rust builds can do the same. Stagger those builds or run fewer jobs in parallel.
+
 ## Claude Code
 
 ### Servers
@@ -44,6 +63,8 @@ These folders, all below `.claude/`, cannot be changed by the agent:
 | --- | --- |
 | `"skipDangerousModePermissionPrompt": true` | Accepts Claude Code's warning about working without questions. Sandyard shows you that warning at the start instead. |
 | `"sandbox": {"enabled": false}` | A project can switch on Claude Code's own sandbox. The yard is the wall here. |
+| `--permission-mode bypassPermissions` | No questions. The yard is the only wall. |
+| `--strict-mcp-config` | An option of Claude Code: it ignores the MCP servers of the project (`.mcp.json`) and of its settings (`.claude.json`). `.claude.json` must stay writable, so the agent could add a server there, a program that would start with the next session. To give it servers from a file of your own, keep the file in a folder that you show with `--read-only`, because the agent could change one in its copy: `sandyard run --read-only FOLDER claude -- --mcp-config /var/ro/NAME/FILE`, with `/var/ro/NAME` as the start message shows it for `FOLDER`. |
 | `"DISABLE_UPDATES": "1"` | No updates: the program is read-only in the yard. |
 | `"CLAUDE_CONFIG_DIR": "/home/yard/.claude"` | The place of all settings, so that no other variable can move them around the locks. In the environment of the yard, Claude Code would look for `.claude.json` there too. |
 | `"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"` | No statistics and reports of errors. Their servers are blocked anyway, and each attempt would appear in the log and in the hints for the owner. |
@@ -54,10 +75,11 @@ These folders, all below `.claude/`, cannot be changed by the agent:
 
 ### Known limits
 
-- The files where Claude Code keeps its account and its ordinary state — `.claude.json`, `.claude/.config.json`, and `.claude/.claude.json` — are never locked. Only certain keys in them are taken out before each start.
+- The files where Claude Code keeps its account and its ordinary state — `.claude.json`, `.claude/.config.json`, and `.claude/.claude.json` — are never locked. Only certain keys in them are taken out before each start. Members with the names `__proto__`, `constructor` and `prototype` go too, at every depth, so an MCP server with such a name is lost from the copy of the yard. A file with more than 128 levels refuses the start, as one that is no JSON does.
 - The key `hasClaudeMdExternalIncludesApproved` stays in them. With it, the `CLAUDE.md` of the project loads files from the home of the yard without a question, and `sandyard diff` does not show those. The agent could write the same text into `CLAUDE.md` itself.
 - `.config/anthropic` in the home is not locked either. While the yard has no sign-in, a profile that an earlier run has left there decides where `claude -p` sends its requests and with which key, among the servers the yard allows. A lock could break the `/login` sign-in with a Console account that makes such a profile, and nobody has tried that lock yet.
 - Auto memory stays on, because it belongs to the yard.
+- The preset was checked with Claude Code 2.1.346. Another version can read settings from other places.
 
 ## Codex
 
@@ -73,6 +95,17 @@ These folders, all below `.claude/`, cannot be changed by the agent:
 Enable **Sign in with Device Code** in your ChatGPT security settings, then start `sandyard run codex` in a terminal and choose Device Code on the welcome screen (or run `sandyard run codex -- login --device-auth`). Only Device Code works inside a yard. The sign-in file is `.codex/auth.json` in the home of the yard. It stays in the yard, and nothing is taken from your own home.
 
 If you store an API key bound to `api.openai.com` (see [keys](keys.md)), `sandyard run codex` automatically activates that key route without a separate `sandyard allow api.openai.com`. Sandyard configures a custom `sandyard` model provider pointing at the key route with a per-run placeholder instead of `.codex/auth.json`, keeps direct connections to `api.openai.com` closed even if allowed in rules, keeps `chatgpt.com` and `auth.openai.com` on the list, allows non-interactive runs without `.codex/auth.json`, and names the active key in the start message.
+
+### Codex from its own installer
+
+Codex's own installer puts the program into `~/.codex/packages/standalone/releases/`, below the same folder as your sign-in. `sandyard run codex` starts this Codex without any setting. The yard shows the one release that the installer's link leads to, read-only and at the same path, and nothing else of your `~/.codex`: no sign-in, settings, sessions, skills, plugins or other releases. In the yard, `~/.codex` is a folder of the yard's own.
+
+- `sandyard run --dry-run codex` names the release, and the first line of a start names the program. `sandyard check` looks at this computer and at no agent.
+- If you update Codex while a yard runs, the yard keeps the release that it started with. The next start takes the new one.
+- Sandyard refuses the start if the link leads to anything but a release there, if others can write to the release, or if a mount lies in it. The message says what to do.
+- It also refuses a release with a file in which Codex keeps a sign-in, settings or its state, at any depth: `auth.json`, `.credentials.json`, `.env`, `config.toml`, `environments.toml`, `hooks.json`, `history.jsonl`, and databases (`*.sqlite`, `*.db`). Capital letters and more behind the name, as in `auth.json.bak`, make no difference. The same is true for your sign-in under another name (a hard link). Everything else in the release can be read in the yard, so put nothing of your own there. The installer leaves a complete release as it is, so delete such a file yourself, or delete the folder of the release and then run the installer.
+- Only `.codex` in the folder that `HOME` names counts. With another `CODEX_HOME`, a home outside of `/home`, `/root`, `/var` and `/work`, or the home `/home/yard`, install Codex so that `codex` is in `/usr/local/bin`. A folder of `~/.codex` in `tool_dirs` or `--read-only` is still refused.
+- A Codex in `/usr/bin` or `/usr/local/bin`, or in a folder of `tool_dirs`, comes first.
 
 ### Locked
 
@@ -118,6 +151,7 @@ These folders cannot be changed by the agent:
 
 - `.codex/models_cache.json` can be changed during a run. Sandyard puts it back before each start.
 - `.codex/skills` stays writable so Codex can unpack its skills. An earlier run can leave a skill there for the next start in the same yard.
+- The preset was checked with Codex 0.177.3. Another version can read settings from other places.
 
 ## Grok Build
 
@@ -133,9 +167,9 @@ With a key bound to `api.x.ai` (see [keys](keys.md)), Grok works through the key
 
 ### Sign-in
 
-Start `sandyard run grok` in a terminal. When the yard has no sign-in yet and no key route, Sandyard prints that Grok Build shows a sign-in link that you can open on any computer, and that the agent can read the sign-in and the yard keeps it for next time. Grok Build was tried with a real account in Sandyard 0.2: a sign-in with the link in a terminal, one small task, and a second start without a terminal that needed no new sign-in (see [Limits](limits.md#9-accounts-and-services-tested)). The sign-in file is `.grok/auth.json` in the home of the yard. It stays in the yard, and nothing is taken from your own home.
+Start `sandyard run grok` in a terminal. When the yard has no sign-in yet and no key route, Sandyard prints that Grok Build shows a sign-in link that you can open on any computer, and that the agent can read the sign-in and the yard keeps it for next time. Grok Build has not been tried with a real account yet (only stand-ins were used). The sign-in file is `.grok/auth.json` in the home of the yard. It stays in the yard, and nothing is taken from your own home.
 
-Grok takes this sign-in before a key. So when a yard has both a sign-in and a key bound to `api.x.ai`, `sandyard run grok` refuses with `sign-in-and-key` before Grok starts, and says how to keep one of them: delete the sign-in file of the yard, or remove the key with `sandyard key rm`.
+Grok takes this sign-in before a key. So when a yard has both a sign-in and a key bound to `api.x.ai`, `sandyard run grok` refuses with `sign-in-and-key` before Grok starts, and says how to keep one of them: delete the sign-in file of the yard, or remove the key with `sandyard key rm NAME`.
 
 ### Locked
 
@@ -222,7 +256,7 @@ Grok also cleans up other folders of its home by itself, and it follows links th
 
 So Grok's clean-ups stay in its own folders: in the yard, the home and the copy of your project are separate mounts, so no file below `.grok` can be a second name of a file of the project.
 
-In the copy of your project, every yard locks `.grok`, `.claude`, `.cursor`, `.agents` and `.mcp.json`, so the agent cannot change the project's Grok settings, hooks, MCP servers and plugins either.
+In the copy of your project, [every yard locks](#what-every-yard-locks) `.grok`, `.claude`, `.cursor`, `.agents`, `.mcp.json` and more, so the agent cannot change the project's Grok settings, hooks, MCP servers and plugins either.
 
 ### Settings that Sandyard sets
 

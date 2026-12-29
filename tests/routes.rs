@@ -18,7 +18,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ use sandyard::filter::{FilterHandle, FilterRoutes, spawn_filter_routed};
 use sandyard::hints::blocked_hint;
 use sandyard::log::read_run_log;
 use sandyard::nono::NONO_BINARY_SHA256;
-use sandyard::push::github::ProjectPushConfig;
+use sandyard::push::github::{ProjectPushConfig, store_app_for_test};
 use sandyard::push::pr::PullRequestRoute;
 use sandyard::routes::{
     GIT_ROUTE, PULLS_ROUTE, Route, RouteHandle, RouteKind, RouteSpec, is_route_name, route_link,
@@ -69,26 +69,43 @@ fn echo() -> Route {
     }
 }
 
-fn push_routes() -> [Route; 2] {
+/// A store without anything in it, in the form of this version.
+fn empty_store() -> (tempfile::TempDir, SandyardPaths) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+    // By hand, because in a private network the folders above seem to belong to nobody.
+    let upgrade = paths.yards_dir.with_file_name("upgrade");
+    let mut folder = fs::DirBuilder::new();
+    folder.recursive(true).mode(0o700).create(&upgrade).unwrap();
+    fs::write(upgrade.join("state"), "0.3\n").unwrap();
+    fs::set_permissions(upgrade.join("state"), fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, paths)
+}
+
+fn push_routes(paths: &SandyardPaths) -> [Route; 2] {
     let repository = "owner/repo".to_owned();
     [
         Route {
             name: GIT_ROUTE.to_owned(),
             kind: RouteKind::Git {
+                generation: None,
                 repository: repository.clone(),
                 yard: sandyard::types::YardId::new("yard-1").unwrap(),
                 project_id: "0".repeat(64),
-                paths: sandyard::types::SandyardPaths::with_base(Path::new("/nonexistent")),
+                grant_id: "0".repeat(64),
+                paths: paths.clone(),
                 app_id: None,
             },
         },
         Route {
             name: PULLS_ROUTE.to_owned(),
             kind: RouteKind::Pulls(PullRequestRoute {
+                generation: None,
                 repository,
                 project_id: "0".repeat(64),
+                grant_id: "0".repeat(64),
                 yard_id: YardId::new("yard-1").unwrap(),
-                paths: SandyardPaths::with_base(Path::new("/nonexistent")),
+                paths: paths.clone(),
                 app_id: None,
             }),
         },
@@ -185,6 +202,13 @@ fn the_hint_for_a_route_never_suggests_allow() {
     let hint = blocked_hint(&gone, &list).unwrap();
     assert_eq!(hint.allow_command, "");
     assert_eq!(hint.reason, "This route of the run does not answer now.");
+    let busy = blocked(ECHO, 80, "route-busy", EventSource::Filter);
+    let hint = blocked_hint(&busy, &list).unwrap();
+    assert_eq!(hint.allow_command, "");
+    assert!(
+        hint.reason
+            .starts_with("This route of the run serves as many")
+    );
     let bound = blocked("api.example", 443, "key-route-only", EventSource::Filter);
     let hint = blocked_hint(&bound, &list).unwrap();
     assert_eq!(hint.allow_command, "");
@@ -409,17 +433,6 @@ impl Routed {
         assert_eq!((allowed, said.as_str()), (false, rule), "{target}");
         assert_eq!(format!("{host}:{port}"), target);
     }
-
-    /// Everything that comes until the events are quiet for a moment.
-    fn quiet(&self) -> Vec<LogEvent> {
-        self.events
-            .recv_timeout(Duration::from_millis(500))
-            .into_iter()
-            .chain(std::iter::from_fn(|| {
-                self.events.recv_timeout(Duration::from_millis(500)).ok()
-            }))
-            .collect()
-    }
 }
 
 fn get(path: &str, host: &str) -> String {
@@ -473,6 +486,7 @@ impl Forbidden {
 /// port 80 to every real name stay refused as in 0.1, also when the list has port 80.
 #[test]
 fn a_route_of_the_run_is_handed_over_and_every_other_plain_request_is_refused() {
+    let (_dir, paths) = empty_store();
     private_network(|net| {
         net.name("shop.example", &[PUBLIC]);
         net.name("unlisted.example", &[PUBLIC]);
@@ -480,7 +494,7 @@ fn a_route_of_the_run_is_handed_over_and_every_other_plain_request_is_refused() 
         let plain = net.server(PUBLIC, 80, "");
         let mut tls = net.server(PUBLIC, 443, "");
         let mut routes = vec![echo()];
-        routes.extend(push_routes());
+        routes.extend(push_routes(&paths));
         let servers = [("shop.example", 443), ("shop.example", 80)];
         let routed = Routed::start(
             net,
@@ -551,16 +565,24 @@ fn a_route_of_the_run_is_handed_over_and_every_other_plain_request_is_refused() 
             );
             routed.decision(&mut others);
         }
-        others.extend(routed.quiet());
-        let push = others.iter().any(|e| {
-            matches!(e, LogEvent::Push { decision: ConnectionDecision::Blocked, reason, .. }
-                if reason.as_deref() == Some("not-git"))
-        });
-        let pull = others.iter().any(|e| {
-            matches!(e, LogEvent::PullRequest { decision: ConnectionDecision::Blocked, reason, .. }
-                if reason.as_deref() == Some("method-not-allowed"))
-        });
-        assert!(push && pull, "{others:?}");
+        // The route process and the filter write on their own, so these can be the last ones.
+        let end = Instant::now() + WAIT;
+        loop {
+            let push = others.iter().any(|e| {
+                matches!(e, LogEvent::Push { decision: ConnectionDecision::Blocked, reason, .. }
+                    if reason.as_deref() == Some("not-git"))
+            });
+            let pull = others.iter().any(|e| {
+                matches!(e, LogEvent::PullRequest { decision: ConnectionDecision::Blocked, reason, .. }
+                    if reason.as_deref() == Some("method-not-allowed"))
+            });
+            if push && pull {
+                break;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            let next = routed.events.recv_timeout(left);
+            others.push(next.unwrap_or_else(|_| panic!("{others:?}")));
+        }
 
         // A name below `sandyard.internal` that is no route of this run, and a route on another
         // port: refused before 200, and no lookup, although the name server would answer.
@@ -678,12 +700,13 @@ fn a_route_fails_closed_and_a_bound_server_is_never_reached_directly() {
 /// keeps its own events in its queue meanwhile.
 #[test]
 fn no_event_of_the_route_process_is_lost_when_the_pipe_is_full() {
+    let (_dir, paths) = empty_store();
     // Enough for many times the 64 KiB of the pipe, and few enough for the filter's queue.
     const ASKED: usize = 250;
     private_network(|net| {
         let plan = Plan {
             servers: &[],
-            routes: push_routes().to_vec(),
+            routes: push_routes(&paths).to_vec(),
             bound: Vec::new(),
             process: true,
         };
@@ -895,8 +918,10 @@ fn in_nono(net: &Network, door: SocketAddr, names: &[&str], command: &[&str]) ->
         "workdir": {"access": "readwrite"},
         "filesystem": {"read": ["/usr"]},
         "network": {"allow_domain": names},
+        // No mounts, as in a real yard. With them, nono ends the command when the host removes a folder
+        // that it covers, and systemd removes /run/user/UID 10 seconds after the last logout.
         "linux": {"isolate": {
-            "network": true, "ipc": true, "uts": true, "mounts": true, "loopback": true
+            "network": true, "ipc": true, "uts": true, "mounts": false, "loopback": true
         }}
     });
     let file = base.join("profile.json");
@@ -1238,12 +1263,16 @@ fn a_yard_with_pushing_starts_only_after_the_rule_check() {
     }
     let Some(owner) = Owner::new() else { return };
     let project = sandyard::yards::identify_project(&owner.base.join("project")).unwrap();
-    let share = owner.base.join("share/sandyard");
+    let paths = owner.paths();
+    let share = paths.yards_dir.parent().unwrap();
     let dir = share.join("push/projects");
-    for folder in [share.join("push"), dir.clone()] {
-        fs::create_dir_all(&folder).unwrap();
-        fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    }
+    let mut private = fs::DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    private.create(share).unwrap();
+    sandyard::upgrade::require(&paths).unwrap();
+    private.create(&dir).unwrap();
+    // First the App knows no project.
+    store_app_for_test(&paths, 9, Some(b"no key"), None, &[]).unwrap();
     let config = ProjectPushConfig {
         project_id: project.project_id.clone(),
         repository: "owner/repo".to_owned(),
@@ -1266,17 +1295,53 @@ fn a_yard_with_pushing_starts_only_after_the_rule_check() {
         .unwrap();
     drop(written);
 
-    // There is no App key, so the rule check refuses before it sends anything.
+    // The plan names pushing without asking GitHub, and leaves the rule check to the start.
+    let plan = || {
+        let request = sandyard::types::RunRequest {
+            options: Default::default(),
+            project_dir: owner.base.join("project"),
+            preset: None,
+            command: vec!["true".to_owned()],
+            yard: None,
+            unattended_flag: false,
+            overrides: Default::default(),
+            resolve: false,
+            resolve_command: String::new(),
+            live: false,
+            read_only: Vec::new(),
+            env: Vec::new(),
+            detach_keys: None,
+        };
+        sandyard::run::plan_launch(&paths, request).unwrap()
+    };
+    let planned = plan();
+    let without = planned.push_without_grant.map(|g| (g.app_id, g.has_record));
+    assert_eq!(
+        (planned.push, without),
+        (false, Some((9, true))),
+        "{planned:?}"
+    );
+    let grant = [(&*project.project_id, &*project.grant_id)];
+    store_app_for_test(&paths, 9, Some(b"no key"), None, &grant).unwrap();
+    let planned = plan();
+    assert!(
+        planned.push && planned.push_without_grant.is_none(),
+        "{planned:?}"
+    );
+
+    // The stored key cannot sign, so the rule check refuses before it sends anything.
     let started = owner.home("yard-1").join("started");
     let (code, _, err) = end(&mut owner.script("touch /home/yard/started"));
     assert_ne!(code, Some(0), "{err}");
     assert!(err.contains("sandyard: refused:"), "{err}");
+    assert!(err.contains("not contain a PEM private key"), "{err}");
     assert!(!started.exists(), "the command ran");
     let run = owner.runs().pop().unwrap();
     assert_eq!(owner.end_in_log(&run).0, EndReason::StartRefused);
 
     // The control: without pushing the same yard starts.
     fs::remove_file(&file).unwrap();
+    assert!(!plan().push);
     let (code, _, err) = end(&mut owner.script("touch /home/yard/started"));
     assert_eq!(code, Some(0), "{err}");
     assert!(started.exists());

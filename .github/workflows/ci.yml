@@ -1,7 +1,9 @@
-# Every check is in this one job, which builds once. A new test that needs no special machine needs
-# nothing here: "Run tests" runs all of `cargo test --all-targets`. A test that needs an AppArmor rule,
-# a network, another setting or Git 2.43 also goes into the group below that makes this state, so that
-# it does not stay SKIPPED. A new step starts with the line of NO_TESTS_NEEDED, like the others.
+# Every check is in this one job, which builds once. "Run tests" runs the library, the binaries, the
+# benches, the examples and every test file Cargo knows, except tests/install.rs and tests/terminal.rs,
+# which run once in "Installing and removing" and in "The tests of the terminal". A test that needs an
+# AppArmor rule, a network, another setting or Git 2.43 also goes into the group below that makes this
+# state, so that it does not stay SKIPPED. A new step starts with the line of NO_TESTS_NEEDED, like
+# the others.
 #
 # A build of a branch starts only when a person asks for it: `gh workflow run ci.yml --ref BRANCH`, once
 # for each finished part, after the same file has passed in the Ubuntu machine. One full run costs about
@@ -44,6 +46,13 @@ jobs:
       - name: Are the tests needed?
         run: |
           set -euo pipefail
+          # The same workflow runs in disposable guests of both Ubuntu releases.
+          unset ID VERSION_ID
+          . /etc/os-release
+          case "$ID:$VERSION_ID" in
+            ubuntu:24.04|ubuntu:26.04) echo "UBUNTU_VERSION=$VERSION_ID" >>"$GITHUB_ENV" ;;
+            *) echo "Unexpected test system: $ID $VERSION_ID" >&2; exit 1 ;;
+          esac
           unneeded=false
           if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
             if [[ "$GITHUB_EVENT_NAME" == push ]]; then
@@ -87,10 +96,10 @@ jobs:
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
           sudo apt-get update -qq
-          # tcpdump is for the doorway. The agent of `complete` makes a folder of Python. Grok Build
-          # comes compressed with brotli. One test of the yards needs a disk that takes capital and
-          # small letters for the same.
-          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump python3-venv brotli ntfs-3g >/dev/null
+          # tcpdump is for the doorway, strace for the preview of a start. The agent of `complete`
+          # makes a folder of Python. Grok Build comes compressed with brotli.
+          # One test of the yards needs a disk that takes capital and small letters for the same.
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump strace python3-venv brotli ntfs-3g screen >/dev/null
           dpkg-query -W bubblewrap
 
       # GitHub keeps the services of its user running without a login. An ordinary computer does
@@ -209,8 +218,32 @@ jobs:
       - name: Test the release script
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
-          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py tests/release/run.py tests/release/test_release.py
+          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py
           python3 -B tests/release/test_release.py -v
+          python3 -B tests/release/test_measure.py -v
+
+      # A computer that has never built Sandyard has an empty Cargo home. The archive must still build.
+      - name: Build the archive as on a fresh computer
+        run: |
+          [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
+          set -euo pipefail
+          if [[ "$UBUNTU_VERSION" == 26.04 ]]; then
+            echo "Ubuntu 26.04 does not build the release archive. Releases are built on 24.04."
+            exit 0
+          fi
+          rm -rf target/fresh-cargo target/dist target/fresh-archive
+          mkdir -p target/fresh-cargo target/fresh-archive
+          trap 'rm -rf target/fresh-cargo target/dist target/fresh-archive' EXIT
+          CARGO_HOME="$PWD/target/fresh-cargo" sh packaging/archive.sh target/fresh-archive
+          test -f target/fresh-archive/sandyard-x86_64-linux.tar.gz
+          test -f target/fresh-archive/sandyard-x86_64-linux.tar.gz.sha256
+          (cd target/fresh-archive && sha256sum -c sandyard-x86_64-linux.tar.gz.sha256)
+          # The number stays the same between two releases, so the program names its commit too.
+          tar -xzf target/fresh-archive/sandyard-x86_64-linux.tar.gz -C target/fresh-archive sandyard
+          commit=$(git -c maintenance.auto=false -c gc.auto=0 rev-parse HEAD)
+          version=$(target/fresh-archive/sandyard --version)
+          echo "$version"
+          [[ "$version" == *" (${commit:0:12})" ]]
 
       # `sandyard setup` installs and removes our rule. It needs a machine where no step has loaded a
       # rule yet and no yard runs, so it comes first. It leaves nothing installed.
@@ -231,39 +264,25 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
-          shellcheck packaging/install.sh packaging/archive.sh
+          shellcheck packaging/install.sh packaging/archive.sh tests/bwrap.sh
+          # The only place where this file runs.
           SANDYARD_DISPOSABLE_INSTALL=1 cargo test --test install -- --show-output 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
 
       # ------------------------------------------------------------------------------------------
       # All tests, with no rule for yards. The tests of whole yards say SKIPPED here, and run in the
-      # groups below.
+      # groups below. The test with a public address of this computer runs in the step after the main one.
+      #
+      # Outside this file, a test also skips when the computer lacks what it needs, and says
+      # "cannot run here" (tests/helpers/needs.rs). Here a step makes what its tests need, so no
+      # test may say that.
 
       - name: Allow user namespaces for the checked nono without weakening the host
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
-          key=kernel.apparmor_restrict_unprivileged_userns
-          before="$(sysctl -n "$key")"
-          test "$before" = "1"
           dest="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/nono/nono"
-          rule=target/rule-ci
-          {
-            echo 'abi <abi/4.0>,'
-            # The second path is nono in the small yard of tests/nono.rs.
-            echo "profile ci-nono /{run/nono,${dest#/}} flags=(unconfined) {"
-            echo '  userns,'
-            echo '}'
-            if ! sudo grep -E 'bwrap|/usr/bin/bwrap' /sys/kernel/security/apparmor/profiles >/dev/null; then
-              echo 'profile ci-bwrap /usr/bin/bwrap flags=(unconfined) {'
-              echo '  userns,'
-              echo '}'
-            fi
-          } >"$rule"
-          sudo apparmor_parser -r "$rule"
-          after="$(sysctl -n "$key")"
-          test "$after" = "$before"
-          test "$after" = "1"
+          bash tests/bwrap.sh load target/rule-ci "$dest"
 
       - name: Run tests
         env:
@@ -272,25 +291,74 @@ jobs:
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          session="sandyard-ci-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
-          trap 'sudo systemctl stop "$session"' EXIT
-          for _ in {1..30}; do
-            [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
-            sleep 1
-          done
+          # Open a real local SSH login (Class=user) so tests checking owner session survival see a real login.
+          trap 'python3 tests/release/user_login.py stop --state target/ci-login-run.json' EXIT
+          python3 tests/release/user_login.py start --state target/ci-login-run.json --env-out target/ci-login-run.env
+          . target/ci-login-run.env
+          test -S "$XDG_RUNTIME_DIR/bus"
+          python3 tests/release/user_login.py check
           systemctl --user show -p Version
-          cargo test --all-targets -- --show-output 2>&1 | tee target/run-tests.log
+          names="$(cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+          names = [t["name"] for t in json.load(sys.stdin)["packages"][0]["targets"] if "test" in t["kind"]]
+          for need in ("install", "terminal"):
+              if need not in names:
+                  print(need, file=sys.stderr)
+                  raise SystemExit(1)
+          print("\n".join(n for n in names if n not in ("install", "terminal")))
+          ')"
+          [ -n "$names" ] || { echo empty >&2; exit 1; }
+          tests=()
+          while IFS= read -r name; do tests+=(--test "$name"); done <<< "$names"
+          cargo test --no-fail-fast --lib --bins --benches --examples "${tests[@]}" -- --show-output 2>&1 | tee target/run-tests.log
           # The small yards of tests/live.rs run only here, so here they must have run. So does the
           # test of tests/read_only.rs with bind mounts, which needs the rule for Bubblewrap, and the
-          # test of tests/yards.rs with a disk of its own.
-          for test in in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
-            in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked \
-            a_bind_mount_does_not_hide_where_a_folder_lies \
-            a_copy_in_other_letters_is_no_project; do
+          # unit test of src/budget.rs that starts a service.
+          required=(
+            budget::tests::a_slice_that_a_yard_joins_cannot_end_before
+            in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass
+            in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked
+            a_bind_mount_does_not_hide_where_a_folder_lies
+            a_mount_does_not_hide_a_yard
+            a_copy_in_other_letters_is_no_project
+            f66_host_store_pins_expected_backend_and_refuses_tampering_or_disk_bad_bindings
+            github_sees_second_addresses_peers_and_deprecated_addresses
+            read_only_subvolume
+            ten_processes
+            killed_before_rename
+            five_thousand_risks_are_counted
+          )
+          # Ubuntu 24.04 has systemd 255, before systemd-creds supported --user.
+          if [[ "$UBUNTU_VERSION" == 26.04 ]]; then
+            required+=(f66_host_socket_encrypts_with_real_creds_and_refuses_fake_failure)
+            # Only 24.04 repeats the landing test below with Git 2.43.
+            grep -F 'KILLED ' target/run-tests.log
+          fi
+          for test in "${required[@]}"; do
             grep -qx "test $test \.\.\. ok" target/run-tests.log || { echo "$test did not pass"; exit 1; }
             if grep "SKIPPED $test" target/run-tests.log; then exit 1; fi
           done
+          if grep 'SKIPPED.*cannot run here' target/run-tests.log; then exit 1; fi
+          # The process-saturation part of this library test runs only here.
+          if grep "SKIPPED independent_services" target/run-tests.log; then exit 1; fi
+
+      # Neither GitHub's runner nor the Ubuntu machine has a public address. This one is from 2e00::/7,
+      # which IANA has given to nobody, on a device that leads nowhere, and only for this step.
+      - name: A public address of this computer is refused as its own
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
+          set -euo pipefail
+          sudo ip link del public0 2>/dev/null || true
+          sudo ip link add public0 type dummy
+          trap 'sudo ip link del public0' EXIT
+          sudo ip addr add 2e00::5a9d/128 dev public0 nodad
+          sudo ip link set public0 up
+          test=a_public_address_on_this_computer_is_refused_as_its_own
+          cargo test --test address -- --exact --show-output "$test" 2>&1 | tee target/log
+          if grep SKIPPED target/log; then exit 1; fi
+          grep -Fx "test $test ... ok" target/log
 
       # The main step runs all other tests of the filter. This one adds the test with nono in front.
       - name: Run the filter behind nono
@@ -298,20 +366,21 @@ jobs:
           RUST_BACKTRACE: "1"
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
-          cargo test --test filter_http -- --include-ignored
+          set -euo pipefail
+          cargo test --test filter_http -- --include-ignored --show-output 2>&1 | tee target/log
+          if grep SKIPPED target/log; then exit 1; fi
           # The routes of G01 behind the same nono: plain HTTP to a route goes out as CONNECT
           # name:80, and every other plain request stays refused.
           cargo test --test routes -- --include-ignored --exact --show-output \
             behind_nono_a_route_answers_and_plain_http_stays_refused 2>&1 | tee target/routes-nono.log
           grep -F '1 passed' target/routes-nono.log
+          if grep SKIPPED target/routes-nono.log; then exit 1; fi
 
       - name: Take the rules of the first group away
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
-          sudo apparmor_parser -R target/rule-ci
-          loaded="$(sudo cat /sys/kernel/security/apparmor/profiles)"
-          if grep -E '^(ci-|sandyard)' <<<"$loaded"; then exit 1; fi
+          bash tests/bwrap.sh remove target/rule-ci
 
       # ------------------------------------------------------------------------------------------
       # Claude Code and Codex in a yard without a network and without a real sign-in, with a rule
@@ -321,12 +390,7 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
-          key=kernel.apparmor_restrict_unprivileged_userns
-          test "$(sysctl -n $key)" = 1
-          printf '%s\n' 'abi <abi/4.0>,' 'profile ci-bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' >target/rule-claude
-          sudo apparmor_parser -r target/rule-claude
-          # The protection itself stays on.
-          test "$(sysctl -n $key)" = 1
+          bash tests/bwrap.sh load target/rule-claude
 
       - name: The tests of the presets
         run: |
@@ -350,9 +414,7 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
-          sudo apparmor_parser -R target/rule-claude
-          loaded="$(sudo cat /sys/kernel/security/apparmor/profiles)"
-          if grep -E '^(ci-|sandyard)' <<<"$loaded"; then exit 1; fi
+          bash tests/bwrap.sh remove target/rule-claude
 
       # ------------------------------------------------------------------------------------------
       # Whole yards and whole runs with Sandyard's own helper and rule. Installing them with
@@ -416,11 +478,24 @@ jobs:
           import socket, ssl, threading
           tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           tls.load_cert_chain("target/cert.pem", "target/key.pem")
+          def close_tls(s):
+              try:
+                  s.unwrap()
+              except OSError:
+                  pass
+              s.close()
           def answer(c, port):
               try:
-                  with c if port == 22 else tls.wrap_socket(c, server_side=True) as s:
+                  s = c if port == 22 else tls.wrap_socket(c, server_side=True)
+                  try:
                       s.recv(4096)
                       s.sendall(b"HTTP/1.0 200 ok\r\n\r\n")
+                      if port != 22:
+                          close_tls(s)
+                      else:
+                          s.close()
+                  except OSError:
+                      s.close()
               except OSError:
                   pass
           def serve(port):
@@ -480,10 +555,12 @@ jobs:
           sudo ip -6 route add 2a01:e0a:1:2::30 via fd77::2
           # The agents must not reach their real servers from a test.
           echo '51.15.20.30 shop.example api.anthropic.com platform.claude.com api.openai.com auth.openai.com chatgpt.com api.x.ai auth.x.ai accounts.x.ai cli-chat-proxy.grok.com github.com ssh.github.com' | sudo tee -a /etc/hosts
+          # Names that lead to this computer, to its network and to the data of a cloud machine.
+          printf '127.0.0.1 host.example\n10.77.0.2 lan.example\n169.254.169.254 metadata.example\n' | sudo tee -a /etc/hosts
           openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=shop.example -days 1 \
             -keyout target/key.pem -out target/cert.pem 2>/dev/null
           cat > target/server.py <<'END'
-          import io, socket, ssl, threading, time, zipfile
+          import hashlib, io, socket, ssl, threading, time, zipfile, zlib
           # A package for `complete`, with the same checksum each time.
           wheel = io.BytesIO()
           with zipfile.ZipFile(wheel, "w") as z:
@@ -494,28 +571,63 @@ jobs:
                   ("tiny-1.0.dist-info/RECORD", "tiny.py,,\ntiny-1.0.dist-info/RECORD,,\n"),
               ]:
                   z.writestr(zipfile.ZipInfo(name), text)
+          # A Git repository with one commit, as the plain files that `git fetch` asks for.
+          shop = {}
+          def git_object(kind, content):
+              whole = b"%s %d\0" % (kind, len(content)) + content
+              name = hashlib.sha1(whole).hexdigest()
+              shop[f"/shop.git/objects/{name[:2]}/{name[2:]}"] = zlib.compress(whole)
+              return name
+          word = git_object(b"blob", b"from the repository\n")
+          tree = git_object(b"tree", b"100644 WORD\0" + bytes.fromhex(word))
+          who = "shop <shop@shop.example> 0 +0000"
+          one = git_object(b"commit", f"tree {tree}\nauthor {who}\ncommitter {who}\n\nOne\n".encode())
+          shop["/shop.git/info/refs"] = f"{one}\trefs/heads/main\n".encode()
+          shop["/shop.git/HEAD"] = b"ref: refs/heads/main\n"
           tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           tls.load_cert_chain("target/cert.pem", "target/key.pem")
-          def answer(c):
+          def close_tls(s):
               try:
-                  with tls.wrap_socket(c, server_side=True) as s:
+                  s.unwrap()
+              except OSError:
+                  pass
+              s.close()
+          def answer(c, port):
+              try:
+                  s = tls.wrap_socket(c, server_side=True) if port == 443 else c
+                  try:
                       asked = s.recv(4096)
                       slow = b"GET /slow " in asked
                       s.sendall(b"HTTP/1.0 200 ok\r\n\r\n")
                       if b"GET /tiny-" in asked:
-                          return s.sendall(wheel.getvalue())
-                      if not slow:
-                          return s.sendall(b"the page of shop.example\n")
-                      # A download of 15 seconds.
-                      for _ in range(150):
-                          s.sendall(b"part\n")
-                          time.sleep(0.1)
-                      s.sendall(b"all\n")
+                          s.sendall(wheel.getvalue())
+                      elif b"GET /shop.git/" in asked:
+                          s.sendall(shop.get(asked.split()[1].split(b"?")[0].decode(), b""))
+                      elif not slow:
+                          s.sendall(b"the page of shop.example\n")
+                      else:
+                          # A download of 15 seconds.
+                          for _ in range(150):
+                              s.sendall(b"part\n")
+                              time.sleep(0.1)
+                          s.sendall(b"all\n")
+                      if port == 443:
+                          close_tls(s)
+                      else:
+                          s.close()
+                  except OSError:
+                      s.close()
               except OSError:
                   pass
-          s = socket.create_server(("::", 443), family=socket.AF_INET6, dualstack_ipv6=True)
-          while True:
-              threading.Thread(target=answer, args=(s.accept()[0],)).start()
+          def serve(s, port):
+              while True:
+                  threading.Thread(target=answer, args=(s.accept()[0], port)).start()
+          # Two of them speak plain HTTP. All are open before one answers, and without one of them this
+          # program ends, so the step below sees it.
+          servers = [(socket.create_server(("::", port), family=socket.AF_INET6, dualstack_ipv6=True), port)
+                     for port in (80, 8080, 443)]
+          for server in servers:
+              threading.Thread(target=serve, args=server).start()
           END
           $in python3 -I target/server.py > target/server.log 2>&1 </dev/null &
           timeout 20 bash -c "until curl -skf https://shop.example/page; do sleep 0.2; done" ||
@@ -532,21 +644,21 @@ jobs:
           mkdir -p target/tmp
           export SANDYARD_TEST_CLAUDE="$PWD/target/claude-code/package/claude"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          session="sandyard-supervisor-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
           # One test has to see that typing into a terminal of the owner works at all. The setting
-          # goes back before the next step.
+          # goes back before the next step, even if stopping the login fails.
           before="$(sysctl -n dev.tty.legacy_tiocsti)"
-          trap 'sudo systemctl stop "$session"; sudo sysctl -w dev.tty.legacy_tiocsti="$before"' EXIT
+          trap 'status=$?; stop_rc=0; python3 tests/release/user_login.py stop --state target/ci-login-sup.json || stop_rc=$?; sudo sysctl -w dev.tty.legacy_tiocsti="$before" || stop_rc=$?; if [ "$status" -ne 0 ]; then exit "$status"; fi; exit "$stop_rc"' EXIT
+          # Open a real local SSH login (Class=user) so OOM session survival tests see a real login.
+          python3 tests/release/user_login.py start --state target/ci-login-sup.json --env-out target/ci-login-sup.env
+          . target/ci-login-sup.env
           sudo sysctl -w dev.tty.legacy_tiocsti=1
-          for _ in {1..30}; do
-            [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
-            sleep 1
-          done
-          cargo test --no-fail-fast --test supervisor --test run --test exec --test unattended --test complete --test conda --test leftovers --test log --test follow --test ls --test orca --test ports --test hints --test budget --test reserve --test update --test control --test checkpoint --test live --test routes --test push_guard --test push_pr --test keyroute --test attach --test read_only --test env -- --test-threads=2 --show-output \
+          test -S "$XDG_RUNTIME_DIR/bus"
+          python3 tests/release/user_login.py check
+          cargo test --no-fail-fast --test supervisor --test run --test exec --test unattended --test complete --test conda --test leftovers --test log --test follow --test ls --test orca --test ports --test project_settings --test hints --test budget --test shortage --test memory_reasons --test offline_queue --test reserve --test update --test control --test checkpoint --test live --test routes --test push_guard --test push_pr --test keyroute --test attach --test read_only --test env --test sync --test live_sync --test throwaway --test prune --test prune_selection --test start_settings --test run_preview --test result --test prove --test prove_ten --test own_folders -- --test-threads=2 --show-output \
             --skip in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
             --skip in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked \
             --skip a_bind_mount_does_not_hide_where_a_folder_lies \
+            --skip a_mount_does_not_hide_a_yard \
             --skip a_folder_that_is_swapped_after_the_check_still_cannot_lead_out \
             --skip the_mount_of_a_folder_cannot_be_changed 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
@@ -574,9 +686,27 @@ jobs:
           # One test needs a claude of the system, and the others must not find it.
           printf '#!/bin/sh\necho planted\n' | sudo install -m755 /dev/stdin /usr/local/bin/claude
           cargo test --test run -- --ignored --exact --show-output \
-            a_new_yard_says_that_the_shell_would_start_another_claude | tee target/log
+            a_new_yard_says_that_the_shell_would_start_another_claude 2>&1 | tee target/log
           grep -F '1 passed' target/log
+          if grep SKIPPED target/log; then exit 1; fi
           sudo rm /usr/local/bin/claude
+          # One test exchanges the installed nono, so nothing else runs beside it. It puts the right
+          # one back by itself. The trap does so too when the test was killed.
+          (
+            trap 'sudo rm -f /usr/lib/sandyard/nono.new /usr/lib/sandyard/nono.aside
+              sudo install -o root -g root -m 755 target/nono/nono /usr/lib/sandyard/nono
+              sudo chown root /usr/lib/sandyard' EXIT
+            sudo chown "$(id -un)" /usr/lib/sandyard
+            cargo test --test run -- --ignored --exact --show-output \
+              a_nono_that_is_exchanged_before_or_during_the_report_never_runs 2>&1 | tee target/log
+            grep -F '1 passed' target/log
+            if grep SKIPPED target/log; then exit 1; fi
+            cmp target/nono/nono /usr/lib/sandyard/nono
+            test "$(stat -c %U /usr/lib/sandyard/nono)" = root
+            if ls -d /usr/lib/sandyard/nono.*; then exit 1; fi
+          )
+          cmp target/nono/nono /usr/lib/sandyard/nono
+          test "$(stat -c %U /usr/lib/sandyard)" = root
           # Two pretend agents try to hide a break-in attempt that has succeeded.
           python3 tests/eight_hours/rehearse.py --only "forged attempts"
           test "$(systemctl --user list-units --all --no-legend 'sandyard-*' | wc -l)" = 0
@@ -594,6 +724,7 @@ jobs:
           cargo test --test unattended -- --ignored --exact --show-output \
             only_the_setting_lets_a_run_outlive_the_last_logout 2>&1 | tee target/log
           grep -F '1 passed' target/log
+          if grep SKIPPED target/log; then exit 1; fi
           test -z "$(ls -A target/tmp)"
 
       - name: Nothing is left of the supervisor, and take its network away
@@ -661,7 +792,7 @@ jobs:
           test -z "$(ls -A target/tmp)"
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
 
-      - name: Four yards at once, neighbour OOM, and Git hook installer
+      - name: Four and ten yards at once, neighbour OOM, and Git hook installer
         env:
           SANDYARD_TEST_DOOR: /usr/lib/sandyard/sandyard-wall
         run: |
@@ -670,17 +801,21 @@ jobs:
           rm -rf target/tmp
           mkdir -p target/tmp
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          session="sandyard-four-yards-$GITHUB_RUN_ID"
-          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
-          trap 'sudo systemctl stop "$session"' EXIT
-          for _ in {1..30}; do
-            [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
-            sleep 1
-          done
+          # Open a real local SSH login (Class=user) so F142 checks a real login session.
+          trap 'python3 tests/release/user_login.py stop --state target/ci-login-four.json' EXIT
+          python3 tests/release/user_login.py start --state target/ci-login-four.json --env-out target/ci-login-four.env
+          . target/ci-login-four.env
+          test -n "${SANDYARD_TEST_LOGIN_MARKER_LOG:-}"
+          test -S "$XDG_RUNTIME_DIR/bus"
+          python3 tests/release/user_login.py check
           cargo test --test four_yards -- --test-threads=1 --show-output 2>&1 | tee target/four-yards.log
           grep -F 'four_yards completed 20 rounds in ' target/four-yards.log
           grep -F 'test four_yards_together_isolated_and_clean ... ok' target/four-yards.log
+          grep -F 'ten_yards completed 20 rounds in ' target/four-yards.log
+          grep -F 'test ten_yards_together_isolated_and_clean ... ok' target/four-yards.log
+          grep -F 'test a_planted_hole_in_one_of_ten_yards_is_found ... ok' target/four-yards.log
           grep -F 'test neighbour_continues_when_one_yard_runs_out_of_memory ... ok' target/four-yards.log
+          grep -F 'progress markers login-session-marker:' target/four-yards.log
           grep -F 'test package_hook_installer_cannot_change_locked_files_or_run_after_land ... ok' target/four-yards.log
           if grep SKIPPED target/four-yards.log; then exit 1; fi
           test "$(systemctl --user list-units --all --no-legend 'sandyard-*' | wc -l)" = 0
@@ -698,7 +833,11 @@ jobs:
             sudo systemctl restart "user@$(id -u).service"
             timeout 30 bash -c "until test -S $XDG_RUNTIME_DIR/bus; do sleep 0.2; done"
           }
+          trial=$(mktemp -d "$PWD/target/tmp/platform.XXXXXXXX")
+          namespaces=
           cleanup() {
+            if [[ -n $namespaces ]]; then sudo sysctl -q user.max_user_namespaces="$namespaces"; fi
+            rm -rf -- "$trial"
             if test -e /usr/bin/git.saved; then sudo mv -f /usr/bin/git.saved /usr/bin/git; fi
             if test -n "$(systemctl show -p DisableControllers --value "user-$(id -u).slice")"; then
               controllers ''
@@ -718,6 +857,8 @@ jobs:
             if awk '/: failed$/ {getline; getline; print}' <<<"$out" | grep -vE "$advice"; then exit 1; fi
           }
           script() { printf '#!/bin/sh\n%s\n' "$2" | sudo tee "$1" >/dev/null; sudo chmod 755 "$1"; }
+          ubuntu=
+          if grep -qx 'ID=ubuntu' /etc/os-release; then ubuntu=1; fi
 
           runtime="/run/user/$(id -u)"
           sudo systemd-run --unit="sandyard-check-$GITHUB_RUN_ID" -p User="$(id -un)" -p PAMName=login \
@@ -728,12 +869,54 @@ jobs:
           # The control: with everything in place, nothing fails.
           "$PWD/target/debug/sandyard" check
 
+          # Only the launcher sees the Debian fixture. Keep the Ubuntu checks as well.
+          printf 'ID=debian\nVERSION_ID="13"\n' > "$trial/os-release"
+          git init -q --template= -b main "$trial/project"
+          git -C "$trial/project" -c user.name=Owner -c user.email=owner@example.invalid commit -q --allow-empty -m first
+          debian() {
+            (cd "$trial/project" && sudo unshare --mount /bin/sh -ec '
+              mount --bind "$1" /etc/os-release
+              shift
+              exec "$@"
+            ' sh "$trial/os-release" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+              env -i PATH=/usr/bin:/bin HOME="$trial" XDG_RUNTIME_DIR="$runtime" "$@")
+          }
+          binary="$PWD/target/debug/sandyard"
+          agent=("$binary" run --memory 512M --max-processes 128 --cpus 1 --time-limit 60s -- /bin/sh -c 'touch ~/ran')
+          marker="$trial/.local/share/sandyard/yards/yard-1/home/ran"
+          debian "$binary" check | grep -Fx 'system: passed (debian 13 (x86_64))'
+          debian "$binary" setup | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
+          debian "$binary" setup --remove | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
+          debian "${agent[@]}" </dev/null
+          rm "$marker"
+          expect_both() {
+            local lines=$1 reason=$2 code=0 out
+            expect "$@"
+            expect "$@" debian
+            out=$(debian "${agent[@]}" </dev/null 2>&1) || code=$?
+            printf '%s\n' "$out"
+            test "$code" = 1
+            grep -Fx 'sandyard: refused: missing-protection' <<<"$out"
+            grep -Fx "These checks of this computer failed: ${lines// /, }. ${lines%% *}: failed" <<<"$out"
+            grep -E "$reason" <<<"$out"
+            test ! -e "$marker"
+            test "$(find "$trial/.local/state/sandyard/logs" -name '*.jsonl' | wc -l)" = 1
+            test "$(systemctl --user list-units --all --no-legend 'sandyard-*' | wc -l)" = 0
+          }
+
           sudo mv /usr/bin/bwrap /usr/bin/bwrap.saved
-          expect 'kernel bubblewrap nono' '/usr/bin/bwrap.*No such file' 'Install (the package )?bubblewrap\.$'
+          expect 'bubblewrap nono' '/usr/bin/bwrap.*No such file' '^  Install the package bubblewrap\.$'
           # It leaves out every wall and nono, so nothing is refused.
           script /usr/bin/bwrap '[ "$1" != --help ] || exec /usr/bin/bwrap.saved --help
           exec /usr/bin/ls /usr/bin/ls /'
-          expect 'bubblewrap nono' 'can get rights|nono did not protect' 'Run `sandyard setup`|Install Sandyard again'
+          # Outside Ubuntu a command may get rights in its own namespace, so only nono notices.
+          if [[ "$ubuntu" ]]; then
+            expect 'bubblewrap nono' 'can get rights|nono did not protect' \
+              '^  Run `sandyard setup`\.$|^  No repair of this is known\. Report the problem with what nono said\.$'
+          else
+            expect nono 'nono did not protect' \
+              '^  No repair of this is known\. Report the problem with what nono said\.$'
+          fi
           sudo mv -f /usr/bin/bwrap.saved /usr/bin/bwrap
 
           sudo mv /usr/bin/git /usr/bin/git.saved
@@ -748,26 +931,29 @@ jobs:
             i=$((i + 1))
           done
           exec /usr/bin/git.saved "$@"'
-          expect git 'ran a program that a project names' 'Do not use Sandyard with this version of Git'
+          expect git 'ran a program that a project names' 'Do not use Sandyard with this /usr/bin/git'
           sudo mv -f /usr/bin/git.saved /usr/bin/git
 
           # Take one controller away from the user at a time, then put all back.
           controllers pids
-          expect limits 'Cannot read pids\.max' 'DisableControllers,DelegateControllers.*Save your work'
+          expect_both limits 'Cannot read pids\.max' 'DisableControllers,DelegateControllers.*Save your work'
           controllers cpu
-          expect 'limits shared-limit' 'Cannot read cpu\.max' 'DisableControllers,DelegateControllers.*Save your work'
+          expect_both 'limits shared-limit' 'Cannot read cpu\.max' 'DisableControllers,DelegateControllers.*Save your work'
           controllers memory
-          expect 'limits shared-limit' 'control group of the probe has no memory\.max' 'DisableControllers,DelegateControllers.*Save your work'
+          expect_both 'limits shared-limit' 'control group of the probe has no memory\.max' 'DisableControllers,DelegateControllers.*Save your work'
           controllers ''
           "$PWD/target/debug/sandyard" check
 
-          sudo apparmor_parser -R target/rule
-          expect 'bubblewrap nono' 'no private network: Permission denied' '^  Run `sandyard setup`\.$'
-          sudo apparmor_parser -r target/rule
+          # Only Ubuntu has the rule and the folder of `sandyard setup`.
+          if [[ "$ubuntu" ]]; then
+            sudo apparmor_parser -R target/rule
+            expect 'bubblewrap nono' 'no private network: Permission denied' '^  Run `sandyard setup`\.$'
+            sudo apparmor_parser -r target/rule
 
-          sudo mkdir /usr/lib/sandyard/root/extra
-          expect 'bubblewrap nono' 'unexpected .*extra' '^  Run `sandyard setup`\.$'
-          sudo rmdir /usr/lib/sandyard/root/extra
+            sudo mkdir /usr/lib/sandyard/root/extra
+            expect 'bubblewrap nono' 'unexpected .*extra' '^  Run `sandyard setup`\.$'
+            sudo rmdir /usr/lib/sandyard/root/extra
+          fi
 
           cp target/debug/pixi target/pixi.saved
           printf '\0' | dd of=target/debug/pixi bs=1 count=1 conv=notrunc status=none
@@ -776,8 +962,9 @@ jobs:
 
           namespaces=$(sysctl -n user.max_user_namespaces)
           sudo sysctl -q user.max_user_namespaces=0
-          expect 'bubblewrap nono' 'No space left on device \(os error 28\)$' 'sysctl user\.max_user_namespaces='
+          expect_both 'bubblewrap nono' 'No space left on device \(os error 28\)$' 'sysctl user\.max_user_namespaces='
           sudo sysctl -q user.max_user_namespaces="$namespaces"
+          namespaces=
 
           sudo ip netns add empty
           inside=(sudo nsenter --net=/run/netns/empty sudo -u "$(id -un)" env
@@ -788,9 +975,15 @@ jobs:
           { "${inside[@]}" "$PWD/target/debug/sandyard" check || true; } | grep -F 'own-addresses: passed'
           sudo ip netns del empty
 
-          expect 'kernel bubblewrap nono' 'no usable Landlock|Operation not permitted' 'Use Linux 6\.8|sandyard setup' \
-            systemd-run --user --pipe --wait --quiet -p SystemCallFilter='~landlock_create_ruleset' \
-            -p SystemCallErrorNumber=EPERM
+          no_landlock=(systemd-run --user --pipe --wait --quiet
+            -p SystemCallFilter='~landlock_create_ruleset' -p SystemCallErrorNumber=EPERM)
+          if [[ "$ubuntu" ]]; then
+            expect 'kernel bubblewrap nono' 'no usable Landlock|Operation not permitted' \
+              'Use Linux 6\.8|sandyard setup' "${no_landlock[@]}"
+          else
+            expect 'kernel nono' 'no usable Landlock|Landlock not available' \
+              'Use Linux 6\.8|No repair of this is known' "${no_landlock[@]}"
+          fi
 
           # A service like a yard, in a slice that has another limit than the one in the rules.
           busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
@@ -809,11 +1002,11 @@ jobs:
           while read -r name text; do
             printf "$text\n" > target/os-release
             sudo mount --bind target/os-release /etc/os-release
-            expect system "Unsupported system ${name/_/ } " '^  Use Arch, Omarchy or Ubuntu 24\.04'
+            expect system "Unsupported system ${name/_/ } " '^  Use Arch, Omarchy, Debian 13, Ubuntu 24\.04 or Ubuntu 26\.04 on a 64-bit PC\.$'
             sudo umount /etc/os-release
           done <<'END'
-          debian_13 ID=debian\nVERSION_ID="13"
-          ubuntu_26.04 ID=ubuntu\nVERSION_ID="26.04"
+          debian_12 ID=debian\nVERSION_ID="12"
+          ubuntu_26.10 ID=ubuntu\nVERSION_ID="26.10"
           another ID=another\nID_LIKE=arch
           END
 
@@ -844,8 +1037,8 @@ jobs:
             SANDYARD_CHECK_TRIAL="$mode" cargo test --test check -- --show-output 2>&1 | tee target/check-log
             grep -F 'whole_command ... ok' target/check-log
             if grep SKIPPED target/check-log; then exit 1; fi
-            test -z "$(ls -A target/tmp)"
-            test -z "$(systemctl --user list-units --all --no-legend 'sandyard-*')"
+            left="$(ls -A target/tmp; systemctl --user list-units --all --no-legend 'sandyard-*')"
+            if [[ -n "$left" ]]; then echo "Left after $mode:"; echo "$left"; exit 1; fi
             if pgrep -a -x 'bwrap|sandyard-wall|nono|sandyard'; then exit 1; fi
           done
 
@@ -855,6 +1048,7 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
+          # The only place where this file runs.
           cargo test --test terminal -- --show-output 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
 
@@ -873,8 +1067,7 @@ jobs:
           if grep -E '^(ci-|sandyard)' <<<"$loaded"; then exit 1; fi
 
       # ------------------------------------------------------------------------------------------
-      # The outer wall with the test-only helper and rule, first with the newest Git and then with
-      # the Git of Ubuntu 24.04.
+      # Both guests run the wall tests with their installed Git. Ubuntu 24.04 repeats them with 2.43.
 
       - name: Install the test-only wall helper and rule
         run: |
@@ -903,6 +1096,10 @@ jobs:
         run: &wall |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
+          if [[ "${REPEAT_WITH_GIT_243:-}" == 1 && "$UBUNTU_VERSION" == 26.04 ]]; then
+            echo "Ubuntu 26.04 already ran the wall tests with its own Git and does not ship Git 2.43."
+            exit 0
+          fi
           git --version
           cargo test --test wall --test protected -- --show-output 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
@@ -915,13 +1112,16 @@ jobs:
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
 
       # ------------------------------------------------------------------------------------------
-      # From here on the machine has the Git that the users of Ubuntu 24.04 have. Put a test that
-      # needs the newest Git above this line.
+      # Only Ubuntu 24.04 provides Git 2.43. Put tests that need newer Git above this line.
 
       - name: Install the Git of Ubuntu 24.04
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
+          if [[ "$UBUNTU_VERSION" == 26.04 ]]; then
+            echo "Ubuntu 26.04 does not ship Git 2.43. Keeping its own Git."
+            exit 0
+          fi
           version=$(apt-cache madison git | awk '$3 ~ /2\.43\./ && !found { print $3; found = 1 }')
           sudo apt-get install -y -qq --allow-downgrades "git=$version" "git-man=$version" >/dev/null
           dpkg-query -W git
@@ -931,6 +1131,7 @@ jobs:
       - name: The wall tests with Git 2.43
         env:
           SANDYARD_TEST_DOOR: /usr/lib/sandyard-test-wall/door
+          REPEAT_WITH_GIT_243: "1"
         run: *wall
 
       - name: Take the test-only wall helper and rule away
@@ -948,14 +1149,19 @@ jobs:
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
+          if [[ "$UBUNTU_VERSION" == 26.04 ]]; then
+            echo "Ubuntu 26.04 ran these tests with its own Git and does not ship Git 2.43."
+            exit 0
+          fi
           mkdir -p target
           cargo test --locked --lib safe_git::tests -- --nocapture
           cargo test --locked --test safe_git --test copy --test land --no-fail-fast -- --nocapture 2>&1 | tee target/log
           grep -F 'KILLED ' target/log
+          if grep 'SKIPPED.*cannot run here' target/log; then exit 1; fi
 
       # ------------------------------------------------------------------------------------------
       # The handover, the report, the landing and the deletion through both walls, with the rule of the
-      # product and Git 2.43.
+      # product and the Git of each Ubuntu release.
 
       - name: Install the helper, nono, the empty root folder and the rule again
         run: *install
@@ -1027,6 +1233,7 @@ jobs:
           export TMPDIR="$PWD/target/tmp"
           SANDYARD_HANDOVER_TRIAL=1 cargo test --test report -- --show-output 2>&1 | tee target/diff-log
           grep -F 'test diff_through_both_walls ... ok' target/diff-log
+          # This step must not skip.
           if grep -i skipped target/diff-log; then exit 1; fi
           test -z "$(ls -A target/tmp)"
           test -z "$(systemctl --user list-units --all --no-legend 'sandyard-*')"
@@ -1068,6 +1275,7 @@ jobs:
           SANDYARD_HANDOVER_TRIAL=1 cargo test --test delete -- --show-output through_both_walls 2>&1 | tee target/delete-log
           grep -F 'test work_in_any_copy_refuses_through_both_walls ... ok' target/delete-log
           grep -F 'test land_refuses_and_delete_keeps_what_has_not_landed_through_both_walls ... ok' target/delete-log
+          grep -F 'test a_dry_run_of_a_half_made_yard_keeps_a_quoted_name_through_both_walls ... ok' target/delete-log
           if grep SKIPPED target/delete-log; then exit 1; fi
           test -z "$(ls -A target/tmp)"
           test -z "$(systemctl --user list-units --all --no-legend 'sandyard-*')"

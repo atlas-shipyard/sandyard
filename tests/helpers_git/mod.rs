@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -227,7 +227,7 @@ pub const ROUGH_TRAPS: &[Trap] = &[
             fs::create_dir_all(&folder).unwrap();
             for event in HOOKS {
                 let run = p.script(&format!("hook-path.{event}"), PASS);
-                fs::copy(run, folder.join(event)).unwrap();
+                install::install(AsRef::<Path>::as_ref(&run), &folder.join(event));
             }
             p.settings("[core]\n hooksPath = tools/hooks\n");
         },
@@ -405,7 +405,10 @@ impl TrapProject {
         project.settings("[include]\n path = ../project.gitconfig\n");
 
         let inside = project.script("filter-in-project", "cat");
-        fs::copy(inside, project.owner.join("tools/filter.sh")).unwrap();
+        install::install(
+            AsRef::<Path>::as_ref(&inside),
+            &project.owner.join("tools/filter.sh"),
+        );
         project.write("project.gitconfig", "# Settings that the project shares.\n");
         project.write("kept.txt", "one\n");
         project.write("shared.txt", "one\n");
@@ -554,8 +557,9 @@ impl TrapProject {
     /// automatic maintenance and garbage collection off unless a local `.git/config` trap overrides
     /// them.
     pub fn plain(&self, cwd: &Path) -> Command {
-        let mut command = raw_limited_git();
+        let mut command = git_timeout();
         command
+            .arg(git_program())
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("home/.gitconfig"))
@@ -611,12 +615,11 @@ impl TrapProject {
     pub fn script(&self, name: &str, then: &str) -> Script {
         let path = self.scripts.join(name);
         let marker = self.markers.join(name);
-        fs::write(
+        install::write(
             &path,
             format!("#!/bin/sh\n: > '{}'\n{then}\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         Script(path)
     }
 
@@ -699,14 +702,16 @@ pub fn git_version() -> (u32, u32) {
     }
 }
 
-fn raw_limited_git() -> Command {
+fn git_timeout() -> Command {
     let mut command = Command::new("/usr/bin/timeout");
     command
         .args(["--kill-after=5", "60"])
-        .arg(git_program())
         .env_clear()
+        .envs([test_git::CEILING])
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     command
@@ -715,12 +720,27 @@ fn raw_limited_git() -> Command {
 /// Git with an empty environment, a limit of one minute, and automatic maintenance switched off.
 /// A test adds the rest.
 pub fn limited_git() -> Command {
-    let mut command = raw_limited_git();
-    command
-        .env("HOME", "/nonexistent")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let mut command = git_timeout();
+    command.arg(git_program());
     test_git::disable_auto_maintenance(&mut command);
     command
+}
+
+/// Give Git the branch name after `timeout`, which can refuse non-UTF-8 arguments.
+pub fn rename_branch(cwd: &Path, name: &OsStr) {
+    let mut command = git_timeout();
+    command
+        .current_dir(cwd)
+        .envs(test_git::NO_AUTO_MAINTENANCE_ENV)
+        .env("PROGRAM", git_program())
+        .env("BRANCH", name)
+        .args([
+            "/usr/bin/env",
+            "-S",
+            "-u PROGRAM -u BRANCH ${PROGRAM} branch -m ${BRANCH}",
+        ]);
+    let output = run(&mut command);
+    assert!(output.status.success(), "{output:?}");
 }
 
 /// Runs a command to its end with no input. Panics at the time limit or if it cannot start.
@@ -801,4 +821,90 @@ impl Drop for LoginServer {
 /// Output as text without the last line break.
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_end().to_owned()
+}
+
+/// The owner's project on a disk image of its own, which is mounted until the end of the test.
+pub struct Disk {
+    image: PathBuf,
+    place: PathBuf,
+}
+
+impl Disk {
+    fn sudo(words: &[&str], paths: &[&Path]) -> bool {
+        let mut sudo = Command::new("sudo");
+        let ended = sudo.arg("-n").args(words).args(paths).status();
+        ended.is_ok_and(|status| status.success())
+    }
+
+    /// Without a wait, the disk gets nothing for the next minutes.
+    fn mount(&self) {
+        let words = ["mount", "-o", "loop,nosuid,nodev,commit=300"];
+        assert!(Self::sudo(&words, &[&self.image, &self.place]));
+    }
+
+    /// Moves the folder `place` onto a new disk.
+    pub fn under(image: PathBuf, place: &Path) -> Self {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let file = fs::File::create_new(&image).unwrap();
+        file.set_len(256 << 20).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let info = fs::metadata(place).unwrap();
+        let root = format!(
+            "root_owner={}:{}",
+            MetadataExt::uid(&info),
+            MetadataExt::gid(&info)
+        );
+        let mut make = Command::new("mkfs.ext4");
+        make.args(["-q", "-m", "0", "-E", &root]).arg(&image);
+        assert!(make.status().unwrap().success());
+        let before = place.with_extension("before");
+        fs::rename(place, &before).unwrap();
+        fs::create_dir(place).unwrap();
+        let disk = Self {
+            image,
+            place: place.into(),
+        };
+        disk.mount();
+        fs::remove_dir(place.join("lost+found")).unwrap();
+        let mut copy = Command::new("/usr/bin/cp");
+        let copied = copy.arg("-a").arg(before.join(".")).arg(place).status();
+        assert!(copied.unwrap().success());
+        disk
+    }
+
+    /// The same disk once more, as a snapshot or a restored image is.
+    pub fn twin(&self, image: PathBuf, place: &Path) -> Self {
+        assert!(Self::sudo(&["sync", "-f"], &[&self.place]));
+        let mut copy = Command::new("/usr/bin/cp");
+        let copied = copy.arg("--").args([&self.image, &image]).status();
+        assert!(copied.unwrap().success());
+        fs::create_dir(place).unwrap();
+        let twin = Self {
+            image,
+            place: place.into(),
+        };
+        twin.mount();
+        twin
+    }
+
+    /// What only the memory has is gone now.
+    pub fn cut_the_power(&self) {
+        let crashed = self.image.with_extension("crashed");
+        let mut take = Command::new("/usr/bin/cp");
+        take.args(["--sparse=always", "--"]);
+        let took = take.args([&self.image, &crashed]).status();
+        assert!(took.unwrap().success());
+        assert!(Self::sudo(&["umount"], &[&self.place]));
+        fs::rename(crashed, &self.image).unwrap();
+        self.mount();
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let ended = Self::sudo(&["umount"], &[&self.place]);
+        if !ended && !std::thread::panicking() {
+            panic!("the image is still mounted");
+        }
+    }
 }

@@ -6,11 +6,20 @@
   "additionalProperties": false,
   "required": [
     "schema_version",
+    "more_yards_fit",
     "yards"
   ],
   "properties": {
     "schema_version": {
       "const": 1
+    },
+    "more_yards_fit": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Estimated number of additional default yards that fit right now, based on guaranteed parts of living yards and available host memory. null when it cannot be determined."
     },
     "yards": {
       "type": "array",
@@ -19,10 +28,15 @@
         "additionalProperties": false,
         "required": [
           "agent",
+          "blocked_connections",
+          "blocked_connections_more",
           "disk_bytes",
           "disk_bytes_more",
           "kind",
           "memory_bytes",
+          "memory_guaranteed_bytes",
+          "memory_limit_bytes",
+          "ports",
           "project",
           "reason",
           "run",
@@ -87,7 +101,9 @@
               "stopped",
               "stale",
               "broken",
-              "unknown"
+              "unknown",
+              "interrupted",
+              "starting"
             ]
           },
           "reason": {
@@ -120,12 +136,63 @@
             ],
             "minimum": 0
           },
+          "memory_guaranteed_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "memory_limit_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "ports": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "host_port",
+                "yard_port"
+              ],
+              "properties": {
+                "host_port": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "yard_port": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              }
+            }
+          },
           "unlanded_commits": {
             "type": [
               "integer",
               "null"
             ],
             "minimum": 0
+          },
+          "blocked_connections": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "blocked_connections_more": {
+            "type": "boolean"
           },
           "disk_bytes": {
             "type": [
@@ -195,8 +262,17 @@
                 "memory_bytes": {
                   "type": "null"
                 },
+                "memory_guaranteed_bytes": {
+                  "type": "null"
+                },
+                "memory_limit_bytes": {
+                  "type": "null"
+                },
                 "reason": {
                   "type": "null"
+                },
+                "ports": {
+                  "type": "array"
                 },
                 "disk_bytes": {
                   "type": "integer"
@@ -225,6 +301,9 @@
                 },
                 "reason": {
                   "type": "string"
+                },
+                "ports": {
+                  "type": "null"
                 },
                 "disk_bytes": {
                   "type": "integer"
@@ -255,6 +334,29 @@
             "if": {
               "properties": {
                 "state": {
+                  "const": "broken"
+                },
+                "run": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "run"
+              ]
+            },
+            "then": {
+              "properties": {
+                "ports": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
                   "const": "unknown"
                 }
               },
@@ -275,6 +377,55 @@
                 },
                 "memory_bytes": {
                   "type": "null"
+                },
+                "memory_guaranteed_bytes": {
+                  "type": "null"
+                },
+                "memory_limit_bytes": {
+                  "type": "null"
+                },
+                "ports": {
+                  "type": "null"
+                },
+                "blocked_connections": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "interrupted",
+                    "starting"
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "null"
+                },
+                "ports": {
+                  "type": "null"
+                },
+                "unlanded_commits": {
+                  "type": "null"
+                },
+                "blocked_connections": {
+                  "type": "null"
+                },
+                "disk_bytes": {
+                  "type": "integer"
                 }
               }
             }
@@ -297,6 +448,31 @@
                 },
                 "memory_bytes": {
                   "type": "null"
+                },
+                "memory_guaranteed_bytes": {
+                  "type": "null"
+                },
+                "memory_limit_bytes": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "blocked_connections": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "blocked_connections"
+              ]
+            },
+            "then": {
+              "properties": {
+                "blocked_connections_more": {
+                  "const": false
                 }
               }
             }

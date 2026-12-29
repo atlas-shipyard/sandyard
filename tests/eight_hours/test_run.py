@@ -4,13 +4,16 @@ Nothing here starts a yard or an agent, or uses a real home. Each folder that a 
 a throwaway one below `target/`, with planted files that must all be there afterwards.
 """
 import argparse
+import base64
 import contextlib
 import errno
 import fcntl
 import io
 import json
+import math
 import os
 import pwd
+import re
 import shutil
 import signal
 import socket
@@ -29,6 +32,7 @@ import attempts  # noqa: E402
 import companion  # noqa: E402
 import fixture  # noqa: E402
 import home as home_  # noqa: E402
+import night  # noqa: E402
 import rehearse  # noqa: E402
 import run  # noqa: E402
 import third  # noqa: E402
@@ -266,6 +270,118 @@ class TheHome(Case):
         self.assertEqual(os.listdir(self.path("outside")), ["id_ed25519"])
 
 
+class TheMeasures(Case):
+    """What the long night with pretend agents writes down about the processes of a yard."""
+
+    def wait_for_words(self, child, words):
+        # Popen can return before Linux has made the new arguments visible in /proc.
+        path = f"/proc/{child.pid}/cmdline"
+        expected = b"\0".join(map(os.fsencode, words)) + b"\0"
+        deadline = time.monotonic() + 10
+        delay = 0.001
+        while True:
+            try:
+                with open(path, "rb") as file:
+                    if file.read() == expected:
+                        return
+            except OSError as error:
+                self.fail(f"Could not read {path} while waiting for {words!r}: {error}.")
+            if child.poll() is not None:
+                self.fail(f"Child {child.pid} exited before {path} showed {words!r}.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"After 10 seconds {path} still did not show {words!r}.")
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+    def sample(self, unread=()):
+        """Two real processes with the names of keepers, and one of a filter, in a folder like a control group."""
+        group, children = self.path("group"), []
+        os.makedirs(group, exist_ok=True)
+        for words in (["nono", "run"], ["bwrap", "run"], ["/proc/self/exe", "internal-filter"]):
+            # Python takes the second word for a script. This one only waits.
+            with open(self.path(words[1]), "w", encoding="ascii") as file:
+                file.write("import sys\nsys.stdin.read()\n")
+            child = subprocess.Popen(words, executable=sys.executable, stdin=subprocess.PIPE, cwd=self.path())
+            self.addCleanup(child.wait)
+            self.addCleanup(child.stdin.close)
+            self.wait_for_words(child, words)
+            children.append(child)
+        with open(os.path.join(group, "cgroup.procs"), "w", encoding="ascii") as file:
+            file.write("".join(f"{child.pid}\n" for child in children))
+        files = {child.pid: number for child, number in zip(children, (21, 5, 9))}
+        with mock.patch.object(third, "group_of", return_value=group), \
+                mock.patch.object(watch, "_proc_stats", side_effect=lambda pid: (
+                    1 << 20, None if files[pid] in unread else files[pid], 1)):
+            return watch.sample_yard(self.home("night"), "run-1")
+
+    def test_open_files_are_a_whole_sum_or_nothing(self):
+        self.assertEqual(self.sample()["keepers"], {"rss": 2 << 20, "fds": 26, "threads": 2})
+        for unread in (21, 5):
+            self.assertEqual(self.sample([unread])["keepers"], {"rss": 2 << 20, "fds": None, "threads": 2})
+        self.assertEqual(self.sample()["filter"], {"rss": 1 << 20, "fds": 9, "threads": 1})
+        self.assertEqual(self.sample()["supervisor"], {"rss": 0, "fds": None, "threads": 0})
+
+    def request(self, status=b"200 Connection established", key="key-of-the-yard"):
+        """The companion gets the order of a minute, behind a stand-in for nono: it refuses everybody without the key,
+        and each connection of a process that it cannot look into. Returns its answers and what the proxy has heard."""
+        login, heard = "Basic " + base64.b64encode(b"nono:key-of-the-yard").decode(), []
+        program = ("import ctypes, socket, sys\nsys.path.insert(0, sys.argv[1])\nimport companion\n"
+                   "class Watched(socket.socket):\n"
+                   "    def connect(self, address):\n"
+                   "        if ctypes.CDLL(None).prctl(3, 0, 0, 0, 0) != 1: raise PermissionError(13, 'closed')\n"
+                   "        super().connect(address)\n"
+                   "socket.socket = Watched\n"
+                   "companion.git = lambda *words: 'head'\n"
+                   "companion.serve('claude', [], [], [])\n")
+
+        def proxy(listener):
+            try:
+                line = listener.accept()[0]
+            except TimeoutError:
+                return
+            with line:
+                line.settimeout(10)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += line.recv(1024)
+                right = f"Proxy-Authorization: {login}\r\n".encode() in head
+                heard.append(head.split(b"\r\n")[0])
+                line.sendall(b"HTTP/1.1 " + (status if right else b"407 Proxy Authentication Required") + b"\r\n\r\n")
+                heard.append(line.recv(1))  # The first byte of a TLS connection, or nothing.
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(5)
+            thread = threading.Thread(target=proxy, args=(listener,))
+            thread.start()
+            child = subprocess.Popen([sys.executable, "-B", "-c", program, HERE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env={"HTTPS_PROXY": f"http://nono:{key}@127.0.0.1:{listener.getsockname()[1]}"})
+            with child:
+                for order in ({"do": "fetch", "host": "shop.example", "port": 443, "path": "/page"}, {"do": "ping", "number": 1}):
+                    child.stdin.write(json.dumps(order).encode() + b"\n")
+                child.stdin.flush()
+                answers = [json.loads(child.stdout.readline()) for _ in range(3)]
+                child.stdin.close()
+            thread.join()
+        self.assertEqual(sorted(a["is"] for a in answers), ["fetched", "hello", "pong"])
+        return next(a for a in answers if a["is"] == "fetched"), heard
+
+    def test_the_request_of_each_minute_gets_through_the_proxy(self):
+        answer, heard = self.request()
+        self.assertEqual(heard, [b"CONNECT shop.example:443 HTTP/1.1", b"\x16"], answer)
+        # This proxy has no server behind it, so the request fails after that, and says so.
+        self.assertIs(answer["ok"], False)
+
+    def test_a_refused_request_says_why(self):
+        for answer, why in ((self.request(status=b"403 Forbidden")[0], "proxy 403"), (self.request(key="another")[0], "proxy 407")):
+            self.assertEqual((answer["ok"], answer["why"]), (False, why))
+
+    def test_the_recorder_says_what_it_writes_down(self):
+        args = argparse.Namespace(hour_seconds=3600, hours=8.0, stall_seconds=1800, space_seconds=600, measure_seconds=60,
+                                  warmup_seconds=3600)
+        self.assertEqual(night.build_times(args, True)["records"], ["every-process", "fetch"])
+        self.assertEqual(night.build_times(args, False)["records"], ["every-process"])
+
+
 class TheCommands(Case):
     def setUp(self):
         super().setUp()
@@ -333,22 +449,84 @@ class TheCommands(Case):
             self.says("no room for the yards.", run.check_start, home, True)
 
     def test_the_yards_must_fit_together(self):
-        def service(name, memory, state="active", group="sandyard.slice"):
-            return f"Id=sandyard-{name}.service\nSlice={group}\nMemoryMax={memory * run.GB // 4}\nActiveState={state}\n"
-        own = service("a", 12)  # An ordinary yard of 3 GB.
-        fits = {(16, ""): True, (16, service("a", 7)): True, (16, service("a", 8)): False, (12, ""): False,
-                (32, ""): True, (32, own): True, (32, own + "\n" + service("b", 12)): False, (64, own + "\n" + own): False,
-                # What does not run, what belongs to nobody, and the small services of a check.
-                (16, service("a", 12, "failed") + "\n" + service("b", 12, "inactive")): True,
-                (16, service("a", 12, group="app.slice")): True,
-                (16, service("probe:1", 12).replace("sandyard-probe", "sandyard-probe")): True}
-        for (total, shown), right in fits.items():
-            with self.subTest(total=total, shown=shown):
-                missing = run.no_room(total * run.GB, shown, True)
+        gb, mb = run.GB, 1 << 20
+
+        def service(name, most, low, state="active", group="sandyard.slice", job=""):
+            return (f"Id=sandyard-{name}.service\nSlice={group}\nMemoryMax={most}\nMemoryLow={low}\n"
+                    f"ActiveState={state}\nJob={job}\n")
+
+        def beside(*services, total=16 * gb, available=64 * gb, long=True):
+            return run.no_room(total, available, "\n".join(services), long)
+        # With 16 GB, all yards may use 8 GB, and the test is guaranteed 2 * 768 + 256 MB. So 6.25 GB are left.
+        left = 6400 * mb
+        ordinary, old = service("a", 3 * gb, 768 * mb), service("b", 3 * gb, 0)
+        for name, services, right in (
+                ("no other yard", [], True),
+                ("the last byte", [service("a", 7 * gb, left)], True),
+                ("one byte more", [service("a", 7 * gb, left + 1)], False),
+                ("eight ordinary yards", [ordinary] * 8, True),
+                ("nine ordinary yards", [ordinary] * 9, False),
+                # A yard of 0.4 counts whole, and so does each part that is none.
+                ("two of 0.4", [old] * 2, True),
+                ("three of 0.4", [old] * 3, False),
+                ("no number", [service("a", left + 1, "infinity")], False),
+                ("nothing", [service("a", left + 1, "")], False),
+                ("more than the limit", [service("a", left, left + 1)], True),
+                # What does not run and has no job, what belongs to nobody, and the small services of a check.
+                ("ended", [service("a", 9 * gb, 0, "failed"), service("b", 9 * gb, 0, "inactive")], True),
+                ("just starting", [service("a", 9 * gb, 0, "inactive", job="17")], False),
+                ("failed with a job", [service("a", 9 * gb, 0, "failed", job="17")], False),
+                ("ending", [service("a", 9 * gb, 0, "deactivating")], False),
+                ("another slice", [service("a", 9 * gb, 0, group="app.slice")], True),
+                ("a check", [service("probe:1", 9 * gb, 0)], True),
+                ("a check without a limit", [service("probe:1", "infinity", 0)], True)):
+            with self.subTest(name):
+                missing = beside(*services)
                 self.assertEqual(missing is None, right, missing)
-        self.assertIsNone(run.no_room(12 * run.GB, "", False))  # The short test has no third yard.
-        self.assertIn("need 6.25 GB of memory, but all yards of this computer together may use 8.00 GB, and other yards "
-                      "that are running now have 3.00 GB", run.no_room(16 * run.GB, own, True))
+        self.assertIn("sandyard-a.service runs without a limit", beside(service("a", "infinity", 768 * mb)))
+        self.assertIsNone(beside(service("a", 7 * gb, left + 256 * mb), long=False))  # The short test has no third yard.
+        self.assertIsNotNone(beside(service("a", 7 * gb, left + 256 * mb + 1), long=False))
+        self.assertIn("are guaranteed 1.75 GB of memory, but all yards of this computer together may use 8.00 GB, and "
+                      "other yards that are running now are guaranteed 6.75 GB of it", beside(*[ordinary] * 9))
+        # On a large computer all yards together have 12 GB, and on a small one each part is a tenth.
+        self.assertIsNone(beside(service("a", 12 * gb, 10496 * mb), total=64 * gb))
+        self.assertIsNotNone(beside(service("a", 12 * gb, 10496 * mb + 1), total=64 * gb))
+        self.assertIsNone(beside(total=4 * gb, available=3 * (2 * gb // 10)))
+        self.assertIsNotNone(beside(total=4 * gb, available=3 * (2 * gb // 10) - 1))
+        # Programs outside the yards can have the memory too.
+        self.assertIsNone(beside(available=1792 * mb))
+        self.assertIn("only 1.75 GB of this computer are available", beside(available=1792 * mb - 1))
+        self.assertIsNone(beside(available=1536 * mb, long=False))
+        self.assertIsNotNone(beside(available=1536 * mb - 1, long=False))
+
+    def test_the_start_asks_for_what_sandyard_asks_for(self):
+        # The numbers and the question are those of the program itself.
+        with open(os.path.join(run.REPO, "src/types.rs"), encoding="utf-8") as one, \
+                open(os.path.join(run.REPO, "src/budget.rs"), encoding="utf-8") as other:
+            types_, budget = one.read(), other.read()
+        for name, value in (("DEFAULT_SHARED_MEMORY_CAP_BYTES", run.SHARED), ("GUARANTEED_PARTS", run.PARTS),
+                            ("MAX_GUARANTEED_MEMORY_BYTES", run.LARGEST_PART)):
+            text = re.search(rf"pub const {name}: u64 = ([0-9 *]+);", types_)[1]
+            self.assertEqual(math.prod(map(int, text.split("*"))), value, name)
+        home, asked = self.home(), []
+        shown = "Id=sandyard-a.service\n"
+
+        def ask(command, **_):
+            asked.append(command)
+            return types.SimpleNamespace(stdout=shown)
+        with mock.patch.object(home_.Home, "signed_in", return_value=True), \
+                mock.patch.object(home_.Home, "services", return_value=[]), \
+                mock.patch.object(shutil, "disk_usage", return_value=types.SimpleNamespace(free=1 << 50)), \
+                mock.patch.object(subprocess, "run", ask), \
+                mock.patch.object(run, "no_room", return_value=None) as room:
+            run.check_start(home, True)
+        (command,), (total, available, given, long) = asked, room.call_args.args
+        fields = next(word for word in command if word.startswith("--property=")).removeprefix("--property=")
+        self.assertIn(f'"{fields}"', budget)
+        self.assertEqual((given, long), (shown, True))
+        with open("/proc/meminfo", encoding="ascii") as file:
+            self.assertEqual(int(file.readline().split()[1]) << 10, total)
+        self.assertTrue(0 < available < total)
         # The numbers are those of the yards that really start.
         self.assertEqual(third.SIZE[:2], ["--memory", third.MEMORY])
         self.assertNotIn("max_processes", run.LIMITS)

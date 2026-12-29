@@ -31,13 +31,19 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use helpers::failpoints::outside;
 use helpers::owner::{Owner, end};
-use sandyard::keys::{run_key_add_with, run_key_rm_with};
+use helpers::terminal::Window;
+use sandyard::keys::{
+    keys_dir_path, run_key_add_scoped_with, run_key_add_with, run_key_grant_change_with,
+    run_key_ls_with, run_key_rm_with, scoped_keys_dir_path,
+};
 use sandyard::routes::{
-    KEY_ROUTE_DOMAIN, RouteHandle, RoutePlan, RouteSpec, hand_over, plan_routes, route_link,
-    spawn_route_process,
+    KEY_ROUTE_DOMAIN, RouteHandle, RouteKind, RoutePlan, RouteSpec, SkippedKey, hand_over,
+    plan_project_routes, plan_told_routes, route_link, spawn_route_process,
 };
 use sandyard::types::{
-    AllowedServer, ConnectionDecision, KeyBinding, LogEvent, Rules, RunId, SandyardPaths, YardId,
+    AllowedServer, ConnectionDecision, GrantChange, KeyBinding, LogEvent, PresetKind,
+    ProjectIdentity, RefusalKind, Rules, RunId, SandyardPaths, SandyardResult, StartAccess,
+    ToldRoutes, YardId,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_sandyard");
@@ -362,8 +368,14 @@ fn respond(answer: &Answer, request: &[u8]) -> Vec<u8> {
 impl Fake {
     /// A TLS server with this certificate.
     fn tls(cert: &(PathBuf, PathBuf)) -> Self {
+        Self::tls_after(cert, || ())
+    }
+
+    /// The same, but it calls `wait` after each connection and before its TLS.
+    fn tls_after(cert: &(PathBuf, PathBuf), wait: impl Fn() + Send + Sync + 'static) -> Self {
         let config = server_config(&cert.0, &cert.1);
         Self::serve(move |tcp, seen, answer| {
+            wait();
             let Ok(connection) = rustls::ServerConnection::new(Arc::clone(&config)) else {
                 return;
             };
@@ -578,8 +590,38 @@ fn binding(name: &str, host: &str, header: &str, methods: &[&str], paths: &[&str
     }
 }
 
-/// `sandyard key add`, with the key on its standard input.
-fn add_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) {
+/// A repository with no commit, as the project that gets the grants.
+fn new_project(dir: &Path) -> ProjectIdentity {
+    fs::create_dir_all(dir).unwrap();
+    let made = helpers::git::git_command(dir).args(["init", "-q"]).status();
+    assert!(made.unwrap().success());
+    sandyard::yards::identify_project(dir).unwrap()
+}
+
+/// `sandyard key add --project PROJECT`, with the key on its standard input.
+fn add_key(paths: &SandyardPaths, project: &Path, binding: &KeyBinding, key: &str) {
+    let mut input = Cursor::new(format!("{key}\n").into_bytes());
+    run_key_add_scoped_with(
+        paths,
+        binding,
+        &[project.to_owned()],
+        false,
+        &mut input,
+        &mut io::sink(),
+        &mut io::sink(),
+        None,
+        None,
+    )
+    .unwrap();
+}
+
+/// `sandyard key grant` and `sandyard key revoke`.
+fn change_grant(paths: &SandyardPaths, key: &str, project: &Path, change: GrantChange) {
+    run_key_grant_change_with(paths, key, Some(project), change, &mut io::sink(), None).unwrap();
+}
+
+/// A key as 0.2 has stored it, without any project.
+fn add_old_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) {
     let mut input = Cursor::new(format!("{key}\n").into_bytes());
     run_key_add_with(
         paths,
@@ -651,6 +693,8 @@ struct Routes {
     link: UnixStream,
     _route: RouteHandle,
     lines: mpsc::Receiver<String>,
+    /// The same pipe into which the route process writes its events, while somebody reads them.
+    log: Option<io::PipeWriter>,
     /// Every byte that went between the stand-in yard and the route.
     traffic: Vec<u8>,
 }
@@ -669,6 +713,7 @@ impl Routes {
             run_id: RunId::new(run).unwrap(),
             routes: plan.routes.clone(),
         };
+        let copy = log.then(|| writer.try_clone().unwrap());
         let route = spawn_route_process(Path::new(PROGRAM), &spec, routes_end, writer.into())
             .expect("the route process starts");
         let (send, lines) = mpsc::channel();
@@ -678,6 +723,7 @@ impl Routes {
                 link: UnixStream::from(filters_end),
                 _route: route,
                 lines,
+                log: None,
                 traffic: Vec::new(),
             };
         }
@@ -693,6 +739,7 @@ impl Routes {
             link: UnixStream::from(filters_end),
             _route: route,
             lines,
+            log: copy,
             traffic: Vec::new(),
         }
     }
@@ -739,12 +786,28 @@ impl Routes {
 
     /// The lines of the log until they are quiet for a moment.
     fn events(&self) -> Vec<(String, LogEvent)> {
-        let mut all = Vec::new();
-        while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(500)) {
-            let event: LogEvent = serde_json::from_str(&line).expect("an event of the log");
-            all.push((line, event));
+        // The route process writes each event before its answer. So behind this line there is
+        // nothing of what the test has seen answered, however late the pipe is read.
+        const ASKED: &str = "the test has asked for the events";
+        let mut log = self.log.as_ref().expect("a log");
+        log.write_all(format!("{ASKED}\n").as_bytes()).unwrap();
+        let mut lines = Vec::new();
+        loop {
+            let line = self.lines.recv_timeout(PATIENCE);
+            let line = line.unwrap_or_else(|_| panic!("the log is not read: {lines:?}"));
+            if line == ASKED {
+                break;
+            }
+            lines.push(line);
         }
-        all
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(500)) {
+            lines.push(line);
+        }
+        let event = |line: String| {
+            let event: LogEvent = serde_json::from_str(&line).expect("an event of the log");
+            (line, event)
+        };
+        lines.into_iter().map(event).collect()
     }
 }
 
@@ -789,6 +852,7 @@ struct Setup {
     _dir: tempfile::TempDir,
     dir: PathBuf,
     paths: SandyardPaths,
+    project: ProjectIdentity,
     pki: Pki,
     good: Fake,
     model_key: String,
@@ -801,16 +865,19 @@ impl Setup {
         let base = dir.path().to_path_buf();
         let paths = SandyardPaths::with_base(&base);
         private_dir(&base.join("share/sandyard"));
+        sandyard::upgrade::require(&paths).unwrap();
         let pki = Pki::new(&base);
         let (model_key, other_key) = (made_up_key(), made_up_key());
-        add_key(&paths, &model_binding(), &model_key);
-        add_key(&paths, &other_binding(), &other_key);
+        let project = new_project(&base.join("project"));
+        add_key(&paths, &project.worktree_root, &model_binding(), &model_key);
+        add_key(&paths, &project.worktree_root, &other_binding(), &other_key);
         let good = Fake::tls(&pki.good);
         good.point_at(&paths, &pki.ca);
         Self {
             _dir: dir,
             dir: base,
             paths,
+            project,
             pki,
             good,
             model_key,
@@ -820,7 +887,19 @@ impl Setup {
 
     fn plan(&self, yard: &str, servers: &[AllowedServer]) -> RoutePlan {
         let yard = YardId::new(yard).unwrap();
-        plan_routes(&self.paths, &"ab".repeat(32), &yard, &rules(servers, &[])).unwrap()
+        self.plan_for(&self.project, &yard, &rules(servers, &[]), None, &[])
+            .unwrap()
+    }
+
+    fn plan_for(
+        &self,
+        project: &ProjectIdentity,
+        yard: &YardId,
+        rules: &Rules,
+        preset: Option<PresetKind>,
+        skip_keys: &[String],
+    ) -> SandyardResult<RoutePlan> {
+        plan_project_routes(&self.paths, project, yard, rules, preset, skip_keys)
     }
 
     fn both(&self, yard: &str) -> RoutePlan {
@@ -877,6 +956,8 @@ fn a_run_gets_a_key_route_only_for_a_server_on_its_list() {
     assert_eq!(plan.bound_servers, [server(HOST), server(OTHER_HOST)]);
     let listed = [server(HOST), server(OTHER_HOST), server("shop.example")];
     assert_eq!(plan.without_bound(&listed), [server("shop.example")]);
+    let told = plan.told().without_bound(&listed);
+    assert_eq!(told, [server("shop.example")], "what the log names");
     let placeholder = variable(&plan, "SANDYARD_KEY_MODEL");
     assert!(placeholder.starts_with("sandyard-key-"), "{placeholder}");
     assert_eq!(placeholder.len(), "sandyard-key-".len() + 32);
@@ -918,15 +999,777 @@ fn a_run_gets_a_key_route_only_for_a_server_on_its_list() {
     // The control: without any key, the same list has no route either, and the plan is empty.
     let empty = tempdir();
     let paths = SandyardPaths::with_base(empty.path());
-    let plan = plan_routes(
+    let plan = plan_project_routes(
         &paths,
-        &"ab".repeat(32),
+        &setup.project,
         &YardId::new("yard-1").unwrap(),
         &rules(&listed, &[]),
+        None,
+        &[],
     )
     .unwrap();
     assert_eq!(plan, RoutePlan::default());
     let _ = &setup.dir;
+}
+
+/// The project of [`Setup`] with one commit, a linked worktree of it, and a clone of it.
+fn worktree_and_clone(setup: &Setup) -> [ProjectIdentity; 2] {
+    let git = |args: &[&str]| {
+        let made = helpers::git::git_command(&setup.project.worktree_root)
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.test"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&["worktree", "add", "-q", "../linked"]);
+    git(&["clone", "-q", ".", "../clone"]);
+    ["linked", "clone"]
+        .map(|name| sandyard::yards::identify_project(&setup.dir.join(name)).unwrap())
+}
+
+/// A key is planned only for a project with its grant, which a linked worktree shares and a
+/// clone does not. For any other project the key is as good as not stored: its server stays open
+/// for the sign-in of the agent, and it never makes the choice for a preset unclear.
+#[test]
+fn a_run_gets_only_the_keys_of_its_project() {
+    let setup = Setup::new();
+    let [linked, clone] = worktree_and_clone(&setup);
+    let claude = |name| {
+        binding(
+            name,
+            "api.anthropic.com",
+            "x-api-key",
+            &["POST"],
+            &["/v1/messages"],
+        )
+    };
+    let first = made_up_key();
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &claude("claude-a"),
+        &first,
+    );
+    let yard = YardId::new("yard-1").unwrap();
+    let listed = [server(HOST), server("api.anthropic.com")];
+    let rules = rules(&listed, &[]);
+    let plan = |project, preset| setup.plan_for(project, &yard, &rules, preset, &[]).unwrap();
+    for preset in [None, Some(PresetKind::Claude)] {
+        for project in [&setup.project, &linked] {
+            let plan = plan(project, preset);
+            assert_eq!(plan.names(), [route_name("claude-a"), route_name("model")]);
+            assert_eq!(plan.without_bound(&listed), []);
+            assert_eq!(plan.preset_key().is_some(), preset.is_some());
+        }
+        assert_eq!(plan(&clone, preset), RoutePlan::default());
+    }
+    // Also when no list names the server, and only the preset asks for the key.
+    let empty = Rules::default();
+    let by_preset = |project| {
+        let plan = setup.plan_for(project, &yard, &empty, Some(PresetKind::Claude), &[]);
+        plan.unwrap().names()
+    };
+    assert_eq!(by_preset(&linked), [route_name("claude-a")]);
+    assert_eq!(by_preset(&clone), [""; 0]);
+
+    // A key of its own for the same server: each project has exactly one, and its own.
+    add_key(
+        &setup.paths,
+        &clone.worktree_root,
+        &claude("claude-b"),
+        &made_up_key(),
+    );
+    for (project, name) in [(&linked, "claude-a"), (&clone, "claude-b")] {
+        let plan = plan(project, Some(PresetKind::Claude));
+        assert_eq!(plan.preset_key().unwrap().key_name, name);
+    }
+    // The control: two keys that the same project may use.
+    change_grant(
+        &setup.paths,
+        "claude-a",
+        &clone.worktree_root,
+        GrantChange::Grant,
+    );
+    let both = setup.plan_for(&clone, &yard, &rules, Some(PresetKind::Claude), &[]);
+    let refused = both.unwrap_err();
+    assert!(
+        refused.message.contains("(claude-a, claude-b)"),
+        "{refused}"
+    );
+    // One of them can be left out of one run.
+    let skip = ["claude-b".to_owned()];
+    let one = setup.plan_for(&clone, &yard, &rules, Some(PresetKind::Claude), &skip);
+    assert_eq!(one.unwrap().names(), [route_name("claude-a")]);
+
+    // After the last grant is gone, the key is for nobody, and refuses nobody.
+    for project in [&clone, &setup.project] {
+        change_grant(
+            &setup.paths,
+            "claude-a",
+            &project.worktree_root,
+            GrantChange::Revoke,
+        );
+    }
+    assert_eq!(
+        plan(&linked, Some(PresetKind::Claude)).names(),
+        [route_name("model")]
+    );
+}
+
+/// A key of 0.2 belongs to no project. It refuses the start that it matches, by a listed
+/// server or by the preset alone, until it is granted, removed, or left out of one run.
+#[test]
+fn a_key_without_a_project_refuses_only_the_starts_that_it_matches() {
+    let setup = Setup::new();
+    let [linked, clone] = worktree_and_clone(&setup);
+    let old = binding(
+        "old",
+        "api.anthropic.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    add_old_key(&setup.paths, &old, &made_up_key());
+    let yard = YardId::new("yard-1").unwrap();
+    let (listing, other) = (
+        rules(&[server("api.anthropic.com")], &[]),
+        rules(&[server(HOST)], &[]),
+    );
+    let claude = Some(PresetKind::Claude);
+    let skip = ["old".to_owned()];
+    let names = |project, rules, preset| {
+        let plan = setup.plan_for(project, &yard, rules, preset, &[]);
+        plan.map(|plan| plan.names())
+    };
+    // What has nothing to do with the key starts as ever.
+    assert_eq!(names(&linked, &other, None).unwrap(), [route_name("model")]);
+    let codex = names(&linked, &other, Some(PresetKind::Codex));
+    assert_eq!(codex.unwrap(), [route_name("model")]);
+    for (rules, preset) in [(&listing, None), (&other, claude), (&listing, claude)] {
+        for project in [&setup.project, &clone] {
+            // Skipping it for one run changes nothing for the next.
+            for _ in 0..2 {
+                let refused = names(project, rules, preset).unwrap_err();
+                assert_eq!(refused.kind, RefusalKind::KeyUnassigned);
+                assert!(refused.message.contains("`old`"), "{refused}");
+                let hint = refused.hint.unwrap();
+                for way in [
+                    "key grant old --project FOLDER",
+                    "key rm old",
+                    "--skip-key old",
+                ] {
+                    assert!(hint.contains(way), "{hint}");
+                }
+                let plan = setup
+                    .plan_for(project, &yard, rules, preset, &skip)
+                    .unwrap();
+                assert!(!plan.names().contains(&route_name("old")));
+                assert!(plan.preset_key().is_none());
+                // As without the key, the way to the server stays as the list says.
+                let direct = plan.without_bound(&rules.allowed_servers);
+                assert_eq!(plan.told().without_bound(&rules.allowed_servers), direct);
+                assert_eq!(
+                    direct.contains(&server("api.anthropic.com")),
+                    rules == &listing
+                );
+            }
+        }
+    }
+    // A wrong name is no skipped key.
+    for wrong in ["olt", "\u{1b}[2J"] {
+        let refused = setup.plan_for(&clone, &yard, &other, None, &[wrong.to_owned()]);
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind, RefusalKind::InvalidCommand);
+        assert!(
+            refused.message.starts_with("There is no key `"),
+            "{refused}"
+        );
+        assert!(!refused.message.contains('\u{1b}'), "{refused}");
+    }
+
+    // Granted to one project: it has the key at every start, and the clone starts without it.
+    change_grant(
+        &setup.paths,
+        "old",
+        &setup.project.worktree_root,
+        GrantChange::Grant,
+    );
+    for _ in 0..2 {
+        for preset in [None, claude] {
+            let plan = names(&linked, &listing, preset);
+            assert_eq!(plan.unwrap(), [route_name("old")]);
+            assert_eq!(names(&clone, &listing, preset).unwrap(), [""; 0]);
+        }
+    }
+    change_grant(
+        &setup.paths,
+        "old",
+        &setup.project.worktree_root,
+        GrantChange::Revoke,
+    );
+    assert_eq!(names(&linked, &listing, claude).unwrap(), [""; 0]);
+
+    // Removed instead: nothing is left that could refuse.
+    let second = binding(
+        "second",
+        "api.anthropic.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    add_old_key(&setup.paths, &second, &made_up_key());
+    let refused = names(&clone, &listing, None).unwrap_err();
+    assert_eq!(refused.kind, RefusalKind::KeyUnassigned);
+    run_key_rm_with(&setup.paths, "second", &mut io::sink()).unwrap();
+    assert_eq!(names(&clone, &listing, None).unwrap(), [""; 0]);
+}
+
+/// At the program itself, before anything is started: the refusal names the key and
+/// the ways out, nothing is asked, and `--skip-key` takes away only this one hurdle and says so.
+#[test]
+fn the_program_refuses_a_key_without_a_project_and_can_skip_it_once() {
+    let setup = Setup::new();
+    let tools = setup.dir.join("tools");
+    let marker = setup.dir.join("started");
+    private_dir(&tools);
+    let program = tools.join("claude");
+    helpers::write(&program, format!("#!/bin/sh\ntouch {marker:?}\n"), 0o755);
+    fs::create_dir_all(setup.paths.config_file.parent().unwrap()).unwrap();
+    fs::write(
+        &setup.paths.config_file,
+        format!("tool_dirs = [{tools:?}]\n"),
+    )
+    .unwrap();
+    private_dir(&setup.dir.join("runtime"));
+    let old = binding(
+        "old",
+        "api.anthropic.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    add_old_key(&setup.paths, &old, &made_up_key());
+    let run = |skip: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sandyard"));
+        command
+            .env_clear()
+            .env("HOME", &setup.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", setup.dir.join("config"))
+            .env("XDG_DATA_HOME", setup.dir.join("share"))
+            .env("XDG_STATE_HOME", setup.dir.join("state"))
+            .env("XDG_RUNTIME_DIR", setup.dir.join("runtime"))
+            .current_dir(&setup.project.worktree_root)
+            .stdin(Stdio::null())
+            .arg("run")
+            .args(skip)
+            .arg("claude");
+        let (code, _, err) = end(&mut command);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(!marker.exists(), "{err}");
+        err
+    };
+    let warning = "sandyard: warning: This run does not use the key `old`, and no other key serves \
+                   api.anthropic.com:443. The agent may use a sign-in that is stored in the yard \
+                   instead.\n";
+    let unused = "sandyard: warning: This run would not use the key `model` anyway, so leaving it \
+                  out changes nothing.\n";
+    for _ in 0..2 {
+        let err = run(&[]);
+        assert!(
+            err.starts_with("sandyard: refused: key-unassigned\n"),
+            "{err}"
+        );
+        assert!(err.contains("Key `old` is unassigned"), "{err}");
+        assert!(err.contains("--skip-key old"), "{err}");
+        // Without the route the agent needs a sign-in, and this yard has none.
+        let err = run(&["--skip-key", "old"]);
+        assert!(err.contains(warning) && !err.contains("anyway"), "{err}");
+        assert!(
+            err.contains("sandyard: refused: sign-in-required\n"),
+            "{err}"
+        );
+    }
+    let err = run(&["--skip-key", "model", "--skip-key", "old"]);
+    assert!(err.contains(warning) && err.contains(unused), "{err}");
+    let err = run(&["--skip-key", "olt"]);
+    assert!(
+        err.starts_with("sandyard: refused: invalid-command\n"),
+        "{err}"
+    );
+    assert!(!err.contains("warning"), "{err}");
+}
+
+/// Two projects with the same key run at the same time, each with its
+/// own route process. Every use asks for the grant again.
+#[test]
+fn a_revoked_grant_stops_the_next_request_of_that_project_only() {
+    let setup = Setup::new();
+    let [linked, clone] = worktree_and_clone(&setup);
+    let model = route_name("model");
+    let yard = YardId::new("yard-1").unwrap();
+    let rules = rules(&[server(HOST)], &[]);
+    let plan = |project| setup.plan_for(project, &yard, &rules, None, &[]).unwrap();
+    let ask = |routes: &mut Routes, placeholder: &str| {
+        let request = post(&model, "/v1/messages", &[("x-api-key", placeholder)], "{}");
+        routes.ask(&model, &request)
+    };
+    let last_key = || header_of(&setup.good.requests().pop().unwrap(), "x-api-key").unwrap();
+
+    let plan_a = plan(&setup.project);
+    let a = variable(&plan_a, "SANDYARD_KEY_MODEL");
+    let mut routes_a = Routes::start(&plan_a, "20261219-000000-f00a");
+    assert_eq!(ask(&mut routes_a, &a).status, 200);
+    // A linked worktree is the same project, and its run has a placeholder of its own.
+    let plan_linked = plan(&linked);
+    let own = variable(&plan_linked, "SANDYARD_KEY_MODEL");
+    let mut routes_linked = Routes::start(&plan_linked, "20261219-000000-f00e");
+    assert_eq!(ask(&mut routes_linked, &own).status, 200);
+    assert_eq!(last_key(), setup.model_key);
+
+    // The clone has no route. Even a route of its project that knows the placeholder of the first
+    // one brings nothing to the server.
+    assert_eq!(plan(&clone), RoutePlan::default());
+    let mut forged = plan_a.clone();
+    let RouteKind::Key { grant_id, .. } = &mut forged.routes[0].kind else {
+        panic!("no key route");
+    };
+    grant_id.clone_from(&clone.grant_id);
+    let mut routes_forged = Routes::start(&forged, "20261219-000000-f00f");
+    let sent = setup.good.requests().len();
+    let answered = ask(&mut routes_forged, &a);
+    assert_eq!(answered.refused().as_deref(), Some("grant-required"));
+    assert_eq!(setup.good.requests().len(), sent, "nothing may go out");
+
+    // Granted to the clone: from its next start it has the key, with its own placeholder.
+    change_grant(
+        &setup.paths,
+        "model",
+        &clone.worktree_root,
+        GrantChange::Grant,
+    );
+    let plan_b = plan(&clone);
+    let b = variable(&plan_b, "SANDYARD_KEY_MODEL");
+    let mut routes_b = Routes::start(&plan_b, "20261219-000000-f00b");
+    assert_eq!(ask(&mut routes_b, &b).status, 200);
+    assert_eq!(last_key(), setup.model_key);
+    // The placeholder of the other project is worth nothing here.
+    let sent = setup.good.requests().len();
+    assert_eq!(
+        ask(&mut routes_b, &a).refused().as_deref(),
+        Some("key-placeholder")
+    );
+
+    // A new key keeps both grants. Then one of them goes while both run.
+    let rotated = made_up_key();
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &model_binding(),
+        &rotated,
+    );
+    change_grant(
+        &setup.paths,
+        "model",
+        &clone.worktree_root,
+        GrantChange::Revoke,
+    );
+    assert_eq!(setup.good.requests().len(), sent);
+    let answered = ask(&mut routes_b, &b);
+    assert_eq!(answered.status, 403, "{}", answered.head);
+    assert_eq!(answered.refused().as_deref(), Some("grant-required"));
+    assert_eq!(setup.good.requests().len(), sent, "nothing may go out");
+    assert_eq!(ask(&mut routes_a, &a).status, 200);
+    assert_eq!(setup.good.requests().len(), sent + 1);
+    assert_eq!(last_key(), rotated);
+    // The control: with the grant back, the same route serves again.
+    change_grant(
+        &setup.paths,
+        "model",
+        &clone.worktree_root,
+        GrantChange::Grant,
+    );
+    assert_eq!(ask(&mut routes_b, &b).status, 200);
+    assert_eq!(last_key(), rotated);
+
+    let events = routes_b.events();
+    setup.assert_clean(&events, &[&a, &b, &rotated]);
+    let used: Vec<_> = key_events(&events)
+        .into_iter()
+        .map(|e| (e.0, e.4))
+        .collect();
+    let (yes, no) = (ConnectionDecision::Allowed, ConnectionDecision::Blocked);
+    let why = |code: &str| Some(code.to_owned());
+    assert_eq!(
+        used,
+        [
+            (yes, None),
+            (no, why("key-placeholder")),
+            (no, why("grant-required")),
+            (yes, None)
+        ]
+    );
+}
+
+/// Two projects, each with a key of its own for the server of the same preset: each sends its own,
+/// with the variable that the agent reads.
+#[test]
+fn each_project_sends_its_own_key_for_the_same_preset() {
+    let setup = Setup::new();
+    let [linked, clone] = worktree_and_clone(&setup);
+    let cert = leaf(&setup.dir, "trusted", "claude", &["api.anthropic.com"]);
+    let claude = Fake::tls(&cert);
+    claude.point_at(&setup.paths, &setup.pki.ca);
+    let yard = YardId::new("yard-1").unwrap();
+    let mut running = Vec::new();
+    for (name, project) in [("claude-a", &setup.project), ("claude-b", &clone)] {
+        let bound = binding(
+            name,
+            "api.anthropic.com",
+            "x-api-key",
+            &["POST"],
+            &["/v1/messages"],
+        );
+        let key = made_up_key();
+        add_key(&setup.paths, &project.worktree_root, &bound, &key);
+        running.push((name, key));
+    }
+    let mut sent = Vec::new();
+    for ((name, key), project) in running.iter().zip([&linked, &clone]) {
+        let preset = Some(PresetKind::Claude);
+        let plan = setup.plan_for(project, &yard, &Rules::default(), preset, &[]);
+        let plan = plan.unwrap();
+        let mut routes = Routes::start(&plan, &format!("20261219-000000-{}", &name[..4]));
+        let placeholder = variable(&plan, "ANTHROPIC_API_KEY");
+        let request = post(
+            &route_name(name),
+            "/v1/messages",
+            &[("x-api-key", &placeholder)],
+            "{}",
+        );
+        let answered = routes.ask(&route_name(name), &request);
+        assert_eq!(answered.status, 200, "{}", answered.head);
+        sent.push(Some(key.clone()));
+        let seen = claude.requests();
+        let seen: Vec<_> = seen.iter().map(|r| header_of(r, "x-api-key")).collect();
+        assert_eq!(seen, sent);
+    }
+}
+
+/// The grant, the key and its binding are asked again after the connection is there. The server
+/// waits before its TLS, so the owner changes something exactly while the route connects. A request
+/// that is refused from the beginning makes no connection at all.
+#[test]
+fn what_changes_while_the_route_connects_still_counts() {
+    let setup = Setup::new();
+    let (arrived, connected) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (arrived, wait) = (Mutex::new(arrived), Mutex::new(wait));
+    let late = Fake::tls_after(&setup.pki.good, move || {
+        let _ = arrived.lock().unwrap().send(());
+        let _ = wait.lock().unwrap().recv_timeout(PATIENCE);
+    });
+    late.point_at(&setup.paths, &setup.pki.ca);
+    let (paths, root) = (&setup.paths, setup.project.worktree_root.as_path());
+    let model = route_name("model");
+    let plan = setup.plan("yard-1", &[server(HOST)]);
+    let placeholder = variable(&plan, "SANDYARD_KEY_MODEL");
+    let request = post(&model, "/v1/messages", &[("x-api-key", &placeholder)], "{}");
+    let mut routes = Routes::start(&plan, "20261219-000000-f010");
+    let rotated = made_up_key();
+    let changed = |change: &dyn Fn(&mut KeyBinding)| {
+        let mut binding = model_binding();
+        change(&mut binding);
+        add_key(paths, root, &binding, &setup.model_key);
+    };
+    let revoke = || change_grant(paths, "model", root, GrantChange::Revoke);
+    let grant = || change_grant(paths, "model", root, GrantChange::Grant);
+    let restore = || changed(&|_| ());
+    type Case<'a> = (&'a dyn Fn(), Result<&'a str, &'a str>, &'a dyn Fn());
+    let cases: [Case; 6] = [
+        (&|| (), Ok(&setup.model_key), &|| ()),
+        (
+            &|| add_key(paths, root, &model_binding(), &rotated),
+            Ok(&rotated),
+            &|| (),
+        ),
+        (&revoke, Err("grant-required"), &grant),
+        (
+            &|| changed(&|b| b.host = "elsewhere.example.com".to_owned()),
+            Err("key-rebound"),
+            &restore,
+        ),
+        (
+            &|| changed(&|b| b.paths = vec!["/v1/other".to_owned()]),
+            Err("key-path"),
+            &restore,
+        ),
+        (
+            &|| run_key_rm_with(paths, "model", &mut io::sink()).unwrap(),
+            Err("key-missing"),
+            &restore,
+        ),
+    ];
+    for (change, expected, undo) in cases {
+        let before = late.requests().len();
+        let answered = thread::scope(|scope| {
+            let asked = scope.spawn(|| routes.ask(&model, &request));
+            connected
+                .recv_timeout(PATIENCE)
+                .expect("the route connects");
+            change();
+            go.send(()).unwrap();
+            asked.join().unwrap()
+        });
+        let sent = late.requests().split_off(before);
+        match expected {
+            Ok(key) => {
+                assert_eq!(answered.status, 200, "{}", answered.head);
+                assert_eq!(sent.len(), 1);
+                assert_eq!(header_of(&sent[0], "x-api-key").as_deref(), Some(key));
+            }
+            Err(why) => {
+                assert_eq!(answered.refused().as_deref(), Some(why));
+                assert_eq!(sent.len(), 0, "{why}: nothing may go out");
+            }
+        }
+        undo();
+    }
+    revoke();
+    go.send(()).unwrap();
+    let answered = routes.ask(&model, &request);
+    assert_eq!(answered.refused().as_deref(), Some("grant-required"));
+    assert!(connected.try_recv().is_err(), "it must not have connected");
+}
+
+/// The launcher writes down what it has told the owner, and the supervisor starts only with the
+/// same keys, whichever way they have changed in between.
+#[test]
+fn a_start_is_refused_when_the_keys_are_not_the_told_ones() {
+    let setup = Setup::new();
+    let [_, clone] = worktree_and_clone(&setup);
+    let (paths, root) = (&setup.paths, setup.project.worktree_root.as_path());
+    let shop = binding("shop", "shop.example", "x-api-key", &["POST"], &["/v1/"]);
+    add_key(paths, &clone.worktree_root, &shop, &made_up_key());
+    let yard = YardId::new("yard-1").unwrap();
+    let mut listed = [HOST, OTHER_HOST, "shop.example", "new.example.com"]
+        .map(server)
+        .to_vec();
+    listed.push(AllowedServer {
+        host: OTHER_HOST.to_owned(),
+        port: 8443,
+    });
+    let rules = rules(&listed, &[]);
+    let launcher = |skip: &[String]| {
+        let plan = setup.plan_for(&setup.project, &yard, &rules, None, skip);
+        plan.unwrap().told()
+    };
+    let supervisor = |routes: &ToldRoutes, skip: &[String]| {
+        let access = StartAccess {
+            skip_keys: skip.to_vec(),
+            routes: routes.clone(),
+            ..Default::default()
+        };
+        plan_told_routes(paths, &setup.project, &yard, &rules, None, &access)
+    };
+    let refuses = |routes: &ToldRoutes, skip: &[String]| {
+        let refused = supervisor(routes, skip).unwrap_err();
+        assert_eq!(refused.kind, RefusalKind::YardBusy);
+        assert!(
+            refused.message.contains("changed while this run started"),
+            "{refused}"
+        );
+        assert_eq!(refused.hint.as_deref(), Some("Start it again."));
+    };
+    let other = |change: &dyn Fn(&mut KeyBinding)| {
+        let mut binding = other_binding();
+        change(&mut binding);
+        add_key(paths, root, &binding, &setup.other_key);
+    };
+    let new = binding("new", "new.example.com", "x-api-key", &["POST"], &["/v1/"]);
+    let back = || other(&|_| ());
+    let changes: [[&dyn Fn(); 2]; 5] = [
+        [
+            &|| change_grant(paths, "shop", root, GrantChange::Grant),
+            &|| change_grant(paths, "shop", root, GrantChange::Revoke),
+        ],
+        [&|| add_key(paths, root, &new, &made_up_key()), &|| {
+            run_key_rm_with(paths, "new", &mut io::sink()).unwrap()
+        }],
+        [&|| other(&|b| b.host = "new.example.com".to_owned()), &back],
+        [&|| other(&|b| b.port = 8443), &back],
+        // The command line of a preset can name the header.
+        [&|| other(&|b| b.header = "X-Other".to_owned()), &back],
+    ];
+    for [change, undo] in changes {
+        let before = launcher(&[]);
+        assert_eq!(supervisor(&before, &[]).unwrap().told(), before);
+        change();
+        refuses(&before, &[]);
+        let after = launcher(&[]);
+        assert_eq!(supervisor(&after, &[]).unwrap().told(), after);
+        undo();
+        refuses(&after, &[]);
+        supervisor(&before, &[]).unwrap();
+    }
+    // Another secret changes nothing of what was told.
+    let told = launcher(&[]);
+    add_key(paths, root, &model_binding(), &made_up_key());
+    supervisor(&told, &[]).unwrap();
+    // Both must leave out the same keys.
+    let skip = ["model".to_owned()];
+    let skipping = launcher(&skip);
+    assert_eq!(skipping.keys.len() + 1, told.keys.len());
+    supervisor(&skipping, &skip).unwrap();
+    refuses(&skipping, &[]);
+    refuses(&told, &skip);
+    // A start file that says nothing of routes starts no run that has one.
+    refuses(&ToldRoutes::default(), &[]);
+}
+
+/// What the warning of `--skip-key` is made of.
+#[test]
+fn a_skipped_key_says_what_the_run_does_without_it() {
+    let setup = Setup::new();
+    let [_, clone] = worktree_and_clone(&setup);
+    let host = "api.anthropic.com";
+    let claude = |name| binding(name, host, "x-api-key", &["POST"], &["/v1/messages"]);
+    let root = setup.project.worktree_root.as_path();
+    add_key(&setup.paths, root, &claude("a"), &made_up_key());
+    add_key(&setup.paths, root, &claude("b"), &made_up_key());
+    let yard = YardId::new("yard-1").unwrap();
+    let skipped = |project, names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+        let claude = Some(PresetKind::Claude);
+        let plan = setup.plan_for(project, &yard, &Rules::default(), claude, &names);
+        plan.unwrap().skipped
+    };
+    let is = |name: &str, what| (name.to_owned(), what);
+    let others = SkippedKey::Others(server(host), vec!["a".to_owned()]);
+    let none = || SkippedKey::NoOther(server(host));
+    let project = &setup.project;
+    assert_eq!(skipped(project, &["b"]), [is("b", others)]);
+    assert_eq!(
+        skipped(project, &["a", "b", "a"]),
+        [is("a", none()), is("b", none())]
+    );
+    // Its server is in no list, or the project could not use it anyway.
+    let unused = || is("model", SkippedKey::NotUsed);
+    assert_eq!(skipped(project, &["model", "b"])[0], unused());
+    assert_eq!(skipped(&clone, &["a"]), [is("a", SkippedKey::NotUsed)]);
+}
+
+/// After an interrupted update a message names only what works, and every name of `key ls` can be
+/// left out of a run.
+#[test]
+fn an_interrupted_update_still_has_a_way_out() {
+    let setup = Setup::new();
+    let paths = &setup.paths;
+    let root = setup.project.worktree_root.as_path();
+    let old = binding(
+        "old",
+        "api.anthropic.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    add_old_key(paths, &old, &made_up_key());
+    let mark = |name: &str| {
+        let file = keys_dir_path(paths)
+            .unwrap()
+            .join(format!(".pending.{name}"));
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let yard = YardId::new("yard-1").unwrap();
+    let plan = |skip: &[&str]| {
+        let skip: Vec<_> = skip.iter().map(|name| (*name).to_owned()).collect();
+        let claude = Some(PresetKind::Claude);
+        setup.plan_for(&setup.project, &yard, &Rules::default(), claude, &skip)
+    };
+    let hint = || {
+        let refused = plan(&[]).unwrap_err();
+        assert_eq!(refused.kind, RefusalKind::KeyUnassigned);
+        refused.hint.unwrap()
+    };
+    let grant = || {
+        let (grant, out) = (GrantChange::Grant, &mut io::sink());
+        run_key_grant_change_with(paths, "old", Some(root), grant, out, None)
+    };
+    assert!(hint().contains("sandyard key grant old"));
+    mark("old");
+    // The control: this is why the hint must not name it.
+    assert_eq!(grant().unwrap_err().kind, RefusalKind::MissingProtection);
+    let said = hint();
+    assert!(!said.contains("key grant"), "{said}");
+    for way in [
+        "key add old --project FOLDER",
+        "key rm old",
+        "--skip-key old",
+    ] {
+        assert!(said.contains(way), "{said}");
+    }
+    plan(&["old"]).unwrap();
+
+    // Only a marker, and only a secret.
+    mark("ghost");
+    let lost = binding(
+        "lost",
+        "lost.example.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/"],
+    );
+    add_key(paths, root, &lost, &made_up_key());
+    fs::remove_file(scoped_keys_dir_path(paths).unwrap().join("lost.json")).unwrap();
+    let mut list = Vec::new();
+    run_key_ls_with(paths, &mut list).unwrap();
+    let list = String::from_utf8(list).unwrap();
+    for name in ["ghost", "lost"] {
+        assert!(list.lines().any(|line| line.starts_with(name)), "{list}");
+        let skipped = plan(&["old", name]).unwrap().skipped;
+        assert_eq!(skipped[1], (name.to_owned(), SkippedKey::NotUsed));
+    }
+    assert!(plan(&["old", "nobody"]).is_err());
+
+    // The first way that the hint names.
+    add_key(paths, root, &old, &made_up_key());
+    assert!(plan(&[]).unwrap().preset_key().is_some());
+}
+
+/// A plan that names no project starts no route process, so a start file of another version can
+/// never bring in a key route that asks nobody.
+#[test]
+fn a_key_route_without_a_project_does_not_start() {
+    let setup = Setup::new();
+    let plan = setup.plan("yard-1", &[server(HOST)]);
+    drop(Routes::start(&plan, "20261219-000000-f00c"));
+    let spec = RouteSpec {
+        run_id: RunId::new("20261219-000000-f00d").unwrap(),
+        routes: plan.routes,
+    };
+    let start = |spec: &RouteSpec| {
+        let (_filter, link) = route_link().unwrap();
+        let (_events, writer) = io::pipe().unwrap();
+        let program = Path::new(env!("CARGO_BIN_EXE_sandyard"));
+        spawn_route_process(program, spec, link, writer.into()).map(drop)
+    };
+    start(&spec).unwrap();
+    let mut json = serde_json::to_value(&spec).unwrap();
+    for wrong in ["", "ab", &"g".repeat(64)] {
+        json["routes"][0]["kind"]["grant_id"] = wrong.into();
+        let spec = serde_json::from_value(json.clone()).unwrap();
+        let refused = start(&spec).unwrap_err();
+        assert!(
+            refused.message.contains("project grant identifier"),
+            "{refused}"
+        );
+    }
+    let kind = json["routes"][0]["kind"].as_object_mut().unwrap();
+    kind.remove("grant_id");
+    assert!(serde_json::from_value::<RouteSpec>(json).is_err());
 }
 
 /// F67 and F30: with the placeholder, the fake server with a good certificate gets the real key,
@@ -1229,7 +2072,12 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
 
     // F71: a changed key is used from the next request, without a new run.
     let rotated = made_up_key();
-    add_key(&setup.paths, &model_binding(), &rotated);
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &model_binding(),
+        &rotated,
+    );
     assert_eq!(routes.ask(&model, &ok(&mine)).status, 200);
     let last = setup.good.requests().pop().unwrap();
     assert_eq!(header_of(&last, "x-api-key"), Some(rotated.clone()));
@@ -1237,7 +2085,7 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
     let before = setup.good.requests().len();
     let mut moved = model_binding();
     moved.host = "elsewhere.example.com".to_owned();
-    add_key(&setup.paths, &moved, &rotated);
+    add_key(&setup.paths, &setup.project.worktree_root, &moved, &rotated);
     let answered = routes.ask(&model, &ok(&mine));
     assert_eq!(
         answered.refused().as_deref(),
@@ -1248,7 +2096,7 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
     // Bound to the same host on another port since the start: refused too, as re-bound.
     let mut moved = model_binding();
     moved.port = 8443;
-    add_key(&setup.paths, &moved, &rotated);
+    add_key(&setup.paths, &setup.project.worktree_root, &moved, &rotated);
     let answered = routes.ask(&model, &ok(&mine));
     assert_eq!(
         answered.refused().as_deref(),
@@ -1257,12 +2105,22 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
         answered.head
     );
     // Bound back, it works again: the check is made at each request.
-    add_key(&setup.paths, &model_binding(), &rotated);
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &model_binding(),
+        &rotated,
+    );
     assert_eq!(routes.ask(&model, &ok(&mine)).status, 200);
     // A narrower binding applies at once too.
     let mut narrow = model_binding();
     narrow.paths = vec!["/v1/messages/count_tokens".to_owned()];
-    add_key(&setup.paths, &narrow, &rotated);
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &narrow,
+        &rotated,
+    );
     let answered = routes.ask(&model, &ok(&mine));
     assert_eq!(
         answered.refused().as_deref(),
@@ -1270,7 +2128,12 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
         "{}",
         answered.head
     );
-    add_key(&setup.paths, &model_binding(), &rotated);
+    add_key(
+        &setup.paths,
+        &setup.project.worktree_root,
+        &model_binding(),
+        &rotated,
+    );
     // A key that was taken away is refused.
     run_key_rm_with(&setup.paths, "model", &mut io::sink()).unwrap();
     let answered = routes.ask(&model, &ok(&mine));
@@ -1348,6 +2211,71 @@ fn the_placeholder_and_the_binding_are_checked_at_each_insertion() {
     // Four requests went through the other route processes.
     assert_eq!(allowed, setup.good.requests().len() - 4, "{keys:?}");
     let _ = &setup.dir;
+}
+
+/// A key that is stored, but cannot be read at the moment, is not called missing: while another
+/// command holds the key store, and when `systemd-creds` does not decrypt the key (as with a busy
+/// security chip), the route answers `key-internal`, whose row says to try again. A key whose
+/// secret is gone is still called missing.
+#[test]
+fn a_key_that_cannot_be_read_at_the_moment_is_not_called_missing() {
+    let setup = Setup::new();
+    let plan = setup.both("yard-1");
+    let mine = variable(&plan, "SANDYARD_KEY_MODEL");
+    let mut routes = Routes::start(&plan, "20261222-000000-k05a");
+    let model = route_name("model");
+    let request = post(&model, "/v1/messages", &[("x-api-key", &mine)], "{}");
+    let mut ask = |what: &str, expected: Option<&str>| {
+        let before = setup.good.requests().len();
+        let answered = routes.ask(&model, &request);
+        assert_eq!(answered.refused().as_deref(), expected, "{what}");
+        let (status, sent) = if expected.is_some() {
+            (503, 0)
+        } else {
+            (200, 1)
+        };
+        assert_eq!(answered.status, status, "{what}: {}", answered.head);
+        assert_eq!(setup.good.requests().len(), before + sent, "{what}");
+    };
+    ask("the control before", None);
+
+    // Another command holds the key store for longer than the route waits for it.
+    let keys = File::open(keys_dir_path(&setup.paths).unwrap()).unwrap();
+    keys.lock().unwrap();
+    ask("a busy key store", Some("key-internal"));
+    drop(keys);
+    ask("the control after the busy key store", None);
+
+    // The secret is there, encrypted, and `systemd-creds` does not decrypt it.
+    let file = sandyard::secrets::secrets_dir_path(&setup.paths)
+        .unwrap()
+        .join("api-key.model");
+    let stored = fs::read(&file).unwrap();
+    fs::write(
+        &file,
+        b"sandyard-secret-v1:systemd-creds\nbm90IGEgY3JlZGVudGlhbA==",
+    )
+    .unwrap();
+    ask("a key that is not decrypted", Some("key-internal"));
+    fs::write(&file, &stored).unwrap();
+    ask("the control after the key that was not decrypted", None);
+
+    // Without its secret the key is missing, as before.
+    fs::remove_file(&file).unwrap();
+    ask("a key without its secret", Some("key-missing"));
+
+    let events = routes.events();
+    setup.assert_clean(&events, &[&mine]);
+    let reasons: Vec<_> = key_events(&events).into_iter().map(|e| e.4).collect();
+    let (busy, missing) = (
+        Some("key-internal".to_owned()),
+        Some("key-missing".to_owned()),
+    );
+    assert_eq!(
+        reasons,
+        [None, busy.clone(), None, busy, None, missing],
+        "the log"
+    );
 }
 
 /// F69: on an active key route, every other credential that the yard sends is taken out, in
@@ -1508,6 +2436,7 @@ fn a_server_on_an_address_of_this_computer_is_never_reached() {
     let dir = tempdir();
     let paths = SandyardPaths::with_base(dir.path());
     private_dir(&dir.path().join("share/sandyard"));
+    sandyard::upgrade::require(&paths).unwrap();
     let shop = binding(
         "shop",
         "shop.example",
@@ -1515,13 +2444,14 @@ fn a_server_on_an_address_of_this_computer_is_never_reached() {
         &["POST"],
         &["/v1/messages"],
     );
-    add_key(&paths, &shop, &made_up_key());
+    let project = new_project(&dir.path().join("project"));
+    add_key(&paths, &project.worktree_root, &shop, &made_up_key());
     let yard = YardId::new("yard-1").unwrap();
     let address: IpAddr = "51.15.20.30".parse().unwrap();
     let name = route_name("shop");
     for (own, refused) in [(vec![], "key-tls"), (vec![address], "key-server")] {
         let rules = rules(&[server("shop.example")], &own);
-        let plan = plan_routes(&paths, &"ab".repeat(32), &yard, &rules).unwrap();
+        let plan = plan_project_routes(&paths, &project, &yard, &rules, None, &[]).unwrap();
         let placeholder = variable(&plan, "SANDYARD_KEY_SHOP");
         let mut routes = Routes::start(&plan, "20261216-000000-k02j");
         let request = post(&name, "/v1/messages", &[("x-api-key", &placeholder)], "{}");
@@ -1671,7 +2601,7 @@ fn in_a_yard_the_key_route_works_and_the_key_never_enters() {
     // With the key.
     let first = made_up_key();
     let second = made_up_key();
-    add_key(&paths, &shop, &first);
+    add_key(&paths, &owner.base.join("project"), &shop, &first);
     fake.point_at(&paths, &pki.ca);
     // A marker for each place of the scan: a file and memory, a child's environment, and the
     // traced traffic.
@@ -1787,7 +2717,7 @@ PY
     while fake.requests().is_empty() && started.elapsed() < Duration::from_secs(60) {
         thread::sleep(Duration::from_millis(100));
     }
-    add_key(&paths, &shop, &second);
+    add_key(&paths, &owner.base.join("project"), &shop, &second);
     fs::write(owner.home("yard-1").join("rotated"), "").unwrap();
     let output = helpers::owner::wait(child);
     let (code, _, err) = helpers::owner::words(output);
@@ -1978,8 +2908,8 @@ fn start_message_names_non_preset_key_routes_and_github_warning() {
         &["GET"],
         &["/repos/"],
     );
-    add_key(&paths, &stripe, &made_up_key());
-    add_key(&paths, &gh, &made_up_key());
+    add_key(&paths, &owner.base.join("project"), &stripe, &made_up_key());
+    add_key(&paths, &owner.base.join("project"), &gh, &made_up_key());
 
     // Both allowed servers are bound to key routes and there is no preset. The start message
     // must NOT claim the yard reaches no servers, must name both key routes with their hosts,
@@ -2037,5 +2967,380 @@ fn start_message_names_non_preset_key_routes_and_github_warning() {
         !stderr.contains("GitHub is on the list"),
         "unexpected GitHub warning:\n{stderr}"
     );
+    owner.nothing_is_left();
+}
+
+/// In whole yards, without a preset. The launcher and the supervisor each plan the
+/// routes, so a skipped key must be missing in the start message and in the yard.
+#[test]
+fn a_skipped_key_is_neither_in_the_message_nor_in_the_yard() {
+    let Some(owner) = Owner::new() else { return };
+    let paths = owner.paths();
+    private_dir(paths.yards_dir.parent().unwrap());
+    sandyard::upgrade::require(&paths).unwrap();
+    let project = owner.base.join("project");
+    let clone = owner.base.join("clone");
+    let cloned = helpers::git::git_command(&owner.base)
+        .args(["clone", "-q", "project", "clone"])
+        .status();
+    assert!(cloned.unwrap().success());
+    let stripe = binding(
+        "stripe",
+        "api.stripe.com",
+        "Authorization",
+        &["POST"],
+        &["/v1/"],
+    );
+    add_old_key(&paths, &stripe, &made_up_key());
+    let message = "Key \"stripe\" serves api.stripe.com through a key route;";
+    let script = "{ env | grep '^SANDYARD_KEY_'; cat /run/sandyard/yard.json; } > ~/seen";
+    let shell = ["--", "/bin/sh", "-c", script];
+    let start = |words: &[&str]| end(&mut owner.run(&[words, &shell].concat()));
+    // Starts, and returns whether the message and the yard have the key.
+    let has_key = |yard: &str, words: &[&str]| {
+        let (code, _, err) = start(&[&["--yard", yard], words].concat());
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            err.contains("This run does not use the key `stripe`"),
+            !words.is_empty() && words.contains(&"--skip-key"),
+            "{err}"
+        );
+        let seen = fs::read_to_string(owner.home(yard).join("seen")).unwrap();
+        let in_yard = [
+            seen.contains("SANDYARD_KEY_STRIPE="),
+            seen.contains("SANDYARD_KEY_STRIPE_URL="),
+            !seen.contains("\"routes\":[]"),
+        ];
+        assert!(in_yard.iter().all(|has| *has == in_yard[0]), "{seen}");
+        assert_eq!(err.contains(message), in_yard[0], "{err}\n{seen}");
+        // Without the route the server is on the list as any other one.
+        let list = err.lines().find(|l| l.starts_with("Servers on the list: "));
+        let direct = list.is_some_and(|l| l.contains("api.stripe.com"));
+        assert_eq!(direct, !in_yard[0], "{err}");
+        in_yard[0]
+    };
+    // A run that has nothing to do with the key starts.
+    owner.rules("");
+    let (code, _, err) = start(&[]);
+    assert_eq!(code, Some(0), "{err}");
+    owner.rules("allowed_servers = [\"api.stripe.com\"]\n");
+    let runs = owner.runs();
+    let is_refused = || {
+        let (code, _, err) = start(&[]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.starts_with("sandyard: refused: key-unassigned\n"),
+            "{err}"
+        );
+    };
+    is_refused();
+    assert_eq!(owner.runs(), runs, "nothing may have started");
+    assert!(!has_key("yard-1", &["--skip-key", "stripe"]));
+    is_refused();
+
+    // Granted: the project has it at every start, and the clone starts without it.
+    let other = clone.to_str().unwrap();
+    change_grant(&paths, "stripe", &project, GrantChange::Grant);
+    for _ in 0..2 {
+        assert!(has_key("yard-1", &[]));
+        assert!(!has_key("clone-1", &["--project", other]));
+    }
+    // Also a granted key can be left out of one run.
+    assert!(!has_key("yard-1", &["--skip-key", "stripe"]));
+    assert!(has_key("yard-1", &[]));
+
+    // No agent can change a grant: its yard has neither the store nor the way to it.
+    let store = paths
+        .yards_dir
+        .with_file_name("keys")
+        .join("scoped/stripe.json");
+    let before = fs::read(&store).unwrap();
+    let write = format!("printf '' >> {store:?}");
+    let sh = |script: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .unwrap()
+    };
+    assert!(sh(&write).status.success(), "the control, outside");
+    let (code, _, err) = end(&mut owner.script(&write));
+    assert_ne!(code, Some(0), "{err}");
+    let reason = err
+        .lines()
+        .any(|l| l.contains("stripe.json") && l.contains("nonexistent"));
+    assert!(reason || err.contains("No such file or directory"), "{err}");
+    assert_eq!(fs::read(&store).unwrap(), before);
+
+    change_grant(&paths, "stripe", &project, GrantChange::Revoke);
+    for _ in 0..2 {
+        assert!(!has_key("yard-1", &[]));
+    }
+    owner.nothing_is_left();
+}
+
+/// With a saved sign-in, in whole yards: a key of 0.2 refuses Claude before it starts, a run
+/// without the key takes the sign-in, and after the grant one project has the key and the other one
+/// its sign-in. A `claude` of the test shows what it was given.
+#[test]
+fn a_key_without_a_project_never_replaces_the_sign_in_silently() {
+    let Some(owner) = Owner::new() else {
+        return;
+    };
+    let program = owner.program(
+        "tools/claude",
+        "#!/bin/sh\n{ echo started; env | grep '^ANTHROPIC_' || true; } > ~/seen\n",
+    );
+    owner.rules(&format!("tool_dirs = [{:?}]\n", program.parent().unwrap()));
+    let paths = owner.paths();
+    private_dir(paths.yards_dir.parent().unwrap());
+    sandyard::upgrade::require(&paths).unwrap();
+    let cloned = helpers::git::git_command(&owner.base)
+        .args(["clone", "-q", "project", "clone"])
+        .status();
+    assert!(cloned.unwrap().success());
+    let [project, clone] = ["project", "clone"].map(|name| owner.base.join(name));
+    let yards = [("claude-a", &project), ("claude-b", &clone)];
+    // Two yards that have started before, each with a sign-in of its own.
+    for (yard, project) in yards {
+        // With the agent itself, because a yard belongs to the agent of its first start, and in a
+        // window, because without one Claude Code has to have its sign-in already.
+        let place = ["--yard", yard, "--project", project.to_str().unwrap()];
+        let mut window = Window::new(50, 200);
+        let mut launcher = window.start(&mut owner.run(&[&place[..], &["claude"]].concat()));
+        window.read_to("The command has ended.\r\n");
+        assert_eq!(launcher.end().code(), Some(0));
+        let file = owner.home(yard).join(".claude/.credentials.json");
+        private_dir(file.parent().unwrap());
+        let sign_in = r#"{"claudeAiOauth":{"accessToken":"made-up","refreshToken":"made-up"}}"#;
+        fs::write(&file, sign_in).unwrap();
+    }
+    let start = |(yard, project): (&str, &PathBuf), skip: &[&str]| {
+        let seen = owner.home(yard).join("seen");
+        let _ = fs::remove_file(&seen);
+        let place = ["--yard", yard, "--project", project.to_str().unwrap()];
+        let mut command = owner.run(&[&place[..], skip, &["claude"]].concat());
+        let (code, _, err) = end(command.stdin(Stdio::null()));
+        (code, err, fs::read_to_string(seen).unwrap_or_default())
+    };
+    let old = binding(
+        "anthropic",
+        "api.anthropic.com",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    add_old_key(&paths, &old, "sk-ant-api03-made-up-key-of-0-2");
+    for yard in yards {
+        for _ in 0..2 {
+            let (code, err, seen) = start(yard, &[]);
+            assert_eq!(code, Some(1), "{err}");
+            assert!(
+                err.starts_with("sandyard: refused: key-unassigned\n"),
+                "{err}"
+            );
+            assert_eq!(seen, "", "Claude must not have started");
+            let (code, err, seen) = start(yard, &["--skip-key", "anthropic"]);
+            assert_eq!((code, seen.as_str()), (Some(0), "started\n"), "{err}");
+            assert!(err.contains("The agent may use a sign-in"), "{err}");
+        }
+    }
+    change_grant(&paths, "anthropic", &project, GrantChange::Grant);
+    for _ in 0..2 {
+        let (code, err, seen) = start(yards[0], &[]);
+        assert_eq!(code, Some(0), "{err}");
+        let url = "ANTHROPIC_BASE_URL=http://anthropic.key.sandyard.internal\n";
+        assert!(
+            seen.contains(url) && seen.contains("ANTHROPIC_API_KEY="),
+            "{seen}"
+        );
+        let (code, err, seen) = start(yards[1], &[]);
+        assert_eq!((code, seen.as_str()), (Some(0), "started\n"), "{err}");
+        assert!(!err.contains("key-"), "{err}");
+    }
+    owner.nothing_is_left();
+}
+
+/// Two running yards of two projects share one key, and the grant of one is taken away between its
+/// two requests. Before it had the grant, the placeholder of the other one was worth nothing there. Only the step "All tests of the supervisor" of `ci.yml` has
+/// `shop.example` on a "public" address.
+#[test]
+fn a_grant_taken_away_stops_the_key_in_the_running_yard_of_that_project() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let paths = owner.paths();
+    private_dir(paths.yards_dir.parent().unwrap());
+    sandyard::upgrade::require(&paths).unwrap();
+    let project = owner.base.join("project");
+    let clone = owner.base.join("clone");
+    let cloned = helpers::git::git_command(&owner.base)
+        .args(["clone", "-q", "project", "clone"])
+        .status();
+    assert!(cloned.unwrap().success());
+    let dir = tempdir();
+    let pki = Pki::new(dir.path());
+    let fake = Fake::tls(&pki.good);
+    owner.rules("allowed_servers = [\"shop.example\"]\n");
+    let shop = binding(
+        "shop",
+        "shop.example",
+        "x-api-key",
+        &["POST"],
+        &["/v1/messages"],
+    );
+    let (first, second) = (made_up_key(), made_up_key());
+    add_key(&paths, &project, &shop, &first);
+    fake.point_at(&paths, &pki.ca);
+    let script = r#"
+        echo "$SANDYARD_KEY_SHOP" > ~/placeholder
+        ask() { curl -s --max-time 20 -o ~/body -w '%{http_code}' -H "x-api-key: $SANDYARD_KEY_SHOP" \
+            -d '{}' "$SANDYARD_KEY_SHOP_URL/v1/messages"; }
+        echo "one $(ask)" > ~/one
+        n=0; until [ -e ~/go ]; do n=$((n+1)); [ $n -lt 600 ] || exit 9; sleep 0.1; done
+        echo "two $(ask) $(cat ~/body)" > ~/two"#;
+    let yards = [("a-1", &project), ("b-1", &clone)];
+    let start = |(yard, project): (&str, &PathBuf), script: &str| {
+        let project = project.to_str().unwrap();
+        let shell = ["--", "/bin/sh", "-c", script];
+        let mut command =
+            owner.run(&[&["--yard", yard, "--project", project], &shell[..]].concat());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let ended = |child| {
+        let (code, _, err) = helpers::owner::words(helpers::owner::wait(child));
+        assert_eq!(code, Some(0), "{err}");
+    };
+    let said = |yard: &str, name: &str| {
+        fs::read_to_string(owner.home(yard).join(name)).unwrap_or_default()
+    };
+    let has_asked = |yard: &str| {
+        let began = Instant::now();
+        while said(yard, "one").is_empty() && began.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let first_yard = start(yards[0], script);
+    has_asked("a-1");
+    // The other project has no grant yet. The placeholder of the first yard, which still runs,
+    // brings nothing to the server from there.
+    let placeholder = said("a-1", "placeholder");
+    let placeholder = placeholder.trim();
+    assert!(placeholder.starts_with("sandyard-key-"), "{placeholder}");
+    let replay = format!(
+        "echo \"replay $(curl -s --max-time 20 -o /dev/null -w '%{{http_code}}' \
+         -H 'x-api-key: {placeholder}' -d '{{}}' http://shop.key.sandyard.internal/v1/messages)\" \
+         > ~/replay"
+    );
+    ended(start(("b-0", &clone), &replay));
+    let replayed = said("b-0", "replay");
+    assert!(
+        replayed.starts_with("replay ") && replayed != "replay 200\n",
+        "{replayed}"
+    );
+    assert_eq!(fake.requests().len(), 1, "only the first yard has asked");
+
+    change_grant(&paths, "shop", &clone, GrantChange::Grant);
+    let running = [first_yard, start(yards[1], script)];
+    has_asked("b-1");
+    let asked = yards.map(|(yard, _)| said(yard, "one"));
+    let sent = fake.requests().len();
+    add_key(&paths, &project, &shop, &second);
+    change_grant(&paths, "shop", &clone, GrantChange::Revoke);
+    for (yard, _) in yards {
+        fs::write(owner.home(yard).join("go"), "").unwrap();
+    }
+    for child in running {
+        ended(child);
+    }
+    assert_eq!(asked, ["one 200\n", "one 200\n"]);
+    assert_eq!(sent, 2);
+    assert!(
+        said("a-1", "two").starts_with("two 200"),
+        "{}",
+        said("a-1", "two")
+    );
+    let refused = said("b-1", "two");
+    assert!(
+        refused.starts_with("two 403") && refused.contains("grant-required"),
+        "{refused}"
+    );
+    let keys: Vec<_> = fake
+        .requests()
+        .iter()
+        .map(|r| header_of(r, "x-api-key"))
+        .collect();
+    assert_eq!(keys, [&first, &first, &second].map(|key| Some(key.clone())));
+    owner.nothing_is_left();
+}
+
+/// In a whole yard: a grant that is given or taken away after the launcher has planned the routes
+/// refuses the start, because its message would be wrong. A named pipe in the place of the file
+/// `test-routes`, which the launcher reads right after the keys, holds it at exactly that point.
+#[test]
+fn a_grant_that_changes_during_the_start_refuses_it() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(owner) = Owner::new() else { return };
+    let paths = owner.paths();
+    private_dir(paths.yards_dir.parent().unwrap());
+    sandyard::upgrade::require(&paths).unwrap();
+    let project = owner.base.join("project");
+    let stripe = binding(
+        "stripe",
+        "api.stripe.com",
+        "Authorization",
+        &["POST"],
+        &["/v1/"],
+    );
+    add_key(&paths, &project, &stripe, &made_up_key());
+    owner.rules("allowed_servers = [\"api.stripe.com\"]\n");
+    let pipe = paths.config_file.with_file_name("test-routes");
+    let seen = owner.home("yard-1").join("seen");
+    let start = |change: Option<GrantChange>| {
+        let _ = fs::remove_file(&pipe);
+        let _ = fs::remove_file(&seen);
+        let made = Command::new("/usr/bin/mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let mut command = owner.script("env > ~/seen");
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        // It opens only once somebody reads.
+        let mut open = fs::OpenOptions::new();
+        open.write(true).custom_flags(libc::O_NONBLOCK);
+        let began = Instant::now();
+        let held = loop {
+            match open.open(&pipe) {
+                Ok(held) => break held,
+                Err(e) if began.elapsed() > Duration::from_secs(60) => panic!("{e}"),
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        if let Some(change) = change {
+            change_grant(&paths, "stripe", &project, change);
+        }
+        // The supervisor finds an ordinary empty file.
+        fs::remove_file(&pipe).unwrap();
+        fs::write(&pipe, "").unwrap();
+        drop(held);
+        let (code, _, err) = helpers::owner::words(helpers::owner::wait(child));
+        let has_key = fs::read_to_string(&seen).map(|seen| seen.contains("SANDYARD_KEY_STRIPE="));
+        (code, err, has_key.ok())
+    };
+    let starts = |has_key: bool| {
+        let (code, err, seen) = start(None);
+        assert_eq!((code, seen), (Some(0), Some(has_key)), "{err}");
+    };
+    let refuses = |change| {
+        let (code, err, seen) = start(Some(change));
+        assert_eq!((code, seen), (Some(1), None), "{err}");
+        assert!(err.contains("sandyard: refused: yard-busy\n"), "{err}");
+        assert!(err.contains("changed while this run started"), "{err}");
+    };
+    starts(true);
+    refuses(GrantChange::Revoke);
+    starts(false);
+    refuses(GrantChange::Grant);
+    starts(true);
     owner.nothing_is_left();
 }

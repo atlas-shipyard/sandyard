@@ -34,11 +34,96 @@ const PROFILES: [&str; 4] = [
     "sandyard-work",
 ];
 const LIMIT: u64 = 128 << 20;
+const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
+const APPARMOR_PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
+
+/// The system names no file in its errors.
+fn at<T>(path: impl AsRef<Path>, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|e| io::Error::new(e.kind(), format!("{:?}: {e}", path.as_ref())))
+}
+
+/// What shows that AppArmor is off.
+fn apparmor_off(enabled: &Path, profiles: &Path) -> Option<String> {
+    let on = fs::read_to_string(enabled);
+    if on
+        .as_ref()
+        .map_or_else(is_missing, |text| text.trim() != "Y")
+    {
+        let why = on.map_or_else(|e| e.to_string(), |_| "it does not say Y".into());
+        return Some(format!("AppArmor is off ({enabled:?}: {why})."));
+    }
+    let error = fs::metadata(profiles).err().filter(is_missing)?;
+    // A mounted securityfs has the file `lsm`, and a folder of AppArmor only while it runs.
+    let mounted = profiles.parent()?.parent()?.join("lsm").exists();
+    mounted.then(|| {
+        format!("AppArmor is off ({profiles:?}: {error}, although securityfs is mounted).")
+    })
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+/// Why no rule for AppArmor can be loaded here: what was found, and what the owner does. Any other
+/// trouble with these files is named where they are read.
+fn no_apparmor(enabled: &Path, profiles: &Path) -> Option<[String; 2]> {
+    if let Some(found) = apparmor_off(enabled, profiles) {
+        return Some([
+            found,
+            "Switch it on, for example with the kernel options `apparmor=1 security=apparmor`, \
+             and restart the computer."
+                .into(),
+        ]);
+    }
+    let error = fs::metadata(profiles).err().filter(is_missing)?;
+    Some([
+        format!("Cannot read {profiles:?} ({error}): securityfs is not mounted."),
+        "Mount it with `sudo mount -t securityfs securityfs /sys/kernel/security`, also after \
+         each restart if nothing else does."
+            .into(),
+    ])
+}
+
+/// Whether this Ubuntu runs without AppArmor, so that nothing keeps a command in a yard from rights
+/// in a new namespace.
+pub(crate) fn ubuntu_without_apparmor() -> bool {
+    is_ubuntu() && apparmor_off(APPARMOR_ENABLED.as_ref(), APPARMOR_PROFILES.as_ref()).is_some()
+}
+
+fn is_ubuntu() -> bool {
+    let system = check::check_supported_system(Path::new("/etc/os-release")).status;
+    matches!(system, ProbeStatus::Pass { detail } if detail.starts_with("ubuntu "))
+}
+
+/// The advice for what `sandyard setup` repairs, or for what stops setup itself.
+pub(crate) fn advice() -> String {
+    match no_apparmor(APPARMOR_ENABLED.as_ref(), APPARMOR_PROFILES.as_ref()) {
+        Some([found, step]) => format!("{found} {step} Then run `sandyard setup`."),
+        None => "Run `sandyard setup`.".into(),
+    }
+}
+
+/// What the owner reads before the password question.
+fn notice(remove: bool) -> String {
+    let (first, note) = match remove {
+        true => ("This removes", ""),
+        false => (
+            "This installs",
+            "\nOther programs of yours could use Sandyard's rule to get around that limit, as they \
+             can with Ubuntu's own rules.",
+        ),
+    };
+    format!(
+        "{first} Sandyard's helper, nono and an empty folder in /usr/lib/sandyard,
+and the rule /etc/apparmor.d/sandyard. Ubuntu's own limit on user namespaces,
+which sandboxes use, stays on.{note}"
+    )
+}
 
 pub fn run_setup_command(remove: bool) -> SandyardResult<()> {
     match check::check_supported_system(Path::new("/etc/os-release")).status {
         ProbeStatus::Pass { detail } if !detail.starts_with("ubuntu ") => {
-            println!("Nothing to do on Arch or Omarchy.");
+            println!("Nothing to do. Only Ubuntu needs Sandyard setup.");
             return Ok(());
         }
         ProbeStatus::Pass { .. } => (),
@@ -47,23 +132,37 @@ pub fn run_setup_command(remove: bool) -> SandyardResult<()> {
                 RefusalKind::UnsupportedSystem,
                 "Sandyard does not support this system, so there is nothing to set up.",
             )
-            .with_hint("Use Arch, Omarchy or Ubuntu 24.04 on a 64-bit PC."));
+            .with_hint(check::SYSTEM_HINT));
         }
     }
-    setup(remove).map_err(|e| {
-        Refusal::new(RefusalKind::SetupFailed, format!("Setup failed: {e}")).with_hint(
-            "When that is repaired, run `sandyard setup` again. `sandyard check` says whether this \
-             computer is ready.",
+    setup(remove).map_err(|e| setup_failed(e, remove))
+}
+
+fn setup_failed(e: io::Error, remove: bool) -> Refusal {
+    let again = if remove {
+        "sandyard setup --remove"
+    } else {
+        "sandyard setup"
+    };
+    if e.kind() == io::ErrorKind::NotFound && e.to_string().starts_with("\"/usr/bin/sudo\":") {
+        return Refusal::new(
+            RefusalKind::SetupFailed,
+            "Setup needs `sudo` at /usr/bin/sudo, and that program is missing.",
         )
-    })
+        .with_hint(format!(
+            "Install the sudo package, then run `{again}` again."
+        ));
+    }
+    Refusal::new(RefusalKind::SetupFailed, format!("Setup failed: {e}")).with_hint(format!(
+        "When that is repaired, run `{again}` again. `sandyard check` says whether this computer \
+         is ready."
+    ))
 }
 
 /// Whether an older `sandyard setup` on Ubuntu must be repeated before anything uses its helper.
 pub(crate) fn installation_problem() -> Option<Refusal> {
-    let system = check::check_supported_system(Path::new("/etc/os-release")).status;
-    let is_ubuntu = matches!(system, ProbeStatus::Pass { detail } if detail.starts_with("ubuntu "));
-    let reason = is_ubuntu.then(old_installation).flatten()?;
-    Some(Refusal::new(RefusalKind::MissingProtection, reason).with_hint("Run `sandyard setup`."))
+    let reason = is_ubuntu().then(old_installation).flatten()?;
+    Some(Refusal::new(RefusalKind::MissingProtection, reason).with_hint(advice()))
 }
 
 /// Compare with the release beside this launcher. When there is no bundled helper, setup cannot
@@ -97,32 +196,28 @@ fn setup(remove: bool) -> io::Result<()> {
         .parent()
         .ok_or(io::Error::other("Missing program directory"))?;
     let layout = Layout::system();
+    // Before the password question: nothing below works without it.
+    if let Some([found, step]) = no_apparmor(APPARMOR_ENABLED.as_ref(), APPARMOR_PROFILES.as_ref())
+    {
+        return Err(io::Error::other(format!("{found} {step}")));
+    }
     if euid() != 0 {
         if !remove {
             find_nono(bundle, &layout.programs, NONO_BINARY_SHA256)?;
         }
-        let verb = if remove { "Remove" } else { "Install" };
-        let note = if remove {
-            ""
-        } else {
-            "\nOther programs of yours could use Sandyard's rule to get around it, as they can with Ubuntu's own rules."
-        };
-        writeln!(
-            io::stderr(),
-            "{verb} the wall helper, nono and empty root in /usr/lib/sandyard
-and the rule /etc/apparmor.d/sandyard. Ubuntu's namespace protection stays on.{note}"
-        )?;
+        writeln!(io::stderr(), "{}", notice(remove))?;
         let mut sudo = Command::new("/usr/bin/sudo");
         sudo.env_clear().arg("--").arg(exe).arg("setup");
         if remove {
             sudo.arg("--remove");
         }
-        return Err(sudo.exec());
+        return at("/usr/bin/sudo", Err(sudo.exec()));
     }
     for name in ["/", "/usr", "/usr/lib", "/run", "/etc", "/etc/apparmor.d"] {
         protected(Path::new(name), true)?;
     }
-    let _lock = setup_lock(Path::new("/run/sandyard-setup.lock"))?;
+    let lock = Path::new("/run/sandyard-setup.lock");
+    let _lock = at(lock, setup_lock(lock))?;
     layout.run(remove, bundle)?;
     let message = if remove {
         "Sandyard setup removed."
@@ -154,7 +249,7 @@ fn setup_lock(path: &Path) -> io::Result<File> {
 }
 
 fn protected(path: &Path, dir: bool) -> io::Result<()> {
-    let m = path.symlink_metadata()?;
+    let m = at(path, path.symlink_metadata())?;
     if m.uid() != euid()
         || m.mode() & 0o022 != 0
         || !(if dir {
@@ -210,15 +305,16 @@ fn copy(mut file: File, dest: &Path, expected: Option<&str>) -> io::Result<()> {
         return Err(io::Error::other("Wrong nono checksum"));
     }
     file.rewind()?;
-    let mut out = File::options()
+    let out = File::options()
         .create_new(true)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(dest)?;
-    io::copy(&mut file.take(LIMIT + 1), &mut out)?;
-    out.set_permissions(Permissions::from_mode(0o755))?;
-    out.sync_all()?;
+        .open(dest);
+    let mut out = at(dest, out)?;
+    at(dest, io::copy(&mut file.take(LIMIT + 1), &mut out))?;
+    at(dest, out.set_permissions(Permissions::from_mode(0o755)))?;
+    at(dest, out.sync_all())?;
     if digest(&mut out)? != hash {
         return Err(io::Error::other("Installed checksum changed"));
     }
@@ -226,13 +322,16 @@ fn copy(mut file: File, dest: &Path, expected: Option<&str>) -> io::Result<()> {
 }
 
 fn directory(path: &Path, mode: u32) -> io::Result<()> {
-    DirBuilder::new().mode(0o700).create(path)?;
-    fs::set_permissions(path, Permissions::from_mode(mode))
+    at(path, DirBuilder::new().mode(0o700).create(path))?;
+    at(
+        path,
+        fs::set_permissions(path, Permissions::from_mode(mode)),
+    )
 }
 
 pub(crate) fn nono_advice() -> String {
     format!(
-        "Get nono-v{}-x86_64-unknown-linux-gnu.tar.gz from nolabs-ai/nono. Put nono (SHA-256 {NONO_BINARY_SHA256}) beside sandyard or in /usr/bin. Setup also checks /usr/lib/sandyard first.",
+        "Install Sandyard again, or get nono-v{}-x86_64-unknown-linux-gnu.tar.gz from nolabs-ai/nono on GitHub and put nono (SHA-256 {NONO_BINARY_SHA256}) in the same folder as sandyard or in /usr/bin. Setup also checks /usr/lib/sandyard first.",
         crate::nono::NONO_REQUIRED_VERSION
     )
 }
@@ -263,7 +362,8 @@ fn find_nono(bundle: &Path, installed: &Path, pin: &str) -> io::Result<File> {
 }
 
 fn stage(bundle: &Path, installed: &Path, next: &Path, pin: &str) -> io::Result<()> {
-    let helper = source(&bundle.join(WALL))?;
+    let shipped = bundle.join(WALL);
+    let helper = at(&shipped, source(&shipped))?;
     // The helper is part of the same trusted release as the executable run via sudo.
     let m = helper.metadata()?;
     if m.uid() != fs::metadata("/proc/self/exe")?.uid()
@@ -275,12 +375,13 @@ fn stage(bundle: &Path, installed: &Path, next: &Path, pin: &str) -> io::Result<
     }
     let nono = find_nono(bundle, installed, pin)?;
     directory(next, 0o700)?;
-    File::options()
+    let marker = next.join(MARKER);
+    let made = File::options()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(next.join(MARKER))?
-        .sync_all()?;
+        .open(&marker);
+    at(&marker, made.and_then(|file| file.sync_all()))?;
     copy(helper, &next.join(WALL), None)?;
     copy(nono, &next.join("nono"), Some(pin))?;
     let root = next.join("root");
@@ -288,20 +389,32 @@ fn stage(bundle: &Path, installed: &Path, next: &Path, pin: &str) -> io::Result<
     for name in PLACES {
         let place = root.join(name);
         directory(&place, 0o755)?;
-        File::open(place)?.sync_all()?;
+        sync(&place)?;
     }
     for name in LINKS {
-        symlink(Path::new("usr").join(name), root.join(name))?;
+        let link = root.join(name);
+        at(&link, symlink(Path::new("usr").join(name), &link))?;
     }
-    File::open(root)?.sync_all()?;
-    fs::set_permissions(next, Permissions::from_mode(0o755))?;
-    File::open(next)?.sync_all()
+    sync(&root)?;
+    at(
+        next,
+        fs::set_permissions(next, Permissions::from_mode(0o755)),
+    )?;
+    sync(next)
+}
+
+fn sync(path: &Path) -> io::Result<()> {
+    at(path, File::open(path).and_then(|file| file.sync_all()))
+}
+
+fn moved(from: &Path, to: &Path, result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|e| io::Error::new(e.kind(), format!("{from:?} to {to:?}: {e}")))
 }
 
 // When there was a previous version, the same operation also puts it back.
 fn publish(from: &Path, to: &Path, exchange: bool) -> io::Result<()> {
     if !exchange {
-        return fs::rename(from, to);
+        return moved(from, to, fs::rename(from, to));
     }
     let a = CString::new(from.as_os_str().as_bytes())?;
     let b = CString::new(to.as_os_str().as_bytes())?;
@@ -316,7 +429,7 @@ fn publish(from: &Path, to: &Path, exchange: bool) -> io::Result<()> {
         )
     } != 0
     {
-        return Err(io::Error::last_os_error());
+        return moved(from, to, Err(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -329,8 +442,8 @@ fn process_uses_wall(label: &str) -> bool {
 }
 
 fn no_running_yard(proc_root: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(proc_root)? {
-        let entry = entry?;
+    for entry in at(proc_root, fs::read_dir(proc_root))? {
+        let entry = at(proc_root, entry)?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
@@ -380,8 +493,8 @@ fn unexpected(path: &Path) -> io::Error {
 // known names again and use rmdir so a later addition cannot be swept up.
 fn tree(dir: &Path, depth: u8, delete: bool) -> io::Result<()> {
     protected(dir, true)?;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in at(dir, fs::read_dir(dir))? {
+        let entry = at(dir, entry)?;
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| unexpected(&path))?;
@@ -389,24 +502,24 @@ fn tree(dir: &Path, depth: u8, delete: bool) -> io::Result<()> {
             0 if name == "root" => tree(&path, 1, delete)?,
             1 if PLACES.contains(&name) => tree(&path, 2, delete)?,
             1 if LINKS.contains(&name)
-                && entry.file_type()?.is_symlink()
-                && fs::read_link(&path)? == Path::new("usr").join(name) =>
+                && at(&path, entry.file_type())?.is_symlink()
+                && at(&path, fs::read_link(&path))? == Path::new("usr").join(name) =>
             {
                 if delete {
-                    fs::remove_file(path)?;
+                    at(&path, fs::remove_file(&path))?;
                 }
             }
             0 if matches!(name, WALL | "nono" | MARKER) => {
                 protected(&path, false)?;
                 if delete {
-                    fs::remove_file(path)?;
+                    at(&path, fs::remove_file(&path))?;
                 }
             }
             _ => return Err(unexpected(&path)),
         }
     }
     if delete {
-        fs::remove_dir(dir)?;
+        at(dir, fs::remove_dir(dir))?;
     }
     Ok(())
 }
@@ -424,10 +537,10 @@ fn policy_file(path: &Path, pending: bool) -> io::Result<Option<Vec<u8>>> {
             ))
         }
     };
-    if path.metadata()?.len() > 1024 * 1024 {
+    if at(path, path.metadata())?.len() > 1024 * 1024 {
         return Err(damaged());
     }
-    let bytes = fs::read(path)?;
+    let bytes = at(path, fs::read(path))?;
     // Rollback can move the marker before removing this partial write. Its
     // body may come from another release. Never load a staging fragment.
     if pending
@@ -458,7 +571,7 @@ fn recovery_error(first: io::Error, second: io::Error) -> io::Error {
 // AppArmor removes profiles one at a time. After an interruption, ask the
 // parser to remove only the remaining names, starting with the entry point.
 fn removal_rule() -> io::Result<String> {
-    let profiles = fs::read_to_string("/sys/kernel/security/apparmor/profiles")?;
+    let profiles = at(APPARMOR_PROFILES, fs::read_to_string(APPARMOR_PROFILES))?;
     let mut rule = String::new();
     for name in PROFILES {
         if profiles.lines().any(|line| {
@@ -472,12 +585,14 @@ fn removal_rule() -> io::Result<String> {
 }
 
 fn parser(action: &str, rule: &[u8]) -> io::Result<()> {
-    let mut child = Command::new("/usr/sbin/apparmor_parser")
+    let program = "/usr/sbin/apparmor_parser";
+    let child = Command::new(program)
         .env_clear()
         .current_dir("/")
         .args(["-K", action])
         .stdin(Stdio::piped())
-        .spawn()?;
+        .spawn();
+    let mut child = at(program, child)?;
     let sent = child.stdin.take().unwrap().write_all(rule);
     let status = child.wait()?;
     sent?;
@@ -551,7 +666,7 @@ impl Layout {
     }
     fn clean(&self) -> io::Result<()> {
         if present(&self.pending, false)? {
-            fs::remove_file(&self.pending)?;
+            at(&self.pending, fs::remove_file(&self.pending))?;
         }
         if present(&self.next, true)? {
             tree(&self.next, 0, true)?;
@@ -633,30 +748,35 @@ impl Layout {
                     Build => stage(bundle, &self.programs, &self.next, pin)?,
                     Exchange => publish(&self.next, &self.programs, had_programs)?,
                     Write => {
-                        let mut file = File::options()
+                        let file = File::options()
                             .write(true)
                             .create_new(true)
                             .mode(0o600)
-                            .open(&self.pending)?;
+                            .open(&self.pending);
+                        let mut file = at(&self.pending, file)?;
                         #[cfg(test)]
                         if let Some(t) = &self.test
                             && t.fail.get() == Some(Write)
                         {
                             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
                         }
-                        file.write_all(RULE)?;
-                        file.set_permissions(Permissions::from_mode(0o644))?;
-                        file.sync_all()?;
-                        if fs::read(&self.pending)? != RULE {
+                        at(&self.pending, file.write_all(RULE))?;
+                        let mode = Permissions::from_mode(0o644);
+                        at(&self.pending, file.set_permissions(mode))?;
+                        at(&self.pending, file.sync_all())?;
+                        if at(&self.pending, fs::read(&self.pending))? != RULE {
                             return Err(io::Error::other("Damaged AppArmor rule"));
                         }
                     }
                     Publish => publish(&self.pending, &self.rule, had_rule)?,
                     Load => self.policy("-r", RULE)?,
-                    Finish => fs::remove_file(self.programs.join(MARKER))?,
+                    Finish => {
+                        let marker = self.programs.join(MARKER);
+                        at(&marker, fs::remove_file(&marker))?;
+                    }
                     Unload if self.loaded()? => self.policy("-R", RULE)?,
-                    HideRule if had_rule => fs::rename(&self.rule, &self.pending)?,
-                    HidePrograms if had_programs => fs::rename(&self.programs, &self.next)?,
+                    HideRule if had_rule => publish(&self.rule, &self.pending, false)?,
+                    HidePrograms if had_programs => publish(&self.programs, &self.next, false)?,
                     _ => (),
                 }
                 Ok::<_, io::Error>(())
@@ -673,7 +793,7 @@ impl Layout {
                         match prior {
                             Publish => publish(&self.rule, &self.pending, had_rule)?,
                             Exchange => publish(&self.programs, &self.next, had_programs)?,
-                            HideRule if had_rule => fs::rename(&self.pending, &self.rule)?,
+                            HideRule if had_rule => publish(&self.pending, &self.rule, false)?,
                             _ => (),
                         }
                     }
@@ -716,6 +836,25 @@ impl Layout {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn the_notice_before_the_password_says_what_changes() {
+        let install = notice(false);
+        assert_eq!(
+            install,
+            "This installs Sandyard's helper, nono and an empty folder in /usr/lib/sandyard,\n\
+             and the rule /etc/apparmor.d/sandyard. Ubuntu's own limit on user namespaces,\n\
+             which sandboxes use, stays on.\n\
+             Other programs of yours could use Sandyard's rule to get around that limit, as they can \
+             with Ubuntu's own rules."
+        );
+        let remove = notice(true);
+        assert!(
+            remove.starts_with("This removes Sandyard's helper,"),
+            "{remove}"
+        );
+        assert!(!remove.contains("get around"), "{remove}");
+    }
     pub(super) struct Trial {
         pub pin: String,
         pub entry: Cell<bool>,
@@ -764,6 +903,12 @@ mod tests {
             }
             Ok(())
         }
+    }
+    // Setup refuses what others can write to, and the rights of a new file depend
+    // on the umask of whoever runs the tests. Folders use `directory` for this.
+    fn write(path: &Path, bytes: impl AsRef<[u8]>) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
     }
     fn fixture() -> (tempfile::TempDir, Layout) {
         fs::create_dir_all("target").unwrap();
@@ -989,17 +1134,17 @@ mod tests {
             let (dir, layout) = fixture();
             layout.run(false, dir.path()).unwrap();
             for path in [&layout.rule, &layout.pending] {
-                fs::write(path, b"foreign policy").unwrap();
+                write(path, b"foreign policy");
                 let e = layout.run(remove, dir.path()).unwrap_err();
                 assert!(e.to_string().contains(&format!("{path:?}")));
                 assert_eq!(fs::read(path).unwrap(), b"foreign policy");
                 fs::remove_file(path).unwrap();
-                fs::write(&layout.rule, RULE).unwrap();
+                write(&layout.rule, RULE);
             }
-            fs::create_dir(&layout.next).unwrap();
+            directory(&layout.next, 0o755).unwrap();
             for folder in [layout.programs.join("root/usr"), layout.next.clone()] {
                 let path = folder.join("administrator");
-                fs::write(&path, b"keep").unwrap();
+                write(&path, b"keep");
                 let e = layout.run(remove, dir.path()).unwrap_err();
                 assert!(e.to_string().contains("administrator"));
                 assert_eq!(fs::read(&path).unwrap(), b"keep");
@@ -1034,6 +1179,59 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_apparmor_or_securityfs_is_named_with_the_step_that_helps() {
+        let (dir, _) = fixture();
+        let [enabled, lsm] = ["enabled", "lsm"].map(|name| dir.path().join(name));
+        let profiles = dir.path().join("apparmor/profiles");
+        let said = || no_apparmor(&enabled, &profiles).map(|parts| parts.join(" "));
+        for text in [None, Some("N\n")] {
+            if let Some(text) = text {
+                fs::write(&enabled, text).unwrap();
+            }
+            let said = said().unwrap();
+            assert!(said.starts_with("AppArmor is off"), "{said}");
+            assert!(said.contains(&format!("{enabled:?}")), "{said}");
+            assert!(said.contains("apparmor=1 security=apparmor"), "{said}");
+        }
+        fs::write(&enabled, "Y\n").unwrap();
+        let found = said().unwrap();
+        assert!(found.contains(&format!("{profiles:?}")), "{found}");
+        assert!(found.contains("No such file or directory"), "{found}");
+        assert!(found.contains("securityfs is not mounted"), "{found}");
+        assert!(found.contains("mount -t securityfs"), "{found}");
+        assert_eq!(apparmor_off(&enabled, &profiles), None);
+        // With securityfs mounted, a folder that is not there means AppArmor is off.
+        fs::write(&lsm, "capability").unwrap();
+        let found = said().unwrap();
+        assert!(found.starts_with("AppArmor is off"), "{found}");
+        assert!(found.contains(&format!("{profiles:?}")), "{found}");
+        assert!(!found.contains("mount -t securityfs"), "{found}");
+        fs::create_dir(profiles.parent().unwrap()).unwrap();
+        fs::write(&profiles, "").unwrap();
+        assert_eq!(said(), None);
+    }
+
+    #[test]
+    fn an_error_of_the_system_names_its_file() {
+        let (dir, layout) = fixture();
+        let missing = dir.path().join("missing");
+        let error = protected(&missing, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().starts_with(&format!("{missing:?}: ")),
+            "{error}"
+        );
+        let error = no_running_yard(&missing).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("{missing:?}: ")), "{error}");
+        fs::remove_file(dir.path().join(WALL)).unwrap();
+        let error = layout.run(false, dir.path()).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{:?}: ", dir.path().join(WALL))),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_fifo_cannot_be_a_lock() {
         let (dir, _) = fixture();
         let path = dir.path().join("lock");
@@ -1062,13 +1260,13 @@ mod tests {
             for fragment in [b"".as_slice(), &HEADER[..3], &RULE[..900], &earlier, &later] {
                 let (dir, layout) = fixture();
                 layout.run(false, dir.path()).unwrap();
-                fs::write(&layout.pending, fragment).unwrap();
-                fs::create_dir(&layout.next).unwrap();
-                fs::write(layout.next.join(MARKER), "").unwrap();
+                write(&layout.pending, fragment);
+                directory(&layout.next, 0o755).unwrap();
+                write(&layout.next.join(MARKER), "");
                 layout.run(remove, dir.path()).unwrap();
                 assert!(!layout.pending.exists() && !layout.next.exists());
                 assert_eq!(layout.loaded().unwrap(), !remove);
-                fs::write(&layout.rule, fragment).unwrap();
+                write(&layout.rule, fragment);
                 let e = layout.run(remove, dir.path()).unwrap_err().to_string();
                 assert!(
                     e.contains("Inspect the file, move it aside and run the command again"),
@@ -1077,5 +1275,54 @@ mod tests {
                 assert_eq!(fs::read(&layout.rule).unwrap(), fragment);
             }
         }
+    }
+
+    #[test]
+    fn a_missing_sudo_is_named() {
+        let missing = io::Error::new(
+            io::ErrorKind::NotFound,
+            "\"/usr/bin/sudo\": No such file or directory",
+        );
+        let refusal = setup_failed(missing, false);
+        assert_eq!(refusal.kind, RefusalKind::SetupFailed);
+        assert_eq!(
+            refusal.message,
+            "Setup needs `sudo` at /usr/bin/sudo, and that program is missing."
+        );
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some("Install the sudo package, then run `sandyard setup` again.")
+        );
+        let missing = io::Error::new(
+            io::ErrorKind::NotFound,
+            "\"/usr/bin/sudo\": No such file or directory",
+        );
+        let removal = setup_failed(missing, true);
+        assert_eq!(
+            removal.hint.as_deref(),
+            Some("Install the sudo package, then run `sandyard setup --remove` again.")
+        );
+    }
+
+    #[test]
+    fn another_setup_failure_keeps_the_old_wrap() {
+        let other = io::Error::other("Unsafe setup lock");
+        let refusal = setup_failed(other, false);
+        assert_eq!(refusal.kind, RefusalKind::SetupFailed);
+        assert_eq!(refusal.message, "Setup failed: Unsafe setup lock");
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some(
+                "When that is repaired, run `sandyard setup` again. `sandyard check` says whether this computer is ready."
+            )
+        );
+        let other = io::Error::other("Unsafe setup lock");
+        let removal = setup_failed(other, true);
+        assert_eq!(
+            removal.hint.as_deref(),
+            Some(
+                "When that is repaired, run `sandyard setup --remove` again. `sandyard check` says whether this computer is ready."
+            )
+        );
     }
 }

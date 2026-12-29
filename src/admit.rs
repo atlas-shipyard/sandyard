@@ -1,7 +1,7 @@
 //! Copy a single owner-selected file while the yard is stopped.
 use crate::escape::escape_untrusted;
 use crate::folders::{anchor, child, error, inode, owned, pinned, refuse};
-use crate::printed::here;
+use crate::printed::{here, start_first};
 use crate::safe_git::SafeGit;
 use crate::types::{
     ProtectedRoot, RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
@@ -48,7 +48,14 @@ fn record_error(layout: &YardLayout, e: Refusal) -> Refusal {
         "Cannot use the admission record {path:?} ({})",
         e.message
     ))
-    .with_hint("If the file is damaged, delete it. Then ask the agent to delete the admitted files in its copy, and admit them again.")
+    .with_hint(format!(
+        "First run the command again. If the record stays damaged, Sandyard cannot tell any more whether \
+         the agent has changed the files that you admitted. Look at them in the agent's copy {:?}, also \
+         at those that Git ignores, and save what you want to keep in a folder of your own. Only then \
+         delete the record, ask the agent to rename or delete these files in its copy, and admit yours \
+         again.",
+        layout.copy_dir
+    ))
 }
 
 fn read_record(dir: &File, name: &str) -> SandyardResult<Records> {
@@ -286,6 +293,7 @@ fn selection(root: &Path, subdir: Option<&Path>, file: &Path) -> SandyardResult<
         return Err(invalid());
     }
     if path.iter().any(|part| part == ".git")
+        || path.starts_with(wall::PROJECT_SETTINGS)
         || wall::protected_paths_for_run(None)?.iter().any(|p| {
             p.root == ProtectedRoot::Copy
                 && (path.starts_with(&p.relative_path) || p.relative_path.starts_with(&path))
@@ -406,12 +414,7 @@ fn admit(
         .to_str()
         .ok_or_else(|| refuse("The name is not UTF-8.").with_hint("Rename the file."))?;
     if yards::optional(&state, copy_name(&layout)?)?.is_none() {
-        return Err(
-            refuse("This yard has no copy of this worktree.").with_hint(format!(
-                "Use `{}` in this folder first. It makes the copy.",
-                here("sandyard run")
-            )),
-        );
+        return Err(refuse("This yard has no copy of this worktree.").with_hint(start_first()));
     }
     let meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
     if meta.place.worktree != *root {
@@ -461,6 +464,18 @@ mod tests {
     use super::*;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn project_settings_cannot_be_admitted() {
+        let root = Path::new("/project");
+        assert!(selection(root, None, Path::new("ordinary.toml")).is_ok());
+        for name in [".sandyard.toml", ".sandyard.toml/child"] {
+            assert_eq!(
+                selection(root, None, Path::new(name)).unwrap_err().kind,
+                RefusalKind::ProtectedPathOverlap
+            );
+        }
+    }
 
     // Only the dedicated child of this test has this variable. No fault injection is
     // compiled into the launcher. Ignore SIGXFSZ there so a short disk write returns EFBIG.

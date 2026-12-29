@@ -84,7 +84,7 @@ fn wrong(reason: impl Into<String>) -> Refusal {
     Refusal::new(RefusalKind::PixiVerificationFailed, reason).with_hint(format!(
         "Install Sandyard again, or get pixi-x86_64-unknown-linux-musl.tar.gz \
          (v{PIXI_REQUIRED_VERSION}) from prefix-dev/pixi on GitHub and put pixi \
-         (SHA-256 {PIXI_BINARY_SHA256}) beside sandyard or in /usr/bin."
+         (SHA-256 {PIXI_BINARY_SHA256}) in the same folder as sandyard or in /usr/bin."
     ))
 }
 

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,15 +31,22 @@ use serde_json::{Value, json};
 use helpers::failpoints::outside;
 use helpers::git::{disable_auto_maintenance, git_command, with_no_auto_maintenance_sh};
 use helpers::owner::{Owner, end};
-use sandyard::push::github::{ProjectPushConfig, store_app_credentials};
+use sandyard::push::github::{
+    ProjectPushConfig, change_app_grant, load_scoped_app_record, move_app_store_with,
+    push_target_for_project, run_push_off, store_app_for_test,
+};
 use sandyard::push::guard::{
     FORCE_UNKNOWN, GIT_LFS, NOT_GIT, NOT_ON_GITHUB, NOT_UNDERSTOOD, OTHER_REF, OTHER_REPOSITORY,
-    PUSH_CERTIFICATE, PUSH_OPTIONS, REF_DELETION, REFUSED_WITH_OTHERS,
+    PUSH_CERTIFICATE, PUSH_OPTIONS, REF_DELETION, REFUSED_WITH_OTHERS, TAKEN_UNKNOWN,
 };
 use sandyard::routes::{
     GIT_ROUTE, Route, RouteHandle, RouteKind, RouteSpec, hand_over, route_link, spawn_route_process,
 };
-use sandyard::types::{ConnectionDecision, LogEvent, RunId, SandyardPaths, YardId};
+use sandyard::secrets::{SecretScope, store_scoped_with_creds_bin};
+use sandyard::types::{
+    ConnectionDecision, GrantChange, LogEvent, ProjectIdentity, RunId, SandyardPaths, Timestamp,
+    YardId,
+};
 use sandyard::wall::git_route_config;
 use sandyard::yards::{acquire_yard, identify_project};
 
@@ -242,6 +249,8 @@ struct Seen {
     path: String,
     /// The made-up token of a Git request, when it had one.
     token: Option<String>,
+    /// The App that signed a request for a token.
+    app: Option<String>,
 }
 
 struct Minted {
@@ -267,6 +276,8 @@ struct FakeState {
     refused: Mutex<usize>,
     /// While set, the fake does not revoke a token and answers `500`.
     keep_tokens: AtomicBool,
+    /// While set, the fake makes tokens that may do less than the route asked for.
+    weak_tokens: AtomicBool,
     /// While set, the fake does not answer when it is asked to revoke a token.
     hold_revocations: AtomicBool,
     /// The fake refuses the next Git request with this end of its path with `401`, although its
@@ -278,9 +289,46 @@ struct FakeState {
     on_next_tls: OneShotHook,
     /// Run on token minting right before sending `201 Created` (after recording `Minted`).
     on_mint: MintHook,
+    /// While set, the fake reads nothing of a large push behind its head.
+    stall: AtomicBool,
+    /// How the connection of a push ended whose body did not arrive as a whole.
+    broken: Mutex<Vec<io::ErrorKind>>,
+    /// Run once when half of the answer to the next Git request with this end of its path is sent.
+    mid_answer: Mutex<Option<(&'static str, OneShot)>>,
+    /// Held shared by each of these hooks while it runs.
+    hooks: RwLock<()>,
+    /// While set, the fake makes no token and answers with this status and body. With the status
+    /// 0 it closes the connection without an answer.
+    no_token: Mutex<Option<(u16, Value)>>,
+}
+
+/// While this lives, the fake reads nothing of a large push. A test that fails lets go of it, so
+/// that nothing waits for the push any more.
+struct Stalled<'a>(&'a FakeState);
+
+impl Drop for Stalled<'_> {
+    fn drop(&mut self) {
+        self.0.stall.store(false, Ordering::SeqCst);
+    }
 }
 
 impl FakeState {
+    fn run_hook(&self, hook: impl FnOnce()) {
+        let _running = self.hooks.read().unwrap();
+        hook();
+    }
+
+    /// Until no hook runs any more. The route can refuse a request as soon as a hook has taken
+    /// the permission away, while the same hook still has to give it again.
+    fn wait_for_hooks(&self) {
+        drop(self.hooks.write().unwrap());
+    }
+
+    fn stalled(&self) -> Stalled<'_> {
+        self.stall.store(true, Ordering::SeqCst);
+        Stalled(self)
+    }
+
     fn tokens(&self) -> Vec<String> {
         let minted = self.minted.lock().unwrap();
         minted.iter().map(|m| m.token.clone()).collect()
@@ -316,7 +364,7 @@ impl Fake {
             .collect();
         let key = PrivateKeyDer::from_pem_slice(&key).unwrap();
         #[allow(deprecated)]
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
@@ -324,6 +372,8 @@ impl Fake {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
+        // With no tickets the route has nothing unread, and only its own choice makes a close hard.
+        config.send_tls13_tickets = 0;
         let config = Arc::new(config);
         let root = dir.join("github");
         fs::create_dir_all(&root).unwrap();
@@ -341,8 +391,9 @@ impl Fake {
                 let (config, state, root) = (Arc::clone(&config), Arc::clone(&s), r.clone());
                 thread::spawn(move || {
                     let _ = tcp.set_read_timeout(Some(PATIENCE));
-                    if let Some(hook) = state.on_next_tls.lock().unwrap().take() {
-                        hook();
+                    let hook = state.on_next_tls.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        state.run_hook(hook);
                     }
                     let Ok(connection) = rustls::ServerConnection::new(config) else {
                         return;
@@ -368,17 +419,10 @@ impl Fake {
     fn repository(&self, name: &str, work: &Path) -> String {
         let bare = self.root.join(format!("{name}.git"));
         fs::create_dir_all(&bare).unwrap();
-        run_ok(
-            disable_auto_maintenance(&mut Command::new("git"))
-                .args(["init", "-q", "--bare", "-b", "main"])
-                .arg(&bare),
-        );
+        run_ok(git_command(&bare).args(["init", "-q", "--bare", "-b", "main"]));
         let seed = work.join(format!("seed-{}", name.replace('/', "-")));
-        run_ok(
-            disable_auto_maintenance(&mut Command::new("git"))
-                .args(["init", "-q", "-b", "main"])
-                .arg(&seed),
-        );
+        fs::create_dir_all(&seed).unwrap();
+        run_ok(git_command(&seed).args(["init", "-q", "-b", "main"]));
         fs::write(seed.join("README"), "the first commit\n").unwrap();
         git_plain(&seed, &["add", "README"]);
         git_plain(&seed, &["commit", "-q", "-m", "first"]);
@@ -393,7 +437,7 @@ impl Fake {
     fn refs(&self, name: &str) -> BTreeMap<String, String> {
         let bare = self.root.join(format!("{name}.git"));
         let out = run_ok(
-            disable_auto_maintenance(&mut Command::new("git"))
+            git_command(&self.root)
                 .arg("--git-dir")
                 .arg(&bare)
                 .args(["for-each-ref", "--format=%(refname) %(objectname)"]),
@@ -464,7 +508,7 @@ impl FakeRequest {
     }
 }
 
-fn read_fake_request(stream: &mut impl Read, head_seen: &AtomicUsize) -> io::Result<FakeRequest> {
+fn read_fake_request(stream: &mut impl Read, state: &FakeState) -> io::Result<FakeRequest> {
     let mut reader = BufReader::new(stream);
     let mut lines = Vec::new();
     loop {
@@ -475,7 +519,7 @@ fn read_fake_request(stream: &mut impl Read, head_seen: &AtomicUsize) -> io::Res
         }
         let line = line.trim_end().to_owned();
         if line.is_empty() {
-            head_seen.fetch_add(1, Ordering::SeqCst);
+            state.head_seen.fetch_add(1, Ordering::SeqCst);
             break;
         }
         lines.push(line);
@@ -496,9 +540,19 @@ fn read_fake_request(stream: &mut impl Read, head_seen: &AtomicUsize) -> io::Res
         headers,
         body: Vec::new(),
     };
+    let length = request.header("content-length");
+    let large = length.is_none_or(|n| n.parse::<u64>().unwrap() > 1 << 20);
+    while large && request.path.ends_with("/git-receive-pack") && state.stall.load(Ordering::SeqCst)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
     if let Some(length) = request.header("content-length") {
         let mut body = vec![0u8; length.parse().unwrap()];
-        reader.read_exact(&mut body)?;
+        let read = reader.read_exact(&mut body);
+        if let Err(e) = &read {
+            state.broken.lock().unwrap().push(e.kind());
+        }
+        read?;
         request.body = body;
     } else if request.header("transfer-encoding").is_some() {
         loop {
@@ -529,7 +583,7 @@ fn reply(stream: &mut impl Write, status: u16, kind: &str, body: &[u8]) -> io::R
 }
 
 fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> io::Result<()> {
-    let request = read_fake_request(stream, &state.head_seen)?;
+    let request = read_fake_request(stream, state)?;
     let auth = request.header("authorization").unwrap_or("").to_owned();
     let token = auth
         .strip_prefix("Basic ")
@@ -545,6 +599,12 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
         method: request.method.clone(),
         path: full.clone(),
         token: token.clone(),
+        app: auth.strip_prefix("Bearer ey").and_then(|_| {
+            let claims = auth.split('.').nth(1)?.replace('-', "+").replace('_', "/");
+            let claims = unbase64(&claims)?;
+            let claims: Value = serde_json::from_slice(&claims).ok()?;
+            Some(claims["iss"].as_str()?.to_owned())
+        }),
     });
     let json_reply = |stream: &mut _, status, value: Value| {
         reply(
@@ -560,11 +620,19 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
     match (request.method.as_str(), full.as_str()) {
         ("POST", path) if path == format!("/app/installations/{INSTALLATION}/access_tokens") => {
             assert!(jwt, "minting without the App's signature");
+            match state.no_token.lock().unwrap().clone() {
+                Some((0, _)) => return Ok(()),
+                Some((status, body)) => return json_reply(stream, status, body),
+                None => {}
+            }
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(body["repository_ids"], json!([REPOSITORY_ID]));
             let mut permissions = body["permissions"].clone();
             let push = permissions == json!({"contents": "write"});
             permissions["metadata"] = json!("read");
+            if state.weak_tokens.load(Ordering::SeqCst) {
+                permissions["contents"] = json!("read");
+            }
             let life = state
                 .life
                 .lock()
@@ -584,7 +652,7 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
             });
             let hook = state.on_mint.lock().unwrap().clone();
             if let Some(hook) = hook {
-                hook();
+                state.run_hook(|| hook());
             }
             // The route renews 10 minutes before `expires_at`: then the fake stops taking it.
             let expires = now_secs() + 600 + life.as_secs();
@@ -667,12 +735,8 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
     }
     let mut cgi = git_command(root);
     cgi.arg("http-backend")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
         .env("GIT_PROJECT_ROOT", root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("HOME", root)
         .env("REMOTE_USER", "agent")
         .env("REMOTE_ADDR", "127.0.0.1")
@@ -721,7 +785,20 @@ fn answer(stream: &mut (impl Read + Write), state: &FakeState, root: &Path) -> i
             kind = value.trim().to_owned();
         }
     }
-    reply(stream, status, &kind, &out.stdout[at..])
+    let body = &out.stdout[at..];
+    let hook =
+        (state.mid_answer.lock().unwrap()).take_if(|(path, _)| request.path.ends_with(*path));
+    let Some((_, hook)) = hook else {
+        return reply(stream, status, &kind, body);
+    };
+    let mut whole = Vec::new();
+    reply(&mut whole, status, &kind, body)?;
+    let (first, rest) = whole.split_at(whole.len() - body.len() / 2);
+    stream.write_all(first)?;
+    stream.flush()?;
+    state.run_hook(hook);
+    stream.write_all(rest)?;
+    stream.flush()
 }
 
 // ---------------------------------------------------------------------------
@@ -738,13 +815,26 @@ fn private_dir(path: &Path) {
 fn owner_with_pushing(base: &Path) -> (SandyardPaths, String) {
     let paths = SandyardPaths::with_base(base);
     private_dir(&base.join("share/sandyard"));
+    sandyard::upgrade::require(&paths).unwrap();
     store_app_credentials(&paths, APP_ID, &app_key(base)).unwrap();
     let project_id = "ab".repeat(32);
-    write_push_config(&paths, &project_id);
+    write_push_config(&paths, &project_id, &project_id);
     (paths, project_id)
 }
 
-fn write_push_config(paths: &SandyardPaths, project_id: &str) {
+/// The App's key and its record, as `sandyard push on` stores them.
+fn store_app_credentials(paths: &SandyardPaths, app_id: u64, key: &[u8]) -> Result<(), String> {
+    store_app_for_test(paths, app_id, Some(key), None, &[]).map_err(|e| e.message)
+}
+
+/// The push settings of one project, and its grant for the App.
+fn write_push_config(paths: &SandyardPaths, project_id: &str, grant_id: &str) {
+    store_app_for_test(paths, APP_ID, None, None, &[(project_id, grant_id)]).unwrap();
+    write_settings(paths, project_id, APP_ID, &[]);
+}
+
+/// The push settings alone, on for each yard but `off`. The number of the permission stays.
+fn write_settings(paths: &SandyardPaths, project_id: &str, app_id: u64, off: &[&str]) {
     let dir = paths.yards_dir.parent().unwrap().join("push/projects");
     private_dir(&dir);
     let config = ProjectPushConfig {
@@ -752,20 +842,22 @@ fn write_push_config(paths: &SandyardPaths, project_id: &str) {
         repository: OWNER_REPO.to_owned(),
         repository_id: REPOSITORY_ID,
         installation_id: INSTALLATION,
-        app_id: APP_ID,
+        app_id,
         all_yards: true,
         enabled_yards: Default::default(),
-        disabled_yards: Default::default(),
+        disabled_yards: off.iter().map(|y| y.to_string()).collect(),
     };
+    // A new file in the place of the old one, as Sandyard writes it.
+    let new = dir.join(".new");
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(dir.join(format!("{project_id}.json")))
+        .open(&new)
         .unwrap();
     file.write_all(&serde_json::to_vec(&config).unwrap())
         .unwrap();
+    fs::rename(new, dir.join(format!("{project_id}.json"))).unwrap();
 }
 
 /// The route process of a run with the Git route of `yard-1`, and a proxy on this computer's
@@ -775,13 +867,41 @@ struct Guard {
     proxy: SocketAddr,
     traffic: Arc<Mutex<Vec<u8>>>,
     events: mpsc::Receiver<(String, LogEvent)>,
+    /// The same pipe into which the route process writes its events.
+    log: io::PipeWriter,
     route: RouteHandle,
     stop: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
 }
 
+/// The grant of `project_id` for `app_id` and the number of `yard`, as a start takes them over.
+fn planned(paths: &SandyardPaths, project_id: &str, app_id: u64, yard: &str) -> (String, u64) {
+    let rec = load_scoped_app_record(paths, app_id).unwrap().unwrap();
+    let grant = rec.grants.iter().find(|g| g.project_id == project_id);
+    let grant = grant.expect("a grant");
+    let number = grant.generation_for_yard(&YardId::new(yard).unwrap());
+    (grant.project.id.clone(), number)
+}
+
 impl Guard {
+    /// A new start of `yard-1` of the project.
     fn start(paths: &SandyardPaths, project_id: &str) -> Self {
+        Self::start_yard(paths, project_id, APP_ID, "yard-1")
+    }
+
+    fn start_yard(paths: &SandyardPaths, project_id: &str, app_id: u64, yard: &str) -> Self {
+        let (grant_id, number) = planned(paths, project_id, app_id, yard);
+        Self::start_with(paths, project_id, app_id, yard, grant_id, Some(number))
+    }
+
+    fn start_with(
+        paths: &SandyardPaths,
+        project_id: &str,
+        app_id: u64,
+        yard: &str,
+        grant_id: String,
+        generation: Option<u64>,
+    ) -> Self {
         let (filters_end, routes_end) = route_link().unwrap();
         let (reader, writer) = io::pipe().unwrap();
         let spec = RouteSpec {
@@ -789,14 +909,17 @@ impl Guard {
             routes: vec![Route {
                 name: GIT_ROUTE.to_owned(),
                 kind: RouteKind::Git {
+                    generation,
                     repository: OWNER_REPO.to_owned(),
-                    yard: YardId::new("yard-1").unwrap(),
+                    yard: YardId::new(yard).unwrap(),
                     project_id: project_id.to_owned(),
+                    grant_id,
                     paths: paths.clone(),
-                    app_id: Some(APP_ID),
+                    app_id: Some(app_id),
                 },
             }],
         };
+        let log = writer.try_clone().unwrap();
         let route = spawn_route_process(Path::new(PROGRAM), &spec, routes_end, writer.into())
             .expect("the route process starts");
         let (send, events) = mpsc::channel();
@@ -837,6 +960,7 @@ impl Guard {
             proxy,
             traffic,
             events,
+            log,
             route,
             stop,
             connections,
@@ -845,7 +969,23 @@ impl Guard {
 
     /// The events of the log until they are quiet for a moment.
     fn events(&self) -> Vec<(String, LogEvent)> {
+        // The route process writes each event before its answer. So behind this line there is
+        // nothing of what the test has seen answered, however late the pipe is read.
+        let message = "the test has asked for the events".to_owned();
+        let time = Timestamp::now();
+        let line = serde_json::to_string(&LogEvent::Problem { time, message }).unwrap();
+        (&self.log)
+            .write_all((line.clone() + "\n").as_bytes())
+            .unwrap();
         let mut all = Vec::new();
+        loop {
+            let event = self.events.recv_timeout(PATIENCE);
+            let event = event.unwrap_or_else(|_| panic!("the log is not read: {all:?}"));
+            if event.0 == line {
+                break;
+            }
+            all.push(event);
+        }
         while let Ok(event) = self.events.recv_timeout(Duration::from_millis(700)) {
             all.push(event);
         }
@@ -944,7 +1084,8 @@ fn splice(client: TcpStream, route: UnixStream, traffic: Arc<Mutex<Vec<u8>>>) {
             }
             traffic.lock().unwrap().extend_from_slice(&buffer[..n]);
         }
-        let _ = c_out.shutdown(Shutdown::Both);
+        // Only this direction has ended, as in the filter.
+        let _ = c_out.shutdown(Shutdown::Write);
     });
 }
 
@@ -961,13 +1102,8 @@ fn run_ok(command: &mut Command) -> Output {
 /// Git with no settings of the owner.
 fn git_plain(dir: &Path, args: &[&str]) -> Output {
     run_ok(
-        disable_auto_maintenance(&mut Command::new("git"))
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        git_command(dir)
             .env("HOME", dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args([
                 "-c",
                 "user.name=Test",
@@ -1001,9 +1137,11 @@ impl Client {
     }
 
     fn git(&self, dir: &Path, args: &[&str]) -> Output {
-        disable_auto_maintenance(&mut Command::new("git"))
+        // A route that hangs must not keep the whole test program.
+        let mut command = Command::new("timeout");
+        command.env_clear().args(["-k", "5", "120", "git"]);
+        disable_auto_maintenance(&mut command)
             .current_dir(dir)
-            .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -1440,13 +1578,8 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
     );
     let ca = format!("http.sslCAInfo={}", fake.ca.display());
     run_ok(
-        disable_auto_maintenance(&mut Command::new("git"))
-            .current_dir(&work)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        git_command(&work)
             .env("HOME", dir.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", &header, "-c", &resolve, "-c", &ca])
             .args(["push", "-q", &direct, "HEAD:main", "v1"]),
@@ -1799,17 +1932,49 @@ fn a_chunked_push_is_judged_across_chunks_and_read_strictly() {
     assert_eq!(receive_packs(&fake), forwarded, "GitHub saw a refused push");
 
     // A trailer after the last chunk: the push was on its way, so GitHub gets a body that never
-    // ends, and takes nothing.
+    // ends. This stand-in takes nothing of it. But GitHub gave no answer, and the yard chose that:
+    // so the log does not say that the push was not taken, which nobody here knows.
     let (head, body) = chunked_push(&create("trailer"), 64, "", "X-After: 1\r\n");
     let (status, said) = guard.raw(&head, &body);
     assert_eq!(status, 502, "{said}");
     assert_eq!(fake.refs(OWNER_REPO), after);
     let logged = pushes(&guard.events());
-    let trailer = logged
+    let of = |name: &str| {
+        let reference = format!("refs/heads/agent/yard-1/{name}");
+        let found = logged.iter().find(|p| p.1 == reference);
+        found
+            .unwrap_or_else(|| panic!("{name} not in {logged:#?}"))
+            .clone()
+    };
+    let trailer = of("trailer");
+    assert_eq!(
+        (trailer.0, trailer.4, trailer.5.as_deref()),
+        (ConnectionDecision::Allowed, false, Some(TAKEN_UNKNOWN)),
+        "{logged:#?}"
+    );
+    // The control: with GitHub's own report, the same push is known to be there.
+    assert_eq!(of("chunked").5, None, "{logged:#?}");
+
+    // A push that asks for no report gets none from GitHub. It is there, and the log does not
+    // claim to know it.
+    let (head, body) = push_request(
+        &[format!(
+            "{ZERO} {main} refs/heads/agent/yard-1/silent\0agent=git/2.43.0\n"
+        )],
+        &pack,
+    );
+    let (status, said) = guard.raw(&head, &body);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(
+        fake.refs(OWNER_REPO)["refs/heads/agent/yard-1/silent"],
+        main
+    );
+    let logged = pushes(&guard.events());
+    let silent = logged
         .iter()
-        .find(|p| p.1 == "refs/heads/agent/yard-1/trailer")
+        .find(|p| p.1 == "refs/heads/agent/yard-1/silent")
         .unwrap();
-    assert_eq!(trailer.5.as_deref(), Some(NOT_ON_GITHUB), "{logged:#?}");
+    assert_eq!(silent.5.as_deref(), Some(TAKEN_UNKNOWN), "{logged:#?}");
 }
 
 /// One connection carries one request. A second request sent right behind the first on the same
@@ -2003,13 +2168,6 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
     assert!(guard.connections.load(Ordering::SeqCst) > 0);
 }
 
-fn refs_request() -> String {
-    format!(
-        "GET http://{GIT_ROUTE}/{OWNER_REPO}.git/info/refs?service=git-receive-pack HTTP/1.1\r\n\
-         Host: {GIT_ROUTE}\r\n\r\n"
-    )
-}
-
 /// Whether the fake revokes `token`: the route asks for it after its answer to the yard.
 fn is_revoked_soon(fake: &Fake, token: &str) -> bool {
     let end = Instant::now() + PATIENCE;
@@ -2031,6 +2189,118 @@ fn not_revoked(events: &[(String, LogEvent)]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+/// GitHub makes no token for several reasons, and the owner does something else for each: set
+/// the clock, wait, or look at the App. The yard and the log get the reason in Sandyard's own
+/// words with the status number, and nothing of what GitHub wrote, which a third party can
+/// shape.
+#[test]
+fn the_reason_for_no_token_is_told_apart_in_sandyards_own_words() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    let main = fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let theirs = "\u{1b}[31mTEXT-OF-GITHUB";
+    let cases: [(u16, &str, &str, &str); 8] = [
+        (
+            401,
+            "'Expiration time' claim ('exp') must be a numeric value representing the future \
+             time at which the assertion expires",
+            "no-token-clock",
+            "the clock of this computer is wrong",
+        ),
+        (
+            401,
+            "'Issued at' claim ('iat') must be an Integer representing the time that the \
+             assertion was issued",
+            "no-token-clock",
+            "the clock of this computer is wrong",
+        ),
+        (
+            403,
+            "API rate limit exceeded for installation.",
+            "no-token-rate-limit",
+            "limit of requests is reached",
+        ),
+        (
+            429,
+            "",
+            "no-token-rate-limit",
+            "limit of requests is reached",
+        ),
+        (
+            401,
+            "A JSON web token could not be decoded",
+            "no-token-app",
+            "its installation is gone or suspended, or its rights",
+        ),
+        (404, "Not Found", "no-token-app", "`sandyard push on`"),
+        (
+            422,
+            "The permissions requested are not granted to this installation.",
+            "no-token-app",
+            "its rights or repositories were changed",
+        ),
+        (503, "", "no-token", "GitHub answered with an error"),
+    ];
+    for (n, (status, message, code, words)) in cases.into_iter().enumerate() {
+        let message = format!("{message} {theirs}");
+        *fake.state.no_token.lock().unwrap() = Some((status, json!({ "message": message })));
+        let reference = format!("refs/heads/agent/yard-1/case-{n}");
+        let command = format!("{ZERO} {main} {reference}\0report-status\n");
+        let (head, body) = push_request(&[command], &empty_pack());
+        let (answered, said) = guard.raw(&head, &body);
+        assert_eq!(answered, 502, "{status}: {said}");
+        let number = format!("(HTTP {status})");
+        assert!(
+            said.contains(&format!("sandyard: refused: {code}: ")),
+            "{said}"
+        );
+        assert!(said.contains(words) && said.contains(&number), "{said}");
+        assert!(!said.contains("TEXT-OF-GITHUB"), "{said}");
+        assert!(!fake.refs(OWNER_REPO).contains_key(&reference));
+
+        let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+        let logged = pushes(&events);
+        let push = logged.iter().find(|p| p.1 == reference).unwrap();
+        assert_eq!(
+            (push.0, push.5.as_deref()),
+            (ConnectionDecision::Blocked, Some(code)),
+            "{status}"
+        );
+        let problems = not_revoked(&events);
+        let problem = problems.last().unwrap();
+        assert!(
+            problem.starts_with("GitHub made no push token. ")
+                && problem.contains(words)
+                && problem.contains(&number),
+            "{problem}"
+        );
+        assert!(!format!("{events:?}").contains("TEXT-OF-GITHUB"));
+    }
+
+    // No answer at all: the fake closes the connection.
+    *fake.state.no_token.lock().unwrap() = Some((0, Value::Null));
+    let (answered, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(answered, 502, "{said}");
+    assert!(
+        said.contains("sandyard: refused: no-token-network: GitHub gave no answer"),
+        "{said}"
+    );
+    let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+    assert!(not_revoked(&events)[0].contains("GitHub gave no answer"));
+
+    // The control: when GitHub makes the token, the same push goes through.
+    *fake.state.no_token.lock().unwrap() = None;
+    let reference = "refs/heads/agent/yard-1/case-0";
+    let command = format!("{ZERO} {main} {reference}\0report-status\n");
+    let (head, body) = push_request(&[command], &empty_pack());
+    let (answered, said) = guard.raw(&head, &body);
+    assert_eq!(answered, 200, "{said}");
+    assert_eq!(fake.refs(OWNER_REPO)[reference], main);
 }
 
 /// A token that the route renews is revoked, but only when no request uses it any more: a push
@@ -2206,6 +2476,136 @@ fn a_token_refused_after_a_push_is_given_up_and_revoked() {
     assert!(fake.state.valid(&tokens[1]));
 }
 
+/// GitHub makes a token that is not the one asked for, and keeps it when Sandyard gives it back.
+/// The yard and the log say so. The control: a token that GitHub takes back is not spoken of.
+#[test]
+fn a_wrong_token_that_github_keeps_is_named_in_the_answer_and_in_the_log() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    fake.state.weak_tokens.store(true, Ordering::SeqCst);
+    for kept in [false, true] {
+        fake.state.keep_tokens.store(kept, Ordering::SeqCst);
+        let (status, said) = guard.raw(&refs_request(), &[]);
+        assert_eq!(status, 502, "{said}");
+        let words = "sandyard: refused: no-token: ";
+        assert!(said.contains(words), "{said}");
+        let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+        let problem = not_revoked(&events)[0];
+        assert!(problem.contains("not the token asked for"), "{problem}");
+        for text in [&*said, problem] {
+            let is_named = text.contains("GitHub did not revoke that token");
+            assert_eq!(is_named, kept, "{text}");
+        }
+        let token = fake.state.tokens().pop().unwrap();
+        assert_eq!(fake.state.valid(&token), kept, "the control");
+        assert!(events.iter().all(|(line, _)| !line.contains(&token)));
+        assert!(!contains(&guard.traffic(), token.as_bytes()));
+    }
+}
+
+/// The question after a push can need a new token. When GitHub makes a wrong one and keeps it, the
+/// push stays what it was, and the log counts this token with the others that GitHub has kept.
+#[test]
+fn a_wrong_token_after_a_push_is_counted_in_the_log() {
+    const LIFE: Duration = Duration::from_secs(5);
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    *fake.state.life.lock().unwrap() = Some(LIFE);
+    *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let client = Client::new(dir.path(), guard.proxy);
+    client.ok(dir.path(), &["clone", "-q", REPO_URL, "work"]);
+    let work = dir.path().join("work");
+    let push = |name: &str| {
+        client.ok(&work, &["commit", "-q", "--allow-empty", "-m", name]);
+        let to = "HEAD:refs/heads/agent/yard-1/asked";
+        client.ok(&work, &["push", "-q", "origin", to]);
+    };
+    push("first");
+    guard.events();
+    // The token of the second push runs out while its answer comes.
+    let state = Arc::clone(&fake.state);
+    let hook: OneShot = Box::new(move || {
+        thread::sleep(LIFE + Duration::from_secs(1));
+        state.weak_tokens.store(true, Ordering::SeqCst);
+        state.keep_tokens.store(true, Ordering::SeqCst);
+    });
+    *fake.state.mid_answer.lock().unwrap() = Some(("/git-receive-pack", hook));
+    push("second");
+
+    let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+    let logged = pushes(&events);
+    let last = logged.last().unwrap();
+    assert_eq!(
+        (last.0, last.4, last.5.as_deref()),
+        (ConnectionDecision::Allowed, true, Some(FORCE_UNKNOWN)),
+        "{logged:?}"
+    );
+    // The one that ran out, and the wrong one.
+    let messages = not_revoked(&events);
+    assert!(
+        messages[0].contains("did not revoke 2 push tokens"),
+        "{messages:?}"
+    );
+}
+
+/// A security chip that is busy when a token is renewed ends only the request that needed the new
+/// one, with "try again". A push on its way keeps the old token: its permission is not gone.
+#[test]
+fn a_busy_chip_at_a_renewal_leaves_the_token_of_a_push_on_its_way_alone() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    let main = fake.repository(OWNER_REPO, dir.path());
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(1));
+    *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    let reference = "refs/heads/agent/yard-1/slow";
+    let command = format!("{ZERO} {main} {reference}\0report-status agent=git/2.43.0\n");
+    let (head, body) = push_request(&[command], &empty_pack());
+    let mut push = TcpStream::connect(guard.proxy).unwrap();
+    push.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (most, rest) = body.split_at(body.len() - 10);
+    push.write_all(&[head.as_bytes(), most].concat()).unwrap();
+    let end = Instant::now() + PATIENCE;
+    while fake.state.head_seen.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < end, "the push is not open at GitHub");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let old = fake.state.tokens().remove(0);
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
+    thread::sleep(Duration::from_secs(2));
+
+    // `systemd-creds` cannot decrypt this, and does not say why, as with a busy chip.
+    let secrets = paths.yards_dir.with_file_name("secrets");
+    let key = secrets.join(format!("github-app.app.{APP_ID}"));
+    let stored = fs::read(&key).unwrap();
+    fs::write(&key, "sandyard-secret-v1:systemd-creds\nbm90aGluZw==\n").unwrap();
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 403, "{said}");
+    assert!(said.contains("sandyard: refused: yard-busy"), "{said}");
+    assert!(fake.state.valid(&old), "the token of a push on its way");
+
+    push.write_all(rest).unwrap();
+    let mut answer = Vec::new();
+    let _ = push.read_to_end(&mut answer);
+    let (status, said) = status_and_body(&answer);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(fake.refs(OWNER_REPO)[reference], main);
+    // The chip is free again, and the next request gets its new token.
+    fs::write(&key, stored).unwrap();
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    assert_eq!(fake.state.tokens().len(), 2);
+}
+
 /// When GitHub does not revoke a token, a push goes on, and a refusal stays the same refusal. The
 /// log says that a token stays good, and never which one.
 #[test]
@@ -2279,7 +2679,7 @@ fn in_a_yard_the_route_works_and_the_token_never_enters() {
     private_dir(paths.yards_dir.parent().unwrap());
     store_app_credentials(&paths, APP_ID, &app_key(dir.path())).unwrap();
     let project = sandyard::yards::identify_project(&owner.base.join("project")).unwrap();
-    write_push_config(&paths, &project.project_id);
+    write_push_config(&paths, &project.project_id, &project.grant_id);
     fake.point_at(&paths);
     owner.rules("allowed_servers = [\"github.com:22\", \"ssh.github.com\", \"shop.example\"]\n");
 
@@ -2294,6 +2694,7 @@ fn in_a_yard_the_route_works_and_the_token_never_enters() {
         export GIT_TRACE_CURL=/home/yard/traffic GIT_TRACE_REDACT=0
         git config --get-all url.http://git.sandyard.internal/Owner/Repo.insteadOf; echo "config $?"
         git clone -q https://github.com/Owner/Repo.git /home/yard/clone; echo "clone $?"
+        env -u GIT_HTTP_PROXY_AUTHMETHOD git ls-remote -q https://github.com/Owner/Repo.git >/dev/null; echo "asks-first $?"
         cd /home/yard/clone
         echo yard > yard.txt && git add yard.txt && git -c user.name=a -c user.email=a@b commit -qm yard
         git push -q origin HEAD:refs/heads/agent/yard-1/from-yard; echo "own $?"
@@ -2438,6 +2839,7 @@ PY
     };
     assert_eq!(said("config"), "0", "{out}");
     assert_eq!(said("clone"), "0", "{out}");
+    assert_eq!(said("asks-first"), "0", "{out}");
     assert_eq!(said("own"), "0", "{out}");
     assert_ne!(said("main"), "0", "{out}");
     for attempt in ["append", "global", "remove", "move"] {
@@ -2502,8 +2904,8 @@ PY
         });
         assert!(refused && !allowed, "{host} not refused in {log:#?}");
     }
-    // Git asks first without the sign-in of nono's proxy. The log says that, and never that the
-    // run's own route is blocked.
+    // Without the yard's setting, Git asks first without the sign-in of nono's proxy. The log says
+    // that, and never that the run's own route is blocked.
     let refused_route = |wanted: &str| {
         log.iter().any(|e| {
             matches!(e, LogEvent::Connection { host, decision: ConnectionDecision::Blocked, rule, .. }
@@ -2652,8 +3054,19 @@ fn push_off_stops_the_running_route_at_once() {
         .count();
     assert_eq!(blocked_disabled, 5, "all 5 refused requests must be logged");
 
-    // 4. Turning pushing back on for the same repository and App works without a new start.
-    write_push_config(&paths, &project_id);
+    // 4. Given again, the permission has another number: the old route stays refused, and a new
+    // start works.
+    write_push_config(&paths, &project_id, &project_id);
+    let (status, said) = guard.raw(&refs_req("git-receive-pack"), &[]);
+    assert_eq!(status, 403, "{said}");
+    assert!(
+        said.contains("sandyard: refused: pushing-disabled")
+            && said.contains("start the yard again"),
+        "{said}"
+    );
+    assert_eq!(fake.state.seen().len(), seen_after_revoke);
+    drop(guard);
+    let guard = Guard::start(&paths, &project_id);
     let (head, body) = make_push("after-on-again");
     let (status, said) = guard.raw(&head, &body);
     assert_eq!(status, 200, "{said}");
@@ -2702,22 +3115,25 @@ fn push_off_stops_the_running_route_at_once() {
     );
 
     // 7. Missing App credentials refuse with app-credentials-missing.
-    write_push_config(&paths, &project_id);
-    let app_json = paths.yards_dir.parent().unwrap().join("push/app.json");
-    let saved_app = fs::read(&app_json).unwrap();
-    fs::remove_file(&app_json).unwrap();
+    write_settings(&paths, &project_id, APP_ID, &[]);
+    let app_key_file = paths
+        .yards_dir
+        .parent()
+        .unwrap()
+        .join(format!("secrets/github-app.app.{APP_ID}"));
+    let saved_app = fs::read(&app_key_file).unwrap();
+    fs::remove_file(&app_key_file).unwrap();
     let (status, said) = guard.raw(&refs_req("git-receive-pack"), &[]);
     assert_eq!(status, 403, "{said}");
     assert!(
         said.contains("sandyard: refused: app-credentials-missing"),
         "{said}"
     );
-    fs::write(&app_json, &saved_app).unwrap();
-    fs::set_permissions(&app_json, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&app_key_file, &saved_app).unwrap();
+    fs::set_permissions(&app_key_file, fs::Permissions::from_mode(0o600)).unwrap();
 
     // 7b. Empty App key file counts as missing and refuses with app-credentials-missing,
     // revoking any cached push token.
-    write_push_config(&paths, &project_id);
     let (head, body) = make_push("before-empty-key");
     let (status, said) = guard.raw(&head, &body);
     assert_eq!(status, 200, "{said}");
@@ -2727,7 +3143,7 @@ fn push_off_stops_the_running_route_at_once() {
         .yards_dir
         .parent()
         .unwrap()
-        .join("secrets/github-app.private-key");
+        .join(format!("secrets/github-app.app.{APP_ID}"));
     let saved_key_secret = fs::read(&key_secret).unwrap();
     fs::write(&key_secret, b"").unwrap();
     let (status, said) = guard.raw(&refs_req("git-receive-pack"), &[]);
@@ -2748,19 +3164,13 @@ fn push_off_stops_the_running_route_at_once() {
     fs::write(&key_secret, &saved_key_secret).unwrap();
     let seen_before_bad = fake.state.seen().len() - 1;
 
-    // 8. Different App ID: both when only the stored App changed (target.app_id != app.app_id)
-    // and when both the project config and stored App changed after `push off` + `push on`
-    // (route.app_id != target.app_id).
+    // 8. Different App ID: the project's settings name another App than the route after
+    // `push off` + `push on` (route.app_id != target.app_id). Each App has its own record, so a
+    // stored App alone changes nothing for this project.
     let other_app_id = APP_ID + 1;
     let other_key = app_key(dir.path());
-    store_app_credentials(&paths, other_app_id, &other_key).unwrap();
-    let (status, said) = guard.raw(&refs_req("git-receive-pack"), &[]);
-    assert_eq!(status, 403, "{said}");
-    assert!(
-        said.contains("sandyard: refused: app-id-mismatch")
-            && said.contains("start the yard again"),
-        "{said}"
-    );
+    let grants = [(project_id.as_str(), project_id.as_str())];
+    store_app_for_test(&paths, other_app_id, Some(&other_key), None, &grants).unwrap();
     let other_app_cfg = ProjectPushConfig {
         project_id: project_id.clone(),
         repository: OWNER_REPO.to_owned(),
@@ -2914,12 +3324,12 @@ fn push_off_mid_body_stops_content_length_and_chunked_pushes() {
     let main = fake.repository(OWNER_REPO, dir.path());
     let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
     fake.point_at(&paths);
-    let guard = Guard::start(&paths, &project_id);
     let cfg_path = push_cfg_path(&paths, &project_id);
     let caps = "\0report-status agent=git/2.43.0";
 
     for (chunked, branch) in [(false, "mid-length"), (true, "mid-chunked")] {
-        write_push_config(&paths, &project_id);
+        write_push_config(&paths, &project_id, &project_id);
+        let guard = Guard::start(&paths, &project_id);
         let full_ref = format!("refs/heads/agent/yard-1/{branch}");
         let (cl_head, body) = push_request(
             &[format!("{ZERO} {main} {full_ref}{caps}\n")],
@@ -2928,6 +3338,8 @@ fn push_off_mid_body_stops_content_length_and_chunked_pushes() {
         let split = body.len() - 10;
         let (first, rest) = body.split_at(split);
 
+        let tokens_before = fake.state.tokens().len();
+        let seen_before = fake.state.seen().len();
         let heads_before = fake.state.head_seen.load(Ordering::SeqCst);
         let mut tcp = TcpStream::connect(guard.proxy).unwrap();
         tcp.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -2947,28 +3359,27 @@ fn push_off_mid_body_stops_content_length_and_chunked_pushes() {
         }
         tcp.flush().unwrap();
 
-        // Wait until the route has opened the request to the fake (headers received) and is
-        // blocked waiting for the rest of the body.
+        // Each round has a new route without a token. So the first head at the fake is the request
+        // for one, and the second is this push, which now waits for the rest of its body.
         let deadline = Instant::now() + PATIENCE;
-        while fake.state.head_seen.load(Ordering::SeqCst)
-            <= heads_before + usize::from(fake.state.tokens().is_empty())
-        {
-            assert!(Instant::now() < deadline, "timed out waiting for {branch}");
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Wait specifically for a second header when a token had to be minted first.
-        let minted_token = fake.state.tokens().last().unwrap().clone();
-        while !fake.state.valid(&minted_token)
-            || fake.state.head_seen.load(Ordering::SeqCst) <= fake.state.seen().len()
-        {
+        while fake.state.head_seen.load(Ordering::SeqCst) < heads_before + 2 {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for receive-pack head on {branch}"
             );
             thread::sleep(Duration::from_millis(10));
         }
+        // The tokens of earlier rounds are in the list too, and only the new one counts.
+        let tokens = fake.state.tokens();
+        assert_eq!(tokens.len(), tokens_before + 1, "{branch}: one new token");
+        let minted_token = &tokens[tokens_before];
+        assert!(fake.state.valid(minted_token), "{branch}: the new token");
+        let seen = fake.state.seen();
+        let seen_before_off = seen.len();
+        let mint = format!("/app/installations/{INSTALLATION}/access_tokens");
+        let whole: Vec<_> = seen[seen_before..].iter().map(|s| &*s.path).collect();
+        assert_eq!(whole, [mint], "{branch}: the push is not whole yet");
 
-        let seen_before_off = fake.state.seen().len();
         fs::remove_file(&cfg_path).unwrap();
 
         if chunked {
@@ -2992,7 +3403,7 @@ fn push_off_mid_body_stops_content_length_and_chunked_pushes() {
             "{branch} must not land on GitHub"
         );
         assert!(
-            !fake.state.valid(&minted_token),
+            !fake.state.valid(minted_token),
             "{branch}: cached token must be revoked"
         );
         let seen = fake.state.seen();
@@ -3111,6 +3522,7 @@ fn push_off_yard_flag_names_only_that_yard() {
         logs_dir: xdg_state.join("sandyard/logs"),
         runtime_dir: xdg_run.join("sandyard"),
     };
+    sandyard::upgrade::require(&paths).unwrap();
     let project_dir = dir.path().join("project");
     fs::create_dir_all(&project_dir).unwrap();
     git_plain(&project_dir, &["init", "-q", "-b", "main"]);
@@ -3136,9 +3548,10 @@ fn push_off_yard_flag_names_only_that_yard() {
     .unwrap();
     fs::rename(layout.staging_dir.as_ref().unwrap(), &layout.yard_dir).unwrap();
     drop(lock);
+    helpers::locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
     let key = app_key(dir.path());
     store_app_credentials(&paths, APP_ID, &key).unwrap();
-    write_push_config(&paths, &project.project_id);
+    write_push_config(&paths, &project.project_id, &project.grant_id);
 
     let run_off = || {
         let out = Command::new(PROGRAM)
@@ -3171,7 +3584,7 @@ fn push_off_yard_flag_names_only_that_yard() {
     assert_eq!(
         first.trim(),
         format!(
-            "Pushing off: {OWNER_REPO}, yard yard-1. Only yard yard-1 stops on its next request."
+            "Pushing off: {OWNER_REPO}, yard yard-1. Only yard yard-1 stops pushing, also a push on its way, and needs a new start to push again."
         ),
         "{first:?}"
     );
@@ -3179,16 +3592,649 @@ fn push_off_yard_flag_names_only_that_yard() {
     assert_eq!(
         second.trim(),
         format!(
-            "Pushing already off: {OWNER_REPO}, yard yard-1 (nothing changed). Only yard yard-1 stops on its next request."
+            "Pushing already off: {OWNER_REPO}, yard yard-1 (nothing changed). Only yard yard-1 stops pushing, also a push on its way, and needs a new start to push again."
         ),
         "{second:?}"
     );
 }
 
+// ---------------------------------------------------------------------------
+// The number of the permission: taken away and given again during a run
+// ---------------------------------------------------------------------------
+
+/// An owner with one real project, so that the real commands can take the permission away.
+struct Shop {
+    _dir: tempfile::TempDir,
+    fake: Fake,
+    main: String,
+    paths: SandyardPaths,
+    project: PathBuf,
+    identity: ProjectIdentity,
+}
+
+fn real_project(base: &Path, name: &str) -> (PathBuf, ProjectIdentity) {
+    let project = base.join(name);
+    fs::create_dir_all(&project).unwrap();
+    git_plain(&project, &["init", "-q", "-b", "main"]);
+    git_plain(&project, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let identity = identify_project(&project).unwrap();
+    (project, identity)
+}
+
+fn record_yard(paths: &SandyardPaths, project: &ProjectIdentity, yard: &str) {
+    let yard = YardId::new(yard).unwrap();
+    let (layout, lock) = acquire_yard(paths, project, None, Some(&yard)).unwrap();
+    fs::rename(layout.staging_dir.as_ref().unwrap(), &layout.yard_dir).unwrap();
+    drop(lock);
+    helpers::locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
+}
+
+impl Shop {
+    fn new() -> Self {
+        let dir = tempdir();
+        let fake = Fake::start(dir.path());
+        let main = fake.repository(OWNER_REPO, dir.path());
+        let (paths, _) = owner_with_pushing(&dir.path().join("owner"));
+        fake.point_at(&paths);
+        let (project, identity) = real_project(dir.path(), "project");
+        record_yard(&paths, &identity, "yard-1");
+        record_yard(&paths, &identity, "yard-2");
+        write_push_config(&paths, &identity.project_id, &identity.grant_id);
+        Self {
+            _dir: dir,
+            fake,
+            main,
+            paths,
+            project,
+            identity,
+        }
+    }
+
+    /// A new start, after everything that a hook of the fake still does to the permission.
+    fn start(&self, yard: &str) -> Guard {
+        self.fake.state.wait_for_hooks();
+        Guard::start_yard(&self.paths, &self.identity.project_id, APP_ID, yard)
+    }
+
+    /// `push revoke`, then `push grant` and the settings of `push on`: the stored state allows
+    /// the same again, only with another number.
+    fn revoke_and_give_again(&self) -> impl Fn() + Send + Sync + use<> {
+        self.revoke_and_give_again_after(|| ())
+    }
+
+    /// The same, with `between` while the permission is away.
+    fn revoke_and_give_again_after<F: Fn() + Send + Sync>(
+        &self,
+        between: F,
+    ) -> impl Fn() + Send + Sync + use<F> {
+        let (paths, project) = (self.paths.clone(), self.project.clone());
+        let id = self.identity.project_id.clone();
+        move || {
+            for change in [GrantChange::Revoke, GrantChange::Grant] {
+                change_app_grant(&paths, APP_ID, &project, change, &mut Vec::new()).unwrap();
+                if change == GrantChange::Revoke {
+                    between();
+                }
+            }
+            write_settings(&paths, &id, APP_ID, &[]);
+        }
+    }
+
+    /// The same, and then long enough that the route has looked.
+    fn take_midway(&self) -> OneShot {
+        let take_and_give_again = self.revoke_and_give_again();
+        Box::new(move || {
+            take_and_give_again();
+            thread::sleep(Duration::from_secs(1));
+        })
+    }
+
+    fn push_folder(&self) -> PathBuf {
+        self.paths.yards_dir.with_file_name("push")
+    }
+}
+
+fn refs_request() -> String {
+    format!(
+        "GET http://{GIT_ROUTE}/{OWNER_REPO}.git/info/refs?service=git-receive-pack HTTP/1.1\r\n\
+         Host: {GIT_ROUTE}\r\n\r\n"
+    )
+}
+
+fn assert_stopped(answer: (u16, String), case: &str) {
+    assert_eq!(answer.0, 403, "{case}: {}", answer.1);
+    assert!(
+        answer.1.contains("sandyard: refused: pushing-disabled")
+            && answer.1.contains("start the yard again"),
+        "{case}: {}",
+        answer.1
+    );
+}
+
+/// What reached GitHub after the first `before` requests: only the end of a token.
+fn assert_only_revoked(fake: &Fake, before: usize, case: &str) {
+    let seen = fake.state.seen();
+    let new: Vec<_> = seen[before..]
+        .iter()
+        .map(|s| (&*s.method, &*s.path))
+        .collect();
+    assert_eq!(new, [("DELETE", "/installation/token")], "{case}");
+}
+
+/// A permission that was taken away and given again has another number. The route of a running
+/// yard stays refused, its token is gone, and only a new start pushes. `push off --yard` does
+/// this to one yard, and the other one goes on with the token that it has.
+#[test]
+fn a_permission_given_again_opens_only_a_new_start() {
+    let shop = Shop::new();
+    let revoke = shop.revoke_and_give_again();
+    let off = |yard: Option<&str>| {
+        let yard = yard.map(|y| YardId::new(y).unwrap());
+        run_push_off(&shop.paths, Some(&shop.project), yard.as_ref()).unwrap();
+        write_settings(&shop.paths, &shop.identity.project_id, APP_ID, &[]);
+    };
+    let ways: [(&str, &dyn Fn(), bool); 3] = [
+        ("push revoke", &revoke, false),
+        ("push off", &|| off(None), false),
+        ("push off --yard", &|| off(Some("yard-1")), true),
+    ];
+    for (way, take_and_give_again, other_goes_on) in ways {
+        let (one, two) = (shop.start("yard-1"), shop.start("yard-2"));
+        for guard in [&one, &two] {
+            let (status, said) = guard.raw(&refs_request(), &[]);
+            assert_eq!(status, 200, "{way}, before: {said}");
+        }
+        let tokens = shop.fake.state.tokens();
+        let [first, second] = &tokens[tokens.len() - 2..] else {
+            unreachable!()
+        };
+        let before = shop.fake.state.seen().len();
+
+        take_and_give_again();
+        assert_stopped(one.raw(&refs_request(), &[]), way);
+        assert_stopped(one.raw(&refs_request(), &[]), way);
+        assert_only_revoked(&shop.fake, before, way);
+        assert!(!shop.fake.state.valid(first), "{way}");
+        let logged = pushes(&one.events());
+        assert_eq!(logged.len(), 2, "{way}: {logged:?}");
+        assert!(logged.iter().all(|p| p.0 == ConnectionDecision::Blocked));
+
+        if other_goes_on {
+            let (status, said) = two.raw(&refs_request(), &[]);
+            assert_eq!(status, 200, "{way}, the other yard: {said}");
+            assert!(shop.fake.state.valid(second), "{way}");
+            assert_eq!(shop.fake.state.tokens(), tokens, "{way}: no new token");
+        } else {
+            assert_stopped(two.raw(&refs_request(), &[]), way);
+        }
+        let (status, said) = shop.start("yard-1").raw(&refs_request(), &[]);
+        assert_eq!(status, 200, "{way}, a new start: {said}");
+    }
+
+    // A route without a number has no permission at all.
+    let before = shop.fake.state.seen().len();
+    let (id, grant) = (&shop.identity.project_id, shop.identity.grant_id.clone());
+    let guard = Guard::start_with(&shop.paths, id, APP_ID, "yard-1", grant, None);
+    assert_stopped(guard.raw(&refs_request(), &[]), "no number");
+    assert_eq!(shop.fake.state.seen().len(), before);
+}
+
+/// A push is stopped on its way also while nothing moves: the yard sends nothing more, or GitHub
+/// takes nothing more. The refusal comes at once, GitHub never gets the whole push, and giving
+/// the permission again in the same moment does not save it.
+#[test]
+fn a_push_that_waits_is_stopped_when_the_permission_is_taken_away() {
+    const BIG: usize = 64 * 1024 * 1024;
+    let shop = Shop::new();
+    let take_and_give_again = shop.revoke_and_give_again();
+    for (case, chunked, github_waits) in [
+        ("length", false, false),
+        ("chunked", true, false),
+        ("github", false, true),
+    ] {
+        let guard = shop.start("yard-1");
+        let (status, said) = guard.raw(&refs_request(), &[]);
+        assert_eq!(status, 200, "{case}: {said}");
+        let before = shop.fake.state.seen().len();
+        let heads = shop.fake.state.head_seen.load(Ordering::SeqCst);
+        let ends = shop.fake.state.broken.lock().unwrap().len();
+        let stalled = github_waits.then(|| shop.fake.state.stalled());
+
+        let reference = format!("refs/heads/agent/yard-1/{case}");
+        let command = format!("{ZERO} {} {reference}\0report-status\n", shop.main);
+        let size = if github_waits { BIG } else { 64 };
+        let pack = [b"PACK".as_slice(), &vec![7; size]].concat();
+        let (head, body) = push_request(&[command], &pack);
+        let mut yard = TcpStream::connect(guard.proxy).unwrap();
+        yard.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let part = body[..body.len() - 10].to_vec();
+        let whole = part.len();
+        if chunked {
+            let (head, _) = head.split_once("Content-Length").unwrap();
+            let head = format!(
+                "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                part.len()
+            );
+            yard.write_all(head.as_bytes()).unwrap();
+        } else {
+            yard.write_all(head.as_bytes()).unwrap();
+        }
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (mut out, count) = (yard.try_clone().unwrap(), Arc::clone(&sent));
+        let sender = thread::spawn(move || {
+            for piece in part.chunks(64 * 1024) {
+                if out.write_all(piece).is_err() {
+                    break;
+                }
+                count.fetch_add(piece.len(), Ordering::SeqCst);
+            }
+        });
+        // Until the push is open at GitHub and nothing moves any more.
+        let end = Instant::now() + PATIENCE;
+        let mut moved = usize::MAX;
+        while shop.fake.state.head_seen.load(Ordering::SeqCst) == heads
+            || moved != sent.load(Ordering::SeqCst)
+        {
+            assert!(
+                Instant::now() < end,
+                "{case}: the push does not come to rest"
+            );
+            moved = sent.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert!(
+            moved > 0 && (!github_waits || moved < BIG),
+            "{case}: {moved}"
+        );
+
+        take_and_give_again();
+        let taken = Instant::now();
+        let mut answer = Vec::new();
+        let _ = yard.read_to_end(&mut answer);
+        let waited = taken.elapsed();
+        assert!(!answer.is_empty(), "{case}: the push still waits");
+        assert_stopped(status_and_body(&answer), case);
+        assert!(waited < Duration::from_secs(5), "{case}: {waited:?}");
+        // Like Git, the yard sends everything before it reads: the rest is taken, and not cut.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !sender.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let taken = sent.load(Ordering::SeqCst);
+        let _ = yard.shutdown(Shutdown::Both);
+        sender.join().unwrap();
+        assert_eq!(taken, whole, "{case}: the yard could not send the rest");
+        // The kernel drops what it had not sent, so GitHub finds no end that looks regular.
+        // The end of an earlier case is in the list too, so each case waits for its own. The fake
+        // notes none for a chunked push.
+        drop(stalled);
+        if !chunked {
+            let end = Instant::now() + PATIENCE;
+            while shop.fake.state.broken.lock().unwrap().len() == ends {
+                assert!(Instant::now() < end, "the fake does not see the end");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if github_waits {
+            let broken = shop.fake.state.broken.lock().unwrap();
+            assert_eq!(broken[ends..], [io::ErrorKind::ConnectionReset]);
+        }
+
+        let logged = pushes(&guard.events());
+        let last = logged.last().unwrap();
+        assert_eq!(
+            (last.0, &*last.1, last.5.as_deref()),
+            (
+                ConnectionDecision::Blocked,
+                &*reference,
+                Some("pushing-disabled")
+            ),
+            "{case}"
+        );
+        assert_only_revoked(&shop.fake, before, case);
+        assert!(!shop.fake.refs(OWNER_REPO).contains_key(&reference));
+    }
+}
+
+/// Real Git in the middle of a large push reads the refusal, although it has not sent everything.
+#[test]
+fn git_is_told_why_its_large_push_was_stopped() {
+    let shop = Shop::new();
+    let guard = shop.start("yard-1");
+    let client = Client::new(shop._dir.path(), guard.proxy);
+    let work = shop._dir.path().join("work");
+    client.ok(shop._dir.path(), &["clone", "-q", REPO_URL, "work"]);
+    let mut noise = vec![0; 48 * 1024 * 1024];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut noise))
+        .unwrap();
+    fs::write(work.join("large"), noise).unwrap();
+    client.ok(&work, &["add", "large"]);
+    client.ok(&work, &["commit", "-qm", "large"]);
+    let take_and_give_again = shop.revoke_and_give_again();
+    thread::scope(|s| {
+        let stalled = shop.fake.state.stalled();
+        let push = s.spawn(|| {
+            let to = "HEAD:refs/heads/agent/yard-1/large";
+            client.fails(&work, &["push", "-q", "origin", to])
+        });
+        // Until more than the small requests is on its way, and nothing moves any more.
+        let (end, mut before) = (Instant::now() + PATIENCE, usize::MAX);
+        loop {
+            assert!(Instant::now() < end, "the push does not come to rest");
+            let now = guard.traffic.lock().unwrap().len();
+            if now > 1 << 20 && now == before {
+                break;
+            }
+            before = now;
+            thread::sleep(Duration::from_millis(400));
+        }
+        take_and_give_again();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !push.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = push.is_finished();
+        drop(stalled);
+        assert!(stopped, "the push still waits for GitHub");
+        let said = push.join().unwrap();
+        assert!(said.contains("403"), "{said}");
+    });
+    let refs = shop.fake.refs(OWNER_REPO);
+    assert!(!refs.contains_key("refs/heads/agent/yard-1/large"));
+}
+
+/// When the whole push has left, GitHub decides about it. A permission that is taken away before
+/// GitHub has answered changes nothing in the log: the push is there, and it was allowed.
+#[test]
+fn a_push_that_has_left_is_logged_as_github_took_it() {
+    let shop = Shop::new();
+    let guard = shop.start("yard-1");
+    let client = Client::new(shop._dir.path(), guard.proxy);
+    let work = shop._dir.path().join("work");
+    client.ok(shop._dir.path(), &["clone", "-q", REPO_URL, "work"]);
+    client.ok(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    *shop.fake.state.mid_answer.lock().unwrap() = Some(("/git-receive-pack", shop.take_midway()));
+    let to = "HEAD:refs/heads/agent/yard-1/left";
+    client.ok(&work, &["push", "-q", "origin", to]);
+
+    assert!(shop.fake.state.mid_answer.lock().unwrap().is_none());
+    let reference = "refs/heads/agent/yard-1/left";
+    assert!(shop.fake.refs(OWNER_REPO).contains_key(reference));
+    let logged = pushes(&guard.events());
+    let [(decision, pushed, .., forced, reason)] = logged.as_slice() else {
+        panic!("{logged:?}");
+    };
+    assert_eq!(
+        (*decision, &**pushed, *forced, reason.as_deref()),
+        (ConnectionDecision::Allowed, reference, false, None)
+    );
+    assert_stopped(guard.raw(&refs_request(), &[]), "the next request");
+}
+
+/// A fetch on its way breaks off too, whoever is waited for. The list for a push becomes a refusal.
+#[test]
+fn a_fetch_on_its_way_breaks_off_when_the_permission_is_taken_away() {
+    let shop = Shop::new();
+    let refused = |guard: &Guard, case: &str| {
+        let logged = pushes(&guard.events());
+        let last = logged.last().expect(case);
+        let last = (last.0, last.5.as_deref());
+        let want = (ConnectionDecision::Blocked, Some("pushing-disabled"));
+        assert_eq!(last, want, "{case}");
+    };
+
+    let guard = shop.start("yard-1");
+    let request = refs_request().replace("receive", "upload");
+    let whole = guard.raw(&request, &[]).1;
+    *shop.fake.state.mid_answer.lock().unwrap() = Some(("/info/refs", shop.take_midway()));
+    let (status, part) = guard.raw(&request, &[]);
+    assert_eq!(status, 200, "{part}");
+    assert!(part.len() < whole.len(), "the whole answer went through");
+    refused(&guard, "answer");
+
+    let guard = shop.start("yard-1");
+    *shop.fake.state.mid_answer.lock().unwrap() = Some(("/info/refs", shop.take_midway()));
+    assert_stopped(guard.raw(&refs_request(), &[]), "list");
+    refused(&guard, "list");
+
+    let guard = shop.start("yard-1");
+    assert_eq!(guard.raw(&request, &[]).0, 200);
+    let heads = shop.fake.state.head_seen.load(Ordering::SeqCst);
+    let mut yard = TcpStream::connect(guard.proxy).unwrap();
+    yard.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        yard,
+        "POST http://{GIT_ROUTE}/{OWNER_REPO}.git/git-upload-pack HTTP/1.1\r\n\
+         Host: {GIT_ROUTE}\r\nContent-Type: application/x-git-upload-pack-request\r\n\
+         Content-Length: 100\r\n\r\n0014command=ls-refs\n"
+    )
+    .unwrap();
+    let end = Instant::now() + PATIENCE;
+    while shop.fake.state.head_seen.load(Ordering::SeqCst) == heads {
+        assert!(Instant::now() < end, "the fetch is not open");
+        thread::sleep(Duration::from_millis(20));
+    }
+    shop.revoke_and_give_again()();
+    let mut answer = Vec::new();
+    let _ = yard.read_to_end(&mut answer);
+    assert!(!answer.is_empty(), "the fetch still waits for the yard");
+    assert_stopped(status_and_body(&answer), "body");
+    refused(&guard, "body");
+}
+
+/// A request for a token stops when the permission goes: before it is sent nothing reaches GitHub,
+/// and a token that came too late is revoked and never used.
+#[test]
+fn a_token_request_that_lost_its_permission_gives_no_token() {
+    let shop = Shop::new();
+
+    // While the connection for the token opens, which is the second one after that for Git.
+    let guard = shop.start("yard-1");
+    let (take, state) = (shop.revoke_and_give_again(), Arc::clone(&shop.fake.state));
+    *shop.fake.state.on_next_tls.lock().unwrap() = Some(Box::new(move || {
+        *state.on_next_tls.lock().unwrap() = Some(Box::new(take));
+    }));
+    assert_stopped(guard.raw(&refs_request(), &[]), "before");
+    assert_eq!(shop.fake.state.head_seen.load(Ordering::SeqCst), 0);
+
+    // While GitHub makes the token.
+    let guard = shop.start("yard-1");
+    *shop.fake.state.on_mint.lock().unwrap() = Some(Arc::new(shop.revoke_and_give_again()));
+    assert_stopped(guard.raw(&refs_request(), &[]), "during");
+    *shop.fake.state.on_mint.lock().unwrap() = None;
+    let tokens = shop.fake.state.tokens();
+    assert_eq!(tokens.len(), 1);
+    assert!(!shop.fake.state.valid(&tokens[0]));
+    assert_only_revoked(&shop.fake, 1, "during");
+}
+
+/// The route refuses as soon as the permission is away, also while the hook that took it away has
+/// not given it again yet. The next start of a test waits for the hook, and finds the permission.
+#[test]
+fn a_new_start_waits_until_the_permission_is_given_again() {
+    let shop = Shop::new();
+    let guard = shop.start("yard-1");
+    let (refused, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let change = shop.revoke_and_give_again_after(move || {
+        // Until the test has the refusal, and then long enough that a start would come first.
+        wait.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+        thread::sleep(Duration::from_secs(1));
+    });
+    *shop.fake.state.mid_answer.lock().unwrap() = Some(("/info/refs", Box::new(change)));
+    assert_stopped(guard.raw(&refs_request(), &[]), "while it is away");
+    let rec = load_scoped_app_record(&shop.paths, APP_ID).unwrap();
+    assert!(
+        rec.unwrap()
+            .grants
+            .iter()
+            .all(|g| g.project_id != shop.identity.project_id)
+    );
+    refused.send(()).unwrap();
+
+    let (status, said) = shop.start("yard-1").raw(&refs_request(), &[]);
+    assert_eq!(status, 200, "{said}");
+}
+
+/// A store that another command uses is asked again within the time of the request. Only when
+/// that is over, the request ends, and says that the store was busy. The token stays.
+#[test]
+fn a_busy_store_is_asked_again_and_is_not_called_invalid() {
+    let shop = Shop::new();
+    let guard = shop.start("yard-1");
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let tokens = shop.fake.state.tokens();
+    let store = File::open(shop.push_folder()).unwrap();
+
+    let began = Instant::now();
+    store.lock().unwrap();
+    thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_secs(6));
+            store.unlock().unwrap();
+        });
+        let (status, said) = guard.raw(&refs_request(), &[]);
+        assert_eq!(status, 200, "{said}");
+    });
+    assert!(began.elapsed() >= Duration::from_secs(6));
+
+    let before = shop.fake.state.seen().len();
+    store.lock().unwrap();
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 403, "{said}");
+    assert!(said.contains("sandyard: refused: yard-busy"), "{said}");
+    assert_eq!(shop.fake.state.seen().len(), before);
+    store.unlock().unwrap();
+    helpers::locks::wait_until_lock_free(&shop.push_folder());
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    assert_eq!(shop.fake.state.tokens(), tokens);
+    assert!(shop.fake.state.valid(&tokens[0]));
+}
+
+/// The route process asked the upgrade guard when it started. A running route never asks it
+/// again, and never moves an old store.
+#[test]
+fn a_running_route_leaves_the_upgrade_alone() {
+    let shop = Shop::new();
+    let guard = shop.start("yard-1");
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let upgrade = shop.paths.yards_dir.with_file_name("upgrade");
+    fs::rename(&upgrade, upgrade.with_file_name("upgrade-aside")).unwrap();
+    let old = shop.push_folder().join("app.json");
+    fs::write(&old, br#"{"app_id": 5}"#).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 200, "{said}");
+    assert!(!upgrade.exists());
+    assert_eq!(fs::read(&old).unwrap(), br#"{"app_id": 5}"#);
+    assert!(!shop.push_folder().join("apps/5.json").exists());
+}
+
+/// Each project pushes with the App that it has a grant for. A project without one does not start
+/// with pushing, and a route for it refuses before anything reaches GitHub.
+#[test]
+fn each_project_uses_only_the_app_that_it_was_granted() {
+    let shop = Shop::new();
+    let (other_dir, other) = real_project(shop._dir.path(), "other");
+    let yard = YardId::new("yard-1").unwrap();
+    let target = || push_target_for_project(&shop.paths, &other, &yard).unwrap();
+
+    write_settings(&shop.paths, &other.project_id, APP_ID, &[]);
+    assert_eq!(target(), None);
+    let (_, number) = planned(&shop.paths, &shop.identity.project_id, APP_ID, "yard-1");
+    for grant in [&other.grant_id, &shop.identity.grant_id] {
+        let id = &other.project_id;
+        let (grant, number) = (grant.clone(), Some(number));
+        let guard = Guard::start_with(&shop.paths, id, APP_ID, "yard-1", grant, number);
+        assert_stopped(guard.raw(&refs_request(), &[]), "no grant");
+    }
+    assert!(shop.fake.state.seen().is_empty());
+
+    let apps = || -> Vec<String> {
+        let seen = shop.fake.state.seen();
+        seen.into_iter().filter_map(|s| s.app).collect()
+    };
+    assert_eq!(shop.start("yard-1").raw(&refs_request(), &[]).0, 200);
+    assert_eq!(apps(), ["77"]);
+
+    let second = APP_ID + 1;
+    store_app_credentials(&shop.paths, second, &app_key(shop._dir.path())).unwrap();
+    let give = GrantChange::Grant;
+    change_app_grant(&shop.paths, second, &other_dir, give, &mut Vec::new()).unwrap();
+    write_settings(&shop.paths, &other.project_id, second, &[]);
+    assert_eq!(target().unwrap().app_id, second);
+    let guard = Guard::start_yard(&shop.paths, &other.project_id, second, "yard-1");
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    assert_eq!(apps(), ["77", "78"]);
+}
+
+/// After the upgrade from Sandyard 0.2 only the enabled yards of the projects of the stored App
+/// push. A revoke holds over every new start.
+#[test]
+fn after_the_upgrade_only_the_enabled_yard_pushes() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    let paths = SandyardPaths::with_base(&dir.path().join("owner"));
+    private_dir(paths.yards_dir.parent().unwrap());
+    sandyard::upgrade::require(&paths).unwrap();
+    fake.point_at(&paths);
+    let projects = ["a", "b", "c"].map(|name| {
+        let (project, identity) = real_project(dir.path(), name);
+        record_yard(&paths, &identity, &format!("{name}-one"));
+        (project, identity)
+    });
+    let [(a_dir, a), (_, b), (_, c)] = &projects;
+    record_yard(&paths, a, "a-two");
+    write_settings(&paths, &a.project_id, APP_ID, &["a-two"]);
+    write_settings(&paths, &c.project_id, APP_ID + 1, &[]);
+    let push = paths.yards_dir.with_file_name("push");
+    private_dir(&push);
+    let old = push.join("app.json");
+    fs::write(&old, format!(r#"{{"app_id": {APP_ID}}}"#)).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+    let key = app_key(dir.path());
+    let creds = Path::new("/nonexistent/systemd-creds");
+    store_scoped_with_creds_bin(&paths, SecretScope::GitHubApp, "private-key", &key, creds)
+        .unwrap();
+    let move_store = || move_app_store_with(&paths, &mut Vec::new()).unwrap();
+    move_store();
+
+    let start = |project: &ProjectIdentity, yard: &str| {
+        push_target_for_project(&paths, project, &YardId::new(yard).unwrap()).unwrap()
+    };
+    let target = start(a, "a-one").expect("A's enabled yard");
+    for (project, yard) in [(a, "a-two"), (b, "b-one"), (c, "c-one")] {
+        assert_eq!(start(project, yard), None, "{yard}");
+        let (id, grant) = (&project.project_id, project.grant_id.clone());
+        let guard = Guard::start_with(&paths, id, APP_ID, yard, grant, target.generation);
+        let (status, said) = guard.raw(&refs_request(), &[]);
+        assert_eq!(status, 403, "{yard}: {said}");
+    }
+    assert!(fake.state.seen().is_empty());
+    let guard = Guard::start_yard(&paths, &a.project_id, APP_ID, "a-one");
+    let (status, said) = guard.raw(&refs_request(), &[]);
+    assert_eq!(status, 200, "{said}");
+
+    let before = fake.state.seen().len();
+    let take = GrantChange::Revoke;
+    change_app_grant(&paths, APP_ID, a_dir, take, &mut Vec::new()).unwrap();
+    for _ in 0..2 {
+        move_store();
+        assert_eq!(start(a, "a-one"), None);
+        assert_stopped(guard.raw(&refs_request(), &[]), "revoked");
+    }
+    assert_only_revoked(&fake, before, "revoked");
+}
+
 /// End-to-end inside a real running yard: push succeeds, `sandyard push off` runs on the host and
 /// prints its confirmation line, the very next push in the same running yard is refused and
-/// revokes the cached token with nothing else sent to GitHub, and `sandyard push on` lets the same
-/// running yard push again without restarting.
+/// revokes the cached token with nothing else sent to GitHub. After `sandyard push on` the same
+/// running yard stays refused, and a new start pushes again.
 #[test]
 fn in_a_yard_push_off_stops_the_running_yard_at_once() {
     if !outside() {
@@ -3213,7 +4259,7 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
         ],
     );
     let project = sandyard::yards::identify_project(&project_dir).unwrap();
-    write_push_config(&paths, &project.project_id);
+    write_push_config(&paths, &project.project_id, &project.grant_id);
     fake.point_at(&paths);
 
     // Create yard-1's home so we can coordinate via flag files on disk.
@@ -3234,7 +4280,7 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
         git push -q origin HEAD:refs/heads/agent/yard-1/live-off 2>/home/yard/push2.err; echo "push2 $?"
         touch /home/yard/stage2.done
         while [ ! -f /home/yard/go3 ]; do sleep 0.05; done
-        git push -q origin HEAD:refs/heads/agent/yard-1/live-off; echo "push3 $?"
+        git push -q origin HEAD:refs/heads/agent/yard-1/live-off 2>/home/yard/push3.err; echo "push3 $?"
     "#;
     let child = owner
         .run(&["--", "/bin/sh", "-c", &with_no_auto_maintenance_sh(script)])
@@ -3292,7 +4338,9 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
     assert_eq!(off_code, Some(0), "push off failed: {off_err}");
     assert_eq!(
         off_out.trim(),
-        format!("Pushing off: {OWNER_REPO}. Running yards stop on their next request."),
+        format!(
+            "Pushing off: {OWNER_REPO}. Running yards stop pushing, also a push on its way, and need a new start to push again."
+        ),
         "{off_out:?}"
     );
     // Idempotent second `push off` reports already off.
@@ -3326,8 +4374,8 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
     assert_eq!(new_reqs[0].method, "DELETE");
     assert_eq!(new_reqs[0].path, "/installation/token");
 
-    // Re-enable pushing for the same project, repository, and App without restarting the yard.
-    write_push_config(&paths, &project.project_id);
+    // Pushing is on again for the same project, repository, and App, with a new number.
+    write_push_config(&paths, &project.project_id, &project.grant_id);
 
     fs::write(home.join("go3"), b"1").unwrap();
     let out = helpers::owner::wait(child);
@@ -3338,7 +4386,108 @@ fn in_a_yard_push_off_stops_the_running_yard_at_once() {
         !run_out.contains("push2 0\n") && run_out.contains("push2 "),
         "{run_out}"
     );
-    assert!(run_out.contains("push3 0\n"), "{run_out}");
+    assert!(
+        !run_out.contains("push3 0\n") && run_out.contains("push3 "),
+        "{run_out}"
+    );
+    let push3_err = fs::read_to_string(home.join("push3.err")).unwrap();
+    assert!(push3_err.contains("403"), "{push3_err}");
+    assert_eq!(
+        fake.state.seen().len(),
+        seen_before_off + 1,
+        "the old run reached GitHub after push on"
+    );
+
+    let again = "cd /home/yard/clone && git push -q origin HEAD:refs/heads/agent/yard-1/live-off";
+    let (code, _, err) = end(&mut owner.script(&with_no_auto_maintenance_sh(again)));
+    assert_eq!(code, Some(0), "a new start pushes again: {err}");
+    owner.nothing_is_left();
+}
+
+/// `push grant` and `push revoke` inside a yard fail and change nothing, also when they name the
+/// owner's own folders. The same program with the same words works outside.
+#[test]
+fn in_a_yard_push_grant_and_revoke_fail_and_change_nothing() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let dir = tempdir();
+    // A start with pushing on asks GitHub for the rules of the repository.
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    let paths = owner.paths();
+    private_dir(paths.yards_dir.parent().unwrap());
+    fake.point_at(&paths);
+    store_app_credentials(&paths, APP_ID, &app_key(dir.path())).unwrap();
+    let project_dir = owner.base.join("project");
+    let project = identify_project(&project_dir).unwrap();
+    write_push_config(&paths, &project.project_id, &project.grant_id);
+    let push = paths.yards_dir.with_file_name("push");
+    let files = [
+        push.join(format!("apps/{APP_ID}.json")),
+        push.join(format!("projects/{}.json", project.project_id)),
+    ];
+    let stored = || files.clone().map(|f| fs::read(f).unwrap());
+    let before = stored();
+
+    let (code, _, err) = end(&mut owner.script("true"));
+    assert_eq!(code, Some(0), "{err}");
+    let home = owner.home("yard-1");
+    helpers::install(Path::new(PROGRAM), &home.join("sandyard"));
+    let top = |dir: &Path| dir.parent().unwrap().parent().unwrap().to_owned();
+    let owners = format!(
+        "HOME='{}' XDG_DATA_HOME='{}' XDG_CONFIG_HOME='{}' XDG_STATE_HOME='{}' XDG_RUNTIME_DIR='{}'",
+        owner.base.display(),
+        top(&paths.yards_dir).display(),
+        top(&paths.config_file).display(),
+        top(&paths.logs_dir).display(),
+        paths.runtime_dir.parent().unwrap().display(),
+    );
+    let script = format!(
+        r#"
+        exec > /home/yard/run.out 2>&1
+        /home/yard/sandyard --version; echo "version $?"
+        for change in grant revoke; do
+            /home/yard/sandyard push $change --app-id {APP_ID}; echo "$change $?"
+            env {owners} /home/yard/sandyard push $change --app-id {APP_ID} --project '{}'
+            echo "$change as the owner $?"
+        done
+        "#,
+        project_dir.display()
+    );
+    let (code, _, err) = end(&mut owner.script(&script));
+    assert_eq!(code, Some(0), "{err}");
+    let out = fs::read_to_string(home.join("run.out")).unwrap();
+    assert!(out.contains("version 0\n"), "the program runs: {out}");
+    for change in [
+        "grant",
+        "revoke",
+        "grant as the owner",
+        "revoke as the owner",
+    ] {
+        let code = out
+            .lines()
+            .find_map(|l| l.strip_prefix(change)?.trim().parse::<i32>().ok());
+        assert!(code.is_some_and(|c| c != 0), "{change}: {out}");
+    }
+    assert_eq!(stored(), before, "{out}");
+
+    let outside = format!(
+        "env {owners} '{PROGRAM}' push revoke --app-id {APP_ID} --project '{}'",
+        project_dir.display()
+    );
+    let (code, _, err) = end(Command::new("/bin/sh")
+        .args(["-c", &outside])
+        .stdin(Stdio::null()));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        load_scoped_app_record(&paths, APP_ID)
+            .unwrap()
+            .unwrap()
+            .grants
+            .is_empty()
+    );
     owner.nothing_is_left();
 }
 
@@ -3354,23 +4503,39 @@ fn memory_has_marker(base: &Path) -> bool {
 import os,sys
 needle=open(sys.argv[1],"rb").read()
 found=False
+read=0
+skipped=0
 for line in sys.argv[2].splitlines():
     span, mode, *rest=line.split()
     if not mode.startswith("r") or rest[-1] in ("[vvar]", "[vvar_vclock]", "[vsyscall]"): continue
     start,end=[int(x,16) for x in span.split("-")]
     tail=b""
-    guard=True
     while start<end:
-        try: chunk=os.pread(0,min(end-start,65536),start)
+        size=min(end-start,65536)
+        try: chunk=os.pread(0,size,start)
         except OSError as e:
-            if e.errno!=5 or not guard: raise
-            start+=4096
-            continue
+            if e.errno!=5: raise
+            # A large read can fail because a later page of the same mapping is a hole.
+            if size>4096:
+                try: chunk=os.pread(0,min(end-start,4096),start)
+                except OSError as e:
+                    if e.errno!=5: raise
+                    skipped+=min(end-start,4096)
+                    start+=4096
+                    tail=b""
+                    continue
+            else:
+                skipped+=min(end-start,4096)
+                start+=4096
+                tail=b""
+                continue
         assert chunk
-        guard=False
+        read+=len(chunk)
         found |= needle in tail+chunk
         tail=chunk[-len(needle):]
         start+=len(chunk)
+if skipped>read:
+    sys.exit(f"read {read} skipped {skipped}")
 print(int(found))
 "#,
         ])
@@ -3477,12 +4642,8 @@ fn live_supervisor_remains_readable() {
                     &format!("https://github.com/{OWNER_REPO}.git"),
                 ],
             );
-            write_push_config(
-                &paths,
-                &sandyard::yards::identify_project(&project)
-                    .unwrap()
-                    .project_id,
-            );
+            let project = sandyard::yards::identify_project(&project).unwrap();
+            write_push_config(&paths, &project.project_id, &project.grant_id);
         }
         if key {
             let mut add = owner
@@ -3491,6 +4652,8 @@ fn live_supervisor_remains_readable() {
                     "key",
                     "add",
                     "model",
+                    "--project",
+                    owner.base.join("project").to_str().unwrap(),
                     "--host",
                     "api.example.com",
                     "--header",

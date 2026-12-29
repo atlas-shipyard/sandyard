@@ -4,14 +4,21 @@ pub mod capture;
 pub mod cgroup;
 pub mod failpoints;
 pub mod git;
+pub mod hang_git;
 mod install;
+pub mod kept;
 mod launch;
+pub mod locks;
+pub mod memory;
 pub mod names;
+pub mod needs;
 mod observer;
 pub mod owner;
+pub mod prove;
+pub mod queue;
 pub mod servers;
 pub mod terminal;
-pub use install::install;
+pub use install::{TEST_BUILD, install, test_build, write};
 #[allow(unused_imports)]
 pub use launch::*;
 #[allow(unused_imports)]
@@ -35,6 +42,25 @@ pub fn scratch() -> tempfile::TempDir {
         .prefix("sandyard-test-")
         .tempdir()
         .unwrap()
+}
+
+/// The content of `path`, once it holds a whole line.
+///
+/// Another process can create the file and write it a moment later, so a reader that only waits
+/// until the file exists can see it empty. This waits until the content ends with a newline.
+/// `stop` runs before each look, so a yard that ended early can still be reported.
+pub fn line(what: &str, patience: Duration, path: &Path, mut stop: impl FnMut()) -> String {
+    let end = Instant::now() + patience;
+    loop {
+        stop();
+        if let Ok(text) = fs::read_to_string(path)
+            && text.ends_with('\n')
+        {
+            return text;
+        }
+        assert!(Instant::now() < end, "waited in vain: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // Keep expected bytes outside the tested filesystem.

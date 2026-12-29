@@ -4,7 +4,7 @@ Every yard includes a pinned, checksum-checked `pixi` (`0.87.0`) mounted read-on
 
 ## Allowing the package server
 
-`conda.anaconda.org` is on no preset's default server list. Before a yard can download packages from `conda-forge`, allow it for that yard (or `--global` for all yards):
+`conda.anaconda.org` is on no preset's default server list. Before a yard can download packages from `conda-forge`, allow it for that yard (or `--global` for all yards that have no [list of their own](settings.md#your-rules)):
 
 ```sh
 sandyard allow conda.anaconda.org
@@ -12,7 +12,7 @@ sandyard allow conda.anaconda.org
 
 > **Note:** Sandyard's network rules check server names and ports, not URL paths. Allowing `conda.anaconda.org` opens every channel stored on `conda.anaconda.org`, not only `conda-forge`, and the rule cannot tell them apart.
 
-`pixi`'s telemetry server (`installation-ping.prefix.dev`) is never allowed by default and stays blocked.
+`pixi`'s telemetry server (`installation-ping.prefix.dev`) is on no preset's list. It stays blocked unless you allow it.
 
 ## Installing a command-line tool
 
@@ -38,13 +38,47 @@ pixi add --manifest-path /home/yard/env/dev/pixi.toml pkg-config json-c
 When building C or C++ code against the installed library, point `pkg-config` and the compiler/linker at that environment:
 
 ```sh
-PKG_CONFIG_PATH=/home/yard/env/dev/.pixi/envs/default/lib/pkgconfig \
-  /usr/bin/gcc main.c -o main \
+export PKG_CONFIG_PATH=/home/yard/env/dev/.pixi/envs/default/lib/pkgconfig
+/usr/bin/gcc main.c -o main \
   $(/home/yard/env/dev/.pixi/envs/default/bin/pkg-config --cflags --libs json-c) \
   -Wl,-rpath,/home/yard/env/dev/.pixi/envs/default/lib
 ```
 
 Because both `PIXI_HOME` and `PIXI_CACHE_DIR` live on the yard's disk (not the memory-backed `/tmp`), cached packages hard-link into the environment, count against the yard's disk reserve, and are removed completely by `sandyard delete`. If an agent runs `pixi` directly in `/work/shop` and commits a `.pixi/` folder, `sandyard diff` lists `.pixi` under dependency-folder risks.
+
+## Node, Python, Rust and Go
+
+A yard runs programs from its `PATH` (`/run/pixi:/usr/local/bin:/usr/bin:/bin:/home/yard/env/bin`). Sandyard does not read `.nvmrc`, `.python-version`, `rust-toolchain.toml` or `go.mod`.
+
+- `node` ignores `.nvmrc`, and `python3` ignores `.python-version`.
+- A Rust toolchain mounted from `~/.rustup/toolchains/...` ignores `rust-toolchain.toml`. The yard does not show `~/.cargo/bin` unless that folder is in `tool_dirs`. If you mount it, its `cargo` is rustup: it reads `rust-toolchain.toml`, then looks for toolchains under `/home/yard`, so it does not find yours.
+- `go` reads the `go` and `toolchain` lines in `go.mod`. If `GOTOOLCHAIN` is `auto` and those lines ask for a newer version than the yard has, `go` tries to download it from `proxy.golang.org` and checks it with `sum.golang.org`. Allow these two servers, show the yard a newer `go`, or set `GOTOOLCHAIN=local` inside the command. `-e GOTOOLCHAIN=...` is refused.
+
+Three ways to run a program:
+
+1. **A system program** in `/usr/local/bin`, `/usr/bin` or `/bin` runs by its name:
+
+```sh
+sandyard run -- python3 --version
+```
+
+2. **`pixi` inside the yard** installs a program after you allow `conda.anaconda.org`:
+
+```sh
+pixi global install python
+```
+
+If the computer already has a program of the same name, that one comes first on the `PATH`, so call the new one with its full path, `/home/yard/env/bin/python3`.
+
+3. **A folder from your computer** with `tool_dirs` at the top of `~/.config/sandyard/config.toml`. The yard sees it read-only at the same path. It is not on the `PATH`, so put its `bin` folder on the `PATH` inside the command.
+
+```toml
+tool_dirs = ["/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"]
+```
+
+```sh
+sandyard run -- sh -c 'export PATH="/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"; cargo --version'
+```
 
 ## What does not work
 

@@ -10,7 +10,7 @@ These rules are for everybody who changes it, people and coding agents. In the c
 - **Never weaken a protection, default, or test without the maintainer's explicit approval.** Fail closed everywhere: an unbuilt or missing protection must refuse and must never look as if it protects.
 - **Writer and checker are always different models.** The checking agent reads the diff, runs the checks and tests, and disables each protection once in a throwaway copy to verify that the corresponding test turns red.
 - **Change only what your task needs.** If it also needs a new dependency or a change to a shared type, say so and ask first.
-- **Keep `unsafe` minimal and justified.** Use `unsafe` only where Linux syscalls require it (`openat2`, namespaces, `SCM_RIGHTS`, `close_range`, `pidfd_open`, `prctl`, `flock`, `statvfs`, `renameat2`, PTY/termios, interface enumeration). Every `unsafe` block must carry a `// SAFETY:` comment explaining why its invariants hold.
+- **Keep `unsafe` minimal and justified.** Use `unsafe` only where Linux syscalls require it (`openat2`, namespaces, `SCM_RIGHTS`, `close_range`, `pidfd_open`, `prctl`, `flock`, `statvfs`, `syncfs`, `renameat2`, PTY/termios, interface enumeration). Every `unsafe` block must carry a `// SAFETY:` comment explaining why its invariants hold.
 - **Keep dependencies minimal.** Every crate in `Cargo.toml` must have a clear reason in the pull request and must pass `cargo deny check`.
 - **This repository is for the public.** Never put private text, names, file paths of a person's computer, links to private places, keys or sign-ins into commits, code, comments or documentation.
 
@@ -69,7 +69,7 @@ All parts of Sandyard compile into a single Rust binary (`src/main.rs` + library
 - `src/wall.rs`, `src/starter.rs`, `src/terminal.rs` — Bubblewrap outer wall, protected file mounts/placeholders, FD/env closing starter, and private PTY/pipe I/O.
 - `src/service.rs`, `src/supervisor.rs`, `src/unattended.rs` — Transient systemd user service, cgroup limit verification, cleanup role, supervisor lifecycle, and unattended/linger handling.
 - `src/budget.rs`, `src/reserve.rs` — Shared memory/CPU slice limit across yards and periodic disk-reserve safety stop.
-- `src/check.rs`, `src/setup.rs` — System allowlist (`arch`, `omarchy`, `ubuntu` 24.04), protection probes, and Ubuntu AppArmor setup.
+- `src/check.rs`, `src/setup.rs` — System allowlist (`arch`, `omarchy`, `debian` 13, `ubuntu` 24.04 or 26.04), protection probes, and Ubuntu AppArmor setup.
 - `src/log.rs`, `src/hints.rs`, `src/escape.rs` — JSONL audit log with flood deduplication, owner/agent block hints, and terminal control-code escaping.
 - `src/safe_git.rs`, `src/copy.rs`, `src/update.rs`, `src/offline.rs`, `src/handover.rs`, `src/report.rs`, `src/land.rs`, `src/admit.rs`, `src/tools.rs`, `src/delete.rs`, `src/work.rs` — Safe Git execution, isolated copy management, offline-yard bundle handover, security-first diff report, safe fast-forward landing, single-file admission, read-only tool directories, yard deletion, and the search for work that is only in a copy.
 - `src/presets.rs`, `src/presets/claude.rs`, `src/presets/codex.rs`, `src/logins.rs` — Agent presets and pre-start GitHub login detection.

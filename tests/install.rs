@@ -6,6 +6,7 @@
 
 mod helpers;
 use helpers::git as test_git;
+use helpers::locks::wait_until_lock_free;
 
 use std::{
     collections::BTreeSet,
@@ -51,6 +52,11 @@ fn without_setup() -> RwLockReadGuard<'static, ()> {
 /// Writes a program that a test starts. Another process writes it: tests beside this one start
 /// programs, and a child of theirs would keep a handle of our own open for a moment ("Text file
 /// busy").
+/// What the script asks of `systemctl` to stop a look: this version's service and that of 0.2.
+fn stop_of(pid: &str) -> String {
+    format!("--user stop sandyard-offline-{pid}.service sandyard-offline@{pid}.service\n")
+}
+
 fn executable(path: &Path, content: &str) {
     let mut writer = Command::new("/bin/sh")
         .args(["-c", "cat >\"$0\" && chmod 755 \"$0\""])
@@ -67,19 +73,26 @@ fn executable(path: &Path, content: &str) {
 /// Everything of one test lies in one folder below `target/`.
 struct Home {
     dir: TempDir,
+    home_name: String,
 }
 
 impl Home {
     fn new() -> Self {
+        Self::named("home")
+    }
+    fn named(home_name: &str) -> Self {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        fs::create_dir(dir.path().join("home")).unwrap();
-        Self { dir }
+        fs::create_dir(dir.path().join(home_name)).unwrap();
+        Self {
+            dir,
+            home_name: home_name.to_owned(),
+        }
     }
     fn base(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
     fn home(&self) -> PathBuf {
-        self.base().join("home")
+        self.base().join(&self.home_name)
     }
     fn lib(&self) -> PathBuf {
         self.home().join(".local/lib/sandyard")
@@ -89,6 +102,12 @@ impl Home {
     }
     fn data(&self) -> PathBuf {
         self.home().join("xdg/data/sandyard")
+    }
+
+    /// The stores as the first command of this version leaves them.
+    fn upgraded(&self) {
+        fs::create_dir_all(self.data().join("upgrade")).unwrap();
+        fs::write(self.data().join("upgrade/state"), "0.3\n").unwrap();
     }
 
     /// A command that sees nothing of the owner's home and settings.
@@ -201,6 +220,26 @@ impl Home {
 
     fn started(&self) -> bool {
         self.home().join("started").exists()
+    }
+
+    /// A PATH of the system programs, without one of them.
+    fn path_without(&self, missing: &str) -> String {
+        let bin = self.base().join(format!("without-{missing}"));
+        fs::create_dir_all(&bin).unwrap();
+        for dir in ["/usr/bin", "/bin"] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == missing {
+                    continue;
+                }
+                let dest = bin.join(&name);
+                if !dest.exists() {
+                    let _ = symlink(entry.path(), dest);
+                }
+            }
+        }
+        bin.display().to_string()
     }
 
     /// A folder for stand-ins of programs, and the PATH that finds them first.
@@ -450,6 +489,194 @@ fn the_same_commit_gives_the_same_archive() {
 }
 
 #[test]
+fn a_plain_cargo_build_cannot_certify_a_clean_commit() {
+    let home = Home::new();
+    let version = ok(home
+        .command(env!("CARGO_BIN_EXE_sandyard"))
+        .arg("--version")
+        .output()
+        .unwrap());
+    let number = env!("CARGO_PKG_VERSION");
+    assert_eq!(version, format!("sandyard {number} (commit unknown)\n"));
+}
+
+/// The commit name must be the same in every checkout to give the same archive.
+#[test]
+fn a_build_gets_its_commit_and_the_same_commit_gives_the_same_archive() {
+    let home = Home::new();
+    let base = home.base();
+    let git = |folder: &Path, words: &[&str]| {
+        let mut command = test_git::git_command(folder);
+        let names = ["user.name=Test", "user.email=test@example.invalid"];
+        command.args(names.iter().flat_map(|name| ["-c", name]));
+        ok(command.args(words).output().unwrap()).trim().to_owned()
+    };
+    let first = base.join("first");
+    for folder in ["packaging", "src"] {
+        fs::create_dir_all(first.join(folder)).unwrap();
+    }
+    for file in ["packaging/archive.sh", "src/nono.rs", "src/conda.rs"] {
+        fs::copy(Path::new(SOURCE).join(file), first.join(file)).unwrap();
+    }
+    for (file, content) in [
+        ("LICENSE", ""),
+        ("README.md", ""),
+        (".gitignore", "target\n"),
+    ] {
+        fs::write(first.join(file), content).unwrap();
+    }
+    git(&first, &["init", "-q", "-b", "main"]);
+    git(&first, &["add", "."]);
+    git(&first, &["commit", "-q", "-m", "one"]);
+    // These take the place of the compiler and of the list of licences.
+    let tools = base.join("tools");
+    fs::create_dir(&tools).unwrap();
+    executable(
+        &tools.join("cargo"),
+        "#!/bin/sh\nif [ \"$1\" = fetch ]; then echo \"$*\" >\"$HOME/fetched\"; exit; fi\n\
+         [ \"$1\" = build ] || exit 1\nmkdir -p target/dist/release\n\
+         for name in sandyard sandyard-wall; do\n\
+         echo \"GLIBC_2.34 [$SANDYARD_COMMIT]\" >target/dist/release/$name\ndone\n",
+    );
+    executable(&tools.join("python3"), "#!/bin/sh\n: >\"$2\"\n");
+    let command = |source: &Path, out: &Path| {
+        let mut command = home.command("/bin/sh");
+        command.arg(source.join("packaging/archive.sh")).arg(out);
+        command.env("PATH", format!("{}:{SYSTEM_PATH}", tools.display()));
+        // The archive must not take the word of whoever builds it.
+        command.env("SANDYARD_COMMIT", "planted");
+        // With a time from outside, the script needs Git for nothing but the commit.
+        command.env("SOURCE_DATE_EPOCH", "1700000000");
+        command
+    };
+    let run = |source: &Path, out: &Path| command(source, out).output().unwrap();
+    let build = |source: &Path, out: &str| {
+        let out = base.join(out);
+        ok(run(source, &out));
+        let archive = out.join(ARCHIVE);
+        let mut tar = Command::new("/usr/bin/tar");
+        let program = ok(tar
+            .arg("-xzOf")
+            .arg(&archive)
+            .arg("sandyard")
+            .output()
+            .unwrap());
+        let commit = program
+            .trim()
+            .strip_prefix("GLIBC_2.34 ")
+            .unwrap()
+            .to_owned();
+        (commit, fs::read(archive).unwrap())
+    };
+    let one = git(&first, &["rev-parse", "HEAD"]);
+    let (commit, archive) = build(&first, "out-1");
+    assert_eq!(commit, format!("[{}]", &one[..12]));
+    assert_eq!(
+        fs::read_to_string(home.home().join("fetched")).unwrap(),
+        "fetch --locked --target x86_64-unknown-linux-gnu\n"
+    );
+
+    // Another checkout of the same commit: with a tag, and with a file that Git does not know.
+    let second = base.join("second");
+    git(&base, &["clone", "-q", first.to_str().unwrap(), "second"]);
+    git(&second, &["tag", "v9"]);
+    fs::write(second.join("notes.txt"), "").unwrap();
+    assert!(build(&second, "out-2") == (commit, archive.clone()));
+
+    // The public commit has another ID. Only its recorded tree can reproduce this build.
+    let tree = git(&first, &["rev-parse", "HEAD^{tree}"]);
+    let record = format!("Sandyard-source: {} 1700000000 {tree}", &one[..12]);
+    let rebuild = |out: &str| {
+        command(&first, &base.join(out))
+            .arg("--reproduce")
+            .env("SOURCE_DATE_EPOCH", "1800000000")
+            .output()
+            .unwrap()
+    };
+    git(
+        &first,
+        &["commit", "--allow-empty", "-qm", "Public", "-m", &record],
+    );
+    ok(rebuild("rebuilt"));
+    assert!(fs::read(base.join("rebuilt").join(ARCHIVE)).unwrap() == archive);
+    fs::write(first.join("README.md"), "changed").unwrap();
+    let dirty = rebuild("dirty");
+    assert_eq!(dirty.status.code(), Some(1));
+    assert_eq!(
+        text(&dirty.stderr),
+        "Rebuilding a release needs a clean Git checkout.\n"
+    );
+    git(&first, &["commit", "-qam", "Another tree", "-m", &record]);
+    let stale = rebuild("stale");
+    assert_eq!(stale.status.code(), Some(1));
+    assert_eq!(
+        text(&stale.stderr),
+        "Check out the published release commit to reproduce its archive.\n"
+    );
+
+    // A caller running inside the first checkout must not stamp its commit on the second.
+    let inherited = base.join("inherited");
+    ok(command(&second, &inherited)
+        .env("GIT_DIR", first.join(".git"))
+        .env("GIT_WORK_TREE", &first)
+        .env("GIT_INDEX_FILE", first.join(".git/index"))
+        .output()
+        .unwrap());
+    assert!(fs::read(inherited.join(ARCHIVE)).unwrap() == archive);
+
+    // A changed file is not in the commit, and the program says so.
+    fs::write(second.join("README.md"), "changed").unwrap();
+    assert_eq!(
+        build(&second, "out-3").0,
+        format!("[{}, changed]", &one[..12])
+    );
+    git(&second, &["commit", "-q", "-a", "-m", "two"]);
+    let two = git(&second, &["rev-parse", "HEAD"]);
+    let (commit, other) = build(&second, "out-4");
+    assert_eq!(commit, format!("[{}]", &two[..12]));
+    assert_ne!(archive, other);
+
+    // When Git cannot say what the commit is, or what was changed, there is no archive.
+    let stops = |what: &str| {
+        let out = base.join(what);
+        let output = run(&second, &out);
+        assert!(!output.status.success(), "{what}: {output:?}");
+        assert!(!out.join(ARCHIVE).exists(), "{what}");
+    };
+    let index = second.join(".git/index");
+    let good = fs::read(&index).unwrap();
+    fs::write(&index, "no index").unwrap();
+    stops("index");
+    fs::write(&index, good).unwrap();
+    for word in ["rev-parse", "status"] {
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" {word} \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n"
+        );
+        executable(&tools.join("git"), &script);
+        stops(word);
+    }
+    fs::remove_file(tools.join("git")).unwrap();
+    assert!(build(&second, "out-again") == (commit, other));
+
+    // Sources without a repository, below the repository of something else.
+    fs::remove_dir_all(second.join(".git")).unwrap();
+    git(&base, &["init", "-q", "-b", "main"]);
+    git(&base, &["commit", "-q", "--allow-empty", "-m", "other"]);
+    assert_eq!(build(&second, "out-5").0, "[]");
+    let out = base.join("no-time");
+    let no_time = command(&second, &out)
+        .env_remove("SOURCE_DATE_EPOCH")
+        .output()
+        .unwrap();
+    assert_eq!(no_time.status.code(), Some(1));
+    assert_eq!(
+        text(&no_time.stderr),
+        "Set SOURCE_DATE_EPOCH when building without a Git checkout.\n"
+    );
+    assert!(!out.join(ARCHIVE).exists());
+}
+
+#[test]
 fn installs_for_one_user_with_the_real_programs() {
     let _guard = without_setup();
     let home = Home::new();
@@ -565,6 +792,17 @@ fn installs_for_one_user_with_the_real_programs() {
         "{said}"
     );
     assert!(
+        said.contains("For this terminal: export PATH=\"$HOME/.local/bin:$PATH\""),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "Until then, start Sandyard as {}.",
+            home.link().display()
+        )),
+        "{said}"
+    );
+    assert!(
         said.contains(&format!(
             "nono {NONO_REQUIRED_VERSION} is checked and installed beside it."
         )),
@@ -582,7 +820,12 @@ fn installs_for_one_user_with_the_real_programs() {
         .unwrap()
         .lines()
         .any(|line| line == "ID=ubuntu");
-    assert_eq!(said.contains("'sandyard setup'"), ubuntu, "{said}");
+    let setup = if ubuntu {
+        said.contains(&format!("Then run '{} setup'", home.link().display()))
+    } else {
+        !said.contains("sandyard setup")
+    };
+    assert!(setup, "{said}");
 
     // Nothing else in the home, and no file of the shell has changed.
     assert_eq!(
@@ -605,6 +848,15 @@ fn installs_for_one_user_with_the_real_programs() {
         .output()
         .unwrap());
     assert!(!said.contains("to your PATH"), "{said}");
+    let ubuntu = fs::read_to_string("/etc/os-release")
+        .unwrap()
+        .lines()
+        .any(|line| line == "ID=ubuntu");
+    assert_eq!(
+        said.contains("Then run 'sandyard setup', also after every update."),
+        ubuntu,
+        "{said}"
+    );
     assert!(
         said.contains("Your yards, settings and logs are as before."),
         "{said}"
@@ -662,6 +914,272 @@ fn a_changed_byte_is_refused_before_anything_is_started() {
     // And the mark would have shown it.
     ok(home.command(home.link()).output().unwrap());
     assert!(home.started());
+}
+
+#[test]
+fn a_missing_path_folder_says_how_to_add_it() {
+    let home = Home::new();
+    let said = ok(home.install(release(&home, "new")));
+    assert!(
+        said.contains(&format!(
+            "Add {} to your PATH.",
+            home.link().parent().unwrap().display()
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("For this terminal: export PATH=\"$HOME/.local/bin:$PATH\""),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "Until then, start Sandyard as {}.",
+            home.link().display()
+        )),
+        "{said}"
+    );
+    let ubuntu = fs::read_to_string("/etc/os-release")
+        .unwrap()
+        .lines()
+        .any(|line| line == "ID=ubuntu");
+    let setup = if ubuntu {
+        said.contains(&format!("Then run '{} setup'", home.link().display()))
+    } else {
+        !said.contains("sandyard setup")
+    };
+    assert!(setup, "{said}");
+
+    let path = format!("{}:{SYSTEM_PATH}", home.link().parent().unwrap().display());
+    let said = ok(home
+        .installer()
+        .arg(release(&home, "newer"))
+        .arg(home.fake_nono())
+        .arg(home.fake_pixi())
+        .env("PATH", path)
+        .output()
+        .unwrap());
+    assert!(!said.contains("to your PATH"), "{said}");
+    assert_eq!(
+        said.contains("Then run 'sandyard setup', also after every update."),
+        ubuntu,
+        "{said}"
+    );
+}
+
+fn shell_word(word: &str) -> String {
+    if word
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._+@%,:=-".contains(c))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+fn after_install(home: &Home, path: &str) -> String {
+    ok(home
+        .installer()
+        .arg(release(home, "new"))
+        .arg(home.fake_nono())
+        .arg(home.fake_pixi())
+        .env("PATH", path)
+        .output()
+        .unwrap())
+}
+
+fn ubuntu() -> bool {
+    fs::read_to_string("/etc/os-release")
+        .unwrap()
+        .lines()
+        .any(|line| line == "ID=ubuntu")
+}
+
+fn assert_printed_command_runs(home: &Home, said: &str, cmd: &str) {
+    if cmd == "sandyard" {
+        assert!(
+            said.contains("Then 'sandyard check' says whether this computer is ready."),
+            "{said}"
+        );
+        if ubuntu() {
+            assert!(
+                said.contains("Then run 'sandyard setup', also after every update."),
+                "{said}"
+            );
+        }
+        return;
+    }
+    let start = format!("start Sandyard as {cmd}.");
+    let check = if cmd.starts_with('\'') {
+        format!("Then {cmd} check says whether this computer is ready.")
+    } else {
+        format!("Then '{cmd} check' says whether this computer is ready.")
+    };
+    if said.contains("to your PATH") {
+        assert!(said.contains(&start), "{said}");
+    }
+    assert!(said.contains(&check), "{said}");
+    if ubuntu() {
+        let setup = if cmd.starts_with('\'') {
+            format!("Then run {cmd} setup, also after every update.")
+        } else {
+            format!("Then run '{cmd} setup', also after every update.")
+        };
+        assert!(said.contains(&setup), "{said}");
+    }
+    let ran = Command::new("/bin/sh")
+        .env_clear()
+        .env("HOME", home.home())
+        .env("PATH", SYSTEM_PATH)
+        .args(["-c", &format!("{cmd} --version")])
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?} from {cmd}");
+}
+
+#[test]
+fn the_command_after_install_works_when_path_lacks_the_folder() {
+    let home = Home::new();
+    let said = after_install(&home, SYSTEM_PATH);
+    let cmd = shell_word(&home.link().display().to_string());
+    assert_printed_command_runs(&home, &said, &cmd);
+    assert!(!said.contains("Then 'sandyard check'"), "{said}");
+}
+
+#[test]
+fn the_command_after_install_works_when_another_sandyard_comes_first() {
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+    let other = home.base().join("other-bin");
+    fs::create_dir(&other).unwrap();
+    executable(&other.join("sandyard"), "#!/bin/sh\necho other-sandyard\n");
+    let path = format!(
+        "{}:{}:{SYSTEM_PATH}",
+        other.display(),
+        home.link().parent().unwrap().display()
+    );
+    let said = after_install(&home, &path);
+    assert!(
+        said.contains(&format!(
+            "Your shell finds another program first: {}",
+            other.join("sandyard").display()
+        )),
+        "{said}"
+    );
+    let cmd = shell_word(&home.link().display().to_string());
+    assert_printed_command_runs(&home, &said, &cmd);
+    assert!(!said.contains("'sandyard check'"), "{said}");
+    assert!(!said.contains("'sandyard setup'"), "{said}");
+}
+
+#[test]
+fn the_command_after_install_works_when_home_has_a_colon() {
+    // A colon in HOME makes the PATH check see the install folder as two entries. Then
+    // `command -v sandyard` finds nothing, and the script must still not say `sandyard`.
+    let home = Home::named("home:colon");
+    let path = format!("{}:{SYSTEM_PATH}", home.link().parent().unwrap().display());
+    let said = after_install(&home, &path);
+    let cmd = shell_word(&home.link().display().to_string());
+    assert_printed_command_runs(&home, &said, &cmd);
+    assert!(!said.contains("Then 'sandyard check'"), "{said}");
+    assert!(!said.contains("Then 'sandyard setup'"), "{said}");
+}
+
+#[test]
+fn the_command_after_install_works_when_home_has_a_space() {
+    let home = Home::named("home with space");
+    let said = after_install(&home, SYSTEM_PATH);
+    let cmd = shell_word(&home.link().display().to_string());
+    assert!(cmd.starts_with('\''), "{cmd}");
+    assert_printed_command_runs(&home, &said, &cmd);
+}
+
+#[test]
+fn the_command_after_install_works_when_home_has_a_single_quote() {
+    let home = Home::named("home's");
+    let said = after_install(&home, SYSTEM_PATH);
+    let cmd = shell_word(&home.link().display().to_string());
+    assert!(cmd.contains("'\\''"), "{cmd}");
+    assert_printed_command_runs(&home, &said, &cmd);
+}
+
+#[test]
+fn a_long_quoted_command_points_to_the_install_page() {
+    let home = Home::named(&format!("home with space {}", "x".repeat(80)));
+    let said = after_install(&home, SYSTEM_PATH);
+    assert!(
+        said.contains("as the install page says, under After the installation."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Then check as the install page says, under After the installation."),
+        "{said}"
+    );
+    if ubuntu() {
+        assert!(
+            said.contains("Then run setup as the install page says, under After the installation."),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn home_must_be_the_home_folder() {
+    let home = Home::new();
+    let archive = release(&home, "new");
+    let reason = "HOME is not set to your home folder. Log in as your own user in a normal session, then run this again.";
+    for value in [None, Some(""), Some("relative")] {
+        let mut command = home.installer();
+        command
+            .arg(&archive)
+            .arg(home.fake_nono())
+            .arg(home.fake_pixi());
+        match value {
+            Some(value) => {
+                command.env("HOME", value);
+            }
+            None => {
+                command.env_remove("HOME");
+            }
+        }
+        refused(command.output().unwrap(), reason);
+        assert!(!home.lib().exists());
+    }
+}
+
+#[test]
+fn a_missing_sha256sum_is_named() {
+    let home = Home::new();
+    let archive = release(&home, "new");
+    let output = home
+        .installer()
+        .arg(&archive)
+        .arg(home.fake_nono())
+        .arg(home.fake_pixi())
+        .env("PATH", home.path_without("sha256sum"))
+        .output()
+        .unwrap();
+    refused(
+        output,
+        "This script needs sha256sum. Install it, then run this again. Nothing was changed.",
+    );
+    assert!(!home.lib().exists());
+}
+
+#[test]
+fn a_missing_curl_is_named() {
+    let home = Home::new();
+    let output = home
+        .installer()
+        .arg("https://release.test/sandyard-x86_64-linux.tar.gz")
+        .env("PATH", home.path_without("curl"))
+        .output()
+        .unwrap();
+    refused(
+        output,
+        "This script needs curl to download. Install curl, then run this again. Nothing was changed.",
+    );
+    assert!(!home.lib().exists());
 }
 
 #[test]
@@ -1498,6 +2016,15 @@ fn a_program_that_the_script_did_not_put_there_stays() {
     let home = Home::new();
     let archive = release(&home, "new");
     fs::create_dir_all(home.link().parent().unwrap()).unwrap();
+    // In ci.yml nothing is skipped.
+    let removes = !has_administrator_part() || std::env::var_os("GITHUB_ACTIONS").is_some();
+    if !removes {
+        // Past `cargo test`, which hides what a passing test prints.
+        let line = "SKIPPED a_program_that_the_script_did_not_put_there_stays, the removal: cannot \
+                    run here: `sandyard setup` has run on this computer. To run it: run ci.yml in \
+                    a throwaway Ubuntu machine.\n";
+        std::io::stdout().write_all(line.as_bytes()).unwrap();
+    }
     for make in [
         (|link| fs::write(link, "mine").unwrap()) as fn(&Path),
         |link| symlink("/usr/bin/true", link).unwrap(),
@@ -1506,7 +2033,9 @@ fn a_program_that_the_script_did_not_put_there_stays() {
         let before = home.link().symlink_metadata().unwrap().file_type();
         refused(home.install(&archive), "was not made by this script");
         assert!(!home.lib().exists());
-        ok(home.remove());
+        if removes {
+            ok(home.remove());
+        }
         assert_eq!(home.link().symlink_metadata().unwrap().file_type(), before);
         fs::remove_file(home.link()).unwrap();
     }
@@ -1522,6 +2051,7 @@ fn has_administrator_part() -> bool {
 fn nothing_changes_while_a_yard_runs() {
     let _guard = without_setup();
     let home = Home::new();
+    home.upgraded();
     ok(home.install(release(&home, "old")));
     let new = release(&home, "new");
 
@@ -1532,6 +2062,7 @@ fn nothing_changes_while_a_yard_runs() {
         refused(output, "Another installation or removal is running.");
     }
     lock.unlock().unwrap();
+    wait_until_lock_free(&home.lib());
     assert_eq!(home.version().as_deref(), Some("old"));
 
     // A run holds the lock of its yard. An unfinished first start has a dot in its name.
@@ -1540,32 +2071,46 @@ fn nothing_changes_while_a_yard_runs() {
         fs::create_dir_all(&folder).unwrap();
         let lock = File::create(folder.join(".lock")).unwrap();
         lock.lock().unwrap();
-        let reason = format!("A yard is running or in use: {}.", folder.display());
+        let reason = format!(
+            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+            folder.display()
+        );
         refused(home.remove(), &reason);
         refused(home.install(&new), &reason);
         assert_eq!(home.version().as_deref(), Some("old"));
         assert!(home.link().exists());
         lock.unlock().unwrap();
+        wait_until_lock_free(&folder.join(".lock"));
     }
 
     // A process of this installation, whatever folders its yard is in.
     let program = home.lib().join("current/sandyard");
     fs::remove_file(&program).unwrap();
-    let copied = Command::new("/usr/bin/cp")
-        .args([Path::new("/usr/bin/sleep"), &program])
-        .status();
-    assert!(copied.unwrap().success());
-    let mut running = home.command(home.link()).arg("60").spawn().unwrap();
-    let reason = "Sandyard is running ('pgrep -af sandyard' shows it).";
+    // A copy of `sleep` under the name `sandyard` is refused where `sleep` is one file with
+    // many names. `bash` is a regular file on both Ubuntu and Arch and runs under another name,
+    // so `/proc/*/exe` shows this copy. It waits on an input that this test keeps open, and so
+    // it stays alive without a child.
+    helpers::install(Path::new("/usr/bin/bash"), &program);
+    let mut running = home
+        .command(home.link())
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _kept = running.stdin.take().expect("stdin");
+    let pid = running.id();
+    let reason = format!(
+        "Sandyard is running: process {pid} ('ps -fp {pid}' shows it). End that command, then run this again."
+    );
     let removal = home.remove();
     let update = home.install(&new);
     running.kill().unwrap();
     running.wait().unwrap();
-    refused(removal, reason);
-    refused(update, reason);
+    refused(removal, &reason);
+    refused(update, &reason);
     assert_eq!(
         fs::read(&program).unwrap(),
-        fs::read("/usr/bin/sleep").unwrap()
+        fs::read("/usr/bin/bash").unwrap()
     );
 
     // The control: now both work.
@@ -1583,10 +2128,104 @@ fn nothing_changes_while_a_yard_runs() {
     assert!(!home.lib().exists());
 }
 
+/// As in Sandyard, a relative or empty `XDG_DATA_HOME` counts as not set. The script then looks for
+/// running yards below `~/.local/share`, where the program keeps them.
+#[test]
+fn a_relative_xdg_data_home_counts_as_not_set() {
+    let _guard = without_setup();
+    let home = Home::new();
+    home.upgraded();
+    ok(home.install(release(&home, "old")));
+    let new = release(&home, "new");
+    let default = home.home().join(".local/share/sandyard");
+    fs::create_dir_all(default.join("upgrade")).unwrap();
+    fs::write(default.join("upgrade/state"), "0.3\n").unwrap();
+    let folder = default.join("yards/claude-1");
+    fs::create_dir_all(&folder).unwrap();
+    // The relative name would lead to a store without yards, in the folder where the script starts.
+    let elsewhere = home.base().join("relative/sandyard");
+    fs::create_dir_all(elsewhere.join("upgrade")).unwrap();
+    fs::write(elsewhere.join("upgrade/state"), "0.3\n").unwrap();
+    let lock = File::create(folder.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let update = |value: Option<&str>| {
+        let mut command = home.installer();
+        command
+            .arg(&new)
+            .arg(home.fake_nono())
+            .arg(home.fake_pixi());
+        match value {
+            Some(value) => command.env("XDG_DATA_HOME", value),
+            None => command.env_remove("XDG_DATA_HOME"),
+        };
+        command.output().unwrap()
+    };
+    let reason = format!(
+        "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+        folder.display()
+    );
+    for value in [
+        None,
+        Some(""),
+        Some("relative"),
+        Some("./relative"),
+        Some("relative/"),
+    ] {
+        refused(update(value), &reason);
+        assert_eq!(home.version().as_deref(), Some("old"), "{value:?}");
+    }
+    // The control: an absolute XDG_DATA_HOME counts, and that store has no running yard.
+    ok(update(Some(home.base().join("relative").to_str().unwrap())));
+    assert_eq!(home.version().as_deref(), Some("new"));
+    lock.unlock().unwrap();
+    wait_until_lock_free(&folder.join(".lock"));
+}
+
+/// "Nothing was changed" is true also on a first installation: the folders that it made go again.
+#[test]
+fn a_first_installation_that_fails_leaves_no_folder() {
+    let home = Home::new();
+    let archive = release(&home, "new");
+    let bad = home.base().join("bad");
+    fs::create_dir(&bad).unwrap();
+    fs::copy(&archive, bad.join(ARCHIVE)).unwrap();
+    fs::write(
+        checksum_file(&bad.join(ARCHIVE)),
+        format!("{}  {ARCHIVE}\n", "0".repeat(64)),
+    )
+    .unwrap();
+    let missing = home.base().join("missing").join(ARCHIVE);
+    let local = home.home().join(".local");
+    let failures = || {
+        refused(
+            home.install(bad.join(ARCHIVE)),
+            "does not have the checksum in",
+        );
+        refused(home.install(&missing), "Nothing was changed.");
+    };
+    failures();
+    assert!(!local.exists(), "{:?}", names(&home.home()));
+    // What was there before stays, and only what the run made goes.
+    fs::create_dir_all(local.join("share")).unwrap();
+    failures();
+    assert_eq!(names(&local), ["share"]);
+    fs::create_dir_all(local.join("lib/other")).unwrap();
+    failures();
+    assert_eq!(names(&local.join("lib")), ["other"]);
+    assert!(!home.started());
+    // The control: the right archive installs, and a failed update leaves it as it was.
+    ok(home.install(&archive));
+    assert_eq!(home.version().as_deref(), Some("new"));
+    failures();
+    assert_eq!(home.version().as_deref(), Some("new"));
+    assert_eq!(home.folders(), 1);
+}
+
 #[test]
 fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
     let _guard = without_setup();
     let home = Home::new();
+    home.upgraded();
     ok(home.install(release(&home, "old")));
     let new = release(&home, "new");
     let fake_nono = home.fake_nono();
@@ -1675,7 +2314,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
         let locked = File::create(&bad_lock).unwrap();
         locked.lock().unwrap();
         let expected_busy = format!(
-            "A yard is running or in use: a folder in {}.",
+            "A yard is running or in use: a folder in {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
             yards.display()
         );
         for out in [timed_install(), timed_remove()] {
@@ -1683,6 +2322,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
             refused(out, &expected_busy);
         }
         locked.unlock().unwrap();
+        wait_until_lock_free(&bad_lock);
         fs::remove_dir_all(&bad_yard).unwrap();
     }
 
@@ -1694,6 +2334,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
 #[test]
 fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
     let home = Home::new();
+    home.upgraded();
     ok(home.install(release(&home, "old")));
 
     let yard = home.data().join("yards/claude-1");
@@ -1763,7 +2404,10 @@ fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
 
     refused(
         run_update(),
-        &format!("A yard is running or in use: {}.", yard.display()),
+        &format!(
+            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+            yard.display()
+        ),
     );
     assert_eq!(home.version().as_deref(), Some("old"));
     assert_eq!(home.folders(), 1);
@@ -1771,6 +2415,7 @@ fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
     // Positive control: once the yard releases its lock, the exact same update succeeds.
     lock_on_fetch.store(false, Ordering::SeqCst);
     held_lock.lock().unwrap().take();
+    wait_until_lock_free(&yard.join(".lock"));
     ok(run_update());
     assert_eq!(home.version().as_deref(), Some("new"));
 }
@@ -1828,6 +2473,7 @@ fn removing_shows_the_work_in_each_yard_and_asks_first() {
         return;
     }
     let home = Home::new();
+    home.upgraded();
     let archive = release(&home, "new");
     ok(home.install(&archive));
     fs::write(home.home().join("answers"), ANSWERS).unwrap();
@@ -1923,8 +2569,7 @@ fn removing_shows_the_work_in_each_yard_and_asks_first() {
     }
     let pid = fs::read_to_string(home.home().join("slow")).unwrap();
     let stopped = fs::read_to_string(home.home().join("stopped")).unwrap();
-    let unit = format!("--user stop sandyard-offline@{}.service\n", pid.trim());
-    assert_eq!(stopped, unit);
+    assert_eq!(stopped, stop_of(pid.trim()));
     assert!(!Path::new("/proc").join(pid.trim()).exists());
 
     // With a terminal it asks once, and only yes goes on.
@@ -2213,45 +2858,64 @@ fn nobody_else_can_write_into_the_installation() {
 }
 
 #[test]
-fn a_yard_that_starts_at_the_last_moment_keeps_its_programs() {
+fn what_starts_at_the_last_moment_keeps_its_programs() {
     let _guard = without_setup();
     if has_administrator_part() {
         println!("SKIPPED: `sandyard setup` has run on this computer");
         return;
     }
     let home = Home::new();
+    home.upgraded();
     ok(home.install(release(&home, "new")));
     let yard = home.data().join("yards/claude-1");
     fs::create_dir_all(&yard).unwrap();
     File::create(yard.join(".lock")).unwrap();
     fs::write(home.home().join("answers"), "echo nothing\n").unwrap();
-    // The yard starts while `current` is taken away: a program of its own holds its lock.
+    // Another command has the stores: it says so before it lists any yard.
+    let in_use = File::create(home.data().join("upgrade/lock")).unwrap();
+    in_use.lock_shared().unwrap();
+    let output = home.remove();
+    assert!(!text(&output.stdout).contains("claude-1"), "{output:?}");
+    refused(
+        output,
+        "Sandyard is running. End the open sandyard command, then run this again.",
+    );
+    in_use.unlock().unwrap();
+    wait_until_lock_free(&home.data().join("upgrade/lock"));
+    // A yard, or such a command, starts while `current` is taken away: a program of its own holds
+    // the lock.
     let path = home.stand_in(
         "rm",
         "case \"$*\" in */current)\n\
-         exec 8<\"$XDG_DATA_HOME/sandyard/yards/claude-1/.lock\"\n\
+         exec 8<\"$XDG_DATA_HOME/sandyard/$LOCK\"\n\
          flock 8\n\
          sleep 60 >/dev/null 2>&1 9<&- &\n\
          echo $! >\"$HOME/holder\" ;;\n\
          esac\n\
          exec /usr/bin/rm \"$@\"",
     );
-    let output = home
-        .installer()
-        .args(["--remove", "--yes"])
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    let holder = fs::read_to_string(home.home().join("holder")).unwrap();
-    let stopped = Command::new("/usr/bin/kill").arg(holder.trim()).status();
-    assert!(stopped.unwrap().success());
-    refused(output, "A yard is running or in use: ");
-    assert_eq!(home.version().as_deref(), Some("new"));
-    assert!(fs::metadata(home.link()).unwrap().is_file());
+    for (lock, reason) in [
+        ("yards/claude-1/.lock", "A yard is running or in use: "),
+        (
+            "upgrade/lock",
+            "Sandyard is running. End the open sandyard command, then run this again.",
+        ),
+    ] {
+        let mut installer = home.installer();
+        installer.args(["--remove", "--yes"]).env("LOCK", lock);
+        let output = installer.env("PATH", &path).output().unwrap();
+        let holder = fs::read_to_string(home.home().join("holder")).unwrap();
+        let stopped = Command::new("/usr/bin/kill").arg(holder.trim()).status();
+        assert!(stopped.unwrap().success());
+        refused(output, reason);
+        assert_eq!(home.version().as_deref(), Some("new"));
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+        wait("the lock", || {
+            let file = File::open(home.data().join(lock)).unwrap();
+            file.try_lock().is_ok()
+        });
+    }
     // The control: once it has ended, the removal goes through.
-    wait("the lock", || {
-        File::open(yard.join(".lock")).unwrap().try_lock().is_ok()
-    });
     ok(home
         .installer()
         .args(["--remove", "--yes"])
@@ -2366,6 +3030,61 @@ fn another_spelling_of_the_home_leaves_no_link_unnamed() {
     assert!(said.contains(&stays), "{said}");
 }
 
+/// With no file of `sandyard setup` there, the option changes nothing. What it does beside such
+/// files is in `a_fresh_user_installs_runs_a_yard_and_removes`.
+#[test]
+fn removing_takes_the_option_that_keeps_the_files_of_setup() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    for words in [
+        &["--keep-administrator-files"][..],
+        &["--keep-administrator-files", "--yes"],
+        &["--yes", "--keep-administrator-files"],
+    ] {
+        ok(home.install(release(&home, "new")));
+        let said = ok(home
+            .installer()
+            .arg("--remove")
+            .args(words)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap());
+        assert_eq!(
+            said,
+            "Sandyard is removed, with nono and pixi beside it. Your settings and logs stay.\n"
+        );
+        assert!(!home.lib().exists(), "{words:?}");
+    }
+    ok(home.install(release(&home, "new")));
+    // With a rest of a yard it asks. Without a terminal it names the way that keeps the files too.
+    fs::create_dir_all(home.data().join("yards/.tmp-old-1")).unwrap();
+    let output = home
+        .installer()
+        .args(["--remove", "--keep-administrator-files"])
+        .stdin(Stdio::null())
+        .output();
+    refused(
+        output.unwrap(),
+        "run: sh install.sh --remove --yes --keep-administrator-files",
+    );
+    for words in [
+        &["--keep-administrator-files"][..],
+        &[
+            "--remove",
+            "--keep-administrator-files",
+            "--keep-administrator-files",
+        ],
+        &["--remove", "--keep"],
+    ] {
+        refused(home.installer().args(words).output().unwrap(), "Usage: ");
+        assert!(home.lib().exists(), "{words:?}");
+    }
+}
+
 #[test]
 fn a_signal_during_the_look_stops_its_service() {
     let _guard = without_setup();
@@ -2409,11 +3128,7 @@ fn a_signal_during_the_look_stops_its_service() {
             !Path::new("/proc").join(&pid).exists()
         });
         let stopped = fs::read_to_string(home.home().join("stopped")).unwrap();
-        assert_eq!(
-            stopped,
-            format!("--user stop sandyard-offline@{pid}.service\n"),
-            "{signal}"
-        );
+        assert_eq!(stopped, stop_of(&pid), "{signal}");
         assert_eq!(home.version().as_deref(), Some("new"), "{signal}");
     }
 }
@@ -3227,7 +3942,8 @@ fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
     let mut damaged = fs::read(&installed_nono).unwrap();
     let mid = damaged.len() / 2;
     damaged[mid] ^= 1;
-    fs::write(&installed_nono, &damaged).unwrap();
+    let mode = fs::metadata(&installed_nono).unwrap().permissions().mode() & 0o777;
+    helpers::write(&installed_nono, &damaged, mode);
 
     let marker = home.base().join("should-not-run");
     let check_out = run_sandyard(&["check"]);
@@ -3264,13 +3980,13 @@ fn only_the_installer_fetches_anything_and_tampered_nono_stops_start() {
     );
 
     // Same F23 check for pixi: restore nono, then flip one byte in pixi and remove pixi.
-    fs::copy(&real_nono, &installed_nono).unwrap();
-    fs::set_permissions(&installed_nono, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::install(&real_nono, &installed_nono);
     let installed_pixi = home.lib().join("current/pixi");
     let mut damaged_pixi = fs::read(&installed_pixi).unwrap();
     let pixi_mid = damaged_pixi.len() / 2;
     damaged_pixi[pixi_mid] ^= 1;
-    fs::write(&installed_pixi, &damaged_pixi).unwrap();
+    let mode = fs::metadata(&installed_pixi).unwrap().permissions().mode() & 0o777;
+    helpers::write(&installed_pixi, &damaged_pixi, mode);
 
     let check_bad_pixi = run_sandyard(&["check"]);
     assert!(!check_bad_pixi.status.success(), "{check_bad_pixi:?}");
@@ -3750,7 +4466,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     user.may_administer(false);
     ok(user.run("sandyard check"));
 
-    let git = "git -c maintenance.auto=false -c gc.auto=0 \
+    let git = "GIT_CEILING_DIRECTORIES=/proc/self/cwd/.. git -c maintenance.auto=false -c gc.auto=0 \
                -c user.name=Test -c user.email=test@example.invalid";
     ok(user.run(&format!(
         "{git} init -q -b main ~/shop && cd ~/shop && {git} commit -q --allow-empty -m base"
@@ -3942,11 +4658,28 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     ok(user.run(&format!("mv {program}.aside {program}")));
     ok(user.run(everything));
 
-    // Without the administrator's password nothing is removed.
+    // Without the administrator's password nothing is removed, and the message names the way on.
     user.may_administer(false);
     let yes = format!("{remove} --yes");
-    refused(user.run(&yes), "nothing of yours was removed");
+    let output = user.run(&yes);
+    let message = text(&output.stderr);
+    refused(output, "nothing of yours was removed");
+    assert!(message.contains("--keep-administrator-files"), "{message}");
     ok(user.run(everything));
+    ok(user.run("sandyard check"));
+
+    // A user without that password, on a computer that others use too: only their own goes.
+    let said = ok(user.run(&format!("{yes} --keep-administrator-files")));
+    assert!(
+        said.contains("What 'sandyard setup' installed stays"),
+        "{said}"
+    );
+    ok(user.run(
+        "test ! -e ~/.local/lib/sandyard -a ! -e ~/.local/bin/sandyard \
+         -a -x /usr/lib/sandyard/sandyard-wall -a -f /etc/apparmor.d/sandyard",
+    ));
+    // The files still serve: installed again, a yard is ready without a new setup.
+    ok(user.run(install));
     ok(user.run("sandyard check"));
 
     // With it, everything of the programs goes and the yard stays.
@@ -3995,16 +4728,31 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
 #[test]
 #[ignore = "starts real systemd user services on Arch; run when no other host yards are running"]
 fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
+    empty_home_without_rust_installs_checks_and_runs_a_yard(
+        &["ID=arch", "ID=omarchy"],
+        "Arch or Omarchy",
+    );
+}
+
+/// The same on Debian 13, where `sandyard setup` does nothing. The installed suite runs it in
+/// place of the Ubuntu test, with the user's systemd session active and no other yard running.
+#[test]
+#[ignore = "starts real systemd user services on Debian; run when no other host yards are running"]
+fn debian_empty_home_without_rust_installs_checks_and_runs_a_yard() {
+    empty_home_without_rust_installs_checks_and_runs_a_yard(&["ID=debian"], "Debian");
+}
+
+/// Clean empty-home verification without Rust on PATH and without `sudo`, on a system whose
+/// `ID` in os-release is one of `ids`: no administrator's files, only the user's own session.
+fn empty_home_without_rust_installs_checks_and_runs_a_yard(ids: &[&str], system: &str) {
     let os_release = fs::read_to_string("/etc/os-release").unwrap();
     assert!(
-        os_release
-            .lines()
-            .any(|l| matches!(l, "ID=arch" | "ID=omarchy")),
-        "this test is for Arch or Omarchy: {os_release}"
+        os_release.lines().any(|l| ids.contains(&l)),
+        "this test is for {system}: {os_release}"
     );
     assert!(
         !has_administrator_part(),
-        "/usr/lib/sandyard or /etc/apparmor.d/sandyard exists on this Arch host"
+        "/usr/lib/sandyard or /etc/apparmor.d/sandyard exists on this {system} host"
     );
 
     let home = Home::new();
@@ -4073,13 +4821,13 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
         home.home().join(".local/bin").display(),
         mirror.path()
     );
-    struct ArchCleanup {
+    struct Cleanup {
         home: PathBuf,
         base: PathBuf,
         path: String,
         runtime_dir: String,
     }
-    impl Drop for ArchCleanup {
+    impl Drop for Cleanup {
         fn drop(&mut self) {
             if !self.home.join(".local/bin/sandyard").exists() {
                 return;
@@ -4108,13 +4856,13 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
             }
         }
     }
-    let _cleanup = ArchCleanup {
+    let _cleanup = Cleanup {
         home: home.home(),
         base: home.base(),
         path: full_path.clone(),
         runtime_dir: runtime_dir.clone(),
     };
-    let run_arch = |line: &str| -> Output {
+    let run_empty = |line: &str| -> Output {
         let mut cmd = home.command("/bin/sh");
         cmd.env("PATH", &full_path)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
@@ -4122,46 +4870,46 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
         cmd.output().unwrap()
     };
 
-    assert!(!run_arch("command -v cargo").status.success());
-    assert!(!run_arch("command -v rustc").status.success());
-    ok(run_arch(
+    assert!(!run_empty("command -v cargo").status.success());
+    assert!(!run_empty("command -v rustc").status.success());
+    ok(run_empty(
         "curl --proto '=https' --tlsv1.2 -fsSL \
          https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
          -o \"$HOME/install.sh\" && sh \"$HOME/install.sh\"",
     ));
 
     mirror.forbid();
-    ok(run_arch("sandyard check"));
-    let git = "git -c maintenance.auto=false -c gc.auto=0 \
+    ok(run_empty("sandyard check"));
+    let git = "GIT_CEILING_DIRECTORIES=/proc/self/cwd/.. git -c maintenance.auto=false -c gc.auto=0 \
                -c user.name=Test -c user.email=test@example.invalid";
-    ok(run_arch(&format!(
+    ok(run_empty(&format!(
         "{git} init -q -b main \"$HOME/shop\" && cd \"$HOME/shop\" \
          && {git} commit -q --allow-empty -m base \
          && sandyard run --memory 256M -- /usr/bin/true"
     )));
-    ok(run_arch(
+    ok(run_empty(
         "mkdir -p \"$XDG_CONFIG_HOME/sandyard\" \
          && printf 'allowed_servers = [\"docs.example:443\"]\\n' > \"$XDG_CONFIG_HOME/sandyard/config.toml\" \
          && cd \"$HOME/shop\" \
-         && sandyard run --memory 256M -- /bin/sh -c 'mkdir -p ~/.claude && printf \"arch-signin\\n\" > ~/.claude/.credentials.json'",
+         && sandyard run --memory 256M -- /bin/sh -c 'mkdir -p ~/.claude && printf \"empty-home-signin\\n\" > ~/.claude/.credentials.json'",
     ));
     assert!(!home.home().join("unexpected-fetch").exists());
 
     // Update preserves yard sign-in, custom settings and logs.
     mirror.route("/v2", "");
-    let updated = ok(run_arch("sh \"$HOME/install.sh\""));
+    let updated = ok(run_empty("sh \"$HOME/install.sh\""));
     assert!(
         updated.contains("Your yards, settings and logs are as before."),
         "{updated}"
     );
-    let kept = ok(run_arch(
+    let kept = ok(run_empty(
         "cd \"$HOME/shop\" && sandyard run --memory 256M -- /bin/sh -c 'cat ~/.claude/.credentials.json'",
     ));
-    assert_eq!(kept, "arch-signin\n");
+    assert_eq!(kept, "empty-home-signin\n");
 
     // Clean up throwaway yard and installation completely.
-    ok(run_arch("cd \"$HOME/shop\" && sandyard delete --force"));
-    ok(run_arch("sh \"$HOME/install.sh\" --remove --yes"));
+    ok(run_empty("cd \"$HOME/shop\" && sandyard delete --force"));
+    ok(run_empty("sh \"$HOME/install.sh\" --remove --yes"));
     assert!(!home.lib().exists());
     assert!(!home.link().exists());
 }
@@ -4172,4 +4920,110 @@ fn folder_copy(from: &Path, to: &Path) -> PathBuf {
         fs::copy(from.join(name), to.join(name)).unwrap();
     }
     to.to_path_buf()
+}
+
+#[test]
+fn global_denials_alone_do_not_mean_an_older_version_was_installed() {
+    let home = Home::new();
+    fs::create_dir_all(home.data().join("denials")).unwrap();
+    let archive = release(&home, "first");
+    let path = home.stand_in("systemctl", "cat \"$HOME/units\"");
+    let install = || {
+        home.installer()
+            .args([&archive, &home.fake_nono(), &home.fake_pixi()])
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    refused(install(), "Cannot ask systemd whether Sandyard is running.");
+    fs::write(home.home().join("units"), "Id=sandyard-run.service\n").unwrap();
+    refused(
+        install(),
+        "The answer of systemd about Sandyard services is not complete.",
+    );
+    assert!(!home.link().exists());
+}
+
+/// The whole update. Which processes count as older ones is in `tests/upgrade.rs`, on a computer of
+/// its own.
+#[test]
+fn an_update_from_an_older_version_waits_for_its_end() {
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+    let new = release(&home, "new");
+    let upgrade = home.data().join("upgrade");
+    let yard = home.data().join("yards/claude-1");
+    fs::create_dir_all(&yard).unwrap();
+    fs::write(home.data().join("yards/notes.txt"), "no yard").unwrap();
+    let units = home.home().join("units");
+    let path = home.stand_in("systemctl", "cat \"$HOME/units\"");
+    let update = || {
+        let mut installer = home.installer();
+        installer.args([&new, &home.fake_nono(), &home.fake_pixi()]);
+        installer.env("PATH", &path).output().unwrap()
+    };
+
+    refused(update(), "Cannot ask systemd");
+    let unit = "Id=sandyard-run.service\nLoadState=loaded\n";
+    for now in [
+        "ActiveState=active\nJob=",
+        "ActiveState=activating\nJob=7",
+        "ActiveState=inactive\nJob=7",
+    ] {
+        let ended = "Id=sandyard-a.service\nLoadState=loaded\nActiveState=failed\nJob=\n\n";
+        fs::write(&units, format!("{ended}{unit}{now}\n")).unwrap();
+        refused(update(), "The service sandyard-run.service runs or starts.");
+    }
+    fs::write(&units, format!("{unit}ActiveState=inactive\n")).unwrap();
+    refused(update(), "is not complete");
+
+    // What cannot be read could hide a lock.
+    fs::create_dir(&upgrade).unwrap();
+    let above = home.data().parent().unwrap().to_path_buf();
+    for folder in [yard, upgrade, above] {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let out = update();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        refused(out, "Cannot look for running yards");
+    }
+    assert_eq!(home.version().as_deref(), Some("old"));
+
+    // Later updates ask for none of this.
+    home.upgraded();
+    fs::remove_file(&units).unwrap();
+    ok(update());
+    assert_eq!(home.version().as_deref(), Some("new"));
+}
+
+#[test]
+fn the_lock_of_the_stores_is_kept_until_the_new_version_is_in_place() {
+    let home = Home::new();
+    home.upgraded();
+    ok(home.install(release(&home, "old")));
+    let new = release(&home, "new");
+    let lock = home.data().join("upgrade/lock");
+    let in_use = File::create(&lock).unwrap();
+    in_use.lock_shared().unwrap();
+    refused(
+        home.install(&new),
+        "Sandyard is running. End the open sandyard command, then run this again.",
+    );
+    in_use.unlock().unwrap();
+    wait_until_lock_free(&lock);
+
+    // What a start would find at the moment of the exchange, and after the update.
+    let free = format!("flock -n -s '{}' true", lock.display());
+    let look = format!("if {free}; then echo free; else echo held; fi >\"$HOME/lock\"");
+    let path = home.stand_in("mv", &format!("{look}\nexec /usr/bin/mv \"$@\""));
+    let mut installer = home.installer();
+    installer.args([&new, &home.fake_nono(), &home.fake_pixi()]);
+    ok(installer.env("PATH", path).output().unwrap());
+    assert_eq!(home.version().as_deref(), Some("new"));
+    let seen = fs::read_to_string(home.home().join("lock")).unwrap();
+    assert_eq!(seen, "held\n");
+    ok(home
+        .command("/bin/sh")
+        .args(["-c", &free])
+        .output()
+        .unwrap());
 }

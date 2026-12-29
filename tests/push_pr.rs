@@ -27,6 +27,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,14 +49,15 @@ use helpers::servers::{
 use sandyard::filter::{FilterRoutes, spawn_filter_routed};
 use sandyard::log::{RunLog, read_run_log, show as show_run_log};
 use sandyard::push::github::{
-    GitHubEndpoint, run_push_off, run_push_on_with, store_app_credentials,
+    GitHubEndpoint, change_app_grant, load_scoped_app_record, push_target_for_project,
+    run_push_off, run_push_on_with, store_app_for_test,
 };
 use sandyard::push::pr::{
     CreatedPullRequest, MAX_REQUEST_BODY_BYTES, PULLS_URL_ENV, PullRequestRoute, serve_against,
 };
 use sandyard::routes::{PULLS_ROUTE, Route, RouteKind, RouteSpec, route_link, spawn_route_process};
 use sandyard::types::{
-    ConnectionDecision, EndReason, LogEvent, RunId, SandyardPaths, Timestamp, YardId,
+    ConnectionDecision, EndReason, GrantChange, LogEvent, RunId, SandyardPaths, Timestamp, YardId,
 };
 use sandyard::yards::identify_project;
 
@@ -319,6 +321,10 @@ struct FakeGitHubState {
     next_tcp_fault: Arc<Mutex<PostTcpFault>>,
     requests: Vec<RecordedGitHubRequest>,
     on_next_mint: Option<OneShotHook>,
+    /// While set, the fake revokes no token and answers `500`.
+    keep_tokens: bool,
+    /// While set, no token is made, and this status and body are the answer.
+    no_token: Option<(&'static str, Value)>,
     on_next_repo_meta: Option<OneShotHook>,
     armed_post_tls_hook: Option<OneShotHook>,
     next_tls_hook: Arc<Mutex<Option<OneShotHook>>>,
@@ -363,6 +369,8 @@ impl FakeGitHub {
             next_tcp_fault: Arc::clone(&next_tcp_fault),
             requests: Vec::new(),
             on_next_mint: None,
+            keep_tokens: false,
+            no_token: None,
             on_next_repo_meta: None,
             armed_post_tls_hook: None,
             next_tls_hook: Arc::clone(&next_tls_hook),
@@ -538,6 +546,14 @@ impl FakeGitHub {
         self.state.lock().unwrap().requests.clear();
     }
 
+    fn refuse_mints(&self, status: &'static str, body: Value) {
+        self.state.lock().unwrap().no_token = Some((status, body));
+    }
+
+    fn allow_mints(&self) {
+        self.state.lock().unwrap().no_token = None;
+    }
+
     fn on_next_mint(&self, hook: impl FnOnce() + Send + 'static) {
         self.state.lock().unwrap().on_next_mint = Some(Box::new(hook));
     }
@@ -632,6 +648,13 @@ fn respond_fake_github(
             .unwrap();
             ("200 OK", Vec::new(), body)
         }
+        ("POST", p)
+            if p == format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+                && st.no_token.is_some() =>
+        {
+            let (status, body) = st.no_token.clone().unwrap();
+            (status, Vec::new(), serde_json::to_vec(&body).unwrap())
+        }
         ("POST", p) if p == format!("/app/installations/{INSTALLATION_ID}/access_tokens") => {
             let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let perms = parsed
@@ -679,6 +702,9 @@ fn respond_fake_github(
             }))
             .unwrap();
             ("201 Created", Vec::new(), body)
+        }
+        ("DELETE", "/installation/token") if st.keep_tokens => {
+            ("500 Internal Server Error", Vec::new(), Vec::new())
         }
         ("DELETE", "/installation/token") => ("204 No Content", Vec::new(), Vec::new()),
         ("GET", p) if p == format!("/repos/{REPO_OWNER}/{REPO_NAME}") => {
@@ -838,6 +864,7 @@ impl DirectFixture {
     fn new_in(label: &str, tmp: tempfile::TempDir) -> Self {
         let base = tmp.path();
         let paths = SandyardPaths::with_base(base);
+        sandyard::upgrade::require(&paths).unwrap();
         let project_dir = init_git_project(base, &format!("https://github.com/{REPO_SLUG}.git"));
         let project = identify_project(&project_dir).expect("identify project");
 
@@ -855,21 +882,28 @@ impl DirectFixture {
             &paths,
             Some(&APP_ID.to_string()),
             Some(&key_file),
+            false,
             Some(&project_dir),
             None,
+            Path::new("/usr/bin/systemd-creds"),
             &endpoint,
             false,
             &mut stdin,
+            &mut Vec::new(),
             &mut stderr,
         )
         .expect("enable pushing against fake GitHub");
         let _ = fs::remove_file(&key_file);
         github.clear_requests();
 
+        let yard = YardId::new("yard-1").unwrap();
+        let target = push_target_for_project(&paths, &project, &yard).unwrap();
         let route = PullRequestRoute {
+            generation: target.expect("pushing is on").generation,
             repository: REPO_SLUG.to_owned(),
             project_id: project.project_id,
-            yard_id: YardId::new("yard-1").unwrap(),
+            grant_id: project.grant_id,
+            yard_id: yard,
             paths: paths.clone(),
             app_id: None,
         };
@@ -1571,10 +1605,23 @@ fn enforces_app_id_repo_match_default_branch_metadata_and_fail_closed_logging() 
             if r == "repository-mismatch"
     ));
 
-    // 2. App ID mismatch between stored `app.json` and project push target -> 403, zero GitHub.
+    // 2. The project's settings now name another App than the route -> 403, zero GitHub.
     fx.github.clear_requests();
     let fresh_pem = generate_throwaway_rsa_pem();
-    store_app_credentials(&fx.paths, APP_ID + 1, &fresh_pem).unwrap();
+    let cfg_path = fx
+        .paths
+        .yards_dir
+        .parent()
+        .unwrap()
+        .join(format!("push/projects/{}.json", fx.route.project_id));
+    let saved_cfg = fs::read(&cfg_path).unwrap();
+    let mut other: Value = serde_json::from_slice(&saved_cfg).unwrap();
+    other["app_id"] = (APP_ID + 1).into();
+    fs::write(&cfg_path, serde_json::to_vec(&other).unwrap()).unwrap();
+    let grants = [(fx.route.project_id.as_str(), fx.route.grant_id.as_str())];
+    store_app_for_test(&fx.paths, APP_ID + 1, Some(&fresh_pem), None, &grants).unwrap();
+    let mut fx = fx;
+    fx.route.app_id = Some(APP_ID);
     let (resp, events) = fx.send_raw(valid_http.as_bytes());
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp}");
     assert!(
@@ -1588,8 +1635,9 @@ fn enforces_app_id_repo_match_default_branch_metadata_and_fail_closed_logging() 
         [LogEvent::PullRequest { decision: ConnectionDecision::Blocked, reason: Some(r), .. }]
             if r == "app-id-mismatch"
     ));
-    // Restore original App ID for the remaining checks.
-    store_app_credentials(&fx.paths, APP_ID, &fresh_pem).unwrap();
+    // Restore the settings for the remaining checks.
+    fs::write(&cfg_path, &saved_cfg).unwrap();
+    fx.route.app_id = None;
 
     // 3. Default-branch metadata reply checks: wrong `id`, wrong `full_name`, invalid branch.
     for (label, id, full_name, default_branch) in [
@@ -1831,6 +1879,8 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
             !resp.contains("was sent to GitHub") && !resp.contains("result unknown"),
             "conn-refused-on-post must not tell the yard the call was sent: {resp}"
         );
+        // GitHub is gone after it made the token, so it cannot revoke it either: the log says
+        // that too, after the line of the request.
         assert!(
             matches!(
                 events.as_slice(),
@@ -1840,7 +1890,10 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
                     reason: Some(r),
                     branch,
                     ..
-                }] if r == "github-request-failed" && branch == "agent/yard-1/uncertain"
+                }, LogEvent::Problem { message, .. }]
+                    if r == "github-request-failed"
+                        && branch == "agent/yard-1/uncertain"
+                        && message.starts_with("GitHub did not revoke a pull-request token")
             ),
             "conn-refused-on-post: expected Blocked + github-request-failed, got {events:?}"
         );
@@ -2039,6 +2092,118 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
 
 /// Spawns the real `sandyard internal-route` binary with `RouteKind::Pulls` and hands connections
 /// over `route_link` (runs anywhere without needing `unshare --user`).
+/// When GitHub makes no pull-request token, the yard and the log get the reason in Sandyard's own
+/// words with the status number. What GitHub wrote does not reach either of them.
+#[test]
+fn a_refused_pull_request_token_is_explained_in_sandyards_own_words() {
+    let fx = DirectFixture::new("no-pr-token");
+    let body = r#"{"title":"T","head":"agent/yard-1/ok","base":"main"}"#;
+    let http = format!(
+        "POST / HTTP/1.1\r\nHost: {PULLS_ROUTE}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let cases = [
+        (
+            "401 Unauthorized",
+            "'Issued at' claim ('iat') must be an Integer representing the time that the \
+             assertion was issued",
+            "the clock of this computer is wrong",
+        ),
+        (
+            "403 Forbidden",
+            "You have exceeded a secondary rate limit.",
+            "limit of requests is reached",
+        ),
+        ("404 Not Found", "Not Found", "its installation is gone"),
+    ];
+    for (status, message, words) in cases {
+        let message = format!("{message} \u{1b}[31mTEXT-OF-GITHUB");
+        fx.github
+            .refuse_mints(status, json!({ "message": message }));
+        let (resp, events) = fx.send_raw(http.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{resp}");
+        let number = format!("(HTTP {})", &status[..3]);
+        assert!(
+            resp.contains("sandyard: refused: token-mint-failed:")
+                && resp.contains(words)
+                && resp.contains(&number),
+            "{resp}"
+        );
+        assert!(!resp.contains("TEXT-OF-GITHUB"), "{resp}");
+        let [
+            LogEvent::PullRequest {
+                decision: ConnectionDecision::Blocked,
+                reason: Some(reason),
+                ..
+            },
+            LogEvent::Problem { message, .. },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(reason, "token-mint-failed");
+        assert!(
+            message.starts_with("GitHub made no pull-request token. ")
+                && message.contains(words)
+                && message.contains(&number),
+            "{message}"
+        );
+        assert!(!format!("{events:?}").contains("TEXT-OF-GITHUB"));
+        let reqs = fx.github.requests();
+        assert!(
+            !reqs.iter().any(|r| r.path.ends_with("/pulls")),
+            "{reqs:#?}"
+        );
+    }
+
+    // The control: when GitHub makes the token, the same request opens the pull request.
+    fx.github.allow_mints();
+    let (resp, _) = fx.send_raw(http.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 201 Created\r\n"), "{resp}");
+}
+
+/// A pull-request token that GitHub does not revoke is written into the log, as a push token is.
+#[test]
+fn a_pull_request_token_that_github_does_not_revoke_is_logged_without_the_token() {
+    let fx = DirectFixture::new("kept-pr-token");
+    let body = r#"{"title":"T","head":"agent/yard-1/ok","base":"main"}"#;
+    let http = format!(
+        "POST / HTTP/1.1\r\nHost: {PULLS_ROUTE}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    fx.github.state.lock().unwrap().keep_tokens = true;
+    let (resp, events) = fx.send_raw(http.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 201 Created\r\n"), "{resp}");
+    let reqs = fx.github.requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r.method == "DELETE" && r.path == "/installation/token"),
+        "the control: Sandyard asked GitHub to revoke it: {reqs:#?}"
+    );
+    let [
+        LogEvent::PullRequest {
+            decision: ConnectionDecision::Allowed,
+            ..
+        },
+        LogEvent::Problem { message, .. },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        message,
+        "GitHub did not revoke a pull-request token of this run when Sandyard asked for it. The \
+         token never was in the yard, and ends by itself within the hour."
+    );
+    assert!(!format!("{events:?}").contains("ghs_"), "{events:?}");
+
+    // The control: a token that GitHub revokes leaves no such line.
+    fx.github.state.lock().unwrap().keep_tokens = false;
+    let (resp, events) = fx.send_raw(http.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 201 Created\r\n"), "{resp}");
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
 #[test]
 fn push_off_during_mint_and_before_post_stops_pull_request() {
     let fx = DirectFixture::new("push-off-pr");
@@ -2170,6 +2335,144 @@ fn push_off_during_mint_and_before_post_stops_pull_request() {
         [LogEvent::PullRequest { decision: ConnectionDecision::Blocked, reason: Some(r), .. }]
             if r == "pushing-disabled"
     ));
+}
+
+/// The App that signed `request`, from the claims of its token.
+fn signing_app(request: &RecordedGitHubRequest) -> Option<String> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let claims = request.authorization.as_deref()?.split('.').nth(1)?;
+    let (mut bits, mut count, mut bytes) = (0u32, 0, Vec::new());
+    for b in claims.bytes() {
+        bits = (bits << 6) | T.iter().position(|&t| t == b)? as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(claims["iss"].as_str()?.to_owned())
+}
+
+/// A permission that was taken away and given again during a run has another number. The route of
+/// that run opens no pull request any more, wherever the change hits it, and a token that it
+/// already got is revoked. Only the route of a new start works.
+#[test]
+fn a_permission_given_again_opens_no_pull_request_of_the_old_run() {
+    let mut fx = DirectFixture::new("regrant-pr");
+    let body = r#"{"title":"T","head":"agent/yard-1/ok"}"#;
+    let cfg_path = fx.paths.yards_dir.with_file_name("push");
+    let cfg_path = cfg_path.join(format!("projects/{}.json", fx.route.project_id));
+    let (paths, project) = (fx.paths.clone(), fx.project_dir.clone());
+    let take_and_give_again = move || {
+        let settings = fs::read(&cfg_path).unwrap();
+        for change in [GrantChange::Revoke, GrantChange::Grant] {
+            change_app_grant(&paths, APP_ID, &project, change, &mut Vec::new()).unwrap();
+        }
+        fs::write(&cfg_path, settings).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let project = identify_project(&fx.project_dir).unwrap();
+    let new_start = |fx: &DirectFixture| {
+        let target = push_target_for_project(&fx.paths, &project, &fx.route.yard_id).unwrap();
+        target.expect("pushing is on").generation
+    };
+    let repo = format!("/repos/{REPO_OWNER}/{REPO_NAME}");
+    for (case, reached) in [
+        ("before", 0),
+        ("while the token is made", 2),
+        ("while the repository is read", 3),
+        ("while the last connection opens", 2),
+    ] {
+        fx.route.generation = new_start(&fx);
+        let (resp, _) = fx.post_json(body);
+        assert!(resp.starts_with("HTTP/1.1 201 "), "{case}, control: {resp}");
+        fx.github.clear_requests();
+        let change = take_and_give_again.clone();
+        match case {
+            "before" => change(),
+            "while the token is made" => fx.github.on_next_mint(change),
+            "while the repository is read" => fx.github.on_next_repo_meta(change),
+            _ => fx.github.on_next_post_tls(change),
+        }
+        // With a base, the connection after the one for the token is that of the pull request.
+        let with_base = r#"{"title":"T","head":"agent/yard-1/ok","base":"main"}"#;
+        let last = case == "while the last connection opens";
+        let (resp, events) = fx.post_json(if last { with_base } else { body });
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{case}: {resp}");
+        assert!(
+            resp.contains("sandyard: refused: pushing-disabled:")
+                && resp.contains("start the yard again"),
+            "{case}: {resp}"
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [LogEvent::PullRequest { decision: ConnectionDecision::Blocked, reason: Some(r), .. }]
+                if r == "pushing-disabled"
+        ));
+        let seen = fx.github.requests();
+        let seen: Vec<_> = seen.iter().map(|r| (&*r.method, &*r.path)).collect();
+        assert_eq!(seen.len(), reached, "{case}: {seen:?}");
+        assert!(
+            !seen.contains(&("POST", &format!("{repo}/pulls"))),
+            "{case}"
+        );
+        if reached > 0 {
+            assert_eq!(
+                seen[reached - 1],
+                ("DELETE", "/installation/token"),
+                "{case}"
+            );
+        }
+    }
+
+    // A route without a number has no permission at all.
+    fx.github.clear_requests();
+    fx.route.generation = None;
+    let (resp, _) = fx.post_json(body);
+    assert!(
+        resp.contains("sandyard: refused: pushing-disabled:"),
+        "{resp}"
+    );
+    assert!(fx.github.requests().is_empty());
+    fx.route.generation = new_start(&fx);
+
+    // Another project with another App signs with its own App.
+    let (other, second) = ("cd".repeat(32), APP_ID + 1);
+    let pem = generate_throwaway_rsa_pem();
+    let grants = [(other.as_str(), other.as_str())];
+    store_app_for_test(&fx.paths, second, Some(&pem), None, &grants).unwrap();
+    let rec = load_scoped_app_record(&fx.paths, second).unwrap().unwrap();
+    let settings = fx.paths.yards_dir.with_file_name("push").join("projects");
+    let mut cfg: Value = serde_json::from_slice(
+        &fs::read(settings.join(format!("{}.json", fx.route.project_id))).unwrap(),
+    )
+    .unwrap();
+    cfg["project_id"] = other.clone().into();
+    cfg["app_id"] = second.into();
+    let file = settings.join(format!("{other}.json"));
+    fs::write(&file, cfg.to_string()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let own = fx.route.clone();
+    let theirs = PullRequestRoute {
+        generation: Some(rec.grants[0].project_generation),
+        project_id: other.clone(),
+        grant_id: other,
+        ..own.clone()
+    };
+    for (route, app) in [(own, APP_ID), (theirs, second)] {
+        fx.github.clear_requests();
+        fx.route = route;
+        let (resp, _) = fx.post_json(body);
+        assert!(resp.starts_with("HTTP/1.1 201 "), "{app}: {resp}");
+        let apps: Vec<_> = fx
+            .github
+            .requests()
+            .iter()
+            .filter_map(signing_app)
+            .collect();
+        assert_eq!(apps, [app.to_string()]);
+    }
 }
 
 #[test]
@@ -2514,11 +2817,14 @@ fn real_yard_opens_pr_refuses_other_heads_and_keeps_token_out_of_yard() {
         &paths,
         Some(&APP_ID.to_string()),
         Some(&key_file),
+        false,
         Some(&project_dir),
         None,
+        Path::new("/usr/bin/systemd-creds"),
         &github.endpoint(FAKE_SERVER_NAME),
         false,
         &mut stdin,
+        &mut Vec::new(),
         &mut stderr,
     )
     .expect("enable pushing for real yard");

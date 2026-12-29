@@ -3,6 +3,7 @@
 //! supervisor in it calls back after each step. The product has no switch for that. Everything
 //! lies in one throwaway folder below `target/`, also the run folder, which has links to the
 //! sockets of the real systemd.
+use super::needs::{self, Need};
 use sandyard::{
     cli, folders::*, presets::get_preset, service::*, supervisor::*, terminal::*, types::*,
     yards::*,
@@ -28,6 +29,9 @@ const OWNER: &str = "SANDYARD_TEST_OWNER";
 const CLEAN: &str = "clean-dead-runs";
 /// A file with the seconds after which a launcher is let go that takes nothing.
 pub const LET_GO: &str = "let-go";
+/// A file with the seconds after which a program waits no longer for the end of a run.
+pub const END_TIME: &str = "end-time";
+pub const LOG_AT_STOP: &str = "log-at-stop";
 /// A run has 30 seconds for everything to vanish.
 pub const GONE: Duration = Duration::from_secs(30);
 /// For a whole start. The checksum of nono alone takes seconds in a test build.
@@ -69,14 +73,14 @@ pub struct Plan {
 }
 
 /// Ubuntu starts no yard without its rule, and only the workflow installs one.
-/// That workflow fails when it finds the word SKIPPED.
+/// That workflow fails when it finds the word SKIPPED. Elsewhere, see [`needs`].
 fn can_start() -> bool {
     let installed = env::var_os("SANDYARD_TEST_DOOR").is_some();
     if env::var_os("GITHUB_ACTIONS").is_some() && !installed {
         skipped("this step has no rule for yards, see \"All tests of the supervisor\" in ci.yml");
         return false;
     }
-    true
+    !needs::skip(&[Need::Product, Need::UserSession])
 }
 
 /// Writes past `cargo test`, which hides what a passing test prints.
@@ -145,11 +149,16 @@ pub fn roles() {
     if !role.starts_with("internal-") && !owner {
         return;
     }
-    if let Some(h) = env::home_dir()
-        && let Ok(secs) = fs::read_to_string(h.join(LET_GO))
-    {
-        let secs = secs.parse().unwrap_or_default();
-        sandyard::terminal::LET_GO_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = env::home_dir() {
+        for (name, limit) in [
+            (LET_GO, &sandyard::terminal::LET_GO_SECS),
+            (END_TIME, &sandyard::run::END_SECS),
+        ] {
+            if let Ok(secs) = fs::read_to_string(h.join(name)) {
+                let secs = secs.parse().unwrap_or_default();
+                limit.store(secs, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     // SAFETY: takes plain numbers. Rust does the same at the start of `main`.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -194,7 +203,9 @@ fn supervisor() -> i32 {
             fs::write(yard_home.join(".tmp/starter-fail"), &fail).unwrap();
         }
         if step == Step::Record && fail == "starter stop-after-spawn" {
-            START_COMMAND_MS.store(1_500, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(debug_assertions)]
+            sandyard::supervisor::START_COMMAND_MS
+                .store(1_500, std::sync::atomic::Ordering::Relaxed);
         }
         if fail == format!("fail {step:?}") {
             return Err(Refusal::new(RefusalKind::InternalError, "a planted error"));
@@ -247,13 +258,15 @@ fn supervisor() -> i32 {
         if fail == format!("wait {step:?}") {
             std::thread::sleep(Duration::from_secs(3));
         }
-        if fail == format!("hold {step:?}") {
+        let later = fail == format!("later {step:?}") && home().join("now").exists();
+        if later || fail == format!("hold {step:?}") {
             // The test lifts this hold with [`Lab::release`], so that a `deny` can happen while
             // the start is still held. It gives up after 20 seconds, so a test that forgets
             // cannot wedge the supervisor forever; when it gives up, an empty `hold-over` marks
             // that the hold ended by itself and not by a release, which [`Lab::hold_ran_out`]
             // tells the test.
             let release = home().join("release");
+            fs::write(home().join("held"), "").unwrap();
             let end = Instant::now() + Duration::from_secs(20);
             while !release.exists() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(20));
@@ -261,6 +274,15 @@ fn supervisor() -> i32 {
             if !release.exists() {
                 let _ = fs::write(home().join("hold-over"), "");
             }
+        }
+        // What stood in the log before anything about the end was written, for a test that has made
+        // this file.
+        let at_stop = home().join(LOG_AT_STOP);
+        if step == Step::WallStopped && at_stop.exists() {
+            let log = SandyardPaths::from_env()
+                .unwrap()
+                .run_log_path(&args.run_id);
+            fs::copy(log, at_stop).unwrap();
         }
         if fail == format!("pause {step:?}") {
             std::thread::sleep(Duration::from_millis(600));
@@ -349,7 +371,15 @@ fn starter() -> i32 {
             _ => {}
         }
     };
-    match sandyard::starter::run_starter_role_with(&args, before_spawn, after_spawn) {
+    #[cfg(debug_assertions)]
+    let end = sandyard::starter::run_starter_role_with(&args, before_spawn, after_spawn);
+    // A release build has no such steps. It is only for the tests that measure.
+    #[cfg(not(debug_assertions))]
+    let end = {
+        let _ = (before_spawn, after_spawn);
+        sandyard::starter::run_starter_role(&args)
+    };
+    match end {
         Ok(code) => code,
         Err(refusal) => cli::write_refusal(&refusal, &mut std::io::stderr()),
     }
@@ -381,12 +411,14 @@ fn launch(plan: &Plan) -> SandyardResult<RunOutcome> {
     };
     let limits = YardLimits {
         memory_bytes: 512 << 20,
+        guaranteed_memory_bytes: None,
         max_processes: plan.processes,
         cpu_quota_percent: 150,
         runtime_limit_secs: plan.seconds,
         tmpfs_size_bytes: 32 << 20,
     };
     let start = SupervisorStartSpec {
+        access: Default::default(),
         run_id: run_id.clone(),
         project,
         layout,
@@ -494,8 +526,12 @@ pub struct Lab {
 }
 
 impl Lab {
-    /// `None` where no yard can start.
+    /// With the test program in the place of Sandyard. `None` where no yard can start.
     pub fn new() -> Option<Self> {
+        Self::with(super::test_build)
+    }
+
+    pub(super) fn with(sandyard: impl FnOnce() -> PathBuf) -> Option<Self> {
         if !can_start() {
             return None;
         }
@@ -506,14 +542,17 @@ impl Lab {
         }
         let bin = base.join("bin");
         // One more name for each program, so that they lie beside each other as installed.
-        fs::hard_link(env::current_exe().unwrap(), bin.join("sandyard")).unwrap();
+        fs::hard_link(sandyard(), bin.join("sandyard")).unwrap();
         let helper = env!("CARGO_BIN_EXE_sandyard-wall");
         fs::hard_link(helper, bin.join("sandyard-wall")).unwrap();
         // On Ubuntu the workflow has installed it, and then that one counts.
-        let nono = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/nono/nono");
-        fs::hard_link(nono, bin.join("nono")).unwrap();
-        let pixi = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pixi/pixi");
-        fs::hard_link(pixi, bin.join("pixi")).unwrap();
+        for name in ["nono", "pixi"] {
+            let program =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/{name}/{name}"));
+            fs::hard_link(&program, bin.join(name)).unwrap_or_else(|e| {
+                panic!("{program:?}, see \"Working on Sandyard\" in README.md: {e}")
+            });
+        }
         empty_root(&bin);
         let real = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("a user session"));
         for name in ["bus", "systemd"] {
@@ -528,7 +567,10 @@ impl Lab {
         fs::write(project.join("file"), "one\n").unwrap();
         git(&project, &["add", "."]);
         git(&project, &["commit", "-q", "-m", "first"]);
-        Some(Self { _dir: dir, base })
+        let lab = Self { _dir: dir, base };
+        // So no start here has an older store, and asks what else runs on this computer.
+        sandyard::upgrade::require(&lab.paths()).unwrap();
+        Some(lab)
     }
 
     pub fn paths(&self) -> SandyardPaths {
@@ -552,6 +594,8 @@ impl Lab {
             .env("XDG_RUNTIME_DIR", self.base.join("runtime"))
             .env("XDG_DATA_HOME", self.base.join("share"))
             .env("XDG_STATE_HOME", self.base.join("state"))
+            // The tests about a loss of power take this away.
+            .env("SANDYARD_TEST_DISK", "skip")
             .current_dir(self.base.join("project"));
         command
     }
@@ -562,9 +606,16 @@ impl Lab {
     /// `end yard with sleep AskWall`, this program is killed and the step lasts until the whole
     /// wall has ended.
     pub fn fail(&self, what: &str) {
+        // Only the debug starter calls the hooks around spawning the command. Fail in the
+        // test itself, before the launcher can mistake a missing hook for the planted failure.
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !what.starts_with("starter "),
+            "The step `{what}` needs a build with debug assertions."
+        );
         // An old `release` from an earlier hold would lift the next hold at once, and an old
         // `hold-over` would say that this hold ran out when it did not.
-        for name in ["release", "hold-over"] {
+        for name in ["release", "hold-over", "held", "now"] {
             match fs::remove_file(self.base.join(name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -577,6 +628,19 @@ impl Lab {
     /// Lifts the hold that [`Lab::fail`] planted with `hold <step>`.
     pub fn release(&self) {
         fs::write(self.base.join("release"), "").unwrap();
+    }
+
+    /// From here on a supervisor that was started with `later <step>` is held after that step, as
+    /// with `hold <step>`. It reads its order only once, at its start.
+    pub fn hold_from_now(&self) {
+        fs::write(self.base.join("now"), "").unwrap();
+    }
+
+    /// Waits until a supervisor has come to its `hold <step>`.
+    pub fn until_held(&self) {
+        until("the supervisor is held", PATIENCE, || {
+            self.base.join("held").exists()
+        });
     }
 
     /// True when a `hold <step>` gave up after its 20 seconds without a [`Lab::release`], so
@@ -759,6 +823,19 @@ impl Run {
         processes(&self.unit)
     }
 
+    /// After the end of the run: nobody in its service works any more, and soon nobody is left.
+    ///
+    /// The kernel can still take back the memory and the files of a process that has ended. Since
+    /// Linux 7.0 the group does not list such a process, so systemd may call the service ended a
+    /// moment before the process is gone.
+    #[track_caller]
+    pub fn nobody_works(&self) {
+        let mut all = self.processes();
+        all.retain(|(pid, _)| !has_ended(*pid));
+        assert!(all.is_empty(), "still at work after the end: {all:?}");
+        until("nobody is left", GONE, || self.processes().is_empty());
+    }
+
     /// The first process with this program or role, for example `nono` or `internal-filter`.
     pub fn process(&self, name: &str) -> i32 {
         process(&self.unit, name)
@@ -791,15 +868,43 @@ impl Run {
         let all = fs::read_dir("/proc").unwrap().flatten();
         let numbers = all.filter_map(|e| e.file_name().to_str()?.parse().ok());
         let left = numbers.filter(|pid| network(*pid).is_some_and(|n| before.contains(&n)));
-        // The kernel gives the number of an ended network to the next one, also to one of a yard
-        // of another test that runs at the same time. Only a process outside of all yards, or of
-        // this one, has got away.
-        let other = |pid: &i32| {
-            let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-            group.contains("/sandyard.slice/sandyard-") && !group.contains(&self.unit)
-        };
-        let left: Vec<i32> = left.filter(|pid| !other(pid)).collect();
-        assert_eq!(left, [0; 0], "processes in the network of the yard");
+        // A network number can already belong to a short-lived offline command
+        // in another test. Pin the candidate's proc directory so a recycled PID
+        // cannot prolong the wait or supply another command's diagnostics.
+        let mut candidates = Vec::new();
+        for pid in left {
+            let dir = match File::open(format!("/proc/{pid}")) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("cannot inspect PID {pid}: {e}"),
+            };
+            let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let group = fs::read_to_string(path.join("cgroup")).unwrap_or_default();
+            if group.contains("/sandyard.slice/sandyard-") && !group.contains(&self.unit) {
+                continue;
+            }
+            candidates.push((pid, dir, path));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !candidates.is_empty() {
+            candidates.retain(|(_, _, path)| {
+                !matches!(fs::read(path.join("stat")), Err(e)
+                    if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)))
+            });
+            if candidates.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let mut details = String::new();
+                for (pid, _dir, path) in candidates {
+                    let line = proc_text(&path.join("cmdline"));
+                    let group = proc_text(&path.join("cgroup"));
+                    details.push_str(&format!("\nPID {pid} cmdline={line:?} cgroup={group:?}"));
+                }
+                panic!("processes in the network of the yard:{details}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
         assert!(!mounts.contains(self.base.to_str().unwrap()), "{mounts}");
         println!("{} vanished after {:?}", self.unit, begin.elapsed());
@@ -811,7 +916,7 @@ impl Run {
 }
 
 /// Every process of a service: its number and its command line.
-fn processes(unit: &str) -> Vec<(i32, String)> {
+pub fn processes(unit: &str) -> Vec<(i32, String)> {
     let all = fs::read_dir("/proc").unwrap().flatten();
     let numbers = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
     numbers
@@ -824,6 +929,25 @@ fn processes(unit: &str) -> Vec<(i32, String)> {
             group.contains(unit).then_some((pid, line))
         })
         .collect()
+}
+
+/// Whether no thread of this process runs its program any more: each one is on its way out in the
+/// kernel, or gone. An order to end that still waits is not enough.
+pub fn has_ended(pid: i32) -> bool {
+    // `PF_EXITING` of the kernel.
+    const EXITING: u64 = 4;
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    threads.flatten().all(|thread| {
+        let Ok(stat) = fs::read_to_string(thread.path().join("stat")) else {
+            return true;
+        };
+        // The name before it can have brackets and spaces too.
+        let (_, rest) = stat.rsplit_once(") ").expect(&stat);
+        let flags: u64 = rest.split(' ').nth(6).unwrap().parse().unwrap();
+        flags & EXITING != 0
+    })
 }
 
 /// Whether this command line is the program or the role `name`.
@@ -865,6 +989,16 @@ impl Drop for Run {
     }
 }
 
+fn proc_text(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
+            .replace('\0', " ")
+            .trim()
+            .to_owned(),
+        Err(e) => format!("<{e}>"),
+    }
+}
+
 fn network(pid: i32) -> Option<u64> {
     let network = fs::metadata(format!("/proc/{pid}/ns/net"));
     network.ok().map(|m| m.ino())
@@ -893,7 +1027,12 @@ fn wait_for_end(process: &OwnedFd) {
 
 /// `pid` must be this process or come from [`Run::process`], so that it belongs to the test.
 pub fn kill(pid: i32) {
+    signal(pid, libc::SIGKILL);
+}
+
+/// The same with another signal, for example to let a process stand still.
+pub fn signal(pid: i32, signal: i32) {
     assert!(pid > 1);
     // SAFETY: takes plain numbers.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
 }

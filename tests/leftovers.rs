@@ -1,11 +1,18 @@
 //! Nothing is left when a run ends, however it ends: no process, no network, no mount, no service
-//! and no unfinished yard.
+//! and no unfinished yard. A new yard in which the command may have run is kept, with its name.
 
 mod helpers;
 
 use helpers::failpoints::*;
 use sandyard::{supervisor::Step, types::*};
-use std::{fs, time::Instant};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -70,9 +77,10 @@ fn an_error_after_each_step_leaves_nothing() {
         }
         run.vanishes(&[]);
         assert_eq!(lab.run_files(), [""; 0], "{step:?}");
-        // The last run finds the yard that the one before it has kept.
-        let kept = usize::from(step == Step::Kept);
+        // The later runs find the yard that this one has kept.
+        let kept = usize::from(step == Step::Started);
         assert_eq!(lab.yards().len(), before + kept, "{step:?}");
+        assert!(lab.yards().iter().all(|yard| yard == "yard-1"), "{step:?}");
     }
 }
 
@@ -117,9 +125,269 @@ fn a_supervisor_that_is_killed_after_each_step_leaves_nothing() {
         assert!(outcome.is_err(), "{outcome:?}");
         run.vanishes(&[]);
         assert_eq!(lab.run_files(), [""; 0], "{step:?}");
-        let kept = usize::from(*step == Step::Kept);
+        // The last run finds the yard that the one before it has kept.
+        let kept = usize::from(*step == Step::Started);
         assert_eq!(lab.yards().len(), before + kept, "{step:?}");
+        assert!(lab.yards().iter().all(|yard| yard == "yard-1"), "{step:?}");
     }
+}
+
+/// The only copy of this worktree in a yard.
+fn copy(lab: &Lab, yard: &str) -> PathBuf {
+    let yard = lab.paths().yards_dir.join(yard);
+    let mut copies: Vec<_> = names(&yard)
+        .into_iter()
+        .filter(|name| name.starts_with("copy-") && !name.contains('.'))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    yard.join(copies.remove(0))
+}
+
+/// What `prune` says about one yard.
+fn listed(lab: &Lab, yard: &str) -> serde_json::Value {
+    let out = lab.sandyard().args(["prune", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let yards = list["data"]["yards"].as_array().unwrap();
+    let mut found = yards.iter().filter(|entry| entry["yard"] == yard);
+    let entry = found.next().unwrap_or_else(|| panic!("{yard}: {list}"));
+    entry.clone()
+}
+
+/// During the first start the yard has only its temporary name. It is shown, no command calls it
+/// missing, and `stop` ends the start by the name of the yard.
+#[test]
+fn a_first_start_is_shown_and_can_be_stopped_by_the_name_of_its_yard() {
+    let Some(lab) = Lab::new() else { return };
+    lab.fail("hold Copy");
+    let mut run = lab.start(&lab.plan("echo never > ~/ran"));
+    lab.until_held();
+    let said = |words: &[&str]| {
+        let out = lab.sandyard().args(words).output().unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let listed = said(&["ls"]);
+    assert!(
+        listed.contains("yard-1") && listed.contains("starting"),
+        "{listed}"
+    );
+    let missing = said(&["exec", "--", "true"]);
+    assert!(
+        missing.contains("The yard yard-1 is not ready yet"),
+        "{missing}"
+    );
+
+    let mut stop = lab.sandyard();
+    let mut stop = stop.args(["stop", "--yard", "yard-1"]).spawn().unwrap();
+    let unit = run.unit.clone();
+    until("systemd has the order", GONE, || {
+        let mut show = Command::new("/usr/bin/systemctl");
+        show.args(["--user", "show", "--property=ActiveState", "--value", &unit]);
+        show.output().unwrap().stdout.starts_with(b"deactivating")
+    });
+    assert!(!lab.hold_ran_out());
+    lab.release();
+    assert!(stop.wait().unwrap().success());
+    assert_eq!(run.refused().code, "stopped");
+    run.vanishes(&[]);
+    assert_eq!((lab.run_files(), lab.yards()), (vec![], vec![]));
+    let gone = said(&["exec", "--", "true"]);
+    assert!(gone.contains("There is no yard for"), "{gone}");
+}
+
+/// The command works already, and the yard has only its temporary name. Then the supervisor dies.
+#[test]
+fn a_new_yard_is_kept_from_the_first_moment_of_its_command() {
+    let Some(lab) = Lab::new() else { return };
+    // The control: a moment earlier the command has not run, and nothing stays.
+    lab.fail("kill Record");
+    let mut run = lab.start(&lab.plan("echo work > work"));
+    assert!(run.end().1.is_err());
+    run.vanishes(&[]);
+    assert_eq!(lab.yards(), [""; 0]);
+
+    lab.fail("hold Started");
+    let work = "echo note > ~/note; echo work > work; : > ~/ready; sleep 600";
+    let mut run = lab.start(&lab.plan(work));
+    // While the supervisor is held, no output comes. So the test looks into the yard.
+    let ready = lab.paths().yards_dir.join(".tmp-yard-1/home/ready");
+    until("the command has worked", GONE, || ready.exists());
+    let yards = lab.yards();
+    assert!(!lab.hold_ran_out());
+    assert_eq!(yards, [".tmp-yard-1"]);
+    kill(run.process("internal-supervisor"));
+    let (code, outcome) = run.end();
+    assert!(!lab.hold_ran_out());
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    assert!(outcome.is_err(), "{outcome:?}");
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    let yard = lab.paths().yards_dir.join("yard-1");
+    assert_eq!(fs::read(yard.join("home/note")).unwrap(), b"note\n");
+    assert_eq!(
+        fs::read(copy(&lab, "yard-1").join("work")).unwrap(),
+        b"work\n"
+    );
+    assert!(!names(&yard).contains(&"entered".to_owned()));
+
+    // The next start finds it, with everything in it.
+    lab.fail("");
+    let mut next = lab.start(&lab.plan("cat ~/note work"));
+    assert_eq!(next.finished().exit_code, Some(0));
+    assert_eq!(next.out(), "note\nwork\n");
+    next.vanishes(&[]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    let entry = listed(&lab, "yard-1");
+    assert_eq!(entry["removable"], false, "{entry}");
+    let keep = entry["keep"].as_array().unwrap();
+    let kinds: Vec<_> = keep.iter().map(|reason| &reason["kind"]).collect();
+    assert!(kinds.iter().any(|kind| *kind == "untracked"), "{entry}");
+    assert!(kinds.iter().all(|kind| *kind != "unknown_entry"), "{entry}");
+}
+
+/// A mark that stays would be an unknown entry, and `prune` would keep every new yard for it.
+#[test]
+fn an_ordinary_first_run_leaves_no_mark() {
+    let Some(lab) = Lab::new() else { return };
+    let mut run = lab.start(&lab.plan("true"));
+    assert_eq!(run.finished().exit_code, Some(0));
+    run.vanishes(&[]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    let yard = lab.paths().yards_dir.join("yard-1");
+    assert!(!names(&yard).contains(&"entered".to_owned()));
+    let entry = listed(&lab, "yard-1");
+    assert_eq!(entry["removable"], true, "{entry}");
+
+    // The control: with the mark, the same yard stays for this reason alone.
+    fs::write(yard.join("entered"), "").unwrap();
+    let entry = listed(&lab, "yard-1");
+    assert_eq!(entry["removable"], false, "{entry}");
+    assert_eq!(entry["keep"].as_array().unwrap().len(), 1, "{entry}");
+    assert_eq!(entry["keep"][0]["kind"], "unknown_entry", "{entry}");
+
+    // The next run in it takes away a mark that a sudden end has left.
+    let mut run = lab.start(&lab.plan("true"));
+    assert_eq!(run.finished().exit_code, Some(0));
+    run.vanishes(&[]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    assert_eq!(listed(&lab, "yard-1")["removable"], true);
+}
+
+/// 500 folders with 1,000 empty files each, below the folder that the command names.
+const MANY: &str = "
+import os, sys
+for a in range(500):
+    folder = f'{sys.argv[1]}/{a}'
+    os.makedirs(folder)
+    for b in range(1000):
+        os.close(os.open(f'{folder}/{b}', os.O_CREAT | os.O_WRONLY))
+print('made', flush=True)
+";
+
+/// `sandyard run` with these options and limits that are enough for [`MANY`].
+fn sized(lab: &Lab, options: &[&str], memory: &str, command: &[&str]) -> Command {
+    let mut run = lab.sandyard();
+    run.args(["run", "--memory", memory, "--max-processes", "128"]);
+    run.args(["--cpus", "1.5", "--time-limit", "280s"]);
+    run.args(options).arg("--").args(command);
+    run.stdin(Stdio::null());
+    run
+}
+
+/// For how long the lock on this folder was never free, until `over`.
+fn longest_hold(folder: &Path, over: &AtomicBool) -> Duration {
+    let folder = fs::File::open(folder).unwrap();
+    let (mut longest, mut since) = (Duration::ZERO, None);
+    while !over.load(Ordering::SeqCst) {
+        match folder.try_lock() {
+            Ok(()) => {
+                folder.unlock().unwrap();
+                since = None;
+            }
+            Err(_) => {
+                longest = longest.max(since.get_or_insert_with(Instant::now).elapsed());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    longest
+}
+
+/// Nobody may hold the lock on the folder of all yards for longer. A start waits two seconds for it, but
+/// a fast computer looks at every file of [`MANY`] in 1.3 seconds. The short look took 0.3 at most.
+const LONGEST: Duration = Duration::from_millis(750);
+
+/// Starts the yard `small-1` again and again until `busy` has ended. Each start must work, and the
+/// lock on the folder of all yards must never be held for longer than [`LONGEST`].
+fn others_start_during(lab: &Lab, mut busy: Child) -> Output {
+    let over = AtomicBool::new(false);
+    let yards = lab.paths().yards_dir;
+    let (mut starts, mut refused) = (0, vec![]);
+    let began = Instant::now();
+    let longest = std::thread::scope(|scope| {
+        let watch = scope.spawn(|| longest_hold(&yards, &over));
+        while let Ok(None) = busy.try_wait() {
+            let out = sized(lab, &["--yard", "small-1"], "256M", &["true"]).output();
+            match out {
+                Ok(out) if out.status.success() => starts += 1,
+                out => refused.push(format!("{:?}: {out:?}", began.elapsed())),
+            }
+        }
+        over.store(true, Ordering::SeqCst);
+        watch.join().unwrap()
+    });
+    let took = began.elapsed();
+    println!("{starts} starts in {took:?}, the lock was held for {longest:?} at most");
+    let out = busy.wait_with_output().unwrap();
+    assert_eq!(refused, [""; 0], "{out:?}");
+    assert!(starts > 2, "too short to prove anything");
+    assert!(longest < LONGEST, "{longest:?}");
+    out
+}
+
+/// The long look of `prune --yes` at every file must not keep other yards from starting.
+#[test]
+fn another_yard_starts_while_prune_looks_through_a_big_one() {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let command = ["/usr/bin/python3", "-c", MANY, "/home/yard/many"];
+    let made = sized(&lab, &["--yard", "big-1"], "1G", &command).output();
+    let made = made.unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let entry = listed(&lab, "big-1");
+    assert_eq!(entry["removable"], true, "{entry}");
+    let mut prune = lab.sandyard();
+    prune.args(["prune", "--yes", entry["token"].as_str().unwrap()]);
+    prune.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = others_start_during(&lab, prune.spawn().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lab.yards(), ["small-1"]);
+}
+
+/// The same for the end of `run --rm`, which does not look into the home. So the files are in the Git
+/// folder of the copy, where nothing speaks for keeping them.
+#[test]
+fn another_yard_starts_while_a_big_throwaway_yard_ends() {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let command = ["/usr/bin/python3", "-c", MANY, ".git/branches/many"];
+    let mut run = sized(&lab, &["--rm"], "1G", &command);
+    run.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut run = run.spawn().unwrap();
+    let mut said = String::new();
+    let mut out = BufReader::new(run.stdout.take().unwrap());
+    out.read_line(&mut said).unwrap();
+    assert_eq!(said, "made\n");
+    let end = others_start_during(&lab, run);
+    let err = String::from_utf8_lossy(&end.stderr);
+    assert!(end.status.success(), "{err}");
+    assert!(err.contains("\nDeleted the yard yard-1 "), "{err}");
+    assert_eq!(lab.yards(), ["small-1"]);
 }
 
 #[test]
@@ -298,6 +566,100 @@ fn the_next_command_takes_away_what_has_lost_its_launcher() {
     stopped.vanishes(&[]);
     assert_eq!(lab.run_files(), [""; 0]);
     assert_eq!(lab.clean_dead_runs(), 0);
+}
+
+/// A normal end leaves the same `.lock` file without a name, and the private record of the yard
+/// keeps its instance and names the last run that ended, also one that ended without its launcher.
+#[test]
+fn a_yard_records_its_instance_and_its_last_stop() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(lab) = Lab::new() else { return };
+    let mut first = lab.start(&lab.plan("exit 0"));
+    assert_eq!(first.finished().reason, EndReason::CommandExited);
+    first.vanishes(&[]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    let yard = lab.paths().yards_dir.join("yard-1");
+    let lock = || {
+        let lock = yard.join(".lock");
+        (fs::metadata(&lock).unwrap().ino(), fs::read(&lock).unwrap())
+    };
+    let history = || sandyard::yards::history(&fs::File::open(&yard).unwrap()).unwrap();
+    let (ino, name) = lock();
+    assert_eq!(name, b"");
+    let after_first = history();
+    assert_eq!(after_first.uncertain, None);
+    let stop = |h: &sandyard::yards::History| h.record.as_ref().unwrap().stopped.clone().unwrap();
+    assert_eq!(stop(&after_first).run.as_str(), first.name);
+    assert_eq!(after_first.record.as_ref().unwrap().copies.len(), 1);
+
+    // Its launcher goes away, and the run ends by itself later.
+    let mut detached = lab.start(&lab.plan("echo ready; sleep 3"));
+    detached.says("ready");
+    detached.launcher.kill().unwrap();
+    detached.launcher.wait().unwrap();
+    detached.vanishes(&[]);
+    assert_eq!(lab.yards(), ["yard-1"]);
+    assert_eq!(lock(), (ino, vec![]));
+    let after_second = history();
+    assert_eq!(after_second.uncertain, None);
+    assert_eq!(after_second.instance, after_first.instance);
+    assert_eq!(stop(&after_second).run.as_str(), detached.name);
+    assert!(stop(&after_second).ended() > stop(&after_first).ended());
+}
+
+#[test]
+fn a_crash_at_lock_and_a_refusal_after_copy_never_restore_an_old_stop() {
+    let Some(lab) = Lab::new() else { return };
+    let mut first = lab.start(&lab.plan("exit 0"));
+    assert_eq!(first.finished().reason, EndReason::CommandExited);
+    first.vanishes(&[]);
+    let yard = lab.paths().yards_dir.join("yard-1");
+    let history = || sandyard::yards::history(&fs::File::open(&yard).unwrap()).unwrap();
+    assert_eq!(history().uncertain, None);
+
+    lab.fail("kill Lock");
+    let mut killed = lab.start(&lab.plan("exit 0"));
+    let (code, outcome) = killed.end();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    assert!(outcome.is_err());
+    killed.vanishes(&[]);
+    let interrupted = history();
+    assert_eq!(interrupted.last_run().unwrap().as_str(), killed.name);
+    assert_eq!(
+        interrupted.uncertain,
+        Some("A run began in it and its end is not recorded.")
+    );
+
+    lab.fail("fail Copy");
+    let mut refused = lab.start(&lab.plan("exit 0"));
+    assert_eq!(refused.refused().message, "a planted error");
+    refused.vanishes(&[]);
+    assert_eq!(fs::read(yard.join(".lock")).unwrap(), b"");
+    let after = history();
+    assert_eq!(after.uncertain, None);
+    assert_eq!(
+        after.record.unwrap().stopped.unwrap().run.as_str(),
+        refused.name
+    );
+}
+
+#[test]
+fn an_unreadable_record_keeps_the_yard_but_allows_a_restart() {
+    let Some(lab) = Lab::new() else { return };
+    let restart = || {
+        let mut run = lab.start(&lab.plan("exit 0"));
+        assert_eq!(run.finished().reason, EndReason::CommandExited);
+        run.vanishes(&[]);
+        assert_eq!(lab.yards(), ["yard-1"]);
+    };
+    restart();
+    let yard = lab.paths().yards_dir.join("yard-1");
+    let record = yard.join(sandyard::yards::RECORD);
+    let newer = br#"{"version":999,"unknown":true}"#;
+    fs::write(&record, newer).unwrap();
+    restart();
+    assert_eq!(fs::read(record).unwrap(), newer);
+    assert!(sandyard::yards::history(&fs::File::open(yard).unwrap()).is_err());
 }
 
 #[test]

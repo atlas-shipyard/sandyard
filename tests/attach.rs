@@ -76,10 +76,11 @@ with open(home + "/start_id.new", "w") as f:
     f.write(start_id)
 os.replace(home + "/start_id.new", home + "/start_id")
 
+winch = False
+
 def on_winch(_signum, _frame):
-    rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\x00" * 8))
-    sys.stdout.write(f"WINCH {rows} {cols}\n")
-    sys.stdout.flush()
+    global winch
+    winch = True
 
 signal.signal(signal.SIGWINCH, on_winch)
 
@@ -90,6 +91,11 @@ sys.stdout.flush()
 n = 0
 buf = b""
 while True:
+    if winch:
+        winch = False
+        rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\x00" * 8))
+        sys.stdout.write(f"WINCH {rows} {cols}\n")
+        sys.stdout.flush()
     n += 1
     sys.stdout.write(f"LINE-{n:05d}\n")
     sys.stdout.flush()
@@ -233,6 +239,16 @@ while True:
     ));
 
     owner.nothing_is_left();
+}
+
+/// Waits until the log of `run` says that somebody has attached. Only then does the next step of a
+/// test meet an attached program, however long that program took to start.
+fn until_attached(owner: &Owner, run: &str) {
+    let path = owner.paths().run_log_path(&run.parse_run_id());
+    until("the program is attached", PATIENCE, || {
+        let attached = |event: &LogEvent| matches!(event, LogEvent::Attached { .. });
+        read_run_log(&path).is_ok_and(|log| log.events.iter().any(attached))
+    });
 }
 
 trait ParseRunId {
@@ -885,6 +901,7 @@ sys.exit(17)
     let mut win = Window::new(24, 80);
     let mut run = win.start(&mut owner.run(&["--", "/usr/bin/python3", "-c", script]));
     win.read_to("PIPE_READY\r\n");
+    let run_id = the_run(&owner);
     win.type_in("\x1cd");
     assert_eq!(run.end().code(), Some(0));
     drop(win);
@@ -900,7 +917,7 @@ sys.exit(17)
     let mut stderr = child.0.stderr.take().unwrap();
 
     // Signal the yard to finish once attach is connected.
-    std::thread::sleep(Duration::from_millis(200));
+    until_attached(&owner, &run_id);
     fs::write(owner.home("yard-1").join("finish_pipe"), "1").unwrap();
 
     let mut out_bytes = Vec::new();
@@ -1045,6 +1062,13 @@ while not os.path.exists(home + "/exit_now"):
                     >= 1
             })
             .unwrap_or(false)
+    });
+    // The second viewer waits in a write to its full terminal.
+    let call = format!("/proc/{}/syscall", attach2.0.id());
+    let write = format!("{} ", libc::SYS_write);
+    until("the second viewer stalls", PATIENCE, || {
+        assert!(attach2.0.try_wait().unwrap().is_none());
+        win2.is_raw() && fs::read_to_string(&call).is_ok_and(|call| call.starts_with(&write))
     });
     // Let Pump fill the Unix socket buffer and leave a half-sent 64 KiB replay frame queued.
     std::thread::sleep(Duration::from_millis(250));
@@ -1653,6 +1677,96 @@ for line in sys.stdin:
     owner.nothing_is_left();
 }
 
+/// The supervisor has ended and the command after the end is held, so the service is ending.
+/// An attached viewer must hear why the yard ended, and must not be told that the run goes on.
+#[test]
+fn an_attached_viewer_hears_the_end_while_the_service_is_ending() {
+    let Some(owner) = Owner::new() else { return };
+
+    let script = r#"
+import sys
+sys.stdout.write("READY_END\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if "QUIT" in line:
+        break
+"#;
+
+    let mut win1 = Window::new(24, 80);
+    let mut run1 = win1.start(&mut owner.run(&["--", "/usr/bin/python3", "-c", script]));
+    win1.read_to("READY_END\r\n");
+    let run = the_run(&owner);
+    win1.type_in("\x1cd");
+    assert_eq!(run1.end().code(), Some(0));
+    drop(win1);
+
+    let mut win2 = Window::new(24, 80);
+    let mut attach2 = win2.start(owner.sandyard().arg("attach"));
+    win2.read_to("READY_END\r\n");
+
+    let config = owner.base.join(".config/sandyard");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("test-hold-cleanup"), "").unwrap();
+
+    let main_pid: u32 = property(&unit(&run), "MainPID")
+        .trim()
+        .parse()
+        .expect("supervisor MainPID");
+    assert!(main_pid > 1, "unexpected supervisor MainPID: {main_pid}");
+    let killed = Command::new("/bin/kill")
+        .args(["-KILL", &main_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "failed to kill supervisor {main_pid}");
+
+    until("the command after the end is held", PATIENCE, || {
+        config.join("test-cleanup-held").exists()
+    });
+    assert_eq!(
+        property(&unit(&run), "ActiveState"),
+        "deactivating",
+        "the service must still be ending while the command after the end is held"
+    );
+    // Long enough for an attach that treats ending as still running to answer and leave.
+    let mut early = None;
+    let seen_by = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < seen_by {
+        let _ = win2.look(50);
+        early = attach2.0.try_wait().unwrap();
+        if early.is_some() {
+            break;
+        }
+    }
+    let shown = win2.shown();
+    assert!(
+        early.is_none(),
+        "attach ended while the service was still ending: {shown:?}"
+    );
+    assert!(
+        !shown.contains("the run goes on"),
+        "attach said the run goes on while the service was ending: {shown:?}"
+    );
+
+    fs::remove_file(config.join("test-hold-cleanup")).unwrap();
+    let status = attach2.end();
+    let msg = read_all_window(&mut win2);
+    assert!(
+        !msg.contains("the run goes on"),
+        "attach said the run goes on after the yard ended: {msg:?}"
+    );
+    assert!(
+        msg.contains("The yard was ended because of an error in Sandyard."),
+        "attach did not say why the yard ended: {msg:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(REFUSAL_EXIT_CODE),
+        "attach exit after the yard ended: {msg:?}"
+    );
+
+    owner.nothing_is_left();
+}
+
 // ---------------------------------------------------------------------------
 // Pasting into a reading program (fast and slow) loses zero bytes in order
 // ---------------------------------------------------------------------------
@@ -1967,6 +2081,8 @@ while not os.path.exists(home + "/exit_now"):
     let writer = std::thread::spawn(move || {
         let _ = piped_in.write_all(&vec![b'p'; 128 * 1024]);
     });
+    // Later it would take the yard from the second one.
+    until_attached(&owner, &run);
     std::thread::sleep(Duration::from_millis(500));
 
     // A second, real TTY attaches (taking over from the piped attach) and presses Ctrl-\ d.
@@ -2494,4 +2610,61 @@ while not os.path.exists(os.environ["HOME"] + "/finish"):
     assert_eq!(run.end().code(), Some(0));
     check_next_reader(reader, writer);
     owner.nothing_is_left_soon();
+}
+
+#[test]
+fn attach_replay_cut_inside_terminal_string_hides_forged_output() {
+    let Some(owner) = Owner::new() else { return };
+
+    let script = r#"
+import os, sys, time
+
+home = os.environ["HOME"]
+out = sys.stdout.buffer
+out.write(b"CUT_READY\n")
+out.flush()
+
+while not os.path.exists(home + "/emit_cut"):
+    time.sleep(0.02)
+
+# Emit a DCS string longer than 256 KiB so front eviction cuts inside the string before the
+# forged text with CR, LF and BS, followed by the DCS terminator and clean output.
+out.write(b"\x1bP")
+pad = b"A" * 1024
+for _ in range(260):
+    out.write(pad)
+out.write(b"FORGED_DCS\r\n\x08OVERWRITE\x1b\\CLEAN_AFTER_DCS\n")
+out.flush()
+
+with open(home + "/cut_done", "w") as f:
+    f.write("ok")
+
+while not os.path.exists(home + "/exit_cut"):
+    time.sleep(0.02)
+"#;
+
+    let mut win1 = Window::new(24, 80);
+    let mut run1 = win1.start(&mut owner.run(&["--", "/usr/bin/python3", "-c", script]));
+    win1.read_to("CUT_READY\r\n");
+    win1.type_in("\x1cd");
+    assert_eq!(run1.end().code(), Some(0));
+    drop(win1);
+
+    fs::write(owner.home("yard-1").join("emit_cut"), "1").unwrap();
+    until("cut DCS payload finished", PATIENCE, || {
+        owner.home("yard-1").join("cut_done").exists()
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut win2 = Window::new(24, 80);
+    let mut attach = win2.start(owner.sandyard().arg("attach"));
+    let replayed = win2.read_to("CLEAN_AFTER_DCS\r\n");
+    assert!(
+        !replayed.contains("FORGED_DCS") && !replayed.contains("OVERWRITE"),
+        "cut DCS payload leaked into attach replay: {replayed:?}"
+    );
+
+    fs::write(owner.home("yard-1").join("exit_cut"), "1").unwrap();
+    assert_eq!(attach.end().code(), Some(0));
+    owner.nothing_is_left();
 }

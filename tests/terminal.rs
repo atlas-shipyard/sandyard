@@ -8,10 +8,13 @@ use helpers::terminal::*;
 use sandyard::{terminal::*, types::*, yards::*};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, net::UnixStream},
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::Path,
     process::{Command, Stdio},
@@ -60,6 +63,10 @@ impl Run {
         let first = format!("{START_MESSAGE}\r\n");
         assert_eq!(window.read_to(&first).trim_end_matches(&first), "");
         until("the window passes on every key", || window.is_raw());
+        until("the window is asked and answers", || {
+            window.look(20);
+            window.asked == 1
+        });
         Self {
             launcher,
             command,
@@ -99,7 +106,7 @@ fn reason(outcome: SandyardResult<RunOutcome>) -> (EndReason, Option<i32>) {
 #[test]
 fn a_terminal_session_works_from_the_first_to_the_last_line() {
     let script = "trap 'echo resized $(stty size)' WINCH; trap 'echo interrupted; go=on' INT
-        echo size $(stty size); tty; read -r a; echo \"got $a\"
+        echo size $(stty size); echo $(tty); read -r a; echo \"got $a\"
         while [ -z \"$go\" ]; do sleep 0.02; done
         printf '\\033[?25l\\033[?2004h'; seq 1 2000; echo last; exit 7";
     let mut run = Run::start(script);
@@ -270,6 +277,140 @@ fn a_lost_supervisor_gives_the_terminal_back() {
     assert_eq!(reason(place.outcome()).0, EndReason::SupervisorError);
 }
 
+/// A command can paint the screen and leave the cursor high on it. Its lines below would then stand
+/// around the words of Sandyard about the end, and could look like a part of them. So the last step
+/// of the reset erases them: after the cursor is back in its place, and after the ground has its
+/// ordinary colour, with which the terminal fills what it erases.
+#[test]
+fn what_stands_below_the_cursor_is_erased_at_the_end() {
+    let script = r"printf 'top\nThe command has ended.\033[1A\033[41mon\n'";
+    let mut run = Run::start(script);
+    run.window.read_to("on\r\n");
+    assert!(run.command.end().success());
+    run.session.send_message(&ended(0)).unwrap();
+    assert!(run.launcher.end().success());
+    while run.window.look(100) {}
+    let shown = run.window.shown();
+    assert!(shown.ends_with("\x1b[0m\x1b[J"), "{shown:?}");
+    assert!(shown.rfind("\x1b8") < shown.rfind("\x1b[J"), "{shown:?}");
+    assert_eq!(shown.matches("\x1b[J").count(), 1, "{shown:?}");
+}
+
+/// The input or one output is no terminal, so the yard has none of its own. What it prints still
+/// reaches the window, with the switches that the filter lets pass: the other screen, no cursor,
+/// hidden text. Each output that is the window gets the reset once, after the last byte of the yard.
+#[test]
+fn a_window_that_only_shows_the_output_is_given_back_too() {
+    let script = r"printf '\033[?1049h\033[?25l\033[8mon\n'; printf '\033[?25lon\n' >&2";
+    for (part, resets) in [(0, 2), (1, 1), (2, 1)] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        let before = window.modes();
+        let mut session = place.session(false);
+        let mut launcher = window.start_without(&mut place.launcher(), part);
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut command = start_command(&mut session, false, script);
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        assert!(command.end().success());
+        session.send_message(&ended(0)).unwrap();
+        assert!(launcher.end().success());
+        assert_eq!(reason(place.outcome()).1, Some(0));
+        while window.look(100) {}
+        let shown = window.shown();
+        let cursor = "\x1b[?25h";
+        assert_eq!(shown.matches(cursor).count(), resets, "{part}: {shown:?}");
+        assert!(
+            shown.rfind("on\r\n") < shown.find(cursor),
+            "{part}: {shown:?}"
+        );
+        assert_restored(&mut window, &before, "a run without a terminal of its own");
+    }
+}
+
+/// A launcher behind another program, as after `sandyard run ... < file &`. The window belongs to
+/// the program in front, which may have its own screen there: the reset would leave that screen
+/// and erase below its cursor. And where the terminal stops a program that writes from behind
+/// (`stty tostop`), the launcher would stand still before it has ended the yard.
+#[test]
+fn a_launcher_in_the_background_leaves_the_screen_alone_and_is_not_stopped() {
+    // With `-m`, the shell stays in front and gives the launcher a group of its own.
+    let plain = r#"set -m; "$0" </dev/null & wait"#;
+    // Here every word in the window would stop the launcher, so the outputs are sorted: the words
+    // of the launcher and of the command go away, and the window would get only the reset.
+    let strict = r#"set -m; stty tostop; "$0" </dev/null 2>/dev/null & wait"#;
+    let both = r"printf '\033[?25lon\n'; printf '\033[?25lon\n' >&2";
+    for (behind, script, shown) in [(plain, both, 2), (strict, "echo on >&2", 0)] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        let mut session = place.session(false);
+        let launcher = place.launcher();
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", behind]).arg(launcher.get_program());
+        shell.envs(
+            launcher
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        );
+        let mut shell = window.start(&mut shell);
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut command = start_command(&mut session, false, script);
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        assert!(command.end().success());
+        session.send_message(&ended(0)).unwrap();
+        assert!(shell.end().success());
+        // A launcher that was stopped has written none, and the end of its shell has killed it.
+        assert_eq!(reason(place.outcome()).1, Some(0), "{behind}");
+        while window.look(100) {}
+        let all = window.shown();
+        assert_eq!(all.matches("on\r\n").count(), shown, "{behind}: {all:?}");
+        assert!(!all.contains("\x1b[?25h"), "{behind}: {all:?}");
+        assert_eq!(all.is_empty(), shown == 0, "{behind}: {all:?}");
+    }
+}
+
+/// An output of the launcher can be the window of somebody else: `sandyard run ... > /dev/pts/5`.
+/// That window shows what the yard prints, but it is not ours to reset, whoever is in front there.
+/// The own window gets its reset as always.
+#[test]
+fn the_window_of_somebody_else_gets_the_output_and_no_reset() {
+    let script = r"printf '\033[?25lon\n'; printf '\033[?25lon\n' >&2";
+    let cursor = "\x1b[?25h";
+    for with_input in [true, false] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        let mut other = Window::new(30, 100);
+        let before = window.modes();
+        let mut session = place.session(with_input);
+        let input = (!with_input).then(Stdio::null);
+        let streams = [input, Some(other.door().into()), None];
+        let mut launcher = window.start_with(&mut place.launcher(), streams);
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut command = start_command(&mut session, with_input, script);
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        assert!(command.end().success());
+        session.send_message(&ended(0)).unwrap();
+        assert!(launcher.end().success());
+        assert_eq!(reason(place.outcome()).1, Some(0));
+        while other.look(100) {}
+        let there = other.shown();
+        // With a terminal of its own, the command has one output for both. That terminal ends
+        // the lines, and the other window, whose settings nobody changed, does it once more.
+        let lines = if with_input { 2 } else { 1 };
+        assert_eq!(there.matches("on\r").count(), lines, "{there:?}");
+        assert!(!there.contains(cursor), "{with_input}: {there:?}");
+        while window.look(100) {}
+        let here = window.shown();
+        // The own window was only borrowed for the error output, or not written to at all.
+        let resets = if with_input { 0 } else { 1 };
+        assert_eq!(
+            here.matches(cursor).count(),
+            resets,
+            "{with_input}: {here:?}"
+        );
+        assert_eq!(window.modes(), before);
+    }
+}
+
 #[test]
 fn a_refusal_reaches_the_launcher_and_changes_nothing_in_the_window() {
     let place = Place::new();
@@ -426,13 +567,10 @@ fn only_one_program_with_the_right_lock_gets_in() {
     }
     // After the lock handoff, the run socket stays open, but a second lock handoff is refused
     // without taking the lock or sending any byte back, and the first holder keeps the lock.
-    let mut second = visit();
-    second
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let second = visit();
     send_file(&second, &hello, &File::open(place.lock()).unwrap());
     assert_eq!(
-        second.read(&mut [0; 8]).unwrap(),
+        read_within(&second, Duration::from_secs(2)).unwrap(),
         0,
         "a second launcher got an answer"
     );
@@ -458,6 +596,16 @@ fn only_one_program_with_the_right_lock_gets_in() {
         raw.extend_from_slice(json);
         raw
     };
+    // The end of the connection, and no other error, which would say nothing about an answer. It is
+    // a reset when the supervisor has not read everything. The limit only ends a hang.
+    let without_answer = |caller: &UnixStream, what: &str| {
+        let got = read_within(caller, PATIENCE);
+        let reset = |e: &io::Error| e.kind() == ErrorKind::ConnectionReset;
+        assert!(
+            matches!(got, Ok(0)) || got.as_ref().is_err_and(reset),
+            "{what}: {got:?}"
+        );
+    };
     for bad in [
         vec![99, 0, 0, 0, 0],
         vec![2, 0, 0, 0, 1, b'x'],
@@ -469,28 +617,16 @@ fn only_one_program_with_the_right_lock_gets_in() {
         request_frame(br#"{"op":"open_port","port":8080,"extra":1}"#),
     ] {
         let mut late = visit();
-        late.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let _ = late.write_all(&bad);
-        assert_eq!(
-            late.read(&mut [0; 8]).unwrap_or(0),
-            0,
-            "a malformed post-handoff caller got an answer"
-        );
+        without_answer(&late, "a malformed post-handoff caller");
     }
-    let mut with_fd = visit();
-    with_fd
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let with_fd = visit();
     send_file(
         &with_fd,
         &request_frame(br#"{"op":"open_port","port":8080}"#),
         &File::open("/dev/null").unwrap(),
     );
-    assert_eq!(
-        with_fd.read(&mut [0; 8]).unwrap_or(0),
-        0,
-        "a request with an unexpected descriptor got an answer"
-    );
+    without_answer(&with_fd, "a request with an unexpected descriptor");
     let exec_ch = open_exec_session(&place.socket(), &["true".to_owned()], false, false).unwrap();
     assert_eq!(
         run_exec_collect(exec_ch, b"").unwrap_err().kind,
@@ -890,6 +1026,506 @@ fn letters_of_every_language_are_not_taken_for_controls() {
     assert_eq!(filter.finish(), "\u{fffd}".as_bytes());
 }
 
+/// Letters whose bytes hold an 8-bit control, and what stands after it: a question for the place of
+/// the cursor, one for the kind of terminal, a write to the clipboard, a title and a string of DCS.
+const HIDDEN_CONTROLS: [&str; 5] = [
+    "\u{201b}6n",
+    "\u{201b}c",
+    "\u{201d}52;c;QUJD\x07",
+    "\u{201d}0;title\x07",
+    "\u{1f41b}\u{2010}q",
+];
+
+#[test]
+fn a_terminal_that_reads_single_bytes_gets_only_ascii() {
+    for text in HIDDEN_CONTROLS {
+        // The control: in UTF-8 these are letters like all others, and they come out.
+        check(text.as_bytes(), text.as_bytes());
+        let mut filter = OutputFilter::only_ascii();
+        let got = filter.filter(text.as_bytes());
+        let expected: String = text
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { '?' })
+            .collect();
+        assert_eq!(got, expected.as_bytes(), "{}", got.escape_ascii());
+    }
+    // Every byte there is, in every place after every lead byte, and cut at every place.
+    let leads = [
+        &b""[..],
+        b"\xc2",
+        b"\xe2",
+        b"\xe2\x80",
+        b"\xf0\x9f\x90",
+        b"\x1b[",
+        b"\x1b]",
+    ];
+    // A letter that does not end becomes one `?` at the end.
+    let mut filter = OutputFilter::only_ascii();
+    assert_eq!(filter.filter(b"a\xc3"), b"a");
+    assert_eq!(filter.finish(), b"?");
+    for lead in leads {
+        for byte in 0..=255 {
+            let input = [lead, &[byte], b"6n"].concat();
+            for at in 0..=input.len() {
+                let mut filter = OutputFilter::only_ascii();
+                let mut got = filter.filter(&input[..at]);
+                got.extend(filter.filter(&input[at..]));
+                got.extend(filter.finish());
+                assert!(
+                    got.is_ascii(),
+                    "{} from {}",
+                    got.escape_ascii(),
+                    input.escape_ascii()
+                );
+            }
+        }
+    }
+    // Sequences on the list still pass, and ASCII stays as it is.
+    let mut filter = OutputFilter::only_ascii();
+    let plain = b"\x1b[1;31mred\x1b[0m a\tb\r\n";
+    assert_eq!(filter.filter(plain), plain);
+}
+
+/// What the owner reads at the end when letters came out as `?`: on a terminal without UTF-8, and on
+/// one that only said late that it reads UTF-8.
+const NOTE: &str = "This terminal does not read UTF-8, or it does not say so.";
+const LATE_NOTE: &str = "At first, this terminal did not say whether it reads UTF-8.";
+
+/// Each launcher asks its own terminal, and the answer counts, whatever the flag and the locale say. A
+/// pipe or a file keeps the letters.
+#[test]
+fn letters_come_out_only_on_a_terminal_that_reads_utf8() {
+    for (columns, flag, locale, letters) in [
+        (Some(1), false, "C", true),
+        (Some(2), true, "C.UTF-8", false),
+        // Nobody knows yet, and the signs may be wrong.
+        (None, true, "C.UTF-8", false),
+    ] {
+        let what = format!("columns {columns:?}, flag {flag}, locale {locale}");
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        window.shows_in(columns);
+        window.reads_utf8(flag);
+        let mut session = place.session(true);
+        let mut launcher = window.start(place.launcher().env("LC_ALL", locale));
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut command = start_command(&mut session, true, r"printf '<\342\200\2336n>\n'");
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        let shown = if letters { "<\u{201b}6n>" } else { "<?6n>" };
+        window.read_to(shown);
+        assert_eq!(command.end().code(), Some(0), "{what}");
+        session.send_message(&ended(0)).unwrap();
+        until("the launcher ends", || {
+            window.look(20);
+            launcher.0.try_wait().unwrap().is_some()
+        });
+        while window.look(0) {}
+        assert_eq!(window.shown().contains(NOTE), !letters, "{what}");
+        assert_eq!(window.asked, 1, "{what}");
+    }
+
+    let place = Place::new();
+    let mut window = Window::new(30, 100);
+    window.reads_utf8(false);
+    let mut session = place.session(false);
+    let (mut output, end) = pipe();
+    let others = [None, Some(end.into()), None];
+    let mut launcher = window.start_with(place.launcher().env("LC_ALL", "C"), others);
+    let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+    let script = r"printf '<\342\200\2336n>'; printf '<\342\200\2336n>' >&2";
+    let mut command = start_command(&mut session, false, script);
+    session.send_message(&SupervisorMessage::Ready).unwrap();
+    window.read_to("<?6n>");
+    assert_eq!(command.end().code(), Some(0));
+    session.send_message(&ended(0)).unwrap();
+    let mut got = String::new();
+    output.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "<\u{201b}6n>", "a pipe keeps the letters");
+    assert_eq!(window.asked, 0, "nobody types there, so nobody is asked");
+    until("the launcher ends", || {
+        window.look(20);
+        launcher.0.try_wait().unwrap().is_some()
+    });
+}
+
+/// What the owner types during the question goes on to the command, in its order and with its Ctrl-C,
+/// and the answer never does: at once, late, in two pieces or together with keys.
+#[test]
+fn keys_around_the_question_reach_the_command_and_the_answer_does_not() {
+    let answer = Window::answer(1);
+    let (begin, end) = answer.split_at(5);
+    let late = Duration::from_millis(1500);
+    // Shift and F3 send something that looks like an answer.
+    let before = "a\x03\x1b[1;2Rb\x1b";
+    for (what, first, pause, second) in [
+        (
+            "together",
+            format!("{before}{answer}c"),
+            Duration::ZERO,
+            String::new(),
+        ),
+        (
+            "in pieces",
+            format!("{before}{begin}"),
+            Duration::from_millis(20),
+            format!("{end}c"),
+        ),
+        ("late", before.into(), late, format!("{answer}c")),
+        ("late, in pieces", before.into(), late, format!("{end}c")),
+    ] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        window.shows_in(None);
+        window.reads_utf8(false);
+        let mut session = place.session(true);
+        let mut launcher = window.start(&mut place.launcher());
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let ready = place.base.join("ready");
+        let script = format!(
+            "stty raw -echo; : >'{}'; dd bs=1 count=11 2>/dev/null | od -An -tx1 -w20",
+            ready.display()
+        );
+        let mut command = start_command(&mut session, true, &script);
+        // Before that, its terminal would take the Ctrl-C for a signal.
+        until("the command takes every key", || ready.exists());
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        until("the question is there", || {
+            window.look(20);
+            window.asked == 1
+        });
+        window.type_in(&first);
+        std::thread::sleep(pause);
+        if what == "late, in pieces" {
+            // The launcher stands still until the first piece is there, so it reads that alone.
+            until("the keys are read", || window.waiting_input() == 0);
+            launcher.signal(libc::SIGSTOP);
+            until("the launcher stands still", || launcher.stopped());
+            window.type_in(begin);
+            let all = begin.len() as i32;
+            until("the first piece is there", || window.waiting_input() == all);
+            launcher.signal(libc::SIGCONT);
+            // Then the rest at once, because it waits only shortly for that.
+            until("the first piece is read", || window.waiting_input() == 0);
+        }
+        window.type_in(&second);
+        let keys = " 61 03 1b 5b 31 3b 32 52 62 1b 63";
+        window.read_to(keys);
+        assert_eq!(command.end().code(), Some(0), "{what}");
+        session.send_message(&ended(0)).unwrap();
+        until("the launcher ends", || {
+            window.look(20);
+            launcher.0.try_wait().unwrap().is_some()
+        });
+        assert_eq!(window.waiting_input(), 0, "{what}");
+    }
+}
+
+/// A window that is too narrow for the question, one that only shows the output while the owner types
+/// in another, and one with another program in front of it. The two signs count there.
+#[test]
+fn a_window_that_cannot_answer_is_not_asked() {
+    // The shell stays in front, and the launcher in its own group may still change the terminal.
+    let behind = r#"trap '' TTOU; set -m; "$0" & wait"#;
+    for case in ["narrow", "other", "behind"] {
+        let place = Place::new();
+        let mut window = Window::new(30, if case == "narrow" { 23 } else { 100 });
+        let mut other = Window::new(30, 100);
+        window.shows_in(None);
+        other.shows_in(None);
+        let mut session = place.session(true);
+        let mut launcher = place.launcher();
+        let mut started = match case {
+            "narrow" => window.start(&mut launcher),
+            "other" => window.start_with(&mut launcher, [None, Some(other.door().into()), None]),
+            _ => {
+                let mut shell = Command::new("/bin/sh");
+                shell.args(["-c", behind]).arg(launcher.get_program());
+                let set = launcher.get_envs();
+                shell.envs(set.filter_map(|(name, value)| Some((name, value?))));
+                window.start(&mut shell)
+            }
+        };
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut command = start_command(&mut session, true, r"printf '<\303\247>'");
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        let shows = if case == "other" {
+            &mut other
+        } else {
+            &mut window
+        };
+        shows.read_to("<\u{e7}>");
+        assert_eq!(command.end().code(), Some(0), "{case}");
+        session.send_message(&ended(0)).unwrap();
+        until("the launcher ends", || {
+            window.look(20);
+            started.0.try_wait().unwrap().is_some()
+        });
+        while window.look(0) || other.look(0) {}
+        assert_eq!((window.asked, other.asked), (0, 0), "{case}");
+    }
+}
+
+/// On a slow line, the first letters are lost at most, and the later ones are right. Until the answer is
+/// there, no letter comes out, although the flag and the locale say UTF-8: they can be wrong.
+#[test]
+fn a_late_answer_still_counts() {
+    for (columns, later, note) in [(1, "[\u{201b}6n]", LATE_NOTE), (2, "[?6n]", NOTE)] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        window.shows_in(None);
+        let mut session = place.session(true);
+        let mut launcher = window.start(&mut place.launcher());
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let script = r"printf '<\342\200\2336n>'; stty raw -echo; dd bs=1 count=1 >/dev/null 2>&1; printf '[\342\200\2336n]'";
+        let mut command = start_command(&mut session, true, script);
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        let first = window.read_to(">");
+        assert!(first.ends_with("<?6n"), "{}", first.escape_debug());
+        window.type_in(&format!("{}x", Window::answer(columns)));
+        assert_eq!(window.read_to("]") + "]", later);
+        assert_eq!(command.end().code(), Some(0));
+        session.send_message(&ended(0)).unwrap();
+        until("the launcher ends", || {
+            window.look(20);
+            launcher.0.try_wait().unwrap().is_some()
+        });
+        while window.look(0) {}
+        assert!(window.shown().contains(note), "{}", window.shown());
+    }
+}
+
+/// `attach` shows up to 256 KiB of old output at once, so on a slow line all of it comes before the
+/// answer. The test is the supervisor here.
+#[test]
+fn a_replay_before_a_late_answer_holds_no_letters() {
+    let frame = |kind: u8, content: &[u8]| {
+        let length = (content.len() as u32).to_be_bytes();
+        [&[kind][..], &length, content].concat()
+    };
+    // The numbers of the frames `Taken`, `Output`, `Message`, `ReplayOutput`, `ReplayEnd` and
+    // `InputCredit`.
+    let (taken, live, message, replay, replay_end, credit) = (1, 5, 7, 14, 16, 17);
+    let say = |message: &SupervisorMessage| serde_json::to_vec(message).unwrap();
+    let place = Place::new();
+    let folder = place.socket().parent().unwrap().to_owned();
+    sandyard::folders::ensure_private_dir(&folder).unwrap();
+    // The path itself is too long for a socket.
+    let door = File::open(&folder).unwrap();
+    let short = format!("/proc/self/fd/{}/socket", door.as_raw_fd());
+    let listener = UnixListener::bind(short).unwrap();
+    let mut window = Window::new(30, 100);
+    window.shows_in(None);
+    let mut launcher = window.start(place.launcher().env(LATER, "1"));
+    let (mut socket, _) = listener.accept().unwrap();
+    let mut head = [0; 5];
+    socket.read_exact(&mut head).unwrap();
+    let length = u32::from_be_bytes(head[1..].try_into().unwrap());
+    socket.read_exact(&mut vec![0; length as usize]).unwrap();
+
+    let old = "<\u{201b}6n>".repeat(1000);
+    let start = [
+        frame(taken, &[1]),
+        frame(message, &say(&SupervisorMessage::Ready)),
+        frame(credit, &1000u32.to_be_bytes()),
+        frame(replay, old.as_bytes()),
+        frame(replay_end, &[]),
+        frame(live, b"old\n"),
+    ];
+    socket.write_all(&start.concat()).unwrap();
+    let shown = window.read_to("old");
+    assert!(shown.ends_with(&"<?6n>".repeat(1000)), "{shown}");
+    assert!(shown.is_ascii());
+
+    // The key comes after the answer, so the answer has been read when the key is here.
+    window.type_in(&format!("{}x", Window::answer(1)));
+    let key = frame(2, b"x");
+    let mut got: Vec<u8> = Vec::new();
+    until("the key is here", || {
+        let mut buffer = [0; 100];
+        let n = socket.read(&mut buffer).unwrap();
+        assert_ne!(n, 0, "the launcher has ended");
+        got.extend(&buffer[..n]);
+        got.windows(key.len()).any(|w| w == key)
+    });
+    socket
+        .write_all(&frame(live, "new \u{e7}\n".as_bytes()))
+        .unwrap();
+    window.read_to("new \u{e7}");
+    socket.write_all(&frame(message, &say(&ended(0)))).unwrap();
+    until("the launcher ends", || {
+        window.look(20);
+        launcher.0.try_wait().unwrap().is_some()
+    });
+    assert_eq!(reason(place.outcome()), (EndReason::CommandExited, Some(0)));
+}
+
+/// A terminal that never answers counts as one without UTF-8 for ten seconds. After that, both the
+/// terminal and the locale must say UTF-8.
+#[test]
+fn without_any_answer_the_two_signs_count_in_the_end() {
+    let long = Duration::from_secs(10);
+    let check = |flag: bool, locale: &str, letters: bool| {
+        let what = format!("flag {flag}, locale {locale}");
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        window.shows_in(None);
+        window.reads_utf8(flag);
+        let mut session = place.session(true);
+        let mut launcher = window.start(place.launcher().env("LC_ALL", locale));
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        // One letter for each key, until the key `q`.
+        let script = r#"stty raw -echo; printf '<\303\247>'
+            while [ "$(dd bs=1 count=1 2>/dev/null)" != q ]; do printf '<\303\247>'; done"#;
+        let mut command = start_command(&mut session, true, script);
+        let before = Instant::now();
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        let mut last = window.read_to(">");
+        assert!(last.ends_with("<?"), "{what}: {last}");
+        until("the time for an answer is over", || {
+            thread::sleep(Duration::from_millis(200));
+            window.type_in("x");
+            last = window.read_to(">");
+            let over = before.elapsed() > long + Duration::from_secs(1);
+            last == "<\u{e7}" || over && !letters
+        });
+        assert_eq!(last, if letters { "<\u{e7}" } else { "<?" }, "{what}");
+        assert!(before.elapsed() >= long, "{what}");
+        window.type_in("q");
+        assert_eq!(command.end().code(), Some(0), "{what}");
+        session.send_message(&ended(0)).unwrap();
+        until("the launcher ends", || {
+            window.look(20);
+            launcher.0.try_wait().unwrap().is_some()
+        });
+        while window.look(0) {}
+        let note = if letters { LATE_NOTE } else { NOTE };
+        assert!(window.shown().contains(note), "{what}: {}", window.shown());
+        assert_eq!(window.asked, 1, "{what}");
+    };
+    thread::scope(|scope| {
+        for (flag, locale, letters) in [
+            (true, "C.UTF-8", true),
+            (false, "C.UTF-8", false),
+            (true, "C", false),
+            // A locale that is not installed here counts as the C locale, whatever its name says.
+            (true, "xx_XX.UTF-8", false),
+        ] {
+            scope.spawn(move || check(flag, locale, letters));
+        }
+    });
+}
+
+/// A launcher that is ended while it waits for the answer gives the terminal back as it was.
+#[test]
+fn an_end_during_the_question_gives_the_terminal_back() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let place = Place::new();
+        let mut window = Window::new(30, 100);
+        window.shows_in(None);
+        let before = window.modes();
+        let mut session = place.session(true);
+        let mut launcher = window.start(&mut place.launcher());
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        until("the question is there", || {
+            window.look(20);
+            window.asked == 1
+        });
+        assert!(window.is_raw(), "the control: it is changed meanwhile");
+        launcher.signal(signal);
+        launcher.end();
+        assert_eq!(window.modes(), before, "{signal}");
+    }
+}
+
+/// A window of GNU Screen in the C locale reads single bytes and answers the question that a letter
+/// hides. It takes over the flag of the terminal around it, so that one says UTF-8.
+#[test]
+fn a_window_of_gnu_screen_in_the_c_locale_is_not_asked() {
+    if !Path::new("/usr/bin/screen").exists() {
+        println!("SKIPPED: needs GNU Screen (the package `screen`)");
+        return;
+    }
+    let place = Place::new();
+    // The path of a socket must be short, and the place of the tests can be deep.
+    let sockets = tempfile::tempdir().unwrap();
+    fs::set_permissions(sockets.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // It asks and writes down what comes back as typed input within two seconds. It looks at the flag
+    // before `raw`, because the `stty` of GNU takes the flag away with it, and the one of uutils does
+    // not.
+    let ask = |answer: &Path| {
+        format!(
+            r"stty -a | grep -o -e '-*iutf8' >{0}.flag; stty raw -echo min 0 time 20
+            printf '\342\200\2336n'; dd bs=32 count=1 2>/dev/null >{0}.new; mv {0}.new {0}",
+            answer.display()
+        )
+    };
+    let screen = |name: &str| {
+        let mut command = Command::new("/usr/bin/screen");
+        command.args(["-c", "/dev/null", "-S", name]);
+        command
+            .env("SCREENDIR", sockets.path())
+            .env("TERM", "xterm");
+        command.env("HOME", &place.base).env("LC_ALL", "C");
+        command
+    };
+    let wait_for = |window: &mut Window, answer: &Path| {
+        until("the answer is written down", || {
+            window.look(20);
+            answer.exists()
+        });
+        fs::read(answer).unwrap().escape_ascii().to_string()
+    };
+
+    // The control: without Sandyard, the window answers with the place of its cursor.
+    let answer = place.base.join("direct");
+    let mut window = Window::new(30, 100);
+    let mut direct = window.start(screen("direct").args(["/bin/sh", "-c", &ask(&answer)]));
+    let said = wait_for(&mut window, &answer);
+    assert!(said.starts_with(r"\x1b[") && said.ends_with('R'), "{said}");
+    let flag = fs::read_to_string(answer.with_extension("flag")).unwrap();
+    assert_eq!(flag, "iutf8\n", "the window of Screen has the flag");
+    until("Screen ends", || {
+        window.look(20);
+        direct.0.try_wait().unwrap().is_some()
+    });
+
+    // In the second round, the program in the window has a locale with UTF-8, so both signs are there
+    // and wrong. In the third one the flag is missing, as in a terminal that never sets it.
+    for (n, (flag, locale)) in [(true, "C"), (true, "C.UTF-8"), (false, "C.UTF-8")]
+        .into_iter()
+        .enumerate()
+    {
+        let place = Place::new();
+        let answer = place.base.join("filtered");
+        let mut window = Window::new(30, 100);
+        window.reads_utf8(flag);
+        let mut session = place.session(true);
+        let launcher = place.launcher();
+        let mut command = screen(&format!("filtered-{n}"));
+        command.args(["/usr/bin/env", &format!("LC_ALL={locale}")]);
+        command.arg(launcher.get_program());
+        command.envs(
+            launcher
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        );
+        let mut around = window.start(&mut command);
+        let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+        let mut asks = start_command(&mut session, true, &ask(&answer));
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        assert_eq!(wait_for(&mut window, &answer), "", "the window was asked");
+        window.read_to("?6n");
+        assert_eq!(asks.end().code(), Some(0));
+        session.send_message(&ended(0)).unwrap();
+        until("Screen ends", || {
+            window.look(20);
+            around.0.try_wait().unwrap().is_some()
+        });
+        assert_eq!(reason(place.outcome()), (EndReason::CommandExited, Some(0)));
+    }
+}
+
 #[test]
 fn after_every_possible_prefix_no_byte_that_steers_comes_out() {
     // A pseudo-random mix of the bytes that matter and some that do not.
@@ -1165,4 +1801,647 @@ fn without_a_terminal_the_error_output_is_filtered_as_well() {
         got.stderr.escape_ascii()
     );
     assert_eq!(reason(place.outcome()).1, Some(0));
+}
+
+// ---------------------------------------------------------------------------
+// What stands on the screen after a run
+// ---------------------------------------------------------------------------
+
+/// A small terminal that draws, after the description of xterm's control sequences. A sequence that
+/// it does not know is a failed test, so none is passed over by accident.
+struct Drawn {
+    screens: [Vec<Vec<char>>; 2],
+    /// 1 while the second screen is shown. The cursor is the same one on both.
+    shown: usize,
+    row: usize,
+    col: usize,
+    /// Each screen has a place of its own for the stored cursor.
+    stored: [(usize, usize); 2],
+    /// As tmux 3.5a does it: see [`Drawn::switch_in_tmux`].
+    tmux: bool,
+    stored_by_1049: Option<(usize, usize)>,
+}
+
+impl Drawn {
+    const ROWS: usize = 30;
+    const COLS: usize = 100;
+
+    fn new(bytes: &str) -> Self {
+        Self::on(false, bytes)
+    }
+
+    fn on(tmux: bool, bytes: &str) -> Self {
+        let empty = vec![vec![' '; Self::COLS]; Self::ROWS];
+        let mut new = Self {
+            screens: [empty.clone(), empty],
+            shown: 0,
+            row: 0,
+            col: 0,
+            stored: [(0, 0); 2],
+            tmux,
+            stored_by_1049: None,
+        };
+        new.draw(bytes);
+        new
+    }
+
+    /// The lines from the top to the last one with something in it.
+    fn lines(&self) -> Vec<String> {
+        let all = self.screens[self.shown].iter();
+        let mut all: Vec<String> = all
+            .map(|line| line.iter().collect::<String>().trim_end().to_owned())
+            .collect();
+        while all.last().is_some_and(String::is_empty) {
+            all.pop();
+        }
+        all
+    }
+
+    fn erase(&mut self, from: (usize, usize), to: (usize, usize)) {
+        for (row, line) in self.screens[self.shown].iter_mut().enumerate() {
+            for (col, letter) in line.iter_mut().enumerate() {
+                if (row, col) >= from && (row, col) < to {
+                    *letter = ' ';
+                }
+            }
+        }
+    }
+
+    fn line_feed(&mut self) {
+        if self.row + 1 < Self::ROWS {
+            self.row += 1;
+            return;
+        }
+        self.screens[self.shown].remove(0);
+        self.screens[self.shown].push(vec![' '; Self::COLS]);
+    }
+
+    fn store(&mut self) {
+        let place = if self.tmux { 0 } else { self.shown };
+        self.stored[place] = (self.row, self.col);
+    }
+
+    fn restore(&mut self) {
+        let place = if self.tmux { 0 } else { self.shown };
+        (self.row, self.col) = self.stored[place];
+    }
+
+    fn draw(&mut self, bytes: &str) {
+        let mut rest = bytes.chars();
+        while let Some(c) = rest.next() {
+            match c {
+                '\r' => self.col = 0,
+                '\n' => self.line_feed(),
+                // Ends a sequence that was cut off, and letters are the ordinary ones again.
+                '\x18' | '\x0f' => (),
+                '\x1b' => self.escape(&mut rest),
+                c => {
+                    assert!(!c.is_control(), "{c:?} in {bytes:?}");
+                    assert!(self.col < Self::COLS, "a line that is too long");
+                    self.screens[self.shown][self.row][self.col] = c;
+                    self.col += 1;
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self, rest: &mut std::str::Chars) {
+        match rest.next().unwrap() {
+            '7' => self.store(),
+            '8' => self.restore(),
+            '>' => (),
+            '(' => assert_eq!(rest.next(), Some('B')),
+            // A colour of the terminal, up to `ESC \`.
+            ']' => {
+                assert!(rest.any(|c| c == '\x1b'));
+                assert_eq!(rest.next(), Some('\\'));
+            }
+            '[' => {
+                let mut params = String::new();
+                let last = loop {
+                    match rest.next().unwrap() {
+                        c @ ('0'..='9' | ';' | '?' | '=' | '>') => params.push(c),
+                        c => break c,
+                    }
+                };
+                self.csi(&params, last);
+            }
+            c => panic!("ESC {c:?}"),
+        }
+    }
+
+    fn csi(&mut self, params: &str, last: char) {
+        let end = (Self::ROWS - 1, Self::COLS);
+        match (params, last) {
+            ("" | "0", 'J') => self.erase((self.row, self.col), end),
+            ("2", 'J') => self.erase((0, 0), end),
+            ("" | "0", 'K') => self.erase((self.row, self.col), (self.row, Self::COLS)),
+            ("2", 'K') => self.erase((self.row, 0), (self.row, Self::COLS)),
+            ("", 'H' | 'r') => (self.row, self.col) = (0, 0),
+            (up, 'A') => self.row = self.row.saturating_sub(up.parse().unwrap()),
+            (_, 'm') | ("=0", 'u') | ("4", 'l') => (),
+            (modes, 'h' | 'l') => {
+                for mode in modes.strip_prefix('?').unwrap().split(';') {
+                    self.switch(mode.parse().unwrap(), last == 'h');
+                }
+            }
+            _ => panic!("CSI {params} {last}"),
+        }
+    }
+
+    /// tmux has one place for `ESC 7` and another one for 1049, and 47 and 1047 store nothing. It
+    /// always comes to an empty second screen.
+    fn switch_in_tmux(&mut self, mode: u32, on: bool) {
+        if on && self.shown == 0 {
+            if mode == 1049 {
+                self.stored_by_1049 = Some((self.row, self.col));
+            }
+            self.shown = 1;
+            self.erase((0, 0), (Self::ROWS - 1, Self::COLS));
+        }
+        if !on {
+            self.shown = 0;
+            if let (1049, Some(place)) = (mode, self.stored_by_1049) {
+                (self.row, self.col) = place;
+            }
+        }
+    }
+
+    fn switch(&mut self, mode: u32, on: bool) {
+        let all = ((0, 0), (Self::ROWS - 1, Self::COLS));
+        if self.tmux && matches!(mode, 47 | 1047 | 1049) {
+            return self.switch_in_tmux(mode, on);
+        }
+        match (mode, on) {
+            (47, _) => self.shown = usize::from(on),
+            (1047, true) => self.shown = 1,
+            // Emptied when a program leaves it.
+            (1047, false) => {
+                if self.shown == 1 {
+                    self.erase(all.0, all.1);
+                }
+                self.shown = 0;
+            }
+            (1048, true) => self.store(),
+            (1048, false) => self.restore(),
+            // Emptied when a program comes to it.
+            (1049, true) => {
+                self.store();
+                self.shown = 1;
+                self.erase(all.0, all.1);
+            }
+            (1049, false) => {
+                self.shown = 0;
+                self.restore();
+            }
+            (6, _) => (self.row, self.col) = (0, 0),
+            (1 | 5 | 7 | 9 | 25 | 1000..=1006 | 1015 | 2004 | 2026, _) => (),
+            _ => panic!("mode {mode}"),
+        }
+    }
+}
+
+/// What stood in the window before the run.
+const BEFORE: &str = "old 1\r\nold 2\r\nold 3\r\n$ sandyard run\r\n";
+const BEFORE_LINES: [&str; 4] = ["old 1", "old 2", "old 3", "$ sandyard run"];
+
+/// Runs the script to its end in a window with a terminal of its own, and returns [`BEFORE`] with
+/// everything that the window got after it.
+fn shown_by(script: &str) -> String {
+    let mut run = Run::start(script);
+    assert!(run.command.end().success());
+    run.session.send_message(&ended(0)).unwrap();
+    assert!(run.launcher.end().success());
+    while run.window.look(100) {}
+    format!("{BEFORE}{}", run.window.shown())
+}
+
+/// The same for a yard without a terminal of its own, with one part of the launcher (0, 1 or 2) that is
+/// no terminal. `WAIT` in the script waits until the window has shown `first`.
+fn shown_by_outputs(part: usize, script: &str, first: &str) -> String {
+    let place = Place::new();
+    let mut window = Window::new(30, 100);
+    let mut session = place.session(false);
+    let mut launcher = window.start_without(&mut place.launcher(), part);
+    let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+    let go = place.base.join("go");
+    let wait = format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display());
+    let waits = script.contains("WAIT");
+    let mut command = start_command(&mut session, false, &script.replace("WAIT", &wait));
+    session.send_message(&SupervisorMessage::Ready).unwrap();
+    let mut shown = BEFORE.to_owned();
+    if waits {
+        shown += &window.read_to(first);
+        shown += first;
+        fs::write(&go, "").unwrap();
+    }
+    assert!(command.end().success());
+    session.send_message(&ended(0)).unwrap();
+    assert!(launcher.end().success());
+    while window.look(100) {}
+    shown += &window.shown();
+    // The launcher says this at the start, on its error output.
+    shown.replace(&format!("{START_MESSAGE}\r\n"), "")
+}
+
+/// The end of the reset with its line feed, to which the terminal adds a return because it has its
+/// old settings again, and the end of the one without.
+const DOWN_AND_ERASE: &str = "\x1b[0m\r\n\x1b[J";
+const ERASE: &str = "\x1b[0m\x1b[J";
+
+/// A progress line ends in a return, so the cursor stands on its first letter. The reset erases from
+/// there on, and goes one line down before.
+#[test]
+fn a_last_line_that_ends_in_a_return_stays_on_the_screen() {
+    let numbers: Vec<String> = (1..=40).map(|n| n.to_string()).collect();
+    let mut full: Vec<&str> = numbers[12..].iter().map(String::as_str).collect();
+    full.push("100%");
+    let few = [&BEFORE_LINES[..], &["one", "100%"]].concat();
+    for (what, script, lines) in [
+        ("a few lines", r"printf 'one\n100%%\r'", &few),
+        ("a full screen", r"seq 1 40; printf '100%%\r'", &full),
+        (
+            "a cursor high on the screen",
+            r"printf 'one\n2\nThe command has ended.\nfalse\n\033[3A100%%\r'",
+            &few,
+        ),
+        (
+            "switches after the return",
+            r"printf 'one\n\033[?25l\033[31m100%%\r\033[0m\033[?25h'",
+            &few,
+        ),
+        (
+            "a second screen after the return",
+            r"printf 'one\n100%%\r\033[?1049h\033[Hpainted\n'",
+            &few,
+        ),
+        (
+            "a letter of UTF-8 before the return",
+            r"printf 'one\n100%%\r\n\033[1A\342\234\223\r'",
+            &[&BEFORE_LINES[..], &["one", "✓00%"]].concat(),
+        ),
+    ] {
+        let shown = shown_by(script);
+        println!("{what}: {}", shown.escape_debug());
+        let drawn = Drawn::new(&shown);
+        assert_eq!(&drawn.lines(), lines, "{what}");
+        assert_eq!((drawn.row, drawn.col), (lines.len(), 0), "{what}");
+        // The control: without the line feed, the last line is gone.
+        assert_eq!(shown.matches(DOWN_AND_ERASE).count(), 1, "{what}");
+        let erased = Drawn::new(&shown.replace(DOWN_AND_ERASE, ERASE));
+        let (last, rest) = lines.split_last().unwrap();
+        assert_eq!(
+            erased.lines().last().unwrap(),
+            rest.last().unwrap(),
+            "{what}"
+        );
+        assert!(!erased.lines().iter().any(|line| line == last), "{what}");
+    }
+}
+
+/// Where no line ends in a return, nothing changes: no gap before the words of Sandyard, and what
+/// stands below the cursor goes away.
+#[test]
+fn no_line_feed_comes_without_a_last_line_that_ends_in_a_return() {
+    for (what, script, own, cursor) in [
+        ("a whole line", r"printf 'one\n'", &["one"][..], (5, 0)),
+        ("a line without an end", r"printf 'one'", &["one"], (4, 3)),
+        (
+            "text after the return",
+            r"printf '1%%\r100%%'",
+            &["100%"],
+            (4, 4),
+        ),
+        ("an erased line", r"printf '1%%\r\033[K'", &[], (4, 0)),
+        (
+            "a line erased before",
+            r"printf '1%%\033[2K\r'",
+            &[],
+            (4, 0),
+        ),
+        (
+            "a return in an empty line",
+            r"printf 'one\n\r'",
+            &["one"],
+            (5, 0),
+        ),
+        (
+            "a cursor high on the screen",
+            r"printf 'one\n100%%\r\nThe command has ended.\n\033[2A\r'",
+            &["one"],
+            (5, 0),
+        ),
+        (
+            "a return on the second screen",
+            r"printf 'one\n\033[?1049h\033[Hpainted\r'",
+            &["one"],
+            (5, 0),
+        ),
+    ] {
+        let shown = shown_by(script);
+        println!("{what}: {}", shown.escape_debug());
+        let drawn = Drawn::new(&shown);
+        assert_eq!(drawn.lines(), [&BEFORE_LINES, own].concat(), "{what}");
+        assert_eq!((drawn.row, drawn.col), cursor, "{what}");
+        assert!(shown.ends_with(ERASE), "{what}");
+        assert!(!shown.contains(DOWN_AND_ERASE), "{what}");
+    }
+}
+
+/// The signal handler gives the terminal back then, and it knows about the return as well.
+#[test]
+fn a_last_line_that_ends_in_a_return_stays_after_a_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        let mut run = Run::start(r"printf 'one\n100%%\r'; exec sleep 60");
+        let start = run.window.read_to("100%\r");
+        run.launcher.signal(signal);
+        assert_eq!(run.launcher.end().signal(), Some(signal));
+        while run.window.look(100) {}
+        let shown = format!("{BEFORE}{start}100%\r{}", run.window.shown());
+        let lines = [&BEFORE_LINES[..], &["one", "100%"]].concat();
+        assert_eq!(Drawn::new(&shown).lines(), lines, "{shown:?}");
+        assert_eq!(shown.matches(DOWN_AND_ERASE).count(), 1, "{shown:?}");
+    }
+}
+
+/// The yard has no terminal of its own, and each output that is the window gets the reset. Both
+/// outputs are one screen then, so what counts is the last line of both, and one line feed is enough.
+#[test]
+fn a_last_line_of_either_output_stays_in_a_window_that_only_shows_it() {
+    let on_errors = r"printf '100%%\r' >&2";
+    let on_output = r"printf '100%%\r'";
+    for (part, script, resets, down, own) in [
+        (0, on_errors.to_owned(), 2, 1, "100%"),
+        (0, on_output.to_owned(), 2, 1, "100%"),
+        (1, on_errors.to_owned(), 1, 1, "100%"),
+        (2, on_output.to_owned(), 1, 1, "100%"),
+        // The window does not show this one.
+        (1, format!("{on_output}; echo one >&2"), 1, 0, "one"),
+        // The other output goes on in the same line and ends it.
+        (0, format!("{on_errors}; WAIT; echo done"), 2, 0, "done"),
+        // The other output says nothing in the line, so its return still counts.
+        (
+            0,
+            format!(r"{on_errors}; WAIT; printf '\033[0m'"),
+            2,
+            1,
+            "100%",
+        ),
+    ] {
+        let shown = shown_by_outputs(part, &script, "100%\r");
+        println!("{part}, {script}: {}", shown.escape_debug());
+        assert_eq!(shown.matches("\x1b[?25h").count(), resets, "{shown:?}");
+        let downs = shown.matches(DOWN_AND_ERASE).count();
+        assert_eq!(downs, down, "{part}, {script}: {shown:?}");
+        let drawn = Drawn::new(&shown);
+        let lines = [&BEFORE_LINES[..], &[own]].concat();
+        assert_eq!(drawn.lines(), lines, "{part}, {script}");
+        assert_eq!((drawn.row, drawn.col), (5, 0), "{part}, {script}");
+    }
+}
+
+/// The output is the window of somebody else, so its last line says nothing about the own one.
+#[test]
+fn a_return_in_the_window_of_somebody_else_moves_nothing_in_the_own_one() {
+    let place = Place::new();
+    let mut window = Window::new(30, 100);
+    let mut other = Window::new(30, 100);
+    let mut session = place.session(false);
+    let streams = [None, Some(other.door().into()), None];
+    let mut launcher = window.start_with(&mut place.launcher(), streams);
+    let _lock = session.receive_yard_lock(&place.lock()).unwrap();
+    let mut command = start_command(&mut session, false, r"printf '100%%\r'");
+    session.send_message(&SupervisorMessage::Ready).unwrap();
+    assert!(command.end().success());
+    session.send_message(&ended(0)).unwrap();
+    assert!(launcher.end().success());
+    while other.look(100) {}
+    assert_eq!(other.shown(), "100%\r");
+    while window.look(100) {}
+    assert!(window.shown().ends_with(ERASE), "{:?}", window.shown());
+}
+
+/// The two old switches to the second screen do not store the cursor. After the run, it stood at the
+/// top of the first screen, and the reset erased everything that was there before the run.
+#[test]
+fn the_screen_before_a_second_screen_is_there_again_after_the_run() {
+    let lines = [&BEFORE_LINES[..], &["one"]].concat();
+    for mode in ["47", "1047", "1049"] {
+        for (what, script, after) in [
+            ("left by the reset", "ONpainted\\n\\nlow", None),
+            (
+                "left by the program",
+                "ONpainted\\n\\nlowOFFafter\\n",
+                Some("after"),
+            ),
+            // As the old descriptions of xterm say it.
+            (
+                "with a stored cursor",
+                "\\0337ONpainted\\n\\nlow\\033[2JOFF\\0338after\\n",
+                Some("after"),
+            ),
+        ] {
+            let script = script
+                .replace("ON", &format!("\\033[?{mode}h\\033[H\\033[J"))
+                .replace("OFF", &format!("\\033[?{mode}l"));
+            let shown = shown_by(&format!("printf 'one\\n{script}'"));
+            println!("{mode}, {what}: {}", shown.escape_debug());
+            let drawn = Drawn::new(&shown);
+            let all: Vec<&str> = lines.iter().copied().chain(after).collect();
+            assert_eq!(drawn.lines(), all, "{mode}, {what}");
+            assert_eq!((drawn.row, drawn.col), (all.len(), 0), "{mode}, {what}");
+            // The control: with the switch as the program wrote it, the screen is another one.
+            let old = shown.replacen("\x1b[?1049h", &format!("\x1b[?{mode}h"), 1);
+            let old = match after {
+                Some(_) => old.replacen("\x1b[?1049l", &format!("\x1b[?{mode}l"), 1),
+                None => old,
+            };
+            let same = mode == "1049" || what == "with a stored cursor";
+            assert_eq!(Drawn::new(&old).lines() == all, same, "{mode}, {what}");
+        }
+    }
+}
+
+/// A program can go to the second screen more than once, and each time the place of the cursor on the
+/// first one is another one. tmux stores it only for 1049.
+#[test]
+fn the_first_screen_is_there_again_after_a_second_visit_to_the_other_one() {
+    let lines = [&BEFORE_LINES[..], &["one", "between"]].concat();
+    for mode in ["47", "1047", "1049"] {
+        let shown = shown_by(&format!(
+            r"printf 'one\n\033[?{mode}h\033[H\033[Jpainted\033[?{mode}l'
+            printf 'between\n\033[?{mode}h\033[H\nagain'"
+        ));
+        println!("{mode}: {}", shown.escape_debug());
+        for tmux in [false, true] {
+            let drawn = Drawn::on(tmux, &shown);
+            assert_eq!(drawn.lines(), lines, "{mode}, tmux: {tmux}");
+            assert_eq!((drawn.row, drawn.col), (6, 0), "{mode}, tmux: {tmux}");
+        }
+    }
+}
+
+const LEAVE: &str = "\x1b7\x1b[?1049l";
+
+/// What the reset at the end is, with the step that every reset had before.
+fn always_leaving(shown: &str) -> String {
+    assert!(!shown.contains(&format!("\x18{LEAVE}")), "{shown:?}");
+    shown.replace('\x18', &format!("\x18{LEAVE}"))
+}
+
+/// A program leaves its second screen by itself and prints lines. At `1049l`, tmux goes to the stored
+/// place also when the first screen is shown already, so the reset would erase these lines.
+#[test]
+fn lines_after_a_second_screen_stay_in_tmux_as_well() {
+    let before = [&BEFORE_LINES[..], &["one"]].concat();
+    let lines = [&before[..], &["after", "last"]].concat();
+    for mode in ["47", "1047", "1049"] {
+        for (store, restore) in [("", ""), (r"\0337", r"\0338")] {
+            let shown = shown_by(&format!(
+                r"printf 'one\n{store}\033[?{mode}h\033[H\033[Jpainted\n\033[?{mode}l{restore}'
+                printf 'after\nlast\n'"
+            ));
+            println!("{mode}{store}, then lines: {}", shown.escape_debug());
+            for tmux in [false, true] {
+                let drawn = Drawn::on(tmux, &shown);
+                assert_eq!(drawn.lines(), lines, "{mode}, tmux: {tmux}");
+                assert_eq!((drawn.row, drawn.col), (7, 0), "{mode}, tmux: {tmux}");
+            }
+            // The control: the reset of every run erases them there, and only there.
+            let old = always_leaving(&shown);
+            assert_eq!(Drawn::new(&old).lines(), lines, "{mode}");
+            assert_eq!(Drawn::on(true, &old).lines(), before, "{mode}");
+        }
+    }
+    // The second screen can also be the one of a program that ran in this window before.
+    let shown = format!("\x1b[?1049h\x1b[?1049l{}", shown_by(r"printf 'one\n'"));
+    assert_eq!(Drawn::on(true, &shown).lines(), before);
+    let nothing: [&str; 0] = [];
+    assert_eq!(Drawn::on(true, &always_leaving(&shown)).lines(), nothing);
+}
+
+/// Where the filter cannot be sure that the terminal has left the second screen, the reset does it.
+#[test]
+fn the_reset_leaves_the_second_screen_whenever_it_may_be_shown() {
+    for (what, script, leaves) in [
+        ("no second screen", r"printf 'one\n'", false),
+        ("the second screen", r"printf '\033[?1049hon'", true),
+        // An `attach` can come so late that the switch on is not in the kept output any more. Its
+        // terminal has never left the first screen then.
+        ("only the switch off", r"printf '\033[?1049lafter\n'", false),
+        (
+            "only an old switch off",
+            r"printf '\033[?47lafter\n'",
+            false,
+        ),
+        // tmux clears the screen and stays there.
+        ("a whole reset", r"printf '\033[?1049hon\033c'", true),
+        // A terminal can pass over a long list or a sign that does not belong there.
+        (
+            "off in a list",
+            r"printf '\033[?1049hon\033[?25;1049l'",
+            true,
+        ),
+        (
+            "off with a sign",
+            r"printf '\033[?1049hon\033[?+1049l'",
+            true,
+        ),
+    ] {
+        let shown = shown_by(script);
+        let (_, reset) = shown.split_once('\x18').unwrap();
+        assert_eq!(reset.starts_with(LEAVE), leaves, "{what}: {shown:?}");
+        assert_eq!(reset.matches("1049").count(), usize::from(leaves), "{what}");
+        // Everything else is there for every run.
+        let rest = reset.strip_prefix(LEAVE).unwrap_or(reset);
+        assert!(
+            rest.starts_with("\x1b7\x1b[?6l\x1b[r\x1b8"),
+            "{what}: {shown:?}"
+        );
+        assert!(rest.ends_with(ERASE), "{what}: {shown:?}");
+    }
+}
+
+/// Both outputs are the same screen: one of them can leave what the other one has switched on, and
+/// two resets leave it once.
+#[test]
+fn two_outputs_of_one_window_leave_its_second_screen_once() {
+    let on = r"printf 'one\n100%%\r\033[?1049h\033[Hpainted' >&2";
+    for (what, script, own, leaves) in [
+        ("left by the reset", on.to_owned(), &["one", "100%"][..], 1),
+        (
+            "text on the other output",
+            format!("{on}; WAIT; echo more"),
+            &["one", "100%"],
+            1,
+        ),
+        (
+            "left by the other output",
+            format!(r"{on}; WAIT; printf '\033[?1049l\nafter\n'"),
+            &["one", "100%", "after"],
+            0,
+        ),
+    ] {
+        let shown = shown_by_outputs(0, &script, "painted");
+        println!("{what}: {}", shown.escape_debug());
+        assert_eq!(shown.matches('\x18').count(), 2, "{what}: {shown:?}");
+        let (_, resets) = shown.split_once('\x18').unwrap();
+        assert_eq!(resets.matches(LEAVE).count(), leaves, "{what}: {shown:?}");
+        for tmux in [false, true] {
+            let lines = [&BEFORE_LINES[..], own].concat();
+            assert_eq!(Drawn::on(tmux, &shown).lines(), lines, "{what}, {tmux}");
+        }
+    }
+}
+
+/// The signal handler leaves the second screen as well.
+#[test]
+fn a_signal_on_the_second_screen_brings_the_first_one_back() {
+    use std::os::unix::process::ExitStatusExt;
+    let lines = [&BEFORE_LINES[..], &["one", "100%"]].concat();
+    for mode in ["47", "1047", "1049"] {
+        let script = format!(r"printf 'one\n100%%\r\033[?{mode}h\033[Hpainted'; exec sleep 60");
+        let mut run = Run::start(&script);
+        let start = run.window.read_to("painted");
+        run.launcher.signal(libc::SIGTERM);
+        assert_eq!(run.launcher.end().signal(), Some(libc::SIGTERM));
+        while run.window.look(100) {}
+        let shown = format!("{BEFORE}{start}painted{}", run.window.shown());
+        assert_eq!(shown.matches(LEAVE).count(), 1, "{shown:?}");
+        for tmux in [false, true] {
+            assert_eq!(Drawn::on(tmux, &shown).lines(), lines, "{mode}, {tmux}");
+        }
+    }
+}
+
+#[test]
+fn the_old_switches_to_the_second_screen_come_out_as_the_new_one() {
+    for (input, expected) in [
+        ("\x1b[?47h", "\x1b[?1049h"),
+        ("\x1b[?1047h", "\x1b[?1049h"),
+        ("\u{9b}?47h", "\x1b[?1049h"),
+        ("\x1b[?25;47;7h", "\x1b[?25;1049;7h"),
+        ("\x1b[?47hx\x1b[?47l", "\x1b[?1049hx\x1b[?1049l"),
+        ("\x1b[?1047hx\x1b[?1047l", "\x1b[?1049hx\x1b[?1049l"),
+        ("\x1b[?1049hx\x1b[?47l", "\x1b[?1049hx\x1b[?1049l"),
+        // On the first screen, 1049 would move the cursor, and this does nothing.
+        ("\x1b[?47l\x1b[?1047l", "\x1b[?47l\x1b[?1047l"),
+        // On the second one, 1049 would empty it, and this does nothing.
+        ("\x1b[?47h\x1b[?47h", "\x1b[?1049h\x1b[?47h"),
+        // Each visit stores the cursor.
+        (
+            "\x1b[?47h\x1b[?47l\x1b[?47h",
+            "\x1b[?1049h\x1b[?1049l\x1b[?1049h",
+        ),
+        (
+            "\x1b[?1047h\x1b[?1047l\x1b[?47h",
+            "\x1b[?1049h\x1b[?1049l\x1b[?1049h",
+        ),
+        // One mode that is not on the list still takes the whole sequence with it.
+        ("\x1b[?47;1001h\x1b[?1001;1047h\x1b[47h\x1b[?47$p", ""),
+        ("\x1b[?47;1001h\x1b[?47l", "\x1b[?47l"),
+    ] {
+        check(&framed(input.as_bytes()), &framed(expected.as_bytes()));
+    }
 }

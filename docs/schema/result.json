@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sandyard result --json",
+  "description": "What the last run of a stopped yard has left. It is no review, and no text in `data` was chosen by the yard.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "data": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "yard",
+        "base_commit",
+        "head_commit",
+        "commits",
+        "files_changed",
+        "up_to_date",
+        "not_committed",
+        "run"
+      ],
+      "properties": {
+        "yard": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+        },
+        "base_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The commit of yours that the agent's work continues."
+        },
+        "head_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The last commit of the agent's work."
+        },
+        "commits": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The same number as commits_total of `sandyard diff --json`."
+        },
+        "files_changed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The same number as in `sandyard diff --json`."
+        },
+        "up_to_date": {
+          "type": "boolean",
+          "description": "false when your branch has a commit that the agent's work does not have yet. `diff` and `land` refuse it then."
+        },
+        "not_committed": {
+          "description": "What is in the agent's copy and in no commit, in the numbers of `sandyard diff --json`. null when nobody can tell, and `sandyard diff` says why.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "files",
+            "files_more",
+            "hidden",
+            "nested",
+            "unfinished",
+            "ignored"
+          ],
+          "properties": {
+            "files": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Changed and new files."
+            },
+            "files_more": {
+              "type": "boolean",
+              "description": "There are more than `files` says."
+            },
+            "hidden": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files whose changes Git was told not to show."
+            },
+            "nested": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Repositories inside a folder with committed files, where Git does not show them."
+            },
+            "unfinished": {
+              "type": "boolean",
+              "description": "The agent is in the middle of a merge, a rebase or the like."
+            },
+            "ignored": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files that Git ignores."
+            }
+          }
+        },
+        "run": {
+          "description": "The last run of the yard, or null when none is recorded or when nobody knows which one was the last.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "started_at",
+            "ended_at",
+            "end_reason",
+            "exit_code",
+            "blocked_connections",
+            "blocked_connections_more"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+            },
+            "started_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+              "description": "null when nobody knows it, also after a kill."
+            },
+            "end_reason": {
+              "enum": [
+                "command-exited",
+                "stopped-by-owner",
+                "time-limit-exceeded",
+                "memory-limit-exceeded",
+                "disk-reserve-low",
+                "disk-reserve-unknown",
+                "log-limit-exceeded",
+                "filter-died",
+                "wall-died",
+                "nono-died",
+                "terminal-closed",
+                "supervisor-error",
+                "command-not-started",
+                "nono-record-broken",
+                "start-refused",
+                null
+              ],
+              "description": "The kebab-case name of the end. The text of sandyard result and of sandyard log uses a sentence for a stop and for a memory limit. null when the log does not say it."
+            },
+            "memory_cause": {
+              "type": "string",
+              "enum": [
+                "for-other-yards",
+                "for-computer",
+                "before-memory-guard",
+                "own-limit",
+                "shared-limit",
+                "memory-guard",
+                "computer",
+                "unknown"
+              ],
+              "description": "Why memory ran out when end_reason is memory-limit-exceeded. Omitted for other reasons and when the log does not have it."
+            },
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "null when the command did not end by itself, or nobody knows it, as after a kill."
+            },
+            "blocked_connections": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Each blocked connection once. null when the log of this run is gone."
+            },
+            "blocked_connections_more": {
+              "type": "boolean",
+              "description": "The log is not complete, so blocked_connections is only a lower bound."
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::needs::{self, Need};
 use sandyard::filter::{FilterHandle, spawn_filter_program};
 use sandyard::types::{AllowedServer, ConnectionDecision, FilterSpec, LogEvent, RunId};
 
@@ -89,10 +90,13 @@ pub fn private_network(test: impl FnOnce(&Network)) {
     if std::env::var_os(INSIDE).is_some() {
         return test(&Network::new());
     }
+    if needs::skip(&[Need::PrivateNetwork]) {
+        return;
+    }
     let name = thread::current().name().expect("test name").to_owned();
     let mut command = if on_github() {
         let mut sudo = Command::new("sudo");
-        sudo.args(["-n", "--preserve-env", "unshare"]);
+        sudo.args(["-n", "unshare"]);
         sudo
     } else {
         let mut own = Command::new("unshare");
@@ -101,7 +105,21 @@ pub fn private_network(test: impl FnOnce(&Network)) {
     };
     command
         .args(["--net", "--mount", "--pid", "--fork", "--kill-child"])
-        .arg("--mount-proc")
+        .arg("--mount-proc");
+    // `sudo --preserve-env` without a list is ignored by some sudo programs, and the
+    // inner test would then start again without this mark. Put the environment on
+    // the command that `unshare` itself starts.
+    if on_github() {
+        command.arg("/usr/bin/env");
+        for (key, value) in std::env::vars_os() {
+            let mut pair = key;
+            pair.push("=");
+            pair.push(value);
+            command.arg(pair);
+        }
+        command.arg(format!("{INSIDE}=1"));
+    }
+    command
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--include-ignored", "--nocapture"])
         .env(INSIDE, "1");
@@ -110,10 +128,16 @@ pub fn private_network(test: impl FnOnce(&Network)) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+    // A skip in there would count as a pass, and nobody would see its line.
+    let skipped = text.contains("SKIPPED") || err.contains("SKIPPED");
     assert!(
-        out.status.success() && text.contains("1 passed"),
+        out.status.success() && text.contains("1 passed") && !skipped,
         "in the private network:\n{text}\n{err}"
     );
+    // Nobody sees the output of the inner test, so its mark is made again.
+    if text.contains(super::TEST_BUILD) {
+        super::test_build();
+    }
 }
 
 /// Frames on v0, the only way from this computer to the outside.
@@ -684,4 +708,53 @@ pub fn certificate(files: &std::path::Path, name: &str) -> (PathBuf, PathBuf) {
     let both = [fs::read(&key).unwrap(), fs::read(&ca).unwrap()].concat();
     fs::write(&server, both).unwrap();
     (ca, server)
+}
+
+/// Binds a free loopback port outside Linux's ephemeral port range (`ip_local_port_range`) so
+/// concurrent `bind(0)` or `connect()` calls in other processes cannot steal the port after the
+/// returned listener is dropped. Also checks `[::1]:port` when IPv6 loopback is available.
+pub fn bind_non_ephemeral_loopback_excluding(exclude: &[u16]) -> TcpListener {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::net::{Ipv6Addr, SocketAddrV6};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    let check_v6 = TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).is_ok();
+    let ephemeral_low = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let low: u16 = 10_000;
+    if ephemeral_low > low {
+        let span = usize::from(ephemeral_low - low);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_usize(STEP.fetch_add(1, Ordering::Relaxed));
+        let start = (h.finish() as usize) % span;
+        for offset in 0..span {
+            let port = low + ((start + offset) % span) as u16;
+            if exclude.contains(&port) {
+                continue;
+            }
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
+                && (!check_v6
+                    || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0))
+                        .is_ok())
+            {
+                return listener;
+            }
+        }
+    }
+    let mut held = Vec::new();
+    loop {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let v6_ok = !check_v6
+            || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)).is_ok();
+        if !exclude.contains(&port) && v6_ok {
+            return listener;
+        }
+        held.push(listener);
+    }
 }

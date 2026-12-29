@@ -1,5 +1,12 @@
 //! The pages in `docs/` must name what the program really has.
-use sandyard::{presets::get_preset, types::PresetKind};
+mod helpers;
+
+use sandyard::{
+    presets::{checked_version, get_preset},
+    rules::parse_rules_toml,
+    types::{PresetKind, Rules},
+    wall::protected_paths_for_run,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -13,6 +20,43 @@ fn root() -> PathBuf {
 
 fn page(name: &str) -> String {
     fs::read_to_string(root().join("docs").join(name)).unwrap()
+}
+
+/// `-dev` stands in the number until the release, and packaging/release.py says what the release changes.
+#[test]
+fn the_version_says_whether_it_is_released() {
+    let version = env!("CARGO_PKG_VERSION");
+    let read = |file: &str| fs::read_to_string(root().join(file)).unwrap();
+    let changes = read("CHANGELOG.md");
+    let top = changes.lines().find_map(|line| line.strip_prefix("## "));
+    let top = top.unwrap();
+    let wanted = match top.strip_suffix(" (unreleased)") {
+        Some(number) => format!("{number}-dev"),
+        None => top.to_owned(),
+    };
+    assert_eq!(
+        version, wanted,
+        "Cargo.toml and the top section of CHANGELOG.md, \"{top}\", do not fit together"
+    );
+    for (file, words) in [
+        ("README.md", &["**Version {}.**"][..]),
+        ("docs/design.md", &["Status: version {}, "]),
+        ("docs/threat-model.md", &["Status: version {}, "]),
+        (
+            "docs/index.html",
+            &["them. Version {}.", "agents. Version {}.", "Version {}</b>"],
+        ),
+        (
+            "docs/_layouts/default.html",
+            &["agents. Version {}.", "Sandyard / v{}<"],
+        ),
+    ] {
+        let text = read(file);
+        for words in words {
+            let words = words.replace("{}", version);
+            assert!(text.contains(&words), "{file} does not say \"{words}\"");
+        }
+    }
 }
 
 fn help(words: &[&str]) -> String {
@@ -67,6 +111,132 @@ fn the_page_of_commands_has_each_command_and_option() {
     }
 }
 
+fn first_commit(repo: &Path) {
+    let git = |args: &[&str]| {
+        let status = helpers::git::git_command(repo)
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-qm", "first"]);
+}
+
+#[test]
+fn the_first_previews_work_without_an_installed_agent_or_a_yard() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let repo = dir.path().join("project");
+    fs::create_dir(&repo).unwrap();
+    first_commit(&repo);
+    let folders = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ]
+    .map(|name| {
+        let folder = dir.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        (name, folder)
+    });
+    let run = |words: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(folders.clone())
+            .current_dir(&repo)
+            .args(words.split_whitespace().skip(1))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run("sandyard --help").contains("check"));
+    for (file, words, agent) in [
+        ("README.md", "sandyard run --dry-run claude", "claude"),
+        (
+            "docs/install.md",
+            "sandyard run --dry-run -- /usr/bin/true",
+            "raw command",
+        ),
+    ] {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        assert!(
+            text.lines().any(|line| line == words),
+            "{file} lacks {words}"
+        );
+        let out = run(words);
+        assert!(
+            out.starts_with("Preview of new yard ") && out.contains(&format!("Agent: {agent}\n")),
+            "{out}"
+        );
+        assert!(!dir.path().join("XDG_DATA_HOME/sandyard/yards").exists());
+    }
+}
+
+#[test]
+fn the_preview_has_help_and_explains_its_shorter_refusals() {
+    assert!(options(&help(&["run", "--help"])).contains("--dry-run"));
+    for name in ["commands.md", "refusals.md"] {
+        assert!(page(name).contains("sandyard run --dry-run"), "{name}");
+    }
+    let page = page("commands.md");
+    assert!(page.contains("the disk reserve"), "{page}");
+    assert!(
+        page.contains("not on a branch") && page.contains("has no commit"),
+        "{page}"
+    );
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&home).unwrap();
+    // `CARGO_TARGET_TMPDIR` sits inside this Git worktree, so a refusal folder under it would
+    // still be a Git project. The system temporary folder is not.
+    let outside = tempfile::tempdir().unwrap();
+    first_commit(&repo);
+    let preview = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&repo)
+        .args(["run", "--dry-run", "--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(preview.stdout).unwrap();
+    let err = String::from_utf8(preview.stderr).unwrap();
+    assert_eq!(preview.status.code(), Some(0), "{err}{out}");
+    assert!(out.starts_with("Preview of "), "{out}");
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(outside.path())
+        .args(["run", "--dry-run", "--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with("sandyard: refused: not-a-git-repository\n"),
+        "{err}"
+    );
+    assert!(
+        err.contains("Choose a Git worktree with `--project`."),
+        "{err}"
+    );
+}
+
 #[test]
 fn the_page_of_commands_names_every_agent_that_run_takes() {
     let help_text = help(&["run", "--help"]);
@@ -107,14 +277,28 @@ fn the_page_of_refusals_has_each_code_once() {
         .lines()
         .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
         .collect();
+    // `errno-NUMBER` stands for the codes that a failed start makes from a system error.
+    // They are made in the terminal and the supervisor, and not in the list of the kinds.
+    let (errno_rows, rows): (Vec<&str>, Vec<&str>) =
+        rows.into_iter().partition(|row| row.starts_with("errno-"));
+    assert_eq!(errno_rows, ["errno-NUMBER"]);
+    assert!(include_str!("../src/terminal.rs").contains("\"errno-{errno}\""));
+    assert!(include_str!("../src/supervisor.rs").contains("\"errno-{errno}\""));
     // These are written where the refusal is made, and not in the list of the kinds.
     let others = [
+        ("failed-check", include_str!("../src/json/commands.rs")),
+        ("failed-proof", include_str!("../src/json/commands.rs")),
         ("not-running", include_str!("../src/supervisor.rs")),
         ("no-log", include_str!("../src/log.rs")),
         ("interrupted-landing", include_str!("../src/land.rs")),
         ("work-unknown", include_str!("../src/delete.rs")),
+        ("newer-version-needed", include_str!("../src/yards.rs")),
         ("not-all-deleted", include_str!("../src/delete.rs")),
         ("disk-reserve-unknown", include_str!("../src/supervisor.rs")),
+        (
+            "memory-limit-exceeded",
+            include_str!("../src/supervisor.rs"),
+        ),
         ("stopped", include_str!("../src/supervisor.rs")),
         ("terminal-closed", include_str!("../src/supervisor.rs")),
         ("time-limit", include_str!("../src/supervisor.rs")),
@@ -387,6 +571,30 @@ fn every_relative_link_and_anchor_leads_to_something() {
     assert!(count >= 20, "only checked {count} links");
 }
 
+/// An empty line ends a table, and the rows after it then show as plain text.
+#[test]
+fn every_row_of_a_table_belongs_to_one_with_a_head() {
+    let mut tables = 0;
+    for entry in fs::read_dir(root().join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|end| end != "md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let is_first = at == 0 || !lines[at - 1].starts_with('|');
+            if line.starts_with('|') && is_first {
+                let next = lines.get(at + 1).copied().unwrap_or_default();
+                let is_head = next.starts_with('|') && next.chars().all(|c| "|-: ".contains(c));
+                assert!(is_head, "{}:{}: {line}", path.display(), at + 1);
+                tables += 1;
+            }
+        }
+    }
+    assert!(tables > 10, "{tables}");
+}
+
 #[test]
 fn index_html_loads_nothing_from_outside() {
     let html = page("index.html").to_ascii_lowercase();
@@ -409,6 +617,24 @@ fn index_html_loads_nothing_from_outside() {
             "URL in <script>"
         );
     }
+}
+
+/// The top of `src/reserve.rs` names two things that get past the watch over the disk. The owner
+/// reads only this page.
+#[test]
+fn the_page_of_limits_names_both_gaps_of_the_watch_over_the_disk() {
+    let text = page("limits.md");
+    let about = "- **Disk space reserve is an early stop, not a hard quota.**";
+    let line = text.lines().find(|line| line.starts_with(about)).unwrap();
+    for gap in ["between two checks", "the disk itself hangs"] {
+        assert!(line.contains(gap), "{gap}");
+    }
+    assert!(line.contains("the end of the run waits"));
+    assert!(
+        line.contains("only where the file system has a fixed number of them"),
+        "{line}"
+    );
+    assert!(line.contains("A quota of the disk is not seen"), "{line}");
 }
 
 #[test]
@@ -438,4 +664,176 @@ fn the_page_of_limits_names_what_pixi_does_not_solve() {
             && joined.contains("does not have"),
         "must name packages that conda-forge does not have"
     );
+}
+
+/// The report finds an admitted file under another name by the bytes that Git stored. The guide and
+/// the page of commands say what that does not find.
+#[test]
+fn the_pages_say_what_the_search_for_an_admitted_file_does_not_find() {
+    for name in ["guide.md", "commands.md"] {
+        let text = page(name);
+        let said = text
+            .lines()
+            .find(|line| line.contains("exactly the bytes that you admitted"))
+            .unwrap_or_else(|| panic!("{name} does not say it"));
+        assert!(
+            said.contains("Under another name")
+                && said.contains("line endings")
+                && said.contains("Git LFS"),
+            "{name}: {said}"
+        );
+    }
+}
+
+/// `push on` stores the key of the App before it writes its record and the settings. The page
+/// does not promise that a refusal leaves nothing stored.
+#[test]
+fn the_page_of_pushing_does_not_promise_that_a_refusal_stores_nothing() {
+    let text = page("pushing.md");
+    assert!(!text.contains("nothing was stored yet"));
+    let said = text
+        .lines()
+        .find(|line| line.contains("If `sandyard push on` refuses"))
+        .expect("what a refusal of `push on` leaves");
+    assert!(
+        said.contains("can leave the key in the secret store already")
+            && said.contains("keep the `.pem` file until `sandyard push on` succeeds"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_rules_file_on_the_page_of_settings_is_one_that_sandyard_reads() {
+    let page = page("settings.md");
+    let (_, section) = page.split_once("\n## Your rules\n").unwrap();
+    let (_, rest) = section.split_once("\n```toml\n").unwrap();
+    let example = rest.split_once("\n```\n").unwrap().0;
+    let rules = parse_rules_toml(example).unwrap();
+    let defaults = Rules::default();
+    // The example fixes the limit for a 16 GB computer, including on smaller test machines.
+    let mut expected = defaults.limits;
+    expected.memory_bytes = 6 << 30;
+    assert_eq!(rules.limits, expected);
+    assert_eq!(rules.disk_reserve_bytes, defaults.disk_reserve_bytes);
+    // And it shows every other key.
+    assert!(!rules.allowed_servers.is_empty());
+    assert!(!rules.own_addresses.is_empty());
+    assert!(!rules.tool_dirs.is_empty());
+    assert!(rules.shared_memory_limit_bytes.is_some());
+    assert!(rules.shared_cpu_quota_percent.is_some());
+}
+
+/// The row of `allow --until-stop` does not start with a code, so the test of the codes above does
+/// not count it. Its codes are the constants of the supervisor from `NOT_LIVE` on, and those with
+/// which the filter keeps a server closed.
+#[test]
+fn the_page_of_refusals_has_each_code_of_temporary_access() {
+    let supervisor = include_str!("../src/supervisor.rs");
+    let filter = include_str!("../src/filter.rs");
+    // The value of each constant whose definition starts like this.
+    let values = |source: &'static str| -> Vec<&'static str> {
+        let lines = source.lines().filter(|line| line.contains(": &str = "));
+        lines.filter_map(|line| line.split('"').nth(1)).collect()
+    };
+    let (_, block) = supervisor.split_once("\npub const NOT_LIVE").unwrap();
+    let block = block.split_once("\nconst FILTER_NOT_ON_LIST").unwrap().0;
+    let mut codes = values(block);
+    // Only an `allow` without `--until-stop` answers this.
+    codes.retain(|code| *code != "not-on-this-list");
+    for (source, name) in [
+        (supervisor, "const ALLOW_FAILED"),
+        (filter, "const DENIED"),
+        (filter, "const RULES_NOT_WATCHED"),
+        (filter, "const KEY_ROUTE_ONLY"),
+    ] {
+        let (_, rest) = source.split_once(&format!("{name}: ")).unwrap();
+        codes.push(rest.split('"').nth(1).unwrap());
+    }
+    codes.sort_unstable();
+
+    let page = page("refusals.md");
+    let start = "| For `sandyard allow --until-stop`:";
+    let row = page.lines().find_map(|line| line.strip_prefix(start));
+    let cell = row.unwrap().split('|').next().unwrap();
+    let mut listed: Vec<&str> = cell.split('`').skip(1).step_by(2).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, codes);
+}
+
+#[test]
+fn the_page_of_agents_has_each_place_that_every_yard_locks() {
+    let page = page("agents.md");
+    let (_, section) = page.split_once("\n## What every yard locks\n").unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let mut listed = Vec::new();
+    for line in section.lines().filter(|line| line.starts_with("- ")) {
+        let root = match line.split_once(", the files ").unwrap().0 {
+            "- In the copy of your project" => "Copy",
+            "- In the home of the yard" => "YardHome",
+            other => panic!("unknown place: {other}"),
+        };
+        let (files, folders) = line.split_once("and the folders ").unwrap();
+        for (kind, names) in [("File", files), ("Directory", folders)] {
+            for path in names.split('`').skip(1).step_by(2) {
+                listed.push(format!("{root} {kind} {path}"));
+            }
+        }
+    }
+    let mut locked: Vec<String> = protected_paths_for_run(None)
+        .unwrap()
+        .iter()
+        .map(|p| format!("{:?} {:?} {}", p.root, p.kind, p.relative_path.display()))
+        .collect();
+    listed.sort();
+    locked.sort();
+    assert_eq!(listed, locked);
+}
+
+/// Another version of an agent can have other settings, so the page says which one was checked.
+#[test]
+fn the_page_of_agents_names_the_version_of_each_agent_that_was_checked() {
+    let page = page("agents.md");
+    let workflow = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
+    for (kind, heading, said, download) in [
+        (
+            PresetKind::Claude,
+            "Claude Code",
+            "The preset was checked with Claude Code",
+            "Claude Code",
+        ),
+        (
+            PresetKind::Codex,
+            "Codex",
+            "The preset was checked with Codex",
+            "Codex",
+        ),
+        (
+            PresetKind::Grok,
+            "Grok Build",
+            "The preset was checked with Grok Build",
+            "Grok Build",
+        ),
+        (PresetKind::Omp, "OMP", "The preset targets Oh My Pi", "OMP"),
+    ] {
+        let version = checked_version(kind);
+        let (_, section) = page.split_once(&format!("\n## {heading}\n")).unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let sentence = format!("{said} {version}.");
+        assert!(section.contains(&sentence), "docs/agents.md: {sentence}");
+        for other in section.split(&format!("{heading} ")).skip(1) {
+            let is_version = other.starts_with(|c: char| c.is_ascii_digit());
+            assert!(
+                !is_version || other.starts_with(version),
+                "docs/agents.md: {heading} {other:.20}"
+            );
+        }
+        let step = format!("Download and check {download} {version}\n");
+        let (_, step) = workflow.split_once(&step).expect(&step);
+        let step = step.split("- name:").next().unwrap();
+        let address = step
+            .split_whitespace()
+            .find(|word| word.contains("https://"));
+        let address = address.expect("the step has an address");
+        assert!(address.contains(version), "ci.yml: {address}");
+    }
 }

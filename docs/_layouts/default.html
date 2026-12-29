@@ -1,10 +1,10 @@
-<!doctype html>
+{% capture top %}<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page.title | escape }} · Sandyard</title>
-  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.2 is unreleased.">
+  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.5.0.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <link rel="icon" href="assets/fence.svg">
   <link rel="stylesheet" href="assets/site.css">
@@ -17,7 +17,9 @@
   <a class="brand" href="index.html"><img src="assets/fence.svg" width="36" height="36" alt="">Sandyard</a>
   <nav aria-label="Main">
     <a class="wide" href="index.html#work">How it works</a>
-    <a href="limits.html">Limits</a>
+    <a class="wide" href="index.html#try">Try it</a>
+    <a href="install.html">Install</a>
+    <a class="narrow" href="limits.html">Limits</a>
     <a href="guide.html">Docs</a>
     <a class="wide" href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
     <button hidden id="theme" aria-label="Dark mode" aria-pressed="false">
@@ -36,8 +38,10 @@
         <a href="install.html">Installation</a>
         <a href="commands.html">Commands</a>
         <a href="agents.html">Agent presets</a>
+        <a href="settings.html">Project settings</a>
         <a href="keys.html">API keys</a>
         <a href="pushing.html">Pushing to GitHub</a>
+        <a href="prove.html">Prove</a>
         <a href="looking-in.html">Looking in</a>
         <a href="going-back.html">Going back</a>
         <a href="tools.html">Tools with pixi</a>
@@ -50,6 +54,35 @@
       </nav>
     </details>
   </aside>
+{% endcapture -%}
+{% capture bottom %}<div class="foot">
+  <div class="hills" aria-hidden="true"><div></div></div>
+  <footer>
+    <div class="wrap">
+      <strong>Sandyard · Apache-2.0</strong>
+      <a href="install.html">Install</a><a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
+      <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
+      <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
+    </div>
+  </footer>
+</div>
+</body>
+</html>
+{% endcapture -%}
+{%- comment %} The page in the folder schema needs one step up in the links of this frame. {% endcomment -%}
+{%- if page.url contains '/schema/' -%}
+  {%- assign href = 'href=' | append: '"' -%}
+  {%- assign src = 'src=' | append: '"' -%}
+  {%- assign up_href = href | append: '../' -%}
+  {%- assign up_src = src | append: '../' -%}
+  {%- assign far = up_href | append: 'https:' -%}
+  {%- assign near = href | append: 'https:' -%}
+  {%- assign jump = up_href | append: '#' -%}
+  {%- assign here = href | append: '#' -%}
+  {%- assign top = top | replace: href, up_href | replace: src, up_src | replace: far, near | replace: jump, here -%}
+  {%- assign bottom = bottom | replace: href, up_href | replace: far, near -%}
+{%- endif -%}
+{{ top }}
   {% if sections.size > 1 %}
   <details open class="contents">
     <summary class="label">On this page</summary>
@@ -63,7 +96,7 @@
   </details>
   {% endif %}
   <main id="main">
-    <div class="label">Sandyard / v0.2 · Unreleased</div>
+    <div class="label">Sandyard / v0.5.0</div>
     {{ content
       | replace: '"../SECURITY.md"', '"https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md"'
       | replace: '<table>', '<div class="table" tabindex="0" role="group" aria-label="Scrollable table"><table>'
@@ -72,11 +105,4 @@
     <a href="#main">Back to top ↑</a>
   </main>
 </div>
-<footer class="wrap">
-  <strong>Sandyard · Apache-2.0</strong>
-  <a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
-  <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
-  <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
-</footer>
-</body>
-</html>
+{{ bottom }}

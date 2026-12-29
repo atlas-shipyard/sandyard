@@ -21,13 +21,15 @@ pub const REFUSAL_EXIT_CODE: i32 = 1;
 /// nobody can take "not built yet" for a protection that said no.
 pub const NOT_BUILT_EXIT_CODE: i32 = 69;
 
-pub const DEFAULT_MEMORY_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_PROCESSES: u32 = 256;
 pub const DEFAULT_CPU_QUOTA_PERCENT: u32 = 150;
 pub const DEFAULT_RUNTIME_LIMIT_SECS: u64 = 12 * 60 * 60;
 pub const DEFAULT_TMPFS_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_DISK_RESERVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_SHARED_MEMORY_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+/// A yard is guaranteed one part of the shared limit, and never more than this.
+pub const GUARANTEED_PARTS: u64 = 10;
+pub const MAX_GUARANTEED_MEMORY_BYTES: u64 = 768 * 1024 * 1024;
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_LOG_NAME_MAX_CHARS: usize = 100;
 
@@ -36,6 +38,55 @@ pub const INSIDE_COPY_DIR: &str = "/work/shop";
 pub const INSIDE_BLOCKED_HINT_FILE: &str = "/run/sandyard/blocked";
 
 pub type SandyardResult<T> = Result<T, Refusal>;
+
+/// `1 file` at one, and the plural otherwise.
+pub fn count(n: u64, one: &str, more: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { more })
+}
+
+/// A runtime as the start already prints it: `1 s`, `2 s`, `1 min`, `1 h`.
+pub fn duration(secs: u64) -> String {
+    match secs {
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
+}
+
+/// A size as the owner set it: whole GiB or MiB stay short, and nothing is rounded down.
+pub fn shown_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// A path as a person types it. It is shown without quotes only when it starts with `/`, every
+/// character is an ASCII letter, a digit, or one of `/._-+@%,:=`, and no part of the path begins
+/// with `-`. Every other path stays in the Debug form, as before.
+pub fn shown_path(path: &std::path::Path) -> String {
+    match path.to_str() {
+        Some(text) if shown_plain(text) => text.to_owned(),
+        _ => format!("{path:?}"),
+    }
+}
+
+fn shown_plain(text: &str) -> bool {
+    text.starts_with('/')
+        && text.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | '%' | ',' | ':' | '=')
+        })
+        && text.split('/').all(|part| !part.starts_with('-'))
+}
 
 /// Escapes control characters and characters that nobody sees or that move other text.
 pub fn escape_control_chars(input: &str, preserve_newlines: bool) -> String {
@@ -108,6 +159,13 @@ pub enum RefusalKind {
     OutputFailed,
     SetupFailed,
     LogLimitExceeded,
+    UpgradeBlocked,
+    KeyUnassigned,
+    GrantRequired,
+    ApprovalRequired,
+    SyncFailed,
+    SyncBusy,
+    GuidanceFailed,
     /// The command or option exists, but its code is not there yet. Nothing was done.
     NotBuilt,
     /// `exec`, `shell`, `attach`, `publish` or `unpublish` found no running yard.
@@ -151,6 +209,13 @@ impl RefusalKind {
             Self::OutputFailed => "output-failed",
             Self::SetupFailed => "setup-failed",
             Self::LogLimitExceeded => "log-limit-exceeded",
+            Self::UpgradeBlocked => "upgrade-blocked",
+            Self::KeyUnassigned => "key-unassigned",
+            Self::GrantRequired => "grant-required",
+            Self::ApprovalRequired => "approval-required",
+            Self::SyncFailed => "sync-failed",
+            Self::SyncBusy => "sync-busy",
+            Self::GuidanceFailed => "guidance-failed",
             Self::NotBuilt => "not-built",
             Self::YardStopped => "yard-stopped",
             Self::RouteUnknown => "route-unknown",
@@ -491,20 +556,27 @@ pub struct SandyardPaths {
 
 impl SandyardPaths {
     pub fn from_env() -> SandyardResult<Self> {
+        // The way to the owner's folder may lead over a link; below it Sandyard follows none.
+        // Where the way cannot be trusted, the name stays, and its first use refuses. The data
+        // and the settings are resolved where they are opened.
+        Self::of_env(|dir| crate::folders::real_place(&dir).unwrap_or(dir))
+    }
+
+    /// The same folders by the names that the owner gave them, with every link still in them.
+    pub(crate) fn as_written() -> SandyardResult<Self> {
+        Self::of_env(|dir| dir)
+    }
+
+    fn of_env(real: impl Fn(PathBuf) -> PathBuf) -> SandyardResult<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
             Refusal::new(
                 RefusalKind::InternalError,
-                "HOME environment variable is not set.",
+                "HOME is not set. Log in as your own user in a normal session, so that HOME is your home folder, then run the command again.",
             )
         })?;
-        let env_or = |var: &str, fallback: PathBuf| {
-            // A relative path would name another folder in each project. The XDG rules ignore it.
-            std::env::var_os(var)
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute())
-                .unwrap_or(fallback)
-        };
-        let state_base = env_or("XDG_STATE_HOME", home.join(".local/state"));
+        let set = Self::set_by_owner;
+        let env_or = |var: &str, fallback: PathBuf| set(var).unwrap_or(fallback);
+        let state_base = real(env_or("XDG_STATE_HOME", home.join(".local/state")));
         Ok(Self {
             config_file: env_or("XDG_CONFIG_HOME", home.join(".config"))
                 .join("sandyard/config.toml"),
@@ -512,8 +584,18 @@ impl SandyardPaths {
             reviews_dir: env_or("XDG_DATA_HOME", home.join(".local/share"))
                 .join("sandyard/reviews"),
             logs_dir: state_base.join("sandyard/logs"),
-            runtime_dir: env_or("XDG_RUNTIME_DIR", state_base.join("run")).join("sandyard"),
+            runtime_dir: set("XDG_RUNTIME_DIR")
+                .map_or_else(|| state_base.join("run"), &real)
+                .join("sandyard"),
         })
+    }
+
+    /// The folder that this variable names, if it counts.
+    pub(crate) fn set_by_owner(var: &str) -> Option<PathBuf> {
+        // A relative path would name another folder in each project. The XDG rules ignore it.
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
     }
 
     pub fn with_base(base: &Path) -> Self {
@@ -547,6 +629,11 @@ impl SandyardPaths {
         self.runtime_dir
             .join(format!("{}.spec.json", run_id.as_str()))
     }
+
+    /// Small runtime file holding the slice and yard `oom` counters seen during this run.
+    pub fn run_look_path(&self, run_id: &RunId) -> PathBuf {
+        self.runtime_dir.join(format!("{}.look", run_id.as_str()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -568,16 +655,33 @@ impl fmt::Display for AllowedServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YardLimits {
     pub memory_bytes: u64,
+    /// What this yard gets whatever the others use, see [`Self::guaranteed`]. A start sets it.
+    /// Nothing here, as in every log before 0.5, means all of `memory_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guaranteed_memory_bytes: Option<u64>,
     pub max_processes: u32,
     pub cpu_quota_percent: u32,
     pub runtime_limit_secs: u64,
     pub tmpfs_size_bytes: u64,
 }
 
+pub(crate) fn shared_memory(host: u64) -> u64 {
+    (host / 2).min(DEFAULT_SHARED_MEMORY_CAP_BYTES)
+}
+
+/// Linux often reports only 15 to 15.6 GiB on a computer sold with 16 GB.
+pub(crate) fn usual_memory_bytes(host: u64, shared: Option<u64>) -> u64 {
+    let yard = if host >= 15 << 30 { 6 << 30 } else { 3 << 30 };
+    yard.min(shared.unwrap_or_else(|| shared_memory(host)))
+}
+
 impl Default for YardLimits {
     fn default() -> Self {
         Self {
-            memory_bytes: DEFAULT_MEMORY_BYTES,
+            // A start also reads the shared limits and refuses if it cannot read MemTotal.
+            memory_bytes: crate::budget::host_memory()
+                .map_or(3 << 30, |host| usual_memory_bytes(host, None)),
+            guaranteed_memory_bytes: None,
             max_processes: DEFAULT_MAX_PROCESSES,
             cpu_quota_percent: DEFAULT_CPU_QUOTA_PERCENT,
             runtime_limit_secs: DEFAULT_RUNTIME_LIMIT_SECS,
@@ -591,10 +695,40 @@ impl Default for YardLimits {
 pub struct SharedLimits {
     pub slice_name: String,
     pub max_memory_bytes: u64,
-    pub cpu_quota_percent: u32,
+    /// `None` when the yards together get no limit, because this Linux could stand still with one.
+    pub cpu_quota_percent: Option<u32>,
+}
+
+impl YardLimits {
+    /// The memory that this yard takes of the shared limit when it starts.
+    pub fn guaranteed(&self) -> u64 {
+        self.guaranteed_memory_bytes
+            .unwrap_or(self.memory_bytes)
+            .min(self.memory_bytes)
+    }
+
+    /// The guaranteed part in MiB, when it is not all of the memory. The part of an uneven shared
+    /// limit has bytes that say nothing to anybody.
+    pub fn guaranteed_part_mib(&self) -> Option<u64> {
+        let part = self.guaranteed();
+        (part < self.memory_bytes).then_some(part >> 20)
+    }
 }
 
 impl SharedLimits {
+    /// A yard cannot use more of the processors than all yards together.
+    pub fn cpu_for(&self, yard_percent: u32) -> u32 {
+        self.cpu_quota_percent
+            .map_or(yard_percent, |shared| shared.min(yard_percent))
+    }
+
+    /// What a yard with this memory limit is guaranteed. All parts together fit into the limit.
+    pub fn part_of(&self, memory_bytes: u64) -> u64 {
+        (self.max_memory_bytes / GUARANTEED_PARTS)
+            .min(MAX_GUARANTEED_MEMORY_BYTES)
+            .min(memory_bytes)
+    }
+
     pub fn from_host_capacity(
         host_memory_bytes: u64,
         host_cpus: u32,
@@ -615,7 +749,7 @@ impl SharedLimits {
                 ));
             }
             Some(v) => v,
-            None => (host_memory_bytes / 2).min(DEFAULT_SHARED_MEMORY_CAP_BYTES),
+            None => shared_memory(host_memory_bytes),
         };
         let cpu_quota_percent = match cpu_quota_override {
             Some(0) => {
@@ -630,7 +764,7 @@ impl SharedLimits {
         Ok(Self {
             slice_name: "sandyard.slice".to_owned(),
             max_memory_bytes,
-            cpu_quota_percent,
+            cpu_quota_percent: Some(cpu_quota_percent),
         })
     }
 }
@@ -682,8 +816,131 @@ pub enum RunMode {
     Unattended,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
+#[serde(default)]
+pub struct RunOptions {
+    /// Start this one run without the key NAME, as if it were not stored. Can be given again.
+    #[arg(long, value_name = "NAME")]
+    pub skip_key: Vec<String>,
+    /// Keep nono's own check of every name, also when the project's settings ask for live.
+    #[arg(long, conflicts_with = "live")]
+    pub no_live: bool,
+    /// Open a port of the yard on this computer's loopback address at the start. Can be given again.
+    #[arg(short = 'p', long, value_name = "[HOST_PORT:]PORT")]
+    pub publish: Vec<PublishSpec>,
+    /// Open no ports at the start, also none that the project's settings ask for.
+    #[arg(long, conflicts_with = "publish")]
+    pub no_publish: bool,
+    /// Take a new yard, and delete it when the command ends by itself and leaves no work. Not with `--yard` or `--resolve`. Detaching keeps the yard.
+    #[arg(long, conflicts_with_all = ["yard", "resolve"])]
+    pub rm: bool,
+    /// Guarantee this yard all the memory that it may use. Fewer yards fit beside it.
+    #[arg(long)]
+    pub guarantee_memory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantChange {
+    Grant,
+    Revoke,
+}
+
+/// Only the legacy reader may accept a missing scope. An empty list means all grants were revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredKey {
+    #[serde(flatten)]
+    pub binding: KeyBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<GrantedProject>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub preset: Option<PresetKind>,
+    pub allowed_servers: Vec<AllowedServer>,
+    pub env: Vec<(String, String)>,
+    pub limits: RunOverrides,
+    pub tmpfs_size_bytes: Option<u64>,
+    pub live: Option<bool>,
+    pub publish: Vec<PublishSpec>,
+}
+
+/// What the approved settings of a project add to the rules of one start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRules {
+    /// They join the list of the global rules or of the yard.
+    pub servers: Vec<AllowedServer>,
+    /// Over the global rules, and below the rules of the yard and the options of the start.
+    pub limits: RunOverrides,
+    pub tmpfs_size_bytes: Option<u64>,
+}
+
+/// What the launcher has planned for the routes of a run: its start message, the command line of a
+/// preset and the list of variables come from this. The supervisor plans once more and refuses a
+/// start whose own plan differs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldRoutes {
+    pub keys: Vec<ToldKey>,
+    /// The names of all variables of the routes, in their order.
+    pub variables: Vec<String>,
+    pub push: Option<ToldPush>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldKey {
+    pub key: String,
+    pub host: String,
+    pub port: u16,
+    /// The command line of a preset can depend on it.
+    pub header: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldPush {
+    pub repository: String,
+    pub app_id: u64,
+    pub generation: Option<u64>,
+}
+
+/// Captured inputs for recalculating access without reopening the worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartAccess {
+    pub settings_digest: Option<String>,
+    pub project_servers: Vec<AllowedServer>,
+    pub skip_keys: Vec<String>,
+    /// Empty when nobody has said anything, and then a run with a route does not start.
+    pub routes: ToldRoutes,
+    pub publish: Vec<PublishSpec>,
+    pub rm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub copy: YardId,
+    pub base: String,
+    pub tip: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Failed,
+    Unknown,
+    Reported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Exited(i32),
+    Signaled(i32),
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRequest {
+    #[serde(default)]
+    pub options: RunOptions,
     pub project_dir: PathBuf,
     pub preset: Option<PresetKind>,
     pub command: Vec<String>,
@@ -1042,9 +1299,41 @@ pub struct ProtectedPath {
 // Project, Yard, Copy, and Supervisor Protocol Types
 // ---------------------------------------------------------------------------
 
+/// Current filesystem state of a [`GrantedProject`]'s recorded folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantedProjectStatus {
+    /// The recorded folder still holds the same repository (`grant_id` matches).
+    Present,
+    /// The recorded folder (or its `.git` entry) is no longer present.
+    Gone,
+    /// Another repository or non-matching entry now occupies the recorded folder.
+    AnotherProject,
+}
+
+/// A project recorded in a host grant (for example an API key, GitHub App, or project approval).
+/// `id` stores [`ProjectIdentity::grant_id`]; `folder` stores the project path as the owner writes
+/// it, used only for display and for revoking by path when the project is gone or moved.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantedProject {
+    pub id: String,
+    pub folder: PathBuf,
+    /// The linked worktrees from which the owner granted, each once and at most
+    /// `yards::MAX_GRANT_WORKTREES`. Like `folder`, they only find the grant when it is taken back
+    /// or listed, also when a worktree is gone; whether a project may use it says `id` alone.
+    /// Not written when empty, so a grant without one has the form of Sandyard 0.4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectIdentity {
     pub project_id: String,
+    /// Grant identifier incorporating `.git` creation time (`STATX_BTIME`) when the filesystem
+    /// provides one. Empty in legacy serialized start records; an empty value never matches any
+    /// grant.
+    #[serde(default)]
+    pub grant_id: String,
     pub project_name: String,
     pub git_common_dir: PathBuf,
     pub worktree_root: PathBuf,
@@ -1078,6 +1367,11 @@ pub struct RecordedPlace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyMetadata {
+    /// Oldest first. An offer carries no proof of integration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
     pub branch: String,
     pub base_commit: String,
     pub place: RecordedPlace,
@@ -1092,6 +1386,13 @@ pub struct CopyMetadata {
     /// that nothing was written, also across a new review.
     #[serde(default)]
     pub landing_started: Option<String>,
+    /// Nobody knows whether the disk of the project has this commit, which was landing or has landed. It is
+    /// written before `land` waits for that disk, and goes only together with the note of the landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_unsure: Option<String>,
+    /// Without it, nothing has landed from this copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<Landed>,
     /// Where the owner's branch was at earlier starts, as far as the base does not have it: earlier
     /// bases, and what the copy has got as a branch `yours/BRANCH`. That is no work of the agent.
     /// When the owner has taken such commits back, a landing of the agent's work can bring them back.
@@ -1109,14 +1410,82 @@ pub struct CopyMetadata {
     pub uncommitted_excluded: Vec<String>,
     /// The same for committed files with the typical name of a secret.
     pub secret_warnings: Vec<String>,
+    /// In the file, an older Sandyard finds a sentence here, see [`USED_BY_NEWER`].
+    #[serde(flatten, with = "submodules")]
     pub has_submodules: bool,
     pub has_git_lfs: bool,
     /// The owner's settings have no name or no address for commits.
     pub neutral_author: bool,
 }
 
+/// 0.4 does not know what 0.5 keeps in a yard, and could delete work there. It expects yes or no in the
+/// field `has_submodules` of the note of a copy, and it reads this note before it works with the copy. So
+/// 0.5 writes this sentence there, and 0.4 refuses and shows it. The real value is in `submodules`.
+pub(crate) const USED_BY_NEWER: &str = "This yard was used by Sandyard 0.5 or newer, and an older \
+    version could lose work in it. Go on with that version, or take a new yard with `sandyard run \
+    --yard NAME`.";
+
+/// Reads both forms, because a note of 0.4 has the value itself.
+mod submodules {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Known {
+        Value(bool),
+        Sentence(String),
+    }
+
+    #[derive(Deserialize)]
+    struct Read {
+        has_submodules: Known,
+        submodules: Option<bool>,
+    }
+
+    #[derive(Serialize)]
+    struct Written {
+        has_submodules: &'static str,
+        submodules: bool,
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
+        let read = Read::deserialize(from)?;
+        match read.has_submodules {
+            Known::Value(value) => Ok(value),
+            Known::Sentence(text) => read.submodules.ok_or_else(|| {
+                D::Error::custom(format!("missing field `submodules` beside {text:?}"))
+            }),
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(value: &bool, to: S) -> Result<S::Ok, S::Error> {
+        let written = Written {
+            has_submodules: super::USED_BY_NEWER,
+            submodules: *value,
+        };
+        written.serialize(to)
+    }
+}
+
+/// The last landing from a copy. Everything between the two commits has landed from it, and nothing
+/// before the first one: a landing that follows directly on another one goes on with its beginning. The
+/// two are the same after the owner has taken the landing away and the agent has its commits again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landed {
+    pub from: String,
+    pub to: String,
+    /// Every commit of the agent that has landed from this copy is between the two, as far as its note
+    /// knows. So any other one is the owner's. An older note does not say.
+    #[serde(default)]
+    pub first: bool,
+    /// Sandyard has waited until the disk of the project had it. Before 0.5 nobody has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_disk: bool,
+}
+
 impl CopyMetadata {
     pub fn invalidate_review(&mut self) {
+        self.review = None;
         self.reviewed_commit = None;
         self.reviewed_base = None;
         self.reviewed_branch = None;
@@ -1144,6 +1513,8 @@ pub struct OwnerRepoSummary {
 /// and `internal-cleanup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorStartSpec {
+    #[serde(default)]
+    pub access: StartAccess,
     pub run_id: RunId,
     pub paths: SandyardPaths,
     pub project: ProjectIdentity,
@@ -1203,10 +1574,22 @@ pub enum ConnectionDecision {
     Blocked,
 }
 
+/// Why Sandyard itself closed a server that was open until the run stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClosedReason {
+    /// The exclusions of the owner could not be read, or another command of Sandyard held them
+    /// too long, so nobody knew whether one of them names the server.
+    ExclusionsUnread,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EndReason {
     CommandExited,
+    /// The supervisor was asked to end, with `SIGTERM`. That is `sandyard stop`, but also any
+    /// other program that sends it, and systemd: when the unit is stopped, at the last logout of
+    /// an owner without lingering, and at a shutdown. The supervisor cannot tell them apart.
     StoppedByOwner,
     TimeLimitExceeded,
     /// The yard was ended because memory ran out. This can also be the memory of all yards or of
@@ -1228,6 +1611,32 @@ pub enum EndReason {
     /// Only in the log: the start was refused, so the command never began. The detail of
     /// [`LogEvent::End::nono_audit`] is then the code of the [`Refusal`].
     StartRefused,
+}
+
+/// Why a run ended with [`EndReason::MemoryLimitExceeded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryCause {
+    /// The memory watch ended this yard because all yards together ran short and this yard used
+    /// more than its guaranteed part.
+    ForOtherYards,
+    /// The memory watch ended this yard because the computer ran short of available memory and
+    /// this yard used more than its guaranteed part.
+    ForComputer,
+    /// The memory watch ended this yard because programs waited too long for memory, and the memory
+    /// guard of the system (`systemd-oomd`) was about to end programs. Most likely it was this yard
+    /// that needed the memory, but not surely.
+    BeforeMemoryGuard,
+    /// Linux ended this yard at its own memory limit.
+    OwnLimit,
+    /// Linux ended this yard at the shared limit of all yards.
+    SharedLimit,
+    /// The system memory guard (`systemd-oomd`) ended this yard.
+    MemoryGuard,
+    /// Linux ended this yard because the whole computer ran out of memory.
+    Computer,
+    /// Memory ran out, and which limit was reached cannot be known.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1252,6 +1661,25 @@ pub struct BlockedHint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LogEvent {
+    Access {
+        time: Timestamp,
+        live: bool,
+        variables: Vec<String>,
+        routes: Vec<String>,
+        ports: Vec<crate::publish::PublishedPort>,
+        /// Which approved version of the project's settings this run started with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
+    },
+    Sync {
+        time: Timestamp,
+        status: DeliveryStatus,
+    },
+    Retained {
+        time: Timestamp,
+        detail: String,
+        reason: EndReason,
+    },
     Start {
         time: Timestamp,
         run_id: RunId,
@@ -1260,6 +1688,10 @@ pub enum LogEvent {
         version: String,
         allowed_servers: Vec<AllowedServer>,
         limits: YardLimits,
+        /// The CPU share of all yards together at the start, if there was a limit. The JSON keeps the
+        /// yard's own `limits.cpu_quota_percent`; the text for people uses the smaller of the two.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_cpu_quota_percent: Option<u32>,
         rules_checksum: String,
     },
     Connection {
@@ -1282,18 +1714,27 @@ pub enum LogEvent {
     /// The error of Sandyard itself that ended the yard. The end has only its reason. The text can
     /// hold anything, so it must be escaped like a name.
     Problem { time: Timestamp, message: String },
-    /// `allow` on a yard that runs with `--live`, once the new list is in force.
+    /// `allow` on a yard that runs with `--live`, once the new list is in force. `until_stop`
+    /// says the opening ends when this run stops. It is absent in older logs and left out when
+    /// `false`, so an ordinary `allow` writes the same bytes as before.
     ServerAllowed {
         time: Timestamp,
         host: String,
         port: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        until_stop: bool,
     },
     /// `deny`, once the new list is in force. `cut` is how many open connections it ended.
+    /// Without a `reason` the owner denied the server; so it is in older logs, and an ordinary
+    /// `deny` writes the same bytes as before. With one, nobody denied it: Sandyard itself closed
+    /// a server that was open until the run stops.
     ServerDenied {
         time: Timestamp,
         host: String,
         port: u16,
         cut: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ClosedReason>,
     },
     /// A request on a key route: either the route process put in the key, or it refused the
     /// request before sending anything. Only the name of the key, the server and the pattern of the
@@ -1352,6 +1793,10 @@ pub enum LogEvent {
     End {
         time: Timestamp,
         reason: EndReason,
+        /// Why memory ran out, when `reason` is [`EndReason::MemoryLimitExceeded`]. Absent in
+        /// logs from before 0.5 and omitted for every other reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_cause: Option<MemoryCause>,
         exit_code: Option<i32>,
         nono_audit: NonoAuditStatus,
     },
@@ -1363,6 +1808,8 @@ pub enum LogEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunEnd {
     pub reason: EndReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_cause: Option<MemoryCause>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub nono_audit: NonoAuditStatus,
@@ -1529,6 +1976,24 @@ pub struct Worktrees {
     pub more: usize,
 }
 
+/// What lies in the copy besides the files that Git shows as changed or new. `sandyard delete` finds it
+/// in the same way, and its look tells both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftFiles<Text = String> {
+    /// Files whose changes Git was told not to show.
+    pub hidden: u64,
+    /// Repositories that lie in a folder with committed files.
+    pub nested: u64,
+    /// The agent is in the middle of a merge, a rebase or the like.
+    pub unfinished: bool,
+    pub ignored: u64,
+    /// The folders with the most ignored files, escaped.
+    pub folders: Vec<(Text, u64)>,
+    /// Why nobody can tell, escaped. Then no number here says anything, and the one of the uncommitted
+    /// files is 0 and only a lower bound.
+    pub unknown: Option<Text>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverSummary {
     pub review_repo_dir: PathBuf,
@@ -1544,6 +2009,7 @@ pub struct HandoverSummary {
     pub left_behind: Vec<(String, u64)>,
     pub other_branch_count: usize,
     pub worktrees: Worktrees,
+    pub left: LeftFiles,
     /// [`CopyMetadata::given`] as it is now.
     pub given: Vec<String>,
     /// Admitted relative paths and their SHA-256 digests from the yard's record outside the copy.
@@ -1618,7 +2084,10 @@ pub struct ReviewReport {
     /// The newest one comes first.
     pub commits: Vec<CommitSummary>,
     pub taken_back: TakenBack,
+    /// Paths that landing the tip would change, from the base to the end.
     pub files_changed: usize,
+    /// Unique paths that the commits on the way touched, which can be more than a landing changes.
+    pub files_touched: usize,
     pub uncommitted_in_yard: usize,
     /// There are more uncommitted files than the number says.
     pub more_uncommitted: bool,
@@ -1628,6 +2097,7 @@ pub struct ReviewReport {
     pub other_branch_count: usize,
     /// The line about the further worktrees, when there are any.
     pub worktrees: Option<Shown>,
+    pub left: LeftFiles<Shown>,
     pub risks: Vec<RiskItem>,
 }
 
@@ -1765,6 +2235,67 @@ mod tests {
     }
 
     #[test]
+    fn duration_uses_the_start_form() {
+        assert_eq!(duration(1), "1 s");
+        assert_eq!(duration(2), "2 s");
+        assert_eq!(duration(60), "1 min");
+        assert_eq!(duration(3600), "1 h");
+        assert_eq!(duration(43200), "12 h");
+    }
+
+    #[test]
+    fn count_uses_the_singular_at_one() {
+        assert_eq!(count(1, "line", "lines"), "1 line");
+        assert_eq!(count(2, "line", "lines"), "2 lines");
+        assert_eq!(count(1, "file", "files"), "1 file");
+        assert_eq!(count(0, "file", "files"), "0 files");
+    }
+
+    #[test]
+    fn shown_bytes_never_prints_less_than_the_size() {
+        assert_eq!(shown_bytes(3 * 1024 * 1024 * 1024), "3 GiB");
+        assert_eq!(shown_bytes(512 * 1024 * 1024), "512 MiB");
+        assert_eq!(shown_bytes(256 * 1024 * 1024), "256 MiB");
+        let plus_one_kib = 256 * 1024 * 1024 + 1024;
+        assert_eq!(shown_bytes(plus_one_kib), "262145 KiB");
+        assert_ne!(shown_bytes(plus_one_kib), "256 MiB");
+        assert_eq!(shown_bytes(plus_one_kib + 1), "268436481 bytes");
+    }
+
+    #[test]
+    fn a_safe_path_is_shown_as_typed_and_an_unsafe_one_stays_in_debug() {
+        assert_eq!(
+            shown_path(Path::new("/home/you/project")),
+            "/home/you/project"
+        );
+        assert_eq!(
+            shown_path(Path::new("/home/you/a_b-c+d@e%f,g:h=i")),
+            "/home/you/a_b-c+d@e%f,g:h=i"
+        );
+        for path in [
+            Path::new("/tmp/a b"),
+            Path::new("/tmp/a'b"),
+            Path::new("/tmp/a\"b"),
+            Path::new("/tmp/$(id)"),
+            Path::new("/tmp/a`id`"),
+            Path::new("/tmp/a;b"),
+            Path::new("/tmp/a\nb"),
+            Path::new("/tmp/a\u{1b}b"),
+            Path::new("/tmp/a\u{202e}b"),
+            Path::new("/tmp/a\u{200b}b"),
+            Path::new("/tmp/a\u{00a0}b"),
+            Path::new("/tmp/café"),
+            Path::new("-foo"),
+            Path::new("/tmp/-foo"),
+            Path::new("relative/path"),
+        ] {
+            assert_eq!(shown_path(path), format!("{path:?}"), "{path:?}");
+        }
+        let broken = Path::new("/tmp/a\nb");
+        assert!(!shown_path(broken).contains('\n'));
+    }
+
+    #[test]
     fn refusal_escapes_control_chars() {
         let r = Refusal::new(RefusalKind::InvalidRules, "bad: 1\x1b[2J");
         let s = r.to_string();
@@ -1863,17 +2394,40 @@ mod tests {
     }
 
     #[test]
+    fn usual_yard_memory_fits_the_shared_limit_without_changing_the_guarantee() {
+        for (host, yard, shared, part_mib) in [
+            (4, 2, 2048, 204),
+            (8, 3, 4096, 409),
+            (12, 3, 6144, 614),
+            (15, 6, 7680, 768),
+            (16, 6, 8192, 768),
+            (32, 6, 12288, 768),
+            (64, 6, 12288, 768),
+        ] {
+            let bytes = usual_memory_bytes(host << 30, None);
+            let all = SharedLimits::from_host_capacity(host << 30, 8, None, None).unwrap();
+            assert_eq!(bytes, yard << 30, "{host}");
+            assert_eq!(all.max_memory_bytes, shared << 20, "{host}");
+            assert_eq!(all.part_of(bytes) >> 20, part_mib, "{host}");
+            assert!(10 * all.part_of(bytes) <= all.max_memory_bytes);
+        }
+        assert_eq!(usual_memory_bytes((15 << 30) - 1024, None), 3 << 30);
+        assert_eq!(usual_memory_bytes(16 << 30, Some(1 << 30)), 1 << 30);
+        assert_eq!(usual_memory_bytes(4 << 30, Some(4 << 30)), 3 << 30);
+    }
+
+    #[test]
     fn shared_limits_derive_from_host_capacity() {
         let gib = 1024 * 1024 * 1024u64;
         let small = SharedLimits::from_host_capacity(8 * gib, 4, None, None).unwrap();
         assert_eq!(
             (small.max_memory_bytes, small.cpu_quota_percent),
-            (4 * gib, 200)
+            (4 * gib, Some(200))
         );
         let large = SharedLimits::from_host_capacity(64 * gib, 16, None, None).unwrap();
         assert_eq!(
             (large.max_memory_bytes, large.cpu_quota_percent),
-            (12 * gib, 800)
+            (12 * gib, Some(800))
         );
         assert!(SharedLimits::from_host_capacity(0, 4, None, None).is_err());
         assert!(SharedLimits::from_host_capacity(8 * gib, 0, None, None).is_err());
@@ -1896,6 +2450,12 @@ mod tests {
     #[test]
     fn copy_metadata_invalidate_review_clears_fields() {
         let mut meta = CopyMetadata {
+            offers: vec!["ccc".into()],
+            review: Some(Review {
+                copy: YardId::new("dev").unwrap(),
+                base: "aaa".into(),
+                tip: "bbb".into(),
+            }),
             branch: "main".into(),
             base_commit: "aaa".into(),
             place: RecordedPlace {
@@ -1908,6 +2468,8 @@ mod tests {
             reviewed_branch: Some("main".into()),
             places_left_behind: 2,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: vec![],
             taken_over: vec![],
             told: vec![],
@@ -1918,6 +2480,8 @@ mod tests {
             neutral_author: false,
         };
         meta.invalidate_review();
+        assert_eq!(meta.offers, ["ccc"]);
+        assert!(meta.review.is_none());
         assert!(meta.reviewed_commit.is_none());
         assert!(meta.reviewed_base.is_none());
         assert!(meta.reviewed_branch.is_none());

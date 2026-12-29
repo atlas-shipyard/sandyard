@@ -6,13 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,8 @@ const STREAM_TIME_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// **Ctrl-C** reaches Sandyard, but not Git, which has a process group of its own. If Sandyard
 /// ends, a command that has begun goes on to its end or to its time limit, also a merge. Its output
 /// goes to memory and not into a pipe, so the end of Sandyard cannot stop it there either. At the
-/// time limit Git first gets SIGTERM, removes its lock files, and is killed after five seconds.
+/// time limit `timeout` sends SIGTERM to Git. After five seconds it kills its direct child. While
+/// Sandyard lives it also kills the whole group.
 #[derive(Debug)]
 pub struct SafeGit<'a> {
     kind: Kind<'a>,
@@ -57,6 +59,16 @@ pub struct SafeGit<'a> {
     time_limit: Duration,
     max_output: u64,
     max_file: Option<u64>,
+    check: Option<Check<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Check<'a>(&'a dyn Fn() -> SandyardResult<()>);
+
+impl fmt::Debug for Check<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Check(..)")
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +123,7 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     ),
     ("grep", &["-q", "-G", "--no-textconv"]),
     ("hash-object", &["--stdin", "--path="]),
+    ("index-pack", &["--stdin"]),
     ("ls-files", &["-v", "-z"]),
     ("ls-tree", &["-r", "-z", "--full-tree"]),
     (
@@ -124,11 +137,23 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
             "--no-verify-signatures",
         ],
     ),
+    ("pack-objects", &["-q", "--revs", "--stdout"]),
     (
         "rev-list",
-        &["--count", "--max-count=1", "--not", "--objects", "--quiet"],
+        &[
+            "--branches",
+            "--count",
+            "--ignore-missing",
+            "--max-count=1",
+            "--not",
+            "--objects",
+            "--quiet",
+            "--reverse",
+            "--tags",
+            "--topo-order",
+        ],
     ),
-    ("rev-parse", &["-q", "--verify"]),
+    ("rev-parse", &["-q", "--verify", "--symbolic-full-name"]),
     (
         "status",
         &[
@@ -168,7 +193,7 @@ const UPLOAD_PACK: &str =
 
 impl<'a> SafeGit<'a> {
     /// One of [`OWNER_COMMANDS`] in the owner's folder. `bundle` needs `create` and an
-    /// absolute path, and writes only there. `config` needs `--get`, because it also writes. `diff-index` needs `--cached`, because it can run a filter on files. `merge` needs `--ff-only`, because a real merge can run a merge driver.
+    /// absolute path, and writes only there. `pack-objects` and `index-pack` take no path, so one writes only to its output and the other adds objects from its input. `config` needs `--get`, because it also writes. `diff-index` needs `--cached`, because it can run a filter on files. `merge` needs `--ff-only`, because a real merge can run a merge driver.
     pub fn owner(place: &'a RecordedPlace) -> Self {
         Self::new(Kind::Owner(place))
     }
@@ -202,6 +227,7 @@ impl<'a> SafeGit<'a> {
             time_limit: TIME_LIMIT,
             max_output: MAX_OUTPUT,
             max_file: None,
+            check: None,
         }
     }
 
@@ -248,7 +274,14 @@ impl<'a> SafeGit<'a> {
         self
     }
 
-    /// Runs the command. An exit status other than 0 is an answer and not a refusal.
+    /// Runs `check` before starting Git, and while waiting for it to finish in [`Self::run`] and
+    /// [`Self::read`], stopping the Git process group at once if it refuses.
+    pub fn check(mut self, check: &'a dyn Fn() -> SandyardResult<()>) -> Self {
+        self.check = Some(Check(check));
+        self
+    }
+
+    /// Runs the command. An exit status of Git is an answer. A forced end is a refusal.
     pub fn run(&self) -> SandyardResult<SafeGitOutput> {
         execute(
             self.prepare()?,
@@ -256,6 +289,7 @@ impl<'a> SafeGit<'a> {
             self.time_limit,
             self.max_output,
             &self.name(),
+            self.check,
         )
     }
 
@@ -264,7 +298,10 @@ impl<'a> SafeGit<'a> {
     }
 
     fn prepare_for(&self, time_limit: Duration) -> SandyardResult<Command> {
-        let Some(args) = self.safe_args() else {
+        if let Some(check) = self.check {
+            (check.0)()?;
+        }
+        let Some(mut args) = self.safe_args() else {
             return Err(Refusal::new(
                 RefusalKind::InternalError,
                 format!(
@@ -273,11 +310,14 @@ impl<'a> SafeGit<'a> {
                 ),
             ));
         };
-        let mut git = command(time_limit, self.max_file);
+        if let Kind::Own(git_dir) = self.kind {
+            args.splice(..0, ["--git-dir".into(), git_dir.into()]);
+        }
+        let mut git = command(time_limit, self.max_file, &args);
         let mut protections = match self.kind {
-            Kind::Own(git_dir) => {
+            Kind::Own(_) => {
                 // A relative path in the arguments must not work by accident.
-                git.arg("--git-dir").arg(git_dir).current_dir("/");
+                git.current_dir("/");
                 pairs(&[
                     ("core.hooksPath", "/dev/null"),
                     ("core.fsmonitor", "false"),
@@ -286,7 +326,7 @@ impl<'a> SafeGit<'a> {
                 ])
             }
             Kind::Owner(place) | Kind::OwnerFetch(place) | Kind::Clone(place) => {
-                let settings = check(place, &self.settings)?;
+                let settings = check(place, &self.settings, self.check)?;
                 git.current_dir(&place.worktree);
                 settings
             }
@@ -313,11 +353,10 @@ impl<'a> SafeGit<'a> {
         }
         // The last one wins.
         pass_settings(&mut git, &[&self.settings[..], &protections].concat());
-        git.args(args);
         Ok(git)
     }
 
-    /// Streams stdout of a command in a private repository. The reader bounds its
+    /// Streams stdout of a command in a private repository, or of `pack-objects` in the owner's. The reader bounds its
     /// own records. A watchdog bounds stderr, and closes the pipe when Git has let Sandyard wait for
     /// the time limit. The time in which `read` does something else, such as waiting for the owner's
     /// pager, does not count.
@@ -325,7 +364,8 @@ impl<'a> SafeGit<'a> {
         &self,
         read: impl FnOnce(&mut dyn Read) -> SandyardResult<T>,
     ) -> SandyardResult<T> {
-        if !matches!(self.kind, Kind::Own(_)) {
+        let is_pack = self.args.first().is_some_and(|a| a == "pack-objects");
+        if !matches!(self.kind, Kind::Own(_)) && !is_pack {
             return Err(Refusal::new(
                 RefusalKind::GitFailed,
                 "Streaming requires a private repository.",
@@ -343,19 +383,18 @@ impl<'a> SafeGit<'a> {
             Input::File(file) => file.try_clone().map_err(failure)?.into(),
         };
         let limit = Duration::from_secs(whole_seconds(self.time_limit));
-        let mut child = git
-            .stdin(input)
+        git.stdin(input)
             .stdout(Stdio::piped())
             .stderr(err.try_clone().map_err(failure)?)
-            .process_group(0)
-            .spawn()
-            .map_err(failure)?;
+            .process_group(0);
+        let mut child = spawn(&mut git, failure)?;
         let clock = Clock::default();
+        let max_output = self.max_output;
         let mut pipe = Waiting(child.stdout.take().expect("piped stdout"), &clock);
         let (answer, watched) = std::thread::scope(|scope| {
             let monitor = scope.spawn(|| {
                 let result = watch(&child, || {
-                    let stop = clock.waited() >= limit || err.metadata()?.len() > self.max_output;
+                    let stop = clock.waited() >= limit || err.metadata()?.len() > max_output;
                     if stop {
                         signal_group(&child, libc::SIGKILL);
                     }
@@ -391,6 +430,9 @@ impl<'a> SafeGit<'a> {
             ));
         }
         if !status.success() {
+            if forced_end(status) {
+                return Err(did_not_end(&name, status));
+            }
             let mut stderr = vec![];
             err.rewind()
                 .and_then(|()| err.take(self.max_output).read_to_end(&mut stderr))
@@ -426,8 +468,7 @@ impl<'a> SafeGit<'a> {
             options.all(|o| known.iter().any(|k| o == k))
         };
         let has = |option: &str| words.iter().any(|w| w == option);
-        // The other commands of `bundle` read one, also into the owner's project. A short name
-        // would be a file in the owner's folder.
+        // A short name would be a file in the owner's folder.
         let makes_bundle = || {
             let mut plain = words.iter().filter(|w| !is_option(w));
             let (command, file) = (plain.next(), plain.next());
@@ -439,14 +480,18 @@ impl<'a> SafeGit<'a> {
                 let needs = [
                     ("config", "--get"),
                     ("diff-index", "--cached"),
+                    ("index-pack", "--stdin"),
                     ("merge", "--ff-only"),
+                    ("pack-objects", "--stdout"),
                 ];
+                let names_a_file = || self.args[1..].iter().any(|w| !is_option(w));
                 OWNER_COMMANDS
                     .iter()
                     .any(|(name, options)| *name == first && only(options))
                     && needs.iter().all(|(n, option)| first != *n || has(option))
                     && (!self.overlooks || first == "status")
                     && (first != "bundle" || makes_bundle())
+                    && (!["index-pack", "pack-objects"].contains(&first) || !names_a_file())
             }
             Kind::OwnerFetch(_) => {
                 let source = words.iter().find(|w| !is_option(w));
@@ -525,6 +570,13 @@ impl<R: Read> Read for Waiting<'_, R> {
     }
 }
 
+/// The advice of [`failed`] when nothing better is known.
+pub(crate) const REPAIR: &str =
+    "Repair what Git reports, for example with `git status` in the project. Then start again.";
+/// The same for the trial of `check`.
+const PROBE_REPAIR: &str = "This check runs Git in a folder of its own. Repair what Git names, for \
+                            example in your Git settings or on a full disk.";
+
 /// The refusal for a Git command that ended with an error. It repeats Git's own words.
 pub fn failed(name: &str, output: &SafeGitOutput) -> Refusal {
     let said = escape_untrusted(output.stderr.trim_ascii(), 600);
@@ -533,7 +585,7 @@ pub fn failed(name: &str, output: &SafeGitOutput) -> Refusal {
         "Sandyard uses local paths only, and one of your Git settings turns the path of the project \
          into another address. Look for it with `git config --show-origin --get-regexp insteadof`."
     } else {
-        "Repair what Git reports, for example with `git status` in the project. Then start again."
+        REPAIR
     };
     Refusal::new(
         RefusalKind::GitFailed,
@@ -595,8 +647,8 @@ pub fn record_place(project: &ProjectIdentity) -> SandyardResult<RecordedPlace> 
             ));
         }
     }
-    let settings = search_settings(&project.worktree_root, &Settings::new())?;
-    let place = ask_place(&project.worktree_root, &settings)?;
+    let settings = search_settings(&project.worktree_root, &Settings::new(), None)?;
+    let place = ask_place(&project.worktree_root, &settings, None)?;
     let expected = RecordedPlace {
         worktree: project.worktree_root.clone(),
         common_dir: project.git_common_dir.clone(),
@@ -613,9 +665,13 @@ pub fn record_place(project: &ProjectIdentity) -> SandyardResult<RecordedPlace> 
 
 /// Refuses when Git would now use other folders than the recorded ones. Returns the settings that
 /// switch off everything that could run a program, also if only the caller has set it.
-fn check(place: &RecordedPlace, caller: &Settings) -> SandyardResult<Settings> {
-    let settings = search_settings(&place.worktree, caller)?;
-    same_place(place, &ask_place(&place.worktree, &settings)?)?;
+fn check(
+    place: &RecordedPlace,
+    caller: &Settings,
+    watch_check: Option<Check<'_>>,
+) -> SandyardResult<Settings> {
+    let settings = search_settings(&place.worktree, caller, watch_check)?;
+    same_place(place, &ask_place(&place.worktree, &settings, watch_check)?)?;
     Ok(settings)
 }
 
@@ -642,19 +698,35 @@ fn other_place(recorded: &Path, now: &Path) -> Refusal {
 }
 
 /// Asks Git in the owner's folder without telling it any folder. Only for `config` and `rev-parse`.
-fn ask(worktree: &Path, settings: &Settings, args: &[&str]) -> SandyardResult<SafeGitOutput> {
-    let mut git = command(TIME_LIMIT, None);
+fn ask(
+    worktree: &Path,
+    settings: &Settings,
+    args: &[&str],
+    watch_check: Option<Check<'_>>,
+) -> SandyardResult<SafeGitOutput> {
+    let mut git = command(TIME_LIMIT, None, &[]);
     git.current_dir(worktree).args(args);
     owner_home(&mut git);
     pass_settings(&mut git, settings);
-    execute(git, &Input::Nothing, TIME_LIMIT, MAX_OUTPUT, args[0])
+    execute(
+        git,
+        &Input::Nothing,
+        TIME_LIMIT,
+        MAX_OUTPUT,
+        args[0],
+        watch_check,
+    )
 }
 
-fn ask_place(worktree: &Path, settings: &Settings) -> SandyardResult<RecordedPlace> {
+fn ask_place(
+    worktree: &Path,
+    settings: &Settings,
+    watch_check: Option<Check<'_>>,
+) -> SandyardResult<RecordedPlace> {
     // One question at a time, because a path can contain a line break.
     let folder = |question| {
         let args = ["rev-parse", "--path-format=absolute", question];
-        let output = ask(worktree, settings, &args)?;
+        let output = ask(worktree, settings, &args, watch_check)?;
         match output.stdout.strip_suffix(b"\n") {
             Some(path) if output.status_code == 0 => Ok(PathBuf::from(OsStr::from_bytes(path))),
             _ => Err(failed("rev-parse", &output)),
@@ -676,7 +748,11 @@ std::thread_local! {
 /// Reads the names of all filters and hooks and of all branches with merge options, and returns the
 /// settings that switch off everything that could run a program, contact an address or turn a
 /// fast-forward into a real merge. Refuses a project that Sandyard cannot work with.
-fn search_settings(worktree: &Path, caller: &Settings) -> SandyardResult<Settings> {
+fn search_settings(
+    worktree: &Path,
+    caller: &Settings,
+    watch_check: Option<Check<'_>>,
+) -> SandyardResult<Settings> {
     // Ordinary files of the project can look like a bare repository with settings of its own.
     let strict = pairs(&[("safe.bareRepository", "explicit")]);
     let wanted = concat!(
@@ -684,7 +760,12 @@ fn search_settings(worktree: &Path, caller: &Settings) -> SandyardResult<Setting
         r"|^extensions\.(partialclone|objectformat)$"
     );
     let args = ["config", "--includes", "-z", "--get-regexp", wanted];
-    let output = ask(worktree, &[&caller[..], &strict].concat(), &args)?;
+    let output = ask(
+        worktree,
+        &[&caller[..], &strict].concat(),
+        &args,
+        watch_check,
+    )?;
     // Status 1 means that there are none.
     if !matches!(output.status_code, 0 | 1) {
         return Err(failed("config", &output));
@@ -798,7 +879,7 @@ fn is_false(value: &[u8]) -> bool {
 // ------------------------------------------------------------------ running a process
 
 /// Git with an almost empty environment. `timeout` ends it, also when Sandyard was killed.
-fn command(time_limit: Duration, max_file: Option<u64>) -> Command {
+fn command(time_limit: Duration, max_file: Option<u64>, args: &[OsString]) -> Command {
     let mut git = Command::new("/usr/bin/timeout");
     git.args(["--kill-after=5", &whole_seconds(time_limit).to_string()]);
     if let Some(limit) = max_file {
@@ -806,26 +887,48 @@ fn command(time_limit: Duration, max_file: Option<u64>) -> Command {
         git.args(["/usr/bin/env", "--ignore-signal=XFSZ", "/usr/bin/prlimit"])
             .args(["--core=0", &format!("--fsize={limit}")]);
     }
-    git.arg(GIT)
-        .args(["--no-pager", "--no-optional-locks"])
-        .env_clear()
-        .envs([
-            ("PATH", "/usr/bin:/bin"),
-            ("LC_ALL", "C"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            // Nothing but a local path, whatever a setting turns an address into.
-            ("GIT_ALLOW_PROTOCOL", "file"),
-            // Never fetch a missing object, and never show a stand-in for an object.
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_NO_REPLACE_OBJECTS", "1"),
-            // Nor other parents for a commit. No file can ever lie below /dev/null.
-            ("GIT_GRAFT_FILE", "/dev/null/grafts"),
-        ]);
+    git.env_clear().envs([
+        ("PATH", "/usr/bin:/bin"),
+        ("LC_ALL", "C"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // Nothing but a local path, whatever a setting turns an address into.
+        ("GIT_ALLOW_PROTOCOL", "file"),
+        // Never fetch a missing object, and never show a stand-in for an object.
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+        // Nor other parents for a commit. No file can ever lie below /dev/null.
+        ("GIT_GRAFT_FILE", "/dev/null/grafts"),
+    ]);
+    let mut words = vec![
+        OsStr::new(GIT),
+        OsStr::new("--no-pager"),
+        OsStr::new("--no-optional-locks"),
+    ];
+    words.extend(args.iter().map(OsString::as_os_str));
+    crate::timeout::program(&mut git, &words);
     git
 }
 
 fn whole_seconds(limit: Duration) -> u64 {
     limit.as_secs().max(1)
+}
+
+/// A missing working directory gives the same error as a missing program.
+fn spawn(git: &mut Command, otherwise: impl FnOnce(io::Error) -> Refusal) -> SandyardResult<Child> {
+    git.spawn().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound
+            && let Some(folder) = git.get_current_dir()
+            && matches!(folder.try_exists(), Ok(false))
+        {
+            let shown = escape_untrusted(folder.as_os_str().as_bytes(), 300);
+            return Refusal::new(
+                RefusalKind::GitFailed,
+                format!("The project folder \"{shown}\" is gone."),
+            )
+            .with_hint("If you moved it, move it back. Otherwise restore it from a backup.");
+        }
+        otherwise(e)
+    })
 }
 
 /// Runs a command to its end, and ends whatever it has started and left behind.
@@ -835,7 +938,11 @@ fn execute(
     time_limit: Duration,
     max_output: u64,
     name: &str,
+    watch_check: Option<Check<'_>>,
 ) -> SandyardResult<SafeGitOutput> {
+    if let Some(check) = watch_check {
+        (check.0)()?;
+    }
     let broken = |e: io::Error| {
         Refusal::new(
             RefusalKind::GitFailed,
@@ -850,18 +957,22 @@ fn execute(
     };
     let (mut out, mut err) = (memory(b"").map_err(broken)?, memory(b"").map_err(broken)?);
     let start = Instant::now();
-    let mut child = git
-        .stdin(stdin)
+    git.stdin(stdin)
         .stdout(out.try_clone().map_err(broken)?)
         .stderr(err.try_clone().map_err(broken)?)
-        .process_group(0)
-        .spawn()
-        .map_err(broken)?;
+        .process_group(0);
+    let mut child = spawn(&mut git, broken)?;
     let mut cancelled = None;
     let watched = watch(&child, || {
         if let Err(reason) = crate::supervisor::check_start() {
             cancelled = Some(reason);
             // Return to the group kill and wait below without a grace period.
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some(check) = watch_check
+            && let Err(reason) = (check.0)()
+        {
+            cancelled = Some(reason);
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(out.metadata()?.len().max(err.metadata()?.len()) > max_output)
@@ -882,10 +993,11 @@ fn execute(
         )
         .with_hint("The project is too large for this step, or something in it is damaged."));
     }
-    // 124 comes from `timeout`. The signal was needed when Git did not end by itself.
+    // After the grace period, GNU timeout can die by signal and uutils can exit 137.
+    // Before the time limit, uutils `timeout` that gets SIGTERM, SIGINT or SIGHUP exits 124.
     let limit = whole_seconds(time_limit);
     if start.elapsed() >= Duration::from_secs(limit)
-        && (status.code() == Some(124) || status.signal().is_some())
+        && (matches!(status.code(), Some(124 | 137)) || status.signal().is_some())
     {
         return Err(Refusal::new(
             RefusalKind::GitFailed,
@@ -895,6 +1007,9 @@ fn execute(
         )
         .with_hint("Try again when the computer and its disk are less busy."));
     }
+    if forced_end(status) {
+        return Err(did_not_end(name, status));
+    }
     let read = |file: &mut File| {
         let mut bytes = Vec::new();
         file.rewind()
@@ -903,16 +1018,23 @@ fn execute(
         Ok(bytes)
     };
     Ok(SafeGitOutput {
-        status_code: status.code().ok_or_else(|| {
-            Refusal::new(
-                RefusalKind::GitFailed,
-                format!("`git {name}` did not end by itself: {status}."),
-            )
-            .with_hint("Something else has stopped it, for example a lack of memory.")
-        })?,
+        status_code: status.code().ok_or_else(|| did_not_end(name, status))?,
         stdout: read(&mut out)?,
         stderr: read(&mut err)?,
     })
+}
+
+/// 124 to 127 and 137 come from `timeout`, `env` or `prlimit`. A signal is no answer of Git either.
+fn forced_end(status: ExitStatus) -> bool {
+    matches!(status.code(), Some(124..=127 | 137)) || status.signal().is_some()
+}
+
+fn did_not_end(name: &str, status: ExitStatus) -> Refusal {
+    Refusal::new(
+        RefusalKind::GitFailed,
+        format!("`git {name}` did not end by itself: {status}."),
+    )
+    .with_hint("Something else has stopped it, for example a lack of memory.")
 }
 
 /// A file in memory. Unlike a pipe, it holds nobody up and does not care who is still alive.
@@ -929,16 +1051,21 @@ fn memory(content: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
-/// Waits until the child has ended, and does not collect it. Asks every 10 ms whether it is
-/// `too_much`, and then ends it.
-fn watch(child: &Child, mut too_much: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+/// Can be read once the child has ended, also before it is collected.
+pub(crate) fn end_of(child: &Child) -> io::Result<OwnedFd> {
     // SAFETY: the call takes two numbers. The child is not collected, so the number is its own.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the descriptor is new, valid and owned only here.
-    let ended = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// Waits until the child has ended, and does not collect it. Asks every 10 ms whether it is
+/// `too_much`, and then ends it.
+fn watch(child: &Child, mut too_much: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    let ended = end_of(child)?;
     let mut stopped = false;
     loop {
         let mut wait = libc::pollfd {
@@ -956,7 +1083,8 @@ fn watch(child: &Child, mut too_much: impl FnMut() -> io::Result<bool>) -> io::R
         }
         if !stopped && too_much()? {
             stopped = true;
-            // `timeout` gets this too, and kills what is left after five seconds.
+            // `timeout` gets this too. After five seconds it kills its direct child.
+            // Sandyard kills the whole group itself, as long as it lives.
             signal_group(child, libc::SIGTERM);
         }
     }
@@ -996,10 +1124,10 @@ fn probe_version() -> SandyardResult<String> {
         let reason = format!("{GIT} is missing.");
         return Err(Refusal::new(RefusalKind::MissingProtection, reason).with_hint(hint));
     }
-    let line = SafeGit::own(Path::new("/nonexistent"))
+    let said = SafeGit::own(Path::new("/nonexistent"))
         .args(["version"])
-        .read()
-        .map_err(|e| e.with_hint(&hint))?;
+        .run();
+    let line = version_said(said, &hint)?;
     let line = escape_untrusted(line.trim_ascii(), 100);
     match parse_version(&line) {
         Some(version) if version >= OLDEST_VERSION => Ok(line),
@@ -1008,6 +1136,16 @@ fn probe_version() -> SandyardResult<String> {
             format!("Sandyard needs Git {major}.{minor} or newer, and {GIT} says \"{line}\"."),
         )
         .with_hint(hint)),
+    }
+}
+
+/// A Git that was stopped, or could not be started, keeps the advice of that. One that ran and
+/// failed is not the right Git.
+fn version_said(said: SandyardResult<SafeGitOutput>, hint: &str) -> SandyardResult<Vec<u8>> {
+    let output = said?;
+    match output.status_code {
+        0 => Ok(output.stdout),
+        _ => Err(failed("version", &output).with_hint(hint)),
     }
 }
 
@@ -1021,7 +1159,12 @@ fn probe_trap(folder: &Path) -> SandyardResult<()> {
     let wrong =
         |e: io::Error| Refusal::new(RefusalKind::MissingProtection, format!("Git probe: {e}"));
     let git_dir = folder.join(".git");
-    let own = |args: &[&OsStr]| SafeGit::own(&git_dir).args(args).read();
+    // The folder is Sandyard's own, so a project is not what Git complains about.
+    let here = |e: Refusal| match e.hint.as_deref() {
+        Some(REPAIR) => e.with_hint(PROBE_REPAIR),
+        _ => e,
+    };
+    let own = |args: &[&OsStr]| SafeGit::own(&git_dir).args(args).read().map_err(here);
     own(&[
         "init".as_ref(),
         "-q".as_ref(),
@@ -1030,12 +1173,17 @@ fn probe_trap(folder: &Path) -> SandyardResult<()> {
     ])?;
     own(&["config", "core.fsmonitor", ": > .git/trap-ran #"].map(OsStr::new))?;
     let place = record_place(&identify_project(folder)?)?;
-    SafeGit::owner(&place).args(["status"]).read()?;
+    let status = SafeGit::owner(&place).args(["status"]).read();
+    status.map_err(here)?;
     if git_dir.join("trap-ran").try_exists().map_err(wrong)? {
         return Err(Refusal::new(
             RefusalKind::MissingProtection,
             "The safe Git command ran a program that a project names in its settings.",
-        ));
+        )
+        .with_hint(format!(
+            "Do not use Sandyard with this {GIT}, and report the problem with what \
+             `{GIT} --version` says."
+        )));
     }
     Ok(())
 }
@@ -1057,6 +1205,10 @@ pub(crate) fn offline_command(args: &[&str]) -> Vec<OsString> {
         "GIT_ALLOW_PROTOCOL=file",
         "GIT_NO_LAZY_FETCH=1",
         "GIT_TERMINAL_PROMPT=0",
+        // Unit tests run these words on the host, including inside the merge script.
+        // The `env -i` above would discard a ceiling set by the test runner.
+        #[cfg(test)]
+        "GIT_DIR=.git",
         GIT,
         "--no-pager",
         "--no-optional-locks",
@@ -1080,6 +1232,84 @@ pub(crate) fn offline_command(args: &[&str]) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_git_stops_when_the_inner_repository_disappears() {
+        use crate::handover::fixtures::{TrapProject, limited_git, test_git::git_command};
+        use crate::update::tests::git;
+        use crate::yards;
+        let folder = tempfile::tempdir_in("target").unwrap();
+        let project = {
+            let _guard = yards::FORK_GUARD.read().unwrap();
+            TrapProject::harmless(folder.path())
+        };
+        let outer = &project.owner;
+        let inner = outer.join("inner");
+        fs::create_dir(&inner).unwrap();
+        let init = ["init", "-q", "--template=", "-b", "main"];
+        let ask = ["rev-parse", "--show-toplevel"];
+        git(&inner, &init);
+        assert_eq!(git(&inner, &ask), inner.to_str().unwrap());
+        fs::remove_dir_all(inner.join(".git")).unwrap();
+
+        // Raising the ceiling one level lets Git find the enclosing project.
+        let _guard = yards::FORK_GUARD.read().unwrap();
+        let mut control = git_command(&inner);
+        let out = control
+            .env("GIT_CEILING_DIRECTORIES", "/proc/self/cwd/../..")
+            .args(ask)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout.trim_ascii(),
+            outer.as_os_str().as_encoded_bytes()
+        );
+        for mut command in [git_command(&inner), limited_git(), project.plain(&inner)] {
+            let out = command.current_dir(&inner).args(ask).output().unwrap();
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            assert!(
+                out.stderr.starts_with(b"fatal: not a git repository"),
+                "{out:?}"
+            );
+        }
+        drop(_guard);
+        let out = crate::work::tests::without_walls(&inner, &ask, |_| Ok(vec![])).unwrap();
+        assert_eq!(out.status_code, 128, "{out:?}");
+        assert!(
+            out.stderr.starts_with(b"fatal: not a git repository"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_that_was_stopped_is_not_told_to_install_another() {
+        let answer = |status_code| SafeGitOutput {
+            status_code,
+            stdout: b"git version 2.43.0".to_vec(),
+            stderr: b"fatal: no".to_vec(),
+        };
+        let version = "Install Git 2.43 or newer.";
+        let passed = version_said(Ok(answer(0)), version).unwrap();
+        assert_eq!(passed, b"git version 2.43.0");
+        let failed = version_said(Ok(answer(128)), version).unwrap_err();
+        assert_eq!(failed.hint.as_deref(), Some(version));
+        let slow = Refusal::new(RefusalKind::GitFailed, "too slow").with_hint("Try later.");
+        let slow = version_said(Err(slow), version).unwrap_err();
+        assert_eq!(slow.hint.as_deref(), Some("Try later."));
+    }
+
+    #[test]
+    fn a_failed_trial_of_git_does_not_point_at_a_project() {
+        std::fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let file = dir.path().canonicalize().unwrap().join("file");
+        std::fs::write(&file, "").unwrap();
+        // Git cannot make its folder below a file.
+        let refused = probe_trap(&file).unwrap_err();
+        assert!(refused.message.contains("git init"), "{refused}");
+        assert_eq!(refused.hint.as_deref(), Some(PROBE_REPAIR));
+    }
 
     #[test]
     fn versions() {
@@ -1186,5 +1416,57 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
         dir.close().unwrap();
+    }
+
+    #[test]
+    fn a_start_that_fails_is_not_an_answer_of_git() {
+        let cases = [
+            // `timeout` itself fails.
+            (
+                {
+                    let mut git = Command::new("/usr/bin/timeout");
+                    git.args(["--kill-after=5", "nope", GIT, "version"]);
+                    git
+                },
+                125,
+            ),
+            // The command is there and cannot be started.
+            (
+                {
+                    let mut git = Command::new("/usr/bin/timeout");
+                    git.args(["--kill-after=5", "5", "/usr/bin"]);
+                    git
+                },
+                126,
+            ),
+            // The command cannot be found.
+            (
+                {
+                    let mut git = Command::new("/usr/bin/timeout");
+                    git.args(["--kill-after=5", "5", "/no/such/sandyard-missing-git"]);
+                    git
+                },
+                127,
+            ),
+        ];
+        for (git, code) in cases {
+            let refusal = execute(
+                git,
+                &Input::Nothing,
+                Duration::from_secs(5),
+                MAX_OUTPUT,
+                "version",
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                refusal.message.contains("did not end by itself"),
+                "{code}: {refusal}"
+            );
+            assert!(
+                refusal.message.contains(&code.to_string()),
+                "{code}: {refusal}"
+            );
+        }
     }
 }

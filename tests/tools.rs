@@ -3,6 +3,7 @@
 
 mod helpers;
 
+use helpers::needs::{self, Need};
 use sandyard::{
     presets::{find_agent_program, get_preset, passed_over},
     rules::parse_rules_toml,
@@ -137,11 +138,18 @@ fn again(test: &str, with: &[&OsStr], vars: &[(&str, &Path)]) {
     let exe = env::current_exe().unwrap();
     let mut words = with.to_vec();
     words.extend([exe.as_os_str(), "--exact".as_ref(), test.as_ref()]);
+    words.push("--nocapture".as_ref());
     let mut child = Command::new(words[0]);
     let out = child.args(&words[1..]).envs(vars.iter().copied()).output();
     let out = out.unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && text.contains("1 passed"), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    // A skip in there would count as a pass, and nobody would see its line.
+    let skipped = text.contains("SKIPPED") || err.contains("SKIPPED");
+    assert!(
+        out.status.success() && text.contains("1 passed") && !skipped,
+        "{out:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -369,21 +377,24 @@ fn moved_folders_for_settings_and_data_count_like_the_usual_ones() {
 #[test]
 fn a_home_without_a_full_path_refuses_the_start() {
     let lab = Lab::new();
+    let e = lab.try_owner(&[("HOME", Path::new("a/b"))]).unwrap_err();
+    assert_eq!(e.message, "HOME is \"a/b\", which is no full path");
+    assert!(lab.try_owner(&[("HOME", Path::new(""))]).is_err());
+    // A relative XDG path counts as not set, as the XDG rules say.
     for name in [
-        "HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
     ] {
-        let e = lab.try_owner(&[(name, Path::new("a/b"))]).unwrap_err();
-        assert_eq!(
-            e.message,
-            format!("{name} is \"a/b\", which is no full path")
-        );
-        let empty = lab.try_owner(&[(name, Path::new(""))]);
-        assert_eq!(empty.is_err(), name == "HOME");
+        lab.try_owner(&[(name, Path::new("a/b"))]).unwrap();
+        lab.try_owner(&[(name, Path::new(""))]).unwrap();
     }
+    let ssh = lab.dir(".ssh");
+    let owner = lab
+        .try_owner(&[("XDG_CONFIG_HOME", Path::new("a/b"))])
+        .unwrap();
+    assert_eq!(reason(&owner, &ssh), secret(&ssh));
     let missing = lab.home.join("missing");
     let e = lab.try_owner(&[("HOME", &missing)]).unwrap_err();
     assert!(
@@ -495,6 +506,9 @@ fn a_folder_with_a_mount_inside_is_refused() {
         assert!(!beside.contains("mount"), "{beside}");
         return;
     }
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let lab = Lab::new();
     let tools = lab.dir("my to\\ols");
     let inside = lab.dir(tools.join("in"));
@@ -504,6 +518,67 @@ fn a_folder_with_a_mount_inside_is_refused() {
     let words = [&words[..], &[inside.as_os_str()]].concat();
     let test = "a_folder_with_a_mount_inside_is_refused";
     again(test, &words, &[(CHILD, &tools)]);
+}
+
+/// The same for a release of Codex, which nobody has listed, and for homes that no yard can show. A
+/// child of this test sees the false home there.
+#[test]
+fn a_codex_release_with_a_mount_or_in_an_unfit_home_gets_its_own_next_step() {
+    const TEST: &str = "a_codex_release_with_a_mount_or_in_an_unfit_home_gets_its_own_next_step";
+    let find = |home: &Path| {
+        let paths = SandyardPaths::with_base(Path::new("/var/none"));
+        let var = |name: &str| (name == "HOME").then(|| home.into());
+        let owner = Owner::new(home, var, &paths).unwrap();
+        find_agent_program(&get_preset(PresetKind::Codex).unwrap(), &[], &owner, None)
+    };
+    if let Some(home) = env::var_os(CHILD) {
+        let home = PathBuf::from(home);
+        let e = find(&home).unwrap_err();
+        let (reason, step) = match home.to_str().unwrap() {
+            "/home/yard" => (
+                "a folder of its own",
+                "A yard has its own home at /home/yard",
+            ),
+            "/srv/me" => ("cannot appear in a yard", "your home lies elsewhere"),
+            _ => (
+                "is a mount, or has one inside",
+                "Unmount it, and start again.",
+            ),
+        };
+        let hint = e.hint.unwrap();
+        assert!(
+            e.message.contains(reason) && hint.contains(step),
+            "{} {hint}",
+            e.message
+        );
+        assert!(e.message.contains("The Codex release"), "{}", e.message);
+        return;
+    }
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
+    let lab = Lab::new();
+    let release = lab.dir(".codex/packages/standalone/releases/1");
+    lab.program(release.join("bin/codex"), SCRIPT);
+    let inside = lab.dir(release.join("codex-path"));
+    lab.link(".codex/packages/standalone/current", "releases/1");
+    find(&lab.home).unwrap();
+    let wall = ["/usr/bin/bwrap", "--dev-bind", "/", "/"].map(OsStr::new);
+    let with = |more: &[&OsStr], home: &Path| {
+        again(TEST, &[&wall, more].concat(), &[(CHILD, home)]);
+    };
+    with(&["--tmpfs".as_ref(), inside.as_os_str()], &lab.home);
+    let here = OsStr::new(env!("CARGO_MANIFEST_DIR"));
+    for (above, home) in [("/home", "/home/yard"), ("/srv", "/srv/me")] {
+        // The test program itself can lie below `/home`.
+        let words = ["--tmpfs", above, "--bind"].map(OsStr::new);
+        let false_home = [lab.home.as_os_str(), OsStr::new(home)];
+        let program = [OsStr::new("--bind"), here, here];
+        with(
+            &[&words[..], &false_home, &program].concat(),
+            Path::new(home),
+        );
+    }
 }
 
 /// A child of this test sees the home at a second place too. There, everything but the system
@@ -522,6 +597,9 @@ fn a_second_name_of_the_home_changes_nothing() {
             assert_eq!(hidden, secret(lab.home.join(".mozilla")));
             assert_eq!(reason(&owner, home), mixed(&lab.home));
         }
+        return;
+    }
+    if needs::skip(&[Need::Bubblewrap]) {
         return;
     }
     let lab = Lab::new();
@@ -584,21 +662,15 @@ fn start(program: &Path, dirs: &[PathBuf]) -> Option<i32> {
     out.status.code()
 }
 
-/// Installs `text` as the runnable program at `path`, with the mode `0o755`, through a staging
-/// file next to it and [`helpers::install`].
-///
-/// The staging name is `path` with `.src` pushed on, as [`helpers::install`] builds `.partial`,
-/// and not `with_extension("src")`, which would cut a name holding a dot, such as
-/// `.../versions/2.1`, down to `.../versions/2.src`.
+/// Whether [`start`] can build its wall here. The search is checked without it too.
+fn real_wall() -> bool {
+    !needs::skip_part(", the starts behind a real wall", &[Need::Bubblewrap])
+}
+
+/// Installs `text` as the runnable program at `path`, with the mode `0o755`.
 fn install_program(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut src = path.as_os_str().to_owned();
-    src.push(".src");
-    let src = PathBuf::from(src);
-    fs::write(&src, text).unwrap();
-    fs::set_permissions(&src, Permissions::from_mode(0o755)).unwrap();
-    helpers::install(&src, path);
-    fs::remove_file(&src).unwrap();
+    helpers::write(path, text, 0o755);
 }
 
 /// Its name, what makes it, and the folders that it needs.
@@ -687,6 +759,7 @@ fn the_yard_must_show_every_part_of_the_way() {
             &["bin", "python"],
         ),
     ];
+    let wall = real_wall();
     for (what, make, needed) in ways {
         let lab = Lab::new();
         make(&lab);
@@ -710,17 +783,21 @@ fn the_yard_must_show_every_part_of_the_way() {
             let expected = format!("needs folders that the yard does not show: [{missing:?}].");
             assert_eq!(reason, expected, "{what}");
             assert_eq!(advice(&e), needed, "{what}");
-            assert_ne!(
-                start(&program, &some),
-                Some(7),
-                "{what} without {missing:?}"
-            );
+            if wall {
+                assert_ne!(
+                    start(&program, &some),
+                    Some(7),
+                    "{what} without {missing:?}"
+                );
+            }
         }
         let e = lab.find(&[], &[&bin]).expect_err(what);
         assert_eq!(advice(&e), needed, "{what}");
         let found = lab.find(&needed, &[]).expect(what);
         assert_eq!(found, bin.join("fake-agent"));
-        assert_eq!(start(&found, &needed), Some(7), "{what}");
+        if wall {
+            assert_eq!(start(&found, &needed), Some(7), "{what}");
+        }
     }
 }
 
@@ -742,7 +819,9 @@ fn tool_folders_come_before_the_system_and_in_their_order() {
     let all = [package.clone(), dirs[0].clone()];
     assert_eq!(lab.find(&all, &[]).unwrap(), names[0]);
     assert_eq!(lab.find(&all[..1], &[]).unwrap(), below);
-    assert_eq!(start(&below, &[package]), Some(7));
+    if real_wall() {
+        assert_eq!(start(&below, &[package]), Some(7));
+    }
     let direct = lab.program("package/fake-agent", SCRIPT);
     assert_eq!(lab.find(&all, &[]).unwrap(), direct);
     // A link there shows no more than any other one.
@@ -876,10 +955,16 @@ fn something_else_in_the_place_of_the_program_is_refused() {
         let reason = reason.replace("{home}", &format!("{:?}", lab.home));
         let start = format!("A yard cannot start Claude Code, because {claude:?}");
         assert_eq!(e.message, format!("{start} {reason}."));
+        let hint = e.hint.unwrap();
+        assert!(hint.starts_with(
+            "Install Claude Code so that `fake-agent` is in /usr/bin, /usr/local/bin or /bin"
+        ));
         assert!(
-            e.hint
-                .unwrap()
-                .starts_with("Install Claude Code in a folder for tools")
+            hint.contains(&format!(
+                "`tool_dirs` in {}",
+                shown_path(&lab.paths().config_file)
+            )),
+            "{hint}"
         );
         if claude.is_dir() && !claude.is_symlink() {
             fs::remove_dir(&claude).unwrap();
@@ -888,7 +973,10 @@ fn something_else_in_the_place_of_the_program_is_refused() {
         }
     }
     let e = lab.find(&[bin], &[]).unwrap_err();
-    assert_eq!(e.message, "Claude Code (fake-agent) is not installed.");
+    assert_eq!(
+        e.message,
+        "Claude Code (fake-agent) is not installed where a yard can start it."
+    );
     // The usual form of a script that the yard can start.
     for text in [
         "#!/usr/bin/env sh\n",
@@ -993,8 +1081,16 @@ fn the_advice_is_always_a_valid_line_and_names_only_allowed_folders() {
         let e = lab.find(&[], &[dir]).unwrap_err();
         assert_eq!(line(&e), None, "{e}");
         let hint = e.hint.unwrap();
-        let install = "Install Claude Code in a folder for tools, such as ~/.local/bin";
+        let install =
+            "Install Claude Code so that `fake-agent` is in /usr/bin, /usr/local/bin or /bin";
         assert!(hint.contains(reason) && hint.contains(install), "{hint}");
+        assert!(
+            hint.contains(&format!(
+                "`tool_dirs` in {}",
+                shown_path(&lab.paths().config_file)
+            )),
+            "{hint}"
+        );
         assert!(!format!("{}{hint}", e.message).contains(['\x1b', '\n', '\u{202e}']));
     };
     for name in ["a\x1b[31m\nb", "a\u{202e}b", "a\u{9b}b"] {

@@ -1,6 +1,9 @@
 //! Observe disk use from outside a running service. Heavy cases need a disposable runner.
 mod helpers;
-use helpers::failpoints::*;
+use helpers::{
+    failpoints::*,
+    owner::{Owner, end},
+};
 use sandyard::{reserve::*, terminal, types::*};
 use std::{
     fs,
@@ -231,6 +234,14 @@ fn writers(run: &Run) -> Vec<i32> {
         .collect()
 }
 
+/// Whether anybody in the yard is more than a dead process that nobody has collected yet.
+fn somebody_lives(run: &Run) -> bool {
+    writers(run).into_iter().any(|pid| {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"));
+        status.is_ok_and(|status| status.contains("\nVmSize:"))
+    })
+}
+
 /// Whether the launcher or anybody in the service is in a sleep that only the kernel can end. When a
 /// yard ends, that is a wait for the disk.
 fn waits_for_disk(run: &Run) -> bool {
@@ -283,6 +294,40 @@ fn a_process_must_end_only_after_the_order() {
     child.wait().unwrap();
     assert!(!before, "a process without an order");
     assert!(must_end(pid));
+}
+
+#[test]
+fn a_process_has_ended_only_when_none_of_its_threads_works() {
+    // The first thread of the second one ends alone, with the system call for that.
+    let half = "import ctypes, threading, time
+threading.Thread(target=time.sleep, args=(60,)).start()
+ctypes.CDLL(None).syscall(60, 0)";
+    for words in [
+        &["/usr/bin/sleep", "60"][..],
+        &["/usr/bin/python3", "-c", half],
+    ] {
+        let mut child = Command::new(words[0]).args(&words[1..]).spawn().unwrap();
+        let pid = child.id() as i32;
+        let state = || {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            stat.rsplit_once(") ").unwrap().1.starts_with('Z')
+        };
+        let is_half = words.len() == 3;
+        let there = Instant::now() + Duration::from_secs(20);
+        while is_half && !state() && Instant::now() < there {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (half_gone, before) = (state(), has_ended(pid));
+        child.kill().unwrap();
+        // Not collected yet, so the number is still this child's.
+        until("the process has ended", Duration::from_secs(20), || {
+            has_ended(pid)
+        });
+        child.wait().unwrap();
+        assert_eq!(half_gone, is_half);
+        assert!(!before, "{words:?} still works");
+        assert!(has_ended(pid));
+    }
 }
 
 /// Returns the most that was written at one time. `whole` is what the yard would write if nobody
@@ -377,7 +422,7 @@ fn fast_project_writer() {
     let mut writer = lab.start(&plan);
     measure(&mut writer, path, reserve, "project", u64::MAX);
     assert_eq!(writer.finished().reason, EndReason::DiskReserveLow);
-    assert!(writer.processes().is_empty());
+    writer.nobody_works();
     let yard = lab.paths().yards_dir.join(&lab.yards()[0]);
     let copy = names(&yard)
         .into_iter()
@@ -389,6 +434,63 @@ fn fast_project_writer() {
     drop(mount);
     writer.vanishes(&[]);
     refused.vanishes(&[]);
+}
+
+/// The same with the installed program and the rules of the owner. The disk is small and the writer
+/// takes a short break after each piece, so no speed of a disk decides here.
+#[test]
+fn the_program_stops_a_yard_before_the_disk_is_full() {
+    if !may_flood() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[limits]\ndisk_reserve = \"1GiB\"\n");
+    let mount = Mounted::sized(
+        owner.base.join("share"),
+        &owner.base.join("disk.img"),
+        1536 << 20,
+    );
+    let (path, reserve) = (&mount.0, 1 << 30);
+    let before = available(path);
+    assert!(before > reserve + (256 << 20), "{before}");
+    let pieces = |count: u32| {
+        format!(
+            "for i in $(seq {count}); do dd if=/dev/zero of=output bs=1M count=8 oflag=append \
+             conv=notrunc,fsync status=none || exit 1; sleep 0.05; done; echo all"
+        )
+    };
+
+    // The control: outside, nobody stops the same program below the same reserve.
+    let mut outside = Command::new("/bin/sh");
+    let outside = outside.args(["-c", &pieces(80)]).current_dir(path);
+    assert_eq!(outside.output().unwrap().stdout, b"all\n");
+    assert!(available(path) < reserve);
+    fs::remove_file(path.join("output")).unwrap();
+    until(
+        "the space is free again",
+        std::time::Duration::from_secs(60),
+        || available(path) > reserve + (256 << 20),
+    );
+
+    // The neighbour: a yard that writes little comes to its end.
+    let run = |count| {
+        let mut run = owner.sandyard();
+        run.args(["run", "--memory", "512M", "--time-limit", "30m", "--"]);
+        run.args(["/bin/sh", "-c", &pieces(count)]);
+        run.stdin(std::process::Stdio::null());
+        run.output().unwrap()
+    };
+    let small = run(2);
+    assert_eq!(small.stdout, b"all\n", "{small:?}");
+    let large = run(1000);
+    assert!(large.stdout.is_empty(), "{large:?}");
+    let last = owner.runs().pop().unwrap();
+    assert_eq!(owner.end_in_log(&last).0, EndReason::DiskReserveLow);
+    let left = available(path);
+    println!("{left} bytes were left");
+    assert!(left > reserve / 4, "{left}");
+    owner.nothing_is_left();
+    drop(mount);
 }
 
 /// Nothing can be written to this disk until it is thawed.
@@ -495,6 +597,44 @@ fn ask(way: impl FnOnce() -> SandyardResult<()> + Send + 'static) -> mpsc::Recei
     rx
 }
 
+/// The folder of the runs, on a disk of its own.
+fn runtime_disk(lab: &Lab) -> Mounted {
+    let runtime = lab.base.join("runtime");
+    let links = ["bus", "systemd"].map(|name| (name, fs::read_link(runtime.join(name)).unwrap()));
+    let disk = Mounted::sized(runtime.clone(), &lab.base.join("notes.img"), 64 << 20);
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, target) in links {
+        symlink(target, runtime.join(name)).unwrap();
+    }
+    disk
+}
+
+/// The folder of the logs, on a disk of its own.
+fn log_disk(lab: &Lab) -> Mounted {
+    let logs = lab.paths().logs_dir;
+    fs::create_dir_all(&logs).unwrap();
+    for dir in [logs.parent().unwrap(), &logs] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let disk = Mounted::sized(logs.clone(), &lab.base.join("notes.img"), 64 << 20);
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+    disk
+}
+
+/// It waits for [`go`], and the pause bounds what a fast disk takes from a late stop.
+const WAITS_AND_WRITES: &str = "echo started; until [ -e go ]; do sleep 0.05; done
+    while dd if=/dev/zero of=output bs=1M count=8 oflag=append conv=notrunc,fsync status=none
+    do sleep 0.02; done";
+
+fn go(lab: &Lab) {
+    let yard = lab.paths().yards_dir.join(&lab.yards()[0]);
+    let copy = names(&yard)
+        .into_iter()
+        .find(|s| s.starts_with("copy-") && yard.join(s).is_dir())
+        .unwrap();
+    fs::write(yard.join(copy).join("go"), "").unwrap();
+}
+
 /// The supervisor has notes to write when a yard ends. A disk that does not take them must not
 /// delay the stop of what fills the disk. So here the folder of the run stands still. And while the
 /// notes wait, nobody may get into the yard that has ended: it would take the end from the launcher.
@@ -504,21 +644,10 @@ fn notes_that_wait_for_a_disk_do_not_delay_the_stop() {
         return;
     }
     let Some(lab) = Lab::new() else { return };
-    let runtime = lab.base.join("runtime");
-    let links = ["bus", "systemd"].map(|name| (name, fs::read_link(runtime.join(name)).unwrap()));
-    let notes = Mounted::sized(runtime.clone(), &lab.base.join("notes.img"), 64 << 20);
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    for (name, target) in links {
-        symlink(target, runtime.join(name)).unwrap();
-    }
+    let notes = runtime_disk(&lab);
     let mount = Mounted::new(&lab);
     let path = &mount.0;
-    // It waits for the freeze, and the pause bounds what a fast disk takes from a late stop.
-    let mut plan = lab.plan(
-        "echo started; until [ -e go ]; do sleep 0.05; done
-         while dd if=/dev/zero of=output bs=1M count=8 oflag=append conv=notrunc,fsync status=none
-         do sleep 0.02; done",
-    );
+    let mut plan = lab.plan(WAITS_AND_WRITES);
     plan.seconds = 600;
     let reserve = available(path) - (128 << 20);
     plan.reserve = Some(reserve);
@@ -528,13 +657,8 @@ fn notes_that_wait_for_a_disk_do_not_delay_the_stop() {
     std::thread::sleep(Duration::from_secs(1));
     // Longer than this test looks at the frozen disk.
     let mut frozen = Frozen::new(&notes.0, Duration::from_secs(120));
-    let yard = lab.paths().yards_dir.join(&lab.yards()[0]);
-    let copy = names(&yard)
-        .into_iter()
-        .find(|s| s.starts_with("copy-") && yard.join(s).is_dir())
-        .unwrap();
     let mut meter = Meter::new(path, reserve);
-    fs::write(yard.join(copy).join("go"), "").unwrap();
+    go(&lab);
     let began = Instant::now();
     let limit = STARTED + disk_time(meter.initial - reserve);
     let socket = lab.paths().run_socket_path(&RunId::new(&run.name).unwrap());
@@ -576,12 +700,252 @@ fn notes_that_wait_for_a_disk_do_not_delay_the_stop() {
         assert_eq!(refusal.kind, RefusalKind::YardStopped, "{way}: {refusal}");
     }
     assert_eq!(run.finished().reason, EndReason::DiskReserveLow);
-    assert!(run.processes().is_empty());
+    run.nobody_works();
     assert!(lab.run_files().is_empty());
     drop(mount);
     drop(frozen);
     drop(notes);
     run.vanishes(&[]);
+}
+
+/// Looks until the crossing, and then until everybody in the yard has ended. The supervisor does
+/// nothing meanwhile.
+fn ends_alone(run: &Run, path: &Path, reserve: u64, go: impl FnOnce()) {
+    let mut meter = Meter::new(path, reserve);
+    go();
+    let began = Instant::now();
+    let limit = STARTED + disk_time(meter.initial - reserve);
+    while meter.crossed.is_none() || somebody_lives(run) {
+        // This fails when the order is late.
+        meter.look(run);
+        assert!(began.elapsed() < limit, "the yard goes on\n{}", run.err());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (below, writing) = (meter.below(), meter.writing());
+    println!("alone: at most {below} bytes below the reserve, {writing:?} of writing");
+    assert!(below < OVERRUN, "{below} bytes below the reserve");
+}
+
+fn waits_long_for_disk(pid: i32) {
+    until("the supervisor waits for the disk", STARTED, || {
+        (0..20).all(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            uninterruptible(pid)
+        })
+    });
+}
+
+/// What the supervisor does when the disk of its notes stands still.
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    Log,
+    Rules,
+    Port,
+}
+
+/// The supervisor is at work for a yard that runs, and that work waits for a disk. The yard must
+/// stop as fast as ever, and later the end must look the same.
+fn the_yard_stops_while_the_supervisor_waits(work: Work) {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let notes = match work {
+        Work::Port => runtime_disk(&lab),
+        Work::Log | Work::Rules => log_disk(&lab),
+    };
+    let mount = Mounted::new(&lab);
+    let path = &mount.0;
+    let mut plan = lab.plan(WAITS_AND_WRITES);
+    plan.seconds = 600;
+    plan.servers = vec!["shop.example".to_owned()];
+    let reserve = available(path) - (128 << 20);
+    plan.reserve = Some(reserve);
+    let mut run = lab.start(&plan);
+    run.says("started");
+    // The guide of the yard is written at the start, and then only after a change.
+    std::thread::sleep(Duration::from_secs(1));
+    let supervisor = run.process("internal-supervisor");
+    let mut frozen = Frozen::new(&notes.0, Duration::from_secs(120));
+    assert!(!uninterruptible(supervisor));
+    let socket = lab.paths().run_socket_path(&RunId::new(&run.name).unwrap());
+    let to_exec = socket.clone();
+    match work {
+        Work::Log => drop(ask(move || {
+            let command = ["true".to_owned()];
+            let channel = terminal::open_exec_session(&to_exec, &command, false, false)?;
+            terminal::run_exec_collect(channel, b"").map(drop)
+        })),
+        // The server is on no list any more, and that goes into the log.
+        Work::Rules => {
+            let rules = lab.paths().yards_dir.join(&lab.yards()[0]);
+            let rules = rules.join("rules.toml");
+            fs::write(&rules, "").unwrap();
+            fs::set_permissions(rules, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        Work::Port => {
+            let (paths, project) = (lab.paths(), lab.base.join("project"));
+            let spec = PublishSpec {
+                host_port: None,
+                yard_port: 3000,
+            };
+            drop(ask(move || {
+                sandyard::publish::publish_port(&paths, spec, Some(&project), None).map(drop)
+            }));
+        }
+    }
+    waits_long_for_disk(supervisor);
+    ends_alone(&run, path, reserve, || go(&lab));
+    // The control: it has done nothing for this end.
+    assert!(uninterruptible(supervisor));
+    // Nobody gets into a yard that is gone. The thread at the door needs a moment to hear it.
+    until("the door is closed", Duration::from_secs(5), || {
+        terminal::open_attach_session(&socket, false)
+            .is_err_and(|refusal| refusal.kind == RefusalKind::YardStopped)
+    });
+    frozen.thaw();
+    let end = run.finished();
+    assert_eq!(
+        (end.reason, end.exit_code, end.signal),
+        (EndReason::DiskReserveLow, None, None)
+    );
+    let events = run.events();
+    let expected = |event: &LogEvent| match work {
+        Work::Log => matches!(event, LogEvent::Exec { .. }),
+        Work::Rules => matches!(event, LogEvent::ServerDenied { .. }),
+        Work::Port => matches!(event, LogEvent::Published { .. }),
+    };
+    assert!(events.iter().any(expected), "{events:?}");
+    let last = events.last().unwrap();
+    assert!(
+        matches!(
+            last,
+            LogEvent::End {
+                reason: EndReason::DiskReserveLow,
+                exit_code: None,
+                ..
+            }
+        ),
+        "{last:?}"
+    );
+    run.nobody_works();
+    assert!(lab.run_files().is_empty());
+    drop(mount);
+    drop(frozen);
+    drop(notes);
+    run.vanishes(&[]);
+}
+
+#[test]
+fn a_line_for_the_log_that_waits_does_not_delay_the_stop() {
+    the_yard_stops_while_the_supervisor_waits(Work::Log);
+}
+
+#[test]
+fn a_change_of_the_rules_that_waits_does_not_delay_the_stop() {
+    the_yard_stops_while_the_supervisor_waits(Work::Rules);
+}
+
+#[test]
+fn a_request_for_a_port_that_waits_does_not_delay_the_stop() {
+    the_yard_stops_while_the_supervisor_waits(Work::Port);
+}
+
+/// The command runs, and the supervisor has not even heard yet that it does.
+#[test]
+fn the_yard_stops_from_its_first_moment_on() {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let mount = Mounted::new(&lab);
+    let path = &mount.0;
+    let mut plan = lab.plan(WAITS_AND_WRITES);
+    let reserve = available(path) - (128 << 20);
+    plan.reserve = Some(reserve);
+    lab.fail("hold Started");
+    let mut run = lab.start(&plan);
+    lab.until_held();
+    ends_alone(&run, path, reserve, || go(&lab));
+    assert!(!lab.hold_ran_out());
+    lab.release();
+    assert_eq!(run.finished().reason, EndReason::DiskReserveLow);
+    assert!(!lab.hold_ran_out());
+    // The command has run, so its yard stays.
+    assert_eq!(lab.yards().len(), 1);
+    assert!(!lab.yards()[0].starts_with('.'));
+    assert!(lab.run_files().is_empty());
+    drop(mount);
+    run.vanishes(&[]);
+}
+
+/// An ordinary end and a disk that gets full meet. The kill then finds a wall that has ended, and
+/// what the supervisor has seen first stays the reason.
+#[test]
+fn the_kill_and_an_ordinary_end_meet_in_both_orders() {
+    if !may_flood() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+    let notes = log_disk(&lab);
+    let mount = Mounted::new(&lab);
+    let path = &mount.0;
+    let filler = path.join("filler");
+    let fill = || {
+        let mut fill = Command::new("/usr/bin/fallocate");
+        let done = fill.args(["-l", "256M"]).arg(&filler).status();
+        assert!(done.unwrap().success());
+        // The monitor looks four times a second.
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let mut plan = lab.plan("echo started; until [ -e go ]; do sleep 0.05; done; rm go; exit 3");
+    plan.reserve = Some(available(path) - (128 << 20));
+    let ends = |run: &Run| {
+        go(&lab);
+        until("the command and its yard end", STARTED, || {
+            !somebody_lives(run)
+        });
+    };
+
+    // The supervisor sees the ordinary end first, and then waits with its notes.
+    let mut first = lab.start(&plan);
+    first.says("started");
+    std::thread::sleep(Duration::from_secs(1));
+    let mut frozen = Frozen::new(&notes.0, Duration::from_secs(120));
+    ends(&first);
+    waits_long_for_disk(first.process("internal-supervisor"));
+    fill();
+    frozen.thaw();
+    let end = first.finished();
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::CommandExited, Some(3))
+    );
+    fs::remove_file(&filler).unwrap();
+
+    // The disk is full before the supervisor has seen the end. As ever, the order to stop wins.
+    plan.run = lab.plan("").run;
+    plan.yard = Some(lab.yards()[0].clone());
+    lab.fail("later AskWall");
+    let mut second = lab.start(&plan);
+    second.says("started");
+    // The end of the command wakes the supervisor, and it is held before it looks at anything.
+    lab.hold_from_now();
+    ends(&second);
+    lab.until_held();
+    fill();
+    assert!(!lab.hold_ran_out());
+    lab.release();
+    let end = second.finished();
+    assert_eq!(
+        (end.reason, end.exit_code),
+        (EndReason::DiskReserveLow, None)
+    );
+    drop(mount);
+    drop(frozen);
+    drop(notes);
+    first.vanishes(&[]);
+    second.vanishes(&[]);
 }
 
 /// A normal program does not wait for the disk. Then the yard may end because of its memory first, and
@@ -607,7 +971,7 @@ fn fast_writer_never_fills_the_disk() {
         ),
         "{reason:?}"
     );
-    assert!(writer.processes().is_empty());
+    writer.nobody_works();
     drop(mount);
     writer.vanishes(&[]);
 }
@@ -652,7 +1016,7 @@ fn an_update_that_does_not_fit_leaves_the_old_copy() {
     assert_eq!(refusal.kind, RefusalKind::DiskReserveLow, "{refusal}");
     let hint = refusal.hint.unwrap();
     assert!(hint.contains("The old one is as it was."), "{hint}");
-    assert!(run.processes().is_empty());
+    run.nobody_works();
     assert_eq!(names(&yard), before);
     let info = large.metadata().unwrap();
     assert_eq!((info.ino(), info.len()), (number, SIZE));
@@ -732,7 +1096,7 @@ fn first_clone_is_removed_on_low_disk() {
         "{written} bytes are no part of the copy"
     );
     assert_eq!(clone.refused().code, "disk-reserve-low");
-    assert!(clone.processes().is_empty());
+    clone.nobody_works();
     assert!(clone.out().is_empty());
     assert_eq!(lab.yards(), before);
     // The half copy is gone, and its space is free again.
@@ -822,6 +1186,95 @@ else:
     run.vanishes(&[]);
 }
 
+/// The installed program, with a yard that writes as much as it can.
+#[test]
+fn a_yard_that_writes_too_much_is_stopped() {
+    if !may_flood() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let mount = Mounted::new(&owner);
+    let path = &mount.0;
+
+    // Memory shown as a folder has room for 128 MiB, which is the default.
+    let fill = r#"import errno, os, sys
+for path in sys.argv[1:]:
+    size = 0
+    try:
+        with open(path, 'wb', buffering=0) as out:
+            for size in range(1, 201): out.write(bytes(1024*1024))
+        print('complete')
+    except OSError as e:
+        print(errno.errorcode[e.errno], size)
+    os.remove(path)"#;
+    let outside = owner.base.join("filled");
+    let mut control = Command::new("/usr/bin/python3");
+    let (code, out, err) = end(control.args(["-c", fill]).arg(outside));
+    assert_eq!((code, &*out), (Some(0), "complete\n"), "{err}");
+    let words = [
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        fill,
+        "/dev/shm/filled",
+        "/tmp/filled",
+    ];
+    let (code, out, err) = end(&mut owner.run(&words));
+    assert_eq!(code, Some(0), "{err}");
+    let sizes: Vec<u32> = out
+        .lines()
+        .map(|line| line.strip_prefix("ENOSPC ").unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 2, "{out}");
+    assert!(sizes.iter().all(|size| (64..=129).contains(size)), "{out}");
+
+    // Each piece is on the disk before the next one, so the yard cannot end because of its memory.
+    let piece =
+        "dd if=/dev/zero of=output bs=1M count=8 oflag=append conv=notrunc,fsync status=none";
+    // The control: far above the reserve, the same writer ends by itself.
+    owner.rules("[limits]\ndisk_reserve = \"64MiB\"\n");
+    let (code, _, err) = end(&mut owner.script(&format!("{piece}; {piece}; rm output")));
+    assert_eq!(code, Some(0), "{err}");
+
+    // The reserve begins in the middle of the sixteenth piece. If a piece ended just there, a few
+    // blocks that are in use only for a moment could end the yard with the disk exactly at the reserve.
+    let room = (124 << 20) + (512 << 10);
+    let reserve = available(path) - room;
+    owner.rules(&format!("[limits]\ndisk_reserve = \"{reserve}B\"\n"));
+    // Nor does the yard end too early: fourteen pieces leave more than one piece of room, and the
+    // monitor looks a few times before the end. After a fast stop below, the disk no longer shows it.
+    let fourteen = format!(
+        "i=0; while [ $i -lt 14 ]; do {piece} || exit 1; i=$((i+1)); done; sleep 1; rm output"
+    );
+    let (code, _, err) = end(&mut owner.script(&fourteen));
+    assert_eq!(code, Some(0), "it ended before the reserve: {err}");
+    let (code, _, err) = end(&mut owner.script(&format!("while {piece}; do :; done")));
+    println!("{err}");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    let run = owner.runs().pop().unwrap();
+    assert_eq!(owner.end_in_log(&run), (EndReason::DiskReserveLow, None));
+    owner.nothing_is_left();
+    // What it wrote is still there, so no space came back since the end.
+    let left = available(path);
+    println!("reserve {reserve} bytes, {left} bytes left");
+    let copy = owner.paths().yards_dir.join("yard-1");
+    let name = names(&copy)
+        .into_iter()
+        .find(|name| copy.join(name).join("output").exists());
+    let written = fs::metadata(copy.join(name.unwrap()).join("output"))
+        .unwrap()
+        .len();
+    assert!(written >= room / 2, "{written}");
+    assert!(left < reserve, "it ended before the reserve: {left}");
+    assert!(reserve - left < reserve / 4 * 3, "{left} bytes left");
+    // The same yard starts again when there is room.
+    owner.rules("[limits]\ndisk_reserve = \"64MiB\"\n");
+    let (code, _, err) = end(&mut owner.script("rm output"));
+    assert_eq!(code, Some(0), "{err}");
+    owner.nothing_is_left();
+    drop(mount);
+}
+
 #[test]
 fn monitor_reports_low_space_four_times_a_second() {
     if !may_flood() {
@@ -843,7 +1296,7 @@ fn monitor_reports_low_space_four_times_a_second() {
         path,
         reserve,
         Box::new(move |trouble| {
-            let _ = tx.send(trouble.clone());
+            let _ = tx.send(trouble);
         }),
     )
     .unwrap();
@@ -858,7 +1311,7 @@ fn monitor_reports_low_space_four_times_a_second() {
         path,
         reserve,
         Box::new(move |trouble| {
-            let _ = tx.send((Instant::now(), trouble.clone()));
+            let _ = tx.send((Instant::now(), trouble.refusal()));
         }),
     )
     .unwrap();

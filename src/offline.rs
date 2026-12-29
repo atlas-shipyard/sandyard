@@ -1,19 +1,39 @@
 //! One offline command inside an already limited service.
 use crate::{
+    delete::retention::{
+        AfterRun, Confirmed, Inspection, Rechecked, Retention, ReviewToken, inspect_held,
+        recheck_held, remove_after_its_run, remove_reviewed,
+    },
     doorway, folders, nono,
-    nono_words::{DUPLICATE, DUPLICATED},
+    nono_words::{CLOSE, DUPLICATE, DUPLICATED},
     printed, service, terminal,
     types::*,
     wall,
 };
 use std::{
-    env, fs,
+    env,
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, Read, Write},
-    os::{fd::AsFd, unix::process::CommandExt},
+    ops::RangeInclusive,
+    os::{
+        fd::AsFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
+    thread,
     time::{Duration, Instant},
 };
+
+/// The code of the error of a look or removal whose service has reached its time limit.
+pub(crate) const OUT_OF_TIME: &str = "out-of-time";
 
 pub(crate) fn invalid(reason: impl ToString) -> Refusal {
     Refusal::new(RefusalKind::HandoverInvalid, reason.to_string())
@@ -132,6 +152,13 @@ pub(crate) fn run_watched(
         OfflinePlan::Duplicate(_) => ("duplicate", MountAccess::ReadWrite),
         OfflinePlan::Merge(_) => ("merge", MountAccess::ReadWrite),
     };
+    // A debug build can put a helper in the place of the wall that leaves a child holding the
+    // pipes and ignoring the order to stop, so a test can force the race that bubblewrap has
+    // between its clone and the moment the child is ready.
+    #[cfg(debug_assertions)]
+    if matches!(spec.plan, OfflinePlan::Duplicate(_)) && hang_copy() {
+        return hang_instead_of_the_copy(spec, check, read);
+    }
     let mut cmd = Command::new(programs.join("sandyard-wall"));
     let mut fds = vec![];
     let mut bind = |cmd: &mut Command, fd: i32, access: MountAccess, place: &str| {
@@ -187,14 +214,8 @@ pub(crate) fn run_watched(
         let file = format!("/etc/{name}");
         cmd.args(["--ro-bind-try", &file, &file]);
     }
-    cmd.args([
-        "--remount-ro",
-        "/etc",
-        "--dir",
-        "/run/nono-home",
-        "--dir",
-        "/run/sandyard",
-    ]);
+    cmd.args(["--remount-ro", "/etc", "--dir", "/run/sandyard"]);
+    tmp(&mut cmd, "/run/nono-home");
     tmp(&mut cmd, "/run/nono-state");
     bind(
         &mut cmd,
@@ -206,7 +227,7 @@ pub(crate) fn run_watched(
     if program == "/run/nono" {
         bind(&mut cmd, binary.raw_fd(), MountAccess::ReadOnly, program)
     }
-    cmd.args(["--dir", "/work/shop"]);
+    cmd.args(["--remount-ro", "/run", "--dir", "/work/shop"]);
     if let OfflinePlan::Duplicate(_) = spec.plan {
         cmd.args(["--dir", DUPLICATED]);
     }
@@ -217,14 +238,20 @@ pub(crate) fn run_watched(
         bind(&mut cmd, from.raw_fd(), MountAccess::ReadOnly, DUPLICATED);
         command = DUPLICATE.map(Into::into).into();
     }
+    command.splice(..0, CLOSE.map(Into::into));
     cmd.args(["--", program]).args(nono::build_nono_args(
         Path::new("/run/profile.json"),
         true,
         &command,
     ));
-    // SAFETY: only async-signal-safe fcntl runs after fork. All handles stay live through spawn.
+    // SAFETY: only async-signal-safe setsid and fcntl run after fork. All handles stay live through
+    // spawn.
     unsafe {
         cmd.pre_exec(move || {
+            // A session of its own has no terminal, so nono can ask nobody for more files.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             for &fd in &fds {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
@@ -233,17 +260,59 @@ pub(crate) fn run_watched(
             Ok(())
         });
     }
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(invalid)?;
-    let time_until = limit(Instant::now() + spec.time_limit, spec.time_limit);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_child(cmd, spec.time_limit, check, read)
+}
+
+/// True when a debug test asked the duplicate to hang in the way a leftover bubblewrap child can.
+#[cfg(debug_assertions)]
+fn hang_copy() -> bool {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| fs::read_to_string(home.join("fail")).ok())
+        .is_some_and(|fail| fail.trim() == "hang copy")
+}
+
+/// Starts a helper whose child ignores `SIGTERM` and keeps the pipes of its output. A stop that
+/// ends only the helper itself then waits until systemd kills the yard.
+#[cfg(debug_assertions)]
+fn hang_instead_of_the_copy(
+    spec: OfflineYardSpec,
+    check: impl Fn() -> SandyardResult<()>,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "trap '' TERM; /bin/sh -c 'trap \"\" TERM; while :; do /bin/sleep 60; done' & wait",
+    ])
+    .env_clear()
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .process_group(0);
+    if let Some(home) = env::var_os("HOME") {
+        let _ = fs::write(PathBuf::from(home).join("hanging"), "");
+    }
+    run_child(cmd, spec.time_limit, check, read)
+}
+
+/// Reads the output of `child` until it ends, or until the start that needs it must stop.
+fn run_child(
+    mut cmd: Command,
+    time_limit: Duration,
+    check: impl Fn() -> SandyardResult<()>,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
+    let mut child = cmd.spawn().map_err(invalid)?;
+    let time_until = limit(Instant::now() + time_limit, time_limit);
     let until = || {
         time_until()?;
         check()
     };
     let stderr = child.stderr.take().unwrap();
+    // Without it, the wait below only takes up to 10 milliseconds longer.
+    let ended = crate::safe_git::end_of(&child).ok();
     let mut stopped = None;
     let mut stdout = Watched {
         pipe: child.stdout.take().unwrap(),
@@ -256,18 +325,21 @@ pub(crate) fn run_watched(
         drop(stdout);
         // Something in the yard can close its output and go on.
         while result.is_ok() && child.try_wait().is_ok_and(|status| status.is_none()) {
-            std::thread::sleep(LOOK);
-            if let Err(reason) = until() {
+            let mut end = [terminal::watch(ended.as_ref(), libc::POLLIN)];
+            if let Err(reason) = terminal::wait(&mut end, Some(LOOK), None).and_then(|()| until()) {
                 result = Err(reason);
             }
         }
         if result.is_err() {
-            // Bubblewrap takes everything in the yard along.
-            let _ = child.kill();
+            // The helper and everything it started, including a child that still holds the pipes.
+            let _ = crate::supervisor::end_group(&mut child);
         }
         (result, errors.join().expect("stderr reader"))
     });
-    let status = child.wait().map_err(invalid)?;
+    let status = match child.try_wait().map_err(invalid)? {
+        Some(status) => status,
+        None => child.wait().map_err(invalid)?,
+    };
     if let Some(reason) = stopped {
         return Err(reason);
     }
@@ -289,6 +361,7 @@ const REPLY: u64 = 4 << 20;
 pub(crate) const ROLE: &str = "internal-offline";
 const LIMITS: YardLimits = YardLimits {
     memory_bytes: 2 << 30,
+    guaranteed_memory_bytes: None,
     max_processes: 64,
     cpu_quota_percent: 100,
     runtime_limit_secs: 900,
@@ -303,23 +376,55 @@ enum Job {
     Handover,
     /// The same for the short report after a run. It records nothing.
     Report,
+    /// Only the facts about it for `sandyard result`. It records nothing either.
+    Result,
     /// Only counts what every copy of the yard holds, for `sandyard delete`.
     Look { seconds: u64 },
     /// Duplicates one copy of the yard into a new checkpoint folder.
     Checkpoint,
-    /// Duplicates the newest checkpoint of one copy into a fresh folder and swaps it in.
-    Undo,
+    /// Duplicates a checkpoint of one copy into a fresh folder and swaps it in: the one with this
+    /// number, or the newest.
+    Undo { asked: Option<u64> },
+    /// Removes the yard of a run that has ended, unless something in it speaks against it.
+    AfterRun,
+    /// Finds every reason to keep a stopped yard, and repairs, writes and removes nothing in it.
+    Inspect,
+    /// The same, and compares the result with a review token from an earlier list.
+    Recheck,
+    /// The same, and removes the yard if it is still as the review token says.
+    Confirm,
 }
 
 impl Job {
     fn limits(self) -> YardLimits {
         match self {
-            Self::Handover | Self::Checkpoint | Self::Undo => LIMITS,
+            Self::Handover | Self::Result | Self::Checkpoint | Self::Undo { .. } => LIMITS,
             Self::Report => Self::Look { seconds: 120 }.limits(),
+            // The owner waits for the end of the command. Without an answer the yard stays.
+            Self::AfterRun | Self::Inspect | Self::Recheck | Self::Confirm => {
+                Self::Look { seconds: 300 }.limits()
+            }
             Self::Look { seconds } => YardLimits {
                 runtime_limit_secs: seconds,
                 ..LIMITS
             },
+        }
+    }
+
+    /// The numbers of the places that it may take, in the order in which it tries them. The deletion
+    /// after a run and the looks of `prune` can take minutes in a big yard and never take the first
+    /// place. So they do not hold up the report at the end of every other run.
+    fn places(self, slots: usize) -> RangeInclusive<usize> {
+        match self {
+            Self::AfterRun | Self::Inspect | Self::Recheck | Self::Confirm => {
+                slots.clamp(1, 2)..=slots
+            }
+            Self::Handover
+            | Self::Report
+            | Self::Result
+            | Self::Look { .. }
+            | Self::Checkpoint
+            | Self::Undo { .. } => 1..=slots,
         }
     }
 }
@@ -335,6 +440,11 @@ struct Request {
     /// For the commands in a refusal.
     #[serde(default)]
     place: printed::Place,
+    /// Only for [`Job::AfterRun`].
+    after: Option<AfterRun>,
+    /// Only for [`Job::Recheck`] and [`Job::Confirm`], and read again here.
+    #[serde(default)]
+    token: Option<String>,
 }
 
 fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> {
@@ -343,6 +453,18 @@ fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> 
         return Err(invalid(format!("Offline message exceeds {limit} bytes.")));
     }
     Ok(bytes)
+}
+
+/// What the service writes back: the value of its job, or its refusal. [`read_reply`] reads it.
+/// No older form is ever read: each caller starts the service from its own program file.
+fn reply(answer: &SandyardResult<serde_json::Value>) -> SandyardResult<Vec<u8>> {
+    encode(answer, REPLY)
+}
+
+/// The value or the refusal that [`reply`] has written. The outer error means that no whole answer is
+/// there, see [`whole_answer`].
+fn read_reply<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> SandyardResult<SandyardResult<T>> {
+    serde_json::from_slice(bytes).map_err(invalid)
 }
 
 /// Called only by the hidden role. Reconstruct the layout and reread metadata under the lock.
@@ -366,61 +488,121 @@ pub fn role() -> SandyardResult<()> {
         printed::set(request.place);
         let limits = request.job.limits();
         service::verify_active_cgroup_limits(&limits)?;
+        verify_offline_cpu_weight()?;
+        // It lives as long as this service, and a wrong file ends the service here.
+        let nono = nono::KeptNono::at(&request.nono);
+        nono.for_a_wall()?;
         let project = match request.job {
-            Job::Handover | Job::Report => {
+            Job::Handover | Job::Report | Job::Result => {
                 crate::yards::identify_project_to_use(&request.paths, &request.project)?
             }
-            Job::Checkpoint | Job::Undo => crate::yards::identify_project(&request.project)?,
-            Job::Look { .. } => crate::yards::identify_project_of(
+            Job::Checkpoint | Job::Undo { .. } => crate::yards::identify_project(&request.project)?,
+            Job::Look { .. } | Job::AfterRun | Job::Inspect | Job::Recheck | Job::Confirm => {
+                crate::yards::identify_project_of(
+                    &request.paths,
+                    &request.project,
+                    Some(&request.yard),
+                )?
+            }
+        };
+        let (layout, lock) = match request.job {
+            // Repairs nothing, and finishes nothing that another command has begun.
+            Job::Inspect | Job::Recheck | Job::Confirm => {
+                crate::yards::lock_yard_as_it_is(&request.paths, &project, &request.yard)?
+            }
+            _ => crate::yards::lock_existing_yard(
                 &request.paths,
-                &request.project,
+                &project,
+                None,
                 Some(&request.yard),
             )?,
         };
-        let (layout, lock) =
-            crate::yards::lock_existing_yard(&request.paths, &project, None, Some(&request.yard))?;
         match request.job {
-            Job::Handover => serde_json::to_value(crate::handover::handover_locked(
+            Job::Inspect => serde_json::to_value(inspect_held(
+                &request.paths,
+                &project,
                 &layout,
                 &lock,
                 &limits,
-                &request.nono,
-                true,
+                &nono,
+            )),
+            Job::Recheck => {
+                let token = request.token.as_deref();
+                let token: ReviewToken = token.ok_or_else(|| invalid("No token."))?.parse()?;
+                serde_json::to_value(recheck_held(
+                    &request.paths,
+                    &project,
+                    &layout,
+                    &lock,
+                    &limits,
+                    &nono,
+                    &token,
+                ))
+            }
+            Job::Confirm => {
+                let token = request.token.as_deref();
+                let token: ReviewToken = token.ok_or_else(|| invalid("No token."))?.parse()?;
+                serde_json::to_value(remove_reviewed(
+                    &request.paths,
+                    &project,
+                    &layout,
+                    lock,
+                    &limits,
+                    &nono,
+                    &token,
+                ))
+            }
+            Job::Handover => serde_json::to_value(crate::handover::handover_locked(
+                &layout, &lock, &limits, &nono,
             )?),
             Job::Report => serde_json::to_value(crate::report::after_a_run_locked(
+                &layout, &lock, &limits, &nono,
+            )?),
+            Job::Result => serde_json::to_value(crate::result::facts_locked(
+                &request.paths,
+                &project,
                 &layout,
                 &lock,
                 &limits,
-                &request.nono,
+                &nono,
             )?),
-            Job::Look { .. } => serde_json::to_value(crate::delete::look_locked(
-                &layout,
-                &lock,
-                &limits,
-                &request.nono,
-            )?),
+            Job::Look { .. } => {
+                serde_json::to_value(crate::delete::look_locked(&layout, &lock, &limits, &nono)?)
+            }
+            Job::AfterRun => {
+                let after = request.after.as_ref();
+                let after = after.ok_or_else(|| invalid("A question about no run."))?;
+                serde_json::to_value(remove_after_its_run(
+                    &request.paths,
+                    &project,
+                    &layout,
+                    lock,
+                    after,
+                    &limits,
+                    &nono,
+                ))
+            }
             Job::Checkpoint => serde_json::to_value(crate::checkpoint::checkpoint_locked(
                 &request.paths,
                 &project,
                 &layout,
                 &lock,
                 &limits,
-                &request.nono,
+                &nono,
             )?),
-            Job::Undo => serde_json::to_value(crate::checkpoint::undo_locked(
+            Job::Undo { asked } => serde_json::to_value(crate::checkpoint::undo_locked(
                 &request.paths,
                 &project,
                 &layout,
                 &lock,
                 &limits,
-                &request.nono,
+                &nono,
+                asked,
             )?),
         }
         .map_err(invalid)
     };
-    io::stdout()
-        .write_all(&encode(&work(), REPLY)?)
-        .map_err(invalid)
+    io::stdout().write_all(&reply(&work())?).map_err(invalid)
 }
 
 pub(crate) fn start(
@@ -438,6 +620,28 @@ pub(crate) fn report(
     project: &Path,
 ) -> SandyardResult<String> {
     call(Job::Report, paths, yard, project)
+}
+
+/// The facts for [`crate::result`]. Ctrl-C ends the command, but only after the service has ended and
+/// its unfinished folder is gone.
+pub(crate) fn result(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+) -> SandyardResult<crate::result::YardResult> {
+    terminal::hold_interrupts();
+    let (send, answer) = std::sync::mpsc::channel();
+    let (paths, yard, project) = (paths.clone(), yard.clone(), project.to_owned());
+    let place = printed::place();
+    std::thread::spawn(move || {
+        printed::set(place);
+        let _ = send.send(call(Job::Result, &paths, &yard, &project));
+    });
+    let (answer, was_interrupted) = wait_or_stop(&answer);
+    if was_interrupted {
+        terminal::end_by_interrupt();
+    }
+    answer.unwrap_or_else(|| Err(invalid("The offline yard gave no result.")))
 }
 
 /// Looks into every copy of the yard, and ends after this time. Nothing is changed.
@@ -459,44 +663,467 @@ pub(crate) fn checkpoint(
     call(Job::Checkpoint, paths, yard, project)
 }
 
-/// Duplicates the newest checkpoint of one copy into a fresh folder and swaps it in.
-pub(crate) fn undo(paths: &SandyardPaths, yard: &YardId, project: &Path) -> SandyardResult<String> {
-    call(Job::Undo, paths, yard, project)
+/// Duplicates a checkpoint of one copy into a fresh folder and swaps it in: the one with this number, or
+/// the newest.
+pub(crate) fn undo(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    asked: Option<u64>,
+) -> SandyardResult<crate::checkpoint::Undone> {
+    call(Job::Undo { asked }, paths, yard, project)
 }
 
-fn call<T: serde::de::DeserializeOwned>(
+/// Removes the yard of a run that has ended, unless something in it speaks against it. After an error
+/// nobody knows whether it is gone.
+pub(crate) fn remove_after_run(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    after: AfterRun,
+) -> SandyardResult<Retention> {
+    call_about(Job::AfterRun, paths, yard, project, Some(after), None)
+}
+
+/// Finds every reason to keep a stopped yard in its own offline service, under the lock of the yard.
+/// Nothing in the yard is repaired, written or removed. An error means that nobody knows, and the
+/// yard stays.
+pub fn inspect(paths: &SandyardPaths, yard: &YardId, project: &Path) -> SandyardResult<Inspection> {
+    call(Job::Inspect, paths, yard, project)
+}
+
+/// Inspects the yard again in the same way, under its lock, and compares what it finds with a
+/// review token from an earlier list. An error means that nobody knows, and the yard stays.
+pub(crate) fn recheck(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    token: &ReviewToken,
+) -> SandyardResult<Rechecked> {
+    let token = Some(token.to_string());
+    call_about(Job::Recheck, paths, yard, project, None, token)
+}
+
+/// Removes the yard if it is still exactly what the review token stands for, see
+/// [`remove_reviewed`]. After an error nobody knows whether it is gone.
+pub(crate) fn confirm(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    token: &ReviewToken,
+) -> SandyardResult<Confirmed> {
+    let token = Some(token.to_string());
+    call_about(Job::Confirm, paths, yard, project, None, token)
+}
+
+/// Set by [`wait_or_stop`] when Ctrl-C arrives while a worker thread is waiting for an offline
+/// place, so the worker stops waiting at once instead of starting a service later.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Waits for a thread that asks an offline service something. The caller holds Ctrl-C back, so here it
+/// stops the service. This still waits for the end of it: only then is it certain what it has done, and
+/// only then are its name and the yard free. Also returns whether there was a Ctrl-C.
+pub(crate) fn wait_or_stop<T>(answer: &Receiver<T>) -> (Option<T>, bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STOPPING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = Reset;
+    let mut since: Option<Instant> = None;
+    loop {
+        let answer = answer.recv_timeout(Duration::from_millis(20));
+        // Also when the answer is there: the Ctrl-C can have come first.
+        if terminal::was_interrupted() {
+            since.get_or_insert_with(Instant::now);
+            STOPPING.store(true, Ordering::SeqCst);
+        }
+        match answer {
+            Ok(answer) => return (Some(answer), since.is_some()),
+            Err(RecvTimeoutError::Disconnected) => return (None, since.is_some()),
+            Err(RecvTimeoutError::Timeout) => (),
+        }
+        if let Some(since) = since {
+            if since.elapsed() > STOP_TIME {
+                return (None, true);
+            }
+            // Again and again, because the service may just be starting.
+            let _ = service::manager("/usr/bin/systemctl", &["stop", &unit()]);
+        }
+    }
+}
+
+/// What the service has written back, or `None` after an error of `systemd-run`. For systemd it is a
+/// success when somebody stops a service, for example after Ctrl-C, so only a whole answer shows that
+/// the service has come to its end and has cleaned up. Otherwise this does it.
+fn whole_answer<T: serde::de::DeserializeOwned>(
     job: Job,
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
-) -> SandyardResult<T> {
-    // The same question as before a run, because an offline yard needs the same helper and rule.
-    if let Some(problem) = crate::setup::installation_problem() {
-        return Err(problem);
+    is_success: bool,
+    received: SandyardResult<Vec<u8>>,
+) -> Option<SandyardResult<T>> {
+    let answer = is_success.then(|| received.and_then(|bytes| read_reply(&bytes)));
+    if !matches!(answer, Some(Ok(_))) {
+        // The service was stopped in the middle, and what it has written can be large. A look
+        // writes next to nothing, and it removes nothing.
+        if matches!(job, Job::Handover | Job::Report | Job::Result)
+            && let Ok(project) = crate::yards::identify_project(project)
+            && let Ok((layout, lock)) =
+                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
+            && let Err(e) = crate::handover::cleanup_handover(&layout, &lock)
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "Sandyard could not delete the unfinished review: {}",
+                e.message
+            );
+        }
+        if matches!(job, Job::Checkpoint | Job::Undo { .. })
+            && let Ok(project) = crate::yards::identify_project(project)
+            && let Ok((layout, lock)) =
+                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
+            && let Err(e) = crate::checkpoint::cleanup_interrupted(&layout, &lock)
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "Sandyard could not delete the unfinished checkpoint files: {}",
+                e.message
+            );
+        }
     }
-    let limits = job.limits();
-    let mut request = encode(
-        &Request {
-            job,
-            paths: paths.clone(),
-            yard: yard.clone(),
-            project: project.into(),
-            nono: nono::locate_and_verify_nono()?.path().into(),
-            place: printed::place(),
-        },
-        MESSAGE,
-    )?;
-    request.push(b'\n');
-    let exe = env::current_exe().map_err(invalid)?;
-    let program = crate::service::executable(&exe)?;
+    answer.map(|answer| answer.and_then(|answer| answer))
+}
+
+/// What the owner hears when the service takes long.
+fn still_at_work(job: Job) -> &'static str {
+    match job {
+        Job::Handover => {
+            "Sandyard is still preparing the commits for review. Ctrl-C ends this \
+             command, and nothing is lost."
+        }
+        Job::Report => {
+            "Sandyard is still looking at the work in the yard. Ctrl-C ends only \
+             this look, and nothing is lost."
+        }
+        Job::Result => {
+            "Sandyard is still looking at the work in the yard. Ctrl-C ends this \
+             command, and nothing is lost."
+        }
+        Job::Look { .. } => {
+            "Sandyard is still looking for work in the yard. Ctrl-C ends this \
+             command, and nothing is lost."
+        }
+        Job::AfterRun => {
+            "Sandyard is still looking whether the yard holds work. Ctrl-C ends \
+             this look. The yard then stays, unless its deletion has begun."
+        }
+        Job::Inspect | Job::Recheck => {
+            "Sandyard is still looking for work in the yard. Ctrl-C ends this \
+             look, and nothing is changed."
+        }
+        Job::Confirm => {
+            "Sandyard is still checking the yard before it removes it. Ctrl-C \
+             ends this command. The yard then stays, unless its removal has \
+             begun."
+        }
+        Job::Checkpoint => {
+            "Sandyard is still saving the checkpoint. Ctrl-C ends this command, \
+             and the copy stays as it is."
+        }
+        Job::Undo { .. } => {
+            "Sandyard is still restoring the checkpoint. Ctrl-C ends this \
+             command, and the copy is either still the old one or already the \
+             restored one."
+        }
+    }
+}
+
+/// For the end of a service after Ctrl-C.
+const STOP_TIME: Duration = Duration::from_secs(10);
+/// At most this many offline services run at once, so ten ending yards do not flood the computer.
+/// [`Job::places`] says which of them a job may take.
+const SLOTS: usize = 2;
+/// After this time waiting for a place, the owner hears one sentence on standard error.
+const WAIT_QUIET: Duration = Duration::from_secs(1);
+/// The line is a courtesy, not a wall: after two minutes a command proceeds without a place.
+pub(crate) const WAIT_MAX: Duration = Duration::from_secs(120);
+/// How often a waiting command tries the places again.
+const WAIT_POLL: Duration = Duration::from_millis(20);
+/// Shown at most once per command on standard error when all offline places are busy.
+pub(crate) const WAIT_MESSAGE: &str =
+    "Sandyard is waiting for another offline command to finish; Ctrl-C ends this wait.";
+
+/// Total nanoseconds this process spent waiting for an offline place, so callers with their own
+/// budgets (such as `prune`'s 10-minute list limit) do not count queue wait against work time.
+static WAITED_NANOS: AtomicU64 = AtomicU64::new(0);
+/// Ensures [`WAIT_MESSAGE`] is printed at most once per command across repeated offline calls
+/// (`prune`, `prune --yes`, `run --rm`).
+static TOLD_WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn waited() -> Duration {
+    waited_from(&WAITED_NANOS)
+}
+
+fn waited_from(counter: &AtomicU64) -> Duration {
+    Duration::from_nanos(counter.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) fn record_wait_for_test(duration: Duration) {
+    record_wait_to(&WAITED_NANOS, duration);
+}
+
+fn record_wait_to(counter: &AtomicU64, duration: Duration) {
+    let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(nanos))
+    });
+}
+
+fn tell_once_with(flag: &AtomicBool, mut tell: impl FnMut()) {
+    if !flag.swap(true, Ordering::SeqCst) {
+        tell();
+    }
+}
+
+fn tell_waiting_once() {
+    tell_once_with(&TOLD_WAITING, || {
+        // Nobody may hear it any more, and `eprintln!` would panic.
+        let _ = writeln!(io::stderr(), "{WAIT_MESSAGE}");
+    });
+}
+
+/// One of the places for an offline service. The kernel releases its lock as soon as the process
+/// drops this value or dies, leaving nothing that someone must delete.
+#[derive(Debug)]
+struct OfflinePlace {
+    file: File,
+}
+
+impl Drop for OfflinePlace {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// All offline services of this user share the same places, whatever `XDG_RUNTIME_DIR` says.
+fn slots_dir() -> SandyardResult<PathBuf> {
+    let uid = fs::metadata("/proc/self").map_err(invalid)?.uid();
+    Ok(PathBuf::from(format!("/run/user/{uid}")))
+}
+
+fn open_slot(dir: &File, name: &str) -> SandyardResult<File> {
+    let path = folders::pinned(dir).join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)
+        .map_err(folders::error)?;
+    let meta = file.metadata().map_err(folders::error)?;
+    folders::owned(&meta)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+        return Err(folders::refuse(
+            "The offline queue lock file must be a private regular file (0600).",
+        ));
+    }
+    Ok(file)
+}
+
+fn stop_waiting() -> SandyardResult<()> {
+    terminal::asked_to_end()?;
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(invalid("Interrupted while waiting for an offline command."));
+    }
+    Ok(())
+}
+
+/// Takes the first free one of the kernel-locked `places` in `dir_path`. When all are held, waits at
+/// most `max_wait` until one is free or `stop` returns an error, calling `tell` once after
+/// `quiet`. Returns `Ok(None)` when `max_wait` elapses so a stopped or wedged holder never blocks
+/// other commands indefinitely.
+#[cfg(test)]
+fn acquire_place_in(
+    dir_path: &Path,
+    slots: usize,
+    quiet: Duration,
+    max_wait: Duration,
+    stop: impl Fn() -> SandyardResult<()>,
+    tell: impl FnMut(),
+) -> SandyardResult<Option<OfflinePlace>> {
+    acquire_place_with(
+        dir_path,
+        1..=slots,
+        quiet,
+        max_wait,
+        &WAITED_NANOS,
+        stop,
+        tell,
+    )
+}
+
+fn acquire_place_with(
+    dir_path: &Path,
+    places: RangeInclusive<usize>,
+    quiet: Duration,
+    max_wait: Duration,
+    waited_counter: &AtomicU64,
+    stop: impl Fn() -> SandyardResult<()>,
+    mut tell: impl FnMut(),
+) -> SandyardResult<Option<OfflinePlace>> {
+    stop()?;
+    if places.is_empty() {
+        return Ok(None);
+    }
+    let Some(dir) = folders::optional_anchor(dir_path)? else {
+        return Err(Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            format!("Cannot open {dir_path:?} for offline commands."),
+        )
+        .with_hint(
+            "The systemd of your user does not run. Log in directly as this user, for example at \
+             the desktop or with SSH, and not with `su` or `sudo`.",
+        ));
+    };
+    folders::private(&dir).map_err(folders::at(dir_path))?;
+    let names: Vec<String> = places
+        .map(|n| format!("sandyard-offline-{n}.lock"))
+        .collect();
+    let mut files: Vec<File> = names
+        .iter()
+        .map(|name| open_slot(&dir, name))
+        .collect::<SandyardResult<_>>()?;
+    let begin = Instant::now();
+    let mut waited = false;
+    let mut told = false;
+    loop {
+        stop()?;
+        for (index, name) in names.iter().enumerate() {
+            match files[index].try_lock() {
+                Ok(()) => {
+                    // Confirm the locked descriptor is still the live directory entry.
+                    let same = folders::child(&dir, Path::new(name))
+                        .and_then(|current| Ok((current.metadata()?, files[index].metadata()?)))
+                        .is_ok_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+                    if same {
+                        let place = OfflinePlace {
+                            file: files.swap_remove(index),
+                        };
+                        stop()?;
+                        if waited {
+                            record_wait_to(waited_counter, begin.elapsed());
+                        }
+                        return Ok(Some(place));
+                    }
+                    let _ = files[index].unlock();
+                    files[index] = open_slot(&dir, name)?;
+                }
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(folders::error(e)),
+            }
+        }
+        let elapsed = begin.elapsed();
+        if elapsed >= max_wait {
+            stop()?;
+            if waited {
+                record_wait_to(waited_counter, elapsed);
+            }
+            return Ok(None);
+        }
+        if !told && elapsed >= quiet {
+            told = true;
+            tell();
+        }
+        waited = true;
+        thread::sleep(WAIT_POLL);
+    }
+}
+
+/// Queue parameters, overridable only in debug builds for measurements and control tests.
+fn queue_settings(paths: &SandyardPaths) -> (usize, Duration) {
+    #[cfg(debug_assertions)]
+    if let Ok(text) = fs::read_to_string(paths.config_file.with_file_name("test-offline-queue")) {
+        let mut slots = SLOTS;
+        let mut max_wait = WAIT_MAX;
+        for token in text.split_whitespace() {
+            if token == "off" {
+                slots = 0;
+            } else if let Some(ms) = token.strip_prefix("wait=")
+                && let Ok(ms) = ms.parse::<u64>()
+            {
+                max_wait = Duration::from_millis(ms);
+            } else if let Ok(n) = token.parse::<usize>()
+                && (1..=16).contains(&n)
+            {
+                slots = n;
+            }
+        }
+        return (slots, max_wait);
+    }
+    let _ = paths;
+    (SLOTS, WAIT_MAX)
+}
+
+fn verify_offline_cpu_weight() -> SandyardResult<()> {
+    let membership = fs::read_to_string("/proc/self/cgroup").map_err(|_| {
+        Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            "Cannot read service membership.",
+        )
+    })?;
+    let group = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or_else(|| Refusal::new(RefusalKind::LimitsNotEnforced, "Missing unified cgroup."))?;
+    check_cpu_weight(&Path::new("/sys/fs/cgroup").join(group))
+}
+
+fn check_cpu_weight(dir: &Path) -> SandyardResult<()> {
+    let actual = fs::read_to_string(dir.join("cpu.weight")).map_err(|e| {
+        let refusal = Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            format!("Cannot read cpu.weight in {dir:?}. {e}"),
+        );
+        if e.kind() == io::ErrorKind::NotFound {
+            refusal.with_hint(service::controller_hint("cpu"))
+        } else {
+            refusal
+        }
+    })?;
+    if actual.trim() != crate::budget::CPU_WEIGHT.to_string() {
+        return Err(Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            format!(
+                "{dir:?} cpu.weight expected {}, found {:?}.",
+                crate::budget::CPU_WEIGHT,
+                actual.trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn unit() -> String {
+    // No `@`: for such a name systemd makes a slice of its own, which stays when the service ends.
+    format!("sandyard-offline-{}.service", std::process::id())
+}
+
+fn systemd_run_command(
+    unit_name: &str,
+    limits: &YardLimits,
+    runtime_dir: &std::ffi::OsStr,
+    program: &str,
+) -> Command {
     let mut command = Command::new("/usr/bin/systemd-run");
     command
         .env_clear()
         .env("LC_ALL", "C")
-        .env(
-            "XDG_RUNTIME_DIR",
-            env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("No user runtime directory."))?,
-        )
+        .env("XDG_RUNTIME_DIR", runtime_dir)
         .args([
             "--user",
             "--wait",
@@ -513,10 +1140,14 @@ fn call<T: serde::de::DeserializeOwned>(
             "-p",
             "TimeoutStopSec=2",
         ])
-        .arg(format!("--unit=sandyard-offline@{}", std::process::id()))
+        .arg(format!("--unit={unit_name}"))
         .arg(format!("--property=MemoryMax={}", limits.memory_bytes))
         .arg(format!("--property=TasksMax={}", limits.max_processes))
         .arg(format!("--property=CPUQuota={}%", limits.cpu_quota_percent))
+        .arg(format!(
+            "--property=CPUWeight={}",
+            crate::budget::CPU_WEIGHT
+        ))
         .arg(format!(
             "--property=RuntimeMaxSec={}",
             limits.runtime_limit_secs
@@ -529,8 +1160,68 @@ fn call<T: serde::de::DeserializeOwned>(
             command.arg(pair);
         }
     }
+    command.args([program, ROLE]);
+    command
+}
+
+fn call<T: serde::de::DeserializeOwned>(
+    job: Job,
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+) -> SandyardResult<T> {
+    call_about(job, paths, yard, project, None, None)
+}
+
+struct QueueConfig<'a> {
+    dir_path: &'a Path,
+    places: RangeInclusive<usize>,
+    quiet: Duration,
+    max_wait: Duration,
+    waited: &'a AtomicU64,
+}
+
+/// Core lifecycle for an offline call: acquire a place before work starts, run the service, and
+/// drop the place before cleanup/finalization can acquire any yard lock.
+fn call_about_in<R, T>(
+    queue: QueueConfig<'_>,
+    stop: impl Fn() -> SandyardResult<()>,
+    tell: impl FnMut(),
+    run_service: impl FnOnce() -> SandyardResult<R>,
+    finish: impl FnOnce(R) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    let remaining = queue.max_wait.saturating_sub(waited_from(queue.waited));
+    let place = acquire_place_with(
+        queue.dir_path,
+        queue.places,
+        queue.quiet,
+        remaining,
+        queue.waited,
+        stop,
+        tell,
+    )?;
+    let ran = run_service()?;
+    // Free the place before `finish` (`whole_answer`) takes a yard lock to clean up an interrupted
+    // run.
+    drop(place);
+    finish(ran)
+}
+
+/// How the service ended, its answer, and what it said besides.
+type Asked = (
+    io::Result<ExitStatus>,
+    SandyardResult<Vec<u8>>,
+    SandyardResult<Vec<u8>>,
+);
+
+/// Gives the service its request and waits for its end. `tell` hears at once when it waits for the disk.
+fn ask_service(
+    mut command: Command,
+    request: &[u8],
+    job: Job,
+    tell: &mut (dyn FnMut(&str) + Send),
+) -> SandyardResult<Asked> {
     let mut child = command
-        .args([program, ROLE])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -543,11 +1234,16 @@ fn call<T: serde::de::DeserializeOwned>(
         // The service ends with this input, so it stays open until `systemd-run` has ended.
         let ended = scope.spawn(|| {
             // A service without its whole request says so in its reply.
-            let _ = input.write_all(&request);
+            let _ = input.write_all(request);
             let ended = child.wait();
             drop(input);
             ended
         });
+        let errors = Heard {
+            from: errors,
+            line: vec![],
+            tell,
+        };
         let reader = scope.spawn(|| bounded(errors, MESSAGE));
         let (done, wait) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
@@ -556,78 +1252,131 @@ fn call<T: serde::de::DeserializeOwned>(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
                 // Nobody may hear it any more, and `eprintln!` would panic.
-                let _ = writeln!(
-                    io::stderr(),
-                    "{}",
-                    match job {
-                        Job::Handover =>
-                            "Sandyard is still preparing the commits for review. Ctrl-C ends this \
-                             command, and nothing is lost.",
-                        Job::Report =>
-                            "Sandyard is still looking at the work in the yard. Ctrl-C ends only \
-                             this look, and nothing is lost.",
-                        Job::Look { .. } =>
-                            "Sandyard is still looking for work in the yard. Ctrl-C ends this \
-                             command, and nothing is lost.",
-                        Job::Checkpoint =>
-                            "Sandyard is still saving the checkpoint. Ctrl-C ends this command, \
-                             and the copy stays as it is.",
-                        Job::Undo =>
-                            "Sandyard is still restoring the checkpoint. Ctrl-C ends this \
-                             command, and the old copy stays as it was.",
-                    }
-                );
+                let _ = writeln!(io::stderr(), "{}", still_at_work(job));
             }
         });
         let reply = bounded(output, REPLY);
         drop(done);
         (ended.join().unwrap(), reply, reader.join().unwrap())
     });
-    let ended = ended.map_err(invalid)?;
-    if !ended.success() {
-        // The service was stopped in the middle, and what it has written can be large. A look
-        // writes next to nothing, and it removes nothing.
-        if matches!(job, Job::Handover | Job::Report)
-            && let Ok(project) = crate::yards::identify_project(project)
-            && let Ok((layout, lock)) =
-                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
-            && let Err(e) = crate::handover::cleanup_handover(&layout, &lock)
-        {
-            let _ = writeln!(
-                io::stderr(),
-                "Sandyard could not delete the unfinished review: {}",
-                e.message
-            );
+    Ok((ended, received, log))
+}
+
+/// What a service says besides its answer is only for the case that it gives none. But when it waits for
+/// the disk of the project, that can take minutes, and the owner must hear it meanwhile.
+struct Heard<'a, R> {
+    from: R,
+    line: Vec<u8>,
+    tell: &'a mut (dyn FnMut(&str) + Send),
+}
+
+impl<R: Read> Read for Heard<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let got = self.from.read(buffer)?;
+        for &byte in &buffer[..got] {
+            if byte != b'\n' {
+                self.line.push(byte);
+                continue;
+            }
+            if crate::land::is_slow(&self.line) {
+                (self.tell)(&String::from_utf8_lossy(&self.line));
+            }
+            self.line.clear();
         }
-        if matches!(job, Job::Checkpoint | Job::Undo)
-            && let Ok(project) = crate::yards::identify_project(project)
-            && let Ok((layout, lock)) =
-                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
-            && let Err(e) = crate::checkpoint::cleanup_interrupted(&layout, &lock)
-        {
-            let _ = writeln!(
-                io::stderr(),
-                "Sandyard could not delete the unfinished checkpoint files: {}",
-                e.message
-            );
-        }
-        let text = crate::escape::escape_untrusted(&log?, 2048);
-        let end = how_it_ended(&ended, &text);
-        let what = match job {
-            Job::Checkpoint => "The offline yard, which saves the checkpoint,",
-            Job::Undo => "The offline yard, which restores the checkpoint,",
-            _ => "The offline yard, in which Git reads the agent's copy,",
-        };
-        return Err(invalid(format!("{what} {end}")).with_hint(match job {
-            // `diff` has more time, and the run is over.
-            Job::Report => format!(
-                "To see the work in the yard: {}",
-                printed::here("sandyard diff")
-            ),
-            _ => "Try again. `sandyard check` says whether the walls work on this computer.".into(),
-        }));
+        Ok(got)
     }
-    serde_json::from_slice(&received?).map_err(invalid)?
+}
+
+fn call_about<T: serde::de::DeserializeOwned>(
+    job: Job,
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    after: Option<AfterRun>,
+    token: Option<String>,
+) -> SandyardResult<T> {
+    // The same question as before a run, because an offline yard needs the same helper and rule.
+    if let Some(problem) = crate::setup::installation_problem() {
+        return Err(problem);
+    }
+    let runtime_dir =
+        env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("No user runtime directory."))?;
+    let exe = env::current_exe().map_err(invalid)?;
+    let program = crate::service::executable(&exe)?;
+    let (slots, max_wait) = queue_settings(paths);
+    let slots_folder = slots_dir()?;
+    call_about_in(
+        QueueConfig {
+            dir_path: &slots_folder,
+            places: job.places(slots),
+            quiet: WAIT_QUIET,
+            max_wait,
+            waited: &WAITED_NANOS,
+        },
+        stop_waiting,
+        tell_waiting_once,
+        || {
+            let limits = job.limits();
+            let mut request = encode(
+                &Request {
+                    job,
+                    paths: paths.clone(),
+                    yard: yard.clone(),
+                    project: project.into(),
+                    // The service checks it, before its first wall.
+                    nono: nono::locate_nono()?,
+                    place: printed::place(),
+                    after,
+                    token,
+                },
+                MESSAGE,
+            )?;
+            request.push(b'\n');
+            stop_waiting()?;
+            let command = systemd_run_command(&unit(), &limits, &runtime_dir, program);
+            ask_service(command, &request, job, &mut |line| {
+                // Nobody may hear it any more, and `eprintln!` would panic.
+                let _ = writeln!(io::stderr(), "{line}");
+            })
+        },
+        |(ended, received, log)| {
+            let ended = ended.map_err(invalid)?;
+            let answer = whole_answer(job, paths, yard, project, ended.success(), received);
+            answer.unwrap_or_else(|| {
+                let text = crate::escape::escape_untrusted(&log?, 2048);
+                let end = how_it_ended(&ended, &text);
+                let what = match job {
+                    Job::Checkpoint => "The offline yard, which saves the checkpoint,",
+                    Job::Undo { .. } => "The offline yard, which restores the checkpoint,",
+                    _ => "The offline yard, in which Git reads the agent's copy,",
+                };
+                let runtime = Some(Path::new(&runtime_dir));
+                let too_long = service::too_long_for_a_socket(&text, runtime, 0);
+                let mut refusal = invalid(format!("{what} {end}")).with_hint(match job {
+                    _ if let Some(hint) = too_long => hint,
+                    // `diff` has more time, and the run is over.
+                    Job::Report => format!(
+                        "To see the work in the yard: {}",
+                        printed::here("sandyard diff")
+                    ),
+                    _ => {
+                        "Try again. `sandyard check` says whether the walls work on this computer."
+                            .into()
+                    }
+                });
+                // Only these answers tell a limit of time apart from an error.
+                if matches!(job, Job::Recheck | Job::Confirm) && ran_out_of_time(&text) {
+                    refusal.code = OUT_OF_TIME.into();
+                }
+                Err(refusal)
+            })
+        },
+    )
+}
+
+/// Whether `systemd-run` says that the service has reached its time limit.
+fn ran_out_of_time(text: &str) -> bool {
+    !text.contains("oom-kill") && text.contains("timeout")
 }
 
 /// The end of the sentence about the offline yard. `text` is what `systemd-run` has said.
@@ -635,7 +1384,7 @@ fn how_it_ended(ended: &std::process::ExitStatus, text: &str) -> String {
     use std::os::unix::process::ExitStatusExt;
     match () {
         () if text.contains("oom-kill") => "needed more memory than it may use.".into(),
-        () if text.contains("timeout") => "needed more time than it may use.".into(),
+        () if ran_out_of_time(text) => "needed more time than it may use.".into(),
         // Then the text has only the name of the service.
         () if ended.signal().is_some() => "was ended by another program.".into(),
         () => format!("ended with an error: {text}"),
@@ -644,12 +1393,175 @@ fn how_it_ended(ended: &std::process::ExitStatus, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::how_it_ended;
+    use super::{Job, how_it_ended, invalid, reply, still_at_work, wait_or_stop, whole_answer};
+    use crate::nono_words::CLOSE;
+    use crate::{
+        delete::retention::{Inspection, Retention},
+        result::tests::Case,
+        terminal,
+        types::{LandResult, SafeGitOutput, SandyardResult},
+    };
+    use std::{
+        fs::File,
+        os::{
+            fd::{AsRawFd, RawFd},
+            unix::{net::UnixStream, process::CommandExt},
+        },
+        path::Path,
+        process::{Command, Output, Stdio},
+        time::{Duration, Instant},
+    };
+
+    /// How a program ends in the place of a wall, and how long it took.
+    fn end_of(script: &str, limit: Duration) -> (SandyardResult<SafeGitOutput>, Duration) {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", script]).stdin(Stdio::null());
+        shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+        shell.process_group(0);
+        let _guard = crate::yards::FORK_GUARD.read().unwrap();
+        let begin = Instant::now();
+        let end = super::run_child(shell, limit, || Ok(()), |pipe| super::bounded(pipe, 1024));
+        (end, begin.elapsed())
+    }
+
+    #[test]
+    fn a_wall_that_closes_its_output_and_goes_on_ends_at_its_time_limit() {
+        let (long, short) = (Duration::from_secs(20), Duration::from_secs(1));
+        let (end, took) = end_of("echo out; exec >&- 2>&-; sleep 0.3; exit 3", long);
+        let end = end.unwrap();
+        assert_eq!((end.status_code, &*end.stdout), (3, &b"out\n"[..]));
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("process");
+        let script = format!(
+            "echo $$ > '{}'; exec >&- 2>&-; exec sleep 60",
+            note.display()
+        );
+        let (end, took) = end_of(&script, short);
+        let e = end.map(|end| end.status_code).unwrap_err();
+        assert!(
+            e.message.contains("time limit of 1 seconds"),
+            "{}",
+            e.message
+        );
+        assert!(took >= short && took < long, "{took:?}");
+        let process = std::fs::read_to_string(note).unwrap();
+        assert!(!Path::new("/proc").join(process.trim()).exists());
+    }
+
+    /// The service waits for the disk, and goes on here only when the owner has heard it. Its other words
+    /// stay for the case of an error, also when they begin like that.
+    #[test]
+    fn the_owner_hears_at_once_that_a_service_waits_for_the_disk() {
+        let folder = tempfile::tempdir().unwrap();
+        let heard = folder.path().join("heard");
+        let begin = "Sandyard waits until the disk of your project has everything. This takes longer while \
+                     other programs write a lot. ";
+        for then in [
+            "Ctrl-C stops it, and nothing has been deleted.",
+            "Ctrl-C stops it, and the agent's copy is as it was.",
+            "After Ctrl-C, `sandyard land` goes on with it.",
+        ] {
+            let script = "read -r request; printf '%s\\n%sRun this.\\n%s' \"$request\" \"$1\" \"$1\" >&2
+                          sleep 0.1; printf '%s\\n' \"$2\" >&2
+                          n=0; while [ ! -e \"$3\" ]; do n=$((n + 1)); [ $n -lt 200 ] || exit 3; sleep 0.05; done
+                          printf answer";
+            let mut service = Command::new("/bin/sh");
+            service.args(["-c", script, "sh", begin, then]).arg(&heard);
+            let mut lines = vec![];
+            let _guard = crate::yards::FORK_GUARD.read().unwrap();
+            let asked = super::ask_service(service, b"words\n", Job::Confirm, &mut |line| {
+                lines.push(line.to_owned());
+                File::create(&heard).unwrap();
+            });
+            let (ended, answer, log) = asked.unwrap();
+            assert_eq!(ended.unwrap().code(), Some(0), "nobody has heard it");
+            assert_eq!(answer.unwrap(), b"answer");
+            let line = format!("{begin}{then}");
+            assert_eq!(lines, [&line[..]]);
+            let all = format!("words\n{begin}Run this.\n{line}\n");
+            assert_eq!(String::from_utf8(log.unwrap()).unwrap(), all);
+            std::fs::remove_file(&heard).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_service_that_was_stopped_leaves_no_folder_whatever_systemd_says() {
+        let case = Case::new();
+        let folder = case
+            .layout
+            .review_repo_dir
+            .with_file_name(".handover-yard-1");
+        let (paths, project) = (&case.paths, &case.project.worktree_root);
+        drop(case.lock);
+        let answer = |job, is_success, reply: &str| {
+            let reply = Ok(reply.as_bytes().to_vec());
+            whole_answer::<u32>(job, paths, &case.layout.yard_id, project, is_success, reply)
+        };
+        for job in [Job::Handover, Job::Report, Job::Result] {
+            // Stopped, stopped while it wrote its answer, and killed.
+            for (is_success, reply) in [(true, ""), (true, "{\"Ok\":"), (false, "{\"Ok\":7}")] {
+                crate::folders::ensure_private_dir(&folder).unwrap();
+                std::fs::write(folder.join("pack"), "half").unwrap();
+                // A neighbour that starts a program holds the lock of the yard for a moment.
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let answer = answer(job, is_success, reply);
+                    assert_eq!(answer.is_some(), is_success);
+                    assert!(answer.is_none_or(|answer| answer.is_err()));
+                    if !folder.exists() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "{job:?} {is_success} {reply}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        // The control: after a whole answer the service has cleaned up, and nothing is touched here.
+        crate::folders::ensure_private_dir(&folder).unwrap();
+        assert_eq!(answer(Job::Result, true, "{\"Ok\":7}"), Some(Ok(7)));
+        assert!(folder.exists());
+    }
+
+    /// The signal goes only to the thread of this test, which holds it back.
+    #[test]
+    fn a_ctrl_c_just_before_the_answer_counts() {
+        let ask = || {
+            terminal::hold_interrupts();
+            let (send, answer) = std::sync::mpsc::channel();
+            send.send(7).unwrap();
+            // The control: without a Ctrl-C there is none.
+            assert_eq!(wait_or_stop(&answer), (Some(7), false));
+            send.send(8).unwrap();
+            // SAFETY: takes a plain number.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            assert_eq!(wait_or_stop(&answer), (Some(8), true));
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            drop(send);
+            assert_eq!(wait_or_stop(&answer), (None, true));
+        };
+        std::thread::spawn(ask).join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_service_says_what_ctrl_c_ends() {
+        let end = "Ctrl-C ends this command, and nothing is lost.";
+        for job in [Job::Handover, Job::Result] {
+            assert!(still_at_work(job).ends_with(end), "{job:?}");
+        }
+        // After a run, the command goes on without its report.
+        assert!(still_at_work(Job::Report).contains("Ctrl-C ends only this look"));
+    }
 
     #[test]
     fn the_end_of_the_offline_yard_is_named_in_plain_words() {
         use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
-        let name = "Running as unit: sandyard-offline@1.service; invocation ID: 1";
+        let name = "Running as unit: sandyard-offline-1.service; invocation ID: 1";
         let (killed, failed) = (ExitStatus::from_raw(9), ExitStatus::from_raw(1 << 8));
         assert_eq!(how_it_ended(&killed, name), "was ended by another program.");
         assert_eq!(
@@ -658,5 +1570,916 @@ mod tests {
         );
         assert!(how_it_ended(&failed, "result 'oom-kill'").contains("more memory"));
         assert!(how_it_ended(&failed, "result 'timeout'").contains("more time"));
+    }
+
+    /// An answer goes from the writer of the service to the reader of its caller, as between the
+    /// two processes: a value for calls with answers of different forms, and a refusal.
+    #[test]
+    fn a_caller_reads_the_good_and_the_refused_answer_of_the_service() {
+        /// As the caller gets it at the end.
+        fn read_reply<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> SandyardResult<T> {
+            super::read_reply(bytes)?
+        }
+        fn good(value: impl serde::Serialize) -> Vec<u8> {
+            reply(&Ok(serde_json::to_value(value).unwrap())).unwrap()
+        }
+        // `checkpoint` and `report`.
+        let sent = good("000001");
+        assert_eq!(read_reply::<String>(&sent), Ok("000001".into()));
+        // `undo`.
+        let landed = LandResult {
+            branch: "main".into(),
+            previous_commit: "1".repeat(40),
+            landed_commit: "2".repeat(40),
+            commit_count: 1,
+            filtered_files: vec![],
+            places_left_behind: 0,
+        };
+        for finished in [None, Some(landed)] {
+            let value = ("000001".to_owned(), finished);
+            assert_eq!(read_reply(&good(&value)), Ok(value));
+        }
+        // `prune`.
+        let inspection = Inspection {
+            instance: None,
+            stopped: None,
+            reasons: vec![],
+            token: Some("token".into()),
+        };
+        assert_eq!(read_reply(&good(&inspection)), Ok(inspection));
+        // The look after a run.
+        let sent = good(Retention::Removed);
+        assert!(matches!(read_reply(&sent), Ok(Retention::Removed)));
+
+        let refusal = invalid("The copy has no commit.").with_hint("Commit in the yard.");
+        let sent = reply(&Err(refusal.clone())).unwrap();
+        assert_eq!(read_reply::<String>(&sent), Err(refusal.clone()));
+        assert_eq!(
+            read_reply::<(String, Option<LandResult>)>(&sent),
+            Err(refusal.clone())
+        );
+        assert_eq!(read_reply::<Inspection>(&sent), Err(refusal.clone()));
+
+        // A whole refusal is a whole answer, and a cut one is none.
+        assert_eq!(super::read_reply::<String>(&sent), Ok(Err(refusal)));
+        for cut in [&sent[..0], &sent[..sent.len() - 1]] {
+            assert!(super::read_reply::<String>(cut).is_err());
+        }
+    }
+
+    /// Starts `ls /proc/self/fd` behind these words, with these files open.
+    fn list(before: &[&str], open: Vec<RawFd>) -> Output {
+        let words = [before, &["/usr/bin/ls", "/proc/self/fd"]].concat();
+        let mut command = Command::new(words[0]);
+        command.args(&words[1..]);
+        // SAFETY: only async-signal-safe calls, on files that stay open until `output` returns.
+        unsafe {
+            command.pre_exec(move || {
+                for (number, file) in open.iter().enumerate() {
+                    // Low numbers, and one that has three digits.
+                    if libc::fcntl(*file, libc::F_SETFD, 0) < 0
+                        || libc::dup2(*file, 200 + number as RawFd) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        command.output().unwrap()
+    }
+
+    #[test]
+    fn an_offline_command_gets_no_open_file_of_nono_or_does_not_start() {
+        let (one, _two) = UnixStream::pair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let open = [one.as_raw_fd(), file.as_raw_fd()];
+        let started = |before: &[&str]| {
+            let out = list(before, open.to_vec());
+            let said = String::from_utf8(out.stdout).unwrap();
+            let errors = String::from_utf8(out.stderr).unwrap();
+            (out.status.code(), said, errors)
+        };
+        // `ls` itself has the folder open, as the first free number.
+        let (code, control, _) = started(&["/usr/bin/env"]);
+        assert_eq!(code, Some(0));
+        for number in open.into_iter().chain([200, 201]) {
+            assert!(
+                control.lines().any(|line| line == number.to_string()),
+                "{control}"
+            );
+        }
+        assert_eq!(started(&CLOSE), (Some(0), "0\n1\n2\n3\n".into(), "".into()));
+
+        // It looks again, so nothing starts when the files stay open or cannot be listed.
+        let refused = "The open files of nono could not be closed.\n";
+        for (what, instead) in [
+            ("exec {n}>&-", "true"),
+            ("/proc/self/fd/*", "/proc/self/none/*"),
+        ] {
+            let script = CLOSE[3].replace(what, instead);
+            assert_ne!(script, CLOSE[3]);
+            let mut changed = CLOSE;
+            changed[3] = &script;
+            let (code, said, errors) = started(&changed);
+            assert_eq!((code, &*said), (Some(125), ""), "{errors}");
+            assert!(errors.ends_with(refused), "{errors}");
+        }
+    }
+
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn seed_slots(dir: &std::path::Path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        for n in 1..=2 {
+            let path = dir.join(format!("sandyard-offline-{n}.lock"));
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+        }
+    }
+
+    fn spawn_flock_holder(path: &std::path::Path) -> std::process::Child {
+        use std::time::{Duration, Instant};
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let child = Command::new("/usr/bin/flock")
+            .args(["--no-fork", path.to_str().unwrap(), "/usr/bin/sleep", "60"])
+            .spawn()
+            .unwrap();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let probe = File::open(path).unwrap();
+        while probe.try_lock().is_ok() {
+            probe.unlock().unwrap();
+            assert!(Instant::now() < deadline, "holder never locked {path:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+
+    #[test]
+    fn two_places_limit_concurrency_and_single_caller_does_not_wait() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        let told = AtomicUsize::new(0);
+        // Zero max_wait proves the first two callers acquire immediately without sleeping even
+        // under heavy host load.
+        let first = super::acquire_place_in(
+            dir.path(),
+            super::SLOTS,
+            Duration::ZERO,
+            Duration::ZERO,
+            || Ok(()),
+            || {
+                told.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap()
+        .expect("first caller must acquire a place without waiting");
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+        let second = super::acquire_place_in(
+            dir.path(),
+            super::SLOTS,
+            Duration::ZERO,
+            Duration::ZERO,
+            || Ok(()),
+            || {
+                told.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap()
+        .expect("second caller must acquire a place without waiting");
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+
+        // A third caller waits, says so once after `quiet`, and proceeds as soon as one drops.
+        let path = dir.path().to_owned();
+        let third_told = Arc::new(AtomicUsize::new(0));
+        let counter = third_told.clone();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_flag = entered.clone();
+        let waiter = std::thread::spawn(move || {
+            let place = super::acquire_place_in(
+                &path,
+                super::SLOTS,
+                Duration::from_millis(120),
+                Duration::from_secs(30),
+                || Ok(()),
+                || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+            assert!(place.is_some());
+            entered_flag.store(1, Ordering::SeqCst);
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while third_told.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "waiter never reported waiting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(entered.load(Ordering::SeqCst), 0);
+        assert_eq!(third_told.load(Ordering::SeqCst), 1);
+        drop(first);
+        waiter.join().unwrap();
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(third_told.load(Ordering::SeqCst), 1);
+        drop(second);
+
+        // Ten concurrent callers share two places: peak concurrency never exceeds two.
+        // Control: with ten places, more than two run at once.
+        let measure = |slots| {
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(10));
+            let handles: Vec<_> = (0..10)
+                .map(|_| {
+                    let (path, active, peak, barrier) = (
+                        dir.path().to_owned(),
+                        active.clone(),
+                        peak.clone(),
+                        barrier.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _place = super::acquire_place_in(
+                            &path,
+                            slots,
+                            Duration::from_secs(60),
+                            Duration::from_secs(60),
+                            || Ok(()),
+                            || {},
+                        )
+                        .unwrap();
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(60));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            peak.load(Ordering::SeqCst)
+        };
+        assert_eq!(measure(2), 2);
+        assert!(measure(10) > 2);
+    }
+
+    /// The deletion of one big yard and the look of `prune` through another took both places, and
+    /// the end of every other run waited for them.
+    #[test]
+    fn a_long_command_waits_for_the_second_place_and_leaves_the_first_to_a_report() {
+        use std::{
+            cell::{Cell, RefCell},
+            sync::atomic::AtomicU64,
+            time::Duration,
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let hold = |number: usize| {
+            let name = format!("sandyard-offline-{number}.lock");
+            let file = File::open(dir.path().join(name)).unwrap();
+            // Its end unlocks. A plain file stays locked while a child of another test has it too.
+            let is_free = file.try_lock().is_ok();
+            is_free.then(|| super::OfflinePlace { file })
+        };
+        let free = || [1, 2].map(|number| hold(number).is_some());
+        // Which places are free while the service of this job runs, and how often it had to wait.
+        let run = |job: Job, max_wait: Duration, tell: &dyn Fn()| {
+            let told = Cell::new(0);
+            let queue = super::QueueConfig {
+                dir_path: dir.path(),
+                places: job.places(super::SLOTS),
+                quiet: Duration::ZERO,
+                max_wait,
+                waited: &AtomicU64::new(0),
+            };
+            let tell = || {
+                told.set(told.get() + 1);
+                tell();
+            };
+            let free = super::call_about_in(queue, || Ok(()), tell, || Ok(free()), Ok).unwrap();
+            (free, told.get())
+        };
+        let long = [Job::AfterRun, Job::Inspect, Job::Recheck, Job::Confirm];
+        let short = [
+            Job::Report,
+            Job::Handover,
+            Job::Result,
+            Job::Look { seconds: 1 },
+            Job::Checkpoint,
+            Job::Undo { asked: None },
+        ];
+        let patient = Duration::from_secs(60);
+        for job in long {
+            assert_eq!(run(job, patient, &|| ()), ([true, false], 0), "{job:?}");
+            // With the second place held it waits, although the first is free.
+            let held = RefCell::new(hold(2));
+            assert!(held.borrow().is_some());
+            let let_go = || {
+                assert_eq!(free(), [true, false], "{job:?}");
+                held.take();
+            };
+            assert_eq!(run(job, patient, &let_go), ([true, false], 1), "{job:?}");
+            // After the longest wait it runs without a place, and still leaves the first one.
+            let _held = hold(2).unwrap();
+            let without = run(job, Duration::ZERO, &|| ());
+            assert_eq!(without, ([true, false], 0), "{job:?}");
+        }
+        for job in short {
+            // The first one, so that no long one has to wait for it.
+            assert_eq!(run(job, patient, &|| ()), ([false, true], 0), "{job:?}");
+            let second = hold(2).unwrap();
+            assert_eq!(run(job, patient, &|| ()), ([false, false], 0), "{job:?}");
+            drop(second);
+            let _first = hold(1).unwrap();
+            assert_eq!(run(job, patient, &|| ()), ([false, false], 0), "{job:?}");
+        }
+        // The number of places in a test: none, only one, and more than two.
+        assert!(Job::AfterRun.places(0).is_empty() && Job::Report.places(0).is_empty());
+        for (slots, places) in [(1, 1..=1), (3, 2..=3)] {
+            assert_eq!(Job::AfterRun.places(slots), places);
+            assert_eq!(Job::Report.places(slots), 1..=slots);
+        }
+    }
+
+    #[test]
+    fn killed_holder_frees_its_place_at_once() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        let slot2 = dir.path().join("sandyard-offline-2.lock");
+        let mut h1 = spawn_flock_holder(&slot1);
+        let mut h2 = spawn_flock_holder(&slot2);
+
+        let waiting = Arc::new(AtomicBool::new(false));
+        let flag = waiting.clone();
+        let path = dir.path().to_owned();
+        let waiter = std::thread::spawn(move || {
+            let place = super::acquire_place_in(
+                &path,
+                2,
+                Duration::from_millis(80),
+                Duration::from_secs(30),
+                || Ok(()),
+                || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+            place.is_some()
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "waiter never blocked on holders");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!waiter.is_finished());
+
+        let killed_at = Instant::now();
+        h1.kill().unwrap();
+        h1.wait().unwrap();
+        let got_place = waiter.join().unwrap();
+        let after_kill = killed_at.elapsed();
+        h2.kill().unwrap();
+        h2.wait().unwrap();
+
+        assert!(got_place, "waiter should acquire the freed place");
+        assert!(after_kill < Duration::from_secs(15), "{after_kill:?}");
+    }
+
+    #[test]
+    fn stopped_holder_does_not_block_past_wait_limit() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        let slot2 = dir.path().join("sandyard-offline-2.lock");
+        let mut h1 = spawn_flock_holder(&slot1);
+        let mut h2 = spawn_flock_holder(&slot2);
+        let state = |pid: u32| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            stat.rsplit(") ").next().unwrap().chars().next().unwrap()
+        };
+        for child in [&h1, &h2] {
+            let pid = child.id() as i32;
+            // SAFETY: `pid` is our live child process not yet reaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state(child.id()) != 'T' && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let both_stopped = state(h1.id()) == 'T' && state(h2.id()) == 'T';
+        let told = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::new(AtomicU64::new(0));
+        let abort = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_owned();
+        let worker_told = told.clone();
+        let worker_counter = counter.clone();
+        let worker_abort = abort.clone();
+        let worker = std::thread::spawn(move || {
+            let began = Instant::now();
+            let res = super::acquire_place_with(
+                &path,
+                1..=2,
+                Duration::from_millis(100),
+                Duration::from_millis(350),
+                &worker_counter,
+                || {
+                    if worker_abort.load(Ordering::SeqCst) {
+                        Err(super::invalid("watchdog aborted wait"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    worker_told.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .map(|p| p.is_some());
+            let _ = tx.send((res, began.elapsed()));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(5));
+        if outcome.is_err() {
+            abort.store(true, Ordering::SeqCst);
+        }
+        // Always clean up stopped children before asserting so a failure leaves no T process.
+        for child in [&mut h1, &mut h2] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = worker.join();
+        let (res, elapsed) =
+            outcome.expect("acquire_place_with did not stop at max_wait within 5 s");
+        let waited_delta = super::waited_from(&counter);
+        assert!(both_stopped);
+        assert!(!res.unwrap(), "expected to proceed without a place");
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(
+            waited_delta >= Duration::from_millis(300),
+            "{waited_delta:?}"
+        );
+    }
+
+    #[test]
+    fn whole_command_wait_cap_applies_across_multiple_calls() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        let slot2 = dir.path().join("sandyard-offline-2.lock");
+        let mut h1 = spawn_flock_holder(&slot1);
+        let mut h2 = spawn_flock_holder(&slot2);
+        let state = |pid: u32| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            stat.rsplit(") ").next().unwrap().chars().next().unwrap()
+        };
+        for child in [&h1, &h2] {
+            let pid = child.id() as i32;
+            // SAFETY: `pid` is our live child process not yet reaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state(child.id()) != 'T' && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let both_stopped = state(h1.id()) == 'T' && state(h2.id()) == 'T';
+        let abort = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_owned();
+        let worker_abort = abort.clone();
+        let worker = std::thread::spawn(move || {
+            let waited = AtomicU64::new(0);
+            let told_flag = AtomicBool::new(false);
+            let told_count = AtomicUsize::new(0);
+            let mut ran = 0usize;
+            let mut first_elapsed = Duration::ZERO;
+            let mut rest_start = None;
+            for i in 0..4 {
+                if i == 1 {
+                    rest_start = Some(Instant::now());
+                }
+                let t0 = Instant::now();
+                let res = super::call_about_in(
+                    super::QueueConfig {
+                        dir_path: &path,
+                        places: 1..=2,
+                        quiet: Duration::from_millis(80),
+                        max_wait: Duration::from_millis(500),
+                        waited: &waited,
+                    },
+                    || {
+                        if worker_abort.load(Ordering::SeqCst) {
+                            Err(super::invalid("watchdog aborted wait"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || {
+                        super::tell_once_with(&told_flag, || {
+                            told_count.fetch_add(1, Ordering::SeqCst);
+                        });
+                    },
+                    || {
+                        ran += 1;
+                        Ok(())
+                    },
+                    |()| Ok(()),
+                );
+                if i == 0 {
+                    first_elapsed = t0.elapsed();
+                }
+                res.unwrap();
+            }
+            let rest_elapsed = rest_start.unwrap().elapsed();
+            let _ = tx.send((
+                first_elapsed,
+                rest_elapsed,
+                ran,
+                told_count.load(Ordering::SeqCst),
+            ));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(6));
+        if outcome.is_err() {
+            abort.store(true, Ordering::SeqCst);
+        }
+        for child in [&mut h1, &mut h2] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = worker.join();
+        let (first_elapsed, rest_elapsed, ran, told_count) =
+            outcome.expect("multi-call offline wait exceeded 6 s watchdog");
+        assert!(both_stopped);
+        assert_eq!(ran, 4);
+        assert_eq!(told_count, 1);
+        assert!(
+            first_elapsed >= Duration::from_millis(450),
+            "first call should wait the command cap: {first_elapsed:?}"
+        );
+        // Without the whole-command cap, calls 2..=4 each wait 500 ms (>= 1500 ms total).
+        assert!(
+            rest_elapsed < Duration::from_millis(900),
+            "subsequent calls waited again instead of sharing the command cap: {rest_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_in_wait_or_stop_ends_the_queue_wait_immediately() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        let long = Duration::from_secs(30);
+        let _first = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {})
+            .unwrap()
+            .unwrap();
+        let _second = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {})
+            .unwrap()
+            .unwrap();
+        let path = dir.path().to_owned();
+        let test = std::thread::spawn(move || {
+            terminal::hold_interrupts();
+            let (send, answer) = std::sync::mpsc::channel();
+            let waiting = Arc::new(AtomicBool::new(false));
+            let flag = waiting.clone();
+            let worker = std::thread::spawn(move || {
+                // Bounded max_wait ensures a missing Ctrl-C check fails fast instead of hanging.
+                let res = super::acquire_place_in(
+                    &path,
+                    2,
+                    Duration::from_millis(50),
+                    Duration::from_secs(4),
+                    super::stop_waiting,
+                    || {
+                        flag.store(true, Ordering::SeqCst);
+                    },
+                )
+                .map(|place| place.is_some());
+                let _ = send.send(res);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !waiting.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "worker never entered wait");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let began = Instant::now();
+            // SAFETY: takes a plain signal number.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            let (reply, interrupted) = wait_or_stop(&answer);
+            worker.join().unwrap();
+            assert!(interrupted);
+            assert!(matches!(reply, Some(Err(_))), "{reply:?}");
+            assert!(began.elapsed() < Duration::from_secs(10));
+        });
+        test.join().unwrap();
+        assert!(!super::STOPPING.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wait_notice_is_printed_at_most_once_per_command() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let flag = AtomicBool::new(false);
+        let count = AtomicUsize::new(0);
+        for _ in 0..5 {
+            super::tell_once_with(&flag, || {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unlinked_and_replaced_slot_file_is_reopened_before_locking() {
+        use std::{
+            os::unix::fs::OpenOptionsExt,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        let slot2 = dir.path().join("sandyard-offline-2.lock");
+        let old1 = File::options().read(true).write(true).open(&slot1).unwrap();
+        old1.lock().unwrap();
+        let hold2 = File::options().read(true).write(true).open(&slot2).unwrap();
+        hold2.lock().unwrap();
+
+        let waiting = Arc::new(AtomicBool::new(false));
+        let flag = waiting.clone();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let got = acquired.clone();
+        let path = dir.path().to_owned();
+        let waiter = std::thread::spawn(move || {
+            let place = super::acquire_place_in(
+                &path,
+                2,
+                Duration::from_millis(60),
+                Duration::from_secs(15),
+                || Ok(()),
+                || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+            got.store(place.is_some(), Ordering::SeqCst);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "waiter never entered loop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Replace slot 1 with a new inode and lock the new inode before releasing the stale one.
+        std::fs::remove_file(&slot1).unwrap();
+        let new1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&slot1)
+            .unwrap();
+        new1.try_lock().unwrap();
+        old1.unlock().unwrap();
+        drop(old1);
+
+        // Waiter must detect the stale inode and stay blocked on `new1`.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "waiter accepted a lock on an unlinked slot file"
+        );
+        new1.unlock().unwrap();
+        drop(new1);
+        waiter.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        hold2.unlock().unwrap();
+        drop(hold2);
+    }
+
+    #[test]
+    fn call_about_acquires_place_and_drops_it_before_cleanup() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        let slot2 = dir.path().join("sandyard-offline-2.lock");
+        let h1 = File::options().read(true).write(true).open(&slot1).unwrap();
+        let h2 = File::options().read(true).write(true).open(&slot2).unwrap();
+        h1.lock().unwrap();
+        h2.lock().unwrap();
+
+        let waiting = Arc::new(AtomicBool::new(false));
+        let entered_service = Arc::new(AtomicBool::new(false));
+        let flag = waiting.clone();
+        let entered = entered_service.clone();
+        let path = dir.path().to_owned();
+        let s1 = slot1.clone();
+        let s2 = slot2.clone();
+        let worker = std::thread::spawn(move || {
+            let waited = std::sync::atomic::AtomicU64::new(0);
+            super::call_about_in(
+                super::QueueConfig {
+                    dir_path: &path,
+                    places: 1..=2,
+                    quiet: Duration::from_millis(60),
+                    max_wait: Duration::from_secs(15),
+                    waited: &waited,
+                },
+                || Ok(()),
+                || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+                || {
+                    entered.store(true, Ordering::SeqCst);
+                    // While `run_service` executes, our place must be held (at least one slot busy).
+                    let f1 = File::options().read(true).write(true).open(&s1).unwrap();
+                    let f2 = File::options().read(true).write(true).open(&s2).unwrap();
+                    assert!(
+                        f1.try_lock().is_err() || f2.try_lock().is_err(),
+                        "call_about ran service without holding an offline place"
+                    );
+                    Ok(())
+                },
+                |()| {
+                    // During `finish` (`whole_answer`), our place must already be released so
+                    // interrupted cleanup can never hold an offline place while locking a yard.
+                    let f1 = File::options().read(true).write(true).open(&s1).unwrap();
+                    assert!(
+                        f1.try_lock().is_ok(),
+                        "offline place was still held during cleanup"
+                    );
+                    f1.unlock().unwrap();
+                    Ok(42u32)
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "call_about never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !entered_service.load(Ordering::SeqCst),
+            "call_about entered service while both places were held"
+        );
+        h1.unlock().unwrap();
+        drop(h1);
+        assert_eq!(worker.join().unwrap(), 42);
+        h2.unlock().unwrap();
+        drop(h2);
+    }
+
+    #[test]
+    fn systemd_run_command_sets_cpu_weight_20_and_keeps_limits() {
+        let cmd = super::systemd_run_command(
+            "sandyard-offline-123.service",
+            &super::LIMITS,
+            std::ffi::OsStr::new("/run/user/1000"),
+            "/usr/bin/sandyard",
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "--unit=sandyard-offline-123.service",
+            "MemorySwapMax=0",
+            "OOMPolicy=kill",
+            "KillMode=control-group",
+            "TimeoutStopSec=2",
+            "--property=MemoryMax=2147483648",
+            "--property=TasksMax=64",
+            "--property=CPUQuota=100%",
+            "--property=CPUWeight=20",
+            "--property=RuntimeMaxSec=900",
+        ] {
+            assert!(
+                args.iter().any(|a| a == expected),
+                "missing {expected}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_offline_slot_files_are_refused() {
+        use std::{
+            os::unix::fs::{PermissionsExt, symlink},
+            time::Duration,
+        };
+        let dir = private_tempdir();
+        let long = Duration::from_secs(1);
+        let missing = dir.path().join("no-such-runtime");
+        let err = super::acquire_place_in(&missing, 2, long, long, || Ok(()), || {}).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::LimitsNotEnforced);
+        assert!(err.hint.unwrap().contains("systemd of your user"));
+
+        // Non-0700 folder is refused.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {}).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::UnsafeFolder);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlink in place of a slot file is refused.
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let slot1 = dir.path().join("sandyard-offline-1.lock");
+        symlink(&target, &slot1).unwrap();
+        let err = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {}).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::UnsafeFolder);
+        std::fs::remove_file(&slot1).unwrap();
+
+        // Hard link (nlink == 2) is refused.
+        std::fs::hard_link(&target, &slot1).unwrap();
+        let err = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {}).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::UnsafeFolder);
+        std::fs::remove_file(&slot1).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        // Group/world-readable slot file is refused.
+        std::fs::write(&slot1, "").unwrap();
+        std::fs::set_permissions(&slot1, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = super::acquire_place_in(dir.path(), 2, long, long, || Ok(()), || {}).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::UnsafeFolder);
+    }
+
+    #[test]
+    fn offline_cpu_weight_readback_enforces_exact_weight() {
+        let dir = private_tempdir();
+        let weight = dir.path().join("cpu.weight");
+        std::fs::write(&weight, "20\n").unwrap();
+        super::check_cpu_weight(dir.path()).unwrap();
+        for bad in ["100\n", "50\n", "1\n", "0\n", "max\n"] {
+            std::fs::write(&weight, bad).unwrap();
+            let err = super::check_cpu_weight(dir.path()).unwrap_err();
+            assert_eq!(err.kind, crate::types::RefusalKind::LimitsNotEnforced);
+            assert!(err.message.contains("cpu.weight expected 20"), "{err}");
+        }
+        std::fs::remove_file(&weight).unwrap();
+        let err = super::check_cpu_weight(dir.path()).unwrap_err();
+        assert_eq!(err.kind, crate::types::RefusalKind::LimitsNotEnforced);
+        assert!(err.message.contains("Cannot read cpu.weight"), "{err}");
+        assert!(
+            err.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("the cpu controller")
+        );
     }
 }

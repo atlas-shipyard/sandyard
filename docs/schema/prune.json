@@ -1,0 +1,337 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sandyard prune --json",
+  "description": "`sandyard prune --json` (also with `--dry-run`) gives the yards that could go and the yards that stay, and changes nothing. `sandyard prune --yes TOKEN... --json` gives what became of each chosen yard, in the order given.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "data": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "yards",
+            "warning"
+          ],
+          "properties": {
+            "yards": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "yard",
+                  "id",
+                  "project",
+                  "last_run",
+                  "stopped_at",
+                  "stopped_for_seconds",
+                  "bytes",
+                  "bytes_complete",
+                  "removable",
+                  "token",
+                  "keep"
+                ],
+                "properties": {
+                  "yard": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "project": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "last_run": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_for_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "bytes_complete": {
+                    "type": "boolean"
+                  },
+                  "removable": {
+                    "type": "boolean"
+                  },
+                  "token": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^v1\\.[0-9a-f]{32}\\.(0|[1-9][0-9]*)\\.[0-9a-f]{64}$"
+                  },
+                  "keep": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/keep_reason"
+                    }
+                  }
+                }
+              }
+            },
+            "warning": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "chosen"
+          ],
+          "properties": {
+            "chosen": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "token",
+                  "id",
+                  "yard",
+                  "outcome",
+                  "reason",
+                  "keep",
+                  "last_run",
+                  "left",
+                  "next"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "pattern": "^v1\\.[0-9a-f]{32}\\.(0|[1-9][0-9]*)\\.[0-9a-f]{64}$"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
+                  },
+                  "yard": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "removed",
+                      "kept",
+                      "partly_removed",
+                      "not_looked_at"
+                    ]
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "unchanged",
+                      "replaced",
+                      "gone",
+                      "started_again",
+                      "changed_files",
+                      "new_checkpoint",
+                      "busy",
+                      "still_writing",
+                      "unreadable",
+                      "out_of_time",
+                      "stopped",
+                      null
+                    ]
+                  },
+                  "keep": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/keep_reason"
+                    }
+                  },
+                  "last_run": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "left": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "next": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "error": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "data": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "error": {
+          "type": "object"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "keep_reason": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "copy",
+        "count",
+        "detail"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "running",
+            "changed_meanwhile",
+            "used_again",
+            "uncertain_history",
+            "unreadable",
+            "unknown_entry",
+            "missing_copy",
+            "extra_copy",
+            "unlanded",
+            "review_not_landed",
+            "unnamed",
+            "lost",
+            "staged",
+            "unstaged",
+            "untracked",
+            "hidden",
+            "ignored",
+            "admitted",
+            "not_as_committed",
+            "nested_repository",
+            "unfinished_operation",
+            "worktree",
+            "checkpoint",
+            "unclear_checkpoint",
+            "removal_refused",
+            "writing"
+          ]
+        },
+        "copy": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "folder",
+            "worktree"
+          ],
+          "properties": {
+            "folder": {
+              "type": "string"
+            },
+            "worktree": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "count": {
+          "description": "Number covered by this reason. Add the counts of all checkpoint reasons to get the total number of saved states.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "detail": {
+          "description": "In the list, each old copy with only ignored files and possibly empty folders has a separate checkpoint reason of count 1. Its detail gives the ID, branch, entries, bounded size or unknown size, a warning about unique files and the command to delete that copy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

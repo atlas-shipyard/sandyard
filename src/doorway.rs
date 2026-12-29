@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::folders::{ensure_private_dir, remove_dir_no_follow};
+use crate::terminal::{asked_to_end, read_in_time};
 use crate::types::{
     CheckedDir, MountPlan, ProbeKind, ProbeReport, ProbeStatus, Refusal, RefusalKind,
     SandyardPaths, SandyardResult, WallInputs,
@@ -84,6 +85,17 @@ pub struct DoorwayProcess {
 }
 
 impl DoorwayProcess {
+    /// Any process in place of the wall. It needs a group of its own, because that group is ended.
+    #[cfg(test)]
+    pub(crate) fn stand_in(child: Child) -> Self {
+        let pidfd = WallKiller::of(&child).0;
+        Self {
+            child,
+            pidfd,
+            mount_plan: None,
+        }
+    }
+
     /// Belongs into `FilterSpec::helper_pid`.
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -112,18 +124,62 @@ impl DoorwayProcess {
         status.map_err(failed("Cannot wait for the outer wall"))
     }
 
+    /// For another thread, which may have to end the yard while the owner of this handle waits.
+    pub(crate) fn killer(&self) -> SandyardResult<WallKiller> {
+        let process = self.pidfd.try_clone();
+        process
+            .map(WallKiller)
+            .map_err(failed("Cannot prepare the stop of the outer wall"))
+    }
+
     /// Ends the yard. Everything in it is killed with bubblewrap, a moment later.
     pub fn stop(&mut self) -> SandyardResult<()> {
-        let killed = self.child.kill();
-        killed.map_err(failed("Cannot stop the outer wall"))?;
-        self.wait().map(drop)
+        crate::supervisor::end_group(&mut self.child).map_err(failed("Cannot stop the outer wall"))
+    }
+}
+
+/// Can end the yard, and nothing else: it holds the process of the wall and not its number.
+#[derive(Debug)]
+pub(crate) struct WallKiller(OwnedFd);
+
+impl WallKiller {
+    #[cfg(test)]
+    pub(crate) fn of(child: &Child) -> Self {
+        // SAFETY: the child is not collected, and the new descriptor belongs to nobody else.
+        Self(unsafe {
+            let process = libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as RawFd;
+            assert!(process >= 0);
+            OwnedFd::from_raw_fd(process)
+        })
+    }
+
+    /// Everything in the yard is killed with bubblewrap, as in [`DoorwayProcess::stop`]. This does not
+    /// wait for that, for a disk or for memory. A wall that has ended already is no error.
+    pub(crate) fn kill(&self) {
+        // SAFETY: the descriptor is open, and without details about the signal the call reads no
+        // memory of this process.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+    }
+
+    /// Does not wait either.
+    pub(crate) fn has_ended(&self) -> bool {
+        let mut files = [crate::terminal::watch(Some(&self.0), libc::POLLIN)];
+        crate::terminal::wait(&mut files, Some(std::time::Duration::ZERO), None).is_ok()
+            && files[0].revents != 0
     }
 }
 
 impl Drop for DoorwayProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = crate::supervisor::end_group(&mut self.child);
     }
 }
 
@@ -179,11 +235,14 @@ pub(crate) fn spawn_wall_with_outputs(
         .stdin(Stdio::null())
         .stdout(yard_output)
         .stderr(errors);
-    // SAFETY: between fork and exec the closure only makes one kind of system call, which
-    // is async-signal-safe, on numbers copied before the fork. `plan` and `handoff_fd` keep them
+    // SAFETY: between fork and exec the closure only makes two kinds of system calls, which are
+    // async-signal-safe, on numbers copied before the fork. `plan` and `handoff_fd` keep them
     // open until `spawn` has returned.
     unsafe {
         command.pre_exec(move || {
+            // A group of its own, and a session of its own: that one has no terminal, whoever starts
+            // the yard. nono asks on its terminal whether a command may open one more file.
+            check(libc::setsid())?;
             for fd in &keep {
                 check(libc::fcntl(*fd, libc::F_SETFD, 0))?;
             }
@@ -199,8 +258,7 @@ pub(crate) fn spawn_wall_with_outputs(
     // SAFETY: the child is not waited for yet, so its number cannot belong to another process.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as RawFd;
     if let Err(e) = check(pidfd) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = crate::supervisor::end_group(&mut child);
         return Err(failed("Cannot watch the wall helper")(e));
     }
     Ok(DoorwayProcess {
@@ -225,11 +283,11 @@ pub fn receive_and_verify_doorway(
     handoff: &UnixStream,
     helper_pid: u32,
 ) -> SandyardResult<TcpListener> {
-    let received = handoff
-        .set_read_timeout(Some(HANDOFF_TIME))
-        .and_then(|()| receive(handoff));
+    let received = read_in_time(handoff, HANDOFF_TIME, || receive(handoff));
     let mut files = received.map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock => invalid("The wall helper did not hand over its port in time"),
+        io::ErrorKind::WouldBlock => {
+            invalid("The wall helper did not hand over its port in time").with_hint(BUSY)
+        }
         io::ErrorKind::UnexpectedEof => {
             invalid("The wall helper ended before it handed over its port")
         }
@@ -372,36 +430,46 @@ pub(crate) const BUSY: &str = "Try again when the computer is less busy.";
 
 /// The step that helps against what the helper, bubblewrap or nono said. `sandyard setup`
 /// repairs only the rule and what it has installed.
-pub(crate) fn advice(said: &str) -> &'static str {
+pub(crate) fn advice(said: &str) -> String {
     let denied = said.contains("Permission denied") || said.contains("not permitted");
-    if said.contains("/usr/bin/bwrap does not start: No such file") {
+    if denied && Path::new(UBUNTU).exists() {
+        return crate::setup::advice();
+    }
+    let step = if said.contains("/usr/bin/bwrap does not start: No such file") {
         "Install the package bubblewrap."
     } else if said.contains("No space left on device") {
         "Allow more namespaces, for example with `sudo sysctl user.max_user_namespaces=10000`."
-    } else if denied && Path::new(UBUNTU).exists() {
-        "Run `sandyard setup`."
     } else if denied {
         "Allow namespaces for ordinary users, as the standard kernel of Arch does."
-    } else {
+    } else if said.starts_with("sandyard-wall: ") {
         "Install Sandyard again."
-    }
+    } else {
+        crate::check::REPORT
+    };
+    step.into()
 }
 
 /// The filter knows what was wrong with the port, and the helper why there was none.
 pub(crate) fn not_started(port: Option<Refusal>, said: &str) -> Refusal {
+    // Where nobody else said a word, the advice of the port's refusal is the one that fits.
+    let own = port
+        .as_ref()
+        .filter(|_| said.trim().is_empty())
+        .and_then(|refusal| refusal.hint.clone());
     let reason = match port {
         Some(refusal) => format!("{}. {}", refusal.message, said.trim()),
         None => format!("A yard does not start: {}", said.trim()),
     };
-    Refusal::new(RefusalKind::MissingProtection, reason.trim_end()).with_hint(advice(said))
+    Refusal::new(RefusalKind::MissingProtection, reason.trim_end())
+        .with_hint(own.unwrap_or_else(|| advice(said)))
 }
 
 pub(crate) fn open_root(programs: &Path) -> SandyardResult<CheckedDir> {
     open_root_dir(&programs.join("root")).map_err(|e| {
         let reason = format!("{:?}: {}", programs.join("root"), e.message);
         Refusal::new(e.kind, reason).with_hint(match programs == Path::new(INSTALLED) {
-            true => "Run `sandyard setup`.",
-            false => "Install Sandyard again.",
+            true => crate::setup::advice(),
+            false => "Install Sandyard again.".into(),
         })
     })
 }
@@ -488,6 +556,7 @@ fn probe_yard(programs: &Path, base: &Path) -> SandyardResult<&'static str> {
     let status = loop {
         match wall.try_wait()? {
             Some(status) => break status,
+            None if asked_to_end().is_err() => asked_to_end()?,
             None if Instant::now() > end => {
                 port?;
                 let reason = "A yard did not end in time. It was stopped.";
@@ -500,26 +569,32 @@ fn probe_yard(programs: &Path, base: &Path) -> SandyardResult<&'static str> {
     if let Err(refusal) = port {
         return Err(not_started(Some(refusal), &said));
     }
-    if status.success() {
+    // These are the refusals of the kernel. A missing tool, a wall that does not start or a
+    // full table of namespaces says something else.
+    let refusals = ["Permission denied", "Operation not permitted"]
+        .map(|r| format!("unshare: unshare failed: {r}\n"));
+    let passed = if status.success() {
         if Path::new(UBUNTU).exists() {
             return Err(missing(
                 "A command in a yard can get rights in a new namespace. The rule for AppArmor \
                  does not protect as it should.",
             )
-            .with_hint("Run `sandyard setup`."));
+            .with_hint(crate::setup::advice()));
         }
-        return Ok("bubblewrap starts in a private network");
-    }
-    // These are the refusals of the kernel. A missing tool, a wall that does not start or a
-    // full table of namespaces says something else.
-    let refusals = ["Permission denied", "Operation not permitted"];
-    if refusals
-        .map(|r| format!("unshare: unshare failed: {r}\n"))
-        .contains(&said)
-    {
-        return Ok("bubblewrap starts in a private network, and a command in it gets no rights");
-    }
-    Err(not_started(None, &said))
+        "bubblewrap starts in a private network"
+    } else if refusals.contains(&said) {
+        "bubblewrap starts in a private network, and a command in it gets no rights"
+    } else {
+        return Err(not_started(None, &said));
+    };
+    // The yard starts then as on Arch, and this must not be silent.
+    Ok(match crate::setup::ubuntu_without_apparmor() {
+        true => {
+            "bubblewrap starts in a private network. AppArmor is off, so its extra limit on new \
+             namespaces in a yard is missing"
+        }
+        false => passed,
+    })
 }
 
 /// Only a yard that has ended wrote into this pipe, and at most what a pipe holds.
@@ -532,6 +607,50 @@ fn read_some(output: &mut PipeReader) -> String {
 #[cfg(test)]
 mod tests {
     use crate::nono_words::{DOORWAY_PORT, TO_THE_FILTER};
+
+    /// Also one that stands still, for example because its owner has stopped it.
+    #[test]
+    fn a_killer_ends_only_its_own_process_and_may_come_too_late() {
+        use std::os::unix::process::ExitStatusExt;
+        let sleep = || {
+            std::process::Command::new("/usr/bin/sleep")
+                .arg("60")
+                .spawn()
+        };
+        let start = || sleep().unwrap();
+        let (mut mine, mut other) = (start(), start());
+        let killer = super::WallKiller::of(&mine);
+        // SAFETY: the number belongs to a child of this test that is not collected.
+        assert_eq!(unsafe { libc::kill(mine.id() as i32, libc::SIGSTOP) }, 0);
+        killer.kill();
+        // Perhaps it has ended already, and here it is not collected yet.
+        killer.kill();
+        assert_eq!(mine.wait().unwrap().signal(), Some(libc::SIGKILL));
+        killer.kill();
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// Waits for the whole time that a helper has, ten seconds.
+    #[test]
+    fn a_helper_that_is_too_slow_is_not_told_to_install_again() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let refusal = super::receive_and_verify_doorway(&ours, std::process::id()).unwrap_err();
+        assert!(refusal.message.ends_with("in time"), "{refusal}");
+        let start = super::not_started(Some(refusal), "");
+        assert_eq!(start.hint.as_deref(), Some(super::BUSY));
+    }
+
+    #[test]
+    fn the_advice_to_install_again_is_only_for_what_the_helper_says() {
+        let hint = |said: &str| super::not_started(None, said).hint.unwrap();
+        let helper = hint("sandyard-wall: refused: the plan ends too early\n");
+        assert_eq!(helper, "Install Sandyard again.");
+        for said in ["", "bwrap: Can't make a folder: Invalid argument\n"] {
+            assert_eq!(hint(said), crate::check::REPORT, "{said:?}");
+        }
+    }
 
     #[test]
     fn nono_finds_the_filter_at_the_port_of_the_doorway() {

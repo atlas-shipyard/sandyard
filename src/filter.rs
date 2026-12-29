@@ -22,12 +22,11 @@
 //! **Memory.** One connection needs two buffers of [`BUFFER`] bytes, at most [`MAX_HELD`]
 //! bytes that are held back, and what the kernel queues. All of it counts as the yard's.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,11 +53,14 @@ use crate::address::{
 use crate::doorway::{accept_doorway, receive_and_verify_doorway};
 use crate::presets::get_preset;
 use crate::routes::{ROUTE_PORT, hand_over, is_route_name};
-use crate::rules::{load_effective_rules, validate_server_target};
+use crate::rules::{
+    DenialSets, FileStamp, RULES_STAMPS, reload_effective_rules, rules_stamps,
+    validate_server_target,
+};
 use crate::types::{
-    AllowedServer, ConnectionDecision, EventSource, FilterRoleArgs, FilterSpec, FirstBytesVerdict,
-    LogEvent, PresetKind, PresetSpec, Refusal, RefusalKind, RunOverrides, SandyardPaths,
-    SandyardResult, Timestamp,
+    AllowedServer, ClosedReason, ConnectionDecision, EventSource, FilterRoleArgs, FilterSpec,
+    FirstBytesVerdict, LogEvent, PresetKind, PresetSpec, ProjectRules, Refusal, RefusalKind,
+    RunOverrides, SandyardPaths, SandyardResult, Timestamp,
 };
 
 /// Connections at the same moment. The next one gets 503 at once.
@@ -88,13 +90,33 @@ const FLUSH_TIME: Duration = Duration::from_secs(1);
 const STOP_TIME: Duration = Duration::from_secs(3);
 const READY_TIME: Duration = Duration::from_secs(10);
 const CONTROL_TIME: Duration = Duration::from_secs(5);
+/// How long [`FilterHandle::close_now`] waits for the filter before it ends it.
+const CLOSE_TIME: Duration = Duration::from_millis(300);
 const CUT_TIME: Duration = Duration::from_secs(1);
 const RULES_WATCH_TIME: Duration = Duration::from_millis(100);
+/// How long the exclusions may stay locked by another command of Sandyard before what is open
+/// until the run stops closes. Until then, it opens no new connection.
+const UNSURE_TIME: Duration = Duration::from_secs(1);
+/// The longest answer of the filter.
 const MAX_CONTROL_FRAME: usize = 8 * 1024;
+/// The start of a filter names the servers of the yard. So does a message of the supervisor, which
+/// names the ones of the project's settings again.
 const MAX_SPEC: u64 = 1024 * 1024;
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const READY: &str = "ready\n";
+
+/// The files that say which servers a running yard may reach, and what was fixed at its start.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WatchedRules {
+    pub paths: SandyardPaths,
+    pub project_id: String,
+    pub staging_dir: Option<PathBuf>,
+    pub yard_dir: PathBuf,
+    pub preset: Option<PresetKind>,
+    pub settings: ProjectRules,
+    pub overrides: RunOverrides,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -102,16 +124,16 @@ enum FilterCommand {
     Allow {
         server: AllowedServer,
     },
-    Deny {
+    AllowUntilStop {
         server: AllowedServer,
     },
-    WatchRules {
-        paths: SandyardPaths,
-        staging_dir: Option<PathBuf>,
-        yard_dir: PathBuf,
-        preset: Option<PresetKind>,
-        overrides: RunOverrides,
+    /// With a `reason`, Sandyard itself closes a server that is open until the run stops.
+    Deny {
+        server: AllowedServer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ClosedReason>,
     },
+    WatchRules(Box<WatchedRules>),
     Stop,
 }
 
@@ -122,10 +144,10 @@ enum FilterReply {
     Refused { refusal: Refusal },
 }
 
-fn encode_control_frame(value: &impl Serialize) -> SandyardResult<Vec<u8>> {
+fn encode_control_frame(value: &impl Serialize, longest: usize) -> SandyardResult<Vec<u8>> {
     let payload = serde_json::to_vec(value)
         .map_err(|e| internal("Could not encode filter control frame", e))?;
-    if payload.is_empty() || payload.len() > MAX_CONTROL_FRAME {
+    if payload.is_empty() || payload.len() > longest {
         return Err(internal(
             "Filter control frame length is out of bounds",
             payload.len(),
@@ -173,6 +195,18 @@ pub struct FilterHandle {
 }
 
 impl FilterHandle {
+    /// A handle to `child` that answers on `control` in place of a filter. Its descriptor for
+    /// `poll(2)` is no process's.
+    #[cfg(test)]
+    pub(crate) fn stand_in(child: Child, control: StdUnixStream) -> Self {
+        let pidfd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        Self {
+            child,
+            pidfd,
+            control,
+        }
+    }
+
     /// OS process ID of the filter process.
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -185,12 +219,22 @@ impl FilterHandle {
 
     /// Waits for the filter to verify the doorway socket and signal "ready". Call it once.
     pub fn wait_ready(&mut self) -> SandyardResult<()> {
-        self.control
-            .set_read_timeout(Some(READY_TIME))
-            .map_err(|e| internal("The filter did not become ready", e))?;
+        let deadline = std::time::Instant::now() + READY_TIME;
         let mut line = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
         while line.len() < MAX_REQUEST {
+            crate::supervisor::check_start()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(internal(
+                    "The filter did not become ready",
+                    io::Error::from(io::ErrorKind::TimedOut),
+                ));
+            }
+            let mut files = [crate::terminal::watch(Some(&self.control), libc::POLLIN)];
+            crate::terminal::wait(&mut files, Some(Duration::from_millis(10)), None)?;
+            if files[0].revents == 0 {
+                continue;
+            }
             match self.control.read(&mut byte) {
                 Ok(0) => break,
                 Ok(_) => {
@@ -200,6 +244,7 @@ impl FilterHandle {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(internal("The filter did not become ready", e)),
             }
         }
@@ -218,40 +263,91 @@ impl FilterHandle {
         Ok(())
     }
 
+    /// Opens `server` in the running filter until it stops, beside its list. It refuses unless
+    /// the filter watches the rules of this run and no exclusion of the owner names `server`
+    /// now. Nothing is written anywhere, so no later run has it. An exclusion, rules that
+    /// cannot be read, or [`Self::deny_server`] close it again.
+    ///
+    /// The answer is awaited `within` this time. An error of kind
+    /// [`RefusalKind::InternalError`] means that nobody knows whether it opened, and that a
+    /// later answer may still come on this channel: then only [`Self::end_now`] closes it.
+    pub fn allow_until_stop(
+        &mut self,
+        server: &AllowedServer,
+        within: Duration,
+    ) -> SandyardResult<()> {
+        let validated = listed_server(server)?;
+        let command = FilterCommand::AllowUntilStop { server: validated };
+        let _ = self.exchange_within(&command, within)?;
+        Ok(())
+    }
+
+    /// Closes `server`, just opened until the run stops, at once: the filter cuts it with its
+    /// open connections within [`CLOSE_TIME`], or the filter ends now, which closes everything.
+    pub fn close_now(&mut self, server: &AllowedServer) -> SandyardResult<()> {
+        let validated = validate_server_target(&server.to_string());
+        let command = validated.map(|server| FilterCommand::Deny {
+            server,
+            reason: None,
+        });
+        match command.and_then(|c| self.exchange_within(&c, CLOSE_TIME)) {
+            Ok(_) => Ok(()),
+            Err(_) => self.end_now(),
+        }
+    }
+
+    /// Ends the filter at once with `SIGKILL`, and with it every connection of the yard.
+    pub fn end_now(&mut self) -> SandyardResult<()> {
+        crate::supervisor::end_group(&mut self.child)
+            .map_err(|e| internal("Could not end the filter", e))
+    }
+
     /// Removes `server` from the running filter's in-memory list, cuts every open connection to
     /// it, and returns how many open connections were ended.
     pub fn deny_server(&mut self, server: &AllowedServer) -> SandyardResult<u64> {
-        let validated = validate_server_target(&server.to_string())?;
-        self.exchange(&FilterCommand::Deny { server: validated })
+        self.close_server(server, None)
+    }
+
+    /// The same, when Sandyard itself closes a server that is open until the run stops and
+    /// nobody denied it. The filter's report of the closing, which the log gets, says `reason`.
+    pub fn close_server(
+        &mut self,
+        server: &AllowedServer,
+        reason: Option<ClosedReason>,
+    ) -> SandyardResult<u64> {
+        let server = validate_server_target(&server.to_string())?;
+        self.exchange(&FilterCommand::Deny { server, reason })
     }
 
     /// Arms the filter to check the rules files on disk before each new connection decision and
     /// periodically, so a slow, starting, or `SIGSTOP`ped yard still applies a `deny` and cuts open
     /// connections even if `RUN.ctl` timed out.
-    pub fn watch_rules(
-        &mut self,
-        paths: &SandyardPaths,
-        staging_dir: Option<PathBuf>,
-        yard_dir: PathBuf,
-        preset: Option<PresetKind>,
-        overrides: RunOverrides,
-    ) -> SandyardResult<()> {
-        let _ = self.exchange(&FilterCommand::WatchRules {
-            paths: paths.clone(),
-            staging_dir,
-            yard_dir,
-            preset,
-            overrides,
-        })?;
-        Ok(())
+    pub fn watch_rules(&mut self, rules: WatchedRules) -> SandyardResult<()> {
+        self.exchange(&FilterCommand::WatchRules(Box::new(rules)))
+            .map(drop)
     }
 
     fn exchange(&mut self, command: &FilterCommand) -> SandyardResult<u64> {
-        let frame = encode_control_frame(command)?;
+        self.exchange_within(command, CONTROL_TIME)
+    }
+
+    /// Sends `command` and waits for its answer, both together for about `within`.
+    fn exchange_within(
+        &mut self,
+        command: &FilterCommand,
+        within: Duration,
+    ) -> SandyardResult<u64> {
+        let frame = encode_control_frame(command, MAX_SPEC as usize)?;
+        let deadline = std::time::Instant::now() + within;
+        // A timeout of zero is refused, so at least a millisecond.
+        let left = || {
+            (deadline.saturating_duration_since(std::time::Instant::now()))
+                .max(Duration::from_millis(1))
+        };
         self.control
-            .set_write_timeout(Some(CONTROL_TIME))
-            .and_then(|()| self.control.set_read_timeout(Some(CONTROL_TIME)))
+            .set_write_timeout(Some(left()))
             .and_then(|()| self.control.write_all(&frame))
+            .and_then(|()| self.control.set_read_timeout(Some(left())))
             .map_err(|e| internal("Could not send the change to the filter", e))?;
         match read_control_reply(&mut self.control)? {
             FilterReply::Ok { cut } => Ok(cut),
@@ -278,7 +374,7 @@ impl FilterHandle {
     /// So read the events at the same time, on another thread, until their pipe ends. Or the
     /// last ones are lost.
     pub fn stop(&mut self) -> SandyardResult<()> {
-        if let Ok(frame) = encode_control_frame(&FilterCommand::Stop) {
+        if let Ok(frame) = encode_control_frame(&FilterCommand::Stop, MAX_SPEC as usize) {
             let _ = self.control.set_write_timeout(Some(STOP_TIME));
             let _ = self.control.set_read_timeout(Some(STOP_TIME));
             if self.control.write_all(&frame).is_ok() {
@@ -300,8 +396,7 @@ impl FilterHandle {
 
 impl Drop for FilterHandle {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = crate::supervisor::end_group(&mut self.child);
     }
 }
 
@@ -410,7 +505,8 @@ pub fn spawn_filter_routed(
         .current_dir("/")
         .stdin(spec_end)
         .stdout(OwnedFd::from(filter_end))
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     // SAFETY: between fork and exec the closure only makes two kinds of system call, both
     // async-signal-safe, on numbers copied before the fork. `handoff_fd` and `event_fd` are
     // open until `spawn` has returned.
@@ -431,8 +527,7 @@ pub fn spawn_filter_routed(
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as RawFd;
     let opened = check(pidfd).and_then(|()| spec_writer.write_all(&json));
     if let Err(e) = opened {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = crate::supervisor::end_group(&mut child);
         return Err(failed(e));
     }
     Ok(FilterHandle {
@@ -527,6 +622,7 @@ fn prepare(
         in_flight: Arc::new(Mutex::new(HashMap::new())),
         state: Arc::new(Mutex::new(ServerState::new(allowed))),
         rules_watch: AsyncMutex::new(None),
+        reports: None,
         spec,
         routes: plan.routes.into_iter().collect(),
         bound_servers: plan.bound_servers.into_iter().collect(),
@@ -548,33 +644,26 @@ fn take_fd(fd: RawFd) -> SandyardResult<OwnedFd> {
 type LookupKey = (String, u16);
 type LookupWaiters = Vec<oneshot::Sender<SandyardResult<Vec<IpAddr>>>>;
 
-type FileStamp = Option<(u64, u64, i64, i64, u64)>;
-
-fn file_stamp(path: &Path) -> FileStamp {
-    let m = std::fs::symlink_metadata(path).ok()?;
-    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
-}
-
 struct RulesWatch {
     paths: SandyardPaths,
+    project_id: String,
     staging_dir: Option<PathBuf>,
     yard_dir: PathBuf,
     preset: Option<PresetSpec>,
+    settings: ProjectRules,
     overrides: RunOverrides,
-    stamps: [FileStamp; 3],
+    /// The files as they were when their rules were last read. `None` before the first time.
+    stamps: Option<[FileStamp; RULES_STAMPS]>,
 }
 
 impl RulesWatch {
-    fn current_stamps(&self) -> [FileStamp; 3] {
-        let stage_rules = self
-            .staging_dir
-            .as_ref()
-            .and_then(|d| file_stamp(&d.join("rules.toml")));
-        [
-            file_stamp(&self.paths.config_file),
-            stage_rules,
-            file_stamp(&self.yard_dir.join("rules.toml")),
-        ]
+    fn current_stamps(&self) -> [FileStamp; RULES_STAMPS] {
+        rules_stamps(
+            &self.paths,
+            &self.project_id,
+            self.staging_dir.as_deref(),
+            &self.yard_dir,
+        )
     }
 
     fn active_rules_file(&self) -> PathBuf {
@@ -586,15 +675,20 @@ impl RulesWatch {
         self.yard_dir.join("rules.toml")
     }
 
-    fn load_allowed(&self) -> SandyardResult<HashSet<AllowedServer>> {
+    /// The listed servers, and the exclusions that stand for this yard.
+    fn load(&self) -> SandyardResult<(HashSet<AllowedServer>, DenialSets)> {
         let rules_file = self.active_rules_file();
-        let effective = load_effective_rules(
+        // No wait: the whole filter would stand still.
+        let (effective, exclusions) = reload_effective_rules(
             &self.paths,
             Some(&rules_file),
             self.preset.as_ref(),
+            &self.settings,
             &self.overrides,
+            Duration::ZERO,
         )?;
-        Ok(effective.rules.allowed_servers.into_iter().collect())
+        let listed = effective.rules.allowed_servers.into_iter().collect();
+        Ok((listed, exclusions))
     }
 }
 
@@ -605,7 +699,13 @@ struct CutEntry {
 }
 
 struct ServerState {
+    /// The list of this run, as the rules and the owner's `allow` and `deny` make it.
     allowed: HashSet<AllowedServer>,
+    /// Open until the run stops, and on no list. Never one of `allowed`.
+    temporary: HashSet<AllowedServer>,
+    /// Since when the exclusions could not be read because another command of Sandyard holds
+    /// them. Meanwhile `temporary` opens no new connection.
+    unsure_since: Option<Instant>,
     next_id: u64,
     active: HashMap<AllowedServer, HashMap<u64, CutEntry>>,
     unreported_disk_cuts: HashMap<AllowedServer, u64>,
@@ -615,10 +715,36 @@ impl ServerState {
     fn new(allowed: HashSet<AllowedServer>) -> Self {
         Self {
             allowed,
+            temporary: HashSet::new(),
+            unsure_since: None,
             next_id: 0,
             active: HashMap::new(),
             unreported_disk_cuts: HashMap::new(),
         }
+    }
+
+    /// Takes `server` off the list and off what is open until the run stops, and cancels every
+    /// connection to it. Returns how many of them were open, whether it was open until the run
+    /// stops, and what to wait for until they have ended.
+    fn take_away(&mut self, server: &AllowedServer) -> (u64, bool, Vec<oneshot::Receiver<()>>) {
+        self.allowed.remove(server);
+        let temporary = self.temporary.remove(server);
+        let victims = self.active.remove(server).unwrap_or_default();
+        let mut cut = 0u64;
+        let mut dones = Vec::with_capacity(victims.len());
+        for (_, entry) in victims {
+            if entry.opened.load(Ordering::Acquire) {
+                cut += 1;
+            }
+            let _ = entry.cancel.send(true);
+            dones.push(entry.done);
+        }
+        (cut, temporary, dones)
+    }
+
+    fn admits(&self, server: &AllowedServer) -> bool {
+        self.allowed.contains(server)
+            || (self.unsure_since.is_none() && self.temporary.contains(server))
     }
 }
 
@@ -671,6 +797,11 @@ struct Filter {
     in_flight: Arc<Mutex<HashMap<LookupKey, LookupWaiters>>>,
     state: Arc<Mutex<ServerState>>,
     rules_watch: AsyncMutex<Option<RulesWatch>>,
+    /// Where the filter tells the supervisor that a server open until the run stops has closed.
+    /// Apart from the queue of [`EVENT_QUEUE`], which a program in the yard can fill, so that a
+    /// closing never waits and is never lost; the events are written in order with these first.
+    /// Each entry is one opening that the owner gave and that closed, so it holds few.
+    reports: Option<mpsc::UnboundedSender<LogEvent>>,
 }
 
 /// Removes an in-flight lookup entry if its thread ends unexpectedly.
@@ -713,11 +844,14 @@ impl Filter {
         events: pipe::Sender,
         control: UnixStream,
     ) -> SandyardResult<()> {
-        let filter = Arc::new(self);
         let (queue, waiting) = mpsc::channel(EVENT_QUEUE);
+        let (reports, closings) = mpsc::unbounded_channel();
+        let mut filter = self;
+        filter.reports = Some(reports);
+        let filter = Arc::new(filter);
         let mut parts = JoinSet::new();
         parts.spawn(Arc::clone(&filter).handle_control(control));
-        parts.spawn(write_events(events, waiting));
+        parts.spawn(write_events(events, closings, waiting));
         let watching = tokio::spawn(Arc::clone(&filter).watch_rules_loop());
         let accepting = parts.spawn(filter.accept(listener, queue));
         if !matches!(parts.join_next().await, Some(Ok(End::StopOrdered))) {
@@ -744,7 +878,7 @@ impl Filter {
                 return End::Broken; // The supervisor is gone.
             }
             let len = u32::from_be_bytes(len_buf) as usize;
-            if len == 0 || len > MAX_CONTROL_FRAME {
+            if len == 0 || len > MAX_SPEC as usize {
                 return End::Broken;
             }
             let mut payload = vec![0u8; len];
@@ -763,17 +897,29 @@ impl Filter {
                         }
                         Err(refusal) => FilterReply::Refused { refusal },
                     };
-                    let Ok(frame) = encode_control_frame(&reply) else {
+                    let Ok(frame) = encode_control_frame(&reply, MAX_CONTROL_FRAME) else {
                         return End::Broken;
                     };
                     if control.write_all(&frame).await.is_err() {
                         return End::Broken;
                     }
                 }
-                FilterCommand::Deny { server } => {
+                FilterCommand::AllowUntilStop { server } => {
+                    let reply = match self.allow_until_stop(&server).await {
+                        Ok(()) => FilterReply::Ok { cut: 0 },
+                        Err(refusal) => FilterReply::Refused { refusal },
+                    };
+                    let Ok(frame) = encode_control_frame(&reply, MAX_CONTROL_FRAME) else {
+                        return End::Broken;
+                    };
+                    if control.write_all(&frame).await.is_err() {
+                        return End::Broken;
+                    }
+                }
+                FilterCommand::Deny { server, reason } => {
                     let reply = match validate_server_target(&server.to_string()) {
                         Ok(validated) => {
-                            let live_cut = self.deny_live(&validated).await;
+                            let live_cut = self.deny_live(&validated, reason).await;
                             let disk_cut = self
                                 .state
                                 .lock()
@@ -787,36 +933,41 @@ impl Filter {
                         }
                         Err(refusal) => FilterReply::Refused { refusal },
                     };
-                    let Ok(frame) = encode_control_frame(&reply) else {
+                    let Ok(frame) = encode_control_frame(&reply, MAX_CONTROL_FRAME) else {
                         return End::Broken;
                     };
                     if control.write_all(&frame).await.is_err() {
                         return End::Broken;
                     }
                 }
-                FilterCommand::WatchRules {
-                    paths,
-                    staging_dir,
-                    yard_dir,
-                    preset,
-                    overrides,
-                } => {
+                FilterCommand::WatchRules(rules) => {
+                    let WatchedRules {
+                        paths,
+                        project_id,
+                        staging_dir,
+                        yard_dir,
+                        preset,
+                        settings,
+                        overrides,
+                    } = *rules;
                     let reply = match preset.map(get_preset).transpose() {
                         Ok(preset) => {
                             *self.rules_watch.lock().await = Some(RulesWatch {
                                 paths,
+                                project_id,
                                 staging_dir,
                                 yard_dir,
                                 preset,
+                                settings,
                                 overrides,
-                                stamps: [None, None, None],
+                                stamps: None,
                             });
                             self.sync_rules_watch_inner(true).await;
                             FilterReply::Ok { cut: 0 }
                         }
                         Err(refusal) => FilterReply::Refused { refusal },
                     };
-                    let Ok(frame) = encode_control_frame(&reply) else {
+                    let Ok(frame) = encode_control_frame(&reply, MAX_CONTROL_FRAME) else {
                         return End::Broken;
                     };
                     if control.write_all(&frame).await.is_err() {
@@ -824,7 +975,9 @@ impl Filter {
                     }
                 }
                 FilterCommand::Stop => {
-                    if let Ok(frame) = encode_control_frame(&FilterReply::Ok { cut: 0 }) {
+                    if let Ok(frame) =
+                        encode_control_frame(&FilterReply::Ok { cut: 0 }, MAX_CONTROL_FRAME)
+                    {
                         let _ = control.write_all(&frame).await;
                     }
                     return End::StopOrdered;
@@ -836,7 +989,82 @@ impl Filter {
     fn allow_live(&self, server: AllowedServer) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.unreported_disk_cuts.remove(&server);
+        // The owner's `allow` makes it an ordinary server of the list.
+        state.temporary.remove(&server);
         state.allowed.insert(server);
+    }
+
+    /// Opens `server` until the run stops, after the exclusions on disk are read again now. A
+    /// server that a route serves, an exclusion, or exclusions that cannot be read keep it
+    /// closed. One that is on the list already stays an ordinary one.
+    async fn allow_until_stop(&self, server: &AllowedServer) -> SandyardResult<()> {
+        let server = listed_server(server)?;
+        let closed = |code: &str, message: String| {
+            Err(Refusal::with_code(
+                RefusalKind::InvalidCommand,
+                code,
+                message,
+            ))
+        };
+        if self.bound_servers.contains(&server) || self.routes.contains(&server.host) {
+            return closed(
+                KEY_ROUTE_ONLY,
+                format!("A route of this run serves {server}, so it stays closed."),
+            );
+        }
+        let guard = self.rules_watch.lock().await;
+        let Some(watch) = guard.as_ref() else {
+            return closed(
+                RULES_NOT_WATCHED,
+                format!(
+                    "The filter does not watch the rules of this run, so a denial could not close {server}. It stays closed."
+                ),
+            );
+        };
+        let (_, exclusions) = watch.load()?;
+        if exclusions.excludes(&server) {
+            return closed(
+                DENIED,
+                format!("The owner denied {server}, so it stays closed."),
+            );
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A count of an earlier closing is not given with a later one.
+        state.unreported_disk_cuts.remove(&server);
+        if !state.allowed.contains(&server) {
+            state.temporary.insert(server);
+        }
+        Ok(())
+    }
+
+    /// Tells the supervisor that `server`, open until the run stops, is closed, and how many open
+    /// connections that ended. Called after the closing with the state still locked, so that no
+    /// refusal of the server goes ahead of it. It never waits, also when nobody reads the events.
+    /// `reason` is `None` for a `deny` of the owner, told by a command or found on disk.
+    fn report_closed(&self, server: &AllowedServer, cut: u64, reason: Option<ClosedReason>) {
+        let Some(reports) = self.reports.as_ref() else {
+            return;
+        };
+        // Only when the events are no longer written, at the end of the filter.
+        let _ = reports.send(LogEvent::ServerDenied {
+            time: Timestamp::now(),
+            host: server.host.clone(),
+            port: server.port,
+            cut,
+            reason,
+        });
+    }
+
+    /// Waits a short time for cut connections to end. Called with no lock held.
+    async fn finish_cuts(&self, dones: Vec<oneshot::Receiver<()>>) {
+        if !dones.is_empty() {
+            let _ = timeout(CUT_TIME, async {
+                for done in dones {
+                    let _ = done.await;
+                }
+            })
+            .await;
+        }
     }
 
     async fn watch_rules_loop(self: Arc<Self>) {
@@ -855,77 +1083,114 @@ impl Filter {
         let Some(watch) = guard.as_mut() else {
             return;
         };
-        let stamps = watch.current_stamps();
-        if !force && stamps == watch.stamps {
+        let stamps = Some(watch.current_stamps());
+        let unsure = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.unsure_since.is_some()
+        };
+        // The same stamps mean that no exclusion and no rule was written since the last read, and
+        // that none of them, nor a folder on the way, has a new owner or mode. A command that only
+        // holds the lock of the exclusions writes nothing, so the last read stands; the
+        // write that may come after changes the stamps, and then the lock is noticed here.
+        if !force && stamps == watch.stamps && !unsure {
             return;
         }
-        let Ok(disk_allowed) = watch.load_allowed() else {
-            watch.stamps = stamps;
+        // When the rules cannot be read now, the stamps stay the old ones, so that the next look
+        // reads them again. Until then the list stays as it is, less what the owner excluded
+        // for every yard. What is open until the run stops stays open only while the exclusions
+        // say so: it waits a short time for a command of Sandyard that holds them, and closes at
+        // once when they cannot be read.
+        let read = watch.load();
+        let (paths, kept) = (&watch.paths, &mut watch.stamps);
+        // No wait, as in `load`: the whole filter would stand still.
+        let global = || crate::rules::global_exclusions(paths, Duration::ZERO).ok();
+        let Some(dones) = self.apply_read(read, global, || *kept = stamps) else {
             return;
         };
-        watch.stamps = stamps;
-
-        let dones = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let removed: Vec<AllowedServer> = state
-                .allowed
-                .iter()
-                .filter(|s| !disk_allowed.contains(*s))
-                .cloned()
-                .collect();
-            if removed.is_empty() {
-                return;
-            }
-            let mut dones = Vec::new();
-            for server in removed {
-                state.allowed.remove(&server);
-                let victims = state.active.remove(&server).unwrap_or_default();
-                let mut cut = 0u64;
-                for (_, entry) in victims {
-                    if entry.opened.load(Ordering::Acquire) {
-                        cut += 1;
-                    }
-                    let _ = entry.cancel.send(true);
-                    dones.push(entry.done);
-                }
-                if cut > 0 {
-                    *state.unreported_disk_cuts.entry(server).or_insert(0) += cut;
-                }
-            }
-            dones
-        };
-
-        if !dones.is_empty() {
-            let _ = timeout(CUT_TIME, async {
-                for done in dones {
-                    let _ = done.await;
-                }
-            })
-            .await;
-        }
+        drop(guard);
+        self.finish_cuts(dones).await;
     }
 
-    async fn deny_live(&self, server: &AllowedServer) -> u64 {
-        let victims = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.allowed.remove(server);
-            state.active.remove(server).unwrap_or_default()
+    /// Takes off the list what `read` does not list any more, and closes what was open until the
+    /// run stops and may not stay open. `done` runs when the rules were read. When they cannot
+    /// be read, `global` gives what the owner excluded for every yard, if at least that can be
+    /// read: it leaves the list, and nothing ever comes onto the list here. Returns nothing when
+    /// nothing closed, or what to wait for.
+    fn apply_read(
+        &self,
+        read: SandyardResult<(HashSet<AllowedServer>, DenialSets)>,
+        global: impl FnOnce() -> Option<BTreeSet<AllowedServer>>,
+        done: impl FnOnce(),
+    ) -> Option<Vec<oneshot::Receiver<()>>> {
+        // Each closed server with the reason of its report: none for a `deny` of the owner that
+        // was found on disk, and one when Sandyard closes by itself what was open until the
+        // run stops.
+        let unread = Some(ClosedReason::ExclusionsUnread);
+        // Read before the state is locked: nothing waits for a file with the list in its hand.
+        let excluded = match &read {
+            Err(refusal) if refusal.kind != RefusalKind::YardBusy => global().unwrap_or_default(),
+            _ => BTreeSet::new(),
         };
-        let mut cut = 0u64;
-        let mut dones = Vec::with_capacity(victims.len());
-        for (_, entry) in victims {
-            if entry.opened.load(Ordering::Acquire) {
-                cut += 1;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let closed: Vec<(AllowedServer, Option<ClosedReason>)> = match read {
+            Ok((disk_allowed, exclusions)) => {
+                done();
+                state.unsure_since = None;
+                let removed = state.allowed.iter().filter(|s| !disk_allowed.contains(*s));
+                let excluded = (state.temporary.iter()).filter(|s| exclusions.excludes(s));
+                removed.chain(excluded).map(|s| (s.clone(), None)).collect()
             }
-            let _ = entry.cancel.send(true);
-            dones.push(entry.done);
+            Err(refusal) if refusal.kind == RefusalKind::YardBusy => {
+                let since = *state.unsure_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < UNSURE_TIME {
+                    return None;
+                }
+                let temporary = state.temporary.iter();
+                temporary.map(|s| (s.clone(), unread)).collect()
+            }
+            Err(_) => {
+                // Nobody knows what the list should be, so it stays. But a server that the
+                // owner excluded for every yard is on no list, whatever the rest says.
+                let removed = state.allowed.iter().filter(|s| excluded.contains(*s));
+                let temporary = (state.temporary.iter())
+                    .map(|s| (s.clone(), unread.filter(|_| !excluded.contains(s))));
+                removed
+                    .map(|s| (s.clone(), None))
+                    .chain(temporary)
+                    .collect()
+            }
+        };
+        if closed.is_empty() {
+            return None;
         }
-        let _ = timeout(CUT_TIME, async {
-            for done in dones {
-                let _ = done.await;
+        let mut dones = Vec::new();
+        for (server, reason) in closed {
+            let (cut, temporary, waits) = state.take_away(&server);
+            dones.extend(waits);
+            if temporary {
+                self.report_closed(&server, cut, reason);
             }
-        })
-        .await;
+            // A `deny` of the owner asks for the connections that a denial on disk cut, and gets
+            // them once. A closing for any other reason has its count in its report alone.
+            if reason.is_some() {
+                state.unreported_disk_cuts.remove(&server);
+            } else if cut > 0 {
+                *state.unreported_disk_cuts.entry(server).or_insert(0) += cut;
+            }
+        }
+        Some(dones)
+    }
+
+    async fn deny_live(&self, server: &AllowedServer, reason: Option<ClosedReason>) -> u64 {
+        let (cut, dones) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (cut, temporary, dones) = state.take_away(server);
+            if temporary {
+                self.report_closed(server, cut, reason);
+            }
+            (cut, dones)
+        };
+        self.finish_cuts(dones).await;
         cut
     }
 
@@ -935,7 +1200,7 @@ impl Filter {
             port,
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.allowed.contains(&server) {
+        if !state.admits(&server) {
             return None;
         }
         let id = state.next_id;
@@ -977,7 +1242,7 @@ impl Filter {
             };
             let mut report = Report::new(decision, end);
             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                report.refused("too-many-connections");
+                report.refused(TOO_MANY);
                 if let Ok(mut yard) = yard.into_std() {
                     let _ = yard.write(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
                 }
@@ -1047,7 +1312,7 @@ impl Filter {
         // 1. Read the request.
         let raw = timeout(self.request_time, read_request(yard))
             .await
-            .map_err(|_| Stop("408 Request Timeout", "request-timeout".to_owned()))?
+            .map_err(|_| Stop("408 Request Timeout", REQUEST_TIMEOUT.to_owned()))?
             .map_err(|_| Stop::closed(LOST))?;
         let (name, port) =
             parse_request(&raw).map_err(|r| Stop("400 Bad Request", r.code.clone()))?;
@@ -1505,8 +1770,30 @@ impl Drop for Report {
     }
 }
 
-async fn write_events(mut pipe: pipe::Sender, mut events: mpsc::Receiver<LogEvent>) -> End {
-    while let Some(event) = events.recv().await {
+/// The next event to write: a closing that the filter reports before any event of a connection,
+/// because a refusal of the closed server must not go ahead of it.
+async fn next_event(
+    closings: &mut mpsc::UnboundedReceiver<LogEvent>,
+    events: &mut mpsc::Receiver<LogEvent>,
+) -> Option<LogEvent> {
+    poll_fn(|cx| {
+        if let Poll::Ready(Some(closing)) = closings.poll_recv(cx) {
+            return Poll::Ready(Some(closing));
+        }
+        match events.poll_recv(cx) {
+            Poll::Ready(None) => Poll::Ready(closings.try_recv().ok()),
+            other => other,
+        }
+    })
+    .await
+}
+
+async fn write_events(
+    mut pipe: pipe::Sender,
+    mut closings: mpsc::UnboundedReceiver<LogEvent>,
+    mut events: mpsc::Receiver<LogEvent>,
+) -> End {
+    while let Some(event) = next_event(&mut closings, &mut events).await {
         let Ok(mut line) = serde_json::to_vec(&event) else {
             return End::Broken;
         };
@@ -1522,11 +1809,19 @@ async fn write_events(mut pipe: pipe::Sender, mut events: mpsc::Receiver<LogEven
 // What the filter reads
 // ---------------------------------------------------------------------------
 
+/// The three refusals before the filter knows the server, so their events have no name. It answers
+/// them with 503, 408 and 400, and every one that has a name with 403, or 503 for a route.
+pub(crate) const TOO_MANY: &str = "too-many-connections";
+pub(crate) const REQUEST_TIMEOUT: &str = "request-timeout";
+pub(crate) const UNCLEAR_REQUEST: &str = "unclear-request";
+pub(crate) const WITHOUT_A_NAME: [&str; 3] = [TOO_MANY, REQUEST_TIMEOUT, UNCLEAR_REQUEST];
 const LOST: &str = "connection-lost";
-const DENIED: &str = "denied";
-const NOT_ON_LIST: &str = "not-on-list";
+pub(crate) const DENIED: &str = "denied";
+pub(crate) const NOT_ON_LIST: &str = "not-on-list";
+/// A server cannot open until the run stops while no denial could close it.
+const RULES_NOT_WATCHED: &str = "rules-not-watched";
 const STOPPED: &str = "filter-stopped";
-const PLAIN_HTTP: &str = "plain-http";
+pub(crate) const PLAIN_HTTP: &str = "plain-http";
 const NOT_TLS: &str = "not-tls";
 /// A connection that the filter has handed to the route process.
 const ROUTE: &str = "route";
@@ -1535,7 +1830,7 @@ const ROUTE_UNKNOWN: &str = RefusalKind::RouteUnknown.default_code();
 /// The run has routes, but its route process cannot take the connection.
 const ROUTE_GONE: &str = "route-unavailable";
 /// A server that this run reaches only through its key route.
-const KEY_ROUTE_ONLY: &str = "key-route-only";
+pub(crate) const KEY_ROUTE_ONLY: &str = "key-route-only";
 
 async fn read_request(yard: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(1024);
@@ -1581,7 +1876,7 @@ fn parse_request(raw: &[u8]) -> SandyardResult<(String, u16)> {
     parsed().ok_or_else(|| {
         Refusal::with_code(
             RefusalKind::NetworkBlocked,
-            "unclear-request",
+            UNCLEAR_REQUEST,
             "The request is not the one form of CONNECT that the filter accepts.",
         )
     })
@@ -1807,34 +2102,40 @@ mod tests {
     use crate::folders::ensure_private_dir;
     use crate::rules::run_allow_command;
     use crate::types::RunId;
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn rules_watch_cuts_open_connections_and_reports_disk_cuts_once() {
-        let dir =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
-        let paths = SandyardPaths::with_base(dir.path());
-        run_allow_command(&paths, "cut.example", None, None, true).unwrap();
-        run_allow_command(&paths, "keep.example:2222", None, None, true).unwrap();
+    /// The folder of a yard whose rules a filter watches.
+    fn watched_yard(paths: &SandyardPaths) -> PathBuf {
         let yard_dir = paths.yards_dir.join("watch-yard");
         ensure_private_dir(&yard_dir).unwrap();
+        // Every yard says which project it belongs to. Without that, no start reads its rules.
+        let identity = format!(
+            r#"{{"project_id":"{}","preset":null,"project":"/p"}}"#,
+            "a".repeat(64)
+        );
+        write_private(&yard_dir.join("identity"), &identity);
+        yard_dir
+    }
 
-        let cut_server = AllowedServer {
-            host: "cut.example".to_owned(),
-            port: 443,
-        };
-        let keep_server = AllowedServer {
-            host: "keep.example".to_owned(),
-            port: 2222,
-        };
-        let allowed: HashSet<AllowedServer> = [cut_server.clone(), keep_server.clone()]
-            .into_iter()
-            .collect();
-        let filter = Filter {
+    /// Puts the file there in one step, as the commands of Sandyard do.
+    fn write_private(path: &Path, text: &str) {
+        let new = path.with_extension("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&new, path).unwrap();
+    }
+
+    fn watching_filter(
+        paths: &SandyardPaths,
+        yard_dir: &Path,
+        allowed: &[AllowedServer],
+    ) -> Filter {
+        Filter {
             spec: FilterSpec {
                 run_id: RunId::new("run-filter-watch-test").unwrap(),
                 helper_pid: 1,
-                allowed_servers: vec![cut_server.clone(), keep_server.clone()],
+                allowed_servers: allowed.to_vec(),
                 extra_own_addresses: Vec::new(),
                 request_timeout_ms: 5_000,
                 dns_timeout_ms: 5_000,
@@ -1846,16 +2147,781 @@ mod tests {
             lookup_time: LOOKUP_LIMIT,
             lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            state: Arc::new(Mutex::new(ServerState::new(allowed))),
+            state: Arc::new(Mutex::new(ServerState::new(
+                allowed.iter().cloned().collect(),
+            ))),
             rules_watch: AsyncMutex::new(Some(RulesWatch {
-                paths,
+                paths: paths.clone(),
+                project_id: "a".repeat(64),
                 staging_dir: None,
-                yard_dir: yard_dir.clone(),
+                yard_dir: yard_dir.to_owned(),
                 preset: None,
+                settings: ProjectRules::default(),
                 overrides: RunOverrides::default(),
-                stamps: [None, None, None],
+                stamps: None,
             })),
+            reports: None,
+        }
+    }
+
+    fn server(host: &str) -> AllowedServer {
+        AllowedServer {
+            host: host.to_owned(),
+            port: 443,
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Where `filter` tells the supervisor what closed that was open until the run stops.
+    fn reported(filter: &mut Filter) -> mpsc::UnboundedReceiver<LogEvent> {
+        let (send, reports) = mpsc::unbounded_channel();
+        filter.reports = Some(send);
+        reports
+    }
+
+    /// The next report of a closed server, as `host` and how many open connections it cut.
+    fn next_report(reports: &mut mpsc::UnboundedReceiver<LogEvent>) -> Option<(String, u64)> {
+        match reports.try_recv() {
+            Ok(LogEvent::ServerDenied { host, cut, .. }) => Some((host, cut)),
+            Ok(other) => panic!("not a report of a closed server: {other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    /// A live run whose owner has no rules file and no exclusion yet. An opening until the run
+    /// stops is on no list, so no edit of a list closes it; an exclusion of any scope does, also
+    /// the first one, which makes the folder of the exclusions. Its open connection is cut and
+    /// counted once, in the report and in the answer to a `deny` that comes later.
+    #[test]
+    fn an_opening_until_stop_outlives_edits_and_closes_on_each_scope_of_denial() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut reports = reported(&mut filter);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let (global, project, yard) = ("g.example", "p.example", "y.example");
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            for host in [global, project, yard] {
+                filter.allow_until_stop(&server(host)).await.unwrap();
+            }
+            assert!(reaches(global) && reaches(project) && reaches(yard));
+            assert!(!reaches("other.example"), "the control: only those three");
+
+            // Edits that do not name them: a new rules file, and a server off the list.
+            run_allow_command(&paths, "listed.example", None, None, true).unwrap();
+            filter.allow_live(server("listed.example"));
+            filter.sync_rules_watch().await;
+            write_private(&paths.config_file, "allowed_servers = []\n");
+            filter.sync_rules_watch().await;
+            assert!(!reaches("listed.example"), "the control: the edit was read");
+            assert!(reaches(global) && reaches(project) && reaches(yard));
+            assert_eq!(next_report(&mut reports), None);
+
+            let open = filter.admit_listed(yard, 443).unwrap();
+            open.mark_open();
+            let cancelled = open.cancel();
+            let ended = tokio::spawn(async move {
+                let mut cancel = open.cancel();
+                let _ = cancel.changed().await;
+                drop(open);
+            });
+
+            // The first exclusion of all makes the folder of the exclusions.
+            crate::control::run_deny_command(&paths, global, true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches(global) && reaches(project) && reaches(yard));
+            assert_eq!(next_report(&mut reports), Some((global.to_owned(), 0)));
+
+            let denials = dir.path().join("share/sandyard/denials");
+            ensure_private_dir(&denials.join("projects")).unwrap();
+            let list = |host: &str| format!("{{\"denied_servers\":[\"{host}\"]}}\n");
+            let project_file = format!("{}.json", "a".repeat(64));
+            write_private(&denials.join("projects").join(project_file), &list(project));
+            filter.sync_rules_watch().await;
+            assert!(!reaches(project) && reaches(yard));
+            assert_eq!(next_report(&mut reports), Some((project.to_owned(), 0)));
+
+            write_private(&yard_dir.join("denials.json"), &list(yard));
+            filter.sync_rules_watch().await;
+            ended.await.unwrap();
+            assert!(*cancelled.borrow() && !reaches(yard));
+            assert_eq!(next_report(&mut reports), Some((yard.to_owned(), 1)));
+
+            // The supervisor hears of it a second time, late: the cut counts once.
+            let late = filter.deny_live(&server(yard), None).await;
+            let mut state = filter.state.lock().unwrap();
+            let disk = state.unreported_disk_cuts.remove(&server(yard));
+            assert_eq!(late + disk.unwrap_or(0), 1);
+            drop(state);
+            assert_eq!(next_report(&mut reports), None);
+        });
+    }
+
+    /// While another command of Sandyard holds the exclusions, an opening until the run stops
+    /// takes no new connection, and after a short time it closes. Exclusions that cannot be read
+    /// close it at once. The list stays as it is in both cases.
+    #[test]
+    fn locked_or_unreadable_exclusions_close_an_opening_until_stop() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        run_allow_command(&paths, "keep.example", None, None, true).unwrap();
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[server("keep.example")]);
+        let mut reports = reported(&mut filter);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let temporary = "t.example";
+        let denials = dir.path().join("share/sandyard/denials");
+        let rules = yard_dir.join("rules.toml");
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            assert!(reaches(temporary) && reaches("keep.example"));
+
+            let held = File::open(&denials).unwrap();
+            held.lock().unwrap();
+            write_private(&rules, "allowed_servers = [\"keep.example\"]\n");
+            filter.sync_rules_watch().await;
+            assert!(!reaches(temporary) && reaches("keep.example"));
+            assert_eq!(next_report(&mut reports), None);
+            // Closing is not enough: a program that another test starts now has a copy.
+            held.unlock().unwrap();
+            filter.sync_rules_watch().await;
+            assert!(reaches(temporary), "the lock was only for a moment");
+
+            held.lock().unwrap();
+            write_private(
+                &rules,
+                "allowed_servers = [\"keep.example\", \"x.example\"]\n",
+            );
+            filter.sync_rules_watch().await;
+            assert!(!reaches(temporary));
+            sleep(UNSURE_TIME).await;
+            filter.sync_rules_watch().await;
+            assert_eq!(next_report(&mut reports), Some((temporary.to_owned(), 0)));
+            held.unlock().unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches(temporary) && reaches("keep.example"));
+
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            assert!(reaches(temporary));
+            let global = denials.join("global.json");
+            let good = std::fs::read_to_string(&global).unwrap();
+            write_private(&global, "{broken");
+            filter.sync_rules_watch().await;
+            assert!(!reaches(temporary) && reaches("keep.example"));
+            assert_eq!(next_report(&mut reports), Some((temporary.to_owned(), 0)));
+            assert!(filter.allow_until_stop(&server(temporary)).await.is_err());
+            assert!(!reaches(temporary));
+            write_private(&global, &good);
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            assert!(reaches(temporary), "the control: whole files open it");
+        });
+    }
+
+    /// The next report of a closed server, as `host` and why Sandyard closed it itself.
+    fn next_reason(
+        reports: &mut mpsc::UnboundedReceiver<LogEvent>,
+    ) -> Option<(String, Option<ClosedReason>)> {
+        match reports.try_recv() {
+            Ok(LogEvent::ServerDenied { host, reason, .. }) => Some((host, reason)),
+            Ok(other) => panic!("not a report of a closed server: {other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    /// Nobody denied a server that Sandyard closes because another command holds the exclusions
+    /// too long, or because they cannot be read: the report of the closing says so, also when
+    /// the supervisor orders it. A `deny` of the owner, told by a command or found on disk, has
+    /// no reason.
+    #[test]
+    fn a_closing_by_sandyard_itself_says_so_and_a_deny_of_the_owner_does_not() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut reports = reported(&mut filter);
+        let temporary = server("t.example");
+        let unread = Some(ClosedReason::ExclusionsUnread);
+        let closed = |reason| Some((temporary.host.clone(), reason));
+        let denials = dir.path().join("share/sandyard/denials");
+        let global = denials.join("global.json");
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+
+            filter.allow_until_stop(&temporary).await.unwrap();
+            let held = File::open(&denials).unwrap();
+            held.lock().unwrap();
+            write_private(&yard_dir.join("rules.toml"), "allowed_servers = []\n");
+            filter.sync_rules_watch().await;
+            sleep(UNSURE_TIME).await;
+            filter.sync_rules_watch().await;
+            held.unlock().unwrap();
+            assert_eq!(next_reason(&mut reports), closed(unread));
+            filter.sync_rules_watch().await;
+
+            filter.allow_until_stop(&temporary).await.unwrap();
+            let good = std::fs::read_to_string(&global).unwrap();
+            write_private(&global, "{broken");
+            filter.sync_rules_watch().await;
+            assert_eq!(next_reason(&mut reports), closed(unread));
+            write_private(&global, &good);
+
+            filter.allow_until_stop(&temporary).await.unwrap();
+            filter.deny_live(&temporary, unread).await;
+            assert_eq!(next_reason(&mut reports), closed(unread));
+
+            // The controls: the owner's `deny`.
+            filter.allow_until_stop(&temporary).await.unwrap();
+            filter.deny_live(&temporary, None).await;
+            assert_eq!(next_reason(&mut reports), closed(None));
+            filter.allow_until_stop(&temporary).await.unwrap();
+            crate::control::run_deny_command(&paths, "t.example", true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            assert_eq!(next_reason(&mut reports), closed(None));
+        });
+    }
+
+    /// An open connection to `host` that ends when it is cut.
+    fn open_connection(filter: &Filter, host: &str) -> tokio::task::JoinHandle<()> {
+        let open = filter.admit_listed(host, 443).unwrap();
+        open.mark_open();
+        tokio::spawn(async move {
+            let mut cancel = open.cancel();
+            let _ = cancel.changed().await;
+            drop(open);
+        })
+    }
+
+    /// A program in the yard has filled the queue of events, and nobody reads them. A denial on
+    /// disk and a `deny` still close at once, and each closing is the next event written, ahead
+    /// of every event of a connection.
+    #[test]
+    fn a_full_queue_of_events_delays_no_closing() {
+        fn next_host(
+            closings: &mut mpsc::UnboundedReceiver<LogEvent>,
+            events: &mut mpsc::Receiver<LogEvent>,
+        ) -> String {
+            match runtime().block_on(next_event(closings, events)).unwrap() {
+                LogEvent::ServerDenied { host, .. } => host,
+                LogEvent::Connection { host, .. } => host,
+                other => panic!("not a closing or a connection: {other:?}"),
+            }
+        }
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut closings = reported(&mut filter);
+        let (queue, mut events) = mpsc::channel(EVENT_QUEUE);
+        let refusal = || LogEvent::Connection {
+            time: Timestamp::now(),
+            source: EventSource::Filter,
+            host: "flood.example".to_owned(),
+            port: 443,
+            decision: ConnectionDecision::Blocked,
+            rule: NOT_ON_LIST.to_owned(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
         };
+        while queue.try_send(refusal()).is_ok() {}
+        let (on_disk, by_deny) = ("d.example", "o.example");
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            for host in [on_disk, by_deny] {
+                filter.allow_until_stop(&server(host)).await.unwrap();
+            }
+            let ended = open_connection(&filter, on_disk);
+            crate::control::run_deny_command(&paths, on_disk, true, None, None).unwrap();
+            let soon = CUT_TIME * 2;
+            timeout(soon, filter.sync_rules_watch()).await.unwrap();
+            ended.await.unwrap();
+            assert!(filter.admit_listed(on_disk, 443).is_none());
+            let cut = timeout(soon, filter.deny_live(&server(by_deny), None)).await;
+            assert_eq!(cut.unwrap(), 0);
+            assert!(filter.admit_listed(by_deny, 443).is_none());
+        });
+        assert_eq!(next_host(&mut closings, &mut events), on_disk);
+        assert_eq!(next_host(&mut closings, &mut events), by_deny);
+        // The control: the queue was full, and its events come after.
+        assert_eq!(events.len(), EVENT_QUEUE);
+        assert_eq!(next_host(&mut closings, &mut events), "flood.example");
+        drop((queue, filter));
+        let mut left = 0;
+        while runtime()
+            .block_on(next_event(&mut closings, &mut events))
+            .is_some()
+        {
+            left += 1;
+        }
+        assert_eq!(left, EVENT_QUEUE - 1, "nothing is lost at the end");
+    }
+
+    /// Exclusions that become unreadable without a write of their files close an opening until
+    /// the run stops: a folder of them that others may write to.
+    #[test]
+    fn exclusions_unreadable_without_a_write_close_an_opening_until_stop() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut reports = reported(&mut filter);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let temporary = "t.example";
+        let denials = dir.path().join("share/sandyard/denials");
+        let mode = |mode| std::fs::set_permissions(&denials, std::fs::Permissions::from_mode(mode));
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            filter.sync_rules_watch().await;
+            assert!(reaches(temporary), "the control: nothing changed");
+
+            mode(0o777).unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches(temporary));
+            assert_eq!(next_report(&mut reports), Some((temporary.to_owned(), 0)));
+            assert!(filter.allow_until_stop(&server(temporary)).await.is_err());
+            mode(0o700).unwrap();
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            filter.sync_rules_watch().await;
+            assert!(reaches(temporary), "the control: a private folder opens it");
+        });
+    }
+
+    /// The connections that a closing cut are counted once. A closing because the exclusions
+    /// cannot be read has its count in its report alone, and a new opening starts without the
+    /// count of a closing before it that no `deny` asked for.
+    #[test]
+    fn a_count_of_cut_connections_is_given_once() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut reports = reported(&mut filter);
+        let temporary = "t.example";
+        let global = dir.path().join("share/sandyard/denials/global.json");
+        let good = std::fs::read_to_string(&global).unwrap();
+        let denied_on_disk = |filter: &Filter| {
+            let state = filter.state.lock().unwrap();
+            state.unreported_disk_cuts.get(&server(temporary)).copied()
+        };
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            let ended = open_connection(&filter, temporary);
+            write_private(&global, "{broken");
+            filter.sync_rules_watch().await;
+            ended.await.unwrap();
+            assert_eq!(next_report(&mut reports), Some((temporary.to_owned(), 1)));
+            assert_eq!(denied_on_disk(&filter), None);
+            assert_eq!(filter.deny_live(&server(temporary), None).await, 0);
+
+            // A denial on disk, which no `deny` asks about, then a new opening.
+            write_private(&global, &good);
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            let ended = open_connection(&filter, temporary);
+            crate::control::run_deny_command(&paths, temporary, true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            ended.await.unwrap();
+            assert_eq!(next_report(&mut reports), Some((temporary.to_owned(), 1)));
+            assert_eq!(
+                denied_on_disk(&filter),
+                Some(1),
+                "the control: kept for a `deny`"
+            );
+            write_private(&global, &good);
+            filter.allow_until_stop(&server(temporary)).await.unwrap();
+            assert_eq!(denied_on_disk(&filter), None);
+            assert_eq!(filter.deny_live(&server(temporary), None).await, 0);
+        });
+    }
+
+    /// No opening until the run stops without a watch that a denial could close it with, for an
+    /// excluded server, or for a server of a route. The owner's `allow` makes an opening an
+    /// ordinary server of the list, which unreadable exclusions leave open.
+    #[test]
+    fn an_opening_until_stop_needs_a_watch_and_an_allow_makes_it_ordinary() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        crate::control::run_deny_command(&paths, "denied.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[]);
+        let mut reports = reported(&mut filter);
+        filter.bound_servers.insert(server("bound.example"));
+        let code = |result: SandyardResult<()>| result.unwrap_err().code;
+        runtime().block_on(async {
+            let watch = filter.rules_watch.lock().await.take();
+            let refusal = filter.allow_until_stop(&server("open.example")).await;
+            assert_eq!(code(refusal), RULES_NOT_WATCHED);
+            assert!(filter.admit_listed("open.example", 443).is_none());
+            *filter.rules_watch.lock().await = watch;
+            filter.sync_rules_watch_inner(true).await;
+
+            let refusal = filter.allow_until_stop(&server("denied.example")).await;
+            assert_eq!(code(refusal), DENIED);
+            let refusal = filter.allow_until_stop(&server("bound.example")).await;
+            assert_eq!(code(refusal), KEY_ROUTE_ONLY);
+            let port_80 = AllowedServer {
+                port: 80,
+                ..server("open.example")
+            };
+            assert!(filter.allow_until_stop(&port_80).await.is_err());
+            assert!(filter.admit_listed("open.example", 80).is_none());
+            for host in ["denied.example", "bound.example"] {
+                assert!(filter.admit_listed(host, 443).is_none());
+            }
+            filter
+                .allow_until_stop(&server("open.example"))
+                .await
+                .unwrap();
+            filter
+                .allow_until_stop(&server("other.example"))
+                .await
+                .unwrap();
+            assert!(
+                filter.admit_listed("open.example", 443).is_some(),
+                "the control"
+            );
+
+            run_allow_command(&paths, "open.example", None, None, true).unwrap();
+            filter.allow_live(server("open.example"));
+            filter.sync_rules_watch().await;
+            let global = dir.path().join("share/sandyard/denials/global.json");
+            write_private(&global, "{broken");
+            filter.sync_rules_watch().await;
+            assert!(filter.admit_listed("open.example", 443).is_some());
+            assert!(filter.admit_listed("other.example", 443).is_none());
+            assert_eq!(
+                next_report(&mut reports),
+                Some(("other.example".to_owned(), 0))
+            );
+            assert_eq!(next_report(&mut reports), None);
+        });
+    }
+
+    /// The exclusions of the yard's project cannot be read, so its rules cannot be read either,
+    /// and the list stays as it is. But what the owner excludes for every yard still leaves it,
+    /// with its open connection and the count for a later `deny`, also when nobody tells the
+    /// filter. Nothing comes onto the list that way. A server that is open until the run stops
+    /// closes: as a `deny` when the global exclusions name it, by Sandyard itself otherwise.
+    #[test]
+    fn a_global_exclusion_holds_when_the_exclusions_of_the_project_cannot_be_read() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let (keep, gone) = ("keep.example", "gone.example");
+        let list = |hosts: &[&str]| format!("allowed_servers = {hosts:?}\n");
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        write_private(&paths.config_file, &list(&[keep, gone]));
+        // The first exclusion makes the folder of the exclusions.
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let mut filter = watching_filter(&paths, &yard_dir, &[server(keep), server(gone)]);
+        let mut reports = reported(&mut filter);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let denials = dir.path().join("share/sandyard/denials");
+        ensure_private_dir(&denials.join("projects")).unwrap();
+        let of_project = denials
+            .join("projects")
+            .join(format!("{}.json", "a".repeat(64)));
+        let excluded = |hosts: &[&str]| format!("{{\"denied_servers\":{hosts:?}}}\n");
+        runtime().block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+
+            // The control: a damaged file alone takes nothing off the list.
+            write_private(&of_project, "{broken");
+            filter.sync_rules_watch().await;
+            assert!(reaches(keep) && reaches(gone));
+            write_private(&of_project, &excluded(&[]));
+            filter.sync_rules_watch().await;
+
+            let (named, unnamed) = ("named.example", "unnamed.example");
+            filter.allow_until_stop(&server(named)).await.unwrap();
+            filter.allow_until_stop(&server(unnamed)).await.unwrap();
+            assert!(reaches(keep) && reaches(gone) && reaches(named) && reaches(unnamed));
+            let ended = open_connection(&filter, gone);
+
+            // What `deny --global` stores, while the file of the project is damaged.
+            write_private(&of_project, "{broken");
+            let global = excluded(&[gone, named, "other.example"]);
+            write_private(&denials.join("global.json"), &global);
+            filter.sync_rules_watch().await;
+            assert!(!reaches(gone) && !reaches(named) && !reaches(unnamed));
+            assert!(reaches(keep), "the rest of the list stays");
+            let cut = timeout(Duration::from_secs(5), ended).await;
+            cut.expect("the open connection was not cut").unwrap();
+            let mut closed = [next_reason(&mut reports), next_reason(&mut reports)];
+            closed.sort_by_key(|report| report.as_ref().map(|(host, _)| host.clone()));
+            let unread = Some(ClosedReason::ExclusionsUnread);
+            assert_eq!(
+                closed,
+                [
+                    Some((named.to_owned(), None)),
+                    Some((unnamed.to_owned(), unread))
+                ]
+            );
+            assert_eq!(next_reason(&mut reports), None);
+            let counted = filter.state.lock().unwrap().unreported_disk_cuts.clone();
+            assert_eq!(counted, HashMap::from([(server(gone), 1)]));
+
+            // Nothing comes onto the list, whatever the lists say now.
+            write_private(&paths.config_file, &list(&[keep, gone, "new.example"]));
+            filter.sync_rules_watch().await;
+            assert!(!reaches("new.example") && !reaches(gone) && reaches(keep));
+
+            // Without the global exclusions too, the list stays as it is.
+            write_private(&denials.join("global.json"), "{broken");
+            filter.sync_rules_watch().await;
+            assert!(reaches(keep) && !reaches(gone));
+        });
+    }
+
+    /// Connections that race a denial on disk: each one taken before the denial is cut, and none
+    /// is taken after it.
+    #[test]
+    fn a_connection_that_races_a_denial_is_cut_or_refused() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_dir = watched_yard(&paths);
+        let filter = watching_filter(&paths, &yard_dir, &[]);
+        let rt = runtime();
+        let host = "race.example";
+        rt.block_on(async {
+            filter.sync_rules_watch_inner(true).await;
+            filter.allow_until_stop(&server(host)).await.unwrap();
+        });
+        let (stop, denied) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|scope| {
+            let racers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (mut held, mut late) = (Vec::new(), 0);
+                        while !stop.load(Ordering::Acquire) {
+                            let after = denied.load(Ordering::Acquire);
+                            if let Some(open) = filter.admit_listed(host, 443) {
+                                late += u32::from(after);
+                                open.mark_open();
+                                if held.len() == 64 {
+                                    held.remove(0);
+                                }
+                                held.push(open);
+                            }
+                        }
+                        (held, late)
+                    })
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(50));
+            crate::control::run_deny_command(&paths, host, true, None, None).unwrap();
+            rt.block_on(filter.sync_rules_watch());
+            denied.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+            stop.store(true, Ordering::Release);
+            let mut taken = 0;
+            for racer in racers {
+                let (held, late) = racer.join().unwrap();
+                assert_eq!(late, 0, "taken after the denial");
+                taken += held.len();
+                assert!(held.iter().all(|open| *open.cancel().borrow()));
+            }
+            assert!(taken > 0, "the control: connections were taken before");
+        });
+    }
+
+    /// A command that stopped while it changed the exclusions holds their lock, and a file can be
+    /// damaged. Then the list stays as it is and the filter goes on without a pause. The next look
+    /// after that reads the rules, also when no file has changed again.
+    #[test]
+    fn rules_that_cannot_be_read_now_are_read_at_a_later_look() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let server = |host: &str| AllowedServer {
+            host: host.to_owned(),
+            port: 443,
+        };
+        for host in ["first.example", "second.example", "keep.example"] {
+            run_allow_command(&paths, host, None, None, true).unwrap();
+        }
+        // The first exclusion makes the folder that is locked.
+        crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let all = ["first.example", "second.example", "keep.example"].map(server);
+        let filter = watching_filter(&paths, &yard_dir, &all);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // The control: the rules name all three.
+            filter.sync_rules_watch_inner(true).await;
+            assert!(reaches("first.example") && reaches("second.example"));
+
+            let denials = dir.path().join("share/sandyard/denials");
+            let held = std::fs::File::open(&denials).unwrap();
+            held.lock().unwrap();
+            let rules = yard_dir.join("rules.toml");
+            write_private(
+                &rules,
+                "allowed_servers = [\"second.example\", \"keep.example\"]\n",
+            );
+            let began = std::time::Instant::now();
+            filter.sync_rules_watch().await;
+            assert!(
+                began.elapsed() < Duration::from_secs(2),
+                "the filter stood still for {:?}",
+                began.elapsed()
+            );
+            assert!(reaches("first.example"), "nothing could be read yet");
+            // Closing is not enough: a program that another test starts now has a copy.
+            held.unlock().unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches("first.example") && reaches("second.example"));
+
+            let global = denials.join("global.json");
+            let good = std::fs::read_to_string(&global).unwrap();
+            write_private(&global, "{broken");
+            write_private(&rules, "allowed_servers = [\"keep.example\"]\n");
+            filter.sync_rules_watch().await;
+            assert!(reaches("second.example"), "nothing could be read yet");
+            write_private(&global, &good);
+            filter.sync_rules_watch().await;
+            assert!(!reaches("second.example") && reaches("keep.example"));
+        });
+    }
+
+    /// The project's settings gave this run a server that no file of the owner names. It stays
+    /// open when the owner changes a file, and goes when the owner denies it.
+    #[test]
+    fn a_server_of_the_settings_stays_open_until_the_owner_denies_it() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        run_allow_command(&paths, "first.example", None, None, true).unwrap();
+        let yard_dir = watched_yard(&paths);
+        let servers = ["first.example", "project.example"].map(|host| AllowedServer {
+            host: host.to_owned(),
+            port: 443,
+        });
+        let filter = watching_filter(&paths, &yard_dir, &servers);
+        let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut watch = filter.rules_watch.lock().await;
+            watch.as_mut().unwrap().settings.servers = vec![servers[1].clone()];
+            drop(watch);
+            filter.sync_rules_watch_inner(true).await;
+            assert!(reaches("first.example") && reaches("project.example"));
+            run_allow_command(&paths, "later.example", None, None, true).unwrap();
+            crate::control::run_deny_command(&paths, "first.example", true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            assert!(
+                !reaches("first.example"),
+                "the control: it has looked again"
+            );
+            assert!(reaches("project.example"));
+            crate::control::run_deny_command(&paths, "project.example", true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches("project.example"));
+        });
+    }
+
+    /// A `deny` that was killed before it told the filter leaves only its exclusion file behind.
+    /// The next look at the stamps finds that file and reads the rules again.
+    #[test]
+    fn the_filter_notices_an_exclusion_that_nobody_told_it() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let server = |host: &str| AllowedServer {
+            host: host.to_owned(),
+            port: 443,
+        };
+        let (api, web) = ("api.anthropic.com", "platform.claude.com");
+        let yard_dir = watched_yard(&paths);
+        let filter = watching_filter(&paths, &yard_dir, &[server(api), server(web)]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // The preset of the yard: its servers stand even without a rules file.
+            {
+                let mut guard = filter.rules_watch.lock().await;
+                let watch = guard.as_mut().expect("a rules watch");
+                watch.preset = Some(get_preset(PresetKind::Claude).expect("the Claude preset"));
+            }
+            let reaches = |host: &str| filter.admit_listed(host, 443).is_some();
+            // The control: both servers of the preset are reachable.
+            filter.sync_rules_watch_inner(true).await;
+            assert!(reaches(api) && reaches(web));
+
+            crate::control::run_deny_command(&paths, api, true, None, None).unwrap();
+            filter.sync_rules_watch().await;
+            assert!(!reaches(api) && reaches(web));
+
+            // The same text as `global.json`, for this project's file and the other server.
+            let denials = dir.path().join("share/sandyard/denials");
+            ensure_private_dir(&denials.join("projects")).unwrap();
+            let project_file = denials
+                .join("projects")
+                .join(format!("{}.json", "a".repeat(64)));
+            write_private(
+                &project_file,
+                &format!("{{\"denied_servers\":[\"{web}\"]}}\n"),
+            );
+            filter.sync_rules_watch().await;
+            assert!(!reaches(api) && !reaches(web));
+        });
+    }
+
+    #[test]
+    fn rules_watch_cuts_open_connections_and_reports_disk_cuts_once() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        run_allow_command(&paths, "cut.example", None, None, true).unwrap();
+        run_allow_command(&paths, "keep.example:2222", None, None, true).unwrap();
+        let yard_dir = watched_yard(&paths);
+
+        let cut_server = AllowedServer {
+            host: "cut.example".to_owned(),
+            port: 443,
+        };
+        let keep_server = AllowedServer {
+            host: "keep.example".to_owned(),
+            port: 2222,
+        };
+        let filter = watching_filter(
+            &paths,
+            &yard_dir,
+            &[cut_server.clone(), keep_server.clone()],
+        );
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1898,7 +2964,7 @@ mod tests {
             assert!(filter.admit_listed("keep.example", 2222).is_some());
 
             // The 1 disk-triggered cut is preserved so `Supervisor`'s `ServerDenied` logs `cut: 1`.
-            let live_cut = filter.deny_live(&cut_server).await;
+            let live_cut = filter.deny_live(&cut_server, None).await;
             let disk_cut = filter
                 .state
                 .lock()

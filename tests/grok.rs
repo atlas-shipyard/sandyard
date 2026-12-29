@@ -8,7 +8,7 @@ use sandyard::{
     presets::{
         PresetStartCheck, accepted_for_the_owner, check_preset_start, get_preset, key_server,
     },
-    routes::{PresetKeyRoute, RoutePlan, plan_routes_for_preset},
+    routes::{PresetKeyRoute, RoutePlan, plan_project_routes},
     types::*,
 };
 use std::{
@@ -25,7 +25,8 @@ fn preset() -> PresetSpec {
 
 const HINT: &str = "If a download or a connection fails, read /run/sandyard/blocked: it names \
                     each blocked server and the command with which the owner of this computer \
-                    can allow it.";
+                    can allow it. Read /run/sandyard/yard.txt for this yard's current limits \
+                    and access.";
 
 /// The places that Grok Build 1.0.112 reads settings, hooks, MCP servers, plugins and programs
 /// from, in the home of the yard. Written down a second time on purpose.
@@ -534,15 +535,33 @@ fn key_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-fn add_test_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) -> SandyardResult<()> {
+/// A repository with no commit, as the project that gets the grants.
+fn new_project(dir: &Path) -> ProjectIdentity {
+    fs::create_dir_all(dir).unwrap();
+    let made = helpers::git::git_command(dir).args(["init", "-q"]).status();
+    assert!(made.unwrap().success());
+    sandyard::yards::identify_project(dir).unwrap()
+}
+
+/// `sandyard key add --project PROJECT`, with the key on its standard input.
+fn add_test_key(
+    paths: &SandyardPaths,
+    project: &Path,
+    binding: &KeyBinding,
+    key: &str,
+) -> SandyardResult<()> {
+    // A start that comes later finds no older store.
+    sandyard::upgrade::require(paths).unwrap();
     let mut input = std::io::Cursor::new(format!("{key}\n").into_bytes());
-    sandyard::keys::run_key_add_with(
+    sandyard::keys::run_key_add_scoped_with(
         paths,
         binding,
+        &[project.to_owned()],
         false,
         &mut input,
         &mut std::io::sink(),
         &mut std::io::sink(),
+        None,
         None,
     )
 }
@@ -574,6 +593,7 @@ fn grok_sign_in_servers_cannot_hold_a_key() {
         for host in [host.to_owned(), format!("eu.{host}"), host.to_uppercase()] {
             let err = add_test_key(
                 &paths,
+                dir.path(),
                 &xai_binding("xai", &host, "Authorization"),
                 "xai-made-up",
             )
@@ -599,14 +619,21 @@ fn a_grok_key_route_sets_the_base_url_and_key_and_closes_the_api_server() {
     let paths = SandyardPaths::with_base(dir.path());
     ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
     let yard_id = YardId::new("grok-1").unwrap();
-    let project_id = "ab".repeat(32);
+    let project = new_project(&dir.path().join("project"));
     let p = preset();
     let rules = Rules {
         allowed_servers: p.default_servers.clone(),
         ..Rules::default()
     };
     let plan = |rules: &Rules| {
-        plan_routes_for_preset(&paths, &project_id, &yard_id, rules, Some(PresetKind::Grok))
+        plan_project_routes(
+            &paths,
+            &project,
+            &yard_id,
+            rules,
+            Some(PresetKind::Grok),
+            &[],
+        )
     };
 
     // Without any key: nothing changes and the sign-in servers stay on the list.
@@ -621,6 +648,7 @@ fn a_grok_key_route_sets_the_base_url_and_key_and_closes_the_api_server() {
     // A key for another header is refused, because Grok sends its key as a bearer token.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &xai_binding("xai", "api.x.ai", "X-Api-Key"),
         "xai-made-up-other-header",
     )
@@ -634,6 +662,7 @@ fn a_grok_key_route_sets_the_base_url_and_key_and_closes_the_api_server() {
 
     add_test_key(
         &paths,
+        &project.worktree_root,
         &xai_binding("xai", "api.x.ai", "Authorization"),
         "xai-made-up-for-the-plan",
     )
@@ -1111,6 +1140,7 @@ import os, subprocess
 home = '/home/yard'
 later, mirror = home + '/later', home + '/mirror'
 git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='Yard',
+               GIT_CEILING_DIRECTORIES='/proc/self/cwd/..',
                GIT_AUTHOR_EMAIL='yard@example.invalid', GIT_COMMITTER_NAME='Yard',
                GIT_COMMITTER_EMAIL='yard@example.invalid')
 def git(*args, cwd=home):
@@ -1755,6 +1785,7 @@ fn grok_with_a_key_or_a_sign_in() {
     let real_key = "xai-MADEUP-REAL-KEY-0123456789abcdef0123456789abcdef";
     add_test_key(
         &paths,
+        &owner.base.join("project"),
         &xai_binding("xai", "api.x.ai", "Authorization"),
         real_key,
     )
@@ -1923,6 +1954,7 @@ fn a_blocked_request_is_listed_in_the_grok_yard() {
     // A key lets the yard start without a terminal and without a sign-in.
     add_test_key(
         &paths,
+        &owner.base.join("project"),
         &xai_binding("xai", "api.x.ai", "Authorization"),
         "xai-made-up-key-for-the-blocked-list",
     )

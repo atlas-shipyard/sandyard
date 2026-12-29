@@ -10,9 +10,18 @@
 //! Its new copy then has the owner's commits only as a branch `yours/BRANCH`, and the agent merges
 //! them. The base stays the old one until the agent's branch contains the owner's present commit.
 //!
-//! All unfinished work has names that begin with `copy-KEY.new`. The next start removes it.
+//! All unfinished work has names that begin with `copy-KEY.swap`. The next start removes it. 0.4 has used
+//! `copy-KEY.new` for it, and deletes whatever begins with that. So 0.5 uses it no more for what somebody
+//! can still need, and still finishes and removes what is there with such a name.
+//!
+//! When the owner's branch does not continue the old one because a landing was taken away with other
+//! commits, the agent's commits of that landing go onto the branch as it is now, see
+//! [`Update::bring_back`]. In every other case the agent gets a new copy. The old one goes only if it
+//! has nothing of its own. Otherwise it is work, and the start is refused, or it moves into
+//! the checkpoints, see [`crate::checkpoint`].
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
@@ -32,25 +41,30 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     admit::read_admissions,
+    checkpoint::{self, Holds, Kept},
     copy::{branch_and_commit, create_initial_copy, inspect_owner_repo, remove_leftovers},
     escape::{escape_untrusted, shell_name, shell_word},
     folders::{at, child, error, open_checked_dir, pinned},
-    handover::{move_base, publish, remember},
-    nono::locate_and_verify_nono,
+    handover::{
+        MAX_OFFERS, candidates, choose_in_copy, matching_history, move_base, publish, remember,
+        settle,
+    },
+    land::{self, Gone},
+    nono::{KeptNono, locate_nono},
     offline,
     printed::{here, in_project},
     safe_git::{Input, SafeGit, offline_command},
     supervisor::{Step, finish_cleanup},
     types::*,
-    wall::protected_paths_for_run,
+    wall::{PROJECT_SETTINGS, project_settings_file, protected_paths_for_run},
     work::{Eye, Look, MAX_PLACES, REMOVE_WORKTREES, count, unfinished, work_lines},
-    yards::write_copy_metadata,
+    yards::{self, write_copy_metadata},
 };
 
 /// For the duplicate, and again for the merge. The time of the run ends both as well.
 const TIME: Duration = Duration::from_secs(10 * 60);
 /// The owner's Git reads the whole history for the first bundle of a large project.
-const LONG: Duration = Duration::from_secs(30 * 60);
+pub(crate) const LONG: Duration = Duration::from_secs(30 * 60);
 const MERGE: &str = include_str!("merge_in_yard.sh");
 /// So many names of files stand in one message.
 const MAX_SHOWN: usize = 20;
@@ -61,6 +75,8 @@ const MAX_PROTECTED_BYTES: u64 = 256 << 20;
 const MAX_LIST: u64 = 64 << 20;
 /// The note of a copy remembers so many commits for protected files.
 const MAX_TAKEN_OVER: usize = 50;
+/// So many landed commits go onto a changed branch by themselves. They are words of one command.
+const MAX_AGAIN: usize = 1000;
 pub const NOT_NEEDED: &str = "Nothing stopped this start, so `--resolve` was not needed.";
 
 fn new_yard() -> String {
@@ -73,10 +89,16 @@ struct Update<'a> {
     /// A folder of this run.
     scratch: &'a Path,
     old: CopyMetadata,
+    /// The base in the note. `old` can continue a delivered commit of the owner instead.
+    recorded: String,
+    /// The places that the script restores. Each `fill` decides them, before it duplicates the copy.
+    protected: Vec<String>,
     /// What the owner's project has now.
     now: OwnerRepoSummary,
     after: &'a mut dyn FnMut(Step) -> SandyardResult<()>,
     tell: &'a mut dyn FnMut(&str),
+    /// For all walls of this update.
+    nono: OnceCell<KeptNono>,
 }
 
 /// The caller holds the lock of the yard, and nothing runs in it. `scratch` belongs to this run.
@@ -89,11 +111,24 @@ pub fn update_copy(
     tell: &mut dyn FnMut(&str),
 ) -> SandyardResult<()> {
     let layout = &spec.layout;
-    let clean = || remove_leftovers(&layout.copy_dir, beside(layout, ".new").as_ref());
+    let clean = || {
+        // While a new copy has no note, or the old one no place, both stay for the next command. Also when
+        // nobody knows it.
+        let waits = |names| {
+            waiting_as(names, layout, &layout.copy_dir, FRESH)
+                .and_then(|note| is_waiting(&note))
+                .unwrap_or(true)
+        };
+        if !NAMES.into_iter().any(waits) || finish_exchange(layout).is_ok() {
+            remove_unfinished(layout);
+            checkpoint::drop_oldest_kept(layout);
+        }
+    };
     clean();
-    let old = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
+    let old = land::read_note(&layout.copy_meta_file)?;
     let (branch, head) = branch_and_commit(&old.place)?;
-    if branch == old.branch && head == old.base_commit {
+    checkpoint::tell_of_work(layout, &|kept| way_back(&old.place, &branch, kept), tell);
+    if branch == old.branch && head == old.base_commit && old.offers.is_empty() {
         if spec.resolve {
             tell(NOT_NEEDED);
         }
@@ -103,12 +138,24 @@ pub fn update_copy(
     let mut update = Update {
         spec,
         scratch,
+        recorded: old.base_commit.clone(),
         old,
+        protected: vec![],
         now,
         after,
         tell,
+        nono: OnceCell::new(),
     };
-    let result = update.run();
+    let result = match update.settle() {
+        Ok(true) => {
+            if spec.resolve {
+                (update.tell)(NOT_NEEDED);
+            }
+            Ok(())
+        }
+        Ok(false) => update.run(),
+        Err(e) => Err(e),
+    };
     // A failed cleanup is tried again at the next start.
     finish_cleanup(clean);
     result
@@ -124,26 +171,90 @@ fn next_to(layout: &YardLayout, end: &str) -> PathBuf {
     layout.copy_dir.with_file_name(beside(layout, end))
 }
 
-/// Where the metadata of a new copy waits for the exchange. The number is that of the new folder,
-/// so after a sudden end it is clear whether the exchange has happened. `fresh` is a copy that has
-/// nothing of the old one.
-fn waiting(layout: &YardLayout, copy: &Path, fresh: bool) -> SandyardResult<PathBuf> {
+/// What the names of unfinished work beside a copy begin with, after the name of the copy: now, and
+/// before 0.5.
+const NAMES: [&str; 2] = [SWAP, ".new"];
+const SWAP: &str = ".swap";
+
+/// Removes what no exchange needs any more. The caller has called [`finish_exchange`].
+pub(crate) fn remove_unfinished(layout: &YardLayout) {
+    for names in NAMES {
+        remove_leftovers(&layout.copy_dir, beside(layout, names).as_ref());
+    }
+}
+
+/// What waits for the exchange, by the end of its name. The metadata of a copy that continues the old
+/// one, and of a copy that has nothing of it. And the note of an old copy that is kept.
+pub(crate) const MERGED: &str = "merged";
+pub(crate) const FRESH: &str = "fresh";
+pub(crate) const KEPT: &str = "kept";
+/// The number of an old copy that `undo` has made the agent's copy again. It is no longer kept then.
+pub(crate) const BACK: &str = "back";
+
+/// Where something waits for the exchange. The number is that of the new folder, so after a sudden end
+/// it is clear whether the exchange has happened.
+pub(crate) fn waiting(layout: &YardLayout, copy: &Path, end: &str) -> SandyardResult<PathBuf> {
+    waiting_as(SWAP, layout, copy, end)
+}
+
+fn waiting_as(names: &str, layout: &YardLayout, copy: &Path, end: &str) -> SandyardResult<PathBuf> {
     let number = fs::symlink_metadata(copy)
         .map_err(error)
         .map_err(at(copy))?
         .ino();
-    let end = if fresh { "fresh" } else { "merged" };
-    Ok(next_to(layout, &format!(".new-{number}.{end}")))
+    Ok(next_to(layout, &format!("{names}-{number}.{end}")))
 }
 
-/// Makes the metadata fit the copy that is there now. Every lock of a yard does this first.
+/// Whether something waits there. Only a name that is not there means no. After a wrong "no" the old copy
+/// would be deleted as a leftover.
+fn is_waiting(path: &Path) -> SandyardResult<bool> {
+    #[cfg(test)]
+    let found = tests::info(path);
+    #[cfg(not(test))]
+    let found = path.symlink_metadata();
+    match found {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(at(path)(error(e))),
+    }
+}
+
+/// Where a new copy without anything of the old one is made. After the exchange the old one is there.
+pub(crate) fn next_copy(layout: &YardLayout) -> PathBuf {
+    next_copy_as(SWAP, layout)
+}
+
+fn next_copy_as(names: &str, layout: &YardLayout) -> PathBuf {
+    next_to(layout, &format!("{names}-next"))
+}
+
+/// Puts the new copy in the place of the present one, which is then at the place of the new one. From
+/// here on 0.4 could lose something, so before that every note of the yard tells it to refuse.
+pub(crate) fn exchange_copies(layout: &YardLayout, new: &Path) -> SandyardResult<()> {
+    yards::mark_used(layout)?;
+    publish(new, &layout.copy_dir)
+}
+
+/// Makes the metadata fit the copy that is there now, and moves an old copy that is kept to its place.
+/// Every lock of a yard does this first.
 pub(crate) fn finish_exchange(layout: &YardLayout) -> SandyardResult<()> {
-    for fresh in [false, true] {
-        let meta = waiting(layout, &layout.copy_dir, fresh)?;
-        if meta.symlink_metadata().is_err() {
+    for names in NAMES {
+        let kept = waiting_as(names, layout, &layout.copy_dir, KEPT)?;
+        if is_waiting(&kept)? {
+            checkpoint::finish_keeping(layout, &kept, &next_copy_as(names, layout))?;
+        }
+        let back = waiting_as(names, layout, &layout.copy_dir, BACK)?;
+        if is_waiting(&back)? {
+            checkpoint::finish_taking_back(layout, &back)?;
+        }
+    }
+    checkpoint::finish_dropping(layout);
+    for (names, end) in NAMES.into_iter().flat_map(|n| [(n, MERGED), (n, FRESH)]) {
+        let meta = waiting_as(names, layout, &layout.copy_dir, end)?;
+        if !is_waiting(&meta)? {
             continue;
         }
-        if fresh {
+        if end == FRESH {
             // The admitted files went with the old copy.
             match fs::remove_file(next_to(layout, ".admitted")) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(error(e)),
@@ -157,19 +268,144 @@ pub(crate) fn finish_exchange(layout: &YardLayout) -> SandyardResult<()> {
     Ok(())
 }
 
+/// What an old copy has that is no work, by its name in the copy.
+pub(crate) struct Leaves {
+    /// A whole folder as one name, with a slash at its end.
+    pub(crate) ignored: Vec<Vec<u8>>,
+    pub(crate) empty: Vec<Vec<u8>>,
+}
+
+/// What is no work, and would go with the copy all the same.
+pub(crate) fn leaves(
+    eye: &Eye,
+    preset: Option<&PresetSpec>,
+    admitted: &BTreeMap<String, Vec<String>>,
+) -> SandyardResult<Leaves> {
+    // The wall has made these. Each agent can have some of its own.
+    let places = protected_paths_for_run(preset)?;
+    let places = places.iter().filter(|p| p.root == ProtectedRoot::Copy);
+    let places: Vec<_> = places.map(|p| &*p.relative_path).collect();
+    let is_place = |path: &Path| places.iter().any(|place| path.starts_with(place));
+    let list = "ls-files -z --others --ignored --exclude-standard --directory";
+    let list: Vec<_> = list.split(' ').collect();
+    let answer = eye.answer(&list, |reader| offline::bounded(reader, MAX_LIST))?;
+    if answer.status_code != 0 {
+        return Err(Refusal::new(
+            RefusalKind::GitFailed,
+            escape_untrusted(answer.stderr.trim_ascii(), 1000),
+        ));
+    }
+    let ignored = answer.stdout.split(|b| *b == 0).filter(|name| {
+        let path = Path::new(OsStr::from_bytes(name));
+        // The admitted files have a sentence of their own.
+        let is_known = is_place(path)
+            || path
+                .to_str()
+                .is_some_and(|name| admitted.contains_key(name));
+        !name.is_empty() && !is_known
+    });
+    let ignored: Vec<Vec<u8>> = ignored.map(Into::into).collect();
+    // What lies in an ignored folder is named with it.
+    let folders: BTreeSet<_> = ignored
+        .iter()
+        .map(|name| {
+            Path::new(OsStr::from_bytes(name))
+                .components()
+                .collect::<PathBuf>()
+        })
+        .collect();
+    let known = |path: &Path| is_place(path) || folders.contains(path);
+    let empty = eye.empty_folders(&known)?;
+    Ok(Leaves { ignored, empty })
+}
+
 /// What the script does in the new copy.
 #[derive(Clone, Copy, PartialEq)]
-enum How {
+enum How<'a> {
     Merge,
     /// Only puts the owner's branch beside the agent's.
     Give,
     /// The same while the agent is in the middle of something.
     Busy,
+    /// Puts landed commits of the agent onto the owner's branch. The words are the end of the landing,
+    /// and then the commits.
+    Again(&'a str),
 }
 
 impl Update<'_> {
+    /// After a sync the agent may have merged a delivered commit of the owner. This finds which one
+    /// with the rule of `diff`, but from what the Git of the copy says, so only for this start: the
+    /// note gets it when `diff` has checked it outside. Returns whether the agent's work has the
+    /// owner's present commit already, and nothing needs to go in.
+    fn settle(&mut self) -> SandyardResult<bool> {
+        if self.old.offers.is_empty() || self.now.branch != self.old.branch {
+            return Ok(false);
+        }
+        let tip = self.now.head_commit.clone();
+        if tip != self.recorded && self.owner_count(&tip, &self.recorded)? == Some(0) {
+            return Ok(false);
+        }
+        let mut view = self.old.clone();
+        let old = view.offers.len().saturating_sub(MAX_OFFERS);
+        view.offers.drain(..old);
+        let order = candidates(&view, &tip)?;
+        let branch = format!("refs/heads/{}", self.old.branch);
+        let mut ask = |args: &[&str]| self.read(args, &order);
+        let hint = choose_in_copy(&branch, &self.old, &order, &mut ask)?;
+        let Some(hint) = hint else {
+            return Ok(false);
+        };
+        let mut has = |of: &str, commit: &str| match of == hint.tip {
+            _ if of == commit => Ok(true),
+            true => self.has(of, commit),
+            false => Ok(self.owner_count(commit, of)? == Some(0)),
+        };
+        let settled = settle(
+            &order,
+            &tip,
+            &view.base_commit,
+            &view.offers,
+            &hint.tip,
+            &mut has,
+        )?;
+        let Some(settled) = settled else {
+            return Ok(false);
+        };
+        if settled.base == tip {
+            return Ok(true);
+        }
+        if settled.base != self.recorded {
+            move_base(&mut self.old, &settled.base);
+        }
+        for offer in settled.discarded {
+            remember(&mut self.old, offer);
+        }
+        Ok(false)
+    }
+
+    /// Asks the Git of the copy. `rev-parse -q` finds nothing with an empty answer.
+    fn read(&self, args: &[&str], order: &[String]) -> SandyardResult<Vec<u8>> {
+        let (copy, command) = (&self.spec.layout.copy_dir, offline_command(args));
+        // `choose_in_copy` only asks whether commits of `order` are in a `rev-list` answer,
+        // so keep only those lines instead of the whole history.
+        let answer = self.offline(OfflinePlan::Read, copy, command, |reader| match args {
+            ["rev-list", "--ignore-missing", ..] => matching_history(order, reader),
+            _ => offline::bounded(reader, MAX_LIST),
+        })?;
+        let nothing = answer.status_code == 1 && answer.stderr.is_empty();
+        match answer.status_code {
+            0 => Ok(answer.stdout),
+            _ if nothing && args.starts_with(&["rev-parse", "-q"]) => Ok(vec![]),
+            _ => Err(Refusal::new(
+                RefusalKind::GitFailed,
+                escape_untrusted(answer.stderr.trim_ascii(), 1000),
+            )),
+        }
+    }
+
     fn run(&mut self) -> SandyardResult<()> {
         let unfinished = unfinished(&self.spec.layout.copy_dir)?;
+        let landed_again = self.keep_landed()?;
         if self.now.branch != self.old.branch || self.was_rewritten()? {
             return self.start_again(unfinished);
         }
@@ -190,7 +426,23 @@ impl Update<'_> {
         }
         let mut meta = self.next_note();
         move_base(&mut meta, &self.now.head_commit);
-        let mut news = match self.new_commits() {
+        // The copy has the owner's present commit now, and with it every offer that it has.
+        // Decide every offer before the list is changed. A Git that cannot answer must not drop one.
+        let mut kept = vec![];
+        for offer in &meta.offers {
+            if self.owner_count(offer, &self.now.head_commit)? != Some(0) {
+                kept.push(offer.clone());
+            }
+        }
+        meta.offers = kept;
+        let mut news = match self.new_commits()? {
+            Some(0) if landed_again > 0 => format!(
+                "Your branch went back to an earlier commit. The agent's copy still has {} that had \
+                 landed and that your branch does not have any more, so `{}` shows this work again. \
+                 If you do not want it, ask the agent to take it out of its branch.",
+                count(landed_again, "commit", "commits"),
+                here("sandyard diff")
+            ),
             Some(0) => {
                 "Your branch went back to an earlier commit, and the agent's copy knows that \
                         now."
@@ -204,18 +456,114 @@ impl Update<'_> {
         if self.spec.resolve {
             news += &format!(" {NOT_NEEDED}");
         }
-        self.exchange(&self.duplicate(), &meta, false, &news)
+        self.exchange(&self.duplicate(), &meta, MERGED, &news)
+    }
+
+    /// Whether the update may put the owner's version of the settings into the copy. The merge script
+    /// does that without looking, so a file that only the agent has made is left out of its list, and
+    /// nothing that the agent has not committed is ever replaced.
+    ///
+    /// What is only staged needs no look here: the script does not touch Git's index for a file that
+    /// is staged, and Git itself stops a merge that would.
+    fn protect_settings(&self) -> SandyardResult<bool> {
+        let copy = self.open(&self.spec.layout.copy_dir)?;
+        let Some(file) = project_settings_file(&copy)? else {
+            // Nothing to overwrite. A first owner version may need a takeover commit.
+            return Ok(true);
+        };
+        let places = [PROJECT_SETTINGS.to_owned()];
+        let name = PROJECT_SETTINGS.as_bytes();
+        let now = self.committed(&self.now.head_commit, &places)?;
+        let base = self.earlier(&self.old.base_commit, &places)?;
+        let mut versions = vec![now.get(name).cloned()];
+        versions.push(base.as_ref().and_then(|base| base.get(name).cloned()));
+        for commit in &self.old.given {
+            let given = self.earlier(commit, &places)?;
+            versions.push(given.and_then(|mut given| given.remove(name)));
+        }
+        let mut versions: Vec<_> = versions.into_iter().flatten().collect();
+        versions.sort();
+        versions.dedup();
+
+        // Sandyard may have put any of these there itself, also while the agent has not merged yet.
+        if !versions.is_empty() {
+            let found = read_entry(
+                &File::from(copy.into_fd()),
+                Path::new(PROJECT_SETTINGS),
+                MAX_PROTECTED_BYTES,
+            )
+            .map_err(error)?;
+            for entry in &versions {
+                if self.is_written(name, entry, &found)? {
+                    return Ok(true);
+                }
+            }
+        }
+        // Without a file of the owner, now or in the base, nothing of theirs replaces this one. Nobody
+        // knows what a deleted base had, so the file stays then too, also when it is committed.
+        let is_there = now.contains_key(name);
+        if !is_there && !base.is_some_and(|base| base.contains_key(name)) {
+            return Ok(false);
+        }
+        // Compare the working bytes to HEAD independently of index flags such
+        // as assume-unchanged. The index is evidence of work, never of ownership.
+        let head = self.ask(&["ls-tree", "-z", "HEAD", "--", PROJECT_SETTINGS])?;
+        let mode = if file.metadata().map_err(error)?.mode() & 0o100 == 0 {
+            "100644"
+        } else {
+            "100755"
+        };
+        let hash = self.ask(&["hash-object", "--no-filters", "--", PROJECT_SETTINGS])?;
+        let hash = String::from_utf8_lossy(hash.trim_ascii());
+        if head == format!("{mode} blob {hash}\t{PROJECT_SETTINGS}\0").as_bytes() {
+            return Ok(true);
+        }
+        let path = self.spec.layout.copy_dir.join(PROJECT_SETTINGS);
+        let does = match is_there {
+            true => "replace",
+            false => "replace or remove",
+        };
+        Err(self
+            .in_the_way(&format!(
+                "Sandyard would {does} .sandyard.toml, which the agent has changed or made and \
+                 not committed."
+            ))
+            .with_hint(format!(
+                "Move this file out of the agent's copy, and then start again:\n  {}",
+                shell_name(path.as_os_str().as_bytes())
+            )))
+    }
+
+    /// When the owner's branch only went back, and everything that it lost had landed from this copy,
+    /// that is the agent's work again. So the base goes back too, and nothing of it counts as the
+    /// owner's. Returns how many commits that are.
+    fn keep_landed(&mut self) -> SandyardResult<u64> {
+        let (base, now) = (&*self.old.base_commit, &*self.now.head_commit);
+        if self.now.branch != self.old.branch || base == now {
+            return Ok(0);
+        }
+        let Some((commits, landed)) = land::only_landed_is_gone(&self.old, now)? else {
+            return Ok(0);
+        };
+        // The agent can have moved its branch away from them already.
+        if !self.has(&format!("refs/heads/{}", self.now.branch), base)? {
+            return Ok(0);
+        }
+        self.old.base_commit = self.now.head_commit.clone();
+        self.old.landed = landed;
+        self.recorded = self.old.base_commit.clone();
+        Ok(commits)
     }
 
     /// Whether the owner's branch no longer has the base, and the agent has not followed it yet. An
     /// agent that has moved its work onto the branch as it is now can go on from there.
     fn was_rewritten(&self) -> SandyardResult<bool> {
         let (base, now) = (&*self.old.base_commit, &*self.now.head_commit);
-        if self.owner_count(base, now) == Some(0) {
+        if self.owner_count(base, now)? == Some(0) {
             return Ok(false);
         }
         // When the owner only went back, the agent has their present commit from the beginning.
-        let went_back = self.owner_count(now, base) == Some(0);
+        let went_back = self.owner_count(now, base)? == Some(0);
         let branch = format!("refs/heads/{}", self.now.branch);
         // An agent that only stands on the owner's commit has not moved its own branch there.
         let stands = self.has(&branch, &branch)? && self.has(now, "HEAD")?;
@@ -231,13 +579,18 @@ impl Update<'_> {
     /// means that the copy does not even know one of them.
     fn has(&self, tip: &str, commit: &str) -> SandyardResult<bool> {
         let ask = offline_command(&["merge-base", "--is-ancestor", commit, tip]);
-        let answer = self.offline(OfflinePlan::Read, &self.spec.layout.copy_dir, ask, 4096)?;
+        let answer = self.offline(
+            OfflinePlan::Read,
+            &self.spec.layout.copy_dir,
+            ask,
+            |reader| offline::bounded(reader, 4096),
+        )?;
         Ok(answer.status_code == 0)
     }
 
     /// Where the duplicate is.
     fn duplicate(&self) -> PathBuf {
-        next_to(&self.spec.layout, ".new")
+        next_to(&self.spec.layout, SWAP)
     }
 
     /// The same copy with what is true about the owner's project now. The base is not changed here.
@@ -256,7 +609,7 @@ impl Update<'_> {
         meta
     }
 
-    fn new_commits(&self) -> Option<u64> {
+    fn new_commits(&self) -> SandyardResult<Option<u64>> {
         self.owner_count(&self.now.head_commit, &self.old.base_commit)
     }
 
@@ -264,11 +617,16 @@ impl Update<'_> {
         SafeGit::owner(&self.now.place).args(args).run()
     }
 
-    /// How many commits of the first the second does not have. Nothing if Git does not know one.
-    fn owner_count(&self, of: &str, without: &str) -> Option<u64> {
-        let count = self.owner(&["rev-list", "--count", of, "--not", without, "--"]);
-        let count = count.ok().filter(|c| c.status_code == 0)?;
-        std::str::from_utf8(&count.stdout).ok()?.trim().parse().ok()
+    /// How many commits of the first the second does not have. Nothing if Git answered and does
+    /// not know one of the commits. A Git that was ended by force is an error, never that nothing.
+    fn owner_count(&self, of: &str, without: &str) -> SandyardResult<Option<u64>> {
+        let count = self.owner(&["rev-list", "--count", of, "--not", without, "--"])?;
+        if count.status_code != 0 {
+            return Ok(None);
+        }
+        Ok(std::str::from_utf8(&count.stdout)
+            .ok()
+            .and_then(|count| count.trim().parse().ok()))
     }
 
     /// Runs one command in an offline yard with a folder of this yard as its place of work.
@@ -277,8 +635,13 @@ impl Update<'_> {
         plan: OfflinePlan,
         folder: &Path,
         command: Vec<std::ffi::OsString>,
-        limit: u64,
+        read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
     ) -> SandyardResult<SafeGitOutput> {
+        // Not in the program: a test with real Git in a copy that it has made itself.
+        #[cfg(test)]
+        if tests::WITHOUT_WALLS.get() {
+            return tests::without_walls(plan, folder, command, self.scratch, read);
+        }
         offline::run(
             OfflineYardSpec {
                 plan,
@@ -287,9 +650,9 @@ impl Update<'_> {
                 limits: self.spec.effective_rules.rules.limits.clone(),
                 time_limit: TIME,
             },
-            &locate_and_verify_nono()?,
+            &*self.nono()?.for_a_wall()?,
             self.scratch,
-            |reader| offline::bounded(reader, limit),
+            read,
         )
     }
 
@@ -301,7 +664,7 @@ impl Update<'_> {
     // ------------------------------------------------------------ the owner's commits go in
 
     /// Duplicates the copy, and runs the script in the duplicate. Returns what it printed.
-    fn fill(&mut self, how: How) -> SandyardResult<String> {
+    fn fill(&mut self, how: How<'_>) -> SandyardResult<String> {
         self.try_to_fill(how).map_err(|mut e| {
             let more = match e.kind {
                 RefusalKind::DiskReserveLow => {
@@ -317,14 +680,20 @@ impl Update<'_> {
         })
     }
 
-    fn try_to_fill(&mut self, how: How) -> SandyardResult<String> {
+    fn try_to_fill(&mut self, how: How<'_>) -> SandyardResult<String> {
+        // Only the script replaces files in a copy that stays. So a start that does not come here
+        // has its own reason to refuse.
+        self.protected = protected_places()?;
+        if self.protect_settings()? {
+            self.protected.push(PROJECT_SETTINGS.into());
+        }
         let (layout, new) = (&self.spec.layout, &self.duplicate());
         let branch = format!("refs/heads/{}", self.now.branch);
-        let file = next_to(layout, ".new-bundle");
+        let file = next_to(layout, &format!("{SWAP}-bundle"));
         let base = &self.old.base_commit;
         // Git makes no empty bundle, and the copy may have all of them. And the owner's Git may have
         // deleted the base after a rewrite.
-        let range = match self.new_commits() {
+        let range = match self.new_commits()? {
             Some(0) => vec!["--max-count=1".to_owned(), branch.clone()],
             Some(_) => vec![format!("{base}..{branch}")],
             None => vec![branch.clone()],
@@ -346,7 +715,9 @@ impl Update<'_> {
             .map_err(error)
             .map_err(at(new))?;
         let plan = OfflinePlan::Duplicate(self.open(&layout.copy_dir)?);
-        let copied = self.offline(plan, new, vec![], MAX_LIST)?;
+        let copied = self.offline(plan, new, vec![], |reader| {
+            offline::bounded(reader, MAX_LIST)
+        })?;
         if copied.status_code != 0 {
             return Err(Refusal::new(
                 RefusalKind::UnsafeFolder,
@@ -358,12 +729,12 @@ impl Update<'_> {
             .with_hint(format!(
                 "The agent may have locked a file. This gives you the rights back:\n  \
                  chmod -R u+rwX {}",
-                shell_word(&layout.copy_dir.to_string_lossy())
+                shell_name(layout.copy_dir.as_os_str().as_bytes())
             )));
         }
         (self.after)(Step::Duplicated)?;
 
-        let protected = protected_places()?;
+        let protected = &self.protected;
         let locked: Vec<_> = protected.iter().filter(|p| !in_git(p)).cloned().collect();
         let (head, locked) = (&self.now.head_commit, locked.join(" "));
         let ours: Vec<_> = [base].into_iter().chain(&self.old.given).cloned().collect();
@@ -380,11 +751,16 @@ impl Update<'_> {
                 How::Merge => "merge",
                 How::Give => "give",
                 How::Busy => "busy",
+                How::Again(_) => "again",
             },
             head,
             &branch,
             &ours.join(" "),
             &locked,
+            match how {
+                How::Again(commits) => commits,
+                _ => "",
+            },
         ]
         .map(Into::into)
         .into();
@@ -396,11 +772,13 @@ impl Update<'_> {
             "-c",
             "submodule.recurse=false",
         ]));
-        let merged = self.offline(OfflinePlan::Merge(bundle), new, command, MAX_LIST)?;
+        let merged = self.offline(OfflinePlan::Merge(bundle), new, command, |reader| {
+            offline::bounded(reader, MAX_LIST)
+        })?;
         let reason = || escape_untrusted(merged.stderr.trim_ascii(), 1000);
         match merged.status_code {
             0 => (),
-            _ if how != How::Merge => {
+            _ if matches!(how, How::Give | How::Busy) => {
                 let what = "Your new commits could not go into the agent's copy as a branch.";
                 let what = format!("{what}\n{}", reason());
                 return Err(Refusal::new(RefusalKind::GitFailed, what).with_hint(new_yard()));
@@ -446,7 +824,7 @@ impl Update<'_> {
             }
         }
         (self.after)(Step::Merged)?;
-        self.check_protected(new, &protected)?;
+        self.check_protected(new, protected)?;
         Ok(String::from_utf8_lossy(&merged.stdout).into_owned())
     }
 
@@ -460,16 +838,9 @@ impl Update<'_> {
         // it had, and any file may be gone that the owner does not have now.
         let mut all_there = true;
         let mut earlier = |commit: &str| {
-            let name = format!("{commit}^{{commit}}");
-            if self
-                .owner(&["rev-parse", "-q", "--verify", &name])?
-                .status_code
-                != 0
-            {
-                all_there = false;
-                return Ok(BTreeMap::new());
-            }
-            self.committed(commit, places)
+            let files = self.earlier(commit, places)?;
+            all_there &= files.is_some();
+            SandyardResult::Ok(files.unwrap_or_default())
         };
         let base = earlier(&self.old.base_commit)?;
         let mut names: BTreeSet<_> = base.keys().cloned().collect();
@@ -500,11 +871,7 @@ impl Update<'_> {
     }
 
     /// The mode and the number of each file that a commit of the owner has in these places.
-    fn committed(
-        &self,
-        commit: &str,
-        places: &[String],
-    ) -> SandyardResult<BTreeMap<Vec<u8>, (String, String)>> {
+    fn committed(&self, commit: &str, places: &[String]) -> SandyardResult<Committed> {
         let list = SafeGit::owner(&self.now.place)
             .args(["ls-tree", "-r", "-z", "--full-tree", commit, "--"])
             .args(places.iter().filter(|p| !in_git(p)))
@@ -518,6 +885,16 @@ impl Update<'_> {
             (kind == "blob").then(|| (entry[tab + 1..].to_vec(), (mode, number)))
         });
         Ok(entries.collect())
+    }
+
+    /// The same for an earlier commit, or nothing if the owner's Git has deleted it.
+    fn earlier(&self, commit: &str, places: &[String]) -> SandyardResult<Option<Committed>> {
+        let name = format!("{commit}^{{commit}}");
+        let found = self.owner(&["rev-parse", "-q", "--verify", &name])?;
+        match found.status_code {
+            0 => self.committed(commit, places).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Whether a file holds the committed content, or what Git writes for it, such as other line
@@ -552,10 +929,7 @@ impl Update<'_> {
     /// Only for `--resolve`: the agent goes on with its own files, and has the owner's commits beside
     /// them.
     fn give(&mut self, unfinished: bool, rewritten: bool) -> SandyardResult<()> {
-        remove_leftovers(
-            &self.spec.layout.copy_dir,
-            beside(&self.spec.layout, ".new").as_ref(),
-        );
+        remove_unfinished(&self.spec.layout);
         let printed = self.fill(if unfinished { How::Busy } else { How::Give })?;
         // The number in the name of the branch, the commit that the script has made or `-`, and two
         // lists of protected places.
@@ -565,7 +939,7 @@ impl Update<'_> {
         let made = taken.next().unwrap_or_default();
         let is_number = made.len() == 40 && made.bytes().all(|b| b.is_ascii_hexdigit());
         let (taken, left): (Vec<_>, Vec<_>) = (taken.collect(), left.split_whitespace().collect());
-        let places = protected_places()?;
+        let places = &self.protected;
         if number == 0
             || is_number == taken.is_empty()
             || !taken
@@ -584,6 +958,11 @@ impl Update<'_> {
         let word = shell_name(format!("yours{number}/{}", self.now.branch).as_bytes());
         let branch = format!("yours{number}/{}", show(&self.now.branch));
         let mut meta = self.next_note();
+        // Only `diff` moves the base to a delivered commit, after its checks outside.
+        if meta.base_commit != self.recorded {
+            let delivered = std::mem::replace(&mut meta.base_commit, self.recorded.clone());
+            remember(&mut meta, delivered);
+        }
         remember(&mut meta, self.now.head_commit.clone());
         if let Some(made) = made {
             meta.taken_over.push(made.into());
@@ -617,7 +996,7 @@ impl Update<'_> {
                 self.take_over(&word, &left)?
             );
         }
-        self.exchange(&self.duplicate(), &meta, false, &news)
+        self.exchange(&self.duplicate(), &meta, MERGED, &news)
     }
 
     /// How the agent's work gets onto the owner's branch without what the owner has taken back.
@@ -626,7 +1005,7 @@ impl Update<'_> {
     fn without_taken_back(&self, branch: &str, word: &str) -> SandyardResult<Option<String>> {
         let mut back = vec![];
         for commit in [&self.old.base_commit].into_iter().chain(&self.old.given) {
-            let is_there = self.owner_count(commit, &self.now.head_commit) == Some(0);
+            let is_there = self.owner_count(commit, &self.now.head_commit)? == Some(0);
             if !is_there && self.has("HEAD", commit)? {
                 back.push(&**commit);
             }
@@ -651,7 +1030,9 @@ impl Update<'_> {
         // The old copy does not know the owner's present commit.
         words.extend(["--not", &self.now.head_commit, "--"]);
         let words = offline_command(&words);
-        let list = self.offline(OfflinePlan::Read, &self.duplicate(), words, MAX_LIST)?;
+        let list = self.offline(OfflinePlan::Read, &self.duplicate(), words, |reader| {
+            offline::bounded(reader, MAX_LIST)
+        })?;
         if list.status_code != 0 {
             let what = "Git in the copy does not say which commits you have taken back.";
             return Err(Refusal::new(RefusalKind::GitFailed, what).with_hint(new_yard()));
@@ -668,12 +1049,16 @@ impl Update<'_> {
     /// place. Many files are not named, and Git lists them in the yard once more.
     fn take_over(&self, branch: &str, places: &[&str]) -> SandyardResult<String> {
         let (base, now) = (&*self.old.base_commit, &*self.now.head_commit);
-        let restore = format!("git restore --staged --source={branch}");
+        // A name such as `[id].md` is a pattern for Git without this.
+        let restore = format!("git --literal-pathspecs restore --staged --source={branch}");
         let mut commands = String::new();
         // Git stops at a name that it does not find, and only `rm` can overlook that.
         for (kind, command) in [
             ("d", &*restore),
-            ("D", "git rm -q --cached --ignore-unmatch"),
+            (
+                "D",
+                "git --literal-pathspecs rm -q --cached --ignore-unmatch",
+            ),
         ] {
             let list = format!("diff-tree -r -z --name-only --no-renames --diff-filter={kind}");
             let mut words: Vec<_> = list.split(' ').chain([base, now, "--"]).collect();
@@ -682,7 +1067,9 @@ impl Update<'_> {
             if files.status_code != 0 {
                 // After a rewrite the owner's Git may have deleted the base. The copy has it.
                 let words = offline_command(&words);
-                files = self.offline(OfflinePlan::Read, &self.duplicate(), words, MAX_LIST)?;
+                files = self.offline(OfflinePlan::Read, &self.duplicate(), words, |reader| {
+                    offline::bounded(reader, MAX_LIST)
+                })?;
             }
             if files.status_code != 0 {
                 let what = "Git does not say which protected files you have changed.";
@@ -714,12 +1101,19 @@ impl Update<'_> {
     fn start_again(&mut self, unfinished: bool) -> SandyardResult<()> {
         let layout = &self.spec.layout;
         let admitted = read_admissions(layout)?;
-        let look = self.look();
+        let lost = land::landed_gone(&self.old);
+        let look = self.look().map(|mut look| {
+            // With the old copy they would be gone for good, or nobody can tell.
+            look.taken_back = lost.clone().filter(|lost| lost.way_back().is_none());
+            look
+        });
         let found = match look {
-            Ok(look) if !look.has_work() => self
-                .ignored(&admitted)
-                .map(|gone| (look, gone))
-                .map_err(Err),
+            Ok(look) if !look.has_work() => {
+                let preset = self.spec.preset.as_ref();
+                self.with_eye(|eye| leaves(&eye, preset, &admitted))
+                    .map(|gone| (look, gone))
+                    .map_err(Err)
+            }
             found => Err(found),
         };
         let (look, gone) = match found {
@@ -729,29 +1123,31 @@ impl Update<'_> {
             }
             Err(work) => return Err(self.stays(work)),
         };
-        let new = next_to(layout, ".new-next");
-        let meta = next_to(layout, ".new-next.json");
+        if self.bring_back(lost.as_ref())? {
+            return Ok(());
+        }
+        let holds = Holds::new(look.unnamed, &gone.ignored, &gone.empty);
+        let new = next_copy(layout);
+        let meta = next_to(layout, &format!("{SWAP}-next.json"));
         let mut made = create_initial_copy(&self.spec.project, &new, &meta)?;
         // This is about the owner's project, and not about the copy.
         made.landing_started = self.old.landing_started.clone();
+        made.landing_unsure = self.old.landing_unsure.clone();
         (self.after)(Step::Duplicated)?;
         let mut news = format!(
             "{} The agent had no work of its own, so it has a new copy now.",
             self.why()
         );
-        if look.unnamed > 0 {
-            let commits = count(look.unnamed, "commit", "commits");
-            news += &format!(" It had {commits} that no branch named any more.");
-        }
-        if !gone.is_empty() {
-            let gone = names(gone.iter().map(|name| &**name), false);
-            news += &format!(" What Git ignores went with the old one:{gone}");
+        if !holds.is_nothing() {
+            let note = waiting(layout, &new, KEPT)?;
+            let (_, others) = checkpoint::prepare_keeping(layout, &note, holds.clone(), false)
+                .map_err(|e| self.not_kept(e))?;
+            news += &self.keeps(&holds, &others);
         }
         if !admitted.is_empty() {
-            let end = if gone.is_empty() { " " } else { "\n" };
+            let end = if holds.is_nothing() { " " } else { "\n" };
             news += &format!(
-                "{end}The files that you had admitted went with the old one. Run `{}` again \
-                 for:{}",
+                "{end}The files that you had admitted went with the old one. Run `{}` again for:{}",
                 here("sandyard admit"),
                 names(admitted.keys().map(|name| name.as_bytes()), false)
             );
@@ -759,7 +1155,140 @@ impl Update<'_> {
         if self.spec.resolve {
             news += &format!("\n{NOT_NEEDED}");
         }
-        self.exchange(&new, &made, true, &news)
+        match lost
+            .as_ref()
+            .and_then(|lost| Some((lost, lost.way_back()?)))
+        {
+            // The owner hears it once, so the new copy knows nothing of that landing. This is at the
+            // end, because it ends with a command.
+            Some((lost, way)) => {
+                news += &format!(
+                    "\nThe new copy does not have {}.\nThis command in your project gives you a \
+                     branch with them:\n  {way}",
+                    lost.line()
+                );
+            }
+            None => made.landed = self.old.landed.clone(),
+        }
+        self.exchange(&new, &made, FRESH, &news)
+    }
+
+    /// The owner has taken a landing away, and other commits with it, or has put others in its place. The
+    /// agent has no other work. Then its landed commits, and only they, go onto the owner's present
+    /// commit, in a duplicate of the copy. Returns whether that is done. Whatever is not certain or does
+    /// not fit changes nothing, and the owner reads what they have always read.
+    fn bring_back(&mut self, lost: Option<&Gone>) -> SandyardResult<bool> {
+        // A full list can have forgotten a commit that Sandyard has made.
+        if self.now.branch != self.old.branch || self.old.taken_over.len() >= MAX_TAKEN_OVER {
+            return Ok(false);
+        }
+        let Some(gone) = land::taken_away(&self.old, &self.now.head_commit)? else {
+            return Ok(false);
+        };
+        if gone.commits.len() > MAX_AGAIN {
+            return Ok(false);
+        }
+        let words = format!("{} {}", gone.to, gone.commits.join(" "));
+        let printed = self.fill(How::Again(&words));
+        let numbers = printed.ok().and_then(|printed| {
+            let numbers: Result<Vec<u32>, _> = printed.split_whitespace().map(str::parse).collect();
+            <[u32; 3]>::try_from(numbers.ok()?).ok()
+        });
+        // Every commit has an answer, or nothing is done.
+        let all = gone.commits.len() as u64;
+        let Some([back, there, merges]) = numbers
+            .map(|n| n.map(u64::from))
+            .filter(|n| n[0] > 0 && n.iter().sum::<u64>() == all)
+        else {
+            let layout = &self.spec.layout;
+            remove_unfinished(layout);
+            // A start that was stopped does not go on in another way.
+            crate::supervisor::check_start()?;
+            return Ok(false);
+        };
+        let mut meta = self.next_note();
+        let base = std::mem::replace(&mut meta.base_commit, self.now.head_commit.clone());
+        // Only what the owner has made is remembered as theirs.
+        for commit in [&gone.from, &base] {
+            if *commit != gone.to {
+                remember(&mut meta, commit.clone());
+            }
+        }
+        // The old base has the landing too. From now on it hides which of its commits are the agent's.
+        let first = gone.left.first && base == gone.to;
+        meta.landed = Some(Landed { first, ..gone.left });
+        let mut news = format!(
+            "{} The agent's copy still has {} that had landed and that your branch does not have any \
+             more, now with new numbers and on top of your present commit, so `{}` shows this work \
+             again. If you do not want it, ask the agent to take it out of its branch.",
+            self.why(),
+            count(back, "commit", "commits"),
+            here("sandyard diff")
+        );
+        if there > 0 {
+            news += &format!(
+                " Your branch has {} of the landing already.",
+                count(there, "more commit", "more commits")
+            );
+        }
+        if merges > 0 {
+            news += &format!(
+                " {} had nothing of its own and did not come back.",
+                count(merges, "merge", "merges")
+            );
+        }
+        if self.spec.resolve {
+            news += &format!(" {NOT_NEEDED}");
+        }
+        if gone.others > 0 {
+            news += &format!(
+                "\n{} that your branch does not have any more did not come back.",
+                count(gone.others, "other commit", "other commits")
+            );
+            if let Some(way) = lost.and_then(Gone::way_back) {
+                news += &format!(
+                    " This command in your project gives you a branch with everything as it was right \
+                     after the landing:\n  {way}"
+                );
+            }
+        }
+        self.exchange(&self.duplicate(), &meta, MERGED, &news)?;
+        Ok(true)
+    }
+
+    /// What the owner hears about an old copy that is kept, and about the one that goes next.
+    fn keeps(&self, holds: &Holds, others: &[Kept]) -> String {
+        let undo = here("sandyard undo");
+        let mut text = format!(" The old copy is kept, because it holds {}. ", holds.text());
+        text += &match self.now.branch == self.old.branch {
+            true => format!(
+                "`{undo}` brings it back, but the next start on the rewritten branch puts a new copy \
+                 in its place again."
+            ),
+            false => {
+                let first = match land::is_in_another_worktree(&self.now.place, &self.old.branch) {
+                    true => format!("{} ", land::IN_ANOTHER_WORKTREE),
+                    false => String::new(),
+                };
+                format!(
+                    "{first}To get it back, run `git switch {}` and then `{undo}`.",
+                    to_branch(&self.now.place, &self.old.branch, &self.old.base_commit)
+                )
+            }
+        };
+        text += " What the agent's copy holds by then is kept in the same way.";
+        text + &checkpoint::about_others(holds, others, &|kept| {
+            way_back(&self.now.place, &self.now.branch, kept)
+        })
+    }
+
+    /// Without its note nobody could find the old copy again.
+    fn not_kept(&self, mut e: Refusal) -> Refusal {
+        let hint = e.hint.take().map_or(String::new(), |hint| hint + "\n");
+        e.with_hint(format!(
+            "{hint}Sandyard could not keep the old copy, so the agent did not get a new one. It is as \
+             it was."
+        ))
     }
 
     fn why(&self) -> String {
@@ -774,7 +1303,9 @@ impl Update<'_> {
     /// answer is an error.
     fn ask(&self, args: &[&str]) -> SandyardResult<Vec<u8>> {
         let (copy, command) = (&self.spec.layout.copy_dir, offline_command(args));
-        let answer = self.offline(OfflinePlan::Read, copy, command, MAX_LIST)?;
+        let answer = self.offline(OfflinePlan::Read, copy, command, |reader| {
+            offline::bounded(reader, MAX_LIST)
+        })?;
         match answer.status_code {
             0 => Ok(answer.stdout),
             _ => Err(Refusal::new(
@@ -786,11 +1317,14 @@ impl Update<'_> {
 
     /// The same question that `sandyard delete` asks.
     fn look(&self) -> SandyardResult<Look> {
-        let nono = locate_and_verify_nono()?;
-        let eye = Eye {
+        self.with_eye(|eye| eye.look(&mut { MAX_PLACES }))
+    }
+
+    fn with_eye<T>(&self, ask: impl FnOnce(Eye) -> SandyardResult<T>) -> SandyardResult<T> {
+        let eye = |binary| Eye {
             layout: &self.spec.layout,
             limits: &self.spec.effective_rules.rules.limits,
-            binary: nono.path(),
+            binary,
             scratch: self.scratch,
             time_limit: TIME,
             // The agent can have it already.
@@ -798,41 +1332,54 @@ impl Update<'_> {
             // A start has noted an earlier landing by now.
             landed: None,
         };
-        eye.look(&mut { MAX_PLACES })
+        #[cfg(test)]
+        if tests::WITHOUT_WALLS.get() {
+            return ask(eye(&crate::work::tests::no_walls()));
+        }
+        ask(eye(self.nono()?))
     }
 
-    /// What Git ignores in the copy, a whole folder as one name.
-    fn ignored(&self, admitted: &BTreeMap<String, Vec<String>>) -> SandyardResult<Vec<Vec<u8>>> {
-        let places = protected_places()?;
-        let list = "ls-files -z --others --ignored --exclude-standard --directory";
-        let list: Vec<_> = list.split(' ').collect();
-        let list = self.ask(&list)?;
-        let names = list.split(|b| *b == 0).filter(|name| {
-            let path = Path::new(OsStr::from_bytes(name));
-            // The wall has made these, and the others have a sentence of their own.
-            let is_known = places.iter().any(|place| path.starts_with(place))
-                || path
-                    .to_str()
-                    .is_some_and(|name| admitted.contains_key(name));
-            !name.is_empty() && !is_known
-        });
-        Ok(names.map(Into::into).collect())
+    fn nono(&self) -> SandyardResult<&KeptNono> {
+        if self.nono.get().is_none() {
+            let _ = self.nono.set(KeptNono::at(&locate_nono()?));
+        }
+        Ok(self.nono.get().expect("it was just set"))
     }
 
     // ------------------------------------------------------------ the end, and the refusals
 
-    /// Puts the new copy in the place of the old one, and deletes that. The owner hears it at once,
-    /// because a later step of this start can still fail.
+    /// Puts the new copy in the place of the old one. If that is not kept, it is deleted later. The
+    /// owner hears it at once, because a later step of this start can still fail.
     fn exchange(
         &mut self,
         new: &Path,
         meta: &CopyMetadata,
-        fresh: bool,
+        end: &str,
         news: &str,
     ) -> SandyardResult<()> {
         let layout = &self.spec.layout;
-        write_copy_metadata(&waiting(layout, new, fresh)?, meta)?;
-        publish(new, &layout.copy_dir)?;
+        let mut meta = meta.clone();
+        if end == FRESH {
+            // The old copy can have landed commits, and the new one gets them from the project. What the
+            // agent has made since then would be in the way of a fresh copy. The other copies come from
+            // the script, which waits itself.
+            let late = &mut || {
+                (self.tell)(
+                    "Sandyard waits until the disk of your project has everything, before the agent gets \
+                     a new copy. This takes longer while other programs write a lot.\n",
+                );
+            };
+            land::before_copies_go(std::slice::from_ref(layout), None, late).map_err(|mut e| {
+                e.message += " The agent's copy is as it was.";
+                e
+            })?;
+            // The new note says so, and nobody waits for the same landing again.
+            if let Some(landed) = &mut meta.landed {
+                landed.on_disk = true;
+            }
+        }
+        write_copy_metadata(&waiting(layout, new, end)?, &meta)?;
+        exchange_copies(layout, new)?;
         (self.tell)(news);
         (self.after)(Step::Exchanged)?;
         finish_exchange(layout)?;
@@ -860,24 +1407,28 @@ impl Update<'_> {
             ),
         };
         let message = format!("{} {work}", self.why());
-        let (old, base) = (&self.old.branch, &self.old.base_commit);
-        let hint = if self.now.branch == *old {
+        let hint = if self.now.branch == self.old.branch {
             format!("{}\n{}", self.way_out(), new_yard())
         } else {
-            let branch = format!("refs/heads/{old}");
-            let there = self.owner(&["rev-parse", "-q", "--verify", &branch]);
-            let make = match there.is_ok_and(|there| there.status_code == 0) {
-                true => "",
-                false => "-c ",
+            let (old, now) = (&self.old.branch, &self.now.branch);
+            let more = if !has_branch(&self.now.place, old) {
+                format!(
+                    "\nIf you have only renamed that branch, give it its old name back instead:\n  \
+                     git branch -m {} {}",
+                    shell_word(now),
+                    shell_word(old)
+                )
+            } else if land::is_in_another_worktree(&self.now.place, old) {
+                format!("\n{}", land::IN_ANOTHER_WORKTREE)
+            } else {
+                String::new()
             };
-            let from = if make.is_empty() { "" } else { base };
-            let command = format!("{make}{} {from}", shell_word(old));
             format!(
                 "To land that work, go back to its branch, and run `{}` and `{}` there:\n  \
-                 git switch {}\n{}",
+                 git switch {}{more}\n{}",
                 here("sandyard diff"),
                 here("sandyard land"),
-                command.trim_end(),
+                to_branch(&self.now.place, &self.old.branch, &self.old.base_commit),
                 new_yard()
             )
         };
@@ -911,6 +1462,9 @@ impl Update<'_> {
 }
 
 // ------------------------------------------------------------------ the files of a copy
+
+/// The mode and the number of each file that a commit has, by its name.
+type Committed = BTreeMap<Vec<u8>, (String, String)>;
 
 /// A file in a protected place.
 #[derive(Debug, PartialEq)]
@@ -1025,6 +1579,33 @@ fn show(branch: &str) -> String {
     escape_untrusted(branch.as_bytes(), 300)
 }
 
+fn has_branch(place: &RecordedPlace, branch: &str) -> bool {
+    let branch = format!("refs/heads/{branch}");
+    let args = ["rev-parse", "-q", "--verify", &branch];
+    let there = SafeGit::owner(place).args(args).run();
+    there.is_ok_and(|there| there.status_code == 0)
+}
+
+/// What `git switch` needs to go back to the branch of an old copy, also when that branch is gone.
+fn to_branch(place: &RecordedPlace, old: &str, base: &str) -> String {
+    match has_branch(place, old) {
+        true => shell_word(old),
+        false => format!("-c {} {base}", shell_word(old)),
+    }
+}
+
+/// How an old copy comes back while the owner is on the branch `present`. Goes on after "To get it back, ".
+fn way_back(place: &RecordedPlace, present: &str, kept: &Kept) -> String {
+    match kept.branch == present {
+        true => format!("run `{}`", kept.undo()),
+        false => format!(
+            "run `git switch {}` and then `{}`",
+            to_branch(place, &kept.branch, &kept.base),
+            kept.undo()
+        ),
+    }
+}
+
 /// `more` says that there are others that nobody has counted.
 fn names<'a>(files: impl Iterator<Item = &'a [u8]>, more: bool) -> String {
     let files: Vec<_> = files.filter(|file| !file.is_empty()).collect();
@@ -1037,5 +1618,1717 @@ fn names<'a>(files: impl Iterator<Item = &'a [u8]>, more: bool) -> String {
         (true, _) => "\n  and more".to_owned(),
         (false, 0) => String::new(),
         (false, hidden) => format!("\n  and {hidden} more"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::folders::ensure_private_dir;
+    use crate::yards::{self, YardLock};
+    use std::{
+        cell::Cell,
+        os::unix::fs::PermissionsExt,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+        process::Command,
+    };
+
+    thread_local! {
+        /// Git runs in the copy without an offline yard. Only for copies that a test has made.
+        pub(super) static WITHOUT_WALLS: Cell<bool> = const { Cell::new(false) };
+        /// The second in which the script makes its next commit. Each further one is a second later.
+        static CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// The disk gives an error for the names with this end when [`is_waiting`] asks.
+        pub(crate) static BROKEN: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn info(path: &Path) -> io::Result<fs::Metadata> {
+        match BROKEN.get() {
+            Some(end) if path.extension() == Some(OsStr::new(end)) => {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            _ => path.symlink_metadata(),
+        }
+    }
+
+    /// A plan of [`Update::offline`] without the yard. The scripts have a folder of their own instead of
+    /// `/tmp`, because no other test may see their files.
+    pub(super) fn without_walls(
+        plan: OfflinePlan,
+        folder: &Path,
+        mut command: Vec<std::ffi::OsString>,
+        scratch: &Path,
+        read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+    ) -> SandyardResult<SafeGitOutput> {
+        let input = match plan {
+            OfflinePlan::Read => return crate::work::tests::plainly(folder, &command, read),
+            OfflinePlan::Duplicate(from) => {
+                let from = from.path().join(".").into_os_string();
+                command = vec!["/usr/bin/cp".into(), "-a".into(), from, folder.into()];
+                std::process::Stdio::null()
+            }
+            OfflinePlan::Merge(input) => input.into(),
+        };
+        let own = scratch.join("tmp");
+        let _ = fs::remove_dir_all(&own);
+        fs::create_dir_all(&own).unwrap();
+        for word in &mut command {
+            if let Some(script) = word.to_str().filter(|word| word.contains("/tmp/")) {
+                *word = script
+                    .replace("/tmp/", &format!("{}/", own.display()))
+                    .into();
+            }
+        }
+        if let Some(second) = CLOCK.get() {
+            let clock = own.join("clock");
+            fs::write(&clock, second.to_string()).unwrap();
+            let time = format!(
+                "$(read -r n <'{0}'; echo $((n + 1)) >'{0}'; echo \"a <a@b> $n +0000\")",
+                clock.display()
+            );
+            for word in &mut command {
+                if let Some(script) = word.to_str() {
+                    *word = script
+                        .replace("$($git var GIT_COMMITTER_IDENT)", &time)
+                        .into();
+                }
+            }
+        }
+        let _guard = yards::FORK_GUARD.read().unwrap();
+        let mut run = Command::new(&command[0]);
+        let run = run.args(&command[1..]).current_dir(folder).stdin(input);
+        let output = run.output().unwrap();
+        Ok(SafeGitOutput {
+            status_code: output.status.code().unwrap(),
+            stdout: read(&mut &output.stdout[..])?,
+            stderr: output.stderr,
+        })
+    }
+
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+        use crate::handover::fixtures::{git_program, test_git};
+        let _guard = yards::FORK_GUARD.read().unwrap();
+        let output = test_git::git_command_with(dir, &git_program())
+            .args(["-c", "user.name=a", "-c", "user.email=a@b"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    /// Everything below a folder: rights, kind and content.
+    pub(crate) fn tree(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        let mut all = BTreeMap::new();
+        let mut open = vec![dir.to_owned()];
+        while let Some(path) = open.pop() {
+            let info = path.symlink_metadata().unwrap();
+            if info.is_dir() {
+                open.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            }
+            let content = match info.is_file() {
+                true => fs::read(&path).unwrap(),
+                false => vec![],
+            };
+            let name = path.strip_prefix(dir).unwrap().to_owned();
+            all.insert(name, (info.mode(), content));
+        }
+        all
+    }
+
+    /// How a start ends at a step.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        /// An error, after which the start still cleans up.
+        Fail,
+        /// Nothing runs any more, as after a kill.
+        Kill,
+    }
+
+    pub(crate) struct Case {
+        _folder: tempfile::TempDir,
+        owner: PathBuf,
+        pub(crate) spec: SupervisorStartSpec,
+        pub(crate) lock: YardLock,
+    }
+
+    impl Case {
+        /// The owner is on `main`, and a yard has a copy of it. Nothing runs.
+        pub(crate) fn new() -> Self {
+            WITHOUT_WALLS.set(true);
+            let folder = tempfile::tempdir_in("target").unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let owner = root.join("owner");
+            fs::create_dir(&owner).unwrap();
+            git(&owner, &["init", "-q", "--template=", "-b", "main"]);
+            fs::write(owner.join(".gitignore"), "build/\n*.log\n").unwrap();
+            fs::write(owner.join("file"), "one\n").unwrap();
+            git(&owner, &["add", "."]);
+            let module = format!("160000,{},module", "1".repeat(40));
+            git(&owner, &["update-index", "--add", "--cacheinfo", &module]);
+            git(&owner, &["commit", "-qm", "First"]);
+            git(&owner, &["commit", "-qm", "Second", "--allow-empty"]);
+            let paths = SandyardPaths::with_base(&root);
+            let project = yards::identify_project(&owner).unwrap();
+            let (stage, lock) = yards::acquire_yard(&paths, &project, None, None).unwrap();
+            let layout = yards::finalize_staging_yard(&stage).unwrap();
+            create_initial_copy(&project, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+            let run_id = RunId::new("run").unwrap();
+            let spec = SupervisorStartSpec {
+                access: Default::default(),
+                read_only: vec![],
+                env: vec![],
+                project,
+                layout,
+                effective_rules: EffectiveRules {
+                    rules: Default::default(),
+                    preset: None,
+                    checksum_sha256: String::new(),
+                },
+                preset: None,
+                command: vec!["true".into()],
+                mode: RunMode::Unattended,
+                has_tty: false,
+                resolve: false,
+                resolve_command: "sandyard run --resolve".into(),
+                place: Default::default(),
+                live: false,
+                socket_path: paths.run_socket_path(&run_id),
+                run_id,
+                paths,
+            };
+            Self {
+                _folder: folder,
+                owner,
+                spec,
+                lock,
+            }
+        }
+
+        pub(crate) fn copy(&self) -> &Path {
+            &self.spec.layout.copy_dir
+        }
+
+        pub(crate) fn store(&self) -> PathBuf {
+            self.spec.layout.yard_dir.join("checkpoints")
+        }
+
+        pub(crate) fn keep_dir_unlocked(self) -> tempfile::TempDir {
+            self._folder
+        }
+
+        /// The names in a folder, or nothing if it is not there.
+        pub(crate) fn names(dir: &Path) -> Vec<String> {
+            let all = fs::read_dir(dir).into_iter().flatten();
+            let names = all.map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        }
+
+        /// Nothing unfinished lies in the yard.
+        #[track_caller]
+        fn is_tidy(&self) {
+            let yard = Self::names(&self.spec.layout.yard_dir);
+            let copies: Vec<_> = yard.iter().filter(|n| n.starts_with("copy-")).collect();
+            assert_eq!(copies.len(), 2, "{yard:?}");
+            let store = Self::names(&self.store());
+            assert!(!store.iter().any(|name| name.starts_with('.')), "{store:?}");
+        }
+
+        /// A start of the agent as far as the copy goes. The first word is what the owner heard.
+        fn start_until(&self, end: Option<(End, Step)>) -> (String, Option<Refusal>) {
+            // Whoever takes the lock of the yard does this.
+            finish_exchange(&self.spec.layout).unwrap();
+            let scratch = self.owner.with_file_name("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            let mut news = String::new();
+            let mut after = |step| match end {
+                Some((End::Kill, at)) if at == step => resume_unwind(Box::new("killed")),
+                Some((End::Fail, at)) if at == step => Err(crate::folders::refuse("planted")),
+                _ => Ok(()),
+            };
+            let run = AssertUnwindSafe(|| {
+                update_copy(&self.spec, &scratch, &mut after, &mut |text| news += text)
+            });
+            let result = catch_unwind(run);
+            let refusal = match result {
+                Ok(result) => result.err(),
+                Err(_) => Some(crate::folders::refuse("killed")),
+            };
+            (news, refusal)
+        }
+
+        #[track_caller]
+        pub(crate) fn start(&self) -> String {
+            let (news, refusal) = self.start_until(None);
+            assert_eq!(refusal, None, "{news}");
+            assert_eq!(git(self.copy(), &["rev-parse", "HEAD"]), self.head());
+            self.is_tidy();
+            news
+        }
+
+        fn head(&self) -> String {
+            git(&self.owner, &["rev-parse", "HEAD"])
+        }
+
+        pub(crate) fn change(&self, how: Change) {
+            match how {
+                Change::Branch(name) => git(&self.owner, &["switch", "-qC", name]),
+                Change::Rewrite(text) => git(
+                    &self.owner,
+                    &["commit", "-q", "--allow-empty", "--amend", "-m", text],
+                ),
+            };
+        }
+
+        pub(crate) fn leave(&self, what: What) {
+            let copy = self.copy();
+            match what {
+                What::Commit => {
+                    git(
+                        copy,
+                        &["commit", "-q", "--allow-empty", "-m", "Thrown away"],
+                    );
+                    git(copy, &["reset", "-q", "--hard", "HEAD~1"]);
+                }
+                What::Ignored => {
+                    fs::create_dir_all(copy.join("build/deep/empty")).unwrap();
+                    fs::write(copy.join("build/deep/result"), "built").unwrap();
+                }
+                What::Empty => fs::create_dir_all(copy.join("plans/later")).unwrap(),
+            }
+        }
+
+        /// A checkpoint of the owner, as the command makes it.
+        pub(crate) fn save(&self, id: &str) {
+            let store = self.store();
+            ensure_private_dir(&store.join(id)).unwrap();
+            fs::write(store.join(id).join("mine"), id).unwrap();
+            let note = serde_json::json!({
+                "seq": id.parse::<u64>().unwrap(),
+                "copy": self.copy().file_name().unwrap().to_str().unwrap(),
+                "meta": yards::read_copy_metadata(&self.spec.layout.copy_meta_file).unwrap(),
+            });
+            let file = store.join(format!("{id}.json"));
+            fs::write(&file, note.to_string()).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        fn note(&self, id: &str) -> serde_json::Value {
+            let file = self.store().join(format!("{id}.json"));
+            serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Change {
+        Branch(&'static str),
+        Rewrite(&'static str),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(crate) enum What {
+        Commit,
+        Ignored,
+        Empty,
+    }
+
+    const CHANGES: [Change; 2] = [Change::Branch("other"), Change::Rewrite("Again")];
+    const ALL: [What; 3] = [What::Commit, What::Ignored, What::Empty];
+
+    /// Each of the three alone, with another branch and with a rewritten one. The control: without any of
+    /// them nothing is kept, although the wall and an empty submodule have left empty folders.
+    #[test]
+    fn what_is_no_work_keeps_the_old_copy() {
+        for change in CHANGES {
+            for what in ALL.map(Some).into_iter().chain([None]) {
+                let case = Case::new();
+                for place in [".claude", ".git/hooks"] {
+                    fs::create_dir_all(case.copy().join(place)).unwrap();
+                }
+                assert!(
+                    case.copy()
+                        .join("module")
+                        .read_dir()
+                        .unwrap()
+                        .next()
+                        .is_none()
+                );
+                what.into_iter().for_each(|what| case.leave(what));
+                let old = tree(case.copy());
+                case.change(change);
+                let news = case.start();
+                println!("{what:?} {change:?}: {news}");
+                assert!(news.contains("so it has a new copy now."), "{news}");
+                let Some(what) = what else {
+                    assert!(!news.contains("kept"), "{news}");
+                    assert!(!case.store().exists(), "{change:?}");
+                    continue;
+                };
+                assert_eq!(Case::names(&case.store()), ["000001", "000001.json"]);
+                assert_eq!(
+                    tree(&case.store().join("000001")),
+                    old,
+                    "{what:?} {change:?}"
+                );
+                let holds = match what {
+                    What::Commit => "1 commit that no branch names",
+                    What::Ignored => "1 entry that Git ignores (\"build/\")",
+                    What::Empty => "1 empty folder (\"plans/later\")",
+                };
+                let kept = format!("The old copy is kept, because it holds {holds}. ");
+                assert!(news.contains(&kept), "{news}");
+                let way = match change {
+                    Change::Branch(_) => "run `git switch main` and then `sandyard undo`.",
+                    Change::Rewrite(_) => "`sandyard undo` brings it back, but the next start on",
+                };
+                assert!(news.contains(way), "{news}");
+                let present = " What the agent's copy holds by then is kept in the same way.";
+                assert!(news.ends_with(present), "{news}");
+                assert!(!news.contains("at most"), "{news}");
+                assert_eq!(case.note("000001")["meta"]["branch"], "main");
+            }
+        }
+    }
+
+    /// Real work still refuses, whatever else is there, and nothing moves.
+    #[test]
+    fn a_copy_with_work_is_refused_and_not_kept() {
+        for change in CHANGES {
+            let case = Case::new();
+            ALL.into_iter().for_each(|what| case.leave(what));
+            fs::write(case.copy().join("new"), "work").unwrap();
+            let old = tree(case.copy());
+            case.change(change);
+            let (news, refusal) = case.start_until(None);
+            assert_eq!(refusal.unwrap().kind, RefusalKind::UnlandedCommits);
+            assert_eq!(news, "");
+            // Git may refresh its index, which is no change of the agent's.
+            let index = Path::new(".git/index");
+            let without = |mut all: BTreeMap<_, _>| all.remove(index).map(|_| all);
+            assert_eq!(without(tree(case.copy())), without(old));
+            assert!(!case.store().exists());
+            case.is_tidy();
+        }
+    }
+
+    /// Three changes in a row, beside two checkpoints of the owner. The third old copy takes the place of
+    /// the first, and the start before has said so.
+    #[test]
+    fn two_old_copies_stay_and_the_owner_hears_which_one_goes_next() {
+        let case = Case::new();
+        case.save("000001");
+        case.save("000002");
+        let store = case.store();
+        let owners: Vec<_> = ["000001", "000002"].map(|id| tree(&store.join(id))).into();
+        case.leave(What::Ignored);
+        case.change(Change::Branch("b"));
+        let news = case.start();
+        assert!(!news.contains("at most"), "{news}");
+        case.leave(What::Empty);
+        case.change(Change::Branch("c"));
+        let news = case.start();
+        let next = "Sandyard keeps at most 2 old copies that hold no work, so the next one takes the place of the one \
+                    from the branch \"main\", with 1 entry that Git ignores (\"build/\"). To get that \
+                    one back first, run `git switch main` and then `sandyard undo --checkpoint 000003`.";
+        assert!(news.ends_with(next), "{news}");
+        fs::create_dir_all(case.copy().join("ideas")).unwrap();
+        case.change(Change::Rewrite("Again"));
+        let news = case.start();
+        let gone = "The oldest one goes now: from the branch \"main\", with 1 entry that Git ignores \
+                    (\"build/\"). Sandyard keeps";
+        assert!(news.contains(gone), "{news}");
+        assert!(
+            news.ends_with(
+                "from the branch \"b\", with 1 empty folder (\"plans/later\"). To get that one back \
+                 first, run `git switch b` and then `sandyard undo --checkpoint 000004`."
+            ),
+            "{news}"
+        );
+        let left = ["000001", "000002", "000004", "000005"];
+        let left: Vec<_> = left
+            .iter()
+            .flat_map(|id| [id.to_string(), format!("{id}.json")])
+            .collect();
+        assert_eq!(Case::names(&store), left);
+        let now: Vec<_> = ["000001", "000002"].map(|id| tree(&store.join(id))).into();
+        assert_eq!(now, owners);
+        // Without anything to keep, the next change of branch changes nothing here.
+        case.change(Change::Branch("d"));
+        case.start();
+        assert_eq!(Case::names(&store), left);
+    }
+
+    /// A start ends at each step, once with an error and once as after a kill. The old copy is whole at
+    /// one place, either as the agent's copy or as the kept one, and the next start goes on.
+    #[test]
+    fn an_old_copy_that_is_kept_survives_an_end_at_each_step() {
+        for how in [End::Fail, End::Kill] {
+            for step in [Step::Duplicated, Step::Exchanged, Step::Noted] {
+                println!("{how:?} {step:?}");
+                let case = Case::new();
+                ALL.into_iter().for_each(|what| case.leave(what));
+                case.save("000001");
+                let old = tree(case.copy());
+                case.change(Change::Branch("other"));
+                let (news, refusal) = case.start_until(Some((how, step)));
+                assert!(refusal.is_some());
+                let exchanged = step != Step::Duplicated;
+                assert_eq!(news.contains("The old copy is kept"), exchanged, "{news}");
+                // Whoever comes next takes the lock.
+                finish_exchange(&case.spec.layout).unwrap();
+                let place = match exchanged {
+                    true => case.store().join("000002"),
+                    false => case.copy().to_owned(),
+                };
+                assert_eq!(tree(&place), old);
+                assert_eq!(case.store().join("000002").exists(), exchanged);
+                assert_eq!(case.store().join("000002.json").exists(), exchanged);
+                case.start();
+                assert_eq!(tree(&case.store().join("000002")), old);
+                let both = ["000001", "000001.json", "000002", "000002.json"];
+                assert_eq!(Case::names(&case.store()), both);
+            }
+        }
+    }
+
+    /// The same between the steps that no test of a whole run can reach.
+    #[test]
+    fn an_end_while_the_old_copy_moves_loses_nothing() {
+        for moved in [false, true] {
+            let case = Case::new();
+            case.leave(What::Ignored);
+            // The agent can take away its own right to write, and Linux asks for it at a move.
+            fs::set_permissions(case.copy(), fs::Permissions::from_mode(0o500)).unwrap();
+            case.change(Change::Branch("other"));
+            case.start_until(Some((End::Kill, Step::Exchanged)));
+            let layout = &case.spec.layout;
+            let old = next_copy(layout);
+            assert!(old.join("build/deep/result").exists());
+            assert_eq!(Case::names(&case.store()), [""; 0]);
+            if moved {
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::rename(&old, case.store().join("000001")).unwrap();
+            }
+            finish_exchange(layout).unwrap();
+            assert_eq!(Case::names(&case.store()), ["000001", "000001.json"]);
+            let kept = case.store().join("000001/build/deep/result");
+            assert_eq!(fs::read_to_string(kept).unwrap(), "built");
+            case.start();
+        }
+        // While one is deleted: a name without its note, the note without its name, and half of it.
+        for half in 0..3 {
+            let case = Case::new();
+            case.leave(What::Ignored);
+            case.change(Change::Branch("other"));
+            case.start();
+            let store = case.store();
+            fs::rename(store.join("000001"), store.join(".gone-000001")).unwrap();
+            if half > 0 {
+                fs::remove_file(store.join("000001.json")).unwrap();
+            }
+            if half > 1 {
+                fs::remove_dir_all(store.join(".gone-000001/build")).unwrap();
+            }
+            finish_exchange(&case.spec.layout).unwrap();
+            assert_eq!(Case::names(&store), [""; 0]);
+        }
+    }
+
+    /// While the old copy cannot be kept, it stays the agent's copy. And after the exchange nothing is
+    /// deleted before it has its place.
+    #[test]
+    fn without_a_place_for_the_old_copy_nothing_changes() {
+        let case = Case::new();
+        case.leave(What::Commit);
+        let old = tree(case.copy());
+        case.change(Change::Branch("other"));
+        fs::write(case.store(), "in the way").unwrap();
+        let (news, refusal) = case.start_until(None);
+        let refusal = refusal.unwrap();
+        assert_eq!(news, "");
+        assert!(refusal.hint.unwrap().ends_with("It is as it was."));
+        assert_eq!(tree(case.copy()), old);
+        case.is_tidy();
+
+        fs::remove_file(case.store()).unwrap();
+        case.start_until(Some((End::Kill, Step::Exchanged)));
+        fs::remove_dir(case.store()).unwrap();
+        fs::write(case.store(), "in the way").unwrap();
+        finish_exchange(&case.spec.layout).unwrap_err();
+        assert_eq!(tree(&next_copy(&case.spec.layout)), old);
+        fs::remove_file(case.store()).unwrap();
+        finish_exchange(&case.spec.layout).unwrap();
+        assert_eq!(tree(&case.store().join("000001")), old);
+    }
+
+    /// An error in the same start that has exchanged the copies does not clean the old one away.
+    #[test]
+    fn a_failed_move_leaves_the_old_copy_for_the_next_command() {
+        let case = Case::new();
+        case.leave(What::Commit);
+        let old = tree(case.copy());
+        case.change(Change::Branch("other"));
+        let store = case.store();
+        let scratch = case.owner.with_file_name("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let mut after = |step| {
+            if step == Step::Exchanged {
+                fs::remove_dir(&store).unwrap();
+                fs::write(&store, "in the way").unwrap();
+            }
+            Ok(())
+        };
+        update_copy(&case.spec, &scratch, &mut after, &mut |_| ()).unwrap_err();
+        assert_eq!(tree(&next_copy(&case.spec.layout)), old);
+        fs::remove_file(&store).unwrap();
+        case.start();
+        assert_eq!(tree(&store.join("000001")), old);
+    }
+
+    /// Neither does an error that hides whether the old copy waits for its place, or the new one for its note.
+    #[test]
+    fn a_start_that_cannot_see_whether_an_old_copy_waits_does_not_delete_it() {
+        for end in [KEPT, FRESH] {
+            let case = Case::new();
+            case.leave(What::Commit);
+            let old = tree(case.copy());
+            case.change(Change::Branch("other"));
+            let scratch = case.owner.with_file_name("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            let mut after = |step| {
+                if step == Step::Exchanged {
+                    BROKEN.set(Some(end));
+                }
+                Ok(())
+            };
+            let result = update_copy(&case.spec, &scratch, &mut after, &mut |_| ());
+            BROKEN.set(None);
+            let layout = &case.spec.layout;
+            // The old copy gets its place before anybody looks for the note of the new one.
+            let place = match end == KEPT {
+                true => next_copy(layout),
+                false => case.store().join("000001"),
+            };
+            assert!(place.exists(), "the old copy is gone: {result:?}");
+            assert_eq!(tree(&place), old);
+            let mark = waiting(layout, &layout.copy_dir, end).unwrap();
+            assert!(mark.exists(), "{end} is gone: {result:?}");
+            let refusal = result.unwrap_err();
+            assert!(
+                refusal.message.contains("Input/output error"),
+                "{refusal:?}"
+            );
+            case.start();
+            assert_eq!(case.meta().branch, "other");
+            assert_eq!(tree(&case.store().join("000001")), old);
+            assert_eq!(Case::names(&case.store()), ["000001", "000001.json"]);
+        }
+    }
+
+    /// The agent has changed an admitted file that Git ignores. Only with the list of the admitted files
+    /// anybody can know that this is work, so without a clear answer nobody may delete it.
+    #[test]
+    fn a_list_of_admitted_files_that_nobody_can_read_leaves_the_work_unknown() {
+        let case = Case::new();
+        fs::write(case.copy().join("draft.log"), "of the agent\n").unwrap();
+        let sum = hex(&Sha256::digest("of the owner\n"));
+        let whole = format!("{{\"draft.log\":[\"{sum}\"]}}");
+        case.write_admitted(&whole);
+        assert_eq!(case.look().new, 1, "the control");
+        for broken in ["", "{", "{\"draft.log\":[]}"] {
+            case.write_admitted(broken);
+            let refusal = case.try_look().unwrap_err();
+            let what = "Cannot use the admission record ";
+            assert!(refusal.message.starts_with(what), "{refusal:?}");
+        }
+        case.write_admitted(&whole);
+        assert_eq!(case.look().new, 1);
+        // Without a list nothing was admitted, as in most yards.
+        fs::remove_file(case.copy().with_added_extension("admitted")).unwrap();
+        let look = case.look();
+        assert_eq!((look.new, look.ignored, look.has_work()), (0, 1, false));
+    }
+
+    // ------------------------------------------------------------ a landing that was taken away
+
+    /// A commit with this file. Each has a time of its own, as in life. Returns its number.
+    pub(crate) fn make(dir: &Path, name: &str, text: &str) -> String {
+        thread_local!(static TIME: Cell<u64> = const { Cell::new(1_700_000_000) });
+        TIME.set(TIME.get() + 60);
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        git(dir, &["add", "-f", "--", name]);
+        let date = format!("--date={} +0100", TIME.get());
+        git(dir, &["commit", "-q", &date, "-m", name]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    impl Case {
+        /// The owner lands what the agent has, and Sandyard notes it with its own code.
+        fn land(&self) -> String {
+            let tip = git(self.copy(), &["rev-parse", "HEAD"]);
+            git(
+                &self.owner,
+                &["fetch", "-q", self.copy().to_str().unwrap(), "main"],
+            );
+            git(&self.owner, &["merge", "-q", "--ff-only", &tip]);
+            self.change_note(|note| {
+                note.reviewed_commit = Some(tip.clone());
+                note.reviewed_base = Some(note.base_commit.clone());
+                note.reviewed_branch = Some(note.branch.clone());
+            });
+            let landed = land::finish_locked(&self.spec.layout, &self.lock).unwrap();
+            assert_eq!(landed.unwrap().landed_commit, tip);
+            tip
+        }
+
+        fn meta(&self) -> CopyMetadata {
+            yards::read_copy_metadata(&self.spec.layout.copy_meta_file).unwrap()
+        }
+
+        fn change_note(&self, change: impl FnOnce(&mut CopyMetadata)) {
+            let mut note = self.meta();
+            change(&mut note);
+            write_copy_metadata(&self.spec.layout.copy_meta_file, &note).unwrap();
+        }
+
+        /// The owner's branch goes back to this commit, and gets a new one there if it has a name.
+        fn go_back(&self, to: &str, new: Option<&str>) {
+            git(&self.owner, &["reset", "-q", "--hard", to]);
+            new.map(|name| make(&self.owner, name, "new\n"));
+        }
+
+        /// What `delete` sees.
+        fn look(&self) -> Look {
+            self.try_look().unwrap()
+        }
+
+        fn try_look(&self) -> SandyardResult<Look> {
+            let eye = Eye {
+                layout: &self.spec.layout,
+                limits: &self.spec.effective_rules.rules.limits,
+                binary: &crate::work::tests::no_walls(),
+                scratch: self.spec.layout.yard_dir.as_path(),
+                time_limit: TIME,
+                also: None,
+                landed: None,
+            };
+            eye.look(&mut { MAX_PLACES })
+        }
+
+        /// Sandyard's list of the admitted files of the copy.
+        fn write_admitted(&self, list: &str) {
+            let file = self.copy().with_added_extension("admitted");
+            fs::write(&file, list).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        /// What the agent's branch has on top of the owner's, the oldest first.
+        fn on_top(&self) -> Vec<String> {
+            let range = format!("{}..HEAD", self.head());
+            let list = git(self.copy(), &["log", "--reverse", "--format=%s", &range]);
+            list.lines().map(Into::into).collect()
+        }
+
+        /// The next start puts exactly these commits on top of the owner's branch, and nothing is lost.
+        #[track_caller]
+        fn comes_back(&self, expected: &[&str], others: u64) -> String {
+            let owners = git(&self.owner, &["for-each-ref"]);
+            let before = self.meta();
+            let old = git(self.copy(), &["rev-parse", "main"]);
+            self.leave(What::Ignored);
+            self.leave(What::Empty);
+            let (news, refusal) = self.start_until(None);
+            assert_eq!(refusal, None);
+            println!("{news}\n");
+            assert_eq!(self.on_top(), expected, "{news}");
+            let commits = count(expected.len() as u64, "commit", "commits");
+            assert!(news.contains(&format!("still has {commits} that had landed")));
+            let left = count(others, "other commit", "other commits");
+            let left =
+                format!("\n{left} that your branch does not have any more did not come back.");
+            assert_eq!(news.contains(&left), others > 0, "{news}");
+            assert_eq!(news.contains(" other commit"), others > 0, "{news}");
+            self.is_tidy();
+            // Nothing of the owner has moved, and the old copy is not put aside: all of it is here.
+            assert_eq!(git(&self.owner, &["for-each-ref"]), owners);
+            assert!(!self.store().exists());
+            let copy = self.copy();
+            assert!(copy.join("build/deep/result").exists());
+            assert!(copy.join("plans/later").exists());
+            assert_eq!(git(copy, &["status", "--porcelain"]), "");
+            assert_eq!(git(copy, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+            assert_eq!(git(copy, &["rev-parse", "main@{1}"]), old);
+            git(copy, &["merge-base", "--is-ancestor", &self.head(), "main"]);
+            // New numbers, and the same author, time and message.
+            let how = |range: &str| {
+                let range = ["log", "--no-merges", "--format=%an %ae %ad %B", range, "--"];
+                git(copy, &range)
+            };
+            let new = format!("{}..main", self.head());
+            for line in how(&new).lines() {
+                assert!(how(&old).lines().any(|old| old == line), "{line}");
+            }
+            let numbers = git(copy, &["rev-list", &new]);
+            assert_eq!(
+                git(copy, &["rev-list", "main", "--not", &old, &self.head()]),
+                numbers
+            );
+            let meta = self.meta();
+            assert_eq!(meta.base_commit, self.head());
+            let landed = before.landed.unwrap();
+            assert!(!meta.given.contains(&landed.to), "{meta:?}");
+            let given = before.base_commit == landed.to || meta.given.contains(&before.base_commit);
+            assert!(given, "{meta:?}");
+            let from = git(&self.owner, &["rev-list", &landed.from, "--not", "HEAD"]);
+            let given = from.is_empty() || meta.given.contains(&landed.from);
+            assert!(given, "{meta:?}");
+            assert_eq!(self.look().commits, expected.len() as u64);
+            assert_eq!(meta.reviewed_commit, None);
+            // The next start has nothing more to say.
+            assert_eq!(self.start_until(None), (String::new(), None));
+            news
+        }
+
+        /// The next start does what it has always done. Returns what the owner hears.
+        #[track_caller]
+        fn stays_away(&self) -> String {
+            let landed = self.meta().landed.unwrap().to;
+            let owners = git(&self.owner, &["for-each-ref"]);
+            let news = self.start();
+            println!("{news}\n");
+            assert!(news.contains("so it has a new copy now."), "{news}");
+            assert_eq!(self.on_top(), [""; 0]);
+            assert_eq!(git(&self.owner, &["for-each-ref"]), owners);
+            // The message and its command.
+            assert!(news.contains("The new copy does not have "), "{news}");
+            let (_, way) = news.split_once("a branch with them:\n  ").unwrap();
+            git(&self.owner, &way.split(' ').skip(1).collect::<Vec<_>>());
+            let branch = format!("taken-back-{}", &landed[..12]);
+            assert_eq!(git(&self.owner, &["rev-parse", &branch]), landed);
+            news
+        }
+    }
+
+    /// A note with a commit that is no commit number was damaged. Nobody knows what it stood for, so no
+    /// command goes on with it or writes a good one in its place. Every note here also has a landing
+    /// that is done and not noted.
+    #[test]
+    fn a_broken_note_stops_every_command_and_stays_as_it_is() {
+        type Break = fn(&mut CopyMetadata);
+        let landed = |from: &str, to: &str| {
+            let (from, to) = (from.into(), to.into());
+            Some(Landed {
+                from,
+                to,
+                first: true,
+                on_disk: true,
+            })
+        };
+        let breaks: [(&str, Break); 11] = [
+            ("reviewed", |note| {
+                note.reviewed_commit = Some("HEAD".into())
+            }),
+            ("shown base", |note| {
+                note.reviewed_base = Some("HEAD".into())
+            }),
+            ("base", |note| {
+                note.base_commit = "HEAD".into();
+                note.reviewed_base = Some("HEAD".into());
+            }),
+            ("both ends", |note| {
+                note.landed.as_mut().unwrap().from = "HEAD".into();
+                note.landed.as_mut().unwrap().to = "HEAD".into();
+            }),
+            ("start", |note| {
+                note.landed.as_mut().unwrap().from = "HEAD~1".into()
+            }),
+            ("end", |note| note.landed.as_mut().unwrap().to.truncate(39)),
+            ("given", |note| note.given = vec!["HEAD".into()]),
+            ("taken over", |note| note.taken_over = vec!["HEAD".into()]),
+            ("told", |note| note.told = vec!["HEAD".into()]),
+            ("offer", |note| note.offers = vec![String::new()]),
+            ("started", |note| note.landing_started = Some("HEAD".into())),
+        ];
+        for (name, damage) in breaks
+            .into_iter()
+            .chain([("the control", (|_| ()) as Break)])
+        {
+            let case = Case::new();
+            let base = case.head();
+            let tip = make(case.copy(), "a1", "1\n");
+            let from = case.copy().to_str().unwrap();
+            git(&case.owner, &["fetch", "-q", from, "main"]);
+            git(&case.owner, &["merge", "-q", "--ff-only", &tip]);
+            make(&case.owner, "later", "1\n");
+            case.change_note(|note| {
+                note.reviewed_commit = Some(tip.clone());
+                note.reviewed_base = Some(base.clone());
+                note.reviewed_branch = Some(note.branch.clone());
+                note.landed = landed(&base, &base);
+                damage(note);
+            });
+            let note = case.meta();
+            let layout = &case.spec.layout;
+            if name == "the control" {
+                let there = land::finish_locked(layout, &case.lock).unwrap();
+                assert_eq!(there.unwrap().landed_commit, tip);
+                assert_eq!(case.meta().landed, landed(&base, &tip));
+                case.start();
+                continue;
+            }
+            let is_refused = |refusal: Refusal| {
+                assert_eq!(refusal.kind, RefusalKind::UnsafeFolder, "{name}");
+                let what = "The recorded commit of the copy is no commit number.";
+                assert_eq!(refusal.message, what, "{name}");
+                refusal.hint
+            };
+            is_refused(land::is_landed(&note).unwrap_err());
+            let hint = is_refused(land::finish_locked(layout, &case.lock).unwrap_err());
+            let way = format!(
+                "for example from a backup. If you have none, `sandyard delete --force --yard {}` deletes \
+                 the yard with all its work.",
+                layout.yard_id
+            );
+            assert!(hint.unwrap().ends_with(&way), "{name}");
+            is_refused(case.start_until(None).1.unwrap());
+            is_refused(case.try_look().unwrap_err());
+            assert_eq!(case.meta(), note, "{name}");
+        }
+    }
+
+    fn unlanded(case: &Case) -> Option<u64> {
+        crate::ls::collect_yards(&case.spec.paths).unwrap().yards[0].unlanded_commits
+    }
+
+    /// The receiving repository still holds the last diff. Its tip landed on main only.
+    fn landed_on_main() -> Case {
+        let case = Case::new();
+        let base = case.head();
+        git(&case.owner, &["branch", "other"]);
+        let tip = make(case.copy(), "work", "new\n");
+        let repo = &case.spec.layout.review_repo_dir;
+        ensure_private_dir(repo).unwrap();
+        git(repo, &["init", "-q", "--bare", "--template="]);
+        git(
+            repo,
+            &["fetch", "-q", case.copy().to_str().unwrap(), "main:review"],
+        );
+        git(repo, &["update-ref", "refs/heads/base", &base]);
+        assert_eq!(unlanded(&case), Some(1));
+        assert_eq!(case.land(), tip);
+        assert_eq!(unlanded(&case), Some(0));
+
+        git(&case.owner, &["switch", "-q", "other"]);
+        case.start();
+        assert_eq!(case.look().commits, 0);
+        case
+    }
+
+    fn offer_again(case: &Case) -> HandoverSummary {
+        let repo = &case.spec.layout.review_repo_dir;
+        git(
+            case.copy(),
+            &["fetch", "-q", repo.to_str().unwrap(), "review"],
+        );
+        git(case.copy(), &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+        assert_eq!(case.look().commits, 1);
+        HandoverSummary {
+            review_repo_dir: repo.clone(),
+            base_commit: case.head(),
+            head_commit: git(case.copy(), &["rev-parse", "HEAD"]),
+            commit_count: 1,
+            uncommitted_count: 0,
+            more_uncommitted: false,
+            left_behind: vec![],
+            other_branch_count: 0,
+            worktrees: Default::default(),
+            left: Default::default(),
+            given: vec![],
+            admitted: Default::default(),
+            unpacked_bytes: 4,
+        }
+    }
+
+    #[test]
+    fn ls_keeps_the_count_when_a_merge_invalidates_the_review() {
+        let case = landed_on_main();
+        let offer = offer_again(&case);
+        crate::report::show_and_record(&case.spec.layout.copy_meta_file, &offer, &mut Vec::new())
+            .unwrap();
+        assert_eq!(unlanded(&case), Some(1));
+        make(&case.owner, "owner", "new\n");
+        assert_eq!(case.start_until(None).1, None);
+        assert_eq!(case.meta().reviewed_commit, None);
+        assert_eq!(case.look().commits, 2);
+        assert_eq!(unlanded(&case), Some(1));
+    }
+
+    #[test]
+    fn ls_keeps_the_count_when_diff_cannot_write_the_review() {
+        let case = landed_on_main();
+        let before = case.meta();
+        let offer = offer_again(&case);
+        let mut full = &mut [][..];
+        let error =
+            crate::report::show_and_record(&case.spec.layout.copy_meta_file, &offer, &mut full)
+                .unwrap_err();
+        assert_eq!(error.kind, RefusalKind::OutputFailed);
+        assert_eq!(case.meta(), before);
+        assert_eq!(unlanded(&case), Some(1));
+    }
+
+    #[test]
+    fn ls_keeps_the_count_for_an_unconfirmed_landing() {
+        let case = landed_on_main();
+        for (on_disk, unsure) in [(false, true), (false, false), (true, true)] {
+            case.change_note(|note| {
+                let landing = note.landed.as_mut().unwrap();
+                landing.on_disk = on_disk;
+                note.landing_unsure = unsure.then(|| landing.to.clone());
+            });
+            assert_eq!(unlanded(&case), Some(1), "{on_disk} {unsure}");
+        }
+    }
+
+    #[test]
+    fn ls_keeps_the_count_when_new_work_precedes_the_next_diff() {
+        let case = landed_on_main();
+        let before = case.meta();
+        let new = make(case.copy(), "other", "work\n");
+        assert_ne!(new, before.landed.as_ref().unwrap().to);
+        assert_eq!(case.look().commits, 1);
+        assert_eq!(case.meta(), before);
+        assert_eq!(unlanded(&case), Some(1));
+    }
+
+    /// The control: only the landing is gone. That is the way of before, with the same numbers.
+    #[test]
+    fn a_landing_that_went_back_alone_keeps_its_commits() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "a1", "1\n");
+        make(case.copy(), "a2", "2\n");
+        let landed = case.land();
+        case.go_back(&base, None);
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        assert!(news.starts_with("Your branch went back to an earlier commit."));
+        assert_eq!(case.on_top(), ["a1", "a2"]);
+        assert_eq!(git(case.copy(), &["rev-parse", "HEAD"]), landed);
+    }
+
+    #[test]
+    fn a_commit_of_the_owner_before_the_landing_does_not_come_back() {
+        let case = Case::new();
+        let base = case.head();
+        make(&case.owner, "before", "1\n");
+        case.start();
+        make(case.copy(), "a1", "1\n");
+        make(case.copy(), "a2", "2\n");
+        let landed = case.land();
+        case.go_back(&base, None);
+        let news = case.comes_back(&["a1", "a2"], 1);
+        assert!(!case.copy().join("before").exists());
+        let way = format!(" branch taken-back-{} {landed}", &landed[..12]);
+        assert!(news.ends_with(&way), "{news}");
+        // They can land again, and be taken away again.
+        let landed = Landed {
+            from: base.clone(),
+            to: base.clone(),
+            first: true,
+            on_disk: true,
+        };
+        assert_eq!(case.meta().landed, Some(landed));
+        case.land();
+        case.go_back(&base, Some("other"));
+        case.comes_back(&["a1", "a2"], 0);
+    }
+
+    #[test]
+    fn a_commit_of_the_owner_after_the_landing_does_not_come_back() {
+        for new in [None, Some("other")] {
+            let case = Case::new();
+            let base = case.head();
+            make(case.copy(), "a1", "1\n");
+            case.land();
+            make(&case.owner, "after", "1\n");
+            case.start();
+            case.go_back(&base, new);
+            case.comes_back(&["a1"], 1);
+            assert!(!case.copy().join("after").exists());
+            assert_eq!(case.copy().join("other").exists(), new.is_some());
+            // The old base has the first landing, and the note does not know any more that it is the
+            // agent's. So the second time nobody is sure.
+            make(case.copy(), "a2", "2\n");
+            case.land();
+            case.go_back(&base, Some("third"));
+            case.stays_away();
+        }
+    }
+
+    /// The agent goes back to the old numbers of its commits, and works on there. They are its work, also
+    /// when no reflog has the new ones. And a later landing of them is not taken for the owner's.
+    #[test]
+    fn the_old_numbers_stay_the_agents() {
+        for after in [false, true] {
+            let case = Case::new();
+            let base = case.head();
+            make(case.copy(), "a1", "1\n");
+            let old = case.land();
+            if after {
+                make(&case.owner, "after", "1\n");
+                case.start();
+            }
+            case.go_back(&base, Some("other"));
+            case.comes_back(&["a1"], u64::from(after));
+            // The copy still has the old one. `delete` knows it only when the old base has it too.
+            assert_eq!(case.look().unnamed, u64::from(!after));
+            let copy = case.copy();
+            git(copy, &["reset", "-q", "--hard", &old]);
+            git(copy, &["reflog", "expire", "--expire=now", "--all"]);
+            if !after {
+                assert_eq!(case.look().commits, 1);
+                continue;
+            }
+            // The owner's branch gets the old one again, with a new one on top.
+            git(copy, &["merge", "-q", "-m", "Both", &case.head()]);
+            make(copy, "a2", "2\n");
+            case.land();
+            case.go_back(&base, Some("third"));
+            let news = case.stays_away();
+            assert!(!news.contains("other commit"), "{news}");
+        }
+    }
+
+    /// An `undo` to a checkpoint from right after the landing brings the old copy back. The note of now
+    /// says that nothing has landed, and must not hide that this copy has a landing.
+    #[test]
+    fn an_undo_after_a_landing_came_back_still_knows_the_landing() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "a1", "1\n");
+        case.land();
+        let (saved, old) = (case.meta(), case.owner.with_file_name("old"));
+        let from = case.copy().join(".").into_os_string();
+        let mut done = Command::new("/usr/bin/cp");
+        let done = done.arg("-a").arg(from).arg(&old).status().unwrap();
+        assert!(done.success());
+        case.go_back(&base, Some("other"));
+        case.comes_back(&["a1"], 0);
+        let note = checkpoint::restored_note(saved.clone(), case.meta());
+        assert_eq!(note.landed, saved.landed);
+        fs::remove_dir_all(case.copy()).unwrap();
+        fs::rename(&old, case.copy()).unwrap();
+        case.change_note(|now| *now = note);
+        case.comes_back(&["a1"], 0);
+    }
+
+    /// The agent has thrown away `yours/main`, after it had copied a commit from there. Then the copy
+    /// cannot say any more what the owner's commit was like.
+    #[test]
+    fn a_commit_of_the_owner_that_the_copy_has_lost_is_not_overlooked() {
+        for lost in [false, true] {
+            let case = Case::new();
+            let base = case.head();
+            let owners = make(&case.owner, "owners", "1\n");
+            let copy = case.copy();
+            git(copy, &["fetch", "-q", case.owner.to_str().unwrap(), "main"]);
+            case.change_note(|note| note.given = vec![owners.clone()]);
+            case.go_back(&base, None);
+            make(copy, "a1", "1\n");
+            git(copy, &["cherry-pick", &owners]);
+            if lost {
+                fs::remove_file(copy.join(".git/FETCH_HEAD")).unwrap();
+                git(copy, &["reflog", "expire", "--expire=now", "--all"]);
+                git(copy, &["prune", "--expire=now"]);
+            }
+            let there = git(copy, &["rev-list", "--ignore-missing", "-1", &owners]);
+            assert_eq!(there.is_empty(), lost, "the control");
+            case.land();
+            case.go_back(&base, Some("other"));
+            case.stays_away();
+        }
+    }
+
+    /// A start has merged a commit of the owner into the agent's work. The merge itself goes too.
+    #[test]
+    fn a_commit_that_a_start_has_merged_does_not_come_back() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "a1", "1\n");
+        make(&case.owner, "merged", "1\n");
+        let (_, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        make(case.copy(), "a2", "2\n");
+        assert_eq!(case.on_top().len(), 3, "the control");
+        case.land();
+        case.go_back(&base, None);
+        let news = case.comes_back(&["a1", "a2"], 1);
+        let merge = " 1 merge had nothing of its own and did not come back.";
+        assert!(news.contains(merge), "{news}");
+        assert!(!case.copy().join("merged").exists());
+    }
+
+    /// The agent has merged it from `yours/main`, after the owner had taken it back. The landing has
+    /// brought it to the owner once more, and only the note knows whose it is.
+    #[test]
+    fn a_commit_that_the_agent_has_merged_does_not_come_back() {
+        let mut case = Case::new();
+        let base = case.head();
+        make(&case.owner, "file", "owner\n");
+        fs::write(case.copy().join("file"), "open\n").unwrap();
+        case.spec.resolve = true;
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        assert!(news.contains("`yours/main`"), "{news}");
+        case.spec.resolve = false;
+        case.go_back(&base, None);
+        git(case.copy(), &["checkout", "-q", "file"]);
+        make(case.copy(), "a1", "1\n");
+        git(case.copy(), &["merge", "-q", "-m", "Both", "yours/main"]);
+        assert_eq!(case.meta().given.len(), 1, "the control");
+        case.land();
+        case.go_back(&base, None);
+        case.comes_back(&["a1"], 1);
+        let file = fs::read_to_string(case.copy().join("file")).unwrap();
+        assert_eq!(file, "one\n");
+    }
+
+    #[test]
+    fn half_of_a_landing_comes_back_and_the_note_knows_the_other_half() {
+        let case = Case::new();
+        let first = make(case.copy(), "a1", "1\n");
+        make(case.copy(), "a2", "2\n");
+        case.land();
+        let from = case.meta().landed.unwrap().from;
+        case.go_back(&first, Some("other"));
+        case.comes_back(&["a2"], 0);
+        let left = Landed {
+            from,
+            to: first,
+            first: true,
+            on_disk: true,
+        };
+        assert_eq!(case.meta().landed, Some(left));
+        // An earlier landing is before the next one now, and the note says so.
+        case.land();
+        assert!(!case.meta().landed.unwrap().first);
+    }
+
+    /// Commits of the agent with this content, all in the same second. The names are the messages.
+    fn at_once(case: &Case, files: &[(&str, &str, &str)]) -> Vec<String> {
+        let all = files.iter().map(|(message, name, text)| {
+            fs::write(case.copy().join(name), text).unwrap();
+            git(case.copy(), &["add", name]);
+            let date = "--date=1600000000 +0000";
+            git(case.copy(), &["commit", "-q", date, "-m", message]);
+            git(case.copy(), &["rev-parse", "HEAD"])
+        });
+        all.collect()
+    }
+
+    const TWO: [(&str, &str, &str); 2] = [("a1", "a1", "1\n"), ("a2", "a2", "2\n")];
+
+    /// An agent makes several commits in one second. When the owner keeps one of them, the others are
+    /// not there because of that.
+    #[test]
+    fn commits_of_the_same_second_are_not_taken_for_each_other() {
+        for (kept, others) in [(0, ["a2", "a3"]), (1, ["a1", "a3"])] {
+            for before in [false, true] {
+                let case = Case::new();
+                let base = case.head();
+                if before {
+                    make(&case.owner, "before", "1\n");
+                    case.start();
+                }
+                let made = at_once(&case, &TWO);
+                make(case.copy(), "a3", "3\n");
+                case.land();
+                case.go_back(&base, Some("other"));
+                git(&case.owner, &["cherry-pick", &made[kept]]);
+                let news = case.comes_back(&others, u64::from(before));
+                let has = " Your branch has 1 more commit of the landing already.";
+                assert!(news.contains(has), "{news}");
+            }
+        }
+    }
+
+    /// Two commits that are the same in everything but their place. One that the owner has kept stands
+    /// for one of them, and not for both.
+    #[test]
+    fn a_kept_commit_stands_for_one_and_not_for_its_twin() {
+        let case = Case::new();
+        let base = case.head();
+        let twins = [("a", "a", "x\n"), ("a", "a", "x\nx\n")];
+        make(case.copy(), "a", "");
+        let from = at_once(&case, &twins);
+        case.land();
+        case.go_back(&base, Some("other"));
+        git(
+            &case.owner,
+            &["cherry-pick", &format!("{}~", from[0]), &from[0]],
+        );
+        let news = case.comes_back(&["a"], 0);
+        assert!(news.contains(" has 2 more commits of the"), "{news}");
+        let text = fs::read_to_string(case.copy().join("a")).unwrap();
+        assert_eq!(text, "x\nx\n");
+    }
+
+    /// Something on the owner's branch looks like a commit of the landing, and is not the same in
+    /// everything. Then nobody can say what is there and what is gone.
+    #[test]
+    fn what_may_be_there_and_may_be_gone_changes_nothing() {
+        type Owner = fn(&Case, &[String]);
+        let cases: [(&str, Owner); 7] = [
+            ("changed", |case, made| {
+                git(&case.owner, &["cherry-pick", &made[0]]);
+                fs::write(case.owner.join("a1"), "changed\n").unwrap();
+                git(&case.owner, &["commit", "-qa", "--amend", "--no-edit"]);
+            }),
+            ("another message", |case, made| {
+                git(&case.owner, &["cherry-pick", &made[0]]);
+                case.change(Change::Rewrite("Mine now"));
+            }),
+            ("another commit of the same author and second", |case, _| {
+                fs::write(case.owner.join("mine"), "1\n").unwrap();
+                git(&case.owner, &["add", "mine"]);
+                let date = "--date=1600000000 +0000";
+                git(&case.owner, &["commit", "-q", date, "-m", "mine"]);
+            }),
+            ("kept and then reverted", |case, made| {
+                git(&case.owner, &["cherry-pick", &made[0]]);
+                git(&case.owner, &["revert", "--no-edit", "HEAD"]);
+            }),
+            ("the same change by the owner", |case, _| {
+                make(&case.owner, "a1", "1\n");
+            }),
+            ("a part of a change, as a new commit", |case, _| {
+                make(&case.owner, "a3", "3\n");
+            }),
+            (
+                "all of it as one commit, and one is left out",
+                |case, made| {
+                    git(&case.owner, &["cherry-pick", "-n", &made[0], &made[1]]);
+                    git(&case.owner, &["commit", "-qm", "Both"]);
+                },
+            ),
+        ];
+        for (name, owner) in cases {
+            println!("{name}");
+            let case = Case::new();
+            let base = case.head();
+            let made = at_once(&case, &TWO);
+            fs::write(case.copy().join("extra"), "1\n").unwrap();
+            git(case.copy(), &["add", "extra"]);
+            make(case.copy(), "a3", "3\n");
+            case.land();
+            case.go_back(&base, Some("other"));
+            owner(&case, &made);
+            case.stays_away();
+        }
+    }
+
+    /// An empty commit can hold a note. It comes back, and nobody says that it is there.
+    #[test]
+    fn an_empty_commit_comes_back_too() {
+        for all in [&["a1", "note", "a2"][..], &["note"]] {
+            let case = Case::new();
+            let base = case.head();
+            for name in all {
+                if *name == "note" {
+                    let date = "--date=1600000000 +0000";
+                    let words = ["commit", "-q", "--allow-empty", date, "-m", name];
+                    git(case.copy(), &words);
+                } else {
+                    make(case.copy(), name, "1\n");
+                }
+            }
+            case.land();
+            case.go_back(&base, Some("other"));
+            let news = case.comes_back(all, 0);
+            assert!(!news.contains("already"), "{news}");
+        }
+    }
+
+    /// The agent's commit is the first after the owner's present one. Made again in the same second, it
+    /// would have the same number, and count as no work.
+    #[test]
+    fn a_commit_in_the_same_place_gets_a_new_number() {
+        let case = Case::new();
+        let base = case.head();
+        let copy = case.copy();
+        make(copy, "a1", "1\n");
+        let second = 1_800_000_000;
+        let text = git(copy, &["cat-file", "commit", "HEAD"]);
+        let (header, message) = text.split_once("\n\n").unwrap();
+        let (header, _) = header.split_once("\ncommitter ").unwrap();
+        let text = format!("{header}\ncommitter a <a@b> {second} +0000\n\n{message}\n");
+        let file = case.owner.with_file_name("commit");
+        fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        let old = git(copy, &["hash-object", "-t", "commit", "-w", file]);
+        git(copy, &["reset", "-q", "--hard", &old]);
+        make(&case.owner, "merged", "1\n");
+        assert_eq!(case.start_until(None).1, None);
+        case.land();
+        case.go_back(&base, None);
+        CLOCK.set(Some(second));
+        case.start_until(None);
+        CLOCK.set(None);
+        assert_eq!(case.on_top(), ["a1"]);
+        assert_eq!(git(copy, &["rev-parse", "main~"]), base);
+        assert_ne!(git(copy, &["rev-parse", "main"]), old);
+        assert_eq!(case.look().commits, 1);
+        let made = git(copy, &["log", "-1", "--format=%ct"]);
+        assert_eq!(made, (second + 1).to_string(), "the control");
+    }
+
+    /// Author, time zone, encoding and message stay to the last byte. A signature would be wrong.
+    #[test]
+    fn a_commit_that_comes_back_says_the_same() {
+        let case = Case::new();
+        let base = case.head();
+        make(&case.owner, "before", "1\n");
+        case.start();
+        make(case.copy(), "a1", "1\n");
+        let of = |commit: &str| git(case.copy(), &["cat-file", "commit", commit]);
+        let old = of("HEAD");
+        let (_, rest) = old.split_once("\nauthor ").unwrap();
+        let (author, _) = rest.split_once('\n').unwrap();
+        let tree = git(case.copy(), &["rev-parse", "HEAD^{tree}", "HEAD~"]);
+        let (tree, parent) = tree.split_once('\n').unwrap();
+        let message = "Eins\n\n  tree 1\nparent 2\n\ncommitter \\n %s $(false)\n\n\n-- \nEnd";
+        let text = format!(
+            "tree {tree}\nparent {parent}\nauthor {author}\ncommitter {author}\n\
+             encoding ISO-8859-1\ngpgsig -----BEGIN\n author x <x> 1 +0000\n -----END\n\n{message}"
+        );
+        let file = case.owner.with_file_name("commit");
+        fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        let made = git(case.copy(), &["hash-object", "-t", "commit", "-w", file]);
+        git(case.copy(), &["reset", "-q", "--hard", &made]);
+        case.land();
+        case.go_back(&base, None);
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        assert!(news.contains("still has 1 commit"), "{news}");
+        let new = of("main");
+        let (header, said) = new.split_once("\n\n").unwrap();
+        assert_eq!(said, message);
+        let lines: Vec<_> = header.lines().collect();
+        assert_eq!(
+            lines[1..3],
+            [&*format!("parent {base}"), &format!("author {author}")]
+        );
+        assert!(lines[3].starts_with("committer "), "{header}");
+        assert_eq!(lines[4..], ["encoding ISO-8859-1"]);
+    }
+
+    /// The three cases in which everything stays as it was: a conflict, another branch, and new work.
+    #[test]
+    fn a_conflict_or_another_branch_changes_nothing() {
+        let case = Case::new();
+        let base = case.head();
+        make(&case.owner, "before", "1\n");
+        case.start();
+        make(case.copy(), "before", "2\n");
+        make(case.copy(), "a2", "2\n");
+        case.land();
+        case.go_back(&base, None);
+        case.stays_away();
+
+        let case = Case::new();
+        let base = case.head();
+        make(&case.owner, "before", "1\n");
+        case.start();
+        make(case.copy(), "a1", "1\n");
+        case.land();
+        case.go_back(&base, None);
+        case.change(Change::Branch("other"));
+        case.stays_away();
+    }
+
+    #[test]
+    fn new_work_of_the_agent_still_refuses_the_start() {
+        for committed in [false, true] {
+            let case = Case::new();
+            let base = case.head();
+            make(&case.owner, "before", "1\n");
+            case.start();
+            make(case.copy(), "a1", "1\n");
+            case.land();
+            match committed {
+                true => drop(make(case.copy(), "a2", "2\n")),
+                false => fs::write(case.copy().join("a2"), "2\n").unwrap(),
+            }
+            case.go_back(&base, None);
+            let old = (tree(case.copy()), case.meta());
+            let (news, refusal) = case.start_until(None);
+            let refusal = refusal.unwrap();
+            assert_eq!(
+                (news.as_str(), refusal.kind),
+                ("", RefusalKind::UnlandedCommits)
+            );
+            assert!(refusal.hint.unwrap().contains("sandyard run --resolve"));
+            let index = Path::new(".git/index");
+            let now = (tree(case.copy()), case.meta());
+            let without = |mut all: BTreeMap<_, _>| all.remove(index).map(|_| all);
+            assert_eq!((without(now.0), now.1), (without(old.0), old.1));
+            case.is_tidy();
+            // The way of the message still works.
+            let mut case = case;
+            case.spec.resolve = true;
+            let (news, refusal) = case.start_until(None);
+            assert_eq!(refusal, None);
+            assert!(news.contains("rebase --onto yours/main "), "{news}");
+        }
+    }
+
+    /// `git switch` alone does not bring the owner back from these two.
+    #[test]
+    fn the_way_back_to_the_old_branch_works() {
+        let case = Case::new();
+        make(case.copy(), "a1", "1\n");
+        let hint = |case: &Case| {
+            let (_, refusal) = case.start_until(None);
+            let refusal = refusal.unwrap();
+            assert_eq!(refusal.kind, RefusalKind::UnlandedCommits);
+            refusal.hint.unwrap()
+        };
+        let rename = "branch -m new main\n";
+        case.change(Change::Branch("other"));
+        let said = hint(&case);
+        assert!(said.contains("switch main\n"), "{said}");
+        assert!(
+            !said.contains("worktree") && !said.contains(rename),
+            "{said}"
+        );
+        let linked = case.owner.with_file_name("linked");
+        let add = ["worktree", "add", "-q", linked.to_str().unwrap(), "main"];
+        git(&case.owner, &add);
+        let said = hint(&case);
+        assert!(said.contains(land::IN_ANOTHER_WORKTREE), "{said}");
+        git(&linked, &["switch", "-q", "--detach"]);
+        git(&case.owner, &["switch", "-q", "main"]);
+        assert_eq!(case.start_until(None).1, None);
+
+        git(&case.owner, &["branch", "-m", "new"]);
+        let said = hint(&case);
+        assert!(said.contains(rename), "{said}");
+        git(&case.owner, &["branch", "-m", "new", "main"]);
+        assert_eq!(case.start_until(None).1, None);
+    }
+
+    /// Each history in which nobody can be sure whose a change is. `before` is gone in all of them.
+    #[test]
+    fn what_can_be_the_owners_stays_away() {
+        type Agent = fn(&Case, &str);
+        let cases: [(&str, Agent, bool); 10] = [
+            ("the control", |_, _| (), true),
+            (
+                "a cherry-pick of the owner's commit",
+                |case, owners| {
+                    git(case.copy(), &["revert", "--no-edit", owners]);
+                    git(case.copy(), &["cherry-pick", owners]);
+                },
+                false,
+            ),
+            (
+                "an amend of a copy of it",
+                |case, owners| {
+                    git(case.copy(), &["revert", "--no-edit", owners]);
+                    git(case.copy(), &["cherry-pick", owners]);
+                    fs::write(case.copy().join("more"), "1").unwrap();
+                    git(case.copy(), &["add", "more"]);
+                    git(case.copy(), &["commit", "-q", "--amend", "-m", "Mine"]);
+                },
+                false,
+            ),
+            (
+                "a merge with a change of its own",
+                |case, _| {
+                    let copy = case.copy();
+                    git(copy, &["switch", "-qc", "side", "HEAD~"]);
+                    make(copy, "side", "1\n");
+                    git(copy, &["switch", "-q", "main"]);
+                    git(copy, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+                    fs::write(copy.join("side"), "2\n").unwrap();
+                    git(copy, &["commit", "-qam", "Both"]);
+                    git(copy, &["branch", "-qD", "side"]);
+                },
+                false,
+            ),
+            (
+                "a protected file",
+                |case, _| drop(make(case.copy(), ".mcp.json", "1\n")),
+                false,
+            ),
+            (
+                "an earlier landing",
+                |case, _| {
+                    case.land();
+                    make(&case.owner, "between", "1\n");
+                    case.start();
+                    make(case.copy(), "a3", "3\n");
+                },
+                false,
+            ),
+            (
+                "a note from before",
+                |case, _| {
+                    case.land();
+                    case.change_note(|note| note.landed.as_mut().unwrap().first = false);
+                    make(case.copy(), "a3", "3\n");
+                },
+                false,
+            ),
+            (
+                "a commit of the owner that is delivered and not merged",
+                |case, owners| case.change_note(|note| note.offers = vec![owners.into()]),
+                false,
+            ),
+            (
+                "a full note",
+                |case, _| {
+                    let many = vec![case.meta().base_commit; crate::handover::MAX_GIVEN];
+                    case.change_note(|note| note.given = many);
+                },
+                false,
+            ),
+            (
+                "a full list of the commits that Sandyard has made",
+                |case, _| {
+                    let many = (0..MAX_TAKEN_OVER).map(|n| format!("{n:040x}"));
+                    case.change_note(|note| note.taken_over = many.collect());
+                },
+                false,
+            ),
+        ];
+        for (name, agent, comes) in cases {
+            println!("{name}");
+            let case = Case::new();
+            let base = case.head();
+            let owners = make(&case.owner, "before", "1\n");
+            case.start();
+            make(case.copy(), "a1", "1\n");
+            agent(&case, &owners);
+            if name == "a full note" {
+                // A landing forgets what is in the new base.
+                let given = case.meta().given;
+                case.land();
+                case.change_note(|note| note.given = given);
+            } else {
+                case.land();
+            }
+            case.go_back(&base, None);
+            match comes {
+                true => drop(case.comes_back(&["a1"], 1)),
+                false => drop(case.stays_away()),
+            }
+        }
+    }
+
+    /// The owner has only changed the landing itself. Nothing of it is gone.
+    #[test]
+    fn an_amend_or_a_squash_of_the_landing_brings_nothing_back() {
+        for squash in [false, true] {
+            let case = Case::new();
+            make(case.copy(), "a1", "1\n");
+            // One change takes another one back, so each alone is not on the branch any more.
+            make(case.copy(), "a2", "2\n");
+            git(case.copy(), &["rm", "-q", "a2"]);
+            make(case.copy(), "a3", "3\n");
+            case.land();
+            if squash {
+                git(&case.owner, &["reset", "-q", "--soft", "HEAD~3"]);
+                git(&case.owner, &["commit", "-qm", "Both"]);
+            } else {
+                case.change(Change::Rewrite("Again"));
+            }
+            case.stays_away();
+        }
+    }
+
+    /// Sandyard's own commit holds the owner's version of a protected file.
+    #[test]
+    fn the_commit_for_the_protected_files_does_not_come_back() {
+        let mut case = Case::new();
+        let base = case.head();
+        make(&case.owner, ".mcp.json", "owner\n");
+        make(&case.owner, "file", "owner\n");
+        fs::write(case.copy().join("file"), "open\n").unwrap();
+        case.spec.resolve = true;
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        assert!(news.contains("Take over the protected files"), "{news}");
+        case.spec.resolve = false;
+        git(case.copy(), &["checkout", "-q", "file"]);
+        make(case.copy(), "a1", "1\n");
+        case.go_back(&base, None);
+        assert_eq!(case.meta().taken_over.len(), 1);
+        case.land();
+        assert!(case.owner.join(".mcp.json").exists(), "the control");
+        case.go_back(&base, Some("other"));
+        case.comes_back(&["a1"], 1);
+        assert!(!case.copy().join(".mcp.json").exists());
+    }
+
+    /// A file that Git ignores is in the way of the owner's present commit. It stays, in the old copy.
+    #[test]
+    fn an_ignored_file_is_never_overwritten() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "a1", "1\n");
+        case.land();
+        fs::write(case.copy().join("mine.log"), "agent\n").unwrap();
+        case.go_back(&base, Some("mine.log"));
+        case.stays_away();
+        let kept = case.store().join("000001/mine.log");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "agent\n");
+    }
+
+    /// The agent has left its branch, or taken the commits out of it. Then it has decided.
+    #[test]
+    fn an_agent_that_has_moved_away_does_not_get_them_back() {
+        for script in [
+            &["switch", "-qc", "own"][..],
+            &["reset", "-q", "--hard", "HEAD~"],
+        ] {
+            let case = Case::new();
+            let base = case.head();
+            make(case.copy(), "a1", "1\n");
+            case.land();
+            git(case.copy(), script);
+            case.go_back(&base, Some("other"));
+            case.stays_away();
+        }
+    }
+
+    /// A start that ends at any step leaves one whole copy, and the next one finishes.
+    #[test]
+    fn an_end_at_each_step_loses_no_landed_commit() {
+        for step in [Step::Duplicated, Step::Merged, Step::Exchanged, Step::Noted] {
+            let case = Case::new();
+            let base = case.head();
+            make(&case.owner, "before", "1\n");
+            case.start();
+            make(case.copy(), "a1", "1\n");
+            case.land();
+            case.go_back(&base, None);
+            let (news, refusal) = case.start_until(Some((End::Kill, step)));
+            assert!(refusal.is_some());
+            let exchanged = matches!(step, Step::Exchanged | Step::Noted);
+            assert_eq!(news.contains("still has 1 commit"), exchanged, "{step:?}");
+            let (news, refusal) = case.start_until(None);
+            assert_eq!(refusal, None);
+            assert_eq!(news.contains("still has 1 commit"), !exchanged, "{step:?}");
+            assert_eq!(case.on_top(), ["a1"], "{step:?}");
+            assert_eq!(case.meta().base_commit, base);
+            case.is_tidy();
+        }
     }
 }

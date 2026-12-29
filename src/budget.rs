@@ -1,7 +1,9 @@
 //! Admission and kernel readback for the per-owner transient slice.
 //! The lock spans enumeration and StartTransientUnit. There is no reservation
 //! file to outlive a killed launcher or supervisor.
+use crate::terminal::asked_to_end;
 use crate::{
+    rules::MIN_MEMORY_BYTES,
     service::manager,
     types::{
         ProbeKind, ProbeReport, ProbeStatus, Refusal, RefusalKind, Rules, SandyardResult,
@@ -19,6 +21,8 @@ use std::{
 };
 
 pub(crate) const SLICE: &str = "sandyard.slice";
+/// Yards give way to the desktop when processors are busy, and still use everything when it is idle.
+pub(crate) const CPU_WEIGHT: u64 = 20;
 /// The services of the check begin with this. No run can have a colon in its name.
 pub(crate) const PROBE: &str = "sandyard-probe:";
 /// The slice has the limits of its first service until its last one ends.
@@ -41,16 +45,47 @@ fn io(e: std::io::Error) -> Refusal {
     failed(format!("Cannot check the shared slice. {e}"))
 }
 
-pub(crate) fn limits(rules: &Rules) -> SandyardResult<SharedLimits> {
-    let memory = fs::read_to_string("/proc/meminfo")
+pub(crate) fn host_memory() -> SandyardResult<u64> {
+    fs::read_to_string("/proc/meminfo")
         .map_err(io)?
         .lines()
         .find_map(|l| l.strip_prefix("MemTotal:"))
         .and_then(|v| v.trim().strip_suffix(" kB"))
         .and_then(|v| v.parse::<u64>().ok())
         .and_then(|v| v.checked_mul(1024))
-        .ok_or_else(|| failed("Cannot determine host memory."))?;
-    let cpus = fs::read_to_string("/proc/stat")
+        .ok_or_else(|| failed("Cannot determine host memory."))
+}
+
+/// Whether the slice may have a processor limit above those of the yards. The one place that decides it.
+///
+/// Before Linux 6.18, a program that wakes while the slice is at its limit can wait for tens of seconds,
+/// although its own yard may go on. When it holds the journal of the file system at that moment, every
+/// write of the computer waits for it. 6.18 repaired this (fcd394866e3d), and since then a program at a
+/// limit stops only on its way out of the kernel (e1fad12dcb66). Without a limit above the yards it
+/// cannot happen, so a version that nobody can read counts as an old one.
+fn slice_may_have_a_cpu_limit(release: &str) -> bool {
+    fn number(text: &str) -> Option<(u32, &str)> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, rest) = text.split_at(digits);
+        Some((number.parse().ok()?, rest))
+    }
+    let version = || {
+        let (major, rest) = number(release)?;
+        let (minor, rest) = number(rest.strip_prefix('.')?)?;
+        // The rest is a patch level or a suffix, as in 6.12.57+deb13-amd64, 6.18-rc3 or 7.0.0-48-generic.
+        let ends = rest.trim_end().is_empty() || rest.starts_with(['.', '-', '+']);
+        ends.then_some((major, minor))
+    };
+    version().is_some_and(|version| version >= (6, 18))
+}
+
+/// What `uname -r` says.
+pub(crate) fn release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default()
+}
+
+fn processors() -> SandyardResult<u32> {
+    let count = fs::read_to_string("/proc/stat")
         .map_err(io)?
         .lines()
         .filter(|l| {
@@ -58,12 +93,67 @@ pub(crate) fn limits(rules: &Rules) -> SandyardResult<SharedLimits> {
                 .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
         })
         .count();
-    SharedLimits::from_host_capacity(
+    Ok(count as u32)
+}
+
+/// The smallest `cpus` of one yard, in percent, that is expected to hold up the disk for less than a
+/// second. `None` where every number is harmless.
+pub(crate) fn harmless_yard_cpu() -> SandyardResult<Option<u32>> {
+    Ok(harmless_on(&release(), processors()?))
+}
+
+/// Before Linux 6.18, a yard at its limit stops wherever it is, also with the journal of the file system
+/// in its hands. It can owe one tick for each processor by then: 4 ms on a kernel with 250 ticks in a
+/// second, and only 1 ms on the 6.8 of Ubuntu 24.04. Its limit pays that back: 4 ms x processors /
+/// `cpus`. So it takes up to a second when `cpus` is 0.004 x processors. This follows from the source of
+/// the kernel, and nobody has measured it.
+fn harmless_on(release: &str, processors: u32) -> Option<u32> {
+    let old = !slice_may_have_a_cpu_limit(release);
+    old.then(|| processors.saturating_mul(2) / 5 + 1)
+}
+
+/// The file of the owner's own that gives the slice a processor limit. The files of systemd come in the
+/// order in which they count, and `CPUQuota=` without a number takes back what an earlier one says.
+/// Sandyard writes only that into such a file, so a number is always the owner's.
+fn own_cpu_limit(drop_ins: &str) -> Option<&str> {
+    let mut found = None;
+    let left = leftover();
+    for file in drop_ins.split_whitespace() {
+        if is_own_leftover(file, &left) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(file) else {
+            // Nobody knows what it says, and no limit of the owner goes away without a word.
+            found = Some(file);
+            continue;
+        };
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim() == "CPUQuota"
+            {
+                found = (!value.trim().is_empty()).then_some(file);
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn limits(rules: &Rules) -> SandyardResult<SharedLimits> {
+    limits_on(&release(), rules)
+}
+
+pub(crate) fn limits_on(release: &str, rules: &Rules) -> SandyardResult<SharedLimits> {
+    let memory = host_memory()?;
+    let mut limits = SharedLimits::from_host_capacity(
         memory,
-        cpus as u32,
+        processors()?,
         rules.shared_memory_limit_bytes,
         rules.shared_cpu_quota_percent,
-    )
+    )?;
+    if !slice_may_have_a_cpu_limit(release) {
+        limits.cpu_quota_percent = None;
+    }
+    Ok(limits)
 }
 
 pub(crate) struct Admission {
@@ -115,30 +205,122 @@ fn field<'a>(record: &'a str, key: &str) -> SandyardResult<&'a str> {
         .ok_or_else(|| failed(format!("Missing systemd field {key}")))
 }
 
-fn capacity(used: u64, requested: u64, cap: u64) -> SandyardResult<()> {
+const MIB: u64 = 1024 * 1024;
+
+/// Only what helps with these numbers. A yard may have [`MIN_MEMORY_BYTES`] or more.
+fn room_hint(used: u64, requested: u64, cap: u64) -> String {
+    let free = cap.saturating_sub(used);
+    let at_most = |bytes: u64| {
+        let mib = bytes / MIB;
+        format!("this one at most {mib} MiB, with `--memory {mib}M`")
+    };
+    let end = format!(
+        "End running yards until {} MiB are free",
+        requested.div_ceil(MIB)
+    );
+    match (requested <= cap, free >= MIN_MEMORY_BYTES) {
+        (true, true) => format!("{end}, or give {}.", at_most(free)),
+        (true, false) => format!("{end}."),
+        (false, true) => format!("Give {}.", at_most(free)),
+        (false, false) if cap >= MIN_MEMORY_BYTES => {
+            format!("End the running yards, and give {}.", at_most(cap))
+        }
+        (false, false) => format!(
+            "A yard needs at least {} MiB. Set a higher `memory` below `[shared]` in your rules.",
+            MIN_MEMORY_BYTES / MIB
+        ),
+    }
+}
+
+/// Admission counts what each yard is guaranteed, and not what it may use.
+fn capacity(taken: &Taken, requested: u64, l: &SharedLimits) -> SandyardResult<()> {
+    let (used, cap) = (taken.bytes, l.max_memory_bytes);
     if used.checked_add(requested).is_none_or(|sum| sum > cap) {
-        const MIB: u64 = 1024 * 1024;
-        return Err(Refusal::new(
-            RefusalKind::SharedLimitExceeded,
-            format!(
-                "All yards together may use {} MiB of memory. Running yards have {} MiB of it, and this yard needs {} MiB.",
-                cap / MIB,
-                used.div_ceil(MIB),
-                requested.div_ceil(MIB)
-            ),
-        )
-        .with_hint("End another yard, or give this one less memory, for example with --memory 1G."));
+        let mut message = format!(
+            "All yards together may use {} MiB of memory. Running yards have {} MiB of it \
+             guaranteed, and this yard needs {} MiB.",
+            cap / MIB,
+            used.div_ceil(MIB),
+            requested.div_ceil(MIB)
+        );
+        message += &taken.names();
+        if taken.older {
+            message += " A yard that an earlier version of Sandyard started counts with all the \
+                        memory that it may use, until it ends.";
+        }
+        let mut hint = room_hint(used, requested, cap);
+        hint += &without_option(cap.saturating_sub(used), requested, l);
+        return Err(Refusal::new(RefusalKind::SharedLimitExceeded, message).with_hint(hint));
     }
     Ok(())
 }
 
+/// The memory that a new program can get now, with the file cache that the kernel can take back.
+fn available() -> SandyardResult<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .map_err(io)?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.trim().strip_suffix(" kB"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(|v| v.checked_mul(1024))
+        .ok_or_else(|| failed("Cannot determine the available memory of this computer."))
+}
+
+/// Nobody can guarantee memory that programs outside the yards have.
+fn computer_has(
+    available: u64,
+    taken: &Taken,
+    requested: u64,
+    l: &SharedLimits,
+) -> SandyardResult<()> {
+    if available >= requested {
+        return Ok(());
+    }
+    let mut message = format!(
+        "This computer has only {} MiB of memory available, and this yard needs {} MiB.",
+        available / MIB,
+        requested.div_ceil(MIB)
+    );
+    let mut hint = "Close programs that use much memory".to_owned();
+    if taken.bytes > 0 {
+        message += &format!(
+            " Running yards have {} MiB guaranteed.",
+            taken.bytes.div_ceil(MIB)
+        );
+        hint += ", or end a running yard";
+    }
+    message += &taken.names();
+    hint += ".";
+    hint += &without_option(available, requested, l);
+    Err(Refusal::new(RefusalKind::SharedLimitExceeded, message).with_hint(hint))
+}
+
+/// For a yard that asks for its whole limit, when its part alone would fit into `room`.
+fn without_option(room: u64, requested: u64, l: &SharedLimits) -> String {
+    let part = l.part_of(requested);
+    if part < requested && part <= room {
+        format!(
+            " Without `--guarantee-memory` it needs only {} MiB.",
+            part.div_ceil(MIB)
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Nobody starts a service in the slice while this is held.
 pub(crate) fn hold_starts() -> SandyardResult<File> {
+    hold_starts_unless(|| Ok(()))
+}
+
+/// The same, but an error of `stop` ends the wait.
+fn hold_starts_unless(stop: impl Fn() -> SandyardResult<()>) -> SandyardResult<File> {
     // HOME, the workspace, and even the spelling of XDG_RUNTIME_DIR may
     // differ between launchers. Lock one stable inode for the user manager.
     let uid = fs::metadata("/proc/self").map_err(io)?.uid();
-    let lock = File::open(format!("/run/user/{uid}/systemd")).map_err(io)?;
-    wait_for_starts(&lock, WAIT, QUIET, || {
+    let lock = open_lock(Path::new(&format!("/run/user/{uid}/systemd")))?;
+    wait_for_starts(&lock, WAIT, QUIET, stop, || {
         // Nobody may hear it any more, and `eprintln!` would panic.
         let _ = writeln!(
             std::io::stderr(),
@@ -149,11 +331,23 @@ pub(crate) fn hold_starts() -> SandyardResult<File> {
     Ok(lock)
 }
 
+/// The folder is there while the systemd of the user runs.
+fn open_lock(folder: &Path) -> SandyardResult<File> {
+    File::open(folder).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => io(e).with_hint(
+            "The systemd of your user does not run. Log in directly as this user, for example at \
+             the desktop or with SSH, and not with `su` or `sudo`.",
+        ),
+        _ => io(e),
+    })
+}
+
 /// A start that is stopped with Ctrl+Z keeps its lock. The others must say so, and not wait too.
 fn wait_for_starts(
     lock: &File,
     limit: Duration,
     quiet: Duration,
+    stop: impl Fn() -> SandyardResult<()>,
     tell: impl FnOnce(),
 ) -> SandyardResult<()> {
     let begin = Instant::now();
@@ -163,6 +357,7 @@ fn wait_for_starts(
             Ok(()) => return Ok(()),
             Err(TryLockError::Error(e)) => return Err(io(e)),
             Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                stop()?;
                 if begin.elapsed() >= quiet
                     && let Some(tell) = tell.take()
                 {
@@ -186,8 +381,9 @@ fn wait_for_starts(
 }
 
 pub(crate) fn reserve_shared_slot(requested: u64, l: &SharedLimits) -> SandyardResult<Admission> {
-    let lock = hold_starts()?;
-    let (create, holder) = settle(SETTLE, || inspect(requested, l), Holder::new)?;
+    let lock = hold_starts_unless(asked_to_end)?;
+    let look = || asked_to_end().and_then(|()| inspect(requested, l));
+    let (create, holder) = settle(SETTLE, look, Holder::new)?;
     Ok(Admission {
         create,
         _holder: holder,
@@ -237,11 +433,32 @@ fn settle<H>(
     ))
 }
 
+/// What the yards in the slice are guaranteed.
+#[derive(Debug, Default, PartialEq)]
+struct Taken {
+    bytes: u64,
+    /// The names of the yards whose record can be read, in order.
+    yards: Vec<String>,
+    /// One of them has no guaranteed part, because an earlier version started it.
+    older: bool,
+    /// One of them has one, so its supervisor watches the memory of all.
+    watched: bool,
+}
+
+impl Taken {
+    fn names(&self) -> String {
+        match self.yards.as_slice() {
+            [] => String::new(),
+            yards => format!(" Running: {}.", yards.join(", ")),
+        }
+    }
+}
+
 /// The services in the slice, and the memory that its yards reserve. A probe is in the slice and
 /// reserves nothing. Otherwise a check could take the last place of a yard.
-fn occupied(services: &str) -> SandyardResult<(HashSet<&str>, u64)> {
+fn occupied(services: &str) -> SandyardResult<(HashSet<&str>, Taken)> {
     let mut names = HashSet::new();
-    let mut used = 0u64;
+    let mut taken = Taken::default();
     for record in services.trim().split("\n\n").filter(|s| !s.is_empty()) {
         if field(record, "Slice=")? != SLICE {
             continue;
@@ -256,40 +473,94 @@ fn occupied(services: &str) -> SandyardResult<(HashSet<&str>, u64)> {
         if name.starts_with(PROBE) {
             continue;
         }
-        let bytes = field(record, "MemoryMax=")?
+        let most = field(record, "MemoryMax=")?
             .parse::<u64>()
             .map_err(|_| failed("Missing yard memory limit."))?;
-        used = used
-            .checked_add(bytes)
+        // Whatever is no plain part of the limit counts as all of it: too much refuses a start, and
+        // too little would break what another yard was guaranteed.
+        let part = field(record, "MemoryLow=")?.parse::<u64>();
+        let part = part.ok().filter(|part| (1..=most).contains(part));
+        taken.older |= part.is_none();
+        taken.watched |= part.is_some();
+        taken.bytes = taken
+            .bytes
+            .checked_add(part.unwrap_or(most))
             .ok_or_else(|| failed("Invalid sum of yard limits."))?;
+        taken
+            .yards
+            .extend(crate::service::yard_of_unit(name).map(|yard| yard.to_string()));
     }
-    Ok((names, used))
+    taken.yards.sort();
+    Ok((names, taken))
 }
 
-/// Whether the slice must be created. `None` means: look again.
-fn inspect(requested: u64, l: &SharedLimits) -> SandyardResult<Option<bool>> {
-    let services = manager(
+/// The memory that the running yards have guaranteed, and what all together may have. It waits for the lock
+/// of all starts, so no start is half done, and it reserves nothing.
+pub(crate) fn in_use(rules: &Rules) -> SandyardResult<(u64, u64)> {
+    let limits = limits(rules)?;
+    let _lock = hold_starts_unless(asked_to_end)?;
+    let services = list_services()?;
+    let (_, taken) = occupied(&services)?;
+    Ok((taken.bytes, limits.max_memory_bytes))
+}
+
+/// The services in the slice that are yards, of every home of this user. It waits for the starts too.
+pub(crate) fn running() -> SandyardResult<Vec<String>> {
+    let _lock = hold_starts_unless(asked_to_end)?;
+    let services = list_services()?;
+    let (names, _) = occupied(&services)?;
+    let yards = names.into_iter().filter(|name| !name.starts_with(PROBE));
+    let mut yards: Vec<_> = yards.map(str::to_owned).collect();
+    yards.sort();
+    Ok(yards)
+}
+
+fn list_services() -> SandyardResult<String> {
+    manager(
         CTL,
         &[
             "show",
             "--all",
             "-p",
-            "Id,Slice,MemoryMax,ActiveState,Job",
+            "Id,Slice,MemoryMax,MemoryLow,ActiveState,Job",
             "sandyard-*.service",
         ],
-    )?;
-    let (names, used) = occupied(&services)?;
-    capacity(used, requested, l.max_memory_bytes)?;
+    )
+}
+
+fn own_limit_refused(file: &str) -> Refusal {
+    failed(format!(
+        "Your file {file} gives all yards together a processor limit. Before Linux 6.18, such a limit \
+         can hold up everything that writes to the disk for many seconds."
+    ))
+    .with_hint(
+        "Take CPUQuota out of this file, run `systemctl --user daemon-reload`, and start again.",
+    )
+}
+
+/// Whether the slice must be created. `None` means: look again.
+fn inspect(requested: u64, l: &SharedLimits) -> SandyardResult<Option<bool>> {
+    let services = list_services()?;
+    let (names, taken) = occupied(&services)?;
+    capacity(&taken, requested, l)?;
+    computer_has(available()?, &taken, requested, l)?;
+    crate::memory::prepare(taken.watched)?;
     let state = manager(
         CTL,
         &[
             "show",
             SLICE,
             "-p",
-            "ActiveState,Transient,FragmentPath,ControlGroup,DropInPaths,StopWhenUnneeded",
+            "ActiveState,Transient,FragmentPath,ControlGroup,DropInPaths,StopWhenUnneeded,InvocationID",
         ],
     )?;
     let transient = field(&state, "Transient=")? == "yes";
+    let drop_ins = field(&state, "DropInPaths=")?;
+    if l.cpu_quota_percent.is_none()
+        && let Some(file) = own_cpu_limit(drop_ins)
+    {
+        return Err(own_limit_refused(file));
+    }
     let active = field(&state, "ActiveState=")?;
     let group = field(&state, "ControlGroup=")?;
     if active == "active" {
@@ -316,18 +587,29 @@ fn inspect(requested: u64, l: &SharedLimits) -> SandyardResult<Option<bool>> {
         if transient {
             // An empty one can stay for up to ten seconds, because systemd removes it only so many
             // times in that time. With the right limits, a holder can go into it at once.
-            if let Err(e) = verify(&dir, l) {
+            // A slice created by an earlier version of Sandyard lacks `CPUWeight=20`, and can have a
+            // limit that this Linux should not have. Change the live transient slice, and read it back
+            // before joining.
+            let id = field(&state, "InvocationID=")?;
+            if let Err(e) = check_or_correct(&dir, l, || correct_slice(l, id)) {
+                // Between the first look and this one, the slice can have ended, and another one can
+                // have come. Then what was read says nothing about the next start.
                 if names.is_empty() || !dir.try_exists().map_err(io)? {
+                    return Ok(None);
+                }
+                let now = manager(CTL, &["show", SLICE, "-p", "InvocationID"])?;
+                if field(&now, "InvocationID=")? != id {
                     return Ok(None);
                 }
                 return Err(e.with_hint(OTHER_LIMITS));
             }
         } else {
-            // Older launches left an implicit slice. Only retire an empty,
-            // generated unit. Never stop a configured slice or a live yard.
+            // Older launches left an implicit slice, and a holder makes one when the slice ends just
+            // before it. Only retire an empty, generated unit. Never stop a configured slice or a
+            // live yard.
             if !names.is_empty()
                 || !field(&state, "FragmentPath=")?.is_empty()
-                || !field(&state, "DropInPaths=")?.is_empty()
+                || !(drop_ins.is_empty() || is_own_leftover(drop_ins, &leftover()))
                 || !fs::read_to_string(dir.join("cgroup.events"))
                     .map_err(io)?
                     .lines()
@@ -336,11 +618,15 @@ fn inspect(requested: u64, l: &SharedLimits) -> SandyardResult<Option<bool>> {
                 return Err(failed(
                     "Cannot replace a busy or configured sandyard.slice.",
                 )
-                .with_hint(
+                .with_hint(format!(
                     "Stop the running yards. If it then fails again, remove your own settings for \
-                     sandyard.slice from systemd.",
-                ));
+                     sandyard.slice from systemd{}{drop_ins}. Then run \
+                     `systemctl --user daemon-reload`.",
+                    if drop_ins.is_empty() { "" } else { ": " }
+                )));
             }
+            // A file that an earlier Sandyard left can stay. It refuses nothing, and with only this one
+            // step, a start that is killed here leaves nothing half done.
             manager(CTL, &["stop", SLICE])?;
         }
     } else if active != "inactive" || !names.is_empty() {
@@ -361,7 +647,7 @@ impl Admission {
                 [
                     "1",
                     SLICE,
-                    "4",
+                    "5",
                     "StopWhenUnneeded",
                     "b",
                     "true",
@@ -373,7 +659,10 @@ impl Admission {
                     "0",
                     "CPUQuotaPerSecUSec",
                     "t",
-                    &(u64::from(l.cpu_quota_percent) * 10000).to_string(),
+                    &quota_usec(l).to_string(),
+                    "CPUWeight",
+                    "t",
+                    &CPU_WEIGHT.to_string(),
                 ]
                 .map(String::from),
             );
@@ -383,7 +672,130 @@ impl Admission {
     }
 }
 
-pub(crate) fn verify(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
+/// `CPUQuotaPerSecUSec` of the slice. The largest number is how systemd writes "no limit".
+fn quota_usec(l: &SharedLimits) -> u64 {
+    l.cpu_quota_percent
+        .map_or(u64::MAX, |percent| u64::from(percent) * 10_000)
+}
+
+/// Changes what [`check_or_correct`] lets a start change while yards run. The limit is then the one
+/// that the slice has already, or none.
+fn correct_slice(l: &SharedLimits, id: &str) -> SandyardResult<()> {
+    let unit = unit_by_invocation(id)?;
+    let (quota, weight) = (quota_usec(l).to_string(), CPU_WEIGHT.to_string());
+    manager("/usr/bin/busctl", &correction(&unit, &quota, &weight))?;
+    Ok(())
+}
+
+/// The name on the bus for one life of a unit, from its start to its end. The usual call takes the name
+/// of the unit, and when the slice has just ended, it keeps the settings in a file for every later one.
+/// With this name, systemd refuses then and keeps nothing.
+fn unit_by_invocation(id: &str) -> SandyardResult<String> {
+    let whole = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some(first) = id.bytes().next().filter(|_| whole) else {
+        return Err(failed("Missing invocation of the shared slice."));
+    };
+    // The bus takes no digit at the beginning of a name.
+    let begin = match first {
+        b'0'..=b'9' => format!("_{first:02x}"),
+        _ => char::from(first).to_string(),
+    };
+    Ok(format!(
+        "/org/freedesktop/systemd1/unit/{begin}{}",
+        &id[1..]
+    ))
+}
+
+/// Where a Sandyard before this repair could leave its weight, until the last logout.
+fn leftover() -> String {
+    let user = crate::folders::euid();
+    format!("/run/user/{user}/systemd/user.control/{SLICE}.d/50-CPUWeight.conf")
+}
+
+/// Whether the only file for the slice is that one. It says what every slice of Sandyard gets anyway.
+/// systemd still names it when somebody has removed it, and then it says nothing at all.
+fn is_own_leftover(drop_ins: &str, place: &str) -> bool {
+    drop_ins == place
+        && match fs::read_to_string(place) {
+            Ok(text) => says_only_our_weight(&text),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+}
+
+fn says_only_our_weight(text: &str) -> bool {
+    let lines = text.lines().map(str::trim);
+    let said: Vec<_> = lines
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    said == ["[Slice]", &format!("CPUWeight={CPU_WEIGHT}")]
+}
+
+fn correction<'a>(unit: &'a str, quota: &'a str, weight: &'a str) -> [&'a str; 14] {
+    [
+        "call",
+        "org.freedesktop.systemd1",
+        unit,
+        "org.freedesktop.systemd1.Unit",
+        "SetProperties",
+        "ba(sv)",
+        "true",
+        "2",
+        "CPUQuotaPerSecUSec",
+        "t",
+        quota,
+        "CPUWeight",
+        "t",
+        weight,
+    ]
+}
+
+/// A processor limit of a group above the slice, such as one that an administrator has given to the
+/// whole user, as its name and its percent. It has the same danger, and Sandyard cannot take it off.
+fn limit_above(slice: &Path) -> Option<(String, u64)> {
+    slice.ancestors().skip(1).find_map(|group| {
+        let cpu = fs::read_to_string(group.join("cpu.max")).ok()?;
+        let (quota, period) = cpu.trim().split_once(' ')?;
+        let (quota, period) = (quota.parse::<u64>().ok()?, period.parse::<u64>().ok()?);
+        let name = group.file_name()?.to_string_lossy();
+        let percent = quota.saturating_mul(100).checked_div(period)?;
+        Some((
+            crate::escape::escape_untrusted(name.as_bytes(), 100),
+            percent,
+        ))
+    })
+}
+
+/// What `sandyard check` says when the slice is right.
+fn verified(has_cpu_limit: bool, above: Option<&(String, u64)>) -> String {
+    if has_cpu_limit {
+        return "Verified memory, swap and CPU limits in the parent of a live yard service.".into();
+    }
+    let mut text =
+        "Verified memory and swap limits and the CPU weight in the parent of a live yard \
+                    service. On Linux before 6.18 all yards together get no CPU limit."
+            .to_owned();
+    if let Some((name, percent)) = above {
+        text += &format!(
+            " But {name} above them has one of {percent}%, for example from an administrator. On this \
+             Linux, such a limit can hold up everything that writes to the disk for many seconds."
+        );
+    }
+    text
+}
+
+fn read_slice_file(dir: &Path, key: &str) -> SandyardResult<String> {
+    fs::read_to_string(dir.join(key)).map_err(|e| {
+        let missing = e.kind() == std::io::ErrorKind::NotFound;
+        let refusal = failed(format!("Cannot read {key} in the shared slice. {e}"));
+        if matches!(key, "cpu.max" | "cpu.weight") && missing {
+            refusal.with_hint(crate::service::controller_hint("cpu"))
+        } else {
+            refusal
+        }
+    })
+}
+
+fn verify_memory(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
     if !dir.ends_with(SLICE) {
         return Err(failed("Yard is outside sandyard.slice."));
     }
@@ -394,50 +806,93 @@ pub(crate) fn verify(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
     }
     let page = page as u64;
     let memory = l.max_memory_bytes / page * page;
-    let read = |key: &str| {
-        fs::read_to_string(dir.join(key)).map_err(|e| {
-            let missing = e.kind() == std::io::ErrorKind::NotFound;
-            let refusal = failed(format!("Cannot read {key} in the shared slice. {e}"));
-            if key == "cpu.max" && missing {
-                refusal.with_hint(crate::service::controller_hint("cpu"))
-            } else {
-                refusal
-            }
-        })
-    };
     if memory == 0
-        || read("memory.max")?.trim() != memory.to_string()
-        || read("memory.swap.max")?.trim() != "0"
+        || read_slice_file(dir, "memory.max")?.trim() != memory.to_string()
+        || read_slice_file(dir, "memory.swap.max")?.trim() != "0"
     {
         return Err(failed(format!(
             "Shared memory.max must be {memory} bytes with swap disabled."
-        )));
-    }
-    let cpu = read("cpu.max")?;
-    let mut fields = cpu.split_whitespace().map(str::parse::<u64>);
-    if !matches!((fields.next(),fields.next(),fields.next()),(Some(Ok(q)),Some(Ok(p)),None) if q>0 && p>0 && u128::from(q)*100==u128::from(p)*u128::from(l.cpu_quota_percent))
-    {
-        return Err(failed(format!(
-            "Shared cpu.max must be {}%.",
-            l.cpu_quota_percent
-        )));
+        ))
+        .with_hint(OTHER_LIMITS));
     }
     Ok(())
 }
 
+fn verify_cpu_limit(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
+    let cpu = read_slice_file(dir, "cpu.max")?;
+    let Some(percent) = l.cpu_quota_percent else {
+        // The second word is the period.
+        return match cpu.split_whitespace().next() {
+            Some("max") => Ok(()),
+            _ => {
+                Err(failed("Shared cpu.max must be max on Linux before 6.18.")
+                    .with_hint(OTHER_LIMITS))
+            }
+        };
+    };
+    let mut fields = cpu.split_whitespace().map(str::parse::<u64>);
+    if !matches!((fields.next(),fields.next(),fields.next()),(Some(Ok(q)),Some(Ok(p)),None) if q>0 && p>0 && u128::from(q)*100==u128::from(p)*u128::from(percent))
+    {
+        return Err(failed(format!("Shared cpu.max must be {percent}%.")).with_hint(OTHER_LIMITS));
+    }
+    Ok(())
+}
+
+fn verify_weight(dir: &Path) -> SandyardResult<()> {
+    if read_slice_file(dir, "cpu.weight")?.trim() != CPU_WEIGHT.to_string() {
+        return Err(
+            failed(format!("Shared cpu.weight must be {CPU_WEIGHT}.")).with_hint(OTHER_LIMITS)
+        );
+    }
+    Ok(())
+}
+
+/// Checks an existing transient slice. When its limits are the right ones, `correct` changes two things
+/// that an earlier version of Sandyard has left, and the kernel is asked again: another `cpu.weight`
+/// (such as the default 100), and a processor limit on a Linux that should have none.
+fn check_or_correct(
+    dir: &Path,
+    l: &SharedLimits,
+    correct: impl FnOnce() -> SandyardResult<()>,
+) -> SandyardResult<()> {
+    verify_memory(dir, l)?;
+    let cpu = verify_cpu_limit(dir, l);
+    if l.cpu_quota_percent.is_some() {
+        // Another number comes from other rules, and the running yards count on it.
+        cpu?;
+    } else if cpu.is_err() {
+        correct()?;
+        return verify(dir, l);
+    }
+    if verify_weight(dir).is_ok() {
+        return Ok(());
+    }
+    correct()?;
+    verify(dir, l)
+}
+
+pub(crate) fn verify(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
+    verify_memory(dir, l)?;
+    verify_cpu_limit(dir, l)?;
+    verify_weight(dir)
+}
+
 /// `rules` are those of the owner, because the slice of a running yard has their limits.
 pub fn probe(rules: &Rules) -> ProbeReport {
+    let said = std::cell::RefCell::new(String::new());
     let look = |group: &Path, _: &YardLimits| {
         let slice = group.parent().ok_or_else(|| failed("No parent slice."))?;
-        verify(slice, &limits(rules)?)
+        let limits = limits(rules)?;
+        verify(slice, &limits)?;
+        let has_cpu_limit = limits.cpu_quota_percent.is_some();
+        *said.borrow_mut() = verified(has_cpu_limit, limit_above(slice).as_ref());
+        Ok(())
     };
     ProbeReport {
         kind: ProbeKind::SharedLimit,
-        status: match crate::service::probe_service(rules, look) {
+        status: match crate::service::probe_service(ProbeKind::SharedLimit, rules, look) {
             Ok(()) => ProbeStatus::Pass {
-                detail:
-                    "Verified memory, swap and CPU limits in the parent of a live yard service."
-                        .into(),
+                detail: said.take(),
             },
             Err(e) => ProbeStatus::Fail {
                 reason: e.message,
@@ -461,6 +916,7 @@ mod tests {
             ("memory.max", "100663296", "max"),
             ("memory.swap.max", "0", "max"),
             ("cpu.max", "100000 100000", "max 100000"),
+            ("cpu.weight", "20", "100"),
         ];
         for (file, good, _) in values {
             fs::write(dir.join(file), good).unwrap();
@@ -471,13 +927,14 @@ mod tests {
             let e = verify(&dir, &limits).unwrap_err();
             assert_eq!(e.kind, RefusalKind::LimitsNotEnforced);
             assert!(
-                e.message.contains(if file == "cpu.max" {
-                    "cpu.max"
-                } else {
-                    "memory.max"
+                e.message.contains(match file {
+                    "cpu.max" => "cpu.max",
+                    "cpu.weight" => "cpu.weight",
+                    _ => "memory.max",
                 }),
                 "{e}"
             );
+            assert_eq!(e.hint.as_deref(), Some(OTHER_LIMITS), "{file}");
             fs::write(dir.join(file), good).unwrap();
         }
         // Another share of the processors, more or less, and none.
@@ -485,18 +942,33 @@ mod tests {
             fs::write(dir.join("cpu.max"), bad).unwrap();
             let e = verify(&dir, &limits).unwrap_err();
             assert_eq!(e.message, "Shared cpu.max must be 100%.", "{bad}");
+            assert_eq!(e.hint.as_deref(), Some(OTHER_LIMITS), "{bad}");
         }
-        fs::remove_file(dir.join("cpu.max")).unwrap();
-        let err = verify(&dir, &limits).unwrap_err();
-        assert!(err.message.contains("Cannot read cpu.max"), "{err}");
-        let hint = err.hint.as_deref().unwrap_or("");
-        assert!(
-            hint.contains("the cpu controller")
-                && hint.contains("DisableControllers,DelegateControllers")
-                && hint.contains("Save your work"),
-            "{hint}"
-        );
         fs::write(dir.join("cpu.max"), "100000 100000").unwrap();
+        for bad in ["100", "50", "1", "0", "max"] {
+            fs::write(dir.join("cpu.weight"), bad).unwrap();
+            let e = verify(&dir, &limits).unwrap_err();
+            assert_eq!(e.message, "Shared cpu.weight must be 20.", "{bad}");
+            assert_eq!(e.hint.as_deref(), Some(OTHER_LIMITS), "{bad}");
+        }
+        fs::write(dir.join("cpu.weight"), "20").unwrap();
+        for missing in ["cpu.max", "cpu.weight"] {
+            let good = fs::read_to_string(dir.join(missing)).unwrap();
+            fs::remove_file(dir.join(missing)).unwrap();
+            let err = verify(&dir, &limits).unwrap_err();
+            assert!(
+                err.message.contains(&format!("Cannot read {missing}")),
+                "{err}"
+            );
+            let hint = err.hint.as_deref().unwrap_or("");
+            assert!(
+                hint.contains("the cpu controller")
+                    && hint.contains("DisableControllers,DelegateControllers")
+                    && hint.contains("Save your work"),
+                "{missing}: {hint}"
+            );
+            fs::write(dir.join(missing), good).unwrap();
+        }
         assert_eq!(
             verify(root.path(), &limits).unwrap_err().message,
             "Yard is outside sandyard.slice."
@@ -505,9 +977,398 @@ mod tests {
     }
 
     #[test]
+    fn only_linux_from_6_18_on_gets_a_processor_limit_above_the_yards() {
+        for old in [
+            "6.8.0-163-generic",
+            "6.12.57+deb13-amd64",
+            "6.17.0-14-generic",
+            "6.17.13",
+            "6.6.166",
+            "5.18.0",
+            "4.19",
+            // Nobody knows what these are.
+            "",
+            "\n",
+            "6",
+            "6.",
+            "6.x",
+            "7",
+            "six.18",
+            "v6.18",
+            " 6.18",
+            "-6.18",
+            "+7.0",
+            "6.18x",
+            "6.18 0",
+            "99999999999.0",
+            "6.99999999999",
+        ] {
+            assert!(!slice_may_have_a_cpu_limit(old), "{old:?}");
+        }
+        for new in [
+            "6.18",
+            "6.18\n",
+            "6.18-rc3",
+            "6.18.0",
+            "6.18.4-arch1-1",
+            "6.19.2+deb14-amd64",
+            "6.100.1",
+            "7.0.0-48-generic\n",
+            "7.0.0",
+            "10.2",
+        ] {
+            assert!(slice_may_have_a_cpu_limit(new), "{new:?}");
+        }
+        let limit = |release, percent| {
+            let rules = Rules {
+                shared_cpu_quota_percent: percent,
+                ..Rules::default()
+            };
+            limits_on(release, &rules).unwrap().cpu_quota_percent
+        };
+        assert_eq!(limit("6.17.0", None), None);
+        assert_eq!(limit("6.17.0", Some(70)), None);
+        assert_eq!(limit("6.18.0", Some(70)), Some(70));
+        assert!(limit("6.18.0", None).unwrap() >= 50);
+    }
+
+    #[test]
+    fn the_harmless_cpus_of_a_yard_grow_with_the_processors() {
+        for (processors, percent) in [(1, 1), (2, 1), (8, 4), (16, 7), (64, 26), (374, 150)] {
+            assert_eq!(harmless_on("6.8.0-163-generic", processors), Some(percent));
+            assert_eq!(harmless_on("", processors), Some(percent));
+            assert_eq!(harmless_on("7.0.0-48-generic", processors), None);
+        }
+        let here = processors().unwrap();
+        // SAFETY: takes a plain number.
+        assert_eq!(i64::from(here), unsafe {
+            libc::sysconf(libc::_SC_NPROCESSORS_ONLN)
+        });
+        assert_eq!(harmless_yard_cpu().unwrap(), harmless_on(&release(), here));
+    }
+
+    #[test]
+    fn a_processor_limit_in_a_file_of_the_owner_is_found_and_named() {
+        let root =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = root.path().join(name);
+            fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let limit = file("10-own.conf", "[Slice]\nCPUQuota=200%\n");
+        let spaced = file("20-own.conf", "[Slice]\n CPUQuota = 50%\n");
+        let taken = file("50-CPUQuota.conf", "[Slice]\nCPUQuota=\n");
+        let other = file(
+            "60-other.conf",
+            "[Slice]\n#CPUQuota=1%\nCPUQuotaPeriodSec=10ms\nCPUWeight=20\n",
+        );
+        let missing = format!("{}/70-gone.conf", root.path().display());
+        for (files, found) in [
+            (vec![], None),
+            (vec![&other, &taken], None),
+            (vec![&limit], Some(&limit)),
+            (vec![&limit, &other], Some(&limit)),
+            (vec![&limit, &spaced], Some(&spaced)),
+            (vec![&limit, &taken, &other], None),
+            (vec![&taken, &spaced], Some(&spaced)),
+            (vec![&other, &missing], Some(&missing)),
+        ] {
+            let files: Vec<_> = files.into_iter().map(String::as_str).collect();
+            assert_eq!(own_cpu_limit(&files.join(" ")), found.map(String::as_str));
+        }
+        // Whether it is still there or not, this one never had a processor limit.
+        assert_eq!(own_cpu_limit(&leftover()), None);
+        let e = own_limit_refused(&limit);
+        assert_eq!(e.kind, RefusalKind::LimitsNotEnforced);
+        assert!(e.message.contains(&limit), "{e}");
+        assert!(
+            e.message.contains("everything that writes to the disk"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_running_slice_gets_the_right_limit_and_the_weight() {
+        let mut limits = SharedLimits::from_host_capacity(192 << 20, 2, None, None).unwrap();
+        for (percent, usec) in [(None, "18446744073709551615"), (Some(100), "1000000")] {
+            limits.cpu_quota_percent = percent;
+            let quota = quota_usec(&limits).to_string();
+            let args = correction("/unit", &quota, "20");
+            assert_eq!(args[2], "/unit");
+            // The number of the settings, and then all of them.
+            assert_eq!(args[6..8], ["true", "2"]);
+            assert_eq!(args[8..11], ["CPUQuotaPerSecUSec", "t", usec]);
+            assert_eq!(args[11..], ["CPUWeight", "t", "20"]);
+        }
+        // The two forms that systemd 255 and 259 have taken in a machine.
+        for (id, name) in [
+            (
+                "517d9a686a8b4064850c61aab7f2d935",
+                "_3517d9a686a8b4064850c61aab7f2d935",
+            ),
+            (
+                "aec81cbfffad4c2aabc73a795019eae8",
+                "aec81cbfffad4c2aabc73a795019eae8",
+            ),
+        ] {
+            let path = format!("/org/freedesktop/systemd1/unit/{name}");
+            assert_eq!(unit_by_invocation(id).unwrap(), path);
+        }
+        for bad in ["", "517d9a68", "sandyard_2eslice", &"5_".repeat(16)] {
+            assert!(unit_by_invocation(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_file_that_sandyard_itself_left_is_no_setting_of_the_user() {
+        let left = "# This is a drop-in unit file extension, created via \"systemctl set-property\"\n\
+                    # or an equivalent operation. Do not edit.\n[Slice]\nCPUWeight=20\n";
+        assert!(says_only_our_weight(left));
+        for others in [
+            "",
+            "[Slice]\n",
+            "[Slice]\nCPUWeight=50\n",
+            "[Slice]\nCPUWeight=20\nCPUQuota=50%\n",
+            "[Slice]\nMemoryMax=1G\nCPUWeight=20\n",
+        ] {
+            assert!(!says_only_our_weight(others), "{others}");
+        }
+        let root =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let file = root.path().join("50-CPUWeight.conf");
+        let place = file.to_str().unwrap();
+        // A start or the user has removed it, and systemd names it until it reads its files again.
+        assert!(is_own_leftover(place, place));
+        fs::write(&file, left).unwrap();
+        assert!(is_own_leftover(place, place));
+        // Another place or a second file is somebody else's, whatever they say.
+        assert!(!is_own_leftover(place, &leftover()));
+        assert!(!is_own_leftover(&format!("{place} {place}"), place));
+        assert!(!is_own_leftover("", place));
+        fs::write(&file, "[Slice]\nCPUWeight=50\n").unwrap();
+        assert!(!is_own_leftover(place, place));
+        // Nobody knows what it says.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(!is_own_leftover(place, place));
+    }
+
+    #[test]
+    fn a_processor_limit_above_the_slice_is_named_by_the_check_on_an_older_linux() {
+        let root =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let user = root.path().join("user-1000.slice");
+        let service = user.join("user@1000.service");
+        let slice = service.join(SLICE);
+        fs::create_dir_all(&slice).unwrap();
+        // The one of the slice itself is no matter here.
+        fs::write(slice.join("cpu.max"), "100000 100000").unwrap();
+        fs::write(service.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(limit_above(&slice), None);
+        fs::write(user.join("cpu.max"), "250000 100000\n").unwrap();
+        let above = limit_above(&slice);
+        assert_eq!(above, Some(("user-1000.slice".into(), 250)));
+
+        let quiet = verified(false, None);
+        assert!(
+            quiet.ends_with("all yards together get no CPU limit."),
+            "{quiet}"
+        );
+        let text = verified(false, above.as_ref());
+        assert!(text.starts_with(&quiet), "{text}");
+        assert!(
+            text.contains("But user-1000.slice above them has one of 250%"),
+            "{text}"
+        );
+        assert!(
+            text.contains("can hold up everything that writes"),
+            "{text}"
+        );
+        assert_eq!(verified(true, above.as_ref()), verified(true, None));
+    }
+
+    /// Limits as on a Linux before 6.18, and a folder like the group of the slice that fits them.
+    fn slice_without_a_cpu_limit() -> (tempfile::TempDir, std::path::PathBuf, SharedLimits) {
+        let root =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let dir = root.path().join(SLICE);
+        fs::create_dir(&dir).unwrap();
+        for (file, text) in [
+            ("memory.max", "100663296"),
+            ("memory.swap.max", "0"),
+            ("cpu.max", "max 100000"),
+            ("cpu.weight", "20"),
+        ] {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let mut limits = SharedLimits::from_host_capacity(192 << 20, 2, None, None).unwrap();
+        limits.cpu_quota_percent = None;
+        (root, dir, limits)
+    }
+
+    #[test]
+    fn a_slice_without_a_cpu_limit_must_have_none_in_the_kernel() {
+        let (_root, dir, limits) = slice_without_a_cpu_limit();
+        verify(&dir, &limits).unwrap();
+        for bad in ["100000 100000", "800000 100000", "0 100000", ""] {
+            fs::write(dir.join("cpu.max"), bad).unwrap();
+            let e = verify(&dir, &limits).unwrap_err();
+            assert_eq!(
+                e.message, "Shared cpu.max must be max on Linux before 6.18.",
+                "{bad}"
+            );
+        }
+        fs::remove_file(dir.join("cpu.max")).unwrap();
+        let e = verify(&dir, &limits).unwrap_err();
+        assert!(e.message.contains("Cannot read cpu.max"), "{e}");
+    }
+
+    #[test]
+    fn a_cpu_limit_of_an_earlier_version_is_taken_off_and_read_back() {
+        let (_root, dir, limits) = slice_without_a_cpu_limit();
+        let write = |file: &str, text: &str| fs::write(dir.join(file), text).unwrap();
+        check_or_correct(&dir, &limits, || panic!("nothing is wrong")).unwrap();
+
+        // With and without the weight of today.
+        for weight in ["20", "100"] {
+            write("cpu.max", "100000 100000");
+            write("cpu.weight", weight);
+            check_or_correct(&dir, &limits, || {
+                write("cpu.max", "max 100000");
+                write("cpu.weight", "20");
+                Ok(())
+            })
+            .unwrap();
+            verify(&dir, &limits).unwrap();
+        }
+
+        // systemd says yes, and the kernel still has it.
+        write("cpu.max", "100000 100000");
+        let e = check_or_correct(&dir, &limits, || Ok(())).unwrap_err();
+        assert!(e.message.contains("cpu.max must be max"), "{e}");
+        let e = check_or_correct(&dir, &limits, || Err(failed("cannot set"))).unwrap_err();
+        assert_eq!(e.message, "cannot set");
+
+        // Where a limit belongs, another one is the owner's, and nobody changes it.
+        let new = SharedLimits {
+            cpu_quota_percent: Some(100),
+            ..limits.clone()
+        };
+        check_or_correct(&dir, &new, || panic!("nothing is wrong")).unwrap();
+        for other in ["max 100000", "200000 100000"] {
+            write("cpu.max", other);
+            write("cpu.weight", "100");
+            let e = check_or_correct(&dir, &new, || panic!("{other}")).unwrap_err();
+            assert_eq!(e.message, "Shared cpu.max must be 100%.");
+        }
+        // Nor is anything changed when the memory has another limit.
+        write("memory.max", "max");
+        let e = check_or_correct(&dir, &limits, || panic!("memory")).unwrap_err();
+        assert!(e.message.contains("memory.max"), "{e}");
+    }
+
+    #[test]
+    fn slice_creation_sets_low_cpu_weight() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let lock = File::open(dir.path()).unwrap();
+        let limits = SharedLimits::from_host_capacity(192 << 20, 2, None, None).unwrap();
+        let admission = Admission {
+            create: true,
+            _holder: None,
+            _lock: lock,
+        };
+        // The largest number is "no limit" for systemd.
+        for (percent, usec) in [(Some(100), "1000000"), (None, "18446744073709551615")] {
+            let limits = SharedLimits {
+                cpu_quota_percent: percent,
+                ..limits.clone()
+            };
+            let mut args = Vec::new();
+            admission.append_slice(&mut args, &limits);
+            assert_eq!(&args[..3], ["1", SLICE, "5"]);
+            let has = |name: &str, value: &str| args.windows(3).any(|w| w == [name, "t", value]);
+            assert!(has("CPUWeight", &CPU_WEIGHT.to_string()), "{args:?}");
+            assert!(has("CPUQuotaPerSecUSec", usec), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn existing_slice_with_default_weight_is_lowered_and_read_back() {
+        use std::cell::Cell;
+        let root =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let dir = root.path().join(SLICE);
+        fs::create_dir(&dir).unwrap();
+        let limits = SharedLimits::from_host_capacity(192 << 20, 2, None, None).unwrap();
+        fs::write(dir.join("memory.max"), "100663296").unwrap();
+        fs::write(dir.join("memory.swap.max"), "0").unwrap();
+        fs::write(dir.join("cpu.max"), "100000 100000").unwrap();
+        fs::write(dir.join("cpu.weight"), "20").unwrap();
+
+        // Already 20: set_weight is not called.
+        let calls = Cell::new(0u32);
+        check_or_correct(&dir, &limits, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+
+        // Older slice with weight 100: lowered to 20 and read back.
+        fs::write(dir.join("cpu.weight"), "100").unwrap();
+        check_or_correct(&dir, &limits, || {
+            calls.set(calls.get() + 1);
+            fs::write(dir.join("cpu.weight"), "20").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+
+        // If setting succeeds but kernel still shows 100, readback refuses.
+        fs::write(dir.join("cpu.weight"), "100").unwrap();
+        let err = check_or_correct(&dir, &limits, || Ok(())).unwrap_err();
+        assert_eq!(err.message, "Shared cpu.weight must be 20.");
+
+        // If setting itself fails, the error is returned.
+        let err = check_or_correct(&dir, &limits, || Err(failed("cannot set"))).unwrap_err();
+        assert_eq!(err.message, "cannot set");
+
+        // If a hard limit is wrong, weight is not touched.
+        fs::write(dir.join("memory.max"), "max").unwrap();
+        let touched = Cell::new(false);
+        let err = check_or_correct(&dir, &limits, || {
+            touched.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!touched.get());
+        assert!(err.message.contains("memory.max"), "{err}");
+    }
+
+    #[test]
+    fn without_the_folder_of_systemd_the_advice_is_a_login() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        open_lock(dir.path()).unwrap();
+        let none = open_lock(&dir.path().join("systemd")).unwrap_err();
+        assert!(none.message.contains("os error 2"), "{none}");
+        assert_eq!(
+            none.hint.as_deref(),
+            Some(
+                "The systemd of your user does not run. Log in directly as this user, for example \
+                 at the desktop or with SSH, and not with `su` or `sudo`."
+            )
+        );
+    }
+
+    #[test]
     fn a_probe_is_in_the_slice_and_takes_no_place() {
         let record = |name: &str, slice: &str, state: &str| {
-            format!("Id={name}\nSlice={slice}\nMemoryMax=100\nActiveState={state}\nJob=\n")
+            format!(
+                "Id={name}\nSlice={slice}\nMemoryMax=100\nMemoryLow=0\nActiveState={state}\nJob=\n"
+            )
         };
         let probe = format!("{PROBE}1-2.service");
         let all = [
@@ -517,9 +1378,9 @@ mod tests {
             record("sandyard-other.service", "app.slice", "active"),
         ]
         .join("\n");
-        let (names, used) = occupied(&all).unwrap();
+        let (names, taken) = occupied(&all).unwrap();
         let live = [&probe, "sandyard-probe-1-2.service"];
-        assert_eq!((names, used), (live.into(), 100));
+        assert_eq!((names, taken.bytes), (live.into(), 100));
         // A yard without a limit stops every start.
         let open = record("sandyard-run.service", SLICE, "active").replace("100", "infinity");
         assert!(occupied(&open).is_err());
@@ -530,7 +1391,7 @@ mod tests {
     fn a_service_that_begins_or_ends_has_its_place() {
         let record = |state: &str, job: &str| {
             format!(
-                "Id=sandyard-run.service\nSlice={SLICE}\nMemoryMax=100\nActiveState={state}\n\
+                "Id=sandyard-run.service\nSlice={SLICE}\nMemoryMax=100\nMemoryLow=0\nActiveState={state}\n\
                  Job={job}\n"
             )
         };
@@ -543,7 +1404,7 @@ mod tests {
             ("inactive", "", 0),
             ("failed", "", 0),
         ] {
-            let used = occupied(&record(state, job)).unwrap().1;
+            let used = occupied(&record(state, job)).unwrap().1.bytes;
             assert_eq!(used, place, "{state} {job}");
         }
     }
@@ -551,6 +1412,12 @@ mod tests {
     /// The last yard can end at any moment, also between the look at its slice and the next start.
     #[test]
     fn a_slice_that_a_yard_joins_cannot_end_before() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            println!(
+                "SKIPPED budget::tests::a_slice_that_a_yard_joins_cannot_end_before: it starts a service"
+            );
+            return;
+        }
         let limits = limits(&Rules::default()).unwrap();
         let holders = || {
             let found = manager(CTL, &["list-units", "--plain", "--no-legend", HOLDERS]).unwrap();
@@ -567,7 +1434,7 @@ mod tests {
             assert_eq!(holders(), 0);
             Ok(())
         };
-        crate::service::probe_service(&Rules::default(), look).unwrap();
+        crate::service::probe_service(ProbeKind::SharedLimit, &Rules::default(), look).unwrap();
     }
 
     /// What a start does when the last yard ends between its steps. The test takes the place of
@@ -652,9 +1519,15 @@ mod tests {
         let told = std::cell::Cell::new(0);
         let wait = |ms| {
             let quiet = Duration::from_millis(300);
-            wait_for_starts(&lock, Duration::from_millis(ms), quiet, || {
-                told.set(told.get() + 1);
-            })
+            wait_for_starts(
+                &lock,
+                Duration::from_millis(ms),
+                quiet,
+                || Ok(()),
+                || {
+                    told.set(told.get() + 1);
+                },
+            )
         };
         // The control: nobody holds it.
         wait(0).unwrap();
@@ -705,20 +1578,277 @@ mod tests {
         wait(5_000).unwrap();
     }
 
+    fn shared(max_memory_bytes: u64) -> SharedLimits {
+        SharedLimits {
+            slice_name: SLICE.into(),
+            max_memory_bytes,
+            cpu_quota_percent: Some(100),
+        }
+    }
+
+    fn fits(used: u64, requested: u64, cap: u64) -> SandyardResult<()> {
+        let taken = Taken {
+            bytes: used,
+            ..Taken::default()
+        };
+        capacity(&taken, requested, &shared(cap))
+    }
+
+    /// Services as systemd shows them, each with its limit and its guaranteed part in MiB.
+    fn services(yards: &[(u64, &str)]) -> String {
+        let one = |(i, (most, low)): (usize, &(u64, &str))| {
+            let low = low
+                .parse::<u64>()
+                .map_or((*low).to_owned(), |low| (low * MIB).to_string());
+            let most = most * MIB;
+            format!(
+                "Id=sandyard-run-{i}.service\nSlice={SLICE}\nMemoryMax={most}\nMemoryLow={low}\n\
+                 ActiveState=active\nJob=\n"
+            )
+        };
+        let all: Vec<_> = yards.iter().enumerate().map(one).collect();
+        all.join("\n")
+    }
+
+    /// Linux sees 15 GiB. Only one yard could be guaranteed its whole usual limit.
+    #[test]
+    fn ten_guaranteed_parts_fit_and_an_eleventh_does_not() {
+        let l = SharedLimits::from_host_capacity(15 << 30, 8, None, None).unwrap();
+        let usual = crate::types::usual_memory_bytes(15 << 30, None);
+        let part = l.part_of(usual);
+        assert_eq!(usual, 6 << 30);
+        assert_eq!(l.part_of(3 << 30), part);
+        assert_eq!((l.max_memory_bytes / MIB, part / MIB), (7680, 768));
+        for running in 0..12 {
+            let all = services(&vec![(usual / MIB, "768"); running]);
+            let (_, taken) = occupied(&all).unwrap();
+            assert_eq!((taken.bytes, taken.older), (running as u64 * part, false));
+            assert_eq!(
+                capacity(&taken, part, &l).is_ok(),
+                running < 10,
+                "{running}"
+            );
+        }
+        let (_, taken) = occupied(&services(&[(usual / MIB, "768"); 10])).unwrap();
+        let refusal = capacity(&taken, part, &l).unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "All yards together may use 7680 MiB of memory. Running yards have 7680 MiB of it \
+             guaranteed, and this yard needs 768 MiB."
+        );
+        assert_eq!(
+            refusal.hint.unwrap(),
+            "End running yards until 768 MiB are free."
+        );
+    }
+
+    /// Never above the limit of the yard, never above 768 MiB, and all parts fit together.
+    #[test]
+    fn the_guaranteed_part_has_three_bounds() {
+        for (all, own, part) in [
+            (7680, 6144, 768),
+            (12288, 6144, 768),
+            (7680, 3072, 768),
+            (12288, 3072, 768),
+            (3968, 3072, 396),
+            (7680, 512, 512),
+            (1024, 3072, 102),
+        ] {
+            let l = shared(all * MIB);
+            assert_eq!(l.part_of(own * MIB) / MIB, part, "{all} {own}");
+            assert!(l.part_of(own * MIB) * 10 <= l.max_memory_bytes);
+        }
+    }
+
+    /// One yard with its whole limit takes the place of four, and the refusal says how to get in.
+    #[test]
+    fn a_whole_guarantee_takes_its_whole_limit() {
+        let l = shared(7680 * MIB);
+        let yards = |others: usize| {
+            let mut all = vec![(3072, "3072")];
+            all.resize(1 + others, (3072, "768"));
+            occupied(&services(&all)).unwrap().1
+        };
+        capacity(&yards(5), 768 * MIB, &l).unwrap();
+        assert!(capacity(&yards(6), 768 * MIB, &l).is_err());
+        assert!(!yards(6).older);
+        let refusal = capacity(&yards(5), 3072 * MIB, &l).unwrap_err();
+        let hint = refusal.hint.unwrap();
+        assert!(
+            hint.ends_with(" Without `--guarantee-memory` it needs only 768 MiB."),
+            "{hint}"
+        );
+        // It would not fit without the option either, so nobody hears of it.
+        let refusal = capacity(&yards(6), 3072 * MIB, &l).unwrap_err();
+        assert!(!refusal.hint.unwrap().contains("--guarantee-memory"));
+    }
+
+    /// 0.4 wrote no guaranteed part. Nobody may take memory that such a yard was promised.
+    #[test]
+    fn a_yard_of_an_earlier_version_counts_with_all_its_memory() {
+        let l = shared(7680 * MIB);
+        for low in ["0", "infinity", "[not set]", "", "4096"] {
+            let all = services(&[(3072, low), (3072, "768")]);
+            let (_, taken) = occupied(&all).unwrap();
+            assert_eq!((taken.bytes / MIB, taken.older), (3840, true), "{low}");
+        }
+        let (_, taken) = occupied(&services(&[(3072, "0"); 2])).unwrap();
+        capacity(&taken, 768 * MIB, &l).unwrap();
+        let (_, taken) = occupied(&services(&[(3584, "0"); 2])).unwrap();
+        let refusal = capacity(&taken, 768 * MIB, &l).unwrap_err();
+        assert!(
+            refusal.message.ends_with(
+                " A yard that an earlier version of Sandyard started counts with all the memory \
+                 that it may use, until it ends."
+            ),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_refusal_names_the_running_yards() {
+        let taken = Taken {
+            bytes: 7680 * MIB,
+            yards: vec!["yard-1".into(), "yard-2".into()],
+            ..Taken::default()
+        };
+        let refusal = capacity(&taken, 768 * MIB, &shared(7680 * MIB)).unwrap_err();
+        assert!(
+            refusal.message.ends_with("Running: yard-1, yard-2."),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_yard_needs_its_part_on_the_computer_too() {
+        let (none, l) = (Taken::default(), shared(7680 * MIB));
+        computer_has(768 * MIB, &none, 768 * MIB, &l).unwrap();
+        let refusal = computer_has(768 * MIB - 1, &none, 768 * MIB, &l).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::SharedLimitExceeded);
+        assert_eq!(
+            refusal.message,
+            "This computer has only 767 MiB of memory available, and this yard needs 768 MiB."
+        );
+        assert_eq!(
+            refusal.hint.unwrap(),
+            "Close programs that use much memory."
+        );
+        // Yards run, and this one asks for its whole limit.
+        let two = Taken {
+            bytes: 1536 * MIB,
+            yards: vec!["yard-1".into(), "yard-2".into()],
+            ..Taken::default()
+        };
+        let refusal = computer_has(800 * MIB, &two, 3072 * MIB, &l).unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "This computer has only 800 MiB of memory available, and this yard needs 3072 MiB. \
+             Running yards have 1536 MiB guaranteed. Running: yard-1, yard-2."
+        );
+        assert_eq!(
+            refusal.hint.unwrap(),
+            "Close programs that use much memory, or end a running yard. \
+             Without `--guarantee-memory` it needs only 768 MiB."
+        );
+        // It would not fit without the option either.
+        let refusal = computer_has(700 * MIB, &two, 3072 * MIB, &l).unwrap_err();
+        assert!(!refusal.hint.unwrap().contains("--guarantee-memory"));
+        // A probe asks for no place, so a full computer is no missing protection.
+        computer_has(0, &none, 0, &l).unwrap();
+        assert!(available().unwrap() > 0);
+    }
+
     #[test]
     fn exact_fit_and_overflow() {
-        capacity(4, 6, 10).unwrap();
+        fits(4, 6, 10).unwrap();
         for (used, want, cap) in [(4, 7, 10), (u64::MAX, 1, u64::MAX)] {
             assert_eq!(
-                capacity(used, want, cap).unwrap_err().kind,
+                fits(used, want, cap).unwrap_err().kind,
                 RefusalKind::SharedLimitExceeded
             );
         }
         let mib = 1024 * 1024;
-        let refusal = capacity(4096 * mib, 3072 * mib, 6144 * mib).unwrap_err();
+        let refusal = fits(4096 * mib, 3072 * mib, 6144 * mib).unwrap_err();
         assert!(refusal.message.contains("may use 6144 MiB"), "{refusal}");
         assert!(refusal.message.contains("have 4096 MiB"), "{refusal}");
         assert!(refusal.message.contains("needs 3072 MiB"), "{refusal}");
-        assert!(refusal.hint.unwrap().contains("--memory 1G"));
+    }
+
+    /// Whoever follows the hint must get a yard.
+    #[test]
+    fn the_hint_is_true_for_the_numbers_at_hand() {
+        let hint = |used: u64, want: u64, cap: u64| {
+            let refusal = fits(used * MIB, want * MIB, cap * MIB).unwrap_err();
+            let hint = refusal.hint.unwrap();
+            // What follows is for a yard that asks for its whole limit, see the test above.
+            let hint = hint.split(" Without").next().unwrap().to_owned();
+            if let Some((_, rest)) = hint.split_once("--memory ") {
+                let size = crate::cli::parse_byte_size(rest.split('`').next().unwrap()).unwrap();
+                assert!((MIN_MEMORY_BYTES..want * MIB).contains(&size), "{hint}");
+                let used = if hint.starts_with("End the") { 0 } else { used };
+                fits(used * MIB, size, cap * MIB).unwrap();
+            }
+            hint
+        };
+        // A computer with 8 GB, a yard with the default, and one more with `--memory 1G`.
+        assert_eq!(
+            hint(3072, 1024, 3968),
+            "End running yards until 1024 MiB are free, or give this one at most 896 MiB, with \
+             `--memory 896M`."
+        );
+        // No size that a yard may have fits beside the others.
+        for used in [3713, 3968, 5000] {
+            assert_eq!(
+                hint(used, 1024, 3968),
+                "End running yards until 1024 MiB are free."
+            );
+        }
+        // It would not fit alone either, so the end of the others is not enough.
+        for used in [0, 1024] {
+            let free = 3968 - used;
+            assert_eq!(
+                hint(used, 4096, 3968),
+                format!("Give this one at most {free} MiB, with `--memory {free}M`.")
+            );
+        }
+        assert_eq!(
+            hint(3900, 4096, 3968),
+            "End the running yards, and give this one at most 3968 MiB, with `--memory 3968M`."
+        );
+        let tiny = hint(0, 256, 200);
+        assert!(tiny.contains("at least 256 MiB") && tiny.contains("[shared]"));
+    }
+
+    /// The first and third rows of the table in `docs/settings.md`: 24 GiB admit 16 yards and
+    /// refuse the 17th; 7.75 GiB admit 10 and refuse the 11th.
+    #[test]
+    fn sixteen_parts_fit_with_24_gib_and_a_seventeenth_does_not() {
+        let l = SharedLimits::from_host_capacity(24 << 30, 8, None, None).unwrap();
+        let usual = crate::types::usual_memory_bytes(24 << 30, None);
+        let part = l.part_of(usual);
+        assert_eq!(l.part_of(3 << 30), part);
+        assert_eq!((l.max_memory_bytes / MIB, part / MIB), (12288, 768));
+        for running in 0..19 {
+            let all = services(&vec![(usual / MIB, "768"); running]);
+            let (_, taken) = occupied(&all).unwrap();
+            assert_eq!(
+                capacity(&taken, part, &l).is_ok(),
+                running < 16,
+                "{running}"
+            );
+        }
+        // The first row: Linux sees 7.75 GiB.
+        let l = SharedLimits::from_host_capacity(7936 << 20, 8, None, None).unwrap();
+        let part = l.part_of(3 << 30);
+        assert_eq!((l.max_memory_bytes / MIB, part / MIB), (3968, 396));
+        for running in 0..12 {
+            let all = services(&vec![(3072, "396"); running]);
+            let (_, taken) = occupied(&all).unwrap();
+            assert_eq!(
+                capacity(&taken, part, &l).is_ok(),
+                running < 10,
+                "{running}"
+            );
+        }
     }
 }

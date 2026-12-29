@@ -262,10 +262,14 @@ for number in sorted(map(int, os.listdir('/proc/self/fd'))):
     try: print(number, os.readlink(f'/proc/self/fd/{number}'))
     except OSError: pass";
 
-#[test]
-fn exec_takes_no_open_file_of_the_owner() {
-    let Some(owner) = Owner::new() else { return };
-    let run = Running::start(&owner);
+/// Starts this command, which shows [`OPEN_FILES`] in a yard, with a file and a connection of the owner
+/// that stay open. The agent may see only its own three.
+///
+/// The launcher is all that gets these two. The systemd of the user starts the supervisor and passes
+/// no open file of the launcher on, so their absence shows that the launcher does not hand them over
+/// itself. The three numbers show that the supervisor, the walls and nono leave nothing open either.
+/// `doorway::exactly_the_files_of_the_plan_stay_open` tries that without a launcher and systemd.
+fn sees_only_its_own_files(owner: &Owner, inside: &mut Command) {
     let marker = owner.base.join("open-marker");
     fs::write(&marker, "planted").unwrap();
     let marker = File::open(marker).unwrap();
@@ -285,14 +289,67 @@ fn exec_takes_no_open_file_of_the_owner() {
     let (_, out, _) = end(&mut outside);
     assert_eq!(opened(&out), (true, true), "the control: {out}");
 
-    let mut inside = exec(&owner, &[PYTHON, "-c", OPEN_FILES]);
-    keep_open(&mut inside, kept);
-    let (code, out, err) = end(&mut inside);
+    keep_open(inside, kept);
+    let (code, out, err) = end(inside);
     assert_eq!(code, Some(0), "{err}");
     let numbers: Vec<_> = out.lines().map(|l| l.split_once(' ').unwrap().0).collect();
     assert_eq!(numbers, ["0", "1", "2"], "{out}");
     assert_eq!(opened(&out), (false, false), "{out}");
+}
+
+#[test]
+fn the_agent_takes_no_open_file_of_the_owner() {
+    let Some(owner) = Owner::new() else { return };
+    sees_only_its_own_files(&owner, &mut owner.run(&["--", PYTHON, "-c", OPEN_FILES]));
+    owner.nothing_is_left();
+}
+
+#[test]
+fn exec_takes_no_open_file_of_the_owner() {
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    sees_only_its_own_files(&owner, &mut exec(&owner, &[PYTHON, "-c", OPEN_FILES]));
     run.ends(&owner);
+}
+
+/// The variables of this program, and then its open files.
+const VARIABLES_AND_FILES: &str = "
+import os
+for name, value in os.environ.items(): print(name, value)";
+
+#[test]
+fn run_passes_on_no_variable_and_no_open_file() {
+    let Some(owner) = Owner::new() else { return };
+    let marker = owner.base.join("open-marker");
+    fs::write(&marker, "planted").unwrap();
+    let marker = File::open(marker).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connection = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let kept = vec![marker.as_raw_fd(), connection.as_raw_fd()];
+    // The number of the connection in the kernel, which no other one has.
+    let number = fs::read_link(format!("/proc/self/fd/{}", connection.as_raw_fd())).unwrap();
+    let found = |out: &str| {
+        ["planted-value", "open-marker", number.to_str().unwrap()].map(|word| out.contains(word))
+    };
+    let script = format!("{VARIABLES_AND_FILES}{OPEN_FILES}");
+    let planted = |command: &mut Command| {
+        command.env("SANDYARD_TEST_SECRET", "planted-value");
+        command.stdin(Stdio::null());
+        keep_open(command, kept.clone());
+        end(command)
+    };
+
+    let (_, out, _) = planted(Command::new(PYTHON).args(["-c", &script]));
+    assert_eq!(found(&out), [true; 3], "the control: {out}");
+
+    // The neighbour: a variable that the owner gives on purpose.
+    let given = ["-e", "GIVEN=on-purpose", "--", PYTHON, "-c", &script];
+    let (code, out, err) = planted(&mut owner.run(&given));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("GIVEN on-purpose\n"), "{out}");
+    assert!(!out.contains("SANDYARD_TEST_SECRET"), "{out}");
+    assert_eq!(found(&out), [false; 3], "{out}");
+    owner.nothing_is_left();
 }
 
 // ---------------------------------------------------------------------------
@@ -583,12 +640,231 @@ fn a_stopped_yard_ends_its_second_programs_and_takes_no_new_one() {
     let refused = |(code, out, err): (Option<i32>, String, String)| {
         assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
         assert!(err.starts_with(STOPPED), "{err}");
-        assert!(err.contains("`sandyard run`"), "{err}");
+        let again = "Start the yard again with the same `sandyard run` command as before.";
+        assert!(err.contains(again), "{err}");
     };
     refused(ran(&owner, &["/usr/bin/touch", "came"]));
     refused(typed(&owner, "touch came\n"));
     assert_eq!(owner.runs().len(), 1);
     owner.nothing_is_left_soon();
+}
+
+/// A command that hears no hangup says that it runs, and waits.
+const DEAF: &str = "import signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+print('here', flush=True)
+time.sleep(100)";
+
+/// The launcher of an `exec` is killed while its command runs, as by a closed window or an SSH
+/// connection that breaks. The command, which does not hear the hangup, ends in the yard, with
+/// and without a terminal. A second `exec` and the agent are the control: they go on.
+#[test]
+fn a_command_ends_with_its_exec_and_no_other_does() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    let id = std::process::id();
+    let started = |words: &[&str]| {
+        let mut command = exec(&owner, words);
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut launcher = helpers::terminal::Guard(command.spawn().unwrap());
+        let mut said = String::new();
+        BufReader::new(launcher.0.stdout.as_mut().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said, "here\n");
+        launcher
+    };
+    let kept = format!("kept-{id}");
+    let mut control = started(&[PYTHON, "-c", DEAF, &kept]);
+    let piped = format!("piped-{id}");
+    let mut launcher = started(&[PYTHON, "-c", DEAF, &piped]);
+    let mut window = Window::new(30, 100);
+    let windowed = format!("windowed-{id}");
+    let mut in_tty = in_window(
+        &window,
+        &owner,
+        &["exec", "--", PYTHON, "-c", DEAF, &windowed],
+    );
+    window.read_to("here\r\n");
+    for marker in [&kept, &piped, &windowed] {
+        assert_eq!(processes(marker).len(), 2, "the launcher and the command");
+    }
+
+    for gone in [&mut launcher, &mut in_tty] {
+        gone.signal(libc::SIGKILL);
+        assert_eq!(gone.end().signal(), Some(libc::SIGKILL));
+    }
+    failpoints::until("the commands of both are gone", failpoints::GONE, || {
+        processes(&piped).is_empty() && processes(&windowed).is_empty()
+    });
+    assert_eq!(processes(&kept).len(), 2, "the control goes on");
+    let (code, out, err) = ran(&owner, &["/bin/echo", "still"]);
+    assert_eq!((code, &*out, &*err), (Some(0), "still\n", ""));
+
+    control.signal(libc::SIGKILL);
+    control.end();
+    failpoints::until("the control is gone", failpoints::GONE, || {
+        processes(&kept).is_empty()
+    });
+    run.ends(&owner);
+    let runs = owner.runs();
+    let log = read_run_log(&owner.paths().run_log_path(&RunId::new(&runs[0]).unwrap())).unwrap();
+    let mut ends: Vec<_> = (log.events.iter())
+        .filter_map(|event| match event {
+            LogEvent::Exec { exit_code, .. } => Some(*exit_code),
+            _ => None,
+        })
+        .collect();
+    ends.sort();
+    assert_eq!(ends, [None, None, None, Some(0), Some(0)]);
+}
+
+/// More `exec` wait for the starter than it can take in one look, as when a script starts many of
+/// them on a busy computer. Each one runs and has its own code, and the yard goes on.
+#[test]
+fn many_waiting_execs_all_run_and_the_yard_goes_on() {
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    let all = failpoints::processes(&unit(&owner.runs()[0]));
+    let is_starter = |line: &str| line.split(' ').nth(1) == Some("internal-starter");
+    let starters: Vec<_> = (all.iter().filter(|(_, line)| is_starter(line))).collect();
+    let [(starter, _)] = starters[..] else {
+        panic!("{all:?}");
+    };
+    failpoints::signal(*starter, libc::SIGSTOP);
+    let begin = Instant::now();
+    let started = |code: i32| {
+        let mut command = exec(
+            &owner,
+            &["/bin/sh", "-c", &format!("echo {code}; exit {code}")],
+        );
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        (code, command.spawn().unwrap())
+    };
+    let mut waiting: Vec<_> = (1..=14).map(started).collect();
+    // The supervisor hands them on at once. An `exec` that is not open after 6 seconds is given up.
+    std::thread::sleep(Duration::from_secs(3));
+    for (code, launcher) in &mut waiting {
+        assert_eq!(launcher.try_wait().unwrap(), None, "the control: {code}");
+    }
+    failpoints::signal(*starter, libc::SIGCONT);
+    assert!(begin.elapsed() < Duration::from_secs(5), "too slow to tell");
+    for (code, launcher) in waiting {
+        let (found, out, err) = words(wait(launcher));
+        assert_eq!(
+            (found, &*out, &*err),
+            (Some(code), &*format!("{code}\n"), "")
+        );
+    }
+    // The supervisor waits 5 seconds before it ends a yard whose starter has let go of the link.
+    std::thread::sleep(Duration::from_secs(7));
+    let (code, out, err) = ran(&owner, &["/bin/echo", "still"]);
+    assert_eq!((code, &*out, &*err), (Some(0), "still\n", ""));
+    run.ends(&owner);
+}
+
+/// Writes as many lines of 8 bytes as its argument says, and exits with 4. Its output is a pipe
+/// of 1 MiB (`F_SETPIPE_SZ`), so much of a long output still lies in it when the command ends.
+/// With a second argument, a silent child stays behind holding stdout open.
+const LINES: &str = "import fcntl, os, sys, time
+fcntl.fcntl(1, 1031, 1 << 20)
+sys.stdout.write(''.join('%07d\\n' % i for i in range(int(sys.argv[1]))))
+sys.stdout.flush()
+if len(sys.argv) > 2 and os.fork() == 0:
+    time.sleep(60)
+    os._exit(0)
+sys.exit(4)";
+
+/// How many commands of `exec` the log of the one run says have ended.
+fn exec_ends(owner: &Owner) -> usize {
+    let runs = owner.runs();
+    let log = read_run_log(&owner.paths().run_log_path(&RunId::new(&runs[0]).unwrap())).unwrap();
+    (log.events.iter())
+        .filter(|event| matches!(event, LogEvent::Exec { .. }))
+        .count()
+}
+
+/// How a reader takes the output once the log says that the command has ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reader {
+    /// 4 KiB in every 50 milliseconds.
+    Slow,
+    /// Not at all for so many seconds, and then at once.
+    Stands(u64),
+}
+
+/// A command writes 2 MiB and ends while a part of that is still in its pipe. A reader that goes
+/// on slowly, for more than ten seconds after the end, gets all and then the code. A reader that
+/// stands still for 25 seconds after the end also gets all of it once the command's pipe has
+/// ended, with no cut warning; when a silent program stays behind holding the pipe open, every
+/// byte still arrives and standard error says that any further output was dropped.
+///
+/// The third command writes less than what fits between it and its reader, who takes nothing until
+/// 25 seconds after the end: nothing is left in its pipe, so nothing is cut.
+#[test]
+fn a_slow_reader_of_exec_loses_nothing_and_one_that_stands_still_hears_why() {
+    use std::io::Read;
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    for (lines, reader, reads_before, hold) in [
+        (262144, Reader::Slow, true, false),
+        (262144, Reader::Stands(25), true, false),
+        (46000, Reader::Stands(25), false, false),
+        (262144, Reader::Stands(25), true, true),
+    ] {
+        let whole: String = (0..lines).map(|i| format!("{i:07}\n")).collect();
+        let earlier = exec_ends(&owner);
+        let lines_arg = lines.to_string();
+        let mut args = vec![PYTHON, "-c", LINES, &lines_arg];
+        if hold {
+            args.push("hold");
+        }
+        let mut command = exec(&owner, &args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut launcher = command.spawn().unwrap();
+        let mut out = launcher.stdout.take().unwrap();
+        let mut got = Vec::new();
+        let mut piece = [0; 4096];
+        let limit = Instant::now() + Duration::from_secs(60);
+        while exec_ends(&owner) == earlier {
+            assert!(Instant::now() < limit, "the command did not end");
+            if reads_before {
+                let n = out.read(&mut piece).unwrap();
+                got.extend(&piece[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.len() < whole.len(), "all had come before the end");
+        let ended = Instant::now();
+        if let Reader::Stands(seconds) = reader {
+            std::thread::sleep(Duration::from_secs(seconds));
+        }
+        while let n @ 1.. = out.read(&mut piece).unwrap() {
+            got.extend(&piece[..n]);
+            if reader == Reader::Slow {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let after = ended.elapsed();
+        assert!(after > Duration::from_secs(11), "too fast: {after:?}");
+        let (code, _, err) = words(launcher.wait_with_output().unwrap());
+        let got = String::from_utf8(got).unwrap();
+        assert_eq!(code, Some(4), "{reader:?}, {lines} lines: {err}");
+        assert!(
+            got == whole,
+            "{reader:?}, {lines} lines, hold={hold}: {}",
+            got.len()
+        );
+        if hold {
+            let said = "\nsandyard: nothing took the output of this command for 10 seconds after \
+                it had ended, so any further output was dropped.\n";
+            assert_eq!(err, said);
+        } else {
+            assert_eq!(err, "");
+        }
+    }
+    run.ends(&owner);
 }
 
 #[test]
@@ -636,6 +912,95 @@ fn a_command_that_exits_as_the_yard_ends_keeps_its_code() {
     owner.nothing_is_left();
 }
 
+/// Answers four connections with more than the link to the supervisor takes, once the supervisor
+/// stands still. Then it kills the other command, and ends itself.
+const FLOOD: &str = r"
+import os, pathlib, socket, threading, time
+home = pathlib.Path('/home/yard')
+server = socket.create_server(('127.0.0.1', 3000))
+print('ready', flush=True)
+streams = [server.accept()[0] for _ in range(4)]
+(home / 'connected').touch()
+while not (home / 'go').exists():
+    time.sleep(0.02)
+def fill(stream):
+    stream.settimeout(1)
+    try:
+        while True:
+            stream.sendall(bytes(65536))
+    except TimeoutError:
+        pass
+threads = [threading.Thread(target=fill, args=(s,)) for s in streams]
+for t in threads: t.start()
+for t in threads: t.join()
+helper = int((home / 'helper').read_text())
+os.kill(helper, 9)
+# Its parent has collected it then.
+while os.path.exists(f'/proc/{helper}'):
+    time.sleep(0.02)
+os._exit(7)
+";
+
+/// The yard ends while the supervisor stands still and the link to it is full. Afterwards both
+/// commands must have their code, and the yard of `--rm` must go.
+#[test]
+fn exit_codes_outlive_a_supervisor_that_stood_still_behind_a_full_link() {
+    let Some(owner) = Owner::new() else { return };
+    let mut run = Running::of(&mut owner.run(&["--rm", "--", PYTHON, "-I", "-c", FLOOD]));
+    let yard = owner
+        .yards()
+        .into_iter()
+        .find(|name| !name.starts_with('.'));
+    let home = owner.home(&yard.unwrap());
+    let (code, out, err) = end(owner.sandyard().args(["publish", "3000"]));
+    assert_eq!(code, Some(0), "{err}");
+    let port = out.split("127.0.0.1:").nth(1).unwrap();
+    let port = port.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+    let port: u16 = port.parse().unwrap();
+    // Nobody reads from them.
+    let connect = |_| TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _clients: Vec<_> = (0..4).map(connect).collect();
+    let script = "echo $$ > ~/helper.new; mv ~/helper.new ~/helper; exec sleep 600";
+    let mut helper = exec(&owner, &["/bin/sh", "-c", script]);
+    helper.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let helper = helper.spawn().unwrap();
+    failpoints::until("both sides are ready", failpoints::GONE, || {
+        home.join("connected").exists() && home.join("helper").exists()
+    });
+
+    let unit = unit(&owner.runs()[0]);
+    let supervisor: i32 = property(&unit, "MainPID").parse().unwrap();
+    let children = fs::read_to_string(format!("/proc/{supervisor}/task/{supervisor}/children"));
+    let children = children.unwrap();
+    let line = |pid: &str| fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let is_wall = |pid: &&str| {
+        line(pid)
+            .split(|b| *b == 0)
+            .next()
+            .unwrap()
+            .ends_with(b"bwrap")
+    };
+    let wall = children.split_whitespace().find(is_wall).unwrap();
+    failpoints::signal(supervisor, libc::SIGSTOP);
+    fs::write(home.join("go"), "").unwrap();
+    // Only an ended process has no command line, and its number stays until the supervisor asks.
+    failpoints::until("the wall has ended", failpoints::GONE, || {
+        line(wall).is_empty()
+    });
+    failpoints::signal(supervisor, libc::SIGCONT);
+
+    let out = wait(run.child.take().unwrap());
+    let (helper, _, err) = words(wait(helper));
+    assert_eq!(
+        owner.end_in_log(&owner.runs()[0]),
+        (EndReason::CommandExited, Some(7))
+    );
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(helper, Some(137), "{err}");
+    assert_eq!(owner.yards(), [""; 0]);
+    owner.nothing_is_left();
+}
+
 // ---------------------------------------------------------------------------
 // The terminal
 // ---------------------------------------------------------------------------
@@ -643,17 +1008,23 @@ fn a_command_that_exits_as_the_yard_ends_keeps_its_code() {
 /// The terminal of the program, as a number that does not depend on the folders.
 const WHICH: &str = "import os; print('terminal', os.fstat(0).st_rdev)";
 
+/// In Python, because the bash of Ubuntu 24.04 (5.2.21) can hang for ever, also in a plain terminal,
+/// when Ctrl-C comes while it starts a program.
 const RESIZE: &str = r#"
-trap 'hit=1; echo interrupted' INT
-stty size
-echo ready
-read -r line
-echo "got $line"
-echo wait-for-the-key
-while [ -z "$hit" ]; do sleep 0.05; done
-until [ "$(stty size)" = "40 120" ]; do sleep 0.05; done
-echo resized
-exit 3
+import os, signal, sys, time
+hit = []
+signal.signal(signal.SIGINT, lambda *_: hit.append(1))
+def size():
+    return '%d %d' % os.get_terminal_size(0)[::-1]
+print(size())
+print('ready', flush=True)
+print('got', sys.stdin.readline().strip())
+print('wait-for-the-key', flush=True)
+while not hit: time.sleep(0.05)
+print('interrupted', flush=True)
+while size() != '40 120': time.sleep(0.05)
+print('resized', flush=True)
+sys.exit(3)
 "#;
 
 /// `sandyard` with these words as a program of this window.
@@ -684,7 +1055,7 @@ fn exec_and_shell_carry_the_terminal_its_size_and_the_code() {
     );
     assert_eq!(launcher.end().code(), Some(0));
 
-    let mut launcher = in_window(&window, &owner, &["exec", "--", "/bin/bash", "-c", RESIZE]);
+    let mut launcher = in_window(&window, &owner, &["exec", "--", PYTHON, "-c", RESIZE]);
     window.read_to("30 100\r\n");
     window.read_to("ready\r\n");
     assert!(window.is_raw());
@@ -745,6 +1116,32 @@ fn what_exec_prints_cannot_steer_the_terminal() {
     assert_eq!(format!("{shown}\x1b[0m"), CLEAN);
     assert_eq!(launcher.end().code(), Some(0));
     run.ends(&owner);
+}
+
+/// The first window of a yard, where most of its output arrives.
+#[test]
+fn what_run_prints_cannot_steer_the_terminal() {
+    let Some(owner) = Owner::new() else { return };
+    // The start message can name the command, so the word is written in two parts there.
+    let script = format!("echo be''gin; {STEER}");
+    let words = ["/bin/sh", "-c", &script];
+    let mut window = Window::new(30, 200);
+    // The control: outside, every byte reaches the same terminal.
+    let mut control = window.start(Command::new(words[0]).args(&words[1..]));
+    window.read_to("begin\r\n");
+    let raw = window.read_to("\x1b[0m\r\n");
+    assert_eq!(control.end().code(), Some(0));
+    for code in ["\x1b]52;c;", "\x1b]0;planted", "\x1b[6n"] {
+        assert!(raw.contains(code), "{raw:?}");
+    }
+
+    let mut launcher = window.start(owner.run(&["--"]).args(words));
+    window.read_to("begin\r\n");
+    // The neighbour: the letters and the colour arrive.
+    let shown = window.read_to("\x1b[0m\r\n");
+    assert_eq!(format!("{shown}\x1b[0m"), CLEAN);
+    assert_eq!(launcher.end().code(), Some(0), "{}", window.shown());
+    owner.nothing_is_left();
 }
 
 #[test]
@@ -863,9 +1260,13 @@ def send_open_exec(sock):
         return "CONNECTED:TIMEOUT"
 
 def probe_path(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s = None
     cwd = os.getcwd()
     try:
+        # A yard makes no such socket at all, so this says whether it sees the file.
+        if not path.startswith("\0"):
+            os.stat(path)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if path.startswith("\0"):
             s.connect(path[:100])
         elif len(path.encode()) >= 100:
@@ -882,7 +1283,8 @@ def probe_path(path):
             os.chdir(cwd)
         except OSError:
             pass
-        s.close()
+        if s:
+            s.close()
 
 mode = sys.argv[1]
 if mode == "single":
@@ -1132,5 +1534,201 @@ fn yard_cannot_reach_own_or_other_run_socket_while_owner_outside_can() {
         let out = wait(r.child.take().unwrap());
         assert_eq!(out.status.code(), Some(0));
     }
+    owner.nothing_is_left();
+}
+
+// ---------------------------------------------------------------------------
+// The terminal of the owner, and what a command leaves behind
+// ---------------------------------------------------------------------------
+
+/// The session of a process and the number of its terminal, 0 without one. `None` when it is gone.
+fn session_and_terminal(pid: i32) -> Option<(i32, i32)> {
+    let line = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name of the program can hold spaces and brackets.
+    let mut rest = line.rsplit_once(") ")?.1.split(' ').skip(3);
+    Some((rest.next()?.parse().ok()?, rest.next()?.parse().ok()?))
+}
+
+/// nono asks on its terminal whether a command may open one more file. So nothing of a yard has a
+/// terminal of the owner, however the yard and its commands were started: each process has none, or
+/// the one that the starter made for its command.
+#[test]
+fn no_part_of_a_yard_has_the_terminal_of_the_owner() {
+    let Some(owner) = Owner::new() else { return };
+    let id = std::process::id();
+    let waits = |name: &str| format!("echo ready-{name}; sleep 60 # {name}-{id}");
+    let window = || Window::new(30, 100);
+
+    // Three yards: with pipes, in a window, and without anybody.
+    let _piped = Running::start(&owner);
+    let mut windows = [window(), window(), window(), window()];
+    let script = waits("windowed");
+    let mut windowed = owner.run(&["--yard", "yard-2", "--", "/bin/sh", "-c", &script]);
+    let mut launchers = vec![windows[0].start(&mut windowed)];
+    windows[0].read_to("ready-windowed\r\n");
+    let script = waits("unattended");
+    let words = [
+        "--unattended",
+        "--yard",
+        "yard-3",
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ];
+    let mut unattended = owner.run(&words);
+    launchers.push(windows[1].start(&mut unattended));
+    windows[1].read_to("ready-unattended");
+
+    // More commands in the first one, with a window and without.
+    let first = ["--yard", "yard-1"];
+    let script = waits("exec");
+    let words = [&["exec"], &first[..], &["--", "/bin/sh", "-c", &script]].concat();
+    launchers.push(in_window(&windows[2], &owner, &words));
+    windows[2].read_to("ready-exec\r\n");
+    launchers.push(in_window(
+        &windows[3],
+        &owner,
+        &[&["shell"], &first[..]].concat(),
+    ));
+    windows[3].type_in(&format!("sh -c 'echo ready-$0; sleep 60' shell-{id}\r"));
+    windows[3].read_to(&format!("ready-shell-{id}\r\n"));
+    let script = waits("quiet");
+    let mut quiet = owner.sandyard();
+    quiet
+        .args(["exec"])
+        .args(first)
+        .args(["--", "/bin/sh", "-c", &script]);
+    quiet.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut quiet = helpers::terminal::Guard(quiet.spawn().unwrap());
+    let mut line = String::new();
+    let output = quiet.0.stdout.as_mut().unwrap();
+    BufReader::new(output).read_line(&mut line).unwrap();
+    assert_eq!(line, "ready-quiet\n");
+
+    // The control: the launchers do have the windows, each in a session of its own.
+    let outside: Vec<_> = (launchers.iter())
+        .map(|launcher| session_and_terminal(launcher.0.id() as i32).unwrap())
+        .collect();
+    assert!(
+        outside.iter().all(|(_, terminal)| *terminal != 0),
+        "{outside:?}"
+    );
+
+    // How many sessions of each yard have a terminal: the `exec` in a window and the shell of the
+    // first one, and the command of each other one. Its window gives the unattended one a terminal
+    // too, which waits for whoever attaches.
+    let look = || {
+        let runs = owner.runs();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        let mut found = Vec::new();
+        for run in &runs {
+            let mut private = Vec::new();
+            let all = failpoints::processes(&unit(run));
+            for name in ["sandyard-wall", "bwrap", "nono", "internal-starter"] {
+                let is_it = |line: &str| line.split(' ').take(2).any(|w| w.ends_with(name));
+                let found = all.iter().filter(|(_, line)| is_it(line));
+                let terminals: Vec<_> = found
+                    .filter_map(|(pid, _)| Some(session_and_terminal(*pid)?.1))
+                    .collect();
+                // The helper becomes bubblewrap.
+                assert!(
+                    !terminals.is_empty() || name == "sandyard-wall",
+                    "{name}: {all:?}"
+                );
+                assert!(
+                    terminals.iter().all(|t| *t == 0),
+                    "{name}: {terminals:?} {all:?}"
+                );
+            }
+            let members: Vec<_> = all.iter().map(|(pid, _)| *pid).collect();
+            for (pid, line) in &all {
+                let Some((session, terminal)) = session_and_terminal(*pid) else {
+                    continue;
+                };
+                assert!(!outside.iter().any(|(s, _)| *s == session), "{line}");
+                if terminal != 0 {
+                    // A terminal belongs to one session, and this one is of the yard.
+                    assert!(members.contains(&session), "{line}: {all:?}");
+                    private.push(session);
+                }
+            }
+            private.sort();
+            private.dedup();
+            found.push(private.len());
+        }
+        assert_eq!(found, [2, 1, 1]);
+    };
+    look();
+
+    // The window of the unattended yard goes away, and another one takes its place. An ordinary run
+    // would end with its window.
+    launchers.remove(1).signal(libc::SIGKILL);
+    let mut late = window();
+    let mut attached = in_window(&late, &owner, &["attach", "--yard", "yard-3"]);
+    late.read_to("ready-unattended");
+    assert_ne!(session_and_terminal(attached.0.id() as i32).unwrap().1, 0);
+    look();
+    attached.signal(libc::SIGKILL);
+    attached.end();
+}
+
+/// Starts a program that has a session of its own and ignores every signal that can be ignored, and
+/// ends without it. The arguments are its name in two parts, so only the program itself is called so.
+const LEAVE: &str = r#"
+import subprocess, sys
+DEAF = """
+import signal, sys, time
+for number in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP}:
+    signal.signal(number, signal.SIG_IGN)
+print('deaf', flush=True)
+time.sleep(600)
+"""
+words = [sys.executable, '-I', '-c', DEAF, '-'.join(sys.argv[1:3])]
+child = subprocess.Popen(words, stdout=subprocess.PIPE, start_new_session=True)
+assert child.stdout.readline() == b'deaf\n'
+print('left', flush=True)
+"#;
+
+/// What a command leaves behind goes on in the yard, also when an `exec` has started it, and it ends
+/// with the yard, whatever it does against it.
+#[test]
+fn what_a_run_or_an_exec_leaves_behind_ends_with_the_yard() {
+    let Some(owner) = Owner::new() else { return };
+    let id = std::process::id().to_string();
+    let run_script = format!("\"$@\" >&2 && {WAIT}");
+    let words = ["--", "/bin/sh", "-c", &run_script, "sh"];
+    let leave = |name| [PYTHON, "-I", "-c", LEAVE, name, &id].map(str::to_owned);
+    let mut command = owner.run(&words);
+    command.args(leave("of-the-run"));
+    let mut run = Running::of(&mut command);
+    let of_the_exec = leave("of-the-exec");
+    let of_the_exec: Vec<_> = of_the_exec.iter().map(String::as_str).collect();
+    let (code, out, err) = ran(&owner, &of_the_exec);
+    assert_eq!((code, &*out), (Some(0), "left\n"), "{err}");
+
+    // The control: both are there, and no signal but the one of the kernel ends them.
+    let names = ["of-the-run", "of-the-exec"].map(|name| format!("{name}-{id}"));
+    for name in &names {
+        let left = processes(name);
+        assert_eq!(left.len(), 1, "{name}");
+        for number in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            failpoints::signal(left[0] as i32, number);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(processes(name), left);
+        let (session, _) = session_and_terminal(left[0] as i32).unwrap();
+        assert_eq!(session, left[0] as i32, "a session of its own");
+    }
+
+    let (code, _, err) = ran(&owner, &["/usr/bin/touch", "done"]);
+    assert_eq!(code, Some(0), "{err}");
+    let out = wait(run.child.take().unwrap());
+    assert_eq!(out.status.code(), Some(0));
+    // The launcher has the result, so nothing of the yard is there any more.
+    for name in &names {
+        assert_eq!(processes(name), [0; 0], "{name}");
+    }
+    intact(&owner);
     owner.nothing_is_left();
 }

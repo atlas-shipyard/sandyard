@@ -38,6 +38,8 @@ SERVERS = ["pypi.org", "files.pythonhosted.org"]
 # Those of an ordinary yard. Only the time is longer, because a night with a pause needs more than 12 hours.
 LIMITS = {"memory": "3G", "cpus": 1.5, "time_limit": "36h"}
 GB = 1 << 30
+# Those of src/types.rs: what all yards together may use at most, and which part of it each one is guaranteed.
+SHARED, PARTS, LARGEST_PART = 12 * GB, 10, 768 << 20
 # Sandyard stops each yard when less than 5 GB of the disk are free, and the test itself needs some too.
 RESERVE, NEEDED = 5 * GB, 3 * GB
 RUNS = "a yard of this home is still running. End it with: run.py clean"
@@ -141,27 +143,42 @@ def check_start(home, long):
         stop(f"only {free / GB:.1f} GB of the disk are free, and the test needs {(RESERVE + NEEDED) // GB} GB: "
              f"{RESERVE // GB} GB that Sandyard never uses, and {NEEDED // GB} GB for itself.")
     with open("/proc/meminfo", encoding="ascii") as file:
-        total = int(file.readline().split()[1]) << 10
-    shown = subprocess.run(["/usr/bin/systemctl", "--user", "show", "--all", "--property=Id,Slice,MemoryMax,ActiveState",
-                            "sandyard-*.service"], capture_output=True, text=True, check=False).stdout
-    missing = no_room(total, shown, long)
+        memory = {line.split(":")[0]: int(line.split()[1]) << 10 for line in file if line.startswith("Mem")}
+    shown = subprocess.run(["/usr/bin/systemctl", "--user", "show", "--all",
+                            "--property=Id,Slice,MemoryMax,MemoryLow,ActiveState,Job", "sandyard-*.service"],
+                           capture_output=True, text=True, check=False).stdout
+    missing = no_room(memory["MemTotal"], memory["MemAvailable"], shown, long)
     if missing:
         stop(missing)
 
 
-def no_room(total, shown, long):
-    """Why the yards of the test do not fit beside the other ones, or None. Sandyard would refuse the last of them."""
-    limit, others = min(total // 2, 12 * GB), 0  # What Sandyard gives to all yards together.
+def no_room(total, available, shown, long):
+    """Why the yards of the test do not fit beside the other ones, or None. Sandyard counts what each yard is
+    guaranteed, and not what it may use: `part_of` in src/types.rs, `occupied` and `computer_has` in src/budget.rs."""
+    limit, others = min(total // 2, SHARED), 0  # What Sandyard gives to all yards together.
     for service in shown.split("\n\n"):
         of = dict(line.split("=", 1) for line in service.splitlines() if "=" in line)
-        if of.get("Slice") == "sandyard.slice" and of["ActiveState"] not in ("failed", "inactive") \
-                and not of["Id"].startswith("sandyard-probe:"):
-            others += int(of["MemoryMax"])
-    need = size(LIMITS["memory"]) * len(AGENTS) + (size(third.MEMORY) if long else 0)
-    if others + need <= limit:
-        return None
-    return (f"the yards of the test need {need / GB:.2f} GB of memory, but all yards of this computer together may use "
-            f"{limit / GB:.2f} GB, and other yards that are running now have {others / GB:.2f} GB of it.")
+        # A yard that is just starting or ending has a job, and holds its place already or still.
+        if of.get("Slice") != "sandyard.slice" or of["Id"].startswith("sandyard-probe:") \
+                or of["ActiveState"] in ("failed", "inactive") and not of["Job"]:
+            continue
+        if not of["MemoryMax"].isdigit():
+            return f"{of['Id']} runs without a limit of memory, and Sandyard starts no yard beside it."
+        most, low = int(of["MemoryMax"]), of["MemoryLow"]
+        # A yard of 0.4 has no guaranteed part and counts with all that it may use.
+        others += int(low) if low.isdigit() and 1 <= int(low) <= most else most
+    # The third yard runs twice, but never two at once.
+    yards = [LIMITS["memory"]] * len(AGENTS) + ([third.MEMORY] if long else [])
+    need = sum(min(limit // PARTS, LARGEST_PART, size(memory)) for memory in yards)
+    if others + need > limit:
+        return (f"the yards of the test are guaranteed {need / GB:.2f} GB of memory, but all yards of this computer "
+                f"together may use {limit / GB:.2f} GB, and other yards that are running now are guaranteed "
+                f"{others / GB:.2f} GB of it.")
+    # Sandyard looks at this again at each start, when the yards before it have used some already.
+    if available < need:
+        return (f"the yards of the test are guaranteed {need / GB:.2f} GB of memory, but only {available / GB:.2f} GB "
+                f"of this computer are available. Close programs that use much memory.")
+    return None
 
 
 def size(text):

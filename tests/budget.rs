@@ -1,11 +1,16 @@
 //! The manager and kernel, observed from outside the yards.
 mod helpers;
-use helpers::failpoints::*;
+use helpers::{
+    failpoints::*,
+    owner::{Owner, end, shared_cpu_max, unit},
+    terminal::Guard,
+};
 use sandyard::types::*;
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -47,14 +52,17 @@ fn gone() {
 
 /// All yards of this user share one slice and one lock, so these tests run one after the other,
 /// and not beside the work of the owner.
-fn alone() -> Option<(MutexGuard<'static, ()>, Lab)> {
+fn turn() -> Option<MutexGuard<'static, ()>> {
     static ONE: Mutex<()> = Mutex::new(());
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         skipped("it changes what all yards of this user share, and runs on GitHub");
         return None;
     }
-    let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    Some((guard, Lab::new()?))
+    Some(ONE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn alone() -> Option<(MutexGuard<'static, ()>, Lab)> {
+    Some((turn()?, Lab::new()?))
 }
 
 fn reason(report: ProbeReport) -> String {
@@ -217,6 +225,501 @@ fn a_slice_of_somebody_else_is_never_stopped() {
     gone();
 }
 
+/// Where systemd keeps the settings that a program has made for the slice until the last logout.
+fn kept_settings() -> PathBuf {
+    // SAFETY: takes nothing and cannot fail.
+    let user = unsafe { libc::getuid() };
+    PathBuf::from(format!(
+        "/run/user/{user}/systemd/user.control/sandyard.slice.d"
+    ))
+}
+
+/// An earlier version could set the weight of a slice that had just ended. systemd then keeps a file
+/// for every later slice, and together with a slice without limits it refused each start until the last
+/// logout. Such a computer gets out of it by itself.
+#[test]
+fn a_file_that_an_earlier_version_left_does_not_stop_the_starts() {
+    let Some((_alone, _lab)) = alone() else {
+        return;
+    };
+    let file = kept_settings().join("50-CPUWeight.conf");
+    // systemd still names a file that was removed, by the hand of the user or by a start that was
+    // killed before it could stop the slice.
+    for is_removed in [true, false] {
+        gone();
+        let set = Command::new("/usr/bin/busctl")
+            .args(["--user", "call", "org.freedesktop.systemd1"])
+            .args([
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+            ])
+            .args(["SetUnitProperties", "sba(sv)", "sandyard.slice", "true"])
+            .args(["1", "CPUWeight", "t", "20"])
+            .status();
+        assert!(set.unwrap().success());
+        assert!(file.exists());
+        ctl(&["start", "sandyard.slice"]);
+        if is_removed {
+            fs::remove_file(&file).unwrap();
+        }
+        let named = ctl(&["show", "sandyard.slice", "-p", "DropInPaths", "--value"]);
+        let report = sandyard::budget::probe(&Rules::default());
+        let is_there = file.exists();
+        if !report.is_passed() {
+            ctl(&["stop", "sandyard.slice"]);
+        }
+        ctl(&["revert", "sandyard.slice"]);
+        ctl(&["daemon-reload"]);
+        assert_eq!(named, file.to_str().unwrap());
+        assert!(report.is_passed(), "removed: {is_removed}: {report:?}");
+        // It may as well be the user's own.
+        assert_eq!(is_there, !is_removed);
+        gone();
+    }
+}
+
+/// The slice ends after a start has read that its limits are right, and before it reads the weight.
+/// Then the start looks again, and systemd keeps no settings for the slices that come later.
+#[test]
+fn a_slice_that_ends_while_a_start_looks_at_it_leaves_no_settings() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    gone();
+    let script = "echo > ~/started; while [ ! -e ~/done ]; do sleep 0.05; done";
+    let mut yard = owner.run(&["--yard", "ends", "--", "/bin/sh", "-c", script]);
+    yard.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut yard = Guard(yard.spawn().unwrap());
+    until("the yard runs", Duration::from_secs(60), || {
+        owner.home("ends").join("started").exists()
+    });
+    let group = ctl(&["show", "sandyard.slice", "-p", "ControlGroup", "--value"]);
+    let file = |name: &str| format!("/sys/fs/cgroup{group}/{name}");
+    let trace = owner.base.join("trace");
+    let check = owner.sandyard();
+    let mut slow = Command::new("/usr/bin/strace");
+    slow.args(["-f", "-qq", "-o"]).arg(&trace);
+    slow.args(["-P", &file("cpu.max"), "-P", &file("cpu.weight")]);
+    // The first one is `cpu.max`, and the second one waits.
+    slow.args([
+        "-e",
+        "trace=openat",
+        "-e",
+        "inject=openat:delay_enter=3s:when=2",
+    ]);
+    slow.arg(check.get_program()).arg("check");
+    slow.env_clear();
+    slow.envs(
+        check
+            .get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    slow.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let slow = slow.spawn().unwrap();
+    until("the limit is read", Duration::from_secs(60), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("/cpu.max\""))
+    });
+    fs::write(owner.home("ends").join("done"), "").unwrap();
+    assert_eq!(yard.end().code(), Some(0));
+    let out = slow.wait_with_output().unwrap();
+    let trace = fs::read_to_string(&trace).unwrap();
+    // The empty folder of an earlier test says nothing.
+    let left = fs::read_dir(kept_settings()).is_ok_and(|mut files| files.next().is_some());
+    if left {
+        ctl(&["revert", "sandyard.slice"]);
+    }
+    assert!(trace.contains("ENOENT"), "the slice was not gone: {trace}");
+    assert!(!left, "{trace}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    owner.nothing_is_left();
+    gone();
+}
+
+/// Two yards of the installed program are in one group of the kernel, which has the limit of the
+/// owner. Each is guaranteed all of its own limit, and a third one finds no room in it.
+#[test]
+fn two_yards_share_one_limit_and_a_third_one_does_not_start() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[shared]\nmemory = \"1GiB\"\n");
+    let yard = |name: &str, script: &str| {
+        let words = [
+            "--guarantee-memory",
+            "--yard",
+            name,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ];
+        let mut run = owner.run(&words);
+        run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        run
+    };
+    let waits = "echo > ~/started; while [ ! -e ~/done ]; do sleep 0.05; done";
+    let [first, second] = ["yard-1", "yard-2"].map(|name| {
+        let launcher = Guard(yard(name, waits).spawn().unwrap());
+        until("the yard runs", Duration::from_secs(60), || {
+            owner.home(name).join("started").exists()
+        });
+        (name, launcher)
+    });
+    assert_eq!(owner.runs().len(), 2);
+    let parent = ctl(&["show", "sandyard.slice", "-p", "ControlGroup", "--value"]);
+    assert!(parent.ends_with("/sandyard.slice"), "{parent}");
+    let dir = PathBuf::from(format!("/sys/fs/cgroup{parent}"));
+    let value = |name: &str| {
+        fs::read_to_string(dir.join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(value("memory.max"), (1u64 << 30).to_string());
+    assert_eq!(value("memory.swap.max"), "0");
+    assert_eq!(value("cpu.weight"), "20");
+    assert_eq!(value("cpu.max"), shared_cpu_max());
+    for run in owner.runs() {
+        // Each has its own limit, and no groups inside it that share the processors.
+        assert_eq!(value(&format!("{}/cpu.max", unit(&run))), "150000 100000");
+        let inside = value(&format!("{}/cgroup.subtree_control", unit(&run)));
+        assert_eq!(inside, "memory", "{run}");
+    }
+
+    // Each has 512 MiB, so the limit is full.
+    let third = || end(&mut yard("yard-3", "echo third"));
+    let (code, out, err) = third();
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    let refused = "sandyard: refused: shared-limit-exceeded\n";
+    assert!(err.contains(refused), "{err}");
+    assert!(err.contains("Running yards have 1024 MiB"), "{err}");
+
+    let ends = |(name, mut launcher): (&str, Guard)| {
+        fs::write(owner.home(name).join("done"), "").unwrap();
+        assert_eq!(launcher.end().code(), Some(0), "{name}");
+    };
+    ends(first);
+    // The control: with the room of the first one, the same yard starts.
+    let (code, out, err) = third();
+    assert_eq!((code, &*out), (Some(0), "third\n"), "{err}");
+    ends(second);
+    owner.nothing_is_left();
+    gone();
+}
+
+const WAITS: &str = "echo > ~/started; while [ ! -e ~/done ]; do echo >> ~/marks; sleep 0.05; done";
+
+/// A yard with 512 MiB as its limit. `more` stands before its name.
+fn yard(owner: &Owner, name: &str, more: &[&str], script: &str) -> Command {
+    let words = [more, &["--yard", name, "--", "/bin/sh", "-c", script]].concat();
+    let mut run = owner.run(&words);
+    run.stdout(Stdio::piped()).stderr(Stdio::piped());
+    run
+}
+
+fn running(owner: &Owner, name: &str, more: &[&str]) -> (String, Guard) {
+    let launcher = Guard(yard(owner, name, more, WAITS).spawn().unwrap());
+    until("the yard runs", Duration::from_secs(60), || {
+        owner.home(name).join("started").exists()
+    });
+    (name.to_owned(), launcher)
+}
+
+fn ends(owner: &Owner, (name, mut launcher): (String, Guard)) {
+    fs::write(owner.home(&name).join("done"), "").unwrap();
+    assert_eq!(launcher.end().code(), Some(0), "{name}");
+    // systemd can need a moment more, and until then the yard has its place.
+    let is_its = |run: &String| {
+        let path = owner.paths().logs_dir.join(format!("{run}.jsonl"));
+        let log = sandyard::log::read_run_log(&path).unwrap();
+        matches!(log.events.first(), Some(LogEvent::Start { yard, .. }) if yard.as_str() == name)
+    };
+    for run in owner.runs().iter().filter(|run| is_its(run)) {
+        until("systemd has let go of the yard", GONE, || {
+            ctl(&["show", &unit(run), "-p", "LoadState", "--value"]) == "not-found"
+        });
+    }
+}
+
+/// Stopped at the end, also of a test that fails.
+struct Service(String);
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        // It may have ended before.
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &self.0])
+            .status();
+    }
+}
+
+/// Deleted at the end, also of a test that fails.
+struct Filled(PathBuf);
+
+impl Filled {
+    fn new(path: PathBuf, mib: usize) -> Self {
+        let mut file = fs::File::create(&path).unwrap();
+        let filled = Self(path);
+        for _ in 0..mib {
+            file.write_all(&[1; 1 << 20]).unwrap();
+        }
+        file.sync_all().unwrap();
+        filled
+    }
+}
+
+impl Drop for Filled {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The numbers of `file` of every running yard, as the kernel has them.
+fn groups(owner: &Owner, file: &str) -> Vec<u64> {
+    let runs = owner.runs();
+    let read = |run: &String| {
+        let group = ctl(&["show", &unit(run), "-p", "ControlGroup", "--value"]);
+        let text = fs::read_to_string(format!("/sys/fs/cgroup{group}/{file}")).unwrap();
+        text.trim().parse().unwrap()
+    };
+    runs.iter().map(read).collect()
+}
+
+/// The limits of ten yards are more than twice what all yards may use. Each is guaranteed a tenth,
+/// so ten start. The eleventh does not, before anything of it runs, and the ten go on.
+#[test]
+fn ten_yards_have_a_guaranteed_part_and_an_eleventh_does_not_start() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[shared]\nmemory = \"2GiB\"\n");
+    let part = (2u64 << 30) / 10;
+    let mut ten: Vec<_> = (1..=10)
+        .map(|n| running(&owner, &format!("yard-{n}"), &[]))
+        .collect();
+    assert_eq!(groups(&owner, "memory.low"), [part / 4096 * 4096; 10]);
+    assert_eq!(groups(&owner, "memory.max"), [512 << 20; 10]);
+    assert_eq!(groups(&owner, "main/memory.oom.group"), [1; 10]);
+
+    let marks = || -> Vec<u64> {
+        let of = |n| fs::metadata(owner.home(&format!("yard-{n}")).join("marks"));
+        (1..=10).map(|n| of(n).unwrap().len()).collect()
+    };
+    let before = marks();
+    let late = |more: &[&str]| end(&mut yard(&owner, "late", more, "echo > ~/started; echo in"));
+    let (code, out, err) = late(&[]);
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    for words in [
+        "sandyard: refused: shared-limit-exceeded\n",
+        "All yards together may use 2048 MiB of memory.",
+        "Running yards have 2048 MiB of it guaranteed, and this yard needs 205 MiB.",
+        "Running: yard-1, yard-10, yard-2, yard-3, yard-4, yard-5, yard-6, yard-7, yard-8, yard-9.",
+        "End running yards until 205 MiB are free.",
+    ] {
+        assert!(err.contains(words), "{words}\n{err}");
+    }
+    assert!(!err.contains("earlier version"), "{err}");
+    assert!(!owner.home("late").join("started").exists());
+    until("the ten go on", Duration::from_secs(5), || {
+        marks().iter().zip(&before).all(|(now, was)| now > was)
+    });
+
+    // The control: with the place of one, the same yard starts. With its whole limit it does not.
+    ends(&owner, ten.pop().unwrap());
+    let (code, _, err) = late(&["--guarantee-memory"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    let needs = "Without `--guarantee-memory` it needs only 205 MiB.";
+    assert!(
+        err.contains("this yard needs 512 MiB") && err.contains(needs),
+        "{err}"
+    );
+    let (code, out, err) = late(&[]);
+    assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    ten.into_iter().for_each(|one| ends(&owner, one));
+    owner.nothing_is_left();
+    gone();
+}
+
+/// A yard that 0.4 started has a limit and no guaranteed part. It was promised all of its limit, so it
+/// counts with all of it, until it ends. This also shows what the systemd of this system says about
+/// a part that nobody has set.
+#[test]
+fn a_yard_of_an_earlier_version_keeps_what_it_was_promised() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[shared]\nmemory = \"1GiB\"\n");
+    // It holds the slice, which has the same limits in both versions.
+    let new = running(&owner, "new", &[]);
+    let begins = |name: &str, more: &[&str]| {
+        let old = Service(format!("sandyard-{name}-{}.service", std::process::id()));
+        let status = Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--collect", "--slice=sandyard.slice"])
+            .args(["-p", "MemoryMax=850M"])
+            .args(more)
+            .args(["--unit", &old.0, "/usr/bin/sleep", "600"])
+            .status();
+        assert!(status.unwrap().success());
+        old
+    };
+    let old = begins("0.4", &[]);
+    println!("unset: {}", ctl(&["show", &old.0, "-p", "MemoryLow"]));
+    let next = || end(&mut yard(&owner, "next", &[], "echo in"));
+    let (code, out, err) = next();
+    let state = ctl(&["show", &old.0, "-p", "ActiveState", "--value"]);
+    drop(old);
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert_eq!(state, "active");
+    assert!(
+        err.contains("Running yards have 953 MiB of it guaranteed"),
+        "{err}"
+    );
+    assert!(
+        err.contains("A yard that an earlier version of Sandyard started counts with all"),
+        "{err}"
+    );
+    // The control: with a guaranteed part, the same service leaves room.
+    let later = begins("with-a-part", &["-p", "MemoryLow=100M"]);
+    let (code, out, err) = next();
+    drop(later);
+    assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    ends(&owner, new);
+    owner.nothing_is_left();
+    gone();
+}
+
+/// Together the yards may want more than there is. No yard reaches its own limit here, only the
+/// shared one is full. One yard ends as a whole and says why, and the others go on. Linux ends the
+/// largest program: the greedy one has about 300 MiB by then, and the holder 180.
+#[test]
+fn when_the_shared_memory_runs_out_one_yard_ends_and_the_others_go_on() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[shared]\nmemory = \"640MiB\"\n");
+    // This is about the kernel, so the yards do not watch each other. See `tests/shortage.rs`.
+    let settings = owner.paths().config_file;
+    fs::write(settings.with_file_name("test-memory"), "off").unwrap();
+    // It has its memory first, and then writes a mark again and again.
+    let holds = "exec /usr/bin/python3 -c '
+import os, time
+x = [bytearray(b\"1\") * (1 << 20) for _ in range(180)]
+home = os.environ[\"HOME\"]
+open(home + \"/started\", \"w\").close()
+while not os.path.exists(home + \"/done\"):
+    open(home + \"/marks\", \"a\").write(\".\")
+    time.sleep(0.05)
+'";
+    let grows =
+        "/usr/bin/python3 -c 'x = [bytearray(b\"1\") * (1 << 20) for _ in range(420)]' && echo all";
+    let greedy = || end(&mut yard(&owner, "greedy", &[], grows));
+    // The control: alone, the same yard gets all that it wants.
+    let (code, out, err) = greedy();
+    assert_eq!((code, &*out), (Some(0), "all\n"), "{err}");
+
+    let small = running(&owner, "small", &[]);
+    let launcher = Guard(yard(&owner, "holder", &[], holds).spawn().unwrap());
+    until("the holder has it", Duration::from_secs(60), || {
+        owner.home("holder").join("started").exists()
+    });
+    let marks = |name: &str| {
+        let file = owner.home(name).join("marks");
+        fs::metadata(file).map_or(0, |m| m.len())
+    };
+    let (code, out, err) = greedy();
+    let before = ["small", "holder"].map(marks);
+    let slice = ctl(&["show", "sandyard.slice", "-p", "ControlGroup", "--value"]);
+    let events = format!("/sys/fs/cgroup{slice}/memory.events.local");
+    let events = fs::read_to_string(events).unwrap();
+    println!("the slice says: {}", events.replace('\n', ", "));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(
+        err.contains("\nThe yard was ended because memory ran out.\n"),
+        "{err}"
+    );
+    let count = |name: &str| {
+        let line = events.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.trim().parse::<u64>().unwrap()
+    };
+    assert!(count("oom ") > 0, "it was its own limit: {events}");
+    let ended = |run: &String| {
+        let path = owner.paths().logs_dir.join(format!("{run}.jsonl"));
+        let log = sandyard::log::read_run_log(&path).unwrap();
+        matches!(
+            log.events.last(),
+            Some(LogEvent::End {
+                reason: EndReason::MemoryLimitExceeded,
+                ..
+            })
+        )
+    };
+    assert_eq!(owner.runs().iter().filter(|run| ended(run)).count(), 1);
+    until("the others go on", Duration::from_secs(5), || {
+        ["small", "holder"]
+            .map(marks)
+            .iter()
+            .zip(before)
+            .all(|(now, was)| *now > was)
+    });
+    ends(&owner, ("holder".to_owned(), launcher));
+    ends(&owner, small);
+    owner.nothing_is_left();
+    gone();
+}
+
+/// The shared limit has room, but a program outside has the memory. File cache is no such program.
+#[test]
+fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    let available = || {
+        let text = fs::read_to_string("/proc/meminfo").unwrap();
+        let line = text.lines().find(|l| l.starts_with("MemAvailable:"));
+        let kib: u64 = line
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        kib / 1024
+    };
+    owner.rules("[limits]\ndisk_reserve = \"1GiB\"\n[shared]\nmemory = \"100GiB\"\n");
+    // One yard asks for all but a part of the free memory, so a small program is enough.
+    let size = format!("{}M", available() - 512);
+    let start = || {
+        let words = [
+            "--memory",
+            &size,
+            "--guarantee-memory",
+            "--",
+            "/bin/echo",
+            "in",
+        ];
+        let mut run = owner.sandyard();
+        end(run.arg("run").args(words))
+    };
+    let (code, out, err) = start();
+    assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    let holder = Path::new("/dev/shm").join(format!("sandyard-test-{}", std::process::id()));
+    let holder = Filled::new(holder, 1024);
+    let refused = start();
+    drop(holder);
+    let (code, out, err) = refused;
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(
+        err.contains("This computer has only") && err.contains("MiB of memory available"),
+        "{err}"
+    );
+    // The control: the same amount as file cache, which the kernel can take back.
+    let before = available();
+    let cache = Filled::new(owner.base.join("cache"), 1024);
+    println!(
+        "available: {before} MiB, with the cache {} MiB",
+        available()
+    );
+    let (code, out, err) = start();
+    drop(cache);
+    assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    owner.nothing_is_left();
+    gone();
+}
+
 #[test]
 fn one_place_for_two_starts_and_recovery_after_death() {
     let Some((_alone, lab)) = alone() else { return };
@@ -241,14 +744,7 @@ fn one_place_for_two_starts_and_recovery_after_death() {
         "0"
     );
     let cpu = fs::read_to_string(dir.join("cpu.max")).unwrap();
-    let numbers: Vec<u64> = cpu.split_whitespace().map(|v| v.parse().unwrap()).collect();
-    let cores = fs::read_to_string("/proc/stat")
-        .unwrap()
-        .lines()
-        .filter(|l| l.starts_with("cpu"))
-        .count()
-        - 1;
-    assert_eq!(numbers[0] * 2, numbers[1] * cores as u64);
+    assert_eq!(cpu.trim(), shared_cpu_max());
     // A check that runs meanwhile takes no place from the next yard.
     let probe = format!("sandyard-probe:test-{}.service", std::process::id());
     let held = Command::new("/usr/bin/systemd-run")
@@ -318,4 +814,85 @@ fn one_place_for_two_starts_and_recovery_after_death() {
     assert!(!dir.exists());
     assert!(lab.run_files().is_empty());
     println!("Concurrent admission, kernel limits and replacement after supervisor death passed.");
+}
+
+/// Holds 270 MiB until its input ends, or for ten minutes.
+const HOLDS: &str = "
+import select, sys
+held = b'x' * (270 << 20)
+print('ready', flush=True)
+select.select([sys.stdin], [], [], 600)";
+
+/// Starts it and waits until it holds its memory.
+fn holding(command: &mut Command) -> Child {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut said = String::new();
+    let mut out = BufReader::new(child.stdout.as_mut().unwrap());
+    out.read_line(&mut said).unwrap();
+    assert_eq!(said, "ready\n");
+    child
+}
+
+/// Three programs that need more memory together than all yards may have.
+#[test]
+fn the_program_keeps_all_yards_together_below_one_limit() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    let limit = 800u64 << 20;
+    owner.rules("[shared]\nmemory = \"800MiB\"\n");
+    let python = ["/usr/bin/python3", "-I", "-c", HOLDS];
+
+    // The control: outside, all three hold their memory at the same time.
+    let mut outside: Vec<_> = (0..3)
+        .map(|_| holding(Command::new(python[0]).args(&python[1..])))
+        .collect();
+    let held: u64 = outside
+        .iter()
+        .map(|child| {
+            let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+            let number = line.unwrap().trim().strip_suffix(" kB").unwrap();
+            number.parse::<u64>().unwrap() << 10
+        })
+        .sum();
+    for child in &mut outside {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    assert!(held > limit, "{held}");
+
+    let yard = |name: &str| {
+        let mut run = owner.sandyard();
+        run.args(["run", "--yard", name, "--memory", "400M", "--cpus", "0.5"]);
+        // Without this, each yard is guaranteed only a tenth of the limit, and the third one starts too.
+        run.arg("--guarantee-memory");
+        run.args(["--max-processes", "128", "--time-limit", "10m", "--"]);
+        run.args(python);
+        run
+    };
+    // Two fit, and both do their work.
+    let mut first = holding(&mut yard("one"));
+    let mut second = holding(&mut yard("two"));
+    let group = ctl(&["show", "sandyard.slice", "-p", "ControlGroup", "--value"]);
+    let read = |name: &str| {
+        let text = fs::read_to_string(format!("/sys/fs/cgroup{group}/{name}")).unwrap();
+        text.trim().parse::<u64>().unwrap()
+    };
+    assert_eq!(read("memory.max"), limit);
+    let (code, out, err) = end(yard("three").stdin(Stdio::null()));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("refused: shared-limit-exceeded"), "{err}");
+    assert!(read("memory.current") <= limit);
+
+    // The place of the first one is free again.
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+    let mut third = holding(&mut yard("three"));
+    for child in [&mut second, &mut third] {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    owner.nothing_is_left();
+    gone();
 }

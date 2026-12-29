@@ -9,10 +9,10 @@ use sandyard::types::{CopyMetadata, ProjectIdentity, RefusalKind, SandyardResult
 use sandyard::yards::{identify_project, read_copy_metadata};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -30,12 +30,11 @@ fn home() -> &'static Path {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
         let hook = home.join("hook.sh");
-        fs::write(
+        helpers_git::install::write(
             &hook,
             format!("#!/bin/sh\n: > '{}/ran'\nexec \"$@\"\n", home.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&hook, Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let settings = format!(
             "[user]\n name = {NAME}\n email = {ADDRESS}\n[uploadpack]\n packObjectsHook = '{}'\n",
             hook.display()
@@ -665,6 +664,27 @@ fn a_missing_or_odd_name_for_commits() {
     }
 }
 
+#[test]
+fn the_copy_keeps_the_bytes_of_the_authors_name_and_email() {
+    let case = Case::new();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(case.project.join(".git/config"))
+        .unwrap();
+    config
+        .write_all(b"[user]\n name = A\xff B ${HOME}\n email = a\xfe@example.invalid\n")
+        .unwrap();
+    let (_, meta) = case.copy().unwrap();
+    assert!(!meta.neutral_author);
+    let read = |key: &str| {
+        let output = run(plain(&case.copy_dir()).args(["config", "--local", "-z", "--get", key]));
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(read("user.name"), b"A\xff B ${HOME}\0");
+    assert_eq!(read("user.email"), b"a\xfe@example.invalid\0");
+}
+
 // ------------------------------------------------------------------ unusual projects
 
 #[test]
@@ -748,10 +768,7 @@ fn projects_that_cannot_work_are_refused_with_a_reason() {
     case.refused(UnsafeFolder, "another folder");
 
     let case = Case::new();
-    let mut rename = plain(&case.project);
-    run(rename
-        .args(["branch", "-m"])
-        .arg(OsStr::from_bytes(b"x\xff")));
+    helpers_git::rename_branch(&case.project, OsStr::from_bytes(b"x\xff"));
     case.refused(UnsupportedProject, r#"The name of the branch "x\xff""#);
 
     let case = Case::new();

@@ -5,6 +5,8 @@
 #   sh install.sh ARCHIVE [NONO [PIXI]] the same from files or https addresses, with ARCHIVE.sha256
 #   sh install.sh --remove              removes Sandyard and keeps your yards; asks first if you have any
 #   sh install.sh --remove --yes        the same without asking
+#   sh install.sh --remove --keep-administrator-files
+#                                       removes your own only: what `sandyard setup` installed stays
 #
 # It needs no administrator rights and changes no file of your shell. Installing starts nothing
 # that it has downloaded. Removing starts the installed sandyard: to look for work in your yards,
@@ -33,6 +35,34 @@ say() { printf '%s\n' "$*"; }
 die() {
     printf 'sandyard: refused: %s\n' "$*" >&2
     exit 1
+}
+# One word for the shell. A long quoted form is left empty, and the caller sends the reader to the page.
+shell_word() {
+    word=$1
+    case $word in
+    *[!A-Za-z0-9/._+@%,:=-]*)
+        quoted=\'
+        rest=$word
+        while [ -n "$rest" ]; do
+            case $rest in
+            *\'*)
+                quoted=$quoted${rest%%\'*}\'\\\'\'
+                rest=${rest#*\'}
+                ;;
+            *)
+                quoted=$quoted$rest
+                rest=
+                ;;
+            esac
+        done
+        word=$quoted\'
+        ;;
+    esac
+    if [ "${#word}" -gt 160 ]; then
+        printf ''
+    else
+        printf '%s' "$word"
+    fi
 }
 checksum() {
     sum=$(sha256sum <"$1") && printf '%s' "${sum%% *}"
@@ -71,6 +101,12 @@ yard_name_ok() {
 }
 
 no_yard_runs() {
+    # What cannot be read could be a yard that runs.
+    for folder in "${data%/*}" "$data" "$data/upgrade" "$data/yards" "$data"/yards/* "$data"/yards/.tmp-*; do
+        { [ -d "$folder" ] && [ ! -L "$folder" ]; } || continue
+        { [ -r "$folder" ] && [ -x "$folder" ]; } ||
+            die "Cannot look for running yards in all of $data. Make it, its folders and the folder above it readable for you."
+    done
     # A run holds the lock of its yard, and so does a command that works on the yard.
     for file in "$data"/yards/*/.lock "$data"/yards/.tmp-*/.lock; do
         [ -e "$file" ] || [ -L "$file" ] || continue
@@ -85,13 +121,74 @@ no_yard_runs() {
         { [ -f "$file" ] && [ ! -L "$file" ]; } ||
             die "The lock file $shown_lock is not an ordinary file."
         flock -n 8 8<"$file" ||
-            die "A yard is running or in use: $shown_yard. Stop it with 'sandyard stop', then run this again."
+            die "A yard is running or in use: $shown_yard. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again."
     done
-    # And no process may run a program of this installation.
+    # And no process may run a program of this installation. Ask for each process
+    # alone: one that cannot be read must not hide the others.
     real=$(cd "$lib" && pwd -P)
-    if readlink /proc/[0-9]*/exe 2>/dev/null | grep -qF -- "$real/"; then
-        die "Sandyard is running ('pgrep -af sandyard' shows it). Stop it, then run this again."
-    fi
+    for exe in /proc/[0-9]*/exe; do
+        running=$(readlink "$exe" 2>/dev/null) || continue
+        case $running in
+        "$real"/*)
+            process=${exe#/proc/}
+            process=${process%/exe}
+            die "Sandyard is running: process $process ('ps -fp $process' shows it). End that command, then run this again."
+            ;;
+        esac
+    done
+}
+
+# Every command and route helper that uses the stores of Sandyard shares this lock. It stays taken
+# until the script ends, or until the end of the subshell that calls this.
+take_lock() {
+    file=$data/upgrade/lock
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+    { [ -f "$file" ] && [ ! -L "$file" ]; } || die "The lock file $file is not an ordinary file."
+    exec 7<"$file"
+    flock -n 7 ||
+        die "Sandyard is running. End the open sandyard command, then run this again."
+}
+
+# A version from before that lock shows only by its yards, its services and its processes. Without
+# any data nothing is asked: a key that an older command still stores then has the old form, and no
+# project can use it before it is granted.
+nothing_older_runs() {
+    { [ -d "$data" ] && [ "$(cat "$data/upgrade/state" 2>/dev/null)" != 0.3 ]; } || return 0
+    units=$(timeout -k 5 5 systemctl --user show --all -p Id,LoadState,ActiveState,Job \
+        'sandyard-*.service' 2>/dev/null) ||
+        die "Cannot ask systemd whether Sandyard is running. Log in as this user, not with 'su' or 'sudo', and run this there."
+    running=$(printf '%s\n' "$units" | awk -v RS= -F '\n' '{
+        split("", value)
+        for (i = 1; i <= NF; i++) { at = index($i, "="); value[substr($i, 1, at - 1)] = substr($i, at + 1) }
+        if (!("Id" in value && "LoadState" in value && "ActiveState" in value && "Job" in value)) {
+            print "unknown"
+            exit
+        }
+        # The service of `sandyard check` has nothing in it.
+        if (value["LoadState"] != "not-found" && value["Id"] !~ /^sandyard-probe:/ &&
+            (value["Job"] != "" || value["ActiveState"] !~ /^(inactive|failed)$/)) {
+            print value["Id"]
+            exit
+        }
+    }')
+    [ "$running" != unknown ] || die "The answer of systemd about Sandyard services is not complete."
+    [ -z "$running" ] || die "The service $running runs or starts. Stop it with 'sandyard stop', then run this again."
+    { [ -r "/proc/$$/comm" ] && [ -r "/proc/$$/cmdline" ]; } ||
+        die "Cannot look for Sandyard processes in /proc."
+    # By name and by role, because some of them hide which program they are.
+    for file in $(
+        grep -lE '^sandyard(-wall|[-_.v]*[0-9].*)?$' /proc/[0-9]*/comm 2>/dev/null || :
+        grep -lzxE 'internal-(supervisor|cleanup|filter|route|starter|offline|rule-check)' /proc/[0-9]*/cmdline 2>/dev/null || :
+    ); do
+        process=${file#/proc/}
+        process=${process%/*}
+        whose=$(awk '$1 == "State:" { state = $2 } $1 == "Uid:" { print state, $2 }' \
+            "/proc/$process/status" 2>/dev/null) || continue
+        case $whose in
+        Z*) ;;
+        *" $(id -u)") die "Another Sandyard is open: process $process ('ps -fp $process' shows it). End it, then run this again." ;;
+        esac
+    done
 }
 
 # What `sandyard setup` has put into folders of the administrator, on Ubuntu.
@@ -107,7 +204,10 @@ fetch() {
     case $1 in
     # A server that stops answering does not hold the lock for ever, and a leftover curl after a
     # killed script does not inherit fd 9.
-    https://*) curl -q --fail --silent --show-error --location --proto '=https' \
+    https://*)
+        command -v curl >/dev/null 2>&1 ||
+            die "This script needs curl to download. Install curl, then run this again. Nothing was changed."
+        curl -q --fail --silent --show-error --location --proto '=https' \
         --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
         --max-time 600 --max-filesize "$max_bytes" --output "$2" "$1" 9<&- ||
         die "The download failed. Nothing was changed. $3" ;;
@@ -181,6 +281,8 @@ get_pinned() {
             ;;
         esac
     fi
+    command -v sha256sum >/dev/null 2>&1 ||
+        die "This script needs sha256sum. Install it, then run this again. Nothing was changed."
     tool_got=$(checksum "$new/$tool") || tool_got=
     [ "$tool_got" = "$tool_sum" ] ||
         die "$tool does not have the checksum $tool_sum. Nothing was changed."
@@ -191,15 +293,38 @@ get_pinned() {
     esac
 }
 
+# At the end of an installation: what did not become the version that counts goes, and on a first
+# installation also the empty folders that it made.
+undo_add() {
+    [ -z "$new" ] || [ "$(readlink "$lib/current")" = "${new##*/}" ] || drop "$new"
+    [ ! -e "$lib/current" ] && [ ! -L "$lib/current" ] || return 0
+    [ -z "$made_lib" ] || { rm -f -- "$lib/next" && rmdir -- "$lib"; } 2>/dev/null || :
+    [ -z "$made_parent" ] || rmdir -- "${lib%/*}" 2>/dev/null || :
+    [ -z "$made_local" ] || rmdir -- "${HOME%/}/.local" 2>/dev/null || :
+}
+
 add() {
     [ "$(uname -m)" = x86_64 ] || die "Sandyard runs only on 64-bit PCs (x86_64)."
+    command -v sha256sum >/dev/null 2>&1 ||
+        die "This script needs sha256sum. Install it, then run this again. Nothing was changed."
     if [ -e "$link" ] || [ -L "$link" ]; then
         [ "$(readlink "$link")" = "$target" ] ||
             die "$link exists and was not made by this script. Move it away first."
     fi
-    [ -e "$lib" ] || [ -L "$lib" ] || mkdir -p "$lib"
+    # The folders that this run makes go again if it ends before a version counts.
+    made_local=''
+    made_parent=''
+    made_lib=''
+    [ -e "${HOME%/}/.local" ] || [ -L "${HOME%/}/.local" ] || made_local=1
+    [ -e "${lib%/*}" ] || [ -L "${lib%/*}" ] || made_parent=1
+    [ -e "$lib" ] || [ -L "$lib" ] || { made_lib=1 && mkdir -p "$lib"; }
     lock
+    new=
+    trap 'undo_add' EXIT
+    trap 'exit 1' HUP INT TERM
     no_yard_runs
+    (take_lock)
+    nothing_older_runs
     # Keep only the version that counts: not older ones, and not what a broken-off run has left.
     previous=$(readlink "$lib/current" || :)
     for old in "$lib"/v.*; do
@@ -208,11 +333,11 @@ add() {
 
     # Everything happens in a new folder. The version that counts is not touched.
     new=$(mktemp -d "$lib/v.XXXXXXXX")
-    trap '[ "$(readlink "$lib/current")" = "${new##*/}" ] || drop "$new"' EXIT
-    trap 'exit 1' HUP INT TERM
     : >"$new/.sandyard"
     get "$1"
     # Nothing is unpacked before the checksum of the whole archive is right.
+    command -v sha256sum >/dev/null 2>&1 ||
+        die "This script needs sha256sum. Install it, then run this again. Nothing was changed."
     read -r expected _ <"$new/archive.sha256" || :
     sum=$(checksum "$new/archive") || sum=
     # No checksum is no match: both must be there, with the 64 characters of a checksum.
@@ -235,6 +360,8 @@ add() {
     get_pinned nono "$2" 67108864
     get_pinned pixi "$3" 134217728
     no_yard_runs
+    take_lock
+    nothing_older_runs
 
     # The exchange is one rename. Before it the old version counts, after it the new one, and
     # the programs always come from the same folder.
@@ -252,24 +379,62 @@ add() {
     say "pixi $pixi_version is checked and installed beside it."
     [ -z "$previous" ] || say "Your yards, settings and logs are as before."
     case ":$PATH:" in
-    *":${link%/*}:"*) ;;
-    *) say "Add ${link%/*} to your PATH. This script changes no file of your shell." ;;
+    *":${link%/*}:"*) in_path=1 ;;
+    *) in_path= ;;
     esac
     found=$(command -v sandyard || :)
+    if [ -n "$in_path" ] && [ "$found" = "$link" ]; then
+        cmd=sandyard
+    else
+        cmd=$(shell_word "$link")
+    fi
+    case ":$PATH:" in
+    *":${link%/*}:"*) ;;
+    *)
+        say "Add ${link%/*} to your PATH. This script changes no file of your shell."
+        say "For this terminal: export PATH=\"\$HOME/.local/bin:\$PATH\""
+        if [ -n "$cmd" ]; then
+            say "For new terminals, put that line in the startup file of your shell (for bash, ~/.bashrc). Until then, start Sandyard as $cmd."
+        else
+            say "For new terminals, put that line in the startup file of your shell (for bash, ~/.bashrc). Until then, start Sandyard as the install page says, under After the installation."
+        fi
+        ;;
+    esac
     [ -z "$found" ] || [ "$found" = "$link" ] ||
         say "Your shell finds another program first: $found"
     if grep -qx 'ID=ubuntu' /etc/os-release; then
-        say "Then run 'sandyard setup', also after every update. It asks for your password."
+        if [ "$cmd" = sandyard ]; then
+            say "Then run 'sandyard setup', also after every update. It asks for your password."
+        elif [ -n "$cmd" ]; then
+            case $cmd in
+            \'*) say "Then run $cmd setup, also after every update. It asks for your password." ;;
+            *) say "Then run '$cmd setup', also after every update. It asks for your password." ;;
+            esac
+        else
+            say "Then run setup as the install page says, under After the installation. It asks for your password."
+        fi
     fi
-    say "Then 'sandyard check' says whether this computer is ready."
+    if [ "$cmd" = sandyard ]; then
+        say "Then 'sandyard check' says whether this computer is ready."
+    elif [ -n "$cmd" ]; then
+        case $cmd in
+        \'*) say "Then $cmd check says whether this computer is ready." ;;
+        *) say "Then '$cmd check' says whether this computer is ready." ;;
+        esac
+    else
+        say "Then check as the install page says, under After the installation."
+    fi
 }
 
 # The service of a look that is still going. The look has printed the number of its process first,
-# which names the service.
+# which names the service. Version 0.2 names it with `@`.
 stop_look() {
     [ -z "$looking" ] || kill "$looking" 2>/dev/null || :
-    [ ! -f "$lib/look" ] ||
-        systemctl --user stop "sandyard-offline@$(head -n 1 "$lib/look").service" 2>/dev/null || :
+    [ ! -f "$lib/look" ] || {
+        pid=$(head -n 1 "$lib/look")
+        systemctl --user stop "sandyard-offline-$pid.service" "sandyard-offline@$pid.service" \
+            2>/dev/null || :
+    }
 }
 
 # Shows what `sandyard delete --dry-run` says about the yard $1. That looks for work as `delete`
@@ -326,7 +491,7 @@ ask_to_go_on() {
     say "here and run 'sandyard delete --yard NAME' in the folder of its project. Otherwise all of it,"
     say "with the sign-ins, stays in $data/yards, and installing Sandyard again brings it back."
     [ -z "$yes" ] || return 0
-    [ -t 0 ] || die "Nothing was removed. Without a terminal, run: sh install.sh --remove --yes"
+    [ -t 0 ] || die "Nothing was removed. Without a terminal, run: sh install.sh --remove --yes${keep:+ --keep-administrator-files}"
     printf 'Remove Sandyard and keep these yards? [y/N] '
     read -r reply || reply=
     case $reply in
@@ -342,10 +507,14 @@ remove() {
         lock
         trap 'stop_look; exit 1' HUP INT TERM
         no_yard_runs
+        (take_lock)
         show_yards
         [ -z "$yards_left" ] || ask_to_go_on
     fi
-    if administrator_part; then
+    if administrator_part && [ -n "$keep" ]; then
+        say "What 'sandyard setup' installed stays, for other users of this computer, below /usr/lib and /etc/apparmor.d."
+        say "To take it away later, install Sandyard again and remove it without --keep-administrator-files."
+    elif administrator_part; then
         program=$lib/current/sandyard
         [ -x "$program" ] ||
             die "Sandyard setup has files in folders of the administrator. Install Sandyard again, then remove it."
@@ -355,7 +524,7 @@ remove() {
         "$program" setup --remove || :
         ! administrator_part ||
             die "The administrator's files are still there (see above), so nothing of yours was removed. Run this again and give your password.
-Without administrator rights, ask an administrator to install Sandyard for their own user and run 'sandyard setup --remove', then run this again."
+Without administrator rights, or to leave these files for other users, remove only your own Sandyard: sh install.sh --remove --keep-administrator-files"
     fi
     if [ -d "$lib" ]; then
         # Without `current` no new command starts. Then look for one that started a moment ago.
@@ -365,6 +534,7 @@ Without administrator rights, ask an administrator to install Sandyard for their
         trap 'exit 1' HUP INT TERM
         rm -f -- "$lib/current"
         (no_yard_runs)
+        (take_lock)
         trap - EXIT
     fi
     # Before the version folders, so that a removal that is cut short leaves no link to nothing.
@@ -390,22 +560,30 @@ main() {
     [ "$(id -u)" != 0 ] || die "Run this as your own user, without sudo."
     case ${HOME-} in
     /*) ;;
-    *) die "HOME is not set." ;;
+    *) die "HOME is not set to your home folder. Log in as your own user in a normal session, then run this again." ;;
     esac
     lib=${HOME%/}/.local/lib/sandyard
     link=${HOME%/}/.local/bin/sandyard
     # Absolute, because ~/.local/bin can be a link to a folder elsewhere.
     target=$lib/current/sandyard
-    data=${XDG_DATA_HOME:-$HOME/.local/share}/sandyard
+    # As in Sandyard: a relative or empty XDG_DATA_HOME counts as not set.
+    case ${XDG_DATA_HOME-} in
+    /*) data=${XDG_DATA_HOME%/}/sandyard ;;
+    *) data=${HOME%/}/.local/share/sandyard ;;
+    esac
     yes=
-    usage="Usage: sh install.sh [ARCHIVE [NONO [PIXI]] | --remove [--yes]]"
+    keep=
+    usage="Usage: sh install.sh [ARCHIVE [NONO [PIXI]] | --remove [--yes] [--keep-administrator-files]]"
     case ${1-} in
     --remove)
-        if [ "${2-}" = --yes ]; then
-            yes=1
-            shift
-        fi
-        [ $# = 1 ] || die "$usage"
+        shift
+        for word in "$@"; do
+            case $word in
+            --yes) [ -z "$yes" ] || die "$usage"; yes=1 ;;
+            --keep-administrator-files) [ -z "$keep" ] || die "$usage"; keep=1 ;;
+            *) die "$usage" ;;
+            esac
+        done
         remove
         ;;
     -*) die "$usage" ;;

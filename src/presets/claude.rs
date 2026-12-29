@@ -31,6 +31,8 @@ use crate::types::{
     ProtectedRoot, Refusal, RefusalKind, SandyardResult, escape_control_chars,
 };
 
+pub const CHECKED_VERSION: &str = "2.1.346";
+
 /// The model API server that a Claude Code key route binds to (port 443).
 pub const KEY_HOST: &str = "api.anthropic.com";
 
@@ -49,7 +51,8 @@ not your own folder.";
 /// The one sentence about the file in which the supervisor lists what it has blocked.
 const BLOCKED_HINT: &str = "\
 If a download or a connection fails, read /run/sandyard/blocked: it names each blocked server \
-and the command with which the owner of this computer can allow it.";
+and the command with which the owner of this computer can allow it. \
+Read /run/sandyard/yard.txt for this yard's current limits and access.";
 
 /// Settings that must hold from the first start on. On the command line they win over the settings
 /// files of the home and of the project, and over variables in `.claude.json`. Only the rules
@@ -466,17 +469,104 @@ pub(super) fn with_approved_api_key(text: &str, tail: &str) -> Result<String> {
 }
 
 /// Returns the JSON of a file in [`STATE`] without the keys in [`SWITCHES`], at the top and in each
-/// entry of `projects`. Everything else stays letter for letter, because the sign-in depends on
-/// it: unknown keys, their order, big numbers and spaces.
+/// entry of `projects`, and without the names of a prototype. Everything else stays letter for
+/// letter, because the sign-in depends on it: unknown keys, their order, big numbers and spaces.
 pub(super) fn without_switches(text: &str) -> Result<String> {
     // Every slice below starts or ends at a part of valid JSON.
     serde_json::from_str::<IgnoredAny>(text)?;
+    let text = without_prototypes(text)?;
     let keep = |key: &str, value: &str| Ok((!SWITCHES.contains(&key)).then(|| value.to_owned()));
     let projects = |_: &str, value: &str| edit(value, keep).map(Some);
-    edit(text, |key, value| match key {
+    edit(&text, |key, value| match key {
         "projects" => edit(value, projects).map(Some),
         _ => keep(key, value),
     })
+}
+
+/// Leaves out the names that lead to the prototype of an object in JavaScript, at every depth. A
+/// program that merges an object with such a name into another one can give a switch to every object
+/// that way.
+fn without_prototypes(text: &str) -> Result<String> {
+    let mut kept = String::with_capacity(text.len());
+    let end = copy_value(text, 0, 0, &mut kept)?;
+    Ok(kept + &text[end..])
+}
+
+/// Adds the value that starts at `at` in valid JSON, perhaps after spaces, and returns where it ends.
+/// It reads each byte a few times at most, however deep the value is.
+fn copy_value(text: &str, at: usize, depth: usize, kept: &mut String) -> Result<usize> {
+    let bytes = text.as_bytes();
+    let skip = |at: usize| {
+        at + bytes[at..]
+            .iter()
+            .take_while(|b| b" \t\r\n".contains(b))
+            .count()
+    };
+    let start = skip(at);
+    let mut end = start;
+    let open = bytes[start];
+    if !b"{[".contains(&open) {
+        end = end_of_scalar(bytes, start);
+        kept.push_str(&text[at..end]);
+        return Ok(end);
+    }
+    // The limit of serde_json. No state file is that deep, and a deeper one would fill the stack.
+    if depth == 128 {
+        return Err(serde::de::Error::custom("it has more than 128 levels"));
+    }
+    end += 1;
+    kept.push_str(&text[at..end]);
+    let mut first = true;
+    while !b"]}".contains(&bytes[skip(end)]) {
+        let before = kept.len();
+        if !first {
+            kept.push(',');
+        }
+        let mut key = String::new();
+        if open == b'{' {
+            let name = skip(end);
+            let name_end = end_of_scalar(bytes, name);
+            // A name can be written with escapes. One that is no text is not one of the three.
+            key = serde_json::from_str(&text[name..name_end]).unwrap_or_default();
+            let value = skip(name_end) + 1;
+            kept.push_str(&text[end..value]);
+            end = value;
+        }
+        let value_end = copy_value(text, end, depth + 1, kept)?;
+        end = skip(value_end);
+        kept.push_str(&text[value_end..end]);
+        match key.as_str() {
+            "__proto__" | "constructor" | "prototype" => kept.truncate(before),
+            _ => first = false,
+        }
+        end += usize::from(bytes[end] == b',');
+    }
+    let close = skip(end) + 1;
+    kept.push_str(&text[end..close]);
+    Ok(close)
+}
+
+/// Where a text, a number or a word of valid JSON ends.
+fn end_of_scalar(bytes: &[u8], start: usize) -> usize {
+    let rest = &bytes[start + 1..];
+    let mut escaped = false;
+    let length = match bytes[start] {
+        b'"' => {
+            1 + rest
+                .iter()
+                .take_while(|b| {
+                    let go_on = escaped || **b != b'"';
+                    escaped = !escaped && **b == b'\\';
+                    go_on
+                })
+                .count()
+        }
+        _ => rest
+            .iter()
+            .take_while(|b| !b" \t\r\n,]}:".contains(b))
+            .count(),
+    };
+    start + 1 + length
 }
 
 /// Copies an object of valid JSON with the values that `change` returns, and leaves the key out
@@ -540,6 +630,26 @@ mod tests {
                 r#"{"projects":{"/a":{"env":1}},"projects":{"/a":{"env":1}}}"#,
                 r#"{"projects":{"/a":{}},"projects":{"/a":{}}}"#,
             ),
+            // What JavaScript can take for a prototype, at any depth.
+            (r#"{"__proto__":{"env":{"A":"1"}},"a":1}"#, r#"{"a":1}"#),
+            (r#"{"a":1,"\u005f_proto__":{"env":1}}"#, r#"{"a":1}"#),
+            (
+                r#"{"constructor":{"prototype":{"env":1}},"a": 1e400}"#,
+                r#"{"a": 1e400}"#,
+            ),
+            (
+                r#"{"projects":{"__proto__":{"/a":{}},"/a":{"__proto__":{"env":1},"b":2}}}"#,
+                r#"{"projects":{"/a":{"b":2}}}"#,
+            ),
+            (
+                r#"{"a":{"b": {"prototype":{"env":1}, "c":"__proto__"}}}"#,
+                r#"{"a":{"b": { "c":"__proto__"}}}"#,
+            ),
+            // In lists too, and beside texts and numbers with signs that mean something.
+            (
+                r#"{"a": [ 1 , {"__proto__": {"env":1}} ,[{"constructor":[],"b\"}":"]\\"}, -1e+5 ] ] , "c": null }"#,
+                r#"{"a": [ 1 , {} ,[{"b\"}":"]\\"}, -1e+5 ] ] , "c": null }"#,
+            ),
         ] {
             assert_eq!(without_switches(old).unwrap(), new, "{old}");
         }
@@ -554,9 +664,30 @@ mod tests {
         }
     }
 
+    /// The agent writes the file, so its depth must not fill the stack or take long.
+    #[test]
+    fn a_state_file_that_is_nested_too_deeply_is_refused() {
+        let lists =
+            |depth: usize| [r#"{"a":"#, &"[".repeat(depth), &"]".repeat(depth), "}"].concat();
+        let objects = |n: usize| [r#"{"a":"#.repeat(n), "1".into(), "}".repeat(n)].concat();
+        for text in [lists(127), objects(128)] {
+            assert_eq!(without_switches(&text).unwrap(), text);
+        }
+        for text in [
+            lists(128),
+            objects(129),
+            lists(200),
+            objects(200),
+            lists(100_000),
+        ] {
+            let error = without_switches(&text).unwrap_err().to_string();
+            assert!(error.contains("more than 128 levels"), "{error}");
+        }
+    }
+
     #[test]
     fn everything_else_stays_letter_for_letter() {
-        let deep = format!("{{\"a\":{}{}}}", "[".repeat(100_000), "]".repeat(100_000));
+        let deep = format!("{{\"a\":{}{}}}", "[".repeat(127), "]".repeat(127));
         for text in [
             "{}",
             " { } \n",

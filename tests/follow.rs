@@ -49,6 +49,7 @@ fn start_event(run: &str, yard: &str, ms: u64) -> LogEvent {
             port: 443,
         }],
         limits: YardLimits::default(),
+        shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     }
 }
@@ -78,6 +79,7 @@ fn end_event(ms: u64) -> LogEvent {
     LogEvent::End {
         time: Timestamp::from_unix_ms(ms),
         reason: EndReason::CommandExited,
+        memory_cause: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     }
@@ -286,6 +288,7 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
         host: "shop.example".to_owned(),
         port: 443,
         cut: 1,
+        reason: None,
     };
     let blocked_after_deny = connection_event(
         42,
@@ -298,6 +301,7 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
         time: Timestamp::from_unix_ms(43),
         host: "extra.example".to_owned(),
         port: 443,
+        until_stop: false,
     };
     let blocked_after_allow = connection_event(
         44,
@@ -449,6 +453,94 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
 }
 
 #[test]
+fn follow_ends_at_the_end_and_the_whole_log_says_why_the_yard_stays() {
+    let base = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&base);
+    let run = RunId::new("run-1").unwrap();
+    let mut writer = open_run_log(&paths, &run).unwrap();
+    record_event(&mut writer, start_event("run-1", "yard-1", 1)).unwrap();
+    record_event(&mut writer, end_event(2)).unwrap();
+    drop(writer);
+    let stays = LogEvent::Retained {
+        time: Timestamp::from_unix_ms(3),
+        reason: EndReason::CommandExited,
+        detail: "1 commit is not landed".to_owned(),
+    };
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(paths.run_log_path(&run))
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&stays).unwrap()).unwrap();
+
+    let log = |args: &[&str]| {
+        // It has to end by itself.
+        let out = Command::new("timeout")
+            .args([
+                "20",
+                env!("CARGO_BIN_EXE_sandyard"),
+                "log",
+                "--run",
+                "run-1",
+            ])
+            .args(args)
+            .env("HOME", &base)
+            .env("XDG_STATE_HOME", base.join("state"))
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let shown = log(&["--follow"]);
+    assert!(shown.contains("command-exited"), "{shown}");
+    assert!(
+        !shown.contains("retained") && !shown.contains("wrong place"),
+        "{shown}"
+    );
+    let validator = schema_validator();
+    let shown = log(&["--follow", "--json"]);
+    let kinds = shown
+        .lines()
+        .map(|line| assert_valid_json_event(line, &validator)["event"].clone());
+    assert_eq!(kinds.collect::<Vec<_>>(), ["start", "end"]);
+
+    let whole: Value = serde_json::from_str(&log(&["--json"])).unwrap();
+    let whole = &whole["data"];
+    assert_eq!(whole["problems"], serde_json::json!([]), "{whole}");
+    let last = whole["events"].as_array().unwrap().last().unwrap();
+    assert!(validator.is_valid(last), "{last}");
+    assert_eq!(last["event"], "retained");
+    assert_eq!(last["detail"], "1 commit is not landed");
+}
+
+#[test]
+fn cli_accepts_log_follow_and_json() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&base);
+    let state = paths.logs_dir.parent().unwrap().parent().unwrap();
+    let mut writer = open_run_log(&paths, &RunId::new("run-1").unwrap()).unwrap();
+    record_event(
+        &mut writer,
+        start_event("run-1", "yard-1", 1_765_760_523_456),
+    )
+    .unwrap();
+    record_event(&mut writer, end_event(1_765_760_523_457)).unwrap();
+    drop(writer);
+    let output = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("HOME", &base)
+        .env("XDG_STATE_HOME", state)
+        .args(["log", "--follow", "--json", "--run", "run-1"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(output.stdout).unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{err}{out}");
+    assert!(out.contains("\"event\":\"start\""), "{out}");
+}
+
+#[test]
 fn follow_selects_newest_yard_log_handles_broken_pipe_and_refuses_symlinks() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = dir.path().canonicalize().unwrap();
@@ -482,10 +574,9 @@ fn follow_selects_newest_yard_log_handles_broken_pipe_and_refuses_symlinks() {
         .output()
         .unwrap();
     assert!(!missing.status.success());
-    assert!(
-        String::from_utf8(missing.stderr)
-            .unwrap()
-            .contains("refused: no-log")
+    assert_eq!(
+        String::from_utf8(missing.stderr).unwrap(),
+        "sandyard: refused: no-log\nThere is no log of run missing.\nCheck the name in the start message. A stopped yard keeps its runs in the folder of the logs; `sandyard ls` shows a run name only while that yard runs.\n"
     );
 
     // Symlinked log refuses without reading target.
@@ -503,6 +594,11 @@ fn follow_selects_newest_yard_log_handles_broken_pipe_and_refuses_symlinks() {
         .unwrap();
     assert!(!linked.status.success());
     assert!(linked.stdout.is_empty());
+    let linked_err = String::from_utf8(linked.stderr).unwrap();
+    assert!(
+        linked_err.contains("refused: unsafe-folder"),
+        "{linked_err}"
+    );
 
     // BrokenPipe exits 0 immediately even without an End event.
     let mut ongoing = open_run_log(&paths, &RunId::new("ongoing").unwrap()).unwrap();

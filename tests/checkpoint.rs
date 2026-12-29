@@ -13,8 +13,9 @@ use std::process::{Command, Stdio};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
-use helpers::failpoints::{git, names, roles, until};
-use helpers::owner::{Owner, end};
+use helpers::failpoints::{git, may_flood, names, roles, until};
+use helpers::hang_git::hang_git_asking;
+use helpers::owner::{Owner, end, property, unit, wait as output_of, words};
 use sandyard::reserve::check_disk_above_reserve;
 use sandyard::types::{REFUSAL_EXIT_CODE, SandyardPaths, YardId};
 use sandyard::yards::{read_copy_metadata, write_copy_metadata};
@@ -162,6 +163,29 @@ fn sole_copy_dir(paths: &SandyardPaths, yard: &str) -> PathBuf {
         "expected 1 copy in {yard_dir:?}: {copies:?}"
     );
     yard_dir.join(copies.pop().unwrap())
+}
+
+/// `undo` has kept the copy that it took away, under this number. The rest of the test is not about it, so
+/// it goes.
+#[track_caller]
+fn remove_kept(checkpoints: &Path, id: &str) {
+    let note = checkpoints.join(format!("{id}.json"));
+    let text = fs::read_to_string(&note).unwrap();
+    assert!(text.contains(r#""aside":true"#), "{text}");
+    fs::remove_file(note).unwrap();
+    // Some folders in it cannot be written.
+    fn open(folder: &Path) {
+        fs::set_permissions(folder, Permissions::from_mode(0o700)).unwrap();
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                open(&entry.path());
+            }
+        }
+    }
+    let folder = checkpoints.join(id);
+    open(&folder);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 fn yard_shell_script(script: &str) -> String {
@@ -356,6 +380,7 @@ fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
     );
 
     // Undo back to checkpoint 000001.
+    let before_undo = snapshot(&copy_dir);
     let (undo_code, undo_out, undo_err) = end(owner.sandyard().arg("undo"));
     assert_eq!(undo_code, Some(0), "undo failed: {undo_out}{undo_err}");
     assert!(
@@ -378,6 +403,13 @@ fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
     );
     assert!(!find_marker_no_follow(&yard_home, sign_in_marker).is_empty());
     assert!(find_marker_no_follow(&checkpoints_dir, sign_in_marker).is_empty());
+
+    // The copy that was there is kept, with the commits and the file that nobody else has.
+    let kept = "The copy that was there is kept, because it holds 2 commits not landed and 1 file new and \
+                not committed. To get it back, run `sandyard undo --checkpoint 000002`.\n";
+    assert!(undo_out.ends_with(kept), "{undo_out}");
+    assert_eq!(snapshot(&checkpoints_dir.join("000002")), before_undo);
+    remove_kept(&checkpoints_dir, "000002");
 
     // Review state is cleared: `CopyMetadata` has no reviewed commit, `reviews/yard-1` is gone,
     // and `sandyard land` refuses with `unreviewed-commit`.
@@ -405,8 +437,8 @@ fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
     // Owner's project folder was never touched by `checkpoint`, `undo`, or the refused `land`.
     assert_eq!(snapshot(&project), owner_project_before);
 
-    // Save a second checkpoint (000002) with clean committed work, mutate again, and verify `undo`
-    // restores the newest checkpoint (000002) and that a fresh `diff` + `land` now succeeds.
+    // Save a second checkpoint (000003, because no number comes again) with clean committed work, mutate again, and verify `undo`
+    // restores the newest checkpoint (000003) and that a fresh `diff` + `land` now succeeds.
     run_in_yard(
         &owner,
         r#"
@@ -421,13 +453,14 @@ fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
     let at_checkpoint_2 = snapshot(&copy_dir);
     let (cp2_code, cp2_out, cp2_err) = end(owner.sandyard().arg("checkpoint"));
     assert_eq!(cp2_code, Some(0), "{cp2_out}{cp2_err}");
-    assert!(cp2_out.contains("Saved checkpoint 000002"), "{cp2_out}");
+    assert!(cp2_out.contains("Saved checkpoint 000003"), "{cp2_out}");
 
     run_in_yard(&owner, "printf 'bad-try-2\n' > good.txt");
     let (u2_code, u2_out, u2_err) = end(owner.sandyard().arg("undo"));
     assert_eq!(u2_code, Some(0), "{u2_out}{u2_err}");
-    assert!(u2_out.contains("Restored checkpoint 000002"), "{u2_out}");
+    assert!(u2_out.contains("Restored checkpoint 000003"), "{u2_out}");
     assert_eq!(snapshot(&copy_dir), at_checkpoint_2);
+    remove_kept(&checkpoints_dir, "000004");
 
     let (d2_code, _, d2_err) = end(owner.sandyard().arg("diff"));
     assert_eq!(d2_code, Some(0), "{d2_err}");
@@ -439,12 +472,87 @@ fn checkpoint_and_undo_restore_exact_copy_clear_diff_and_exclude_sign_in() {
     );
 
     // `delete` removes the yard together with `000001` (even with `0555` `locked_dir` inside it)
-    // and `000002`, leaving no read-only directories behind in the test scratch folder.
+    // and `000003`, leaving no read-only directories behind in the test scratch folder.
     let (del_code, del_out, del_err) = end(owner.sandyard().args(["delete", "--force"]));
     assert_eq!(del_code, Some(0), "{del_out}{del_err}");
     assert!(del_out.contains("2 checkpoints"), "{del_out}");
     assert!(!yard_dir.exists());
 
+    owner.nothing_is_left();
+}
+
+/// nono could keep copies of what the agent changes too. No old content may stay that way.
+#[test]
+fn only_an_explicit_checkpoint_keeps_what_the_agent_changes() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    // The two halves keep the word out of the command, which the log has.
+    let word = "OLD-CONTENT-OF-THE-AGENT";
+    let old = "printf 'OLD-%s' CONTENT-OF-THE-AGENT > note.txt";
+    let kept = || {
+        let mut found = Vec::new();
+        for root in ["share", "state", "runtime"] {
+            found.extend(find_marker_no_follow(&owner.base.join(root), word));
+        }
+        found
+    };
+    run_in_yard(&owner, old);
+    let note = sole_copy_dir(&owner.paths(), "yard-1").join("note.txt");
+    assert_eq!(kept(), std::slice::from_ref(&note), "the control");
+
+    // The agent writes over it, and removes it, while its nono is looked at from outside.
+    let script = yard_shell_script(
+        "printf new > note.txt; rm note.txt; printf new > note.txt
+        echo > ~/changed; while [ ! -e ~/done ]; do sleep 0.05; done",
+    );
+    let mut changing = owner.script(&script);
+    changing.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut changing = helpers::terminal::Guard(changing.spawn().unwrap());
+    until("the agent has changed it", Duration::from_secs(60), || {
+        owner.home("yard-1").join("changed").exists()
+    });
+    let run = owner.runs().pop().unwrap();
+    let group = property(&unit(&run), "ControlGroup");
+    assert!(group.contains(&run), "{group}");
+    let mut started_nono = 0;
+    for process in names(Path::new("/proc")) {
+        let place = Path::new("/proc").join(process);
+        let belongs = fs::read_to_string(place.join("cgroup")).unwrap_or_default();
+        let line = fs::read(place.join("cmdline")).unwrap_or_default();
+        let words: Vec<_> = line.split(|byte| *byte == 0).collect();
+        let has = |word: &str| words.contains(&word.as_bytes());
+        if belongs.contains(&group) && words[0].ends_with(b"nono") && has("--profile") {
+            assert!(has("--no-rollback"), "{}", line.escape_ascii());
+            started_nono += 1;
+        }
+    }
+    assert!(started_nono > 0, "nobody has found nono");
+    assert!(kept().is_empty(), "while the yard runs: {:?}", kept());
+    fs::write(owner.home("yard-1").join("done"), "").unwrap();
+    assert_eq!(changing.end().code(), Some(0));
+    owner.nothing_is_left();
+    assert!(kept().is_empty(), "after the run: {:?}", kept());
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(
+        err.contains("has no checkpoint for this worktree."),
+        "{err}"
+    );
+
+    // With a checkpoint, the old content is there once more, and in no other place.
+    run_in_yard(&owner, old);
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let saved = names(&store);
+    run_in_yard(&owner, "printf newer > note.txt");
+    let copies = kept();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with(&store), "{copies:?}");
+    assert_eq!(names(&store), saved, "a run has saved something");
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(fs::read_to_string(&note).unwrap(), word);
     owner.nothing_is_left();
 }
 
@@ -779,6 +887,20 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
         fs::read(visible_true).unwrap()
     );
 
+    // The control: an ordinary copy made without Sandyard follows them, and holds the other file.
+    let ordinary = owner.base.join("ordinary-copy");
+    let mut cp = Command::new("cp");
+    assert!(
+        cp.arg("-rL")
+            .args([&copy_dir, &ordinary])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let followed = ordinary.join("visible_env_link");
+    assert!(fs::symlink_metadata(&followed).unwrap().is_file());
+    assert_eq!(fs::read(followed).unwrap(), env_expected);
+
     let (cp1_code, cp1_out, cp1_err) = end(owner.sandyard().arg("checkpoint"));
     assert_eq!(cp1_code, Some(0), "{cp1_out}{cp1_err}");
 
@@ -813,6 +935,7 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
         fs::read_link(copy_dir.join("visible_env_link")).unwrap(),
         visible_env
     );
+    remove_kept(&checkpoints_dir, "000002");
 
     // Phase 2: Readable & writable host targets (`outside_dir`, `outside_file`, peerless
     // `outside_fifo`, fake `~/.ssh`, and `project`). Any read or write through `outside_fifo_link`
@@ -859,13 +982,13 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
         ("ssh_key_link", fake_key.as_path()),
         ("owner_project_link", project.as_path()),
     ] {
-        let saved = checkpoints_dir.join("000002").join(name);
+        let saved = checkpoints_dir.join("000003").join(name);
         assert!(
             fs::symlink_metadata(&saved)
                 .unwrap()
                 .file_type()
                 .is_symlink(),
-            "{name} must stay a symlink in checkpoint 000002"
+            "{name} must stay a symlink in checkpoint 000003"
         );
         assert_eq!(fs::read_link(&saved).unwrap(), target);
     }
@@ -940,6 +1063,11 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
     assert_eq!(snapshot(&fake_ssh), ssh_before);
     assert_eq!(snapshot(&project), project_before);
 
+    // The links are kept as links, and nothing behind them has come along.
+    let kept = checkpoints_dir.join("000004/added_after_project");
+    assert_eq!(fs::read_link(kept).unwrap(), project);
+    remove_kept(&checkpoints_dir, "000004");
+
     // Leave the saved checkpoints as the only remaining work.
     for untracked in [
         "for_second_cp.txt",
@@ -958,7 +1086,7 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
     // Positive control: `delete_canary` and the outside symlinks still exist in `checkpoints/`.
     assert!(!find_marker_no_follow(&checkpoints_dir, delete_canary).is_empty());
     assert!(
-        fs::symlink_metadata(checkpoints_dir.join("000002/outside_dir_link"))
+        fs::symlink_metadata(checkpoints_dir.join("000003/outside_dir_link"))
             .unwrap()
             .file_type()
             .is_symlink()
@@ -1019,6 +1147,72 @@ fn symlinks_outside_copy_are_never_followed_and_delete_removes_all_checkpoints()
     owner.nothing_is_left();
 }
 
+/// Every setting of Git that starts a program lies in the copy. The place of a yard is locked for its
+/// agent, so the test plants them from outside.
+#[test]
+fn checkpoint_and_undo_run_nothing_from_the_copy() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "echo '* filter=evil diff=evil' > .gitattributes");
+    let copy = sole_copy_dir(&owner.paths(), "yard-1");
+    let mark = owner.base.join("sprung");
+    // The second name is seen also when a trap runs in a yard, where the first place does not exist.
+    let touch = format!("touch {} sprung-here", mark.display());
+    let hooks = copy.join("planted-hooks");
+    fs::create_dir(&hooks).unwrap();
+    for hook in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        helpers::write(&hooks.join(hook), format!("#!/bin/sh\n{touch}\n"), 0o755);
+    }
+    let config = copy.join(".git/config");
+    let honest = fs::read_to_string(&config).unwrap();
+    let evil = format!(
+        "[core]\n\tfsmonitor = \"{touch}; false\"\n\tpager = \"{touch}\"\n\thooksPath = {}\n\
+         [filter \"evil\"]\n\tclean = \"{touch}; cat\"\n\tsmudge = \"{touch}; cat\"\n\
+         [diff \"evil\"]\n\ttextconv = \"{touch}; cat\"\n",
+        hooks.display()
+    );
+    fs::write(&config, honest + &evil).unwrap();
+    // The control: the owner's own Git in this folder runs them.
+    let ordinary_git_springs_it = || {
+        let _ = helpers::git::git_command(&copy).arg("status").output();
+        let here = copy.join("sprung-here");
+        let sprung = (mark.exists(), here.exists());
+        let _ = (fs::remove_file(&mark), fs::remove_file(&here));
+        sprung == (true, true)
+    };
+    let nothing_ran = |what: &str| {
+        let yard = owner.paths().yards_dir.join("yard-1");
+        assert!(!mark.exists(), "{what}");
+        let mut open = vec![yard];
+        while let Some(dir) = open.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                assert_ne!(entry.file_name(), "sprung-here", "{what}");
+                if entry.file_type().unwrap().is_dir() {
+                    open.push(entry.path());
+                }
+            }
+        }
+    };
+    assert!(ordinary_git_springs_it());
+
+    fs::write(copy.join("file"), "saved\n").unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    nothing_ran("checkpoint");
+    fs::write(copy.join("file"), "changed\n").unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    nothing_ran("undo");
+    // Both have done their work, and the traps are still armed.
+    assert_eq!(fs::read_to_string(copy.join("file")).unwrap(), "saved\n");
+    assert!(ordinary_git_springs_it());
+}
+
 #[test]
 fn disk_reserve_refuses_checkpoint_and_undo_before_crossing_reserve() {
     let _disk = exclusive_disk();
@@ -1072,7 +1266,7 @@ fn disk_reserve_refuses_checkpoint_and_undo_before_crossing_reserve() {
     assert_eq!(ok_code, Some(0), "{ok_out}{ok_err}");
 
     // Modify the copy, tighten `disk_reserve` again so `undo`'s fresh staging copy would cross it,
-    // and verify `undo` refuses cleanly without touching the copy or leaving `.new` behind.
+    // and verify `undo` refuses cleanly without touching the copy or leaving `.swap` behind.
     fs::write(copy_dir.join("after_cp.txt"), "keep-on-refused-undo\n").unwrap();
     let copy_before_refused_undo = snapshot(&copy_dir);
     let free_before_undo = available_bytes(&yard_dir);
@@ -1099,7 +1293,9 @@ fn disk_reserve_refuses_checkpoint_and_undo_before_crossing_reserve() {
     );
     assert_eq!(snapshot(&copy_dir), copy_before_refused_undo);
     assert!(
-        !names(&yard_dir).iter().any(|n| n.contains(".new")),
+        !names(&yard_dir)
+            .iter()
+            .any(|n| n.contains(".new") || n.contains(".swap")),
         "no leftover staging files may remain: {:?}",
         names(&yard_dir)
     );
@@ -1322,6 +1518,405 @@ fn interrupted_undo_leaves_whole_copy_and_worktrees_keep_separate_checkpoints() 
     owner.nothing_is_left();
 }
 
+/// A disk image that is mounted here until the end of the test.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    fn new(image: &Path, place: PathBuf) -> Self {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let mut mount = Command::new("sudo");
+        mount.args(["-n", "mount", "-o", "loop,nosuid,nodev"]);
+        assert!(mount.arg(image).arg(&place).status().unwrap().success());
+        Self(place)
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let mut end = Command::new("sudo");
+        let end = end.args(["-n", "umount"]).arg(&self.0).status();
+        if !end.is_ok_and(|s| s.success()) && !std::thread::panicking() {
+            panic!("the image is still mounted");
+        }
+    }
+}
+
+/// Runs one command on a disk of its own, takes what that disk has at the moment when the command has
+/// ended, and mounts it as after a loss of power. What only the memory had is missing there.
+fn after_a_power_loss(word: &str, look: impl Fn(&Path) -> PathBuf) {
+    if !may_flood() {
+        return;
+    }
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let share = owner.base.join("share");
+    let (image, crashed) = (owner.base.join("disk.img"), owner.base.join("crashed.img"));
+    File::create_new(&image).unwrap().set_len(1 << 30).unwrap();
+    let info = fs::metadata(&share).unwrap();
+    let root = format!("root_owner={}:{}", info.uid(), info.gid());
+    let mut make = Command::new("mkfs.ext4");
+    make.args(["-q", "-m", "0", "-E", &root]).arg(&image);
+    assert!(make.status().unwrap().success());
+    let _mount = Mounted::new(&image, share.clone());
+    owner.rules("[limits]\ndisk_reserve = \"64MiB\"\n");
+    run_in_yard(
+        &owner,
+        "for n in $(seq 40); do head -c 50000 /dev/urandom > saved-$n; done",
+    );
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let expected = snapshot(&sole_copy_dir(&owner.paths(), "yard-1"));
+    if word == "undo" {
+        let (code, _, err) = end(owner.sandyard().arg("checkpoint"));
+        assert_eq!(code, Some(0), "{err}");
+        run_in_yard(&owner, "rm saved-*");
+    }
+    // Everything before the command is on the disk, so only the command itself counts.
+    let mut sync = Command::new("/usr/bin/sync");
+    assert!(sync.arg("-f").arg(&share).status().unwrap().success());
+    let mut command = owner.sandyard();
+    let command = command.env_remove("SANDYARD_TEST_DISK").arg(word);
+    let (code, _, err) = end(command);
+    let mut take = Command::new("/usr/bin/cp");
+    take.args(["--sparse=always", "--"])
+        .args([&image, &crashed]);
+    assert!(take.status().unwrap().success());
+    assert_eq!(code, Some(0), "{err}");
+
+    // The control: the command itself has done its work.
+    assert!(snapshot(&look(&yard)) == expected, "{word} is not exact");
+    let place = owner.base.join("crashed");
+    fs::create_dir(&place).unwrap();
+    let after = Mounted::new(&crashed, place);
+    let found = snapshot(&look(&after.0.join(yard.strip_prefix(&share).unwrap())));
+    let files = |tree: &TreeSnapshot| tree.entries.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(files(&found), files(&expected), "names are missing");
+    let short = |(name, state): (&PathBuf, &EntryState)| {
+        let differs = found.entries.get(name) != Some(state);
+        differs.then(|| name.clone())
+    };
+    let short: Vec<_> = expected.entries.iter().filter_map(short).collect();
+    assert_eq!(short, [""; 0].map(PathBuf::from), "not whole after {word}");
+}
+
+/// A start on another branch with a full disk, on a disk of its own. The old copy, one that is kept
+/// already and the owner's checkpoint stay as they are, and the message says what the owner can remove.
+#[test]
+fn a_full_disk_loses_no_old_copy_and_names_those_that_are_kept() {
+    if !may_flood() {
+        return;
+    }
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let share = owner.base.join("share");
+    let image = owner.base.join("disk.img");
+    File::create_new(&image).unwrap().set_len(1 << 30).unwrap();
+    let info = fs::metadata(&share).unwrap();
+    let root = format!("root_owner={}:{}", info.uid(), info.gid());
+    let mut make = Command::new("mkfs.ext4");
+    make.args(["-q", "-m", "0", "-E", &root]).arg(&image);
+    assert!(make.status().unwrap().success());
+    let _mount = Mounted::new(&image, share.clone());
+    let project = owner.base.join("project");
+    fs::write(project.join(".gitignore"), "build\n").unwrap();
+    write_incompressible(&project.join("big"), 16 << 20);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-qm", "Big"]);
+    let reserve = |size: &str| owner.rules(&format!("[limits]\ndisk_reserve = \"{size}\"\n"));
+    reserve("64MiB");
+    run_in_yard(&owner, "true");
+    let (code, _, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{err}");
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let store = yard.join("checkpoints");
+    let copy = sole_copy_dir(&owner.paths(), "yard-1");
+    fs::write(copy.join("build"), "first\n").unwrap();
+    git(&project, &["switch", "-qc", "one"]);
+    run_in_yard(&owner, "true");
+    fs::write(copy.join("build"), "second\n").unwrap();
+    git(&project, &["switch", "-qc", "two"]);
+
+    let state = || (snapshot(&copy), snapshot(&store));
+    let before = state();
+    let filled = share.join("filled");
+    let leave = |free: u64| {
+        let _ = fs::remove_file(&filled);
+        let size = available_bytes(&share) - free;
+        let mut fill = Command::new("/usr/bin/fallocate");
+        let fill = fill.args(["-l", &size.to_string()]).arg(&filled).status();
+        assert!(fill.unwrap().success());
+    };
+    let refused = || {
+        let (code, out, err) = end(&mut owner.script("echo started"));
+        println!("{err}\n");
+        assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+        assert!(state() == before, "{err}");
+        err
+    };
+    // Below the reserve, as before: the check before the start refuses. Only the names of the old copies
+    // are new.
+    leave(32 << 20);
+    let err = refused();
+    let missing =
+        "refused: missing-protection\nThese checks of this computer failed: disk-reserve. ";
+    assert!(err.contains(missing), "{err}");
+    let kept = store.join("000002");
+    let way = format!("chmod -R u+rwX {0} && rm -rf {0} {0}.json", kept.display());
+    assert!(
+        err.contains("MiB, from the branch \"main\", with 1 entry"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("\n    {way}\n")), "{err}");
+    assert!(!err.contains("000001"), "{err}");
+    // The reserve is nearly nothing, so the disk is full in the middle of the new copy.
+    reserve("1MiB");
+    leave(6 << 20);
+    refused();
+    assert_eq!(
+        names(&store),
+        ["000001", "000001.json", "000002", "000002.json"]
+    );
+
+    // With room again, the same start goes on, and both old copies are there.
+    fs::remove_file(&filled).unwrap();
+    let (_, err) = run_in_yard(&owner, "test ! -e build");
+    assert!(
+        err.contains("The old copy is kept, because it holds 1 entry"),
+        "{err}"
+    );
+    let kept = |id: &str| fs::read_to_string(store.join(id).join("build")).unwrap();
+    assert_eq!(
+        (kept("000002"), kept("000003")),
+        ("first\n".into(), "second\n".into())
+    );
+    // The command of the message takes exactly one away.
+    let done = Command::new("/bin/sh").args(["-c", &way]).status();
+    assert!(done.unwrap().success());
+    assert_eq!(
+        names(&store),
+        ["000001", "000001.json", "000003", "000003.json"]
+    );
+    run_in_yard(&owner, "true");
+}
+
+/// An agent can have made any number of names, and a folder that nobody may read. The refusal comes soon
+/// all the same, and after its commands the next start leaves the yard tidy.
+#[test]
+fn a_full_disk_does_not_wait_for_a_large_old_copy() {
+    if !may_flood() {
+        return;
+    }
+    let _disk = exclusive_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    fs::write(project.join(".gitignore"), "build\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-qm", "Ignore"]);
+    run_in_yard(&owner, "true");
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let store = yard.join("checkpoints");
+    let copy = sole_copy_dir(&owner.paths(), "yard-1");
+    // 120,000 names of three files.
+    let build = copy.join("build");
+    fs::create_dir(&build).unwrap();
+    for file in 0..3 {
+        let first = build.join(format!("{file}"));
+        fs::write(&first, "x").unwrap();
+        for name in 0..40_000 {
+            fs::hard_link(&first, build.join(format!("{file}-{name}"))).unwrap();
+        }
+    }
+    git(&project, &["switch", "-qc", "one"]);
+    run_in_yard(&owner, "true");
+    fs::create_dir_all(copy.join("build/closed")).unwrap();
+    fs::write(copy.join("build/closed/file"), "x").unwrap();
+    git(&project, &["switch", "-qc", "two"]);
+    run_in_yard(&owner, "true");
+    let closed = store.join("000002/build/closed");
+    fs::set_permissions(&closed, Permissions::from_mode(0o000)).unwrap();
+
+    owner.rules(&format!(
+        "[limits]\ndisk_reserve = \"{}B\"\n",
+        available_bytes(&yard) + (1 << 30)
+    ));
+    let begin = std::time::Instant::now();
+    let (code, out, err) = end(&mut owner.script("echo started"));
+    let time = begin.elapsed();
+    println!("{time:?}\n{err}");
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(time < Duration::from_secs(20), "{time:?}");
+    assert!(err.contains("\n  more than "), "{err}");
+    assert!(
+        err.contains("\n  of unknown size, from the branch \"one\""),
+        "{err}"
+    );
+    let commands = err.lines().filter(|line| line.starts_with("    chmod "));
+    let commands: Vec<_> = commands.collect();
+    assert_eq!(commands.len(), 2, "{err}");
+    // `checkpoint` names them too.
+    let (code, _, said) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{said}");
+    assert!(said.contains("refused: disk-reserve-low\n"), "{said}");
+    assert!(
+        commands.iter().all(|command| said.contains(command)),
+        "{said}"
+    );
+    for command in commands {
+        let done = Command::new("/bin/sh").args(["-c", command]).status();
+        assert!(done.unwrap().success(), "{command}");
+    }
+    owner.rules("[limits]\ndisk_reserve = \"1MiB\"\n");
+    run_in_yard(&owner, "true");
+    assert!(!store.exists(), "{:?}", names(&store));
+}
+
+#[test]
+fn a_checkpoint_is_whole_after_a_power_loss() {
+    after_a_power_loss("checkpoint", |yard| yard.join("checkpoints/000001"));
+}
+
+#[test]
+fn a_restored_copy_is_whole_after_a_power_loss() {
+    after_a_power_loss("undo", |yard| {
+        let is_copy = |name: &String| name.starts_with("copy-") && !name.contains('.');
+        yard.join(names(yard).into_iter().find(is_copy).unwrap())
+    });
+}
+
+/// `land` ended after the merge and before its note. `undo` clears the review, by which every other
+/// command sees that. So it writes that note first, and no later `land` speaks of an interruption.
+#[test]
+fn undo_finishes_an_interrupted_landing_first() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let sandyard = |word: &str| {
+        let (code, out, err) = end(owner.sandyard().arg(word));
+        assert_eq!(code, Some(0), "{word}: {out}{err}");
+        out
+    };
+    run_in_yard(&owner, "true");
+    let note = sole_copy_dir(&owner.paths(), "yard-1").with_extension("json");
+    let interrupted = |name: &str| {
+        run_in_yard(
+            &owner,
+            &format!("echo agent > {name}; git add {name}; git commit -qm {name}"),
+        );
+        sandyard("diff");
+        let mut before = read_copy_metadata(&note).unwrap();
+        sandyard("land");
+        before.landing_started = before.reviewed_commit.clone();
+        write_copy_metadata(&note, &before).unwrap();
+    };
+    let there = "An earlier `sandyard land` has already landed 1 commit on your branch \"main\".";
+    let no_mark = || assert_eq!(read_copy_metadata(&note).unwrap().landing_started, None);
+
+    sandyard("checkpoint");
+    interrupted("one");
+    let said = sandyard("undo");
+    assert!(said.starts_with(there), "{said}");
+    assert!(said.contains("Restored checkpoint 000001"), "{said}");
+    no_mark();
+
+    // The checkpoint can have the mark too, when it was saved before anybody finished the landing.
+    interrupted("two");
+    sandyard("checkpoint");
+    assert!(sandyard("land").starts_with(there));
+    no_mark();
+    let said = sandyard("undo");
+    assert!(said.starts_with("Restored checkpoint 000002"), "{said}");
+    no_mark();
+
+    // An edit of the owner that no commit touches stops no landing.
+    run_in_yard(
+        &owner,
+        "echo agent > three; git add three; git commit -qm three",
+    );
+    sandyard("diff");
+    fs::write(project.join("file"), "owner\n").unwrap();
+    assert!(sandyard("land").starts_with("Landed 1 commit"));
+    assert_eq!(fs::read(project.join("file")).unwrap(), b"owner\n");
+}
+
+/// `undo` puts an older copy in the place of one whose commits have landed. While nobody can wait for
+/// the disk of the project, the present copy stays.
+#[test]
+fn undo_keeps_a_copy_with_landed_commits_until_the_disk_has_them() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let sandyard = |word: &str| {
+        let (code, out, err) = end(owner.sandyard().arg(word));
+        assert_eq!(code, Some(0), "{word}: {out}{err}");
+    };
+    run_in_yard(&owner, "true");
+    sandyard("checkpoint");
+    run_in_yard(&owner, "echo 1 > one; git add one; git commit -qm one");
+    sandyard("diff");
+    sandyard("land");
+    // The `land` of an older Sandyard has not waited.
+    let note = sole_copy_dir(&owner.paths(), "yard-1").with_extension("json");
+    let mut old = read_copy_metadata(&note).unwrap();
+    old.landed.as_mut().unwrap().on_disk = false;
+    write_copy_metadata(&note, &old).unwrap();
+    let packs = owner.base.join("project/.git/objects/pack");
+    assert_eq!(names(&packs), [""; 0], "Git needs what is in it");
+    // Git goes on without its packs, and nobody can open the folder to wait for its disk.
+    fs::set_permissions(&packs, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    fs::set_permissions(&packs, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("/objects/pack\": Permission denied"), "{err}");
+    assert!(err.contains("The agent's copy is as it was."), "{err}");
+    let copy = sole_copy_dir(&owner.paths(), "yard-1");
+    assert!(copy.join("one").exists());
+    sandyard("undo");
+    assert!(!copy.join("one").exists());
+}
+
+/// Between the lock of the command and the lock of its service, a `land` can end before its note.
+#[test]
+fn undo_finishes_a_landing_that_was_interrupted_after_its_first_look() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let sandyard = |word: &str| {
+        let (code, out, err) = end(owner.sandyard().arg(word));
+        assert_eq!(code, Some(0), "{word}: {out}{err}");
+    };
+    run_in_yard(&owner, "true");
+    sandyard("checkpoint");
+    run_in_yard(&owner, "echo agent > one; git add one; git commit -qm one");
+    let note = sole_copy_dir(&owner.paths(), "yard-1").with_extension("json");
+    sandyard("diff");
+    let mut before = read_copy_metadata(&note).unwrap();
+    sandyard("land");
+    let landed = read_copy_metadata(&note).unwrap().landed;
+    assert!(landed.is_some());
+    before.landing_started = before.reviewed_commit.clone();
+
+    let mut undo = owner.sandyard();
+    undo.arg("undo")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let service = vec!["/usr/bin/systemd-run".into()];
+    let (undo, tracer) = hang_git_asking(&mut undo, service);
+    if tracer.found().is_none() {
+        let saw = tracer.end();
+        let (_, out, err) = words(output_of(undo));
+        panic!("no service: {saw}: {out}{err}");
+    }
+    write_copy_metadata(&note, &before).unwrap();
+    tracer.go();
+    tracer.join();
+    let (code, out, err) = words(output_of(undo));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let there = "An earlier `sandyard land` has already landed 1 commit on your branch \"main\".";
+    assert!(out.starts_with(there), "{out}");
+    assert!(out.contains("Restored checkpoint 000001"), "{out}");
+    let after = read_copy_metadata(&note).unwrap();
+    assert_eq!(after.landing_started, None);
+    // `undo` keeps what it knows about a landing that the restored copy does not have.
+    assert_eq!(after.landed, landed);
+}
+
 #[test]
 fn depth_limit_and_hardlink_dedupe_in_checkpoint_and_undo() {
     let _disk = exclusive_disk();
@@ -1435,9 +2030,12 @@ fn depth_limit_and_hardlink_dedupe_in_checkpoint_and_undo() {
     );
 
     // Even when the live copy has >512 levels, `sandyard undo` inspects the clean saved checkpoint
-    // (000002) and replaces + removes the 513-level live copy cleanly.
+    // (000003) and replaces the 513-level live copy cleanly. Nobody can look through that one, so it is
+    // kept.
     let (undo_deep_code, undo_deep_out, undo_deep_err) = end(owner.sandyard().arg("undo"));
     assert_eq!(undo_deep_code, Some(0), "{undo_deep_out}{undo_deep_err}");
+    let unclear = "is kept, because it holds something that Sandyard could not read. ";
+    assert!(undo_deep_out.contains(unclear), "{undo_deep_out}");
     let restored_copy = sole_copy_dir(&owner.paths(), "yard-1");
     assert!(!restored_copy.join("d/".repeat(512)).exists());
     assert_eq!(
@@ -1459,6 +2057,7 @@ fn test_git_calls_disable_auto_maintenance_and_auto_gc() {
     let plain_git_with_global = |repo: &Path, global: &Path, args: &[&str]| {
         let out = Command::new("/usr/bin/git")
             .env_clear()
+            .envs([helpers::git::CEILING])
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/nonexistent")
             .env("GIT_CONFIG_GLOBAL", global)
@@ -1982,6 +2581,29 @@ fn every_test_starts_git_through_the_shared_helper() {
     );
 }
 
+/// A damaged list of denied servers stops each start, and nothing that needs no server: the owner
+/// can still look at this computer and save the work.
+#[test]
+fn a_damaged_exclusion_stops_a_start_and_no_check_and_no_checkpoint() {
+    let Some(owner) = Owner::new() else { return };
+    let _disk = shared_disk();
+    run_in_yard(&owner, "echo work > work");
+    let (code, _, err) = end(owner.sandyard().args(["deny", "--global", "one.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    let store = owner.base.join("share/sandyard/denials/global.json");
+    let good = fs::read(&store).unwrap();
+    fs::write(&store, "{broken").unwrap();
+    let (code, _, err) = end(&mut owner.script("true"));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "the control: {err}");
+    assert!(err.contains("global.json"), "{err}");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let (_, out, err) = end(owner.sandyard().arg("check"));
+    assert!(out.contains("\ndisk-reserve: "), "{out}\n{err}");
+    fs::write(&store, good).unwrap();
+    run_in_yard(&owner, "cat work");
+}
+
 #[test]
 fn unreadable_checkpoint_store_blocks_delete() {
     let _disk = shared_disk();
@@ -2083,6 +2705,55 @@ fn missing_checkpoint_note_blocks_delete() {
     }
     assert!(!err.contains("sandyard undo"), "{err}");
     assert_eq!(snapshot(&saved), before);
+    owner.nothing_is_left();
+}
+
+/// The note of a checkpoint is gone, for example because somebody has begun to move a damaged one away.
+/// `undo` and `checkpoint` refuse and name the folder, and they delete nothing in it. With the note back
+/// the checkpoint comes back.
+#[test]
+fn undo_and_checkpoint_keep_a_checkpoint_without_its_note() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    run_in_yard(&owner, "echo 'only here' > draft");
+    let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let (saved, note) = (store.join("000001"), store.join("000001.json"));
+    let draft = sole_copy_dir(&owner.paths(), "yard-1").join("draft");
+    fs::remove_file(&draft).unwrap();
+    let aside = owner.base.join("aside.json");
+    fs::rename(&note, &aside).unwrap();
+    let before = snapshot(&saved);
+
+    for args in [
+        &["undo", "--checkpoint", "1"][..],
+        &["undo"],
+        &["checkpoint"],
+    ] {
+        let (code, out, err) = end(owner.sandyard().args(args));
+        assert!(saved.is_dir(), "{args:?} has deleted the checkpoint: {err}");
+        assert_eq!(snapshot(&saved), before, "{args:?}");
+        assert_eq!(
+            (code, &*out),
+            (Some(REFUSAL_EXIT_CODE), ""),
+            "{args:?}: {err}"
+        );
+        for expected in [
+            "sandyard: refused: unsafe-folder\n",
+            "Checkpoint metadata file is missing.",
+            saved.to_str().unwrap(),
+            "Put its note 000001.json back beside it",
+        ] {
+            assert!(err.contains(expected), "{args:?}: no {expected}: {err}");
+        }
+        assert!(!draft.exists(), "{args:?}");
+    }
+
+    fs::rename(&aside, &note).unwrap();
+    let (code, out, err) = end(owner.sandyard().args(["undo", "--checkpoint", "1"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(fs::read_to_string(&draft).unwrap(), "only here\n");
     owner.nothing_is_left();
 }
 

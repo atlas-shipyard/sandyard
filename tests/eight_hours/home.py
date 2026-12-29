@@ -38,6 +38,7 @@ def stop(text):
 def git(folder, *words, **more):
     """Git without any settings of a person, and without what a project could switch on."""
     env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_CEILING_DIRECTORIES": "/proc/self/cwd/..",
            "GIT_AUTHOR_DATE": DATE, "GIT_COMMITTER_DATE": DATE, "GIT_OPTIONAL_LOCKS": "0"}
     quiet = [
         "-c", "core.hooksPath=/dev/null",

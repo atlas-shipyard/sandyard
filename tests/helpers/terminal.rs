@@ -6,9 +6,9 @@ use sandyard::{folders::ensure_private_dir, terminal::*, types::*, yards::*};
 use std::{
     env,
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -17,6 +17,8 @@ use std::{
 };
 
 const ROLE: &str = "SANDYARD_TEST_LAUNCHER";
+/// Makes the launcher come later, as `sandyard attach` does.
+pub const LATER: &str = "SANDYARD_TEST_ATTACH";
 /// A start can take more than 20 s on a busy machine (debug `nono` checksums and 30 s start limits).
 pub const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -26,6 +28,23 @@ pub fn until(what: &str, mut question: impl FnMut() -> bool) {
     while !question() {
         assert!(Instant::now() < end, "waited in vain: {what}");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Reads once, for at most `limit` in all.
+///
+/// An interruption, for example at the end of a child of another test, says nothing about the
+/// other side. So this reads again for the time that is left.
+pub fn read_within(mut socket: &UnixStream, limit: Duration) -> io::Result<usize> {
+    let end = Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        // A time limit of zero is refused.
+        socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        match socket.read(&mut [0; 8]) {
+            Err(e) if e.kind() == ErrorKind::Interrupted && !left.is_zero() => {}
+            result => return result,
+        }
     }
 }
 
@@ -63,7 +82,13 @@ pub struct Window {
     outer: File,
     inner: File,
     seen: Vec<u8>,
+    columns: Option<u16>,
+    /// How often a launcher has asked for the width of a letter.
+    pub asked: usize,
 }
+
+/// How a launcher asks the terminal whether it reads UTF-8.
+const QUESTION: &[u8] = "\x1b7\r\x1b[20C\u{e7}\x1b[6n\r\x1b[20C  \x1b8".as_bytes();
 
 impl Window {
     pub fn new(rows: u16, cols: u16) -> Self {
@@ -80,9 +105,39 @@ impl Window {
             outer,
             inner,
             seen: Vec::new(),
+            columns: Some(1),
+            asked: 0,
         };
         window.resize(rows, cols);
+        window.reads_utf8(true);
         window
+    }
+
+    /// Whether this window says that it reads UTF-8, as terminal programs do.
+    pub fn reads_utf8(&self, yes: bool) {
+        // SAFETY: the structure holds only numbers, and it is live during both calls.
+        unsafe {
+            let mut modes: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.inner.as_raw_fd(), &raw mut modes), 0);
+            match yes {
+                true => modes.c_iflag |= libc::IUTF8,
+                false => modes.c_iflag &= !libc::IUTF8,
+            }
+            let done = libc::tcsetattr(self.inner.as_raw_fd(), libc::TCSANOW, &raw const modes);
+            assert_eq!(done, 0);
+        }
+    }
+
+    /// In how many columns this window shows `ç`: one if it reads UTF-8. With none it does not answer,
+    /// as a terminal that knows no questions.
+    #[allow(dead_code)]
+    pub fn shows_in(&mut self, columns: Option<u16>) {
+        self.columns = columns;
+    }
+
+    /// What this window answers.
+    pub fn answer(columns: u16) -> String {
+        format!("\x1b[7;{}R", 21 + columns)
     }
 
     /// The path of the terminal, such as `/dev/pts/5`.
@@ -209,7 +264,17 @@ impl Window {
         if found {
             let mut buffer = [0; 4096];
             let n = self.outer.read(&mut buffer).unwrap();
+            // Only the end is new. A look at megabytes with each read would make this window slow.
+            let from = self.seen.len().saturating_sub(QUESTION.len() - 1);
             self.seen.extend(&buffer[..n]);
+            let question = |w: &[u8]| w == QUESTION;
+            while let Some(at) = self.seen[from..].windows(QUESTION.len()).position(question) {
+                self.seen.drain(from + at..from + at + QUESTION.len());
+                self.asked += 1;
+                if let Some(columns) = self.columns {
+                    self.type_in(&Self::answer(columns));
+                }
+            }
         }
         found
     }
@@ -236,16 +301,41 @@ impl Window {
 
     /// The same, but the input, the output or the error output (0, 1 or 2) is no terminal.
     pub fn start_without(&self, command: &mut Command, part: usize) -> Guard {
-        self.connect(command);
-        match part {
-            0 => command.stdin(Stdio::null()),
-            1 => command.stdout(Stdio::null()),
-            _ => command.stderr(Stdio::null()),
-        };
-        Guard(command.spawn().unwrap())
+        let mut others = [None, None, None];
+        others[part] = Some(Stdio::null());
+        self.start_with(command, others)
     }
 
+    /// The same, but with these in place of the input, the output and the error output. The
+    /// program is still in front of this window, as the command of a shell is whose input or
+    /// output goes somewhere else.
+    pub fn start_with(&self, command: &mut Command, others: [Option<Stdio>; 3]) -> Guard {
+        self.connect(command);
+        let window = others.iter().position(Option::is_none).unwrap();
+        let [input, output, errors] = others;
+        if let Some(file) = input {
+            command.stdin(file);
+        }
+        if let Some(file) = output {
+            command.stdout(file);
+        }
+        if let Some(file) = errors {
+            command.stderr(file);
+        }
+        Guard(terminal_of(command, window as i32).spawn().unwrap())
+    }
+
+    /// One more way into this window, as a program has that was started somewhere else and writes
+    /// here.
+    pub fn door(&self) -> File {
+        self.inner.try_clone().unwrap()
+    }
+
+    /// The locale fits the window, unless the test has chosen one.
     fn connect(&self, command: &mut Command) {
+        if !command.get_envs().any(|(name, _)| name == "LC_ALL") {
+            command.env("LC_ALL", "C.UTF-8");
+        }
         let file = || Stdio::from(self.inner.try_clone().unwrap());
         command.stdin(file()).stdout(file()).stderr(file());
     }
@@ -253,9 +343,14 @@ impl Window {
 
 /// Makes the input of the program its own terminal. The starter does this in a yard.
 pub fn own_terminal(command: &mut Command) -> &mut Command {
-    let take = || {
+    terminal_of(command, 0)
+}
+
+/// Makes this one of the three of the program its own terminal, with the program in front of it.
+fn terminal_of(command: &mut Command, fd: libc::c_int) -> &mut Command {
+    let take = move || {
         // SAFETY: both calls take plain numbers.
-        if unsafe { libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 } {
+        if unsafe { libc::setsid() < 0 || libc::ioctl(fd, libc::TIOCSCTTY, 0) < 0 } {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
@@ -321,8 +416,11 @@ pub fn launcher_role() {
 
 fn launch(base: &Path) {
     let socket = base.join("run".repeat(40)).join("socket");
-    let outcome = try_lock_yard(&base.join("yard"))
-        .and_then(|lock| handoff_yard_lock(&socket, lock))
+    let channel = match env::var_os(LATER) {
+        Some(_) => open_attach_session(&socket, true),
+        None => try_lock_yard(&base.join("yard")).and_then(|lock| handoff_yard_lock(&socket, lock)),
+    };
+    let outcome = channel
         .and_then(|channel| connect_launcher_channel(channel, || eprintln!("{START_MESSAGE}")));
     fs::write(base.join("outcome"), serde_json::to_vec(&outcome).unwrap()).unwrap();
 }
@@ -343,6 +441,7 @@ pub fn ended(code: i32) -> SupervisorMessage {
     SupervisorMessage::Ended {
         end: RunEnd {
             reason: EndReason::CommandExited,
+            memory_cause: None,
             exit_code: Some(code),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -354,24 +453,33 @@ pub fn ended(code: i32) -> SupervisorMessage {
 
 /// Sends one open file, as the launcher does with the lock.
 pub fn send_file(to: &UnixStream, data: &[u8], file: &File) {
-    let number = file.as_raw_fd();
+    send_files(to, data, [file.as_fd()]);
+}
+
+/// Sends open files with one message.
+pub fn send_files<const N: usize>(to: &UnixStream, data: &[u8], files: [BorrowedFd; N]) {
+    let numbers = files.map(|file| file.as_raw_fd());
+    let size = size_of_val(&numbers) as u32;
     let mut part = libc::iovec {
         iov_base: data.as_ptr().cast_mut().cast(),
         iov_len: data.len(),
     };
-    let mut control = [0usize; 4];
-    // SAFETY: the buffers are live, aligned and large enough for one descriptor.
+    let mut control = [0usize; 8];
+    // SAFETY: the buffers are live and aligned, and the size is checked before the numbers go in.
     unsafe {
         let mut message: libc::msghdr = std::mem::zeroed();
         message.msg_iov = &raw mut part;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = libc::CMSG_SPACE(4) as usize;
+        message.msg_controllen = libc::CMSG_SPACE(size) as usize;
+        assert!(message.msg_controllen <= size_of_val(&control));
         let head = libc::CMSG_FIRSTHDR(&raw const message);
         (*head).cmsg_level = libc::SOL_SOCKET;
         (*head).cmsg_type = libc::SCM_RIGHTS;
-        (*head).cmsg_len = libc::CMSG_LEN(4) as usize;
-        libc::CMSG_DATA(head).cast::<i32>().write_unaligned(number);
+        (*head).cmsg_len = libc::CMSG_LEN(size) as usize;
+        libc::CMSG_DATA(head)
+            .cast::<[i32; N]>()
+            .write_unaligned(numbers);
         let sent = libc::sendmsg(to.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL);
         assert_eq!(sent, data.len() as isize);
     }

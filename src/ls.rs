@@ -1,10 +1,11 @@
 //! `sandyard ls`: lists every yard on this computer, as a table or as versioned JSON.
 //!
-//! This command never starts a yard, never executes anything inside a yard, never takes a yard
-//! lock, and never runs Git in a yard's copy. Unlanded commits are counted in the receiving
-//! repository only, with [`SafeGit::own`].
+//! This command never starts a yard, never executes anything inside a yard, never holds up another
+//! command, and never runs Git in a yard's copy. Of a folder without a final name it asks for a
+//! moment, with a shared lock, whether somebody works on it. Unlanded commits are counted in the
+//! receiving repository only, with [`SafeGit::own`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -15,17 +16,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::escape::escape_untrusted;
+use crate::escape::{escape_already_escaped, escape_untrusted};
 use crate::folders::{
     at, child, error, open_checked_file, optional_anchor, pinned, private, refuse,
 };
+use crate::publish::{PublishedPort, read_published_ports};
 use crate::safe_git::SafeGit;
 use crate::service::{manager, unit_name_for_run};
 use crate::types::{
     CopyMetadata, LogEvent, PresetKind, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
     Timestamp, YardId,
 };
-use crate::yards::{names, optional, read_copy_metadata, regular, resolved};
+use crate::yards::{
+    Unnamed, first_start_goes_on, names, optional, read_copy_metadata, regular, resolved, unnamed,
+};
 
 /// Maximum bytes read from a yard's `identity` file (matches `yards.rs`).
 const MAX_IDENTITY_BYTES: u64 = 65_536;
@@ -70,6 +74,11 @@ pub enum YardState {
     Stale,
     Broken,
     Unknown,
+    /// The first start of the yard was cut off before the yard had its name, for example by a
+    /// crash. `sandyard delete --yard NAME` takes it.
+    Interrupted,
+    /// The first start of the yard goes on. The yard gets its name when its command starts.
+    Starting,
 }
 
 impl YardState {
@@ -80,6 +89,8 @@ impl YardState {
             Self::Stale => "stale",
             Self::Broken => "broken",
             Self::Unknown => "unknown",
+            Self::Interrupted => "interrupted",
+            Self::Starting => "starting",
         }
     }
 }
@@ -91,6 +102,15 @@ pub struct YardEntry {
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub worktrees: Vec<String>,
+    /// True when [`path_for_json`] had to escape a project path that is not UTF-8.
+    #[serde(skip)]
+    pub project_made_safe: bool,
+    /// True when [`path_for_json`] had to escape a worktree path that is not UTF-8.
+    #[serde(skip)]
+    pub worktree_made_safe: bool,
+    /// Parallel to [`Self::worktrees`]: true when that path was escaped from bytes that are not UTF-8.
+    #[serde(skip)]
+    pub worktrees_made_safe: Vec<bool>,
     pub kind: YardKind,
     pub agent: Option<PresetKind>,
     pub state: YardState,
@@ -98,7 +118,12 @@ pub struct YardEntry {
     pub run: Option<RunId>,
     pub started_at: Option<Timestamp>,
     pub memory_bytes: Option<u64>,
+    pub memory_guaranteed_bytes: Option<u64>,
+    pub memory_limit_bytes: Option<u64>,
+    pub ports: Option<Vec<PublishedPort>>,
     pub unlanded_commits: Option<u64>,
+    pub blocked_connections: Option<u64>,
+    pub blocked_connections_more: bool,
     pub disk_bytes: Option<u64>,
     pub disk_bytes_more: bool,
 }
@@ -108,6 +133,9 @@ pub struct YardEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LsOutput {
     pub yards: Vec<YardEntry>,
+    /// Estimated number of additional yards with default limits that fit right now, based on
+    /// guaranteed parts of living yards and available host memory. `None` when not known.
+    pub more_yards_fit: Option<u64>,
 }
 
 /// Copy of the `identity` file layout written by `yards.rs`.
@@ -121,6 +149,7 @@ struct YardIdentity {
 
 struct CopyRecord {
     worktree: String,
+    worktree_made_safe: bool,
     meta: CopyMetadata,
     modified: Option<SystemTime>,
 }
@@ -132,11 +161,15 @@ enum RunStatus {
         run_id: RunId,
         started_at: Timestamp,
         memory_bytes: Option<u64>,
+        memory_guaranteed_bytes: Option<u64>,
+        memory_limit_bytes: Option<u64>,
     },
     Stale {
         run_id: RunId,
         started_at: Option<Timestamp>,
         memory_bytes: Option<u64>,
+        memory_guaranteed_bytes: Option<u64>,
+        memory_limit_bytes: Option<u64>,
         reason: String,
     },
 }
@@ -148,21 +181,29 @@ enum UnlandedResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiskUsage {
-    bytes: u64,
-    more: bool,
+pub(crate) enum CountMode {
+    /// Allocated blocks, as `sandyard ls` has always counted.
+    Blocks,
+    /// The apparent length of regular files only, as `sandyard prune` counts.
+    Apparent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskUsage {
+    pub(crate) bytes: u64,
+    pub(crate) more: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LsLimits {
-    max_walk_depth: usize,
-    max_walk_entries: usize,
-    max_walk_duration: Duration,
-    max_total_duration: Duration,
+pub(crate) struct LsLimits {
+    pub(crate) max_walk_depth: usize,
+    pub(crate) max_walk_entries: usize,
+    pub(crate) max_walk_duration: Duration,
+    pub(crate) max_total_duration: Duration,
 }
 
 impl LsLimits {
-    const fn standard() -> Self {
+    pub(crate) const fn standard() -> Self {
         Self {
             max_walk_depth: MAX_WALK_DEPTH,
             max_walk_entries: MAX_WALK_ENTRIES,
@@ -172,7 +213,7 @@ impl LsLimits {
     }
 }
 
-struct WalkBudget {
+pub(crate) struct WalkBudget {
     max_depth: usize,
     max_entries: usize,
     deadline: Instant,
@@ -181,7 +222,7 @@ struct WalkBudget {
 }
 
 impl WalkBudget {
-    fn from_limits(limits: LsLimits, now: Instant, overall_deadline: Instant) -> Self {
+    pub(crate) fn from_limits(limits: LsLimits, now: Instant, overall_deadline: Instant) -> Self {
         let walk_deadline = now
             .checked_add(limits.max_walk_duration)
             .map_or(overall_deadline, |d| d.min(overall_deadline));
@@ -194,7 +235,7 @@ impl WalkBudget {
         }
     }
 
-    fn limit_exhausted(&self) -> bool {
+    pub(crate) fn limit_exhausted(&self) -> bool {
         self.entries_seen >= self.max_entries || Instant::now() >= self.deadline
     }
 
@@ -236,7 +277,7 @@ pub fn write_ls(paths: &SandyardPaths, json: bool, out: &mut impl Write) -> Sand
     }
 }
 
-/// Reads every yard on this computer without taking locks or executing code in any yard.
+/// Reads every yard on this computer without holding up a command or executing code in any yard.
 ///
 /// Problems with an individual yard (unsafe permissions, missing or corrupt metadata, unreachable
 /// user systemd for a leftover lock) produce a `broken` entry for that yard instead of hiding the
@@ -252,12 +293,19 @@ fn collect_yards_with_clock(
     limits: LsLimits,
     now: &mut dyn FnMut() -> Instant,
 ) -> SandyardResult<LsOutput> {
-    let overall_deadline = now() + limits.max_total_duration;
     let paths = resolved(paths)?;
     let Some(yards_root) = optional_anchor(&paths.yards_dir)? else {
-        return Ok(LsOutput { yards: Vec::new() });
+        let services = query_all_services();
+        let more_yards_fit = compute_more_yards_fit(&paths, services.as_ref().ok());
+        return Ok(LsOutput {
+            yards: Vec::new(),
+            more_yards_fit,
+        });
     };
     private(&yards_root).map_err(at(&paths.yards_dir))?;
+    let services = query_all_services();
+    let more_yards_fit = compute_more_yards_fit(&paths, services.as_ref().ok());
+    let overall_deadline = now() + limits.max_total_duration;
 
     let reviews_root = match optional_anchor(&paths.reviews_dir)? {
         Some(dir) => {
@@ -268,11 +316,27 @@ fn collect_yards_with_clock(
     };
 
     let mut yards = Vec::new();
-    for name in names(&yards_root).map_err(at(&paths.yards_dir))? {
-        let Ok(yard_id) = YardId::new(&name) else {
+    let all = names(&yards_root).map_err(at(&paths.yards_dir))?;
+    for name in &all {
+        // The first copy of a yard has a temporary name until its command starts.
+        let first = name
+            .strip_prefix(".tmp-")
+            .filter(|id| !all.iter().any(|other| other == id));
+        let Ok(yard_id) = YardId::new(first.unwrap_or(name)) else {
             continue;
         };
         let current = now();
+        if first.is_some() {
+            yards.extend(collect_first_start(
+                &yards_root,
+                name,
+                yard_id,
+                limits,
+                current,
+                overall_deadline,
+            ));
+            continue;
+        }
         if current >= overall_deadline {
             yards.push(unknown_timed_out_yard(yard_id));
             continue;
@@ -281,6 +345,7 @@ fn collect_yards_with_clock(
             &paths,
             &yards_root,
             reviews_root.as_ref(),
+            &services,
             yard_id,
             limits,
             current,
@@ -290,13 +355,18 @@ fn collect_yards_with_clock(
         }
     }
 
-    Ok(LsOutput { yards })
+    Ok(LsOutput {
+        yards,
+        more_yards_fit,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_one_yard(
     paths: &SandyardPaths,
     yards_root: &File,
     reviews_root: Option<&File>,
+    services: &SandyardResult<HashMap<String, ServiceInfo>>,
     yard_id: YardId,
     limits: LsLimits,
     started_yard: Instant,
@@ -314,29 +384,53 @@ fn collect_one_yard(
 
     let mut problems: Vec<String> = Vec::new();
 
-    let (project, agent) = match read_identity(&yard_dir) {
-        Ok(Some(identity)) => (Some(project_root(&identity.project)), identity.preset),
+    let (project, project_made_safe, agent) = match read_identity(&yard_dir) {
+        Ok(Some(identity)) => {
+            let (root, made_safe) = project_root(&identity.project);
+            (Some(root), made_safe, identity.preset)
+        }
         Ok(None) => {
             problems.push("missing identity file".to_owned());
-            (None, None)
+            (None, false, None)
         }
         Err(e) => {
             problems.push(format!("identity: {}", e.message));
-            (None, None)
+            (None, false, None)
         }
     };
 
     let (copies, copy_problems) = read_copies(&yard_dir, &yard_path);
     problems.extend(copy_problems);
-    let (worktree, worktrees) = summarize_worktrees(&copies);
+    let (worktree, worktrees, worktree_made_safe, worktrees_made_safe) =
+        summarize_worktrees(&copies);
 
-    let status = match inspect_run(paths, &yard_dir, &yard_path, &yard_id, overall_deadline) {
+    let status = match inspect_run(
+        paths,
+        &yard_dir,
+        &yard_path,
+        &yard_id,
+        services,
+        overall_deadline,
+    ) {
         Ok(status) => status,
         Err(e) => {
             problems.push(e.message);
             RunStatus::Stopped
         }
     };
+
+    let active_run = match &status {
+        RunStatus::Running { run_id, .. } | RunStatus::Stale { run_id, .. } => Some(run_id),
+        RunStatus::Stopped => None,
+    };
+    let (blocked_connections, blocked_connections_more) = count_blocked_connections(
+        paths,
+        &yard_dir,
+        &yard_id,
+        active_run,
+        matches!(status, RunStatus::Running { .. }),
+        overall_deadline,
+    );
 
     let review_repo_dir = paths.review_repo_dir(&yard_id);
     let (unlanded_commits, review_dir_safe) =
@@ -356,80 +450,102 @@ fn collect_one_yard(
         limits,
         started_yard,
         overall_deadline,
+        CountMode::Blocks,
     );
     if !review_dir_safe {
         disk.more = true;
     }
 
-    let (state, reason, run, started_at, memory_bytes) = match status {
-        RunStatus::Running {
-            run_id,
-            started_at,
-            memory_bytes,
-        } => {
-            if problems.is_empty() {
-                (
-                    YardState::Running,
-                    None,
-                    Some(run_id),
-                    Some(started_at),
-                    memory_bytes,
-                )
-            } else {
-                (
-                    YardState::Broken,
-                    Some(join_problems(&problems)),
-                    Some(run_id),
-                    Some(started_at),
-                    memory_bytes,
-                )
+    // Decided from the `RunStatus` before it is consumed below: a yard whose
+    // run is up keeps its port list even when it also has a problem.
+    let ports = ls_ports(paths, &status, problems.is_empty());
+    let (state, reason, run, started_at, memory_bytes, memory_guaranteed_bytes, memory_limit_bytes) =
+        match status {
+            RunStatus::Running {
+                run_id,
+                started_at,
+                memory_bytes,
+                memory_guaranteed_bytes,
+                memory_limit_bytes,
+            } => {
+                if problems.is_empty() {
+                    (
+                        YardState::Running,
+                        None,
+                        Some(run_id),
+                        Some(started_at),
+                        memory_bytes,
+                        memory_guaranteed_bytes,
+                        memory_limit_bytes,
+                    )
+                } else {
+                    (
+                        YardState::Broken,
+                        Some(join_problems(&problems)),
+                        Some(run_id),
+                        Some(started_at),
+                        memory_bytes,
+                        memory_guaranteed_bytes,
+                        memory_limit_bytes,
+                    )
+                }
             }
-        }
-        RunStatus::Stale {
-            run_id,
-            started_at,
-            memory_bytes,
-            reason: stale_reason,
-        } => {
-            if problems.is_empty() {
-                (
-                    YardState::Stale,
-                    Some(stale_reason),
-                    Some(run_id),
-                    started_at,
-                    memory_bytes,
-                )
-            } else {
-                problems.push(stale_reason);
-                (
-                    YardState::Broken,
-                    Some(join_problems(&problems)),
-                    Some(run_id),
-                    started_at,
-                    memory_bytes,
-                )
+            RunStatus::Stale {
+                run_id,
+                started_at,
+                memory_bytes,
+                memory_guaranteed_bytes,
+                memory_limit_bytes,
+                reason: stale_reason,
+            } => {
+                if problems.is_empty() {
+                    (
+                        YardState::Stale,
+                        Some(stale_reason),
+                        Some(run_id),
+                        started_at,
+                        memory_bytes,
+                        memory_guaranteed_bytes,
+                        memory_limit_bytes,
+                    )
+                } else {
+                    problems.push(stale_reason);
+                    (
+                        YardState::Broken,
+                        Some(join_problems(&problems)),
+                        Some(run_id),
+                        started_at,
+                        memory_bytes,
+                        memory_guaranteed_bytes,
+                        memory_limit_bytes,
+                    )
+                }
             }
-        }
-        RunStatus::Stopped => {
-            if problems.is_empty() {
-                (YardState::Stopped, None, None, None, None)
-            } else {
-                (
-                    YardState::Broken,
-                    Some(join_problems(&problems)),
-                    None,
-                    None,
-                    None,
-                )
+            RunStatus::Stopped => {
+                if problems.is_empty() {
+                    (YardState::Stopped, None, None, None, None, None, None)
+                } else {
+                    (
+                        YardState::Broken,
+                        Some(join_problems(&problems)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
             }
-        }
-    };
+        };
 
     Some(YardEntry {
         yard: yard_id,
         project,
         worktree,
         worktrees,
+        project_made_safe,
+        worktree_made_safe,
+        worktrees_made_safe,
         kind: YardKind::Ordinary,
         agent,
         state,
@@ -437,10 +553,108 @@ fn collect_one_yard(
         run,
         started_at,
         memory_bytes,
+        memory_guaranteed_bytes,
+        memory_limit_bytes,
+        ports,
         unlanded_commits,
+        blocked_connections,
+        blocked_connections_more,
         disk_bytes: Some(disk.bytes),
         disk_bytes_more: disk.more,
     })
+}
+
+/// A first copy under its temporary name `name`. Its start goes on or was cut off. A yard that a
+/// command deletes is not shown, and neither is a folder without a `.lock`, whose start may just
+/// begin. Its folder is never followed when it is not private.
+fn collect_first_start(
+    yards_root: &File,
+    name: &str,
+    yard_id: YardId,
+    limits: LsLimits,
+    started_yard: Instant,
+    overall_deadline: Instant,
+) -> Option<YardEntry> {
+    let dir = child(yards_root, Path::new(name)).ok()?;
+    private(&dir).ok()?;
+    optional(&dir, ".lock").ok()??;
+    let (state, reason) = match (unnamed(&dir).ok()?, optional(&dir, crate::yards::ENTERED)) {
+        (Unnamed::Removal, _) => return None,
+        (Unnamed::FirstStart, _) => {
+            let reason = format!("its {}", first_start_goes_on(&dir));
+            (YardState::Starting, reason)
+        }
+        (Unnamed::Rest, Ok(Some(_))) => (
+            YardState::Interrupted,
+            "its first start was cut off, and its command may have run".to_owned(),
+        ),
+        (Unnamed::Rest, _) => (
+            YardState::Interrupted,
+            "its first start was cut off before its command ran".to_owned(),
+        ),
+    };
+    if started_yard >= overall_deadline {
+        return Some(unknown_timed_out_yard(yard_id));
+    }
+    let (project, project_made_safe, agent) = match read_identity(&dir) {
+        Ok(Some(identity)) => {
+            let (root, made_safe) = project_root(&identity.project);
+            (Some(root), made_safe, identity.preset)
+        }
+        _ => (None, false, None),
+    };
+    let disk = compute_disk_bytes_with_limits(
+        &dir,
+        None,
+        &yard_id,
+        limits,
+        started_yard,
+        overall_deadline,
+        CountMode::Blocks,
+    );
+    Some(YardEntry {
+        yard: yard_id,
+        project,
+        worktree: None,
+        worktrees: Vec::new(),
+        project_made_safe,
+        worktree_made_safe: false,
+        worktrees_made_safe: Vec::new(),
+        kind: YardKind::Ordinary,
+        agent,
+        state,
+        reason: Some(reason),
+        run: None,
+        started_at: None,
+        memory_bytes: None,
+        memory_guaranteed_bytes: None,
+        memory_limit_bytes: None,
+        ports: None,
+        unlanded_commits: None,
+        blocked_connections: None,
+        blocked_connections_more: false,
+        disk_bytes: Some(disk.bytes),
+        disk_bytes_more: disk.more,
+    })
+}
+
+/// The `ports` value for one yard, decided in one place from its `RunStatus`.
+///
+/// A run that is up shows the list of its run, also when the yard has a
+/// problem; `None` ("not known") when the list cannot be read or is not
+/// there. Only a stopped yard with no problems may say `Some(vec![])`: when
+/// anything else is wrong (stale, or stopped with problems) nothing runs and
+/// the state of the run may not be known, so the value is `None`.
+fn ls_ports(
+    paths: &SandyardPaths,
+    status: &RunStatus,
+    problems_empty: bool,
+) -> Option<Vec<PublishedPort>> {
+    match status {
+        RunStatus::Running { run_id, .. } => read_published_ports(paths, run_id),
+        RunStatus::Stopped if problems_empty => Some(Vec::new()),
+        _ => None,
+    }
 }
 
 fn broken_unsafe_yard(yard: YardId, reason: String) -> YardEntry {
@@ -454,6 +668,9 @@ fn broken_unsafe_yard(yard: YardId, reason: String) -> YardEntry {
         project: None,
         worktree: None,
         worktrees: Vec::new(),
+        project_made_safe: false,
+        worktree_made_safe: false,
+        worktrees_made_safe: Vec::new(),
         kind: YardKind::Ordinary,
         agent: None,
         state: YardState::Broken,
@@ -461,7 +678,12 @@ fn broken_unsafe_yard(yard: YardId, reason: String) -> YardEntry {
         run: None,
         started_at: None,
         memory_bytes: None,
+        memory_guaranteed_bytes: None,
+        memory_limit_bytes: None,
+        ports: None,
         unlanded_commits: None,
+        blocked_connections: None,
+        blocked_connections_more: false,
         disk_bytes: None,
         disk_bytes_more: false,
     }
@@ -473,6 +695,9 @@ fn unknown_timed_out_yard(yard: YardId) -> YardEntry {
         project: None,
         worktree: None,
         worktrees: Vec::new(),
+        project_made_safe: false,
+        worktree_made_safe: false,
+        worktrees_made_safe: Vec::new(),
         kind: YardKind::Ordinary,
         agent: None,
         state: YardState::Unknown,
@@ -480,7 +705,12 @@ fn unknown_timed_out_yard(yard: YardId) -> YardEntry {
         run: None,
         started_at: None,
         memory_bytes: None,
+        memory_guaranteed_bytes: None,
+        memory_limit_bytes: None,
+        ports: None,
         unlanded_commits: None,
+        blocked_connections: None,
+        blocked_connections_more: false,
         disk_bytes: None,
         disk_bytes_more: false,
     }
@@ -509,13 +739,13 @@ fn read_identity(yard_dir: &File) -> SandyardResult<Option<YardIdentity>> {
     let file = File::open(pinned(&info)).map_err(error)?;
     let identity: YardIdentity =
         serde_json::from_reader(file.take(MAX_IDENTITY_BYTES)).map_err(refuse)?;
-    if identity.project.is_empty() || project_root(&identity.project).is_empty() {
+    if identity.project.is_empty() || project_root(&identity.project).0.is_empty() {
         return Err(refuse("empty project path"));
     }
     Ok(Some(identity))
 }
 
-fn project_root(common_dir: &str) -> String {
+fn project_root(common_dir: &str) -> (String, bool) {
     let path = Path::new(common_dir);
     if path.file_name() == Some(OsStr::new(".git"))
         && let Some(parent) = path.parent()
@@ -523,16 +753,20 @@ fn project_root(common_dir: &str) -> String {
     {
         return path_for_json(parent);
     }
-    common_dir.to_owned()
+    (common_dir.to_owned(), false)
 }
 
 /// Converts a filesystem path into a JSON-safe UTF-8 string. Valid UTF-8 paths stay exact (the
 /// JSON writer still escapes control/unseen characters on the wire); non-UTF-8 paths fall back to
-/// [`escape_untrusted`].
-fn path_for_json(path: &Path) -> String {
+/// [`escape_untrusted`]. The flag is true when that fallback ran, so the table can show the same
+/// text without escaping it a second time.
+fn path_for_json(path: &Path) -> (String, bool) {
     match path.to_str() {
-        Some(valid) => valid.to_owned(),
-        None => escape_untrusted(path.as_os_str().as_bytes(), usize::MAX),
+        Some(valid) => (valid.to_owned(), false),
+        None => (
+            escape_untrusted(path.as_os_str().as_bytes(), usize::MAX),
+            true,
+        ),
     }
 }
 
@@ -570,13 +804,14 @@ fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<Strin
                 continue;
             }
         };
-        let worktree = path_for_json(&meta.place.worktree);
+        let (worktree, worktree_made_safe) = path_for_json(&meta.place.worktree);
         if worktree.is_empty() {
             problems.push(format!("{name}: empty worktree path"));
             continue;
         }
         records.push(CopyRecord {
             worktree,
+            worktree_made_safe,
             meta,
             modified,
         });
@@ -584,18 +819,25 @@ fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<Strin
     (records, problems)
 }
 
-fn summarize_worktrees(copies: &[CopyRecord]) -> (Option<String>, Vec<String>) {
+fn summarize_worktrees(copies: &[CopyRecord]) -> (Option<String>, Vec<String>, bool, Vec<bool>) {
     let all: BTreeSet<&str> = copies.iter().map(|c| c.worktree.as_str()).collect();
-    let worktrees: Vec<String> = all.into_iter().map(str::to_owned).collect();
-    let primary = copies
+    let worktrees: Vec<String> = all.iter().map(|s| (*s).to_owned()).collect();
+    let worktrees_made_safe: Vec<bool> = all
         .iter()
-        .max_by(|a, b| {
-            a.modified
-                .cmp(&b.modified)
-                .then_with(|| b.worktree.cmp(&a.worktree))
+        .map(|wt| {
+            copies
+                .iter()
+                .any(|c| c.worktree == *wt && c.worktree_made_safe)
         })
-        .map(|c| c.worktree.clone());
-    (primary, worktrees)
+        .collect();
+    let primary = copies.iter().max_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| b.worktree.cmp(&a.worktree))
+    });
+    let worktree = primary.map(|c| c.worktree.clone());
+    let worktree_made_safe = primary.is_some_and(|c| c.worktree_made_safe);
+    (worktree, worktrees, worktree_made_safe, worktrees_made_safe)
 }
 
 fn inspect_run(
@@ -603,6 +845,7 @@ fn inspect_run(
     yard_dir: &File,
     yard_path: &Path,
     yard_id: &YardId,
+    services: &SandyardResult<HashMap<String, ServiceInfo>>,
     overall_deadline: Instant,
 ) -> SandyardResult<RunStatus> {
     let Some(lock) = optional(yard_dir, ".lock").map_err(at(yard_path))? else {
@@ -628,10 +871,10 @@ fn inspect_run(
         let service = if Instant::now() >= overall_deadline {
             None
         } else {
-            match query_service_info(&unit) {
-                Ok(info) => info,
+            match services {
+                Ok(map) => map.get(&unit).cloned(),
                 Err(_) if log_start.is_some() => None,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.clone()),
             }
         };
         let started_at = log_start
@@ -643,10 +886,14 @@ fn inspect_run(
         let memory_bytes = service
             .as_ref()
             .and_then(|s| read_cgroup_memory(&unit, &s.control_group, s.main_pid));
+        let memory_guaranteed_bytes = service.as_ref().and_then(|s| s.memory_guaranteed_bytes);
+        let memory_limit_bytes = service.as_ref().and_then(|s| s.memory_limit_bytes);
         return Ok(RunStatus::Running {
             run_id: active_run,
             started_at,
             memory_bytes,
+            memory_guaranteed_bytes,
+            memory_limit_bytes,
         });
     }
 
@@ -657,21 +904,30 @@ fn inspect_run(
     // `supervisor::running` says no run holds `.lock`. Check whether the named systemd unit is
     // still active anyway (a stale service whose process no longer holds the yard lock).
     let unit = unit_name_for_run(&run_id);
-    let Some(service) = query_service_info(&unit)? else {
+    let map = match services {
+        Ok(map) => map,
+        Err(e) => return Err(e.clone()),
+    };
+    let Some(service) = map.get(&unit) else {
         return Ok(RunStatus::Stopped);
     };
     Ok(classify_non_running_service(
-        paths, yard_id, &run_id, &unit, &service,
+        paths, yard_id, &run_id, &unit, service,
     ))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ServiceInfo {
+    id: String,
+    slice: String,
     load_state: String,
     active_state: String,
+    job: String,
     main_pid: u32,
     control_group: String,
     started_at: Option<Timestamp>,
+    memory_guaranteed_bytes: Option<u64>,
+    memory_limit_bytes: Option<u64>,
 }
 
 impl ServiceInfo {
@@ -680,7 +936,9 @@ impl ServiceInfo {
     }
 }
 
-fn query_service_info(unit: &str) -> SandyardResult<Option<ServiceInfo>> {
+/// Lists all `sandyard-*.service` units in one non-blocking systemd query, without taking the
+/// start lock.
+fn query_all_services() -> SandyardResult<HashMap<String, ServiceInfo>> {
     let reply = manager(
         "/usr/bin/systemctl",
         &[
@@ -688,11 +946,23 @@ fn query_service_info(unit: &str) -> SandyardResult<Option<ServiceInfo>> {
             "--all",
             "--timestamp=unix",
             "-p",
-            "LoadState,ActiveState,MainPID,ControlGroup,ActiveEnterTimestamp,InactiveExitTimestamp",
-            unit,
+            "Id,Slice,LoadState,ActiveState,Job,MainPID,ControlGroup,ActiveEnterTimestamp,InactiveExitTimestamp,MemoryMax,MemoryLow",
+            "sandyard-*.service",
         ],
     )?;
-    Ok(parse_service_info(&reply))
+    Ok(parse_all_services(&reply))
+}
+
+fn parse_all_services(reply: &str) -> HashMap<String, ServiceInfo> {
+    let mut map = HashMap::new();
+    for record in reply.trim().split("\n\n").filter(|s| !s.is_empty()) {
+        if let Some(info) = parse_service_info(record)
+            && !info.id.is_empty()
+        {
+            map.insert(info.id.clone(), info);
+        }
+    }
+    map
 }
 
 fn classify_non_running_service(
@@ -711,6 +981,8 @@ fn classify_non_running_service(
         run_id: run_id.clone(),
         started_at,
         memory_bytes,
+        memory_guaranteed_bytes: service.memory_guaranteed_bytes,
+        memory_limit_bytes: service.memory_limit_bytes,
         reason: format!(
             "stale service ({}) does not hold the yard lock; stop with `sandyard stop --run {}`",
             service.active_state,
@@ -721,20 +993,137 @@ fn classify_non_running_service(
 
 fn parse_service_info(reply: &str) -> Option<ServiceInfo> {
     let field = |key: &str| reply.lines().find_map(|l| l.strip_prefix(key));
+    let id = field("Id=").unwrap_or_default().trim().to_owned();
+    let slice = field("Slice=").unwrap_or_default().trim().to_owned();
     let load_state = field("LoadState=")?.to_owned();
     let active_state = field("ActiveState=")?.to_owned();
+    let job = field("Job=").unwrap_or_default().trim().to_owned();
     let main_pid = field("MainPID=")?.trim().parse::<u32>().ok()?;
     let control_group = field("ControlGroup=").unwrap_or_default().trim().to_owned();
     let started_at = field("ActiveEnterTimestamp=")
         .and_then(parse_unix_timestamp)
         .or_else(|| field("InactiveExitTimestamp=").and_then(parse_unix_timestamp));
+    let memory_limit_bytes = field("MemoryMax=")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|limit| *limit > 0);
+    // Same rule as `budget::occupied`: a yard without a valid guaranteed part (e.g. started by
+    // 0.4) counts with its full limit.
+    let memory_guaranteed_bytes = memory_limit_bytes.map(|most| {
+        field("MemoryLow=")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|part| (1..=most).contains(part))
+            .unwrap_or(most)
+    });
     Some(ServiceInfo {
+        id,
+        slice,
         load_state,
         active_state,
+        job,
         main_pid,
         control_group,
         started_at,
+        memory_guaranteed_bytes,
+        memory_limit_bytes,
     })
+}
+
+fn available_memory_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.trim().strip_suffix(" kB"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(|v| v.checked_mul(1024))
+}
+
+/// Estimates how many more yards with default limits fit right now, without holding the start
+/// lock. Returns `None` if user systemd, rules, host capacity, or a living yard's limit cannot be
+/// determined.
+fn compute_more_yards_fit(
+    paths: &SandyardPaths,
+    services: Option<&HashMap<String, ServiceInfo>>,
+) -> Option<u64> {
+    let services = services?;
+    let rules = crate::rules::load_rules_of_the_files(paths, None).ok()?;
+    let shared = crate::budget::limits(&rules).ok()?;
+    let available = available_memory_bytes()?;
+    more_yards_fit_from(services.values(), &rules.limits, &shared, available)
+}
+
+fn more_yards_fit_from<'a>(
+    services: impl IntoIterator<Item = &'a ServiceInfo>,
+    default_limits: &crate::types::YardLimits,
+    shared: &crate::types::SharedLimits,
+    available_bytes: u64,
+) -> Option<u64> {
+    let part = shared.part_of(default_limits.memory_bytes);
+    if part == 0 {
+        return None;
+    }
+    let mut taken: u64 = 0;
+    for svc in services {
+        if svc.slice != crate::budget::SLICE {
+            continue;
+        }
+        if matches!(svc.active_state.as_str(), "failed" | "inactive") && svc.job.is_empty() {
+            continue;
+        }
+        if svc.id.starts_with(crate::budget::PROBE) {
+            continue;
+        }
+        let guaranteed = svc.memory_guaranteed_bytes?;
+        taken = taken.checked_add(guaranteed)?;
+    }
+    let by_slice = shared.max_memory_bytes.saturating_sub(taken) / part;
+    let by_computer = available_bytes / part;
+    Some(by_slice.min(by_computer))
+}
+
+/// Counts blocked connections from the log of `active_run` (if running/stale) or the yard's last
+/// recorded run (if stopped), deduplicated in the same way as `sandyard result`. The second answer
+/// is also that of `result`, but the log of a run that goes on needs no last line.
+fn count_blocked_connections(
+    paths: &SandyardPaths,
+    yard_dir: &File,
+    yard_id: &YardId,
+    active_run: Option<&RunId>,
+    is_running: bool,
+    overall_deadline: Instant,
+) -> (Option<u64>, bool) {
+    if Instant::now() >= overall_deadline {
+        return (None, false);
+    }
+    let owned_last;
+    let run = match active_run {
+        Some(run) => run,
+        None => {
+            let Ok(history) = crate::yards::history(yard_dir) else {
+                return (None, false);
+            };
+            let Some(last) = history.last_run().filter(|_| !history.may_lack_a_run) else {
+                return (None, false);
+            };
+            owned_last = last.clone();
+            &owned_last
+        }
+    };
+    let path = paths.run_log_path(run);
+    let Ok(log) = crate::log::read_run_log(&path) else {
+        return (None, false);
+    };
+    match log.events.first() {
+        Some(LogEvent::Start { run_id, yard, .. }) if run_id == run && yard == yard_id => {}
+        _ => return (None, false),
+    }
+    let count = crate::result::blocked_connections(&log.events);
+    let has_end = |event: &LogEvent| matches!(event, LogEvent::End { .. });
+    let more = match is_running && !log.events.iter().any(has_end) {
+        true => !log.problems.is_empty(),
+        false => crate::result::may_lack_connections(&log),
+    };
+    (Some(count), more)
 }
 
 fn parse_unix_timestamp(raw: &str) -> Option<Timestamp> {
@@ -792,8 +1181,7 @@ fn read_cgroup_memory(unit: &str, control_group: &str, main_pid: u32) -> Option<
         &proc_group
     };
     let cgroup_dir = validated_cgroup_dir(group, unit)?;
-    let raw = fs::read_to_string(cgroup_dir.join("memory.current")).ok()?;
-    raw.trim().parse::<u64>().ok()
+    crate::memory::held_in_group(&cgroup_dir)
 }
 
 fn validated_cgroup_dir(group: &str, unit: &str) -> Option<PathBuf> {
@@ -904,17 +1292,18 @@ fn is_oid(text: &str) -> bool {
 /// Computes allocated disk bytes for the yard directory and (if present and safe) its receiving
 /// repository, without following symlinks, without double-counting hard-linked inodes, and within
 /// a bounded entry/depth/time budget. Any entry that cannot be counted for any reason sets `more`.
-fn compute_disk_bytes_with_limits(
+pub(crate) fn compute_disk_bytes_with_limits(
     yard_dir: &File,
     reviews_root: Option<&File>,
     yard_id: &YardId,
     limits: LsLimits,
     now: Instant,
     overall_deadline: Instant,
+    mode: CountMode,
 ) -> DiskUsage {
     let mut seen = HashSet::new();
     let mut budget = WalkBudget::from_limits(limits, now, overall_deadline);
-    let mut total = dir_disk_bytes_with_budget(yard_dir, &mut seen, &mut budget);
+    let mut total = dir_disk_bytes_with_budget(yard_dir, &mut seen, &mut budget, mode);
     if let Some(reviews_root) = reviews_root {
         match child(reviews_root, Path::new(yard_id.as_str())) {
             Ok(review_dir) => {
@@ -925,6 +1314,7 @@ fn compute_disk_bytes_with_limits(
                         &review_dir,
                         &mut seen,
                         &mut budget,
+                        mode,
                     ));
                 }
             }
@@ -940,13 +1330,18 @@ fn compute_disk_bytes_with_limits(
     }
 }
 
-fn dir_disk_bytes_with_budget(
+pub(crate) fn dir_disk_bytes_with_budget(
     root: &File,
     seen: &mut HashSet<(u64, u64)>,
     budget: &mut WalkBudget,
+    mode: CountMode,
 ) -> u64 {
     let mut total = match root.metadata() {
-        Ok(m) => m.blocks().saturating_mul(512),
+        Ok(m) => match mode {
+            CountMode::Blocks => m.blocks().saturating_mul(512),
+            // A folder has no apparent length of its own.
+            CountMode::Apparent => 0,
+        },
         Err(_) => {
             budget.truncated = true;
             0
@@ -988,7 +1383,11 @@ fn dir_disk_bytes_with_budget(
             if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
                 continue;
             }
-            total = total.saturating_add(meta.blocks().saturating_mul(512));
+            total = total.saturating_add(match mode {
+                CountMode::Blocks => meta.blocks().saturating_mul(512),
+                CountMode::Apparent if meta.is_file() => meta.len(),
+                CountMode::Apparent => 0,
+            });
             if meta.is_dir() {
                 if depth < budget.max_depth {
                     let next = if rel.as_os_str().is_empty() {
@@ -1009,16 +1408,44 @@ fn dir_disk_bytes_with_budget(
 /// Formats `output` as a human-readable table with every untrusted text escaped and capped.
 pub fn format_table(output: &LsOutput) -> String {
     if output.yards.is_empty() {
-        return "No yards.\n".to_owned();
+        return "No yards. A yard is made by the first `sandyard run` in a Git project, for example `sandyard run claude` or `sandyard run -- COMMAND`.\n".to_owned();
     }
     let show_reason = output.yards.iter().any(|entry| entry.reason.is_some());
-    let mut headers: Vec<String> = [
-        "YARD", "STATE", "KIND", "AGENT", "RUN", "STARTED", "MEMORY", "UNLANDED", "DISK",
-        "PROJECT", "WORKTREE",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    // Without the column every yard with a run has no open port, so a list that is not known
+    // brings it in as well.
+    let show_ports = output.yards.iter().any(|entry| match &entry.ports {
+        Some(ports) => !ports.is_empty(),
+        None => entry.run.is_some(),
+    });
+    // Without the column every listed yard is known to have zero blocked connections from a
+    // complete log; any positive count, incomplete log, or unknown count brings it in.
+    let show_blocked = output
+        .yards
+        .iter()
+        .any(|entry| match entry.blocked_connections {
+            Some(n) => n > 0 || entry.blocked_connections_more,
+            None => true,
+        });
+    // Without the column every yard's worktree is the same path as its project.
+    let show_worktree = output
+        .yards
+        .iter()
+        .any(|entry| entry.worktrees.len() > 1 || entry.worktree != entry.project);
+    let mut headers: Vec<String> = ["YARD", "STATE", "KIND", "AGENT", "RUN", "STARTED", "MEMORY"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if show_ports {
+        headers.push("PORTS".to_owned());
+    }
+    headers.push("UNLANDED".to_owned());
+    if show_blocked {
+        headers.push("BLOCKED".to_owned());
+    }
+    headers.extend(["DISK", "PROJECT"].into_iter().map(str::to_owned));
+    if show_worktree {
+        headers.push("WORKTREE".to_owned());
+    }
     if show_reason {
         headers.push("REASON".to_owned());
     }
@@ -1028,6 +1455,11 @@ pub fn format_table(output: &LsOutput) -> String {
         let disk_cell = match entry.disk_bytes {
             Some(bytes) if entry.disk_bytes_more => format!(">{}", format_bytes(bytes)),
             Some(bytes) => format_bytes(bytes),
+            None => "-".to_owned(),
+        };
+        let blocked_cell = match entry.blocked_connections {
+            Some(n) if entry.blocked_connections_more => format!(">={n}"),
+            Some(n) => n.to_string(),
             None => "-".to_owned(),
         };
         let mut row = vec![
@@ -1042,25 +1474,33 @@ pub fn format_table(output: &LsOutput) -> String {
             entry
                 .started_at
                 .map_or_else(|| "-".to_owned(), |ts| ts.to_rfc3339()),
-            entry
-                .memory_bytes
-                .map_or_else(|| "-".to_owned(), format_bytes),
+            format_memory_cell(entry),
+        ];
+        if show_ports {
+            row.push(format_ports_cell(entry));
+        }
+        row.push(
             entry
                 .unlanded_commits
                 .map_or_else(|| "-".to_owned(), |n| n.to_string()),
-            disk_cell,
-            entry
-                .project
-                .as_deref()
-                .map_or_else(|| "-".to_owned(), escape_cell),
-            format_worktrees_cell(entry),
-        ];
+        );
+        if show_blocked {
+            row.push(blocked_cell);
+        }
+        row.push(disk_cell);
+        row.push(entry.project.as_deref().map_or_else(
+            || "-".to_owned(),
+            |text| shown_path(text, entry.project_made_safe),
+        ));
+        if show_worktree {
+            row.push(format_worktrees_cell(entry));
+        }
         if show_reason {
             row.push(
                 entry
                     .reason
                     .as_deref()
-                    .map_or_else(|| "-".to_owned(), escape_cell),
+                    .map_or_else(|| "-".to_owned(), shown_reason),
             );
         }
         rows.push(row);
@@ -1078,19 +1518,113 @@ pub fn format_table(output: &LsOutput) -> String {
     for row in &rows {
         write_row(&mut out, row, &widths);
     }
+    if let Some(fit) = output.more_yards_fit {
+        let starting = output
+            .yards
+            .iter()
+            .filter(|entry| entry.state == YardState::Starting)
+            .count();
+        out.push_str(&format_fit_line(fit, starting));
+    }
     out
+}
+
+fn format_fit_line(fit: u64, starting: usize) -> String {
+    let lead = if fit == 1 {
+        "1 more yard fits".to_owned()
+    } else {
+        format!("{fit} more yards fit")
+    };
+    let starting_note = match starting {
+        0 => String::new(),
+        1 => "; 1 yard is starting".to_owned(),
+        n => format!("; {n} yards are starting"),
+    };
+    format!("{lead} (estimate, with default limits{starting_note}).\n")
 }
 
 fn escape_cell(text: &str) -> String {
     escape_untrusted(text.as_bytes(), MAX_CELL_CHARS)
 }
 
+/// A reason can already hold an escaped path or quote. Cap it and hide every unseen sign that
+/// remains, without doubling a backslash.
+fn shown_reason(text: &str) -> String {
+    escape_already_escaped(text, MAX_CELL_CHARS)
+}
+
+/// A path that JSON already holds as escaped text is shown the same way. A raw UTF-8 path is
+/// escaped here for the first time.
+fn shown_path(text: &str, made_safe: bool) -> String {
+    if made_safe {
+        escape_already_escaped(text, MAX_CELL_CHARS)
+    } else {
+        escape_cell(text)
+    }
+}
+
+/// Formats held memory, adding compact guaranteed and limit values (`held/guar/limit`) when known.
+fn format_memory_cell(entry: &YardEntry) -> String {
+    let Some(held) = entry.memory_bytes else {
+        return "-".to_owned();
+    };
+    let held_text = format_bytes(held);
+    if entry.memory_guaranteed_bytes.is_none() && entry.memory_limit_bytes.is_none() {
+        return held_text;
+    }
+    let guar = entry
+        .memory_guaranteed_bytes
+        .map_or_else(|| "-".to_owned(), format_bytes_compact);
+    let limit = entry
+        .memory_limit_bytes
+        .map_or_else(|| "-".to_owned(), format_bytes_compact);
+    format!("{held_text}/{guar}/{limit}")
+}
+
+/// Compact binary byte count for guaranteed and limit parts (`256M`, `3G`, `1.5G`).
+fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < KIB {
+        format!("{bytes}B")
+    } else if bytes < MIB {
+        if bytes.is_multiple_of(KIB) {
+            format!("{}K", bytes / KIB)
+        } else {
+            format!("{:.1}K", bytes as f64 / KIB as f64)
+        }
+    } else if bytes < GIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{}M", bytes / MIB)
+        } else {
+            format!("{:.1}M", bytes as f64 / MIB as f64)
+        }
+    } else if bytes.is_multiple_of(GIB) {
+        format!("{}G", bytes / GIB)
+    } else {
+        format!("{:.1}G", bytes as f64 / GIB as f64)
+    }
+}
+
+fn format_ports_cell(entry: &YardEntry) -> String {
+    match &entry.ports {
+        Some(ports) if !ports.is_empty() => ports
+            .iter()
+            .map(|port| format!("{}:{}", port.host_port, port.yard_port))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(_) => "-".to_owned(),
+        None => "?".to_owned(),
+    }
+}
+
 fn format_worktrees_cell(entry: &YardEntry) -> String {
     if entry.worktrees.is_empty() {
-        return entry
-            .worktree
-            .as_deref()
-            .map_or_else(|| "-".to_owned(), escape_cell);
+        return entry.worktree.as_deref().map_or_else(
+            || "-".to_owned(),
+            |text| shown_path(text, entry.worktree_made_safe),
+        );
     }
     let mut out = String::new();
     let mut used = 0usize;
@@ -1103,7 +1637,12 @@ fn format_worktrees_cell(entry: &YardEntry) -> String {
             break;
         }
         out.push_str(sep);
-        let piece = escape_untrusted(wt.as_bytes(), remaining.max(1));
+        let made_safe = entry.worktrees_made_safe.get(idx).copied().unwrap_or(false);
+        let piece = if made_safe {
+            escape_already_escaped(wt, remaining.max(1))
+        } else {
+            escape_untrusted(wt.as_bytes(), remaining.max(1))
+        };
         used += sep.len() + piece.chars().count();
         out.push_str(&piece);
     }
@@ -1176,11 +1715,21 @@ pub fn format_bytes(bytes: u64) -> String {
     if bytes < KIB {
         format!("{bytes} B")
     } else if bytes < MIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+        one_decimal(bytes, KIB, "KiB", MIB, "MiB")
     } else if bytes < GIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+        one_decimal(bytes, MIB, "MiB", GIB, "GiB")
     } else {
         format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
+/// One decimal, and the next unit when that rounding would print 1024.0 of this one.
+fn one_decimal(bytes: u64, unit: u64, name: &str, next: u64, next_name: &str) -> String {
+    let shown = format!("{:.1}", bytes as f64 / unit as f64);
+    if shown == "1024.0" {
+        format!("{:.1} {next_name}", bytes as f64 / next as f64)
+    } else {
+        format!("{shown} {name}")
     }
 }
 
@@ -1192,6 +1741,7 @@ mod tests {
     use crate::types::{RecordedPlace, escape_control_chars};
     use crate::yards::write_copy_metadata;
     use serde_json::{Value, json};
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const LS_SCHEMA: &str = include_str!("../docs/schema/ls.json");
@@ -1209,6 +1759,9 @@ mod tests {
                     project: Some("/projects/alpha".into()),
                     worktree: Some("/projects/alpha".into()),
                     worktrees: vec!["/projects/alpha".into()],
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Running,
@@ -1216,7 +1769,15 @@ mod tests {
                     run: Some(RunId::new("run-1").unwrap()),
                     started_at: Some(Timestamp::parse_rfc3339("2026-12-15T01:02:03.456Z").unwrap()),
                     memory_bytes: Some(20 * 1024 * 1024),
+                    memory_guaranteed_bytes: Some(768 * 1024 * 1024),
+                    memory_limit_bytes: Some(3 * 1024 * 1024 * 1024),
+                    ports: Some(vec![PublishedPort {
+                        host_port: 8080,
+                        yard_port: 3000,
+                    }]),
                     unlanded_commits: Some(2),
+                    blocked_connections: Some(3),
+                    blocked_connections_more: false,
                     disk_bytes: Some(512 * 1024),
                     disk_bytes_more: false,
                 },
@@ -1225,6 +1786,9 @@ mod tests {
                     project: Some("/projects/beta".into()),
                     worktree: Some("/projects/beta-wt".into()),
                     worktrees: vec!["/projects/beta".into(), "/projects/beta-wt".into()],
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: Some(PresetKind::Claude),
                     state: YardState::Stopped,
@@ -1232,7 +1796,12 @@ mod tests {
                     run: None,
                     started_at: None,
                     memory_bytes: None,
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: Some(vec![]),
                     unlanded_commits: None,
+                    blocked_connections: Some(0),
+                    blocked_connections_more: false,
                     disk_bytes: Some(4096),
                     disk_bytes_more: false,
                 },
@@ -1241,6 +1810,9 @@ mod tests {
                     project: Some("/projects/gamma".into()),
                     worktree: Some("/projects/gamma".into()),
                     worktrees: vec!["/projects/gamma".into()],
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Stale,
@@ -1251,7 +1823,12 @@ mod tests {
                     run: Some(RunId::new("run-9").unwrap()),
                     started_at: Some(Timestamp::parse_rfc3339("2026-12-15T00:10:00.000Z").unwrap()),
                     memory_bytes: Some(8 * 1024 * 1024),
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: None,
                     unlanded_commits: Some(0),
+                    blocked_connections: Some(1),
+                    blocked_connections_more: true,
                     disk_bytes: Some(8192),
                     disk_bytes_more: true,
                 },
@@ -1260,6 +1837,9 @@ mod tests {
                     project: None,
                     worktree: None,
                     worktrees: Vec::new(),
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Broken,
@@ -1267,7 +1847,12 @@ mod tests {
                     run: None,
                     started_at: None,
                     memory_bytes: None,
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: None,
                     unlanded_commits: None,
+                    blocked_connections: None,
+                    blocked_connections_more: false,
                     disk_bytes: None,
                     disk_bytes_more: false,
                 },
@@ -1276,6 +1861,9 @@ mod tests {
                     project: None,
                     worktree: None,
                     worktrees: Vec::new(),
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Unknown,
@@ -1285,11 +1873,17 @@ mod tests {
                     run: None,
                     started_at: None,
                     memory_bytes: None,
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: None,
                     unlanded_commits: None,
+                    blocked_connections: None,
+                    blocked_connections_more: false,
                     disk_bytes: None,
                     disk_bytes_more: false,
                 },
             ],
+            more_yards_fit: Some(2),
         }
     }
 
@@ -1307,28 +1901,247 @@ mod tests {
         );
 
         let expected = concat!(
-            r#"{"schema_version":1,"yards":["#,
-            r#"{"agent":null,"disk_bytes":524288,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":20971520,"#,
-            r#""project":"/projects/alpha","reason":null,"run":"run-1","started_at":"2026-12-15T01:02:03.456Z","#,
+            r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
+            r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":524288,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":20971520,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"#,
+            r#""ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/alpha","reason":null,"run":"run-1","started_at":"2026-12-15T01:02:03.456Z","#,
             r#""state":"running","unlanded_commits":2,"worktree":"/projects/alpha","#,
             r#""worktrees":["/projects/alpha"],"yard":"yard-1"},"#,
-            r#"{"agent":"claude","disk_bytes":4096,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-            r#""project":"/projects/beta","reason":null,"run":null,"started_at":null,"#,
+            r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":4096,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#""ports":[],"project":"/projects/beta","reason":null,"run":null,"started_at":null,"#,
             r#""state":"stopped","unlanded_commits":null,"worktree":"/projects/beta-wt","#,
             r#""worktrees":["/projects/beta","/projects/beta-wt"],"yard":"claude-1"},"#,
-            r#"{"agent":null,"disk_bytes":8192,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":8388608,"#,
-            r#""project":"/projects/gamma","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
+            r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":8192,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":8388608,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#""ports":null,"project":"/projects/gamma","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
             r#""run":"run-9","started_at":"2026-12-15T00:10:00.000Z","state":"stale","unlanded_commits":0,"#,
             r#""worktree":"/projects/gamma","worktrees":["/projects/gamma"],"yard":"stale-1"},"#,
-            r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-            r#""project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
+            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#""ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
             r#""state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"broken-1"},"#,
-            r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"#,
-            r#""project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
+            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#""ports":null,"project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
             r#""state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"unknown-1"}]}"#,
             "\n"
         );
         assert_eq!(line, expected);
+    }
+
+    fn ports_entry(yard: &str, state: YardState, ports: Option<Vec<PublishedPort>>) -> YardEntry {
+        YardEntry {
+            yard: YardId::new(yard).unwrap(),
+            project: Some("/projects/one".into()),
+            worktree: None,
+            worktrees: Vec::new(),
+            project_made_safe: false,
+            worktree_made_safe: false,
+            worktrees_made_safe: Vec::new(),
+            kind: YardKind::Ordinary,
+            agent: None,
+            state,
+            reason: None,
+            run: matches!(state, YardState::Running | YardState::Stale)
+                .then(|| RunId::new("run-1").unwrap()),
+            started_at: None,
+            memory_bytes: None,
+            memory_guaranteed_bytes: None,
+            memory_limit_bytes: None,
+            ports,
+            unlanded_commits: None,
+            blocked_connections: None,
+            blocked_connections_more: false,
+            disk_bytes: Some(0),
+            disk_bytes_more: false,
+        }
+    }
+
+    #[test]
+    fn table_shows_no_ports_column_when_no_yard_has_a_port() {
+        let output = LsOutput {
+            yards: vec![
+                ports_entry("running-1", YardState::Running, Some(vec![])),
+                ports_entry("stopped-1", YardState::Stopped, Some(vec![])),
+                // No run is known here, and the state says already that the yard is not.
+                ports_entry("broken-1", YardState::Broken, None),
+            ],
+            more_yards_fit: None,
+        };
+        let table = format_table(&output);
+        assert!(!table.contains("PORTS"), "{table}");
+    }
+
+    #[test]
+    fn table_never_hides_or_names_none_for_a_list_that_is_not_known() {
+        let cell = |table: &str, yard: &str| {
+            let at = table.lines().next().unwrap().find("PORTS").expect(table);
+            let row = table.lines().find(|line| line.starts_with(yard)).unwrap();
+            row[at..].split_whitespace().next().unwrap().to_owned()
+        };
+        // One running yard whose list is not known, and no open port anywhere.
+        let mut yards = vec![
+            ports_entry("running-1", YardState::Running, None),
+            ports_entry("stopped-1", YardState::Stopped, Some(vec![])),
+            ports_entry("broken-1", YardState::Broken, None),
+            ports_entry("unknown-1", YardState::Unknown, None),
+        ];
+        for first in [None, Some(vec![])] {
+            yards[0].ports = first.clone();
+            // The second time another yard brings the column in.
+            if first.is_some() {
+                let port = PublishedPort {
+                    host_port: 8080,
+                    yard_port: 3000,
+                };
+                yards.push(ports_entry(
+                    "running-2",
+                    YardState::Running,
+                    Some(vec![port]),
+                ));
+            }
+            let output = LsOutput {
+                yards: yards.clone(),
+                more_yards_fit: None,
+            };
+            let table = format_table(&output);
+            let known = if first.is_some() { "-" } else { "?" };
+            assert_eq!(cell(&table, "running-1"), known, "{table}");
+            assert_eq!(cell(&table, "stopped-1"), "-", "{table}");
+            assert_eq!(cell(&table, "broken-1"), "?", "{table}");
+            assert_eq!(cell(&table, "unknown-1"), "?", "{table}");
+        }
+    }
+
+    #[test]
+    fn table_shows_ports_column_with_two_ports_on_one_yard() {
+        let output = LsOutput {
+            yards: vec![
+                ports_entry(
+                    "running-1",
+                    YardState::Running,
+                    Some(vec![
+                        PublishedPort {
+                            host_port: 8080,
+                            yard_port: 3000,
+                        },
+                        PublishedPort {
+                            host_port: 8081,
+                            yard_port: 3001,
+                        },
+                    ]),
+                ),
+                ports_entry("stopped-1", YardState::Stopped, Some(vec![])),
+            ],
+            more_yards_fit: None,
+        };
+        let table = format_table(&output);
+        let header = table.lines().next().unwrap();
+        assert!(
+            header.find("MEMORY").unwrap() < header.find("PORTS").unwrap()
+                && header.find("PORTS").unwrap() < header.find("UNLANDED").unwrap(),
+            "{header}"
+        );
+        assert!(table.contains("8080:3000, 8081:3001"), "{table}");
+    }
+
+    #[test]
+    fn table_shows_question_mark_for_stale_yard_beside_one_with_a_port() {
+        let output = LsOutput {
+            yards: vec![
+                ports_entry("stale-1", YardState::Stale, None),
+                ports_entry(
+                    "running-known",
+                    YardState::Running,
+                    Some(vec![PublishedPort {
+                        host_port: 8080,
+                        yard_port: 3000,
+                    }]),
+                ),
+            ],
+            more_yards_fit: None,
+        };
+        let table = format_table(&output);
+        assert!(table.contains("PORTS"), "{table}");
+        let stale_row = table
+            .lines()
+            .find(|line| line.starts_with("stale-1"))
+            .unwrap();
+        assert!(
+            stale_row.split_whitespace().any(|cell| cell == "?"),
+            "{stale_row}"
+        );
+    }
+
+    #[test]
+    fn table_shows_question_mark_for_running_yard_with_unknown_ports_beside_one_with_a_port() {
+        let output = LsOutput {
+            yards: vec![
+                ports_entry("running-unknown", YardState::Running, None),
+                ports_entry(
+                    "running-known",
+                    YardState::Running,
+                    Some(vec![PublishedPort {
+                        host_port: 8080,
+                        yard_port: 3000,
+                    }]),
+                ),
+            ],
+            more_yards_fit: None,
+        };
+        let table = format_table(&output);
+        assert!(table.contains("PORTS"), "{table}");
+        assert!(table.contains("8080:3000"), "{table}");
+        let unknown_row = table
+            .lines()
+            .find(|line| line.starts_with("running-unknown"))
+            .unwrap();
+        assert!(
+            unknown_row.split_whitespace().any(|cell| cell == "?"),
+            "{unknown_row}"
+        );
+    }
+
+    #[test]
+    fn ls_ports_reads_run_list_and_reflects_rewritten_empty_list() {
+        // The ls side of the Unpublish write: a rewritten (empty) list shows as
+        // empty, and a missing file shows as not known. The supervisor-side
+        // write itself is covered by `f85` in tests/ports.rs.
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run_id = RunId::new("run-1").unwrap();
+        let run_dir = paths.runtime_dir.join(run_id.as_str());
+        crate::folders::ensure_private_dir(&run_dir).unwrap();
+
+        let one = vec![PublishedPort {
+            host_port: 8080,
+            yard_port: 3000,
+        }];
+        crate::publish::write_published_ports(&run_dir, &one).unwrap();
+        let running = RunStatus::Running {
+            run_id: run_id.clone(),
+            started_at: Timestamp::from_unix_ms(1_765_760_400_000),
+            memory_bytes: None,
+            memory_guaranteed_bytes: None,
+            memory_limit_bytes: None,
+        };
+        assert_eq!(ls_ports(&paths, &running, true), Some(one.clone()));
+        // A problem (for example an unreadable `identity`) does not hide
+        // the list of a run that is up.
+        assert_eq!(ls_ports(&paths, &running, false), Some(one));
+
+        crate::publish::write_published_ports(&run_dir, &[]).unwrap();
+        assert_eq!(ls_ports(&paths, &running, true), Some(Vec::new()));
+
+        fs::remove_file(run_dir.join(crate::publish::PORTS_FILE)).unwrap();
+        assert_eq!(ls_ports(&paths, &running, true), None);
+    }
+
+    #[test]
+    fn ls_ports_stopped_yard_with_a_problem_is_not_known() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        assert_eq!(ls_ports(&paths, &RunStatus::Stopped, false), None);
+        assert_eq!(
+            ls_ports(&paths, &RunStatus::Stopped, true),
+            Some(Vec::new())
+        );
     }
 
     /// F90: removing or retyping any field without bumping `schema_version` must fail validation.
@@ -1369,6 +2182,7 @@ mod tests {
             ("run", json!(99)),
             ("started_at", json!("not-a-timestamp")),
             ("memory_bytes", json!("20MiB")),
+            ("ports", json!("8080:3000")),
             ("unlanded_commits", json!("2")),
             ("disk_bytes", json!(-1)),
             ("disk_bytes_more", json!("yes")),
@@ -1420,6 +2234,37 @@ mod tests {
             );
         }
 
+        // Running may carry a ports list or `null` (not known), but never a bad entry.
+        let mut running_ports_null = base.clone();
+        running_ports_null["yards"][0]["ports"] = Value::Null;
+        assert!(validator.is_valid(&running_ports_null));
+        for bad_port in [
+            json!({"host_port": 0, "yard_port": 3000}),
+            json!({"host_port": 8080, "yard_port": 70000}),
+            json!({"host_port": 8080}),
+            json!({"host_port": 8080, "yard_port": 3000, "extra": 1}),
+        ] {
+            let mut mutated = base.clone();
+            mutated["yards"][0]["ports"] = json!([bad_port]);
+            assert!(
+                !validator.is_valid(&mutated),
+                "running yard with invalid port entry {bad_port} should be rejected"
+            );
+        }
+        // Stopped must carry an empty ports array; stale and unknown must carry `null`.
+        let mut stopped_ports_null = base.clone();
+        stopped_ports_null["yards"][1]["ports"] = Value::Null;
+        assert!(
+            !validator.is_valid(&stopped_ports_null),
+            "stopped yard with null ports should be rejected"
+        );
+        let mut stale_ports_array = base.clone();
+        stale_ports_array["yards"][2]["ports"] = json!([]);
+        assert!(
+            !validator.is_valid(&stale_ports_array),
+            "stale yard with array ports should be rejected"
+        );
+
         // Stopped with non-null run, started_at, memory_bytes, reason, or null project/disk fails.
         for (field, bad) in [
             ("run", json!("run-1")),
@@ -1446,6 +2291,25 @@ mod tests {
                 "stale yard with null {field} should be rejected"
             );
         }
+
+        // Broken with a run (its run is up, but the yard has a problem) may
+        // carry one port or `null`; broken without a run must carry `null`.
+        let mut broken_with_run_port = base.clone();
+        broken_with_run_port["yards"][0]["state"] = json!("broken");
+        broken_with_run_port["yards"][0]["reason"] = json!("identity unreadable");
+        broken_with_run_port["yards"][0]["ports"] = json!([{"host_port": 8080, "yard_port": 3000}]);
+        assert!(
+            validator.is_valid(&broken_with_run_port),
+            "broken yard with a run and one port should be accepted"
+        );
+        let mut broken_with_run_null = base.clone();
+        broken_with_run_null["yards"][0]["state"] = json!("broken");
+        broken_with_run_null["yards"][0]["reason"] = json!("identity unreadable");
+        broken_with_run_null["yards"][0]["ports"] = Value::Null;
+        assert!(
+            validator.is_valid(&broken_with_run_null),
+            "broken yard with a run and null ports should be accepted"
+        );
 
         // Broken without reason fails; broken with disk_bytes: null and disk_bytes_more: true fails.
         let mut broken_no_reason = base.clone();
@@ -1523,6 +2387,8 @@ mod tests {
 
         if let Some(wt) = worktree {
             let meta = CopyMetadata {
+                offers: Vec::new(),
+                review: None,
                 branch: "main".into(),
                 base_commit: "1111111111111111111111111111111111111111".into(),
                 place: RecordedPlace {
@@ -1535,6 +2401,8 @@ mod tests {
                 reviewed_branch: None,
                 places_left_behind: 0,
                 landing_started: None,
+                landing_unsure: None,
+                landed: None,
                 given: Vec::new(),
                 taken_over: Vec::new(),
                 told: Vec::new(),
@@ -1555,13 +2423,18 @@ mod tests {
         let paths = SandyardPaths::with_base(dir.path());
         let mut table = Vec::new();
         write_ls(&paths, false, &mut table).unwrap();
-        assert_eq!(String::from_utf8(table).unwrap(), "No yards.\n");
+        assert_eq!(
+            String::from_utf8(table).unwrap(),
+            "No yards. A yard is made by the first `sandyard run` in a Git project, for example `sandyard run claude` or `sandyard run -- COMMAND`.\n"
+        );
 
         let mut data = Vec::new();
         write_ls(&paths, true, &mut data).unwrap();
         let line = String::from_utf8(data).unwrap();
-        assert_eq!(line, "{\"schema_version\":1,\"yards\":[]}\n");
         let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed[VERSION_FIELD], SCHEMA_VERSION);
+        assert_eq!(parsed["yards"], json!([]));
+        assert!(parsed.get("more_yards_fit").is_some());
         assert!(schema_validator().is_valid(&parsed));
     }
 
@@ -1592,15 +2465,103 @@ mod tests {
         assert!(table.contains("512.0 KiB"));
         assert!(table.contains(">8.0 KiB"));
         assert!(table.contains("claude-1"));
-        assert!(table.contains("claude"));
         assert!(table.contains("stopped"));
         assert!(table.contains("stale-1"));
-        assert!(table.contains("stale"));
         assert!(table.contains("broken-1"));
-        assert!(table.contains("broken"));
+        let cell = |yard: &str, header: &str| {
+            let at = table.lines().next().unwrap().find(header).unwrap();
+            table.lines().find(|line| line.starts_with(yard)).unwrap()[at..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+        };
+        assert_eq!(cell("claude-1", "AGENT"), "claude", "{table}");
+        assert_eq!(cell("stale-1", "STATE"), "stale", "{table}");
+        assert_eq!(cell("broken-1", "STATE"), "broken", "{table}");
         assert!(table.contains(r"\x1b[31mred\u{202e}"));
         assert!(table.contains(r"/wt/\nline"));
         assert!(table.contains(r"bad \x1b]0;title\x07\u{202e}folder"));
+    }
+
+    /// A worktree path that is no text is escaped once for JSON, and the table shows that same
+    /// form. A reason that already holds an escaped path is not escaped again.
+    #[test]
+    fn a_path_that_is_no_text_is_escaped_once_in_the_table_and_in_json() {
+        let raw = std::ffi::OsString::from_vec(b"/tmp/bad\xff".to_vec());
+        let path = PathBuf::from(raw);
+        let (stored, made_safe) = path_for_json(&path);
+        assert!(made_safe);
+        assert_eq!(stored, r"/tmp/bad\xff");
+
+        let mut fixture = golden_fixture();
+        fixture.yards.truncate(1);
+        fixture.yards[0].worktree = Some(stored.clone());
+        fixture.yards[0].worktrees = vec![stored.clone()];
+        fixture.yards[0].worktree_made_safe = true;
+        fixture.yards[0].worktrees_made_safe = vec![true];
+        fixture.yards[0].reason = Some(format!("cannot read {stored}"));
+        fixture.yards[0].state = YardState::Broken;
+
+        let table = format_table(&fixture);
+        assert!(table.contains(r"/tmp/bad\xff"), "{table}");
+        assert!(!table.contains(r"/tmp/bad\\xff"), "{table}");
+        assert!(!table.as_bytes().contains(&0xff), "{table}");
+
+        let line = to_line(&fixture).unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["yards"][0]["worktree"], stored, "{line}");
+        assert_eq!(value["yards"][0]["worktrees"][0], stored, "{line}");
+        assert_eq!(
+            value["yards"][0]["reason"],
+            format!("cannot read {stored}"),
+            "{line}"
+        );
+    }
+
+    /// A worktree with a line break, an escape, a right-to-left mark and a byte that is no text
+    /// is escaped once in the table and in JSON.
+    #[test]
+    fn a_worktree_with_a_break_escape_mark_and_odd_byte_is_escaped_once() {
+        let raw_bytes = b"/wt/n\n\x1b\xe2\x80\xae\xff";
+        let path = PathBuf::from(std::ffi::OsString::from_vec(raw_bytes.to_vec()));
+        let (stored, made_safe) = path_for_json(&path);
+        assert!(made_safe);
+        assert_eq!(stored, "/wt/n\\n\\x1b\\u{202e}\\xff");
+
+        let mut fixture = golden_fixture();
+        fixture.yards.truncate(1);
+        fixture.yards[0].project = Some(stored.clone());
+        fixture.yards[0].project_made_safe = true;
+        fixture.yards[0].worktree = Some(stored.clone());
+        fixture.yards[0].worktrees = vec![stored.clone()];
+        fixture.yards[0].worktree_made_safe = true;
+        fixture.yards[0].worktrees_made_safe = vec![true];
+        fixture.yards[0].reason = Some(stored.clone());
+        fixture.yards[0].state = YardState::Broken;
+
+        let table = format_table(&fixture);
+        assert!(table.contains(&stored), "{table}");
+        assert!(!table.contains(r"\\n"), "{table}");
+        assert!(!table.contains(r"\\x1b"), "{table}");
+        assert!(!table.contains(r"\\u{202e}"), "{table}");
+        assert!(!table.contains(r"\\xff"), "{table}");
+        assert!(!table.as_bytes().contains(&0xff), "{table}");
+        for line in table.lines() {
+            assert!(!line.contains('\x1b'), "{line:?}");
+            assert!(!line.contains('\u{202e}'), "{line:?}");
+            assert_eq!(escape_control_chars(line, false), line, "{line:?}");
+        }
+
+        let json = to_line(&fixture).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["yards"][0]["project"], stored, "{json}");
+        assert_eq!(value["yards"][0]["worktree"], stored, "{json}");
+        assert_eq!(value["yards"][0]["worktrees"][0], stored, "{json}");
+        assert_eq!(value["yards"][0]["reason"], stored, "{json}");
+        assert!(!json.contains('\x1b'), "{json}");
+        assert!(!json.contains('\u{202e}'), "{json}");
+        assert_eq!(json.matches('\n').count(), 1, "{json}");
+        assert!(!json.as_bytes().contains(&0xff), "{json}");
     }
 
     #[test]
@@ -1641,6 +2602,9 @@ mod tests {
                     project: Some("漢字".into()),
                     worktree: Some("wt1".into()),
                     worktrees: vec!["wt1".into()],
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Stopped,
@@ -1648,7 +2612,12 @@ mod tests {
                     run: None,
                     started_at: None,
                     memory_bytes: None,
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: Some(vec![]),
                     unlanded_commits: None,
+                    blocked_connections: None,
+                    blocked_connections_more: false,
                     disk_bytes: Some(0),
                     disk_bytes_more: false,
                 },
@@ -1657,6 +2626,9 @@ mod tests {
                     project: Some("abcd".into()),
                     worktree: Some("wt2".into()),
                     worktrees: vec!["wt2".into()],
+                    project_made_safe: false,
+                    worktree_made_safe: false,
+                    worktrees_made_safe: Vec::new(),
                     kind: YardKind::Ordinary,
                     agent: None,
                     state: YardState::Stopped,
@@ -1664,11 +2636,17 @@ mod tests {
                     run: None,
                     started_at: None,
                     memory_bytes: None,
+                    memory_guaranteed_bytes: None,
+                    memory_limit_bytes: None,
+                    ports: Some(vec![]),
                     unlanded_commits: None,
+                    blocked_connections: None,
+                    blocked_connections_more: false,
                     disk_bytes: Some(0),
                     disk_bytes_more: false,
                 },
             ],
+            more_yards_fit: None,
         };
         let aligned = format_table(&wide_only);
         let lines: Vec<&str> = aligned.lines().collect();
@@ -1696,7 +2674,8 @@ mod tests {
         let now = Instant::now();
         let mut budget =
             WalkBudget::from_limits(LsLimits::standard(), now, now + MAX_TOTAL_DURATION);
-        let bytes = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut budget);
+        let bytes =
+            dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut budget, CountMode::Blocks);
         assert!(!budget.truncated);
         assert!(bytes >= 128 * 1024, "expected >= 128 KiB, got {bytes}");
         assert!(
@@ -1727,7 +2706,12 @@ mod tests {
             entries_seen: 0,
             truncated: false,
         };
-        let partial = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut entry_budget);
+        let partial = dir_disk_bytes_with_budget(
+            &root,
+            &mut HashSet::new(),
+            &mut entry_budget,
+            CountMode::Blocks,
+        );
         assert!(entry_budget.truncated);
         assert!(partial > 0);
 
@@ -1739,7 +2723,12 @@ mod tests {
             entries_seen: 0,
             truncated: false,
         };
-        let _ = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut depth_budget);
+        let _ = dir_disk_bytes_with_budget(
+            &root,
+            &mut HashSet::new(),
+            &mut depth_budget,
+            CountMode::Blocks,
+        );
         assert!(depth_budget.truncated);
 
         // Time limit hit.
@@ -1752,14 +2741,24 @@ mod tests {
             entries_seen: 0,
             truncated: false,
         };
-        let _ = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut time_budget);
+        let _ = dir_disk_bytes_with_budget(
+            &root,
+            &mut HashSet::new(),
+            &mut time_budget,
+            CountMode::Blocks,
+        );
         assert!(time_budget.truncated);
 
         // Full walk fits comfortably within standard budget.
         let now = Instant::now();
         let mut full_budget =
             WalkBudget::from_limits(LsLimits::standard(), now, now + MAX_TOTAL_DURATION);
-        let full = dir_disk_bytes_with_budget(&root, &mut HashSet::new(), &mut full_budget);
+        let full = dir_disk_bytes_with_budget(
+            &root,
+            &mut HashSet::new(),
+            &mut full_budget,
+            CountMode::Blocks,
+        );
         assert!(!full_budget.truncated);
         assert!(
             full > partial,
@@ -1770,16 +2769,10 @@ mod tests {
     #[test]
     fn walk_limits_are_bounded() {
         let limits = std::hint::black_box(LsLimits::standard());
-        assert!(limits.max_walk_depth > 0 && limits.max_walk_depth <= 1024);
-        assert!(limits.max_walk_entries > 0 && limits.max_walk_entries <= 500_000);
-        assert!(
-            limits.max_walk_duration > Duration::ZERO
-                && limits.max_walk_duration <= Duration::from_secs(10)
-        );
-        assert!(
-            limits.max_total_duration > Duration::ZERO
-                && limits.max_total_duration <= Duration::from_secs(60)
-        );
+        assert_eq!(limits.max_walk_depth, 512);
+        assert_eq!(limits.max_walk_entries, 250_000);
+        assert_eq!(limits.max_walk_duration, Duration::from_secs(2));
+        assert_eq!(limits.max_total_duration, Duration::from_secs(15));
     }
 
     #[test]
@@ -2002,6 +2995,34 @@ mod tests {
         assert!(table.contains("time limit"), "{table}");
     }
 
+    /// The time of the whole list is over before the first copies are looked at. They are then not
+    /// known, and a yard that is being deleted still does not show.
+    #[test]
+    fn a_removal_does_not_show_when_the_time_is_over() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+        for name in ["cut-off", "going-away"] {
+            write_valid_yard(&paths, name, "/projects/first", None, "");
+            let yard = paths.yards_dir.join(name);
+            fs::rename(yard, paths.yards_dir.join(format!(".tmp-{name}"))).unwrap();
+        }
+        let gone = paths.yards_dir.join(".tmp-going-away");
+        let held = [&gone, &gone.join(".lock")].map(|path| File::open(path).unwrap());
+        held.iter().for_each(|file| file.lock().unwrap());
+        let base = Instant::now();
+        let mut calls = 0;
+        let mut late = || {
+            calls += 1;
+            base + (MAX_TOTAL_DURATION + Duration::from_secs(1)) * u32::from(calls > 1)
+        };
+        let list = collect_yards_with_clock(&paths, LsLimits::standard(), &mut late).unwrap();
+        let shown: Vec<_> = (list.yards.iter())
+            .map(|yard| (yard.yard.as_str(), yard.state))
+            .collect();
+        assert_eq!(shown, [("cut-off", YardState::Unknown)]);
+    }
+
     #[test]
     fn parses_service_info_classifies_stale_and_validates_cgroup_paths() {
         let reply = "\
@@ -2117,6 +3138,8 @@ ActiveEnterTimestamp=@1797296523\n";
         fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let meta = CopyMetadata {
+            offers: Vec::new(),
+            review: None,
             branch: "main".into(),
             base_commit: "1111111111111111111111111111111111111111".into(),
             place: RecordedPlace {
@@ -2129,6 +3152,8 @@ ActiveEnterTimestamp=@1797296523\n";
             reviewed_branch: None,
             places_left_behind: 0,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
@@ -2272,5 +3297,696 @@ ActiveEnterTimestamp=@1797296523\n";
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GiB");
+        // 1 MiB minus 1 byte is still below 1 MiB, so it must not print as 1024.0 KiB.
+        assert_ne!(format_bytes(1024 * 1024 - 1), "1024.0 KiB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1.0 MiB");
+        assert_ne!(format_bytes(1024 * 1024 * 1024 - 1), "1024.0 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024 - 1), "1.0 GiB");
+    }
+
+    const UNSEEN_SIGNS: [char; 6] = [
+        '\u{200d}', // joins
+        '\u{2800}', // Braille blank
+        '\u{a0}',   // looks like a space
+        '\u{ad}',   // soft hyphen
+        '\u{3164}', // filler
+        '\u{fe0f}', // variation selector
+    ];
+
+    fn assert_no_unseen(text: &str) {
+        for sign in UNSEEN_SIGNS {
+            assert!(
+                !text.contains(sign),
+                "leaked U+{:04X} in {text:?}",
+                sign as u32
+            );
+        }
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+    }
+
+    /// A corrupt `copy-*.json` whose name holds an unseen sign. The table hides the sign; JSON
+    /// keeps the raw file name, as it did before this change of the table.
+    #[test]
+    fn a_copy_name_with_an_unseen_sign_is_hidden_in_the_table_and_kept_in_json() {
+        for sign in UNSEEN_SIGNS {
+            let dir = scratch_dir();
+            let paths = SandyardPaths::with_base(dir.path());
+            let yard_dir = write_valid_yard(
+                &paths,
+                "broken-copy",
+                "/projects/copy",
+                Some("/projects/copy"),
+                "",
+            );
+            let file = format!("copy-bad{sign}.json");
+            fs::write(yard_dir.join(&file), "{trunc").unwrap();
+            fs::set_permissions(yard_dir.join(&file), fs::Permissions::from_mode(0o600)).unwrap();
+
+            let list = collect_yards(&paths).unwrap();
+            let entry = list
+                .yards
+                .iter()
+                .find(|yard| yard.yard.as_str() == "broken-copy")
+                .unwrap();
+            let reason = entry.reason.as_deref().unwrap();
+            assert!(reason.contains(&file), "{reason}");
+
+            let table = format_table(&list);
+            assert_no_unseen(&table);
+            let escaped = format!("\\u{{{:x}}}", sign as u32);
+            assert!(table.contains(&escaped), "{table}");
+            let shown = shown_reason(reason);
+            let body = shown.split("\\…(").next().unwrap();
+            assert!(body.chars().count() <= MAX_CELL_CHARS, "{shown}");
+
+            let json = to_line(&list).unwrap();
+            let value: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["yards"][0]["reason"], reason, "{json}");
+            assert!(json.contains(&file), "JSON lost the raw copy name: {json}");
+        }
+    }
+
+    #[test]
+    fn a_reason_of_escape_bytes_stays_within_the_cell() {
+        for raw in ["\u{1b}".repeat(120), "\u{e0041}".repeat(200)] {
+            let shown = shown_reason(&raw);
+            let body = shown.split("\\…(").next().unwrap();
+            assert!(
+                body.chars().count() <= MAX_CELL_CHARS,
+                "{} chars in {shown}",
+                body.chars().count()
+            );
+            assert!(shown.contains("\\…("), "{shown}");
+            assert_no_unseen(&shown);
+        }
+
+        let mut fixture = golden_fixture();
+        fixture.yards.truncate(1);
+        fixture.yards[0].reason = Some("\u{1b}".repeat(120));
+        fixture.yards[0].state = YardState::Broken;
+        let table = format_table(&fixture);
+        assert!(!table.contains('\u{1b}'), "{table}");
+        let reason_at = table.lines().next().unwrap().find("REASON").unwrap();
+        let cell = table.lines().nth(1).unwrap()[reason_at..].trim_end();
+        let body = cell.split("\\…(").next().unwrap();
+        assert!(body.chars().count() <= MAX_CELL_CHARS, "{cell}");
+    }
+
+    /// JSON of a worktree with a line break, an escape and a right-to-left mark keeps the raw
+    /// UTF-8 path. A path that is no text is stored escaped, as before this pull request.
+    #[test]
+    fn json_of_a_worktree_with_a_break_escape_mark_and_odd_byte_is_unchanged() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_dir =
+            write_valid_yard(&paths, "odd-wt", "/projects/odd", Some("/projects/odd"), "");
+        let raw_utf8 = "/wt/n\n\u{1b}\u{202e}";
+        let meta = CopyMetadata {
+            offers: Vec::new(),
+            review: None,
+            branch: "main".into(),
+            base_commit: "1111111111111111111111111111111111111111".into(),
+            place: RecordedPlace {
+                worktree: PathBuf::from(raw_utf8),
+                git_dir: PathBuf::from("/projects/odd/.git"),
+                common_dir: PathBuf::from("/projects/odd/.git"),
+            },
+            reviewed_commit: None,
+            reviewed_base: None,
+            reviewed_branch: None,
+            places_left_behind: 0,
+            landing_started: None,
+            landing_unsure: None,
+            landed: None,
+            given: Vec::new(),
+            taken_over: Vec::new(),
+            told: Vec::new(),
+            uncommitted_excluded: Vec::new(),
+            secret_warnings: Vec::new(),
+            has_submodules: false,
+            has_git_lfs: false,
+            neutral_author: false,
+        };
+        write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
+
+        let list = collect_yards(&paths).unwrap();
+        assert_eq!(list.yards[0].worktree.as_deref(), Some(raw_utf8));
+        assert_eq!(list.yards[0].worktrees, vec![raw_utf8.to_owned()]);
+        assert!(!list.yards[0].worktree_made_safe);
+
+        let table = format_table(&list);
+        assert!(table.contains(r"/wt/n\n\x1b\u{202e}"), "{table}");
+        for line in table.lines() {
+            assert!(!line.contains('\u{1b}'), "{line:?}");
+            assert!(!line.contains('\u{202e}'), "{line:?}");
+        }
+
+        let json = to_line(&list).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["yards"][0]["worktree"], raw_utf8, "{json}");
+        assert_eq!(value["yards"][0]["worktrees"][0], raw_utf8, "{json}");
+        assert!(
+            json.contains(r#""worktree":"/wt/n\n\u001b\u202e""#),
+            "{json}"
+        );
+        assert!(!json.contains('\u{1b}'), "{json}");
+        assert!(!json.contains('\u{202e}'), "{json}");
+        assert_eq!(json.matches('\n').count(), 1, "{json}");
+
+        let raw_bytes = b"/wt/n\n\x1b\xe2\x80\xae\xff";
+        let path = PathBuf::from(std::ffi::OsString::from_vec(raw_bytes.to_vec()));
+        let (stored, made_safe) = path_for_json(&path);
+        assert!(made_safe);
+        assert_eq!(stored, "/wt/n\\n\\x1b\\u{202e}\\xff");
+        let mut fixture = golden_fixture();
+        fixture.yards.truncate(1);
+        fixture.yards[0].worktree = Some(stored.clone());
+        fixture.yards[0].worktrees = vec![stored.clone()];
+        fixture.yards[0].worktree_made_safe = true;
+        fixture.yards[0].worktrees_made_safe = vec![true];
+        let json = to_line(&fixture).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["yards"][0]["worktree"], stored, "{json}");
+        assert!(
+            json.contains(r#""worktree":"/wt/n\\n\\x1b\\u{202e}\\xff""#),
+            "{json}"
+        );
+        assert!(!json.as_bytes().contains(&0xff), "{json}");
+        let table = format_table(&fixture);
+        assert!(table.contains(&stored), "{table}");
+        assert!(!table.contains(r"\\xff"), "{table}");
+    }
+
+    #[test]
+    fn table_and_json_hide_each_unseen_sign_in_project_and_worktree() {
+        for sign in UNSEEN_SIGNS.into_iter().chain(['\n', '\u{1b}', '\u{202e}']) {
+            let mut fixture = golden_fixture();
+            fixture.yards.truncate(1);
+            let project = format!("/projects/a{sign}b");
+            let worktree = format!("/wt/a{sign}b");
+            fixture.yards[0].project = Some(project.clone());
+            fixture.yards[0].worktree = Some(worktree.clone());
+            fixture.yards[0].worktrees = vec![worktree.clone()];
+
+            let table = format_table(&fixture);
+            for line in table.lines() {
+                assert!(
+                    !line.contains(sign),
+                    "leaked U+{:04X} in {line}",
+                    sign as u32
+                );
+            }
+
+            let json = to_line(&fixture).unwrap();
+            let value: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["yards"][0]["project"], project, "{json}");
+            assert_eq!(value["yards"][0]["worktree"], worktree, "{json}");
+            assert!(!json.contains('\u{1b}'), "{json}");
+            assert_eq!(json.matches('\n').count(), 1, "{json}");
+        }
+    }
+
+    #[test]
+    fn more_yards_fit_counts_guaranteed_parts_and_available_memory() {
+        let mib = 1024 * 1024u64;
+        let shared = crate::types::SharedLimits {
+            slice_name: crate::budget::SLICE.into(),
+            max_memory_bytes: 7680 * mib,
+            cpu_quota_percent: Some(400),
+        };
+        let defaults = crate::types::YardLimits::default();
+        let svc =
+            |id: &str, slice: &str, active: &str, low: Option<u64>, max: Option<u64>| ServiceInfo {
+                id: id.into(),
+                slice: slice.into(),
+                load_state: "loaded".into(),
+                active_state: active.into(),
+                job: String::new(),
+                main_pid: 1,
+                control_group: String::new(),
+                started_at: None,
+                memory_guaranteed_bytes: low,
+                memory_limit_bytes: max,
+            };
+
+        // 0 living yards -> 10 fit on 7680 MiB slice with 12 GiB available.
+        assert_eq!(
+            more_yards_fit_from([], &defaults, &shared, 12 * 1024 * mib),
+            Some(10)
+        );
+        // 10 yards each with 768 MiB guaranteed -> 0 fit.
+        let ten: Vec<_> = (0..10)
+            .map(|i| {
+                svc(
+                    &format!("sandyard-r{i}.service"),
+                    crate::budget::SLICE,
+                    "active",
+                    Some(768 * mib),
+                    Some(3072 * mib),
+                )
+            })
+            .collect();
+        assert_eq!(
+            more_yards_fit_from(&ten, &defaults, &shared, 10 * 1024 * mib),
+            Some(0)
+        );
+        // After 2 have ended (8 living, 2 failed with no job) -> 2 fit.
+        let mut eight = ten.clone();
+        eight[8].active_state = "failed".into();
+        eight[9].active_state = "inactive".into();
+        assert_eq!(
+            more_yards_fit_from(&eight, &defaults, &shared, 10 * 1024 * mib),
+            Some(2)
+        );
+        // Available host memory limits the count when smaller than slice room.
+        assert_eq!(
+            more_yards_fit_from(&eight[..2], &defaults, &shared, 1600 * mib),
+            Some(2)
+        );
+        // Probe units and services outside sandyard.slice take no room.
+        let probe_and_other = [
+            svc(
+                &format!("{}1-2.service", crate::budget::PROBE),
+                crate::budget::SLICE,
+                "active",
+                None,
+                None,
+            ),
+            svc("sandyard-stale.service", "app.slice", "active", None, None),
+        ];
+        assert_eq!(
+            more_yards_fit_from(&probe_and_other, &defaults, &shared, 10 * 1024 * mib),
+            Some(10)
+        );
+        // A living non-probe unit in sandyard.slice with no limit makes fit unknown (None).
+        let unbounded = [svc(
+            "sandyard-bad.service",
+            crate::budget::SLICE,
+            "active",
+            None,
+            None,
+        )];
+        assert_eq!(
+            more_yards_fit_from(&unbounded, &defaults, &shared, 10 * 1024 * mib),
+            None
+        );
+
+        assert_eq!(
+            format_fit_line(2, 0),
+            "2 more yards fit (estimate, with default limits).\n"
+        );
+        assert_eq!(
+            format_fit_line(1, 1),
+            "1 more yard fits (estimate, with default limits; 1 yard is starting).\n"
+        );
+        assert_eq!(
+            format_fit_line(0, 2),
+            "0 more yards fit (estimate, with default limits; 2 yards are starting).\n"
+        );
+    }
+
+    #[test]
+    fn blocked_connections_in_ls_reads_logs_deduplicates_and_marks_incomplete() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_id = YardId::new("yard-1").unwrap();
+        let project = crate::types::ProjectIdentity {
+            project_id: "p1".into(),
+            grant_id: String::new(),
+            project_name: "p".into(),
+            git_common_dir: dir.path().join("p/.git"),
+            worktree_root: dir.path().join("p"),
+            worktree_id: "w1".into(),
+            invoked_in_subdir: None,
+        };
+        let (stage, lock) = crate::yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let run = RunId::new("run-blocked").unwrap();
+        crate::yards::begin_run(&layout.yard_dir, &lock, &run, &project).unwrap();
+        let mut log = crate::log::open_run_log(&paths, &run).unwrap();
+        crate::log::record_event(
+            &mut log,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                run_id: run.clone(),
+                yard: yard_id.clone(),
+                preset: None,
+                version: "0.5.0".into(),
+                allowed_servers: vec![],
+                limits: crate::types::YardLimits::default(),
+                shared_cpu_quota_percent: None,
+                rules_checksum: "0".into(),
+            },
+        )
+        .unwrap();
+        for (source, host, rule) in [
+            (crate::types::EventSource::Nono, "one.example", "nono"),
+            (
+                crate::types::EventSource::Filter,
+                "two.example",
+                "not-on-list",
+            ),
+            // Duplicate of the filter refusal from nono: must count once.
+            (crate::types::EventSource::Nono, "TWO.example.", "nono"),
+            (
+                crate::types::EventSource::Nono,
+                "three.example\x1b[2J",
+                "nono",
+            ),
+        ] {
+            crate::log::record_event(
+                &mut log,
+                LogEvent::Connection {
+                    time: Timestamp::from_unix_ms(2_000),
+                    source,
+                    host: host.into(),
+                    port: 443,
+                    decision: crate::types::ConnectionDecision::Blocked,
+                    rule: rule.into(),
+                    address: None,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    count: 1,
+                },
+            )
+            .unwrap();
+        }
+        let yard_dir = crate::folders::anchor(&layout.yard_dir).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Active run: 3 unique blocked connections, complete so far.
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, Some(&run), true, deadline),
+            (Some(3), false)
+        );
+        // The same log when nothing runs any more: its supervisor could not write the end.
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, Some(&run), false, deadline),
+            (Some(3), true)
+        );
+        // Stopped run with LogLimitExceeded: still 3, marked incomplete (`more = true`).
+        crate::log::record_event(
+            &mut log,
+            LogEvent::End {
+                time: Timestamp::from_unix_ms(3_000),
+                reason: crate::types::EndReason::LogLimitExceeded,
+                memory_cause: None,
+                exit_code: None,
+                nono_audit: crate::types::NonoAuditStatus::Intact,
+            },
+        )
+        .unwrap();
+        drop(log);
+        crate::yards::end_run(&layout.yard_dir, &lock, &run).unwrap();
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, None, false, deadline),
+            (Some(3), true)
+        );
+        // A later run could not be recorded, so these are not the connections of the last one.
+        let marker = layout.yard_dir.join(crate::yards::RECORD_NEW);
+        fs::write(&marker, "partial").unwrap();
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, None, false, deadline),
+            (None, false)
+        );
+        // The same when not even that file could be made. The clock of the file system goes in steps.
+        fs::remove_file(&marker).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(layout.yard_dir.join(".lock"), "run-2").unwrap();
+        fs::write(layout.yard_dir.join(".lock"), "").unwrap();
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, None, false, deadline),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn count_blocked_connections_ignores_other_yards_log() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_a = YardId::new("yard-a").unwrap();
+        let yard_b = YardId::new("yard-b").unwrap();
+        let yard_dir_path = paths.yards_dir.join(yard_a.as_str());
+        crate::folders::ensure_private_dir(&yard_dir_path).unwrap();
+        let run_b = RunId::new("run-of-b").unwrap();
+        let mut log = crate::log::open_run_log(&paths, &run_b).unwrap();
+        crate::log::record_event(
+            &mut log,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                version: "0.5.0".into(),
+                run_id: run_b.clone(),
+                yard: yard_b.clone(),
+                preset: None,
+                limits: crate::types::YardLimits::default(),
+                shared_cpu_quota_percent: None,
+                allowed_servers: Vec::new(),
+                rules_checksum: "0".repeat(64),
+            },
+        )
+        .unwrap();
+        for host in ["a.example", "b.example", "c.example"] {
+            crate::log::record_event(
+                &mut log,
+                LogEvent::Connection {
+                    time: Timestamp::from_unix_ms(2_000),
+                    source: crate::types::EventSource::Filter,
+                    host: host.into(),
+                    port: 443,
+                    decision: crate::types::ConnectionDecision::Blocked,
+                    rule: "not-on-list".into(),
+                    address: None,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    count: 1,
+                },
+            )
+            .unwrap();
+        }
+        drop(log);
+        let yard_dir = crate::folders::anchor(&yard_dir_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Asking for `yard-a` with `run-of-b` (whose Start names `yard-b`) must refuse.
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_a, Some(&run_b), true, deadline),
+            (None, false)
+        );
+        // Positive control: the owning yard `yard-b` reads the exact same log cleanly.
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_b, Some(&run_b), true, deadline),
+            (Some(3), false)
+        );
+    }
+
+    #[test]
+    fn count_blocked_connections_marks_cut_logs_with_more() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let yard_id = YardId::new("yard-cut").unwrap();
+        let yard_dir_path = paths.yards_dir.join(yard_id.as_str());
+        crate::folders::ensure_private_dir(&yard_dir_path).unwrap();
+        let yard_dir = crate::folders::anchor(&yard_dir_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        let write_base = |run_name: &str| {
+            let run = RunId::new(run_name).unwrap();
+            let mut log = crate::log::open_run_log(&paths, &run).unwrap();
+            crate::log::record_event(
+                &mut log,
+                LogEvent::Start {
+                    time: Timestamp::from_unix_ms(1_000),
+                    version: "0.5.0".into(),
+                    run_id: run.clone(),
+                    yard: yard_id.clone(),
+                    preset: None,
+                    limits: crate::types::YardLimits::default(),
+                    shared_cpu_quota_percent: None,
+                    allowed_servers: Vec::new(),
+                    rules_checksum: "0".repeat(64),
+                },
+            )
+            .unwrap();
+            for host in ["one.example", "two.example"] {
+                crate::log::record_event(
+                    &mut log,
+                    LogEvent::Connection {
+                        time: Timestamp::from_unix_ms(2_000),
+                        source: crate::types::EventSource::Filter,
+                        host: host.into(),
+                        port: 443,
+                        decision: crate::types::ConnectionDecision::Blocked,
+                        rule: "not-on-list".into(),
+                        address: None,
+                        bytes_sent: 0,
+                        bytes_received: 0,
+                        count: 1,
+                    },
+                )
+                .unwrap();
+            }
+            (run, log)
+        };
+
+        // Positive control: intact log -> (Some(2), false).
+        let (run_ok, log_ok) = write_base("run-intact");
+        drop(log_ok);
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, Some(&run_ok), true, deadline),
+            (Some(2), false)
+        );
+
+        // Cut trailing JSON line (`!log.problems.is_empty()`) -> (Some(2), true).
+        let (run_cut, log_cut) = write_base("run-cut-line");
+        drop(log_cut);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(paths.run_log_path(&run_cut))
+            .unwrap()
+            .write_all(b"{\"event\":\"connection\",\"host\":\"cut")
+            .unwrap();
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, Some(&run_cut), true, deadline),
+            (Some(2), true)
+        );
+
+        // Truncated nono audit on End -> (Some(2), true).
+        let (run_nono, mut log_nono) = write_base("run-nono-trunc");
+        crate::log::record_event(
+            &mut log_nono,
+            LogEvent::End {
+                time: Timestamp::from_unix_ms(3_000),
+                reason: crate::types::EndReason::CommandExited,
+                memory_cause: None,
+                exit_code: Some(0),
+                nono_audit: crate::types::NonoAuditStatus::Truncated {
+                    detail: "cut".into(),
+                },
+            },
+        )
+        .unwrap();
+        drop(log_nono);
+        assert_eq!(
+            count_blocked_connections(&paths, &yard_dir, &yard_id, Some(&run_nono), true, deadline),
+            (Some(2), true)
+        );
+    }
+
+    #[test]
+    fn ls_table_with_ten_yards_stays_within_pre_m6_width() {
+        let yards: Vec<YardEntry> = (1..=10)
+            .map(|i| YardEntry {
+                yard: YardId::new(format!("yard-{i}")).unwrap(),
+                project: Some("/projects/my-shop1".to_owned()),
+                worktree: Some("/projects/my-shop1".to_owned()),
+                worktrees: vec!["/projects/my-shop1".to_owned()],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: vec![false],
+                kind: YardKind::Ordinary,
+                agent: None,
+                state: YardState::Running,
+                reason: None,
+                run: Some(RunId::new(format!("20261223T150000-123-deadbe{i:02}")).unwrap()),
+                started_at: Some(Timestamp::from_unix_ms(1_766_502_000_000)),
+                memory_bytes: Some(120 * 1024 * 1024),
+                memory_guaranteed_bytes: Some(256 * 1024 * 1024),
+                memory_limit_bytes: Some(512 * 1024 * 1024),
+                ports: Some(Vec::new()),
+                unlanded_commits: Some(u64::from(i == 1)),
+                blocked_connections: Some(if i == 1 { 3 } else { 0 }),
+                blocked_connections_more: false,
+                disk_bytes: Some(12 * 1024 * 1024),
+                disk_bytes_more: false,
+            })
+            .collect();
+        let table = format_table(&LsOutput {
+            yards,
+            more_yards_fit: Some(0),
+        });
+        let max_width = table
+            .lines()
+            .map(display_width)
+            .max()
+            .expect("table has lines");
+        // Pre-M6 width for this same 10-yard table (with WORKTREE shown and without
+        // guaranteed/limit/blocked) was 160 columns.
+        assert!(
+            max_width <= 160,
+            "ten-yard ls table was {max_width} columns wide (expected <= 160):\n{table}"
+        );
+        assert!(table.contains("120.0 MiB/256M/512M"), "{table}");
+        assert!(table.contains("BLOCKED"), "{table}");
+        assert!(
+            table.contains("0 more yards fit (estimate, with default limits)."),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn table_shows_blocked_column_when_count_is_unknown() {
+        let make = |name: &str, blocked: Option<u64>, more: bool| YardEntry {
+            yard: YardId::new(name).unwrap(),
+            project: Some("/projects/app".to_owned()),
+            worktree: Some("/projects/app".to_owned()),
+            worktrees: vec!["/projects/app".to_owned()],
+            project_made_safe: false,
+            worktree_made_safe: false,
+            worktrees_made_safe: vec![false],
+            kind: YardKind::Ordinary,
+            agent: None,
+            state: YardState::Running,
+            reason: None,
+            run: Some(RunId::new(format!("run-{name}")).unwrap()),
+            started_at: Some(Timestamp::from_unix_ms(1_766_502_000_000)),
+            memory_bytes: Some(16 * 1024 * 1024),
+            memory_guaranteed_bytes: Some(256 * 1024 * 1024),
+            memory_limit_bytes: Some(512 * 1024 * 1024),
+            ports: Some(Vec::new()),
+            unlanded_commits: Some(0),
+            blocked_connections: blocked,
+            blocked_connections_more: more,
+            disk_bytes: Some(4096),
+            disk_bytes_more: false,
+        };
+
+        // Positive control: every yard known to have 0 blocked connections -> column hidden.
+        let all_known_zero = format_table(&LsOutput {
+            yards: vec![
+                make("yard-1", Some(0), false),
+                make("yard-2", Some(0), false),
+            ],
+            more_yards_fit: None,
+        });
+        assert!(!all_known_zero.contains("BLOCKED"), "{all_known_zero}");
+
+        // Unknown count (`None`) on a running yard -> column MUST be shown (never hidden).
+        let with_unknown = format_table(&LsOutput {
+            yards: vec![make("yard-1", Some(0), false), make("yard-2", None, false)],
+            more_yards_fit: None,
+        });
+        assert!(with_unknown.contains("BLOCKED"), "{with_unknown}");
+        let at = with_unknown
+            .lines()
+            .next()
+            .unwrap()
+            .find("BLOCKED")
+            .unwrap();
+        let row2 = with_unknown
+            .lines()
+            .find(|line| line.starts_with("yard-2"))
+            .unwrap();
+        assert_eq!(
+            row2[at..].split_whitespace().next(),
+            Some("-"),
+            "{with_unknown}"
+        );
+
+        // Incomplete log with 0 seen (`>=0`) -> column MUST be shown.
+        let with_more = format_table(&LsOutput {
+            yards: vec![make("yard-1", Some(0), true)],
+            more_yards_fit: None,
+        });
+        assert!(with_more.contains("BLOCKED"), "{with_more}");
+        assert!(with_more.contains(">=0"), "{with_more}");
     }
 }

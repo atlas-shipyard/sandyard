@@ -90,7 +90,13 @@ fn sockets_and_control_groups_of_the_computer_are_missing() {
         "/sys/fs/cgroup/cgroup.procs",
     ];
     for path in paths.into_iter().chain(user) {
-        limits().run(&["/usr/bin/stat".into(), path.into()]);
+        let outside = limits().output(&["/usr/bin/stat".into(), path.into()]);
+        // The folder of the user goes about ten seconds after their last session, so it can also go
+        // during this test. Then there is no control for it.
+        if Some(path) != user || Path::new(path).exists() {
+            let err = String::from_utf8_lossy(&outside.stderr);
+            assert_eq!(outside.code, 0, "the control: {path}: {err}");
+        }
         let out = yard.start(&["/usr/bin/stat", path]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -180,6 +186,7 @@ fn every_mount_is_in_a_place_of_the_rule_and_every_temporary_one_has_a_size() {
         return;
     }
     assert!(sandyard::wall::probe().is_passed());
+    sandyard::wall::check_bubblewrap().unwrap();
     let yard = Yard::new();
     let places = "/proc /dev /tmp /run /var /root /home /etc /work /usr".split(' ');
     let places: Vec<_> = places.collect();
@@ -211,7 +218,7 @@ fn a_full_folder_gives_an_error_and_nothing_else() {
     let fill = |path: &str| [&bin, "fill", path, "512"].map(Into::into);
     let control = fill(yard.base.join("full").to_str().unwrap());
     assert_eq!(limits().run(&control), b"probe ok\n");
-    let places = "/dev/shm /home /root /run /tmp /var";
+    let places = "/dev/shm /home /root /run/nono-home /tmp /var";
     let out = yard.sh(&format!(
         "for p in {places}; do {bin} --sealed fill $p/full 512; done
          echo two >> file; git commit -qam second; git log --format=%s -1"
@@ -238,6 +245,8 @@ fn closed_places_cannot_be_written_and_terminals_still_open() {
         "/dev/new",
         "/etc/gitconfig",
         "/etc/ld.so.preload",
+        // No nono runs here, so the mount alone refuses.
+        "/run/new",
         "/usr/new",
         "/work/new",
     ] {
@@ -871,4 +880,115 @@ fn etc_has_only_these_files_of_the_computer_and_each_is_mounted_read_only() {
     // The control: on the computer only the missing rights refuse it.
     let attempt: Vec<_> = attempt.into_iter().map(OsString::from).collect();
     assert_eq!(text(limits().output(&attempt)), lines("EPERM"));
+}
+
+#[test]
+fn project_settings_stay_absent_and_links_are_refused() {
+    let yard = Yard::new();
+    let file = yard.copy.join(".sandyard.toml");
+    yard.prepare().unwrap();
+    assert!(!file.try_exists().unwrap());
+    fs::write(&file, "local").unwrap();
+    assert_eq!(
+        git(
+            &yard.copy,
+            &["status", "--porcelain", "--", ".sandyard.toml"]
+        ),
+        "?? .sandyard.toml\n"
+    );
+    fs::remove_file(&file).unwrap();
+    for kind in ["link", "folder", "pipe", "second name"] {
+        match kind {
+            "link" => symlink("file", &file).unwrap(),
+            "folder" => fs::create_dir(&file).unwrap(),
+            "pipe" => assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&file)
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            _ => fs::hard_link(yard.copy.join("file"), &file).unwrap(),
+        }
+        let err = yard.prepare().err().unwrap();
+        let reason = match kind {
+            "link" => "is a link",
+            "second name" => "has a second name (a hard link), through which it could be changed",
+            _ => "is not an ordinary file",
+        };
+        assert!(err.message.ends_with(reason), "{err:?}");
+        assert_eq!(
+            err.hint.as_deref(),
+            Some("Inspect it from outside the yard, then delete it. The yard starts without it.")
+        );
+        if kind == "folder" {
+            fs::remove_dir(&file).unwrap();
+        } else {
+            fs::remove_file(&file).unwrap();
+        }
+        yard.prepare().unwrap();
+        assert!(!file.try_exists().unwrap());
+    }
+}
+
+#[test]
+fn project_settings_need_a_read_only_mount_when_the_record_is_missing() {
+    let yard = Yard::new();
+    fs::write(yard.copy.join(".sandyard.toml"), "original").unwrap();
+    yard.plan(&[]);
+    for remove in [true, false] {
+        let mut inputs = yard.inputs(&[]).unwrap();
+        let mounts = &mut inputs.protected_mounts;
+        let index = mounts
+            .iter()
+            .position(|m| m.target.ends_with(".sandyard.toml"))
+            .unwrap();
+        if remove {
+            mounts.remove(index);
+        } else {
+            mounts[index].access = MountAccess::ReadWrite;
+        }
+        let err = build_mount_plan(inputs).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::ProtectedPathOverlap);
+        assert!(
+            err.message.ends_with(".sandyard.toml\" is not protected"),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn committed_project_settings_are_read_only() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let file = yard.copy.join(".sandyard.toml");
+    fs::write(&file, "original").unwrap();
+    git(&yard.copy, &["add", ".sandyard.toml"]);
+    git(&yard.copy, &["commit", "-qm", "settings"]);
+    let probe = r#"
+import os, pathlib
+p = pathlib.Path('.sandyard.toml')
+assert p.read_text() == 'original'
+for attempt in [lambda: p.write_text('changed'), p.unlink, lambda: os.replace('file', p)]:
+    try:
+        attempt()
+        print('ok')
+    except OSError as e:
+        print(e.errno)
+"#;
+    let args = ["/usr/bin/python3", "-I", "-c", probe];
+    assert_eq!(
+        text(yard.start(&args)),
+        format!("{}\n{}\n{}\n", libc::EROFS, libc::EBUSY, libc::EBUSY)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    let outside = std::process::Command::new(args[0])
+        .args(&args[1..])
+        .current_dir(&yard.copy)
+        .output()
+        .unwrap();
+    assert!(outside.status.success());
+    assert_eq!(outside.stdout, b"ok\nok\nok\n");
 }

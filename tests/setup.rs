@@ -3,10 +3,16 @@
 mod helpers;
 
 use sandyard::{doorway::probe_in, types::ProbeStatus};
-use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::{Command, Output},
+};
 const PROGRAM: &str = env!("CARGO_BIN_EXE_sandyard");
 const LIB: &str = "/usr/lib/sandyard";
 const RULE: &str = "/etc/apparmor.d/sandyard";
+const ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 fn setup(remove: bool) {
     let mut cmd = Command::new(PROGRAM);
     cmd.arg("setup");
@@ -15,6 +21,13 @@ fn setup(remove: bool) {
     }
     let result = cmd.output().unwrap();
     assert!(result.status.success(), "{result:?}");
+    let said = String::from_utf8_lossy(&result.stderr);
+    let notice = if remove {
+        "This removes"
+    } else {
+        "This installs"
+    };
+    assert!(said.starts_with(notice), "{said}");
     if remove {
         assert!(
             String::from_utf8(result.stderr)
@@ -159,15 +172,129 @@ fn missing_nono() {
         );
         let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         for part in [
+            "Install Sandyard again, or get nono-v0.83.0",
             "nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz",
             sandyard::nono::NONO_BINARY_SHA256,
             "/usr/lib/sandyard",
-            "beside sandyard",
+            "in the same folder as sandyard",
             "/usr/bin",
         ] {
             assert!(text.contains(part), "{text}");
         }
-        assert!(!text.contains("Install the wall helper"), "{text}");
+        // Setup stops before it says what it would install.
+        assert!(!text.contains("This installs"), "{text}");
+    }
+}
+
+/// What `setup` and `check` say on a computer without AppArmor, or without securityfs. A mount
+/// namespace of their own hides these from them.
+/// Runs the program as this user with files of AppArmor hidden from it, in a mount namespace.
+fn hidden(hide: Hide, action: &str) -> Output {
+    let scratch = tempfile::tempdir_in("target").unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let off = base.join("off");
+    fs::write(&off, "N\n").unwrap();
+    let owner = base.metadata().unwrap();
+    let securityfs = "/usr/bin/mount -t tmpfs none /sys/kernel/security";
+    let mounts = match hide {
+        Hide::Module => format!(
+            "/usr/bin/mount --bind '{}' {ENABLED} && {securityfs}",
+            off.display()
+        ),
+        Hide::Securityfs => securityfs.into(),
+        Hide::Folder => format!("{securityfs}/apparmor"),
+    };
+    let script = format!(
+        "{mounts} && exec /usr/bin/setpriv --reuid={} --regid={} --init-groups -- \
+         /usr/bin/env -i HOME=\"$1\" XDG_RUNTIME_DIR=\"$1/run\" TMPDIR=\"$1\" \"$0\" {action}",
+        owner.uid(),
+        owner.gid()
+    );
+    Command::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "/usr/bin/unshare",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            &script,
+            PROGRAM,
+        ])
+        .arg(&base)
+        .output()
+        .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Hide {
+    /// The kernel says that AppArmor is off.
+    Module,
+    Securityfs,
+    /// securityfs is mounted, without a folder of AppArmor.
+    Folder,
+}
+
+fn without_apparmor() {
+    let run = |hide, action| {
+        let out = hidden(hide, action);
+        assert_eq!(
+            out.status.code(),
+            Some(sandyard::types::REFUSAL_EXIT_CODE),
+            "{out:?}"
+        );
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let profiles = "/sys/kernel/security/apparmor/profiles";
+    for (hide, file, found, step) in [
+        (
+            Hide::Module,
+            ENABLED,
+            "AppArmor is off",
+            "apparmor=1 security=apparmor",
+        ),
+        (
+            Hide::Securityfs,
+            profiles,
+            "securityfs is not mounted",
+            "mount -t securityfs",
+        ),
+        (
+            Hide::Folder,
+            profiles,
+            "AppArmor is off",
+            "apparmor=1 security=apparmor",
+        ),
+    ] {
+        let said = run(hide, "setup");
+        for part in ["Setup failed: ", file, found, step] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        let said = run(hide, "check");
+        let mut lines = said
+            .lines()
+            .skip_while(|line| *line != "bubblewrap: failed");
+        let advice = lines.nth(2).unwrap_or_default();
+        for part in [found, step, "Then run `sandyard setup`."] {
+            assert!(advice.contains(part), "{part}: {said}");
+        }
+    }
+    assert!(!Path::new(LIB).exists() && !Path::new(RULE).exists());
+}
+
+/// After a finished setup the yard still starts, and `check` says which limit is not there.
+fn installed_without_apparmor() {
+    for (hide, missing) in [
+        (Hide::Module, true),
+        (Hide::Folder, true),
+        // Not mounted says nothing about AppArmor.
+        (Hide::Securityfs, false),
+    ] {
+        let said = String::from_utf8(hidden(hide, "check").stdout).unwrap();
+        let line = said
+            .lines()
+            .find(|line| line.starts_with("bubblewrap: passed ("))
+            .unwrap_or_else(|| panic!("{said}"));
+        assert_eq!(line.contains("AppArmor is off"), missing, "{said}");
     }
 }
 
@@ -224,7 +351,7 @@ fn waiting_helper() {
     };
     use std::{
         io::{self, Read},
-        os::unix::{fs::PermissionsExt, net::UnixStream},
+        os::unix::net::UnixStream,
         process::Stdio,
         time::{Duration, Instant},
     };
@@ -234,9 +361,8 @@ fn waiting_helper() {
     sudo(&["/usr/bin/unshare", "--user", "--net", "/usr/bin/true"]);
     helpers::install(Path::new("/usr/sbin/apparmor_parser"), &base.join("real"));
     let wrapper = base.join("pause");
-    let src = wrapper.with_extension("src");
-    fs::write(
-        &src,
+    helpers::write(
+        &wrapper,
         r#"#!/bin/sh
 set -eu
 if [ "$2" = -Q ]; then
@@ -245,11 +371,8 @@ if [ "$2" = -Q ]; then
 fi
 exec /mnt/real "$@"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
-    helpers::install(&src, &wrapper);
-    fs::remove_file(&src).unwrap();
+        0o755,
+    );
     let mut installer = Command::new("/usr/bin/sudo")
         .args([
             "-n",
@@ -354,7 +477,13 @@ fn active_profile() {
         .unwrap();
     let pid = child.id();
     let path = format!("/proc/{pid}/attr/current");
-    let expected = "sandyard-work (enforce)";
+    // Ubuntu 26.04 stacks a profile that an ordinary user asks for with aa-exec
+    // on unconfined. The label is then `sandyard-work//&unconfined (enforce)`.
+    let expected =
+        match fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined") {
+            Ok(value) if value.trim() == "1" => "sandyard-work//&unconfined (enforce)",
+            _ => "sandyard-work (enforce)",
+        };
     let end = Instant::now() + Duration::from_secs(20);
     while fs::read_to_string(&path).unwrap().trim() != expected {
         assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
@@ -580,9 +709,11 @@ fn setup_and_remove() {
     assert!(!lib.exists() && !Path::new(RULE).exists());
     restricted(false);
     missing_nono();
+    without_apparmor();
     unsafe_destinations();
     check(true);
     setup(false);
+    installed_without_apparmor();
     let lock = Path::new("/run/sandyard-setup.lock");
     assert_eq!(lock.metadata().unwrap().uid(), 0);
     assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);

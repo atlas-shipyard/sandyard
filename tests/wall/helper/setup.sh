@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds, installs, and removes the test-only outer-wall helper on Ubuntu 24.04.
+# Builds, installs, and removes the test-only outer-wall helper on Ubuntu 24.04 and 26.04.
 # Only on a throwaway machine: it uses sudo and changes /usr/lib and /etc/apparmor.d.
 # This helper is for tests only and is never installed for a user.
 set -euo pipefail

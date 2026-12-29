@@ -7,18 +7,25 @@
 //! The command gets one end of a new terminal or of three pipes, and never the terminal of the
 //! owner. The supervisor carries the bytes in a thread of its own ([`Pump`]), so a launcher that
 //! hangs never holds up the supervisor itself.
+//!
+//! A delivery of the owner's commits has a [`SyncCall`] on the owner's side and a [`SyncSession`]
+//! in the supervisor. Only [`SyncSession::confirm`] may give the yard the go-ahead for a delivery:
+//! nothing else may call [`StarterLink::confirm_import`], because only there the owner's program is
+//! looked at right before.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,9 +33,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::attach::{DetachDetector, DetachKeys, ReplayBuffer};
 use crate::folders::{ensure_private_dir, optional_anchor, pinned, private};
+use crate::printed::{self, Place};
+use crate::run::texts::END_IS_BEING_WRITTEN;
+use crate::starter::{ImportOutcome, StarterLink};
 use crate::types::{
-    CheckedDir, EndReason, NonoAuditStatus, PublishSpec, Refusal, RefusalKind, RunEnd, RunMode,
-    RunOutcome, SandyardResult, SupervisorMessage,
+    CheckedDir, DeliveryStatus, EndReason, NonoAuditStatus, ProjectIdentity, PublishSpec, Refusal,
+    RefusalKind, RunEnd, RunId, RunMode, RunOutcome, SandyardResult, SupervisorMessage,
 };
 use crate::yards::YardLock;
 
@@ -60,8 +70,13 @@ const INTRODUCTION: Duration = Duration::from_secs(5);
 /// not possible: until then the run holds its lock and its part of the shared memory, and systemd
 /// gives a stopped run 15 seconds in all.
 pub(crate) const LAST_OUTPUT: Duration = Duration::from_secs(10);
-/// For the end message of an `exec` whose outputs something else still holds.
+/// So long the end of a yard may stay without a word. Usually all of it is written before that.
+const QUIET_END: Duration = Duration::from_secs(2);
+/// How long the end of a yard waits for all launchers of `exec` together.
 const LAST_WORD: Duration = Duration::from_secs(2);
+/// What `exec` says after [`Kind::Cut`].
+const OUTPUT_CUT: &str = "\nsandyard: nothing took the output of this command for 10 seconds after \
+    it had ended, so any further output was dropped.\n";
 /// The most that a pipe can hold (`fs.pipe-max-size`, which a program without rights cannot
 /// pass). All that a command wrote before it exited is in its pipes within so much.
 const PIPE_MOST: usize = 1024 * 1024;
@@ -158,9 +173,12 @@ enum Kind {
     /// From the supervisor to a detachable TTY launcher: number of additional input bytes (`u32`,
     /// big-endian) the supervisor has room to accept without stalling `Kind::Detach`.
     InputCredit,
+    /// From the supervisor to an `exec` launcher: nothing took the output for [`LAST_OUTPUT`]
+    /// after the command had ended, so what was still in its pipes was dropped. The end follows.
+    Cut,
 }
 
-const KINDS: [Kind; 18] = [
+const KINDS: [Kind; 19] = [
     Kind::Lock,
     Kind::Taken,
     Kind::Input,
@@ -179,6 +197,7 @@ const KINDS: [Kind; 18] = [
     Kind::ReplayErrorOutput,
     Kind::ReplayEnd,
     Kind::InputCredit,
+    Kind::Cut,
 ];
 const HEADER: usize = 5;
 
@@ -209,7 +228,12 @@ fn header(head: [u8; HEADER]) -> SandyardResult<(Kind, usize)> {
         | Kind::ReplayErrorOutput => CHUNK,
         Kind::Lock | Kind::Taken | Kind::InputEnd | Kind::Size | Kind::Took => SIZE_BYTES,
         Kind::InputCredit => 4,
-        Kind::PortOpened | Kind::Detach | Kind::Detached | Kind::TakenOver | Kind::ReplayEnd => 0,
+        Kind::PortOpened
+        | Kind::Detach
+        | Kind::Detached
+        | Kind::TakenOver
+        | Kind::ReplayEnd
+        | Kind::Cut => 0,
     };
     if length > limit {
         return Err(broken("The connection carried a message that is too long."));
@@ -217,10 +241,57 @@ fn header(head: [u8; HEADER]) -> SandyardResult<(Kind, usize)> {
     Ok((kind, length))
 }
 
+/// A delivery report is never evidence for an offline review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncReply {
+    pub status: DeliveryStatus,
+    pub rewritten: bool,
+}
+
+/// What the owner is told before the first byte goes to the yard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncOffer {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub branch: String,
+    pub previous_commit: String,
+    pub tip_commit: String,
+    pub bundle_bytes: u64,
+    pub rewrite: Option<crate::sync::OfferRewrite>,
+    pub secrets: Vec<String>,
+}
+
+/// What the supervisor says on the connection of one [`RunSocketRequest::Sync`]: each once, in
+/// this order, with [`Self::Working`] between them. A [`SupervisorMessage::Refused`] can end it at
+/// any point, and only that says that a delivery has failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "news", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SyncNews {
+    /// The supervisor of this run has the request. It comes at once.
+    Accepted { run: RunId },
+    /// A sign of life. The owner sees nothing of it.
+    Working,
+    /// The commits are checked, and the transfer begins now.
+    Offered { offer: SyncOffer },
+    /// The delivery of this commit has ended.
+    Ended {
+        tip_commit: String,
+        reply: SyncReply,
+    },
+}
+
 /// Post-handoff request accepted on `RUN.sock` once the initial lock handoff has completed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunSocketRequest {
+    Sync {
+        project: ProjectIdentity,
+        branch: String,
+        /// For the commands in the supervisor's messages, and for nothing else.
+        place: Place,
+    },
     /// Run `command` directly in the yard as a child of the starter in its own session.
     OpenExec {
         command: Vec<String>,
@@ -245,6 +316,11 @@ pub enum RunSocketRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum PostClientRequest {
+    Sync {
+        project: ProjectIdentity,
+        branch: String,
+        place: Place,
+    },
     OpenExec {
         command: Vec<String>,
         has_tty: bool,
@@ -273,6 +349,7 @@ enum PostClientRequest {
 
 fn validate_post_client_request(req: &PostClientRequest) -> SandyardResult<()> {
     match req {
+        PostClientRequest::Sync { branch, .. } => crate::sync::validate_branch_name(branch),
         PostClientRequest::OpenExec {
             command,
             has_tty,
@@ -304,6 +381,7 @@ fn validate_post_client_request(req: &PostClientRequest) -> SandyardResult<()> {
 
 fn validate_run_socket_request(req: &RunSocketRequest) -> SandyardResult<()> {
     match req {
+        RunSocketRequest::Sync { branch, .. } => crate::sync::validate_branch_name(branch),
         RunSocketRequest::OpenExec { command, size, .. } => {
             if !size.is_empty() && size.len() != SIZE_BYTES {
                 return Err(broken("The terminal size of the request is invalid."));
@@ -473,6 +551,44 @@ pub(crate) fn receive_files<const N: usize>(
     }
 }
 
+/// Reads once from `socket` with `read`, for at most `limit` in all.
+///
+/// When a socket has a time limit, the kernel ends the wait with "interrupted" as soon as the process
+/// was stopped or frozen for a moment, or a signal came to this thread. That can also be the end of a
+/// child of another thread. It says nothing about the other side, so this waits for the rest of the
+/// time. After the limit it looks once more, because the process may have stood still all that time.
+/// Only when somebody has asked this program to end, see [`asked_to_end`], it stops at once, also when
+/// that was just before the wait or when another thread got the signal.
+pub(crate) fn read_in_time<T>(
+    socket: &UnixStream,
+    limit: Duration,
+    mut read: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let end = Instant::now() + limit;
+    let asked = END_ASKED.get().map(|(asked, _)| asked);
+    loop {
+        if asked_to_end().is_err() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        let mut files = [
+            watch(Some(socket), libc::POLLIN),
+            watch(asked, libc::POLLIN),
+        ];
+        wait(&mut files, Some(left), None).map_err(|e| io::Error::other(e.message))?;
+        if files[0].revents == 0 && !left.is_zero() {
+            continue;
+        }
+        // Only for the case that there is nothing to read after all. A time limit of zero is refused.
+        socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        match read() {
+            Err(e) if later(&e) && !left.is_zero() => {}
+            Err(e) if later(&e) => return Err(ErrorKind::WouldBlock.into()),
+            result => return result,
+        }
+    }
+}
+
 /// Only programs of the owner may take part.
 fn check_owner(socket: &UnixStream) -> SandyardResult<()> {
     // SAFETY: the structure holds only numbers, for which zero is a valid value.
@@ -529,7 +645,7 @@ fn resize(terminal: &impl AsFd, size: &[u8]) -> SandyardResult<()> {
 }
 
 /// A new terminal: the outer end for the supervisor and the inner end for the command.
-fn private_terminal() -> io::Result<(File, File)> {
+pub(crate) fn private_terminal() -> io::Result<(File, File)> {
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
     // SAFETY: each call takes plain numbers or a live structure. Both descriptors are new and
     // get their only owner at once.
@@ -587,6 +703,20 @@ pub(crate) fn wait(
             Ok(())
         }
         result => result.map(drop).map_err(failed("wait")),
+    }
+}
+
+/// Waits for one of the files, for at most `limit` in all. [`wait`] also returns when a signal came
+/// to this thread, for example at the end of a child of another thread. This goes on for the time
+/// that is left, and after the limit it looks once more. Nothing here asks for Ctrl-C.
+pub(crate) fn wait_in_time(files: &mut [libc::pollfd], limit: Duration) -> SandyardResult<()> {
+    let end = Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        wait(files, Some(left), None)?;
+        if left.is_zero() || files.iter().any(|f| f.revents != 0) {
+            return Ok(());
+        }
     }
 }
 
@@ -729,6 +859,17 @@ impl TerminalSession {
         bell.write_all(b".").map_err(failed("wake the thread"))
     }
 
+    /// From here on this session ends the yard of an interactive run as soon as its launcher is
+    /// gone, also while the supervisor waits, for example for the disk. The supervisor still does the
+    /// rest of the end. A run that goes on without its terminal is left alone.
+    pub(crate) fn end_with_terminal(&mut self, end: YardEnd) -> SandyardResult<()> {
+        let gone = || broken("The session can no longer watch the terminal.");
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        let order = Order::EndWithTerminal(end);
+        orders.send(order).map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))
+    }
+
     /// Closes the post-handoff `RUN.sock` listener and unlinks its socket entry.
     pub fn close_listener(&mut self) {
         drop(self.close_door());
@@ -749,6 +890,23 @@ impl TerminalSession {
         answer
     }
 
+    /// [`Self::close_door`] for the thread that ends the yard while this one waits.
+    ///
+    /// Drop it before this session, whose thread goes on as long as somebody can give it orders.
+    pub(crate) fn door_closer(&self) -> SandyardResult<impl FnOnce() + Send + use<>> {
+        let gone = || broken("The session has no door any more.");
+        let (orders, bell) = self.orders.as_ref().ok_or_else(gone)?;
+        let (orders, mut bell) = (
+            orders.clone(),
+            bell.try_clone().map_err(failed("copy a pipe"))?,
+        );
+        Ok(move || {
+            if orders.send(Order::CloseDoor(channel().0)).is_ok() {
+                let _ = bell.write_all(b".");
+            }
+        })
+    }
+
     /// Non-blockingly pops the next validated post-handoff request accepted on `RUN.sock`.
     pub fn try_recv_request(&mut self) -> Option<AcceptedRunRequest> {
         let mut scratch = [0u8; 64];
@@ -764,6 +922,24 @@ impl TerminalSession {
     /// Non-blockingly drains any attach/detach session lifecycle events.
     pub fn drain_session_events(&mut self) -> Vec<SessionEvent> {
         self.session_events_rx.try_iter().collect()
+    }
+
+    /// Only after the wall has ended. If the last message does not follow soon, the owner hears that
+    /// only the end is missing. The thread says it, because the supervisor may be waiting for a disk.
+    /// The socket entry goes now, so whoever finds none knows the same, see [`yard_has_stopped`].
+    pub(crate) fn tell_stopped(&mut self) {
+        if let Some((orders, bell)) = &mut self.orders
+            && orders.send(Order::Stopped).is_ok()
+        {
+            let _ = bell.write_all(b".");
+        }
+        self.unlink_socket();
+    }
+
+    /// Nothing here removes the socket entry any more. The cleanup after the service does, when
+    /// systemd has ended everything in it.
+    pub(crate) fn leave_socket(&mut self) {
+        self.socket_place = None;
     }
 
     fn unlink_socket(&mut self) {
@@ -850,8 +1026,20 @@ impl TerminalSession {
     /// Then this function waits until the launcher has taken everything, but not longer than
     /// 10 seconds.
     pub fn send_message(&mut self, msg: &SupervisorMessage) -> SandyardResult<()> {
+        self.send_with_notice(msg, "")
+    }
+
+    /// The launcher sees the notice on stderr after Ready and before any buffered command output.
+    pub(crate) fn send_ready(&mut self, notice: &str) -> SandyardResult<()> {
+        self.send_with_notice(&SupervisorMessage::Ready, notice)
+    }
+
+    fn send_with_notice(&mut self, msg: &SupervisorMessage, notice: &str) -> SandyardResult<()> {
         let mut all = Vec::new();
         write_supervisor_message(&mut all, msg)?;
+        for chunk in notice.as_bytes().chunks(CHUNK) {
+            all.extend(frame(Kind::ErrorOutput, chunk));
+        }
         let gone = || broken("Nothing can be sent to the launcher any more.");
         let (orders, mut bell) = self.orders.take().ok_or_else(gone)?;
         let last = !matches!(msg, SupervisorMessage::Ready);
@@ -905,15 +1093,33 @@ impl Drop for TerminalSession {
     }
 }
 
+/// [`END_IS_BEING_WRITTEN`] as a part of the error output of the command.
+fn being_written(yard_has_tty: bool) -> String {
+    // The command may have ended in the middle of a control sequence, and the filter of the launcher
+    // would take the line for the rest of it. This start ends every sequence, and no filter shows it.
+    let text = format!("\x1b\\{END_IS_BEING_WRITTEN}");
+    match yard_has_tty {
+        // The owner's terminal is raw then, and goes only down at the end of a line.
+        true => text.replace('\n', "\r\n"),
+        false => text,
+    }
+}
+
+/// Whether the wall of a run that was there has ended, for a program that has lost its connection.
+/// No answer means no.
+pub(crate) fn yard_has_stopped(socket_path: &Path) -> bool {
+    let entry = socket_path.symlink_metadata();
+    entry.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
 /// Checks that this is the launcher of this run.
 fn welcome(launcher: &UnixStream, lock_path: &Path) -> SandyardResult<(Vec<u8>, YardLock)> {
     crate::control::check_peer_owner(launcher)?;
-    launcher
-        .set_read_timeout(Some(INTRODUCTION))
-        .map_err(failed("wait for the launcher"))?;
     let mut data = [0; HEADER + SIZE_BYTES];
-    let (length, [lock]) =
-        receive_files(launcher, &mut data).map_err(failed("receive the lock"))?;
+    let (length, [lock]) = read_in_time(launcher, INTRODUCTION, || {
+        receive_files(launcher, &mut data)
+    })
+    .map_err(failed("receive the lock"))?;
     let first = Incoming(data[..length].to_vec()).next()?;
     let Some((Kind::Lock, size)) = first else {
         return Err(broken("The launcher did not begin with the lock."));
@@ -984,6 +1190,7 @@ pub fn create_supervisor_io(
         replay: None,
         launcher: None,
         here: Some(here),
+        end_yard: None,
         incoming: Incoming::default(),
         to_launcher: Vec::new(),
         to_launcher_rem: 0,
@@ -998,6 +1205,7 @@ pub fn create_supervisor_io(
         rest: None,
         last: None,
         over: false,
+        speak_at: None,
         end: None,
         patience: (mode == RunMode::Unattended)
             .then(|| Duration::from_secs(LET_GO_SECS.load(Ordering::Relaxed))),
@@ -1044,7 +1252,20 @@ enum Order {
     Last(Vec<u8>),
     EnableRequests,
     CloseDoor(Sender<()>),
+    /// The wall has ended, and the last message may take a while.
+    Stopped,
     SetReplay(Box<dyn ReplayTap>, Sender<SandyardResult<()>>),
+    /// The yard ends with the terminal of an interactive run.
+    EndWithTerminal(YardEnd),
+}
+
+/// Ends the yard at once, without the thread of the supervisor.
+pub(crate) struct YardEnd(pub(crate) Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for YardEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YardEnd")
+    }
 }
 
 #[derive(Debug)]
@@ -1064,7 +1285,7 @@ struct ClosingClient {
 enum PostClientStep {
     Waiting,
     DropClient,
-    Ready(PostClientRequest),
+    Ready(Box<PostClientRequest>),
 }
 
 /// Carries the bytes between the launcher and the command. The bytes are raw: whoever shows them
@@ -1092,6 +1313,8 @@ struct Pump {
     launcher: Option<UnixStream>,
     /// Closing this tells the supervisor that the launcher is gone.
     here: Option<io::PipeWriter>,
+    /// Ends the yard when `here` closes with the terminal of an interactive run.
+    end_yard: Option<YardEnd>,
     incoming: Incoming,
     to_launcher: Vec<u8>,
     /// Unsent bytes remaining in a partially-sent frame at the front of `to_launcher`, or `0`
@@ -1113,6 +1336,8 @@ struct Pump {
     last: Option<Vec<u8>>,
     /// The last message was ordered.
     over: bool,
+    /// After the wall has ended: when the owner hears that only the end is missing.
+    speak_at: Option<Instant>,
     /// After the yard has ended: until when the launcher may take what is left.
     end: Option<Instant>,
     /// Only in an unattended or detached run: how long a viewer may take nothing while output waits.
@@ -1173,6 +1398,7 @@ impl Pump {
                 .chain(patience)
                 .chain(self.pending_timeout())
                 .chain(self.closing_timeout())
+                .chain(self.quiet_left())
                 .min();
             self.carry(&mut buffer, limit)?;
         }
@@ -1192,6 +1418,14 @@ impl Pump {
         }
         let since = self.waiting.get_or_insert_with(Instant::now);
         Some(self.patience?.saturating_sub(since.elapsed()))
+    }
+
+    /// How long the end may still stay without a word. `None` when nothing has to be said, and when
+    /// output still waits for the launcher, because that comes first.
+    fn quiet_left(&self) -> Option<Duration> {
+        self.speak_at
+            .filter(|_| self.ready && !self.over && self.to_launcher.is_empty())
+            .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// Goes on as if the launcher were gone, and leaves a mark for the log in unattended mode.
@@ -1257,6 +1491,18 @@ impl Pump {
                 Ok(Order::CloseDoor(closed)) => {
                     self.shut_door();
                     let _ = closed.send(());
+                }
+                Ok(Order::Stopped) => {
+                    // The launcher may go now, and that is no reason for the end any more.
+                    self.end_yard = None;
+                    self.speak_at = Some(Instant::now() + QUIET_END);
+                }
+                Ok(Order::EndWithTerminal(end)) => {
+                    self.end_yard = Some(end);
+                    // The launcher may have gone before this order came.
+                    if self.launcher.is_none() && !self.detached_mode {
+                        self.end_with_terminal();
+                    }
                 }
                 Ok(Order::SetReplay(mut tap, reply)) => {
                     if self.ready {
@@ -1386,7 +1632,7 @@ impl Pump {
                 }
                 PostClientStep::Ready(request) => {
                     let client = self.pending_clients.remove(idx);
-                    self.dispatch_post_request(client.stream, request);
+                    self.dispatch_post_request(client.stream, *request);
                 }
             }
         }
@@ -1396,8 +1642,9 @@ impl Pump {
         if !self.requests_enabled || self.over || self.rest.is_some() {
             let refusal = Refusal::new(
                 RefusalKind::YardStopped,
-                "The yard is not accepting new sessions.",
-            );
+                "The yard is just starting or stopping.",
+            )
+            .with_hint(crate::yards::AGAIN_SOON);
             write_refusal_best_effort(&stream.into(), refusal);
             return;
         }
@@ -1425,6 +1672,15 @@ impl Pump {
                 has_tty,
                 size,
                 shell,
+            },
+            PostClientRequest::Sync {
+                project,
+                branch,
+                place,
+            } => RunSocketRequest::Sync {
+                project,
+                branch,
+                place,
             },
             PostClientRequest::OpenPort { port } => RunSocketRequest::OpenPort { port },
             PostClientRequest::Publish { spec } => RunSocketRequest::Publish { spec },
@@ -1580,9 +1836,16 @@ impl Pump {
         if door_ready {
             self.accept_post_clients();
         }
+        // The old stream is still open while the new one gets its number, so the two differ.
+        let heard = self.launcher.as_ref().map(AsRawFd::as_raw_fd);
         if post_ready {
             self.poll_post_clients();
         }
+        // What `poll` said about a launcher does not count for the one that has just replaced it.
+        let launcher = match self.launcher.as_ref().map(AsRawFd::as_raw_fd) == heard {
+            true => launcher,
+            false => 0,
+        };
         if closing_ready {
             self.poll_closing_clients();
         }
@@ -1609,6 +1872,12 @@ impl Pump {
                     }
                 }
             }
+        }
+        // An ordinary piece of error output, so also a launcher of an older version shows it.
+        if outputs == [0, 0] && self.quiet_left().is_some_and(|left| left.is_zero()) {
+            self.speak_at = None;
+            let text = being_written(self.held.is_some());
+            self.say(&frame(Kind::ErrorOutput, text.as_bytes()));
         }
         if launcher & libc::POLLOUT != 0 && !self.to_launcher.is_empty() {
             let to = self.launcher.as_ref().expect("poll named it");
@@ -1706,12 +1975,23 @@ impl Pump {
                         return false;
                     }
                 }
+                // Once the yard has ended, nothing goes on that this launcher could leave. It gets
+                // the last message, and shows none of the output before it.
+                Ok(Some((Kind::Detach, _))) if self.end.is_some() => (),
                 Ok(Some((Kind::Detach, _))) => {
                     self.detach_current();
                     return true;
                 }
                 _ => return false,
             }
+        }
+    }
+
+    /// The supervisor may be waiting for the disk, and the yard must not work on until then.
+    fn end_with_terminal(&mut self) {
+        if let Some(YardEnd(end)) = self.end_yard.take() {
+            end();
+            self.shut_door();
         }
     }
 
@@ -1725,6 +2005,7 @@ impl Pump {
         if !self.detached_mode {
             self.here = None;
             self.input_ended = true;
+            self.end_with_terminal();
         } else if self.mode == RunMode::Unattended {
             self.here = None;
             if self.held.is_none() {
@@ -1754,7 +2035,7 @@ fn step_post_client(client: &mut PendingPostClient) -> PostClientStep {
                 if validate_post_client_request(&req).is_err() {
                     return PostClientStep::DropClient;
                 }
-                return PostClientStep::Ready(req);
+                return PostClientStep::Ready(Box::new(req));
             }
         }
         let needed = if let Some(&head) = client.buf.first_chunk::<HEADER>() {
@@ -1834,8 +2115,27 @@ pub(crate) struct ExecRelay {
     ready: bool,
     early: Vec<u8>,
     exit_code: Option<i32>,
+    /// After the end of the command: [`LAST_OUTPUT`] from the last bytes that the launcher took.
+    /// Once the code is in `to_client`, there is none.
     finish_deadline: Option<Instant>,
+    /// The last frame is in `to_client`.
     sent_last: bool,
+    /// How much more each output may give, by [`output_index`]. Once the command has ended, all
+    /// that it wrote is within [`PIPE_MOST`]; what comes after that is from a program it left.
+    may_read: [usize; 2],
+    /// [`LAST_OUTPUT`], or a shorter time in a test.
+    patience: Duration,
+}
+
+/// The place of an output of `exec` in [`ExecRelay::may_read`].
+fn output_index(kind: Kind) -> usize {
+    usize::from(kind == Kind::ErrorOutput)
+}
+
+/// Whether bytes wait in `file`, without taking any of them.
+fn has_bytes(file: &File) -> bool {
+    let mut files = [watch(Some(file), libc::POLLIN)];
+    wait(&mut files, Some(Duration::ZERO), None).is_ok() && files[0].revents & libc::POLLIN != 0
 }
 
 impl ExecRelay {
@@ -1869,6 +2169,8 @@ impl ExecRelay {
                 exit_code: None,
                 finish_deadline: None,
                 sent_last: false,
+                may_read: [usize::MAX; 2],
+                patience: LAST_OUTPUT,
             },
             child,
         ))
@@ -1927,12 +2229,19 @@ impl ExecRelay {
             self.mark_opened();
         }
         self.exit_code = Some(code);
-        self.finish_deadline = Some(Instant::now() + LAST_OUTPUT);
+        self.finish_deadline = Some(Instant::now() + self.patience);
+        self.may_read = [PIPE_MOST; 2];
     }
 
     /// The starter has said the exit code of this command.
     pub(crate) fn has_exited(&self) -> bool {
         self.exit_code.is_some()
+    }
+
+    /// The `exec` that asked for this command has gone, for example by Ctrl-C or a closed
+    /// terminal, while the command still runs. Nobody can read its output or its code any more.
+    pub(crate) fn owner_left(&self) -> bool {
+        self.client.is_none() && self.exit_code.is_none() && !self.sent_last
     }
 
     /// The yard has ended: its processes are gone, or were given up. Each of these commands that
@@ -2017,7 +2326,10 @@ impl ExecRelay {
                     continue;
                 }
                 let (kind, file) = &mut self.outputs[i];
-                match file.read(&mut buffer) {
+                // Once nothing more may come, the read gives 0 and the output is closed.
+                let may = &mut self.may_read[output_index(*kind)];
+                let most = buffer.len().min(*may);
+                match file.read(&mut buffer[..most]) {
                     Ok(0) => {
                         self.outputs.remove(i);
                     }
@@ -2026,6 +2338,7 @@ impl ExecRelay {
                     }
                     Err(_) => (),
                     Ok(n) => {
+                        *may -= n;
                         let msg = frame(*kind, &buffer[..n]);
                         if self.ready {
                             if self.client.is_some() {
@@ -2038,12 +2351,8 @@ impl ExecRelay {
                 }
             }
 
-            if client_ev & libc::POLLOUT != 0
-                && !self.to_client.is_empty()
-                && let Some(client) = &self.client
-                && pass_on(client, &mut self.to_client).is_err()
-            {
-                self.drop_client();
+            if client_ev & libc::POLLOUT != 0 && !self.to_client.is_empty() {
+                self.send();
             }
 
             if client_ev & !libc::POLLOUT != 0 && !self.listen_client(&mut buffer, client_ev) {
@@ -2067,16 +2376,22 @@ impl ExecRelay {
         }
 
         // A program that the command has left behind can hold an output open for good. When the
-        // owner has taken all that was read and nothing more waits, all that the command itself
-        // wrote has arrived, so its code still follows.
-        if !self.sent_last
-            && self.exit_code.is_some()
-            && self.finish_deadline.is_some_and(|d| Instant::now() >= d)
-            && self.to_client.is_empty()
-            && (self.outputs.iter_mut()).all(|(_, file)| !matches!(file.read(&mut buffer), Ok(1..)))
-        {
-            self.outputs.clear();
-            self.finish_deadline = Some(Instant::now() + LAST_WORD);
+        // owner has taken nothing for so long and nothing more waits in an output, all that the
+        // command itself wrote has arrived here. When something still waits there and has no room
+        // here, read it once more up to `may_read` before closing the outputs; only what still
+        // waits beyond that limit is dropped, with a word about that.
+        if !self.sent_last && self.exit_code.is_some() {
+            // What came in just now may still go out at once.
+            self.send();
+            if self.client.is_none() {
+                self.outputs.clear();
+            } else if self.finish_deadline.is_some_and(|d| Instant::now() >= d) {
+                if !self.outputs.iter().any(|(_, file)| has_bytes(file)) {
+                    self.outputs.clear();
+                } else if !self.to_client.is_empty() {
+                    self.drain_outputs(&mut buffer);
+                }
+            }
         }
 
         if let Some(code) = self.exit_code
@@ -2085,6 +2400,7 @@ impl ExecRelay {
         {
             let end = RunEnd {
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(code),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -2097,23 +2413,61 @@ impl ExecRelay {
             {
                 self.to_client.extend(msg);
             }
+            // What is left is little, and it waits for the reader as long as its launcher is
+            // there. Only the end of the yard sets a limit again.
             self.sent_last = true;
+            self.finish_deadline = None;
         }
 
-        if !self.to_client.is_empty()
-            && let Some(client) = &self.client
-            && pass_on(client, &mut self.to_client).is_err()
-        {
-            self.drop_client();
+        if !self.to_client.is_empty() {
+            self.send();
         }
 
-        if self.finish_deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.sent_last && self.finish_deadline.is_some_and(|d| Instant::now() >= d) {
             self.drop_client();
             self.outputs.clear();
         }
 
         (self.sent_last && (self.to_client.is_empty() || self.client.is_none()))
             || (self.exit_code.is_some() && self.client.is_none() && self.outputs.is_empty())
+    }
+
+    /// Reads what still waits in the pipes, up to [`ExecRelay::may_read`] for each output, before
+    /// closing them. Stays silent only when every output is read to its end; if an output still
+    /// has a writer or bytes past the limit, tells the launcher that output was cut.
+    fn drain_outputs(&mut self, buffer: &mut [u8]) {
+        let mut cut = false;
+        for (kind, file) in &mut self.outputs {
+            let may = &mut self.may_read[output_index(*kind)];
+            let ended = loop {
+                let most = buffer.len().min(*may);
+                if most == 0 {
+                    break match file.read(&mut [0]) {
+                        Ok(0) => true,
+                        Err(e) if !later(&e) => true,
+                        _ => false,
+                    };
+                }
+                match file.read(&mut buffer[..most]) {
+                    Ok(0) => break true,
+                    Ok(n) => {
+                        *may -= n;
+                        if self.client.is_some() {
+                            self.to_client.extend(frame(*kind, &buffer[..n]));
+                        }
+                    }
+                    Err(e) if !later(&e) => break true,
+                    Err(_) => break false,
+                }
+            };
+            if !ended {
+                cut = true;
+            }
+        }
+        if cut && self.client.is_some() {
+            self.to_client.extend(frame(Kind::Cut, &[]));
+        }
+        self.outputs.clear();
     }
 
     fn listen_client(&mut self, buffer: &mut [u8], events: libc::c_short) -> bool {
@@ -2138,7 +2492,7 @@ impl ExecRelay {
                     }
                 }
                 Ok(Some((Kind::InputEnd, _))) => self.input_ended = true,
-                Ok(Some((Kind::Took, _))) => (),
+                Ok(Some((Kind::Took, _))) => self.progress(),
                 Ok(Some((Kind::Size, size))) => {
                     if self.held.is_some()
                         && let Some(terminal) = &self.input
@@ -2149,6 +2503,28 @@ impl ExecRelay {
                 }
                 _ => return false,
             }
+        }
+    }
+
+    /// Writes what the launcher takes without waiting. Each piece that it takes after the end of
+    /// the command gives it the whole time again. So does each [`Kind::Took`]: a socket says
+    /// that it has room again only once it is three quarters empty.
+    fn send(&mut self) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let before = self.to_client.len();
+        if pass_on(client, &mut self.to_client).is_err() {
+            self.drop_client();
+        } else if self.to_client.len() < before {
+            self.progress();
+        }
+    }
+
+    /// The launcher has taken output: it wrote some, or said that somebody took it.
+    fn progress(&mut self) {
+        if let Some(deadline) = &mut self.finish_deadline {
+            *deadline = Instant::now() + self.patience;
         }
     }
 
@@ -2252,7 +2628,7 @@ pub fn connect_launcher_channel(
     channel: LauncherChannel,
     started: impl FnOnce(),
 ) -> SandyardResult<RunOutcome> {
-    match connect_launcher_channel_inner(channel, None, started)? {
+    match connect_and_tell(channel, None, started)? {
         ChannelOutcome::Outcome(outcome) => Ok(outcome),
         ChannelOutcome::Detached | ChannelOutcome::TakenOver => Ok(cut(EndReason::TerminalClosed)),
     }
@@ -2266,13 +2642,35 @@ pub fn connect_launcher_channel_detachable(
     detach_keys: &DetachKeys,
     started: impl FnOnce(),
 ) -> SandyardResult<ChannelOutcome> {
-    connect_launcher_channel_inner(channel, Some(detach_keys), started)
+    connect_and_tell(channel, Some(detach_keys), started)
+}
+
+/// Every launcher looks at its own terminal, so an `attach` from another one gets the filter that
+/// fits there.
+fn connect_and_tell(
+    channel: LauncherChannel,
+    detach_keys: Option<&DetachKeys>,
+    started: impl FnOnce(),
+) -> SandyardResult<ChannelOutcome> {
+    let mut clean = [OutputFilter::new(), OutputFilter::new()];
+    let outcome = connect_launcher_channel_inner(channel, detach_keys, started, &mut clean);
+    // The terminal is the owner's again.
+    let replaced = || clean.iter().filter(|filter| filter.replaced);
+    if replaced().next().is_some() {
+        let note = match replaced().any(|filter| filter.only_ascii) {
+            true => LETTERS_REPLACED,
+            false => FIRST_LETTERS_REPLACED,
+        };
+        let _ = io::stderr().write_all(note.as_bytes());
+    }
+    outcome
 }
 
 fn connect_launcher_channel_inner(
     channel: LauncherChannel,
     detach_keys: Option<&DetachKeys>,
     started: impl FnOnce(),
+    [clean_output, clean_errors]: &mut [OutputFilter; 2],
 ) -> SandyardResult<ChannelOutcome> {
     let mut started = Some(started);
     let LauncherChannel {
@@ -2293,7 +2691,8 @@ fn connect_launcher_channel_inner(
     // and live output are one continuous stream, so one filter per stream carries across
     // `ReplayEnd` without calling `finish()` there (which would split a UTF-8 character across
     // the boundary).
-    let (mut clean_output, mut clean_errors) = (OutputFilter::new(), OutputFilter::new());
+    let own = [1, 2].map(is_own_terminal);
+    LEFT_BEHIND.clear();
     let mut detector = has_tty
         .then(|| detach_keys.cloned().map(DetachDetector::new))
         .flatten();
@@ -2310,9 +2709,13 @@ fn connect_launcher_channel_inner(
     let mut warned_input_stuck = false;
     // Only between `Ready` and the end. Until then, Ctrl-C still ends the launcher.
     let mut owners_terminal: Option<OwnersTerminal> = None;
+    // The same time, when the yard has no terminal of its own.
+    let mut _borrowed_screen: Option<BorrowedScreen> = None;
+    let mut question = Question::default();
     let mut ready = false;
     let mut reading = false;
     let mut told = Instant::now();
+    let mut output_cut = false;
     loop {
         if let Some(deadline) = detaching
             && Instant::now() >= deadline
@@ -2367,6 +2770,8 @@ fn connect_launcher_channel_inner(
             } else {
                 to_supervisor.is_empty()
             };
+        // Keys that came together with the answer of the terminal.
+        let typed = can_read_input && !question.typed.is_empty();
         let input_now = can_read_input.then_some(&input);
         let mut files = [watch(Some(&socket), talk), watch(input_now, libc::POLLIN)];
         let detach_limit = detaching.map(|d| d.saturating_duration_since(Instant::now()));
@@ -2377,15 +2782,26 @@ fn connect_launcher_channel_inner(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        wait(&mut files, limit, mask)?;
+        wait(
+            &mut files,
+            if typed { Some(Duration::ZERO) } else { limit },
+            mask,
+        )?;
 
-        if files[1].revents != 0 {
+        if files[1].revents != 0 || typed {
             let max_read = if paced && !drain_for_detach {
                 CHUNK.min(input_credit)
             } else {
                 CHUNK
             };
-            match input.read(&mut buffer[..max_read]) {
+            let was_open = question.open;
+            let got = question.read(&mut input, &mut buffer[..max_read]);
+            if was_open && !question.open {
+                // The answer came late, and it still counts.
+                clean_output.fit(&output, &input, &question);
+                clean_errors.fit(&errors, &input, &question);
+            }
+            match got {
                 Err(e) if later(&e) => (),
                 Ok(0) | Err(_) if has_tty => {
                     return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
@@ -2479,6 +2895,10 @@ fn connect_launcher_channel_inner(
             Ok(0) | Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
             Ok(n) => incoming.0.extend(&buffer[..n]),
         }
+        if question.gives_up() {
+            clean_output.fit(&output, &input, &question);
+            clean_errors.fit(&errors, &input, &question);
+        }
         let mut took = || {
             if detaching.is_none() && told.elapsed() >= SIGN_OF_LIFE {
                 told = Instant::now();
@@ -2531,12 +2951,28 @@ fn connect_launcher_channel_inner(
                     _,
                 ))) if detaching.is_some() => Ok(()),
                 Ok(Some((Kind::ReplayOutput | Kind::Output, bytes))) => {
-                    show(&mut output, &clean_output.filter(&bytes), &mut took)
+                    let bytes = clean_output.filter(&bytes);
+                    if own == [true; 2] {
+                        clean_errors.screen = clean_output.screen;
+                    }
+                    noting(own[0], clean_output.screen, || {
+                        show(&mut output, &bytes, &mut took)
+                    })
                 }
                 Ok(Some((Kind::ReplayErrorOutput | Kind::ErrorOutput, bytes))) => {
-                    show(&mut errors, &clean_errors.filter(&bytes), &mut took)
+                    let bytes = clean_errors.filter(&bytes);
+                    if own == [true; 2] {
+                        clean_output.screen = clean_errors.screen;
+                    }
+                    noting(own[1], clean_errors.screen, || {
+                        show(&mut errors, &bytes, &mut took)
+                    })
                 }
                 Ok(Some((Kind::ReplayEnd, _))) => Ok(()),
+                Ok(Some((Kind::Cut, _))) => {
+                    output_cut = true;
+                    Ok(())
+                }
                 Ok(Some((kind, content))) => match parse(kind, &content) {
                     Ok(SupervisorMessage::Refused { refusal }) => {
                         return Ok(ChannelOutcome::Outcome(RunOutcome::Refused(refusal)));
@@ -2545,6 +2981,13 @@ fn connect_launcher_channel_inner(
                         if detaching.is_none() {
                             let _ = show(&mut output, &clean_output.finish(), &mut took);
                             let _ = show(&mut errors, &clean_errors.finish(), &mut took);
+                        }
+                        if output_cut {
+                            // They end the last line of the command, also for the reset.
+                            clean_errors.screen.words(OUTPUT_CUT);
+                            let _ = noting(own[1], clean_errors.screen, || {
+                                show(&mut errors, OUTPUT_CUT.as_bytes(), &mut took)
+                            });
                         }
                         return Ok(ChannelOutcome::Outcome(RunOutcome::Finished(end)));
                     }
@@ -2559,7 +3002,16 @@ fn connect_launcher_channel_inner(
                         let taken = has_tty
                             .then(|| OwnersTerminal::take_for(!yard_has_tty))
                             .transpose();
-                        taken.map(|terminal| owners_terminal = terminal)
+                        _borrowed_screen = (!has_tty).then(|| BorrowedScreen);
+                        taken.and_then(|terminal| {
+                            owners_terminal = terminal;
+                            if let Some(terminal) = &owners_terminal {
+                                question.ask(&mut input, &mut output, &terminal.old_mask)?;
+                            }
+                            clean_output.fit(&output, &input, &question);
+                            clean_errors.fit(&errors, &input, &question);
+                            Ok(())
+                        })
                     }
                     Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
                 },
@@ -2602,6 +3054,7 @@ fn lost(ready: bool) -> SandyardResult<RunOutcome> {
 fn cut(reason: EndReason) -> RunOutcome {
     RunOutcome::Finished(RunEnd {
         reason,
+        memory_cause: None,
         exit_code: None,
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -2629,6 +3082,19 @@ fn show(to: &mut File, mut bytes: &[u8], took: &mut impl FnMut()) -> SandyardRes
         }
     }
     Ok(())
+}
+
+/// Shows something with `show`, and notes for [`reset_screen`] what it leaves behind on the terminal
+/// of this program.
+fn noting(
+    own: bool,
+    screen: Screen,
+    show: impl FnOnce() -> SandyardResult<()>,
+) -> SandyardResult<()> {
+    match own {
+        true => LEFT_BEHIND.note(screen, show),
+        false => show(),
+    }
 }
 
 fn connect_existing_run_socket(socket_path: &Path) -> SandyardResult<UnixStream> {
@@ -2750,7 +3216,9 @@ pub fn open_exec_session(
     let mut socket = connect_existing_run_socket(socket_path)?;
     let payload = serde_json::to_vec(&req).map_err(|e| broken(e.to_string()))?;
     socket
-        .write_all(&frame(Kind::Request, &payload))
+        .set_write_timeout(Some(MEETING))
+        .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
+        .and_then(|()| socket.set_write_timeout(None))
         .map_err(failed("send exec request"))?;
     Ok(LauncherChannel {
         socket,
@@ -2776,6 +3244,7 @@ pub fn run_exec_collect(
     let mut outbound = Vec::new();
     let mut sent_input = false;
     let mut ready = false;
+    let mut output_cut = false;
     let mut buf = vec![0u8; CHUNK];
 
     loop {
@@ -2792,7 +3261,7 @@ pub fn run_exec_collect(
             libc::POLLIN | libc::POLLOUT
         };
         let mut pfds = [watch(Some(&socket), events)];
-        wait(&mut pfds, Some(MEETING), None)?;
+        wait_in_time(&mut pfds, MEETING)?;
         if pfds[0].revents == 0 {
             return Err(broken("Timed out waiting for exec session."));
         }
@@ -2804,7 +3273,13 @@ pub fn run_exec_collect(
         }
         match socket.read(&mut buf) {
             Err(e) if later(&e) => continue,
-            Ok(0) => {
+            Err(e) if e.kind() != ErrorKind::ConnectionReset => {
+                return Err(failed("read from exec connection")(e));
+            }
+            Ok(n @ 1..) => incoming.0.extend_from_slice(&buf[..n]),
+            // The yard has closed the connection. Linux says `ConnectionReset` when the yard had
+            // not read all input, and only after everything that the yard had sent.
+            Ok(0) | Err(_) => {
                 let message = if ready {
                     "The connection to the yard closed before the command finished."
                 } else {
@@ -2812,19 +3287,21 @@ pub fn run_exec_collect(
                 };
                 return Err(Refusal::new(RefusalKind::YardStopped, message));
             }
-            Err(e) => return Err(failed("read from exec connection")(e)),
-            Ok(n) => incoming.0.extend_from_slice(&buf[..n]),
         }
         while let Some((kind, content)) = incoming.next()? {
             match kind {
                 Kind::Output => clean_out.filter_into(&content, &mut stdout),
                 Kind::ErrorOutput => clean_err.filter_into(&content, &mut stderr),
+                Kind::Cut => output_cut = true,
                 _ => match parse(kind, &content)? {
                     SupervisorMessage::Ready => ready = true,
                     SupervisorMessage::Refused { refusal } => return Err(refusal),
                     SupervisorMessage::Ended { end } => {
                         stdout.extend(clean_out.finish());
                         stderr.extend(clean_err.finish());
+                        if output_cut {
+                            stderr.extend(OUTPUT_CUT.as_bytes());
+                        }
                         return Ok((end, stdout, stderr));
                     }
                 },
@@ -2849,11 +3326,16 @@ pub fn open_port_stream(socket_path: &Path, port: u16) -> SandyardResult<UnixStr
         .map_err(failed("wait for port reply"))?;
     let mut head = [0u8; HEADER];
     if let Err(e) = socket.read_exact(&mut head) {
-        return Err(if e.kind() == ErrorKind::UnexpectedEof {
-            Refusal::new(RefusalKind::YardStopped, "The yard refused the connection.")
-        } else {
-            failed("receive port reply")(e)
-        });
+        return Err(
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ) {
+                Refusal::new(RefusalKind::YardStopped, "The yard refused the connection.")
+            } else {
+                failed("receive port reply")(e)
+            },
+        );
     }
     let (kind, length) = header(head)?;
     match kind {
@@ -2934,8 +3416,593 @@ pub(crate) fn call_run_socket(
 }
 
 // ---------------------------------------------------------------------------
+// A delivery of the owner's commits
+// ---------------------------------------------------------------------------
+
+/// The longest news of a delivery, and the longest refusal in its place.
+const LONGEST_NEWS: usize = 32 * 1024;
+/// A refusal on this connection is shortened to so many letters in each of its texts.
+const LONGEST_REASON: usize = 2000;
+
+/// How long the supervisor may prepare a delivery. [`StarterLink`] limits the transfer.
+pub const SYNC_PREPARE_TIME: Duration = Duration::from_secs(30 * 60);
+/// How often [`SyncSession::check`] says that the supervisor still works.
+const SYNC_SIGN_OF_LIFE: Duration = Duration::from_secs(10);
+
+/// How long the owner's side waits in each step of one delivery. The steps are a little longer than
+/// the supervisor's, so that its reason arrives first.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncLimits {
+    /// Until the supervisor has the request.
+    pub answer: Duration,
+    /// From there until the commits are checked and go to the yard.
+    pub prepare: Duration,
+    /// From there until the end.
+    pub transfer: Duration,
+    /// Without any news, once the supervisor has the request.
+    pub silence: Duration,
+}
+
+impl SyncLimits {
+    pub const OWNER: Self = Self {
+        answer: MEETING,
+        prepare: Duration::from_secs(31 * 60),
+        transfer: Duration::from_secs(31 * 60),
+        silence: Duration::from_secs(60),
+    };
+}
+
+/// Why the owner's end of a delivery gets no more news.
+#[derive(Debug)]
+pub enum SyncFault {
+    Refused(Refusal),
+    /// The supervisor has closed the connection.
+    Closed,
+    /// Nothing came in time.
+    Silent,
+    /// Something came that is too long, out of order, twice, about another delivery or unreadable.
+    Nonsense,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SyncStep {
+    Asked,
+    Accepted,
+    Offered { tip: String, rewritten: bool },
+    Over,
+}
+
+/// The owner's end of one delivery. One connection carries one request to one run, and dropping
+/// this closes it: the supervisor then cancels what it has not yet told the yard to publish.
+#[derive(Debug)]
+pub struct SyncCall {
+    socket: UnixStream,
+    incoming: Incoming,
+    run: RunId,
+    project: ProjectIdentity,
+    branch: String,
+    limits: SyncLimits,
+    step: SyncStep,
+}
+
+impl SyncCall {
+    /// Asks the supervisor of `run` for a delivery of `branch`. The request has the place of this
+    /// thread for the commands in messages.
+    pub fn open(
+        socket_path: &Path,
+        run: &RunId,
+        project: ProjectIdentity,
+        branch: String,
+        limits: SyncLimits,
+    ) -> SandyardResult<Self> {
+        let request = RunSocketRequest::Sync {
+            project: project.clone(),
+            branch: branch.clone(),
+            place: printed::place(),
+        };
+        validate_run_socket_request(&request)?;
+        let payload = serde_json::to_vec(&request).map_err(|e| broken(e.to_string()))?;
+        let all = frame(Kind::Request, &payload);
+        header(*all.first_chunk().expect("a frame has a header"))?;
+        let socket = connect_existing_run_socket(socket_path)?;
+        Self::over(socket, &all, run, project, branch, limits)
+    }
+
+    fn over(
+        mut socket: UnixStream,
+        request: &[u8],
+        run: &RunId,
+        project: ProjectIdentity,
+        branch: String,
+        limits: SyncLimits,
+    ) -> SandyardResult<Self> {
+        let sent = socket
+            .set_write_timeout(Some(limits.answer))
+            .and_then(|()| socket.write_all(request));
+        match sent {
+            // What the supervisor said before it closed the connection can still be read.
+            Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => (),
+            sent => sent.map_err(failed("send the request to the yard"))?,
+        }
+        socket
+            .set_nonblocking(true)
+            .map_err(failed("prepare the connection to the yard"))?;
+        Ok(Self {
+            socket,
+            incoming: Incoming::default(),
+            run: run.clone(),
+            project,
+            branch,
+            limits,
+            step: SyncStep::Asked,
+        })
+    }
+
+    /// The next news. After the end or a fault nothing more is read, so a second end changes
+    /// nothing.
+    pub fn next_news(&mut self) -> Result<SyncNews, SyncFault> {
+        let limit = match self.step {
+            SyncStep::Asked => self.limits.answer,
+            SyncStep::Accepted => self.limits.prepare,
+            SyncStep::Offered { .. } => self.limits.transfer,
+            SyncStep::Over => return Err(SyncFault::Closed),
+        };
+        let until = Instant::now() + limit;
+        loop {
+            // A sign of life ends only the silence. It never makes the step longer.
+            let quiet = match self.step {
+                SyncStep::Asked => until,
+                _ => until.min(Instant::now() + self.limits.silence),
+            };
+            let news = self
+                .receive(quiet)
+                .and_then(|(kind, content)| self.judge(kind, &content));
+            match news {
+                Ok(SyncNews::Working) => continue,
+                Err(_) => self.step = SyncStep::Over,
+                Ok(_) => (),
+            }
+            return news;
+        }
+    }
+
+    /// One whole message. Single bytes that trickle in do not make the time longer.
+    fn receive(&mut self, until: Instant) -> Result<(Kind, Vec<u8>), SyncFault> {
+        let mut bytes = [0u8; 4096];
+        loop {
+            if let Some(&head) = self.incoming.0.first_chunk::<HEADER>() {
+                let (_, length) = header(head).map_err(|_| SyncFault::Nonsense)?;
+                if length > LONGEST_NEWS {
+                    return Err(SyncFault::Nonsense);
+                }
+            }
+            if let Some(message) = self.incoming.next().map_err(|_| SyncFault::Nonsense)? {
+                return Ok(message);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SyncFault::Silent);
+            }
+            let mut files = [watch(Some(&self.socket), libc::POLLIN)];
+            wait(&mut files, Some(left), None).map_err(SyncFault::Refused)?;
+            match (&self.socket).read(&mut bytes) {
+                Err(e) if later(&e) => (),
+                Ok(0) | Err(_) => return Err(SyncFault::Closed),
+                Ok(n) => self.incoming.0.extend_from_slice(&bytes[..n]),
+            }
+        }
+    }
+
+    /// Lets only the one message through that can come now, about this delivery.
+    fn judge(&mut self, kind: Kind, content: &[u8]) -> Result<SyncNews, SyncFault> {
+        if kind == Kind::Message {
+            return Err(match parse(kind, content) {
+                Ok(SupervisorMessage::Refused { refusal }) => SyncFault::Refused(refusal),
+                _ => SyncFault::Nonsense,
+            });
+        }
+        let news = match kind {
+            Kind::Output => serde_json::from_slice(content).map_err(|_| SyncFault::Nonsense)?,
+            _ => return Err(SyncFault::Nonsense),
+        };
+        self.step = match (&self.step, &news) {
+            (step @ (SyncStep::Accepted | SyncStep::Offered { .. }), SyncNews::Working) => {
+                step.clone()
+            }
+            (SyncStep::Asked, SyncNews::Accepted { run }) if *run == self.run => SyncStep::Accepted,
+            (SyncStep::Accepted, SyncNews::Offered { offer })
+                if offer.project_id == self.project.project_id
+                    && offer.worktree_id == self.project.worktree_id
+                    && offer.branch == self.branch
+                    && crate::sync::is_commit_id(offer.previous_commit.as_bytes())
+                    && crate::sync::is_commit_id(offer.tip_commit.as_bytes()) =>
+            {
+                SyncStep::Offered {
+                    tip: offer.tip_commit.clone(),
+                    rewritten: offer.rewrite.is_some(),
+                }
+            }
+            (SyncStep::Offered { tip, rewritten }, SyncNews::Ended { tip_commit, reply })
+                if tip == tip_commit
+                    && *rewritten == reply.rewritten
+                    && reply.status != DeliveryStatus::Failed =>
+            {
+                SyncStep::Over
+            }
+            _ => return Err(SyncFault::Nonsense),
+        };
+        Ok(news)
+    }
+}
+
+/// The supervisor's end of one delivery, from an accepted [`RunSocketRequest::Sync`].
+///
+/// The order is [`Self::accept`], [`Self::offer`] before the first byte of the transfer, and
+/// [`Self::confirm`] and [`Self::finish`] after it. [`Self::refuse`] can end it at any point. The
+/// supervisor asks [`Self::check`] again and again meanwhile, at least every 30 seconds: that also
+/// tells the owner's side that it still works. What it sends is so short that it never waits for
+/// the owner's program.
+#[derive(Debug)]
+pub struct SyncSession {
+    stream: UnixStream,
+    branch: String,
+    place: Place,
+    prepared_by: Instant,
+    last_news: Mutex<Instant>,
+    offered: Option<(String, bool)>,
+}
+
+impl SyncSession {
+    pub fn accept(
+        stream: UnixStream,
+        run: &RunId,
+        branch: &str,
+        place: Place,
+        prepare: Duration,
+    ) -> SandyardResult<Self> {
+        let now = Instant::now();
+        let session = Self {
+            stream,
+            branch: branch.to_owned(),
+            place,
+            prepared_by: now + prepare,
+            last_news: Mutex::new(now),
+            offered: None,
+        };
+        session.check()?;
+        session
+            .send(&SyncNews::Accepted { run: run.clone() })
+            .map_err(|_| cancelled("takes no news"))?;
+        Ok(session)
+    }
+
+    /// Runs whatever writes texts for this owner: the commands in them then name the project and the
+    /// yard as this owner has given them, and not as the one who started the run. It counts for
+    /// the calling thread, which has its own place again afterwards.
+    pub fn in_place<T>(&self, text: impl FnOnce() -> T) -> T {
+        printed::in_place(self.place.clone(), text)
+    }
+
+    /// Readable when the owner's program has ended. Then [`Self::check`] fails.
+    pub fn poll_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+
+    /// Refuses when the owner's program has ended or has sent anything after its one request, and
+    /// when the preparation takes too long.
+    pub fn check(&self) -> SandyardResult<()> {
+        let mut byte = 0u8;
+        // SAFETY: the descriptor is open, and `byte` is live and one byte long.
+        let got = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match check(got as libc::c_int) {
+            Err(e) if later(&e) => (),
+            Ok(1..) => {
+                return Err(cancelled("sent more than its one request"));
+            }
+            _ => return Err(cancelled("has ended")),
+        }
+        if self.offered.is_none() && Instant::now() >= self.prepared_by {
+            return Err(Refusal::new(
+                RefusalKind::SyncFailed,
+                "Your commits could not be prepared in time. Nothing was delivered.",
+            ));
+        }
+        let last = *self.last_news.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() >= SYNC_SIGN_OF_LIFE {
+            match self.send(&SyncNews::Working) {
+                // The owner's program is stopped and has not read the last ones yet.
+                Err(e) if later(&e) => (),
+                sent => sent.map_err(|_| cancelled("takes no news"))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the owner what goes to the yard, with the warning of a rewritten branch. Without this
+    /// nothing may be sent there.
+    pub fn offer(&mut self, offer: SyncOffer) -> SandyardResult<()> {
+        self.check()?;
+        if self.offered.is_some() {
+            return Err(broken("This delivery has already begun."));
+        }
+        let offered = (offer.tip_commit.clone(), offer.rewrite.is_some());
+        self.send(&SyncNews::Offered { offer })
+            .map_err(|_| cancelled("takes no news"))?;
+        self.offered = Some(offered);
+        Ok(())
+    }
+
+    /// The go-ahead for the yard to publish, after a last look at the owner's program. When that
+    /// has ended, the delivery is cancelled instead.
+    pub fn confirm(&self, starter: &mut StarterLink, channel: u32) -> SandyardResult<()> {
+        let ready = self.check().and_then(|()| match self.offered {
+            Some(_) => Ok(()),
+            None => Err(broken("The owner has not heard of this delivery yet.")),
+        });
+        if let Err(refusal) = ready {
+            starter.cancel_import(channel);
+            return Err(refusal);
+        }
+        starter.confirm_import(channel)
+    }
+
+    /// The one end of the delivery, with what the starter has reported.
+    pub fn finish(self, outcome: ImportOutcome) {
+        let status = outcome.status();
+        let refusal = match status {
+            DeliveryStatus::Failed => self.in_place(|| outcome.refusal(&self.branch)),
+            _ => None,
+        };
+        match (refusal, &self.offered) {
+            (Some(refusal), _) => self.refuse(refusal),
+            (None, Some((tip, rewritten))) => {
+                let _ = self.send(&SyncNews::Ended {
+                    tip_commit: tip.clone(),
+                    reply: SyncReply {
+                        status,
+                        rewritten: *rewritten,
+                    },
+                });
+            }
+            (None, None) => self.refuse(broken("The delivery ended before it began.")),
+        }
+    }
+
+    pub fn refuse(self, mut refusal: Refusal) {
+        for text in std::iter::once(&mut refusal.message).chain(&mut refusal.hint) {
+            *text = text.chars().take(LONGEST_REASON).collect();
+        }
+        write_refusal_best_effort(&self.stream.into(), refusal);
+    }
+
+    fn send(&self, news: &SyncNews) -> io::Result<()> {
+        let content = serde_json::to_vec(news)?;
+        if content.len() > LONGEST_NEWS {
+            return Err(io::Error::other("the news is too long"));
+        }
+        let all = frame(Kind::Output, &content);
+        // SAFETY: the descriptor is open, and `all` is live with the length that is given.
+        let sent = unsafe {
+            libc::send(
+                self.stream.as_raw_fd(),
+                all.as_ptr().cast(),
+                all.len(),
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if sent != all.len() as isize {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        *self.last_news.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        Ok(())
+    }
+}
+
+fn cancelled(why: &str) -> Refusal {
+    Refusal::new(
+        RefusalKind::SyncFailed,
+        format!("The owner's `sandyard sync` {why}, so the delivery was cancelled."),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // The output filter (F82)
 // ---------------------------------------------------------------------------
+
+/// What the owner reads at the end when [`OutputFilter::fit`] made letters into `?`.
+const LETTERS_REPLACED: &str = "sandyard: This terminal does not read UTF-8, or it does not say so. \
+     Letters outside ASCII came out as `?`. If it does read UTF-8, run `stty iutf8` and use a UTF-8 \
+     locale.\n";
+/// The same, when it turned out later that the terminal reads UTF-8.
+const FIRST_LETTERS_REPLACED: &str = "sandyard: At first, this terminal did not say whether it reads \
+     UTF-8. Until then, letters outside ASCII came out as `?`.\n";
+
+/// Asks the terminal for the place of its cursor after `ç`. One that reads UTF-8 shows it in one
+/// column, and one that reads single bytes in two. None of its two bytes is an 8-bit control. The
+/// letter stands in column 21, because Shift and F3 send `ESC [ 1 ; 2 R`, which is also an answer. The
+/// rest takes the letter away and puts the cursor back, so nothing depends on when the answer comes.
+const QUESTION: &[u8] = "\x1b7\r\x1b[20C\u{e7}\x1b[6n\r\x1b[20C  \x1b8".as_bytes();
+const COLUMNS_BEFORE: u16 = 20;
+/// How long the owner waits at most for the first output, on a terminal that does not answer.
+const ANSWER_TIME: Duration = Duration::from_secs(1);
+/// How long a terminal that was asked counts as one without UTF-8 before its answer is there. A slow
+/// line can take longer than `ANSWER_TIME`, and a replay is shown right after it. Then the signs count,
+/// see [`says_utf8`].
+const NO_ANSWER: Duration = Duration::from_secs(10);
+/// How long the rest of an answer may take. A key such as Escape begins in the same way.
+const REST_OF_ANSWER: Duration = Duration::from_millis(100);
+/// `ESC [ 99999 ; 99999 R`
+const LONGEST_ANSWER: usize = 14;
+
+fn same_terminal(a: &File, b: &File) -> bool {
+    let number = |file: &File| file.metadata().map(|m| m.rdev()).ok();
+    a.is_terminal() && b.is_terminal() && number(a) == number(b)
+}
+
+/// The question to the terminal, and what the owner typed around the answer.
+#[derive(Default)]
+struct Question {
+    /// The answer has not come yet. It can still come later, and never goes on to the yard.
+    open: bool,
+    /// While the answer is expected: the end of that, see [`NO_ANSWER`].
+    expected: Option<Instant>,
+    reads_utf8: Option<bool>,
+    typed: Vec<u8>,
+}
+
+impl Question {
+    /// Asks, and waits for a short time. Only the terminal that the owner types in can answer, and it
+    /// needs the columns for it. During the wait, the signals of `mask` are the blocked ones.
+    fn ask(
+        &mut self,
+        input: &mut File,
+        output: &mut File,
+        mask: &libc::sigset_t,
+    ) -> SandyardResult<()> {
+        let size = size_of_terminal(output);
+        let columns = u16::from_ne_bytes([size[2], size[3]]);
+        let narrow = (1..COLUMNS_BEFORE + 4).contains(&columns);
+        if narrow || !in_front() || !same_terminal(input, output) {
+            return Ok(());
+        }
+        show(output, QUESTION, &mut || {})?;
+        self.open = true;
+        self.expected = Some(Instant::now() + NO_ANSWER);
+        let end = Instant::now() + ANSWER_TIME;
+        // When the terminal is gone, the caller finds out at its own next read.
+        while self.open
+            && Instant::now() < end
+            && self
+                .take(input, end, Some(mask))
+                .map_or_else(|e| later(&e), |n| n > 0)
+        {}
+        Ok(())
+    }
+
+    /// Whether the time for an answer has just run out. It is true only once.
+    fn gives_up(&mut self) -> bool {
+        self.expected
+            .take_if(|end| Instant::now() >= *end)
+            .is_some()
+    }
+
+    /// Waits at most until `end`, reads once, and takes the answer out.
+    fn take(
+        &mut self,
+        input: &mut File,
+        end: Instant,
+        mask: Option<&libc::sigset_t>,
+    ) -> io::Result<usize> {
+        let mut files = [watch(Some(input), libc::POLLIN)];
+        let left = end.saturating_duration_since(Instant::now());
+        if wait(&mut files, Some(left), mask).is_err() || files[0].revents == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let mut buffer = [0; 4096];
+        let n = input.read(&mut buffer)?;
+        let from = self.typed.len().saturating_sub(LONGEST_ANSWER);
+        self.typed.extend(&buffer[..n]);
+        if let Some((answer, Some(column))) = find_answer(&self.typed[from..]) {
+            self.typed.drain(from + answer.start..from + answer.end);
+            self.reads_utf8 = Some(column == COLUMNS_BEFORE + 2);
+            self.open = false;
+            self.expected = None;
+        }
+        Ok(n)
+    }
+
+    /// Reads what the owner typed, in its order.
+    fn read(&mut self, input: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.typed.is_empty() {
+            if !self.open {
+                return input.read(buffer);
+            }
+            if self.take(input, Instant::now(), None)? == 0 {
+                return Ok(0);
+            }
+        }
+        let end = Instant::now() + REST_OF_ANSWER;
+        while self.open
+            && matches!(find_answer(&self.typed), Some((_, None)))
+            && matches!(self.take(input, end, None), Ok(1..))
+        {}
+        let n = self.typed.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&self.typed[..n]);
+        self.typed.drain(..n);
+        // The answer alone is nothing that was typed.
+        if n == 0 {
+            Err(ErrorKind::WouldBlock.into())
+        } else {
+            Ok(n)
+        }
+    }
+}
+
+/// Where the answer stands, and its column. There is no column when only the beginning of an answer
+/// stands at the end.
+fn find_answer(bytes: &[u8]) -> Option<(std::ops::Range<usize>, Option<u16>)> {
+    for (at, _) in bytes.iter().enumerate().filter(|(_, b)| **b == 0x1b) {
+        let begun = Some((at..bytes.len(), None));
+        let numbers = match &bytes[at + 1..] {
+            [] => return begun,
+            [b'[', numbers @ ..] => numbers,
+            _ => continue,
+        };
+        let is_part = |b: &&u8| b.is_ascii_digit() || **b == b';';
+        let length = numbers.iter().take_while(is_part).count();
+        match numbers.get(length) {
+            None if length < LONGEST_ANSWER - 2 => return begun,
+            Some(b'R') => {}
+            _ => continue,
+        }
+        let numbers = std::str::from_utf8(&numbers[..length]).unwrap_or_default();
+        let column = numbers.split_once(';').and_then(|(_, c)| c.parse().ok());
+        // Else it is a key, or the answer to a program that ran before.
+        if column.is_some_and(|column: u16| column > COLUMNS_BEFORE) {
+            return Some((at..at + length + 3, column));
+        }
+    }
+    None
+}
+
+/// Whether this terminal says that it reads UTF-8, for one that cannot be asked or does not answer. It
+/// must say so itself, and the locale too, because each sign alone is wrong at times: a window of GNU
+/// Screen in the C locale takes over the flag of the terminal around it and still reads single bytes,
+/// and a locale says nothing about a terminal at the other end of `ssh`.
+fn says_utf8(terminal: &impl AsFd) -> bool {
+    // SAFETY: the structure holds only numbers, for which zero is a valid value. It is live during
+    // the call, and the descriptor is open.
+    let flagged = unsafe {
+        let mut modes: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(terminal.as_fd().as_raw_fd(), &raw mut modes) == 0
+            && modes.c_iflag & libc::IUTF8 != 0
+    };
+    flagged && locale_is_utf8()
+}
+
+/// Asks the C library. The name of the locale is not enough: one that is not installed here, for
+/// example from the computer at the other end of `ssh`, counts as the C locale.
+fn locale_is_utf8() -> bool {
+    static SAID: OnceLock<bool> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        Command::new("/usr/bin/locale")
+            .arg("charmap")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|said| said.status.success() && said.stdout == b"UTF-8\n")
+    })
+}
 
 /// The longest sequence of parameters that is held back to be judged. A longer one is dropped.
 const LONGEST_HELD: usize = 256;
@@ -2974,6 +4041,9 @@ enum Part {
 /// with OSC, and also DCS, APC, PM and SOS), every query, in 7-bit and 8-bit form, with `BEL`,
 /// `ESC \` and `ST` as end. Colour (SGR), cursor movement and editing of the screen pass.
 ///
+/// One thing comes out as something else, see [`Screen::switch`]: the two old switches to the second
+/// screen come out as the new one, which stores the cursor.
+///
 /// What it lets through is a short list. Every other byte sequence that begins with `ESC` or a
 /// C1 control is dropped whole. So the output holds an `ESC` only at the start of a sequence that
 /// is on the list, and holds no C1 control at all. The state lives between calls, so a sequence
@@ -2984,9 +4054,12 @@ enum Part {
 /// Letters of UTF-8 are held back until they are complete, and come out only when they are valid
 /// (shortest form, no surrogate, nothing above U+10FFFF). A byte that breaks a letter, or ends
 /// the output inside of one, gives U+FFFD, and the byte itself is handled as the start of
-/// something new. So a byte `80` to `9F` never comes out, alone or as a part of a letter. Known
-/// limit: a terminal that is not in UTF-8 mode shows the letters of other languages wrongly.
-#[derive(Debug)]
+/// something new. So a byte `80` to `9F` comes out only as a part of a letter.
+///
+/// A terminal that is not in UTF-8 mode reads single bytes and can take such a part for an 8-bit
+/// control. For it, [`OutputFilter::fit`] makes this a filter that lets only ASCII out: each letter,
+/// and each byte that is none, comes out as `?`.
+#[derive(Clone, Debug)]
 pub struct OutputFilter {
     part: Part,
     held: Vec<u8>,
@@ -3001,6 +4074,11 @@ pub struct OutputFilter {
     /// The lead byte of the letter that is in progress inside a string.
     lead: u8,
     dropped: u64,
+    screen: Screen,
+    /// For a terminal that is not in UTF-8 mode.
+    only_ascii: bool,
+    /// `only_ascii` has taken something out.
+    replaced: bool,
 }
 
 impl Default for OutputFilter {
@@ -3022,7 +4100,27 @@ impl OutputFilter {
             next_range: (0x80, 0xBF),
             lead: 0,
             dropped: 0,
+            screen: Screen::default(),
+            only_ascii: false,
+            replaced: false,
         }
+    }
+
+    /// For a terminal that is not in UTF-8 mode: nothing but ASCII comes out.
+    pub fn only_ascii() -> Self {
+        Self {
+            only_ascii: true,
+            ..Self::new()
+        }
+    }
+
+    /// Fits the filter to what `output` leads to. The answer counts for the terminal that gave it, and
+    /// a pipe or a file keeps the letters. While the answer is still expected, only ASCII comes out.
+    fn fit(&mut self, output: &File, input: &File, question: &Question) {
+        let expected = question.expected.map(|_| false);
+        let answer = question.reads_utf8.or(expected);
+        let answer = answer.filter(|_| same_terminal(input, output));
+        self.only_ascii = output.is_terminal() && !answer.unwrap_or_else(|| says_utf8(output));
     }
 
     /// How much memory the filter holds for a sequence in progress. It has a fixed bound.
@@ -3043,8 +4141,61 @@ impl OutputFilter {
     }
 
     pub fn filter_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        self.screen.was_open = self.screen.open;
         for &b in bytes {
             self.step(b, out);
+        }
+    }
+
+    /// Whether no sequence and no letter is cut here.
+    fn is_clean(&self) -> bool {
+        self.part == Part::Ground && self.letter_need == 0
+    }
+
+    /// Goes on over output that nobody sees.
+    pub(crate) fn skip(&mut self, bytes: &[u8]) {
+        let mut unseen = Vec::new();
+        for &b in bytes {
+            self.step(b, &mut unseen);
+            unseen.clear();
+        }
+    }
+
+    /// Goes on up to the first place in `bytes` where no sequence and no letter is cut, and says how
+    /// many bytes that took: all of them when there is no such place.
+    pub(crate) fn skip_to_clean(&mut self, bytes: &[u8]) -> usize {
+        for (i, b) in bytes.iter().enumerate() {
+            if self.is_clean() {
+                return i;
+            }
+            self.skip(std::slice::from_ref(b));
+        }
+        bytes.len()
+    }
+
+    /// The bytes that bring a fresh filter into the same sequence or letter, without any output.
+    pub(crate) fn opener(&self) -> Vec<u8> {
+        match self.part {
+            Part::Ground => self.letter[..self.letter_len].to_vec(),
+            Part::Escape => b"\x1b".to_vec(),
+            Part::Choice | Part::Csi => {
+                let mut all = vec![0x1B];
+                all.extend((self.part == Part::Csi).then_some(b'['));
+                all.extend(&self.held);
+                // One more than a filter holds.
+                all.extend(self.spoiled.then_some(b' '));
+                all
+            }
+            Part::Text { osc } => {
+                let mut all = vec![0x1B, if osc { b']' } else { b'P' }];
+                // Inside of a letter, `9C` is no end of the string.
+                if self.more > 0 {
+                    all.push(self.lead);
+                    all.extend((self.more..more_bytes(self.lead)).map(|_| 0x80));
+                }
+                all
+            }
+            Part::TextEscape => b"\x1bP\x1b".to_vec(),
         }
     }
 
@@ -3052,7 +4203,7 @@ impl OutputFilter {
     pub fn finish(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if self.letter_need > 0 {
-            out.extend(REPLACEMENT);
+            self.letter(&REPLACEMENT, &mut out);
         }
         self.part = Part::Ground;
         self.held.clear();
@@ -3066,6 +4217,18 @@ impl OutputFilter {
 
     fn drop_one(&mut self) {
         self.dropped += 1;
+    }
+
+    /// The bytes of one letter, or a byte that is none.
+    fn letter(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        self.screen.byte(bytes[0]);
+        match self.only_ascii && !bytes.is_ascii() {
+            true => {
+                self.replaced = true;
+                out.push(b'?');
+            }
+            false => out.extend(bytes),
+        }
     }
 
     fn begin(&mut self, part: Part) {
@@ -3097,17 +4260,18 @@ impl OutputFilter {
                             self.next_range = (0x80, 0xBF);
                             if self.letter_need == 0 {
                                 let len = std::mem::take(&mut self.letter_len);
+                                let letter = self.letter;
                                 // `C2 80` to `C2 9F` is a control in UTF-8.
                                 match self.letter[0] == 0xC2 && b < 0xA0 {
                                     true => self.control(b),
-                                    false => out.extend(&self.letter[..len]),
+                                    false => self.letter(&letter[..len], out),
                                 }
                             }
                             return;
                         }
                         // Not a letter. A terminal shows a sign for it and goes on with this
                         // byte, and so does this.
-                        out.extend(REPLACEMENT);
+                        self.letter(&REPLACEMENT, out);
                         self.letter_need = 0;
                         self.letter_len = 0;
                     }
@@ -3131,7 +4295,7 @@ impl OutputFilter {
                                 _ => (0x80, 0xBF),
                             };
                         }
-                        _ => out.push(b),
+                        _ => self.letter(&[b], out),
                     }
                     return;
                 }
@@ -3150,6 +4314,7 @@ impl OutputFilter {
                         }
                         0x05 | 0x7F => return,
                         0x00..=0x1F => {
+                            self.screen.byte(b);
                             out.push(b);
                             return;
                         }
@@ -3221,6 +4386,7 @@ impl OutputFilter {
                 self.held.push(b);
             }
             _ if ESCAPE_PASSED.contains(&b) => {
+                self.screen.escape(b);
                 out.extend([0x1B, b]);
                 self.part = Part::Ground;
             }
@@ -3248,6 +4414,9 @@ impl OutputFilter {
             };
         match good {
             true => {
+                if self.held == b"#" && b == b'8' {
+                    self.screen.elsewhere();
+                }
                 out.push(0x1B);
                 out.extend(&self.held);
                 out.push(b);
@@ -3271,13 +4440,169 @@ impl OutputFilter {
                 match !self.spoiled && csi_passes(&self.held, b) {
                     true => {
                         out.extend([0x1B, b'[']);
-                        out.extend(&self.held);
+                        match self.held.split_first() {
+                            Some((b'?', modes)) => self.screen.switch(modes, b == b'h', out),
+                            _ => {
+                                self.screen.csi(&self.held, b);
+                                out.extend(&self.held);
+                            }
+                        }
                         out.push(b);
                     }
                     false => self.drop_one(),
                 }
                 self.part = Part::Ground;
             }
+        }
+    }
+}
+
+/// What stands in the line of the cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Line {
+    /// Nothing, or something old: the cursor has just come into this line.
+    #[default]
+    New,
+    Text,
+    /// Text, and a return after it. The cursor stands on the first letter.
+    Returned,
+}
+
+/// What the end of a run has to know about the screen after the output that went through a filter:
+/// whether the reset would erase the last line of the command, and whether it has to leave the second
+/// screen.
+#[derive(Clone, Copy, Debug, Default)]
+struct Screen {
+    line: Line,
+    /// `line` at the place that the first screen has stored.
+    stored: Line,
+    /// The second screen is shown. Nothing on it counts, because the reset leaves it.
+    second: bool,
+    /// The second screen may be shown. This is not `second`, because a wrong no would leave the
+    /// owner on that screen. A terminal passes over a switch in a form that it does not take, and
+    /// tmux stays there after `ESC c`. So only the plain switch, alone in its sequence, ends this.
+    open: bool,
+    /// `open` at any time during the last call of the filter, or before it.
+    was_open: bool,
+}
+
+impl Screen {
+    fn ends_in_return(&self) -> bool {
+        let line = if self.second { self.stored } else { self.line };
+        line == Line::Returned
+    }
+
+    /// The cursor has gone to another line.
+    fn elsewhere(&mut self) {
+        if !self.second {
+            self.line = Line::New;
+        }
+    }
+
+    /// A letter (its first byte is enough) or a control of one byte.
+    fn byte(&mut self, b: u8) {
+        match b {
+            b'\n' | 0x0B | 0x0C => self.elsewhere(),
+            _ if self.second => (),
+            b'\r' if self.line == Line::Text => self.line = Line::Returned,
+            0x20..=0x7E | 0x80..=0xFF => self.line = Line::Text,
+            _ => (),
+        }
+    }
+
+    /// Words of Sandyard itself, which pass no filter.
+    fn words(&mut self, words: &str) {
+        words.bytes().for_each(|b| self.byte(b));
+    }
+
+    /// One of [`ESCAPE_PASSED`].
+    fn escape(&mut self, b: u8) {
+        match b {
+            b'c' => {
+                (self.line, self.stored) = Default::default();
+                self.second = false;
+            }
+            b'D' | b'E' | b'M' => self.elsewhere(),
+            b'7' => self.store(),
+            b'8' => self.restore(),
+            _ => (),
+        }
+    }
+
+    fn store(&mut self) {
+        if !self.second {
+            self.stored = self.line;
+        }
+    }
+
+    fn restore(&mut self) {
+        if !self.second {
+            self.line = self.stored;
+        }
+    }
+
+    /// One of [`CSI_PASSED`], or the shape of the cursor.
+    fn csi(&mut self, params: &[u8], last: u8) {
+        match (last, params) {
+            (b's', _) => self.store(),
+            (b'u', _) => self.restore(),
+            // The colour, the shape, steps inside of the line, and changes of a part of it.
+            (b'm' | b'q' | b'G' | b'`' | b'a' | b'C' | b'D' | b'I' | b'Z' | b'b', _)
+            | (b'P' | b'X' | b'@', _) => (),
+            // The line is empty now, so a line feed would only leave a gap.
+            (b'J' | b'K', b"" | b"0") if self.line == Line::Returned => self.elsewhere(),
+            (b'J' | b'K', b"2") => self.elsewhere(),
+            (b'J' | b'K', _) => (),
+            _ => self.elsewhere(),
+        }
+    }
+
+    /// Writes these modes, which are all on the list, as they are to come out.
+    ///
+    /// The old switches 47 and 1047 do not store where the cursor stood on the first screen. After
+    /// the end, it would be somewhere else there, and the reset would erase what stands below. So
+    /// they come out as 1049, which stores the cursor and brings it back. It also empties the second
+    /// screen, so a program that comes back to what it has left there with 47 finds nothing.
+    ///
+    /// A switch to the screen that is already shown does nothing, and stays as it is: 1049 would
+    /// empty that screen or move the cursor.
+    fn switch(&mut self, modes: &[u8], on: bool, out: &mut Vec<u8>) {
+        out.push(b'?');
+        for (at, mode) in modes.split(|c| *c == b';').enumerate() {
+            if at > 0 {
+                out.push(b';');
+            }
+            let number = std::str::from_utf8(mode).ok().and_then(|m| m.parse().ok());
+            let number: u32 = number.unwrap_or(0);
+            let mut comes_out = mode;
+            match number {
+                47 | 1047 if on != self.second => {
+                    comes_out = b"1049";
+                    self.second(on);
+                }
+                1049 => self.second(on),
+                1048 if on => self.store(),
+                1048 => self.restore(),
+                // The cursor goes to the first line.
+                6 => self.elsewhere(),
+                _ => (),
+            }
+            out.extend(comes_out);
+        }
+        if !on && out.ends_with(b"\x1b[?1049") {
+            self.open = false;
+        }
+    }
+
+    /// Goes to the second screen or to the first one, as 1049 does.
+    fn second(&mut self, on: bool) {
+        if on {
+            self.store();
+            (self.open, self.was_open) = (true, true);
+        }
+        self.second = on;
+        if !on {
+            self.restore();
         }
     }
 }
@@ -3331,13 +4656,91 @@ fn csi_passes(held: &[u8], last: u8) -> bool {
 // ---------------------------------------------------------------------------
 
 /// What an agent may have switched on and a killed one leaves behind. First, anything that was
-/// cut off is cancelled. The cursor is stored before each step that would move it. The last steps
+/// cut off is cancelled. The cursor is stored before each step that would move it. The next steps
 /// bring back the colours of the terminal, the ordinary letters and their ordinary look.
-const RESET_SCREEN: &[u8] = b"\x18\x1b7\x1b[?1049l\x1b7\x1b[?6l\x1b[r\x1b8\
-    \x1b[?2026l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\x1b[?2004l\x1b[?1004l\
-    \x1b[?5l\x1b[4l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\
-    \x1b[=0u\x1b[>4;0m\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\
-    \x1b(B\x0f\x1b[0m";
+///
+/// The last step erases what stands below the cursor. A command can paint the screen and leave the
+/// cursor high on it, and its lines would then stand around the words of Sandyard about the end, as
+/// if they were a part of them. After an ordinary end nothing stands there. It comes after the
+/// colours, because a terminal fills what it erases with the ground that is set.
+///
+/// Two steps are only there when they are needed, see [`LeftBehind`]. The first one leaves the second
+/// screen. On the first screen, tmux would go to the place that the last switch has stored, and the
+/// last step would erase what the command has printed since. The other one is a line feed for a line
+/// that ends in a return: the cursor stands on its first letter.
+macro_rules! reset_with {
+    ($leave:literal, $down:literal) => {
+        concat!(
+            "\x18",
+            $leave,
+            "\x1b7\x1b[?6l\x1b[r\x1b8",
+            "\x1b[?2026l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\x1b[?2004l\x1b[?1004l",
+            "\x1b[?5l\x1b[4l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l",
+            "\x1b[=0u\x1b[>4;0m\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\",
+            "\x1b(B\x0f\x1b[0m",
+            $down,
+            "\x1b[J"
+        )
+        .as_bytes()
+    };
+}
+/// Also called by the signal handler. It only chooses.
+fn reset_text(leave: bool, down: bool) -> &'static [u8] {
+    match (leave, down) {
+        (false, false) => reset_with!("", ""),
+        (false, true) => reset_with!("", "\n"),
+        (true, false) => reset_with!("\x1b7\x1b[?1049l", ""),
+        (true, true) => reset_with!("\x1b7\x1b[?1049l", "\n"),
+    }
+}
+
+/// What the output has left behind on the terminal of this program, for [`reset_screen`] and so for
+/// the signal handler, which only reads it.
+struct LeftBehind {
+    /// The last line ends in a return.
+    returned: AtomicBool,
+    /// The second screen may be shown.
+    second: AtomicBool,
+}
+
+static LEFT_BEHIND: LeftBehind = LeftBehind::new();
+
+impl LeftBehind {
+    const fn new() -> Self {
+        Self {
+            returned: AtomicBool::new(false),
+            second: AtomicBool::new(false),
+        }
+    }
+
+    /// Calls `show`, which writes what has brought the filter to `screen`. A signal can come in
+    /// between, and then a yes counts: it is there before the first byte, and a no comes after the
+    /// last one. A yes too many costs an empty line, or in tmux what `1049l` does on the first
+    /// screen. A no too many would cost the last line, or leave the owner on the second screen.
+    fn note<T>(&self, screen: Screen, show: impl FnOnce() -> T) -> T {
+        if screen.ends_in_return() {
+            self.returned.store(true, Ordering::Relaxed);
+        }
+        if screen.was_open {
+            self.second.store(true, Ordering::Relaxed);
+        }
+        let shown = show();
+        self.returned
+            .store(screen.ends_in_return(), Ordering::Relaxed);
+        self.second.store(screen.open, Ordering::Relaxed);
+        shown
+    }
+
+    fn reset(&self) -> &'static [u8] {
+        let leave = self.second.load(Ordering::Relaxed);
+        reset_text(leave, self.returned.load(Ordering::Relaxed))
+    }
+
+    fn clear(&self) {
+        self.returned.store(false, Ordering::Relaxed);
+        self.second.store(false, Ordering::Relaxed);
+    }
+}
 
 struct Modes {
     before: libc::termios,
@@ -3532,6 +4935,118 @@ fn interrupt() -> libc::sigset_t {
     }
 }
 
+static LATE_END: AtomicBool = AtomicBool::new(false);
+/// The signal that came while a [`LateEnd`] was held, or 0.
+static ASKED_TO_END: AtomicI32 = AtomicI32::new(0);
+/// Can be read from the moment when that signal came, because nobody takes the byte out. So a wait
+/// that watches it misses no signal, whenever it came and whichever thread got it.
+static END_ASKED: OnceLock<(io::PipeReader, io::PipeWriter)> = OnceLock::new();
+
+/// While this value lives, Ctrl-C, `SIGTERM` and `SIGHUP` do not end this program at once, so that
+/// it can first put away what it has started. The work in between looks at [`asked_to_end`], and
+/// whoever has put everything away calls [`end_if_asked`]. A second signal ends the program at once.
+/// Programs started meanwhile do not inherit this.
+pub(crate) struct LateEnd(Vec<(libc::c_int, libc::sigaction)>);
+
+impl LateEnd {
+    pub(crate) fn hold() -> Self {
+        // Without it, a wait still looks at the mark before each round.
+        if END_ASKED.get().is_none()
+            && let Ok(pipe) = io::pipe()
+        {
+            let _ = END_ASKED.set(pipe);
+        }
+        let mut old_actions = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the structures hold only numbers, for which zero is a valid value, and live
+            // during the calls. The handler uses only what is made for handlers.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                let known = libc::sigaction(signal, ptr::null(), &raw mut old) == 0;
+                // For example after `nohup`.
+                if !known || old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_early_end as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                if libc::sigaction(signal, &raw const action, ptr::null_mut()) == 0 {
+                    old_actions.push((signal, old));
+                }
+            }
+        }
+        LATE_END.store(true, Ordering::SeqCst);
+        Self(old_actions)
+    }
+
+    /// Whether one is held. A program that puts something away must then not hear the Ctrl-C of the
+    /// terminal, which goes to the whole group of processes.
+    pub(crate) fn is_held() -> bool {
+        LATE_END.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for LateEnd {
+    fn drop(&mut self) {
+        LATE_END.store(false, Ordering::SeqCst);
+        for (signal, old) in &self.0 {
+            // SAFETY: gives back exactly what `hold` has read.
+            unsafe { libc::sigaction(*signal, old, ptr::null_mut()) };
+        }
+    }
+}
+
+extern "C" fn on_early_end(signal: libc::c_int) {
+    if ASKED_TO_END.swap(signal, Ordering::SeqCst) != 0 {
+        // SAFETY: both may be used in a handler. The signal waits until this one has returned.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    } else if let Some((_, asked)) = END_ASKED.get() {
+        // SAFETY: `write` may be used in a handler, and one byte always fits into the empty pipe.
+        // `errno` is this thread's own.
+        unsafe {
+            let errno = *libc::__errno_location();
+            libc::write(asked.as_raw_fd(), b"!".as_ptr().cast(), 1);
+            *libc::__errno_location() = errno;
+        }
+    }
+}
+
+/// An error once somebody has asked this program to end while a [`LateEnd`] was held. Nobody reads
+/// it, because the program then ends in [`end_if_asked`].
+pub(crate) fn asked_to_end() -> SandyardResult<()> {
+    match ASKED_TO_END.load(Ordering::SeqCst) {
+        0 => Ok(()),
+        _ => Err(Refusal::new(RefusalKind::SetupFailed, "Interrupted.")),
+    }
+}
+
+/// Ends this program by the signal that came in the meantime, as it would have without a
+/// [`LateEnd`], so a shell or a script sees the same end.
+pub(crate) fn end_if_asked() {
+    let signal = ASKED_TO_END.load(Ordering::SeqCst);
+    if signal != 0 {
+        end_by(signal);
+    }
+}
+
+/// The same after [`hold_interrupts`] and a Ctrl-C.
+pub(crate) fn end_by_interrupt() {
+    end_by(libc::SIGINT);
+}
+
+fn end_by(signal: libc::c_int) {
+    // SAFETY: takes plain numbers and a live set.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+        // [`hold_interrupts`] may have held it back.
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &interrupt(), ptr::null_mut());
+    }
+}
+
 /// Runs in the middle of anything, so it may use only functions that are made for that.
 extern "C" fn on_signal(signal: libc::c_int) {
     // SAFETY: all of these may be used in a handler, and `errno` is this thread's own.
@@ -3562,6 +5077,12 @@ extern "C" fn on_signal(signal: libc::c_int) {
     }
 }
 
+/// Whether this is the terminal of this program, which [`reset_screen`] would reset.
+fn is_own_terminal(fd: libc::c_int) -> bool {
+    // SAFETY: takes a plain number.
+    unsafe { libc::tcgetpgrp(fd) > 0 }
+}
+
 /// While another program has the terminal, for example the shell, nothing may be changed.
 fn in_front() -> bool {
     // SAFETY: both take plain numbers and may be used in a signal handler.
@@ -3583,14 +5104,71 @@ fn give_back() {
         // What the owner typed or pasted for the agent must not become a command for the shell.
         libc::tcflush(0, libc::TCIFLUSH);
         libc::tcsetattr(0, libc::TCSANOW, &raw const modes.before);
-        let mut output = libc::pollfd {
-            fd: 1,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
+    }
+    reset_screen(1);
+}
+
+/// Writes the reset to a terminal, but only to the one of this program, and only while this
+/// program is the one in front of it. The window of somebody else, where an output can point to,
+/// is not ours to reset. And behind another program, the reset would leave the screen of that one
+/// and erase below its cursor, or the terminal would stop this program at the write, before the
+/// yard has ended.
+///
+/// The answer is for exactly this descriptor, and it is an error for a terminal that is not the
+/// one of this program. The signal that stops a writer in the background is held back meanwhile,
+/// so that a program that goes behind right after the question is not stopped here either.
+///
+/// Also called by the signal handler, so it uses only functions that are made for that. Returns
+/// whether it wrote the reset.
+fn reset_screen(fd: libc::c_int) -> bool {
+    let mut done = false;
+    let mut output = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: the calls take plain numbers and live values. The set of signals holds only
+    // numbers, for which zero is a valid value, and is filled before it is used.
+    unsafe {
+        let mut held: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut held);
+        libc::sigaddset(&raw mut held, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const held, &raw mut before);
+        let front = libc::tcgetpgrp(fd);
         // A terminal that takes nothing must not hold up the end.
-        if libc::poll(&raw mut output, 1, 100) == 1 {
-            libc::write(1, RESET_SCREEN.as_ptr().cast(), RESET_SCREEN.len());
+        if front > 0 && front == libc::getpgrp() && libc::poll(&raw mut output, 1, 100) == 1 {
+            let reset = LEFT_BEHIND.reset();
+            libc::write(fd, reset.as_ptr().cast(), reset.len());
+            done = true;
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const before, ptr::null_mut());
+    }
+    done
+}
+
+/// The screen of a launcher whose yard has no terminal of its own, because its input or one of its
+/// outputs is none. An output that is a terminal still shows what the yard prints, and the filter
+/// lets the same switches pass as with a terminal: another screen, a hidden cursor, hidden text.
+/// So each such output gets the reset when this value ends: after the last byte of the yard, and
+/// before the words of Sandyard about the end. Only the waiting line of the end,
+/// [`END_IS_BEING_WRITTEN`], may come before the screen is given back. The settings of the terminal
+/// were never changed.
+///
+/// Only the terminal of this launcher gets it, and only while the launcher is in front of it: see
+/// [`reset_screen`]. A launcher in the background and the window of somebody else get nothing.
+///
+/// Ctrl-C ends such a launcher at once, and then nothing is reset.
+struct BorrowedScreen;
+
+impl Drop for BorrowedScreen {
+    fn drop(&mut self) {
+        // Anything else than a terminal is refused there.
+        for fd in [1, 2] {
+            // Both are the same screen, and after the first reset nothing is left behind there.
+            if reset_screen(fd) {
+                LEFT_BEHIND.clear();
+            }
         }
     }
 }
@@ -3599,6 +5177,137 @@ fn give_back() {
 mod tests {
     use super::*;
     use crate::yards::try_lock_yard;
+
+    /// A visitor whose request, with these bytes, waits to be read.
+    fn visitor(buf: Vec<u8>) -> PostClientStep {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        step_post_client(&mut PendingPostClient {
+            stream,
+            accepted_at: Instant::now(),
+            buf,
+        })
+    }
+
+    fn sync_request(branch: &str) -> RunSocketRequest {
+        RunSocketRequest::Sync {
+            project: ProjectIdentity {
+                project_id: "project".into(),
+                grant_id: String::new(),
+                project_name: "repo".into(),
+                git_common_dir: "/repo/.git".into(),
+                worktree_root: "/repo".into(),
+                worktree_id: "tree".into(),
+                invoked_in_subdir: None,
+            },
+            branch: branch.into(),
+            place: Place::default(),
+        }
+    }
+
+    #[test]
+    fn one_whole_request_for_a_delivery_passes_and_any_other_gets_no_answer() {
+        let whole = |branch: &str| {
+            let request = serde_json::to_vec(&sync_request(branch)).unwrap();
+            frame(Kind::Request, &request)
+        };
+        let PostClientStep::Ready(request) = visitor(whole("main")) else {
+            panic!("the request did not pass")
+        };
+        let PostClientRequest::Sync { branch, .. } = *request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(branch, "main");
+        let mut too_long = whole("main");
+        too_long[1..HEADER].copy_from_slice(&(CHUNK as u32 + 1).to_be_bytes());
+        for bad in [
+            frame(Kind::Request, br#"{"op":"unknown"}"#),
+            frame(Kind::Request, br#"{"op":"sync","branch":"main"}"#),
+            whole("../main"),
+            whole("a\nb"),
+            [whole("main"), whole("main")].concat(),
+            too_long,
+        ] {
+            assert!(matches!(visitor(bad), PostClientStep::DropClient));
+        }
+    }
+
+    const COMMIT: &str = "2222222222222222222222222222222222222222";
+
+    fn small_offer() -> SyncOffer {
+        SyncOffer {
+            project_id: "project".into(),
+            worktree_id: "tree".into(),
+            branch: "main".into(),
+            previous_commit: COMMIT.into(),
+            tip_commit: COMMIT.into(),
+            bundle_bytes: 1,
+            rewrite: None,
+            secrets: Vec::new(),
+        }
+    }
+
+    fn small_session() -> (SyncSession, UnixStream) {
+        let (stream, owner) = UnixStream::pair().unwrap();
+        let run = RunId::new("run-1").unwrap();
+        let place = Place::default();
+        let session = SyncSession::accept(stream, &run, "main", place, SYNC_PREPARE_TIME).unwrap();
+        (session, owner)
+    }
+
+    #[test]
+    fn a_check_gives_a_sign_of_life_every_ten_seconds_until_the_end() {
+        let (mut session, mut owner) = small_session();
+        let quiet = |session: &SyncSession| {
+            *session.last_news.lock().unwrap() -= SYNC_SIGN_OF_LIFE;
+        };
+        for _ in 0..3 {
+            session.check().unwrap();
+        }
+        quiet(&session);
+        for _ in 0..3 {
+            session.check().unwrap();
+        }
+        quiet(&session);
+        session.offer(small_offer()).unwrap();
+        session.check().unwrap();
+        quiet(&session);
+        session.finish(ImportOutcome::Unknown);
+        let mut incoming = Incoming::default();
+        owner.read_to_end(&mut incoming.0).unwrap();
+        let mut got = Vec::new();
+        while let Some((_, content)) = incoming.next().unwrap() {
+            got.push(match serde_json::from_slice(&content).unwrap() {
+                SyncNews::Accepted { .. } => "accepted",
+                SyncNews::Working => "working",
+                SyncNews::Offered { .. } => "offered",
+                SyncNews::Ended { .. } => "ended",
+            });
+        }
+        // The offer looks at the owner's program first, so a sign of life may come before it.
+        assert_eq!(got, ["accepted", "working", "working", "offered", "ended"]);
+    }
+
+    #[test]
+    fn an_answer_is_still_read_when_the_supervisor_closed_before_it_took_the_request() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let text = "No.";
+        let refusal = Refusal::new(RefusalKind::BranchMoved, text);
+        write_refusal_best_effort(&theirs.into(), refusal);
+        let RunSocketRequest::Sync {
+            project, branch, ..
+        } = sync_request("main")
+        else {
+            unreachable!()
+        };
+        let run = RunId::new("run-1").unwrap();
+        let mut call =
+            SyncCall::over(ours, b"request", &run, project, branch, SyncLimits::OWNER).unwrap();
+        let Err(SyncFault::Refused(refusal)) = call.next_news() else {
+            panic!("the answer is lost")
+        };
+        assert_eq!(refusal.message, text);
+    }
 
     #[test]
     fn only_large_or_credit_limited_reads_start_the_paste_wait() {
@@ -3629,6 +5338,62 @@ mod tests {
                 .contains("123 bytes")
         );
         assert_eq!(dropped, 0);
+    }
+
+    /// What a signal would write at the start and in the middle of showing each piece, and after it.
+    /// A piece can go to the second screen and back, and then no moment before its end may say no.
+    #[test]
+    fn a_signal_in_the_middle_still_leaves_the_second_screen() {
+        const LEAVE: &str = "\x1b[?1049l";
+        let left = LeftBehind::new();
+        let mut filter = OutputFilter::new();
+        let leaves = || std::str::from_utf8(left.reset()).unwrap().contains(LEAVE);
+        for (piece, before, during, after) in [
+            ("text\r\n", false, false, false),
+            ("\x1b[?1049h", false, true, true),
+            ("painted", true, true, true),
+            ("\x1b[?1049l", true, true, false),
+            ("text\r\n", false, false, false),
+            ("\x1b[?47hpainted\x1b[?47l", false, true, false),
+            ("text\r\n", false, false, false),
+            ("\x1b[?25;1047h", false, true, true),
+            // tmux clears the screen for this and stays there.
+            ("\x1bc", true, true, true),
+            // A terminal may pass over each of these, or the filter drops it.
+            ("\x1b[?+1049l", true, true, true),
+            ("\x1b[?25;1049l", true, true, true),
+            ("\x1b[?1049;1001l", true, true, true),
+            ("\x1b[?1049l", true, true, false),
+        ] {
+            let what = piece.escape_debug();
+            assert_eq!(leaves(), before, "before {what}");
+            filter.filter(piece.as_bytes());
+            left.note(filter.screen, || {
+                assert_eq!(leaves(), during, "during {what}");
+            });
+            assert_eq!(leaves(), after, "after {what}");
+        }
+    }
+
+    /// [`OUTPUT_CUT`] ends a last line that ends in a return, so the reset adds no empty line. On the
+    /// second screen it changes nothing on the first one. The control is the same without the words.
+    #[test]
+    fn the_words_about_cut_output_end_the_last_line_for_the_reset() {
+        for (output, words, down) in [
+            ("100%\r", false, true),
+            ("100%\r", true, false),
+            ("100%\r\x1b[?1049hpainted", true, true),
+        ] {
+            let left = LeftBehind::new();
+            let mut filter = OutputFilter::new();
+            filter.filter(output.as_bytes());
+            left.note(filter.screen, || ());
+            if words {
+                filter.screen.words(OUTPUT_CUT);
+                left.note(filter.screen, || ());
+            }
+            assert_eq!(left.reset().ends_with(b"\n\x1b[J"), down, "{output:?}");
+        }
     }
 
     #[test]
@@ -3662,6 +5427,127 @@ mod tests {
             assert!(head(limit + 1).is_err(), "{kind:?}");
         }
         assert!(header([KINDS.len() as u8, 0, 0, 0, 0]).is_err());
+    }
+
+    /// A stop of the process, or the end of a child of another thread, interrupts a wait with a time
+    /// limit like the signal here. The launcher must not be sent away for it.
+    #[test]
+    fn an_interruption_does_not_send_the_launcher_away() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn nothing(_: libc::c_int) {}
+
+        let dir = tempfile::tempdir().unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let lock = try_lock_yard(&yard).unwrap();
+        let (launcher, here) = UnixStream::pair().unwrap();
+        let waiting = thread::spawn(move || welcome(&here, &yard.join(".lock")));
+        let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler does nothing, and the other test with this signal has the same one.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGUSR2, handler) },
+            libc::SIG_ERR
+        );
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(50));
+            // SAFETY: the thread is not joined yet, so its handle is valid, also when it has ended.
+            let sent = unsafe { libc::pthread_kill(waiting.as_pthread_t(), libc::SIGUSR2) };
+            assert_eq!(sent, 0);
+        }
+        let first = frame(Kind::Lock, &[7; SIZE_BYTES]);
+        let sent = send_files(&launcher, &first, &[lock.as_fd()]);
+        let (size, _lock) = waiting.join().unwrap().unwrap();
+        sent.unwrap();
+        assert_eq!(size, [7; SIZE_BYTES]);
+    }
+
+    /// The same for a wait for several files. It is no answer of the yard, and no time-out.
+    #[test]
+    fn an_interruption_is_not_taken_for_a_time_out() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn nothing(_: libc::c_int) {}
+        let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler does nothing, and the other test with this signal has the same one.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGUSR2, handler) },
+            libc::SIG_ERR
+        );
+        let (mut yard, socket) = UnixStream::pair().unwrap();
+        let channel = LauncherChannel {
+            socket,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let collecting = thread::spawn(move || run_exec_collect(channel, b""));
+        let begin = Instant::now();
+        let waiting = thread::spawn(|| wait_in_time(&mut [], Duration::from_secs(1)));
+        for _ in 0..1200 {
+            thread::sleep(Duration::from_millis(50));
+            for thread in [collecting.as_pthread_t(), waiting.as_pthread_t()] {
+                // SAFETY: neither thread is joined yet, so both handles are valid.
+                assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR2) }, 0);
+            }
+            // The interruptions do not prolong the limit either.
+            if waiting.is_finished() {
+                break;
+            }
+        }
+        assert!(waiting.is_finished(), "it waits for ever");
+        waiting.join().unwrap().unwrap();
+        assert!(begin.elapsed() >= Duration::from_secs(1));
+        let refusal = Refusal::new(RefusalKind::YardStopped, "answer");
+        write_supervisor_message(&mut yard, &SupervisorMessage::Refused { refusal }).unwrap();
+        let heard = collecting.join().unwrap().unwrap_err();
+        assert_eq!(heard.message, "answer");
+    }
+
+    /// Ctrl-C during the check of the system ends such a wait at once. The mark for it belongs to the
+    /// whole process, so this test runs once more in a process of its own.
+    #[test]
+    fn ctrl_c_ends_a_wait_with_a_time_limit_at_once() {
+        const INSIDE: &str = "SANDYARD_TEST_CTRL_C";
+        if std::env::var_os(INSIDE).is_none() {
+            let name = "terminal::tests::ctrl_c_ends_a_wait_with_a_time_limit_at_once";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(INSIDE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{out:?}");
+            assert!(said.contains("Ctrl-C was heard"), "{said}");
+            return;
+        }
+        // A shell starts its background jobs with Ctrl-C ignored, and `hold` leaves that as it is.
+        // SAFETY: takes plain numbers, and nothing else in this process cares about the signal.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        let late = LateEnd::hold();
+        let (_silent, here) = UnixStream::pair().unwrap();
+        let begin = Instant::now();
+        let long = Duration::from_secs(20);
+        let (tell, told) = std::sync::mpsc::channel();
+        let waiting = thread::spawn(move || {
+            tell.send(fs::read_link("/proc/thread-self").unwrap())
+                .unwrap();
+            let first = read_in_time(&here, long, || (&here).read(&mut [0]));
+            // The mark is there before this one begins.
+            (first, read_in_time(&here, long, || (&here).read(&mut [0])))
+        });
+        // Until the thread sleeps in its wait.
+        let stat = Path::new("/proc").join(told.recv().unwrap()).join("stat");
+        while !fs::read_to_string(&stat).unwrap().contains(") S ") {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // To this thread and not to the one that waits, as the kernel can choose too.
+        // SAFETY: takes a plain number. `late` handles the signal.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let (first, second) = waiting.join().unwrap();
+        drop(late);
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(second.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(begin.elapsed() < long / 2, "{:?}", begin.elapsed());
+        println!("Ctrl-C was heard");
     }
 
     /// A connection to a launcher that does nothing by itself.
@@ -3725,7 +5611,7 @@ mod tests {
         let mut written = 0;
         while written < most {
             let mut files = [watch(Some(&to), libc::POLLOUT)];
-            wait(&mut files, Some(patience), None).unwrap();
+            wait_in_time(&mut files, patience).unwrap();
             if files[0].revents == 0 {
                 break;
             }
@@ -3755,7 +5641,7 @@ mod tests {
 
             launcher.socket.write_all(&message).unwrap();
             let mut gone = [watch(Some(&session.gone), libc::POLLIN)];
-            wait(&mut gone, Some(Duration::from_secs(10)), None).unwrap();
+            wait_in_time(&mut gone, Duration::from_secs(10)).unwrap();
             assert!(session.client_disconnected().unwrap(), "{message:?}");
             // Far more than the terminal keeps, so somebody still reads it.
             let written = write_up_to(1 << 18, stdout, Duration::from_secs(10));
@@ -3764,13 +5650,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_ready_notice_precedes_even_the_first_output_of_the_command() {
+        let (mut session, mut launcher, _lock, _dir) = connected();
+        let (_, stdout, _) = session.child_stdio().unwrap();
+        File::from(stdout).write_all(b"first").unwrap();
+        session.send_ready("notice\r\n").unwrap();
+        session.send_message(&broken_run()).unwrap();
+
+        let mut all = Incoming::default();
+        launcher.socket.read_to_end(&mut all.0).unwrap();
+        let (kind, bytes) = all.next().unwrap().unwrap();
+        assert_eq!(parse(kind, &bytes).unwrap(), SupervisorMessage::Ready);
+        assert_eq!(
+            all.next().unwrap(),
+            Some((Kind::ErrorOutput, b"notice\r\n".to_vec()))
+        );
+        let mut output = Vec::new();
+        while let Some((kind, bytes)) = all.next().unwrap() {
+            if kind == Kind::Output {
+                output.extend(bytes);
+            }
+        }
+        assert_eq!(output, b"first");
+    }
+
     /// The owner changes the window while the last output still waits for the launcher.
     #[test]
     fn a_new_size_after_the_last_message_loses_nothing() {
         let (mut session, mut launcher, _lock, _dir) = connected();
         let (_, stdout, _) = session.child_stdio().unwrap();
         session.send_message(&SupervisorMessage::Ready).unwrap();
-        let written = write_up_to(usize::MAX, stdout, Duration::from_millis(500));
+        // Full only when nobody has made room for this long. A busy computer can keep the thread
+        // that takes the output waiting for a moment. Then all that was written would fit into
+        // the connection, the thread would end, and the size would find it closed.
+        let written = write_up_to(usize::MAX, stdout, Duration::from_secs(5));
         let supervisor = thread::spawn(move || session.send_message(&broken_run()));
         // The supervisor must have seen the last message before the size.
         thread::sleep(Duration::from_millis(500));
@@ -3877,11 +5791,19 @@ mod tests {
         let _held_lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
         let _launcher = launcher.join().unwrap();
 
-        // Before `enable_requests()`, post-handoff callers are refused with `YardStopped`.
-        assert_eq!(
-            open_port_stream(&socket, 3000).unwrap_err().kind,
-            RefusalKind::YardStopped
-        );
+        // Before `enable_requests()`, everybody hears that this yard needs no new start.
+        let command = ["echo".to_owned()];
+        let exec = open_exec_session(&socket, &command, false, false).unwrap();
+        for refusal in [
+            open_port_stream(&socket, 3000).unwrap_err(),
+            open_attach_session(&socket, false).unwrap_err(),
+            run_exec_collect(exec, b"").unwrap_err(),
+        ] {
+            assert_eq!(refusal.kind, RefusalKind::YardStopped);
+            assert_eq!(refusal.message, "The yard is just starting or stopping.");
+            let hint = refusal.hint.unwrap();
+            assert!(hint.starts_with("Run the same command again in a moment."));
+        }
 
         session.enable_requests().unwrap();
         // Wait for the pump thread to process `EnableRequests`.
@@ -3900,7 +5822,7 @@ mod tests {
         });
 
         let mut pfds = [watch(Some(&session.request_poll_fd()), libc::POLLIN)];
-        wait(&mut pfds, Some(Duration::from_secs(5)), None).unwrap();
+        wait_in_time(&mut pfds, Duration::from_secs(5)).unwrap();
         let accepted = session.try_recv_request().expect("accepted exec request");
         match accepted.request {
             RunSocketRequest::OpenExec {
@@ -3989,8 +5911,23 @@ mod tests {
         let _launcher = launcher_handle.join().unwrap();
 
         // Emit early output BEFORE installing the replay tap and BEFORE `Ready`.
-        File::from(child_out).write_all(b"early-chunk\n").unwrap();
-        thread::sleep(Duration::from_millis(30));
+        let mut child_out = File::from(child_out);
+        child_out.write_all(b"early-chunk\n").unwrap();
+        // The thread has the output when nothing is left to read. It reads it before it looks at
+        // its orders again. The minute only ends a hang.
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut left: libc::c_int = 0;
+            // SAFETY: the descriptor is open, and `left` is the live number that FIONREAD writes.
+            check(unsafe { libc::ioctl(child_out.as_raw_fd(), libc::FIONREAD, &raw mut left) })
+                .unwrap();
+            if left == 0 {
+                break;
+            }
+            assert!(Instant::now() < end, "nobody took the early output");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(child_out);
 
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         session
@@ -4080,6 +6017,96 @@ mod tests {
         );
         assert_eq!(parser.next().unwrap(), Some((Kind::TakenOver, vec![])));
         assert_eq!(parser.next().unwrap(), None);
+    }
+
+    /// Ordinary error output, which launchers of every version show. It never replaces the last
+    /// message, and an end that comes soon needs no such word.
+    #[test]
+    fn a_long_end_is_told_once_and_after_the_output() {
+        let quiet = QUIET_END.as_millis() as u64;
+        for (has_tty, pause, told) in [(false, 0, 0), (false, quiet * 2, 1), (true, quiet * 2, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let yard = dir.path().join("yard");
+            ensure_private_dir(&yard).unwrap();
+            let socket = dir.path().join("run/socket");
+            let mode = RunMode::Interactive;
+            let mut session = create_supervisor_io(&socket, mode, has_tty).unwrap();
+            let lock = try_lock_yard(&yard).unwrap();
+            let place = socket.clone();
+            let launcher = thread::spawn(move || handoff_yard_lock(&place, lock).unwrap());
+            let _lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+            let mut launcher = launcher.join().unwrap();
+            session.send_message(&SupervisorMessage::Ready).unwrap();
+            let (stdin, stdout, stderr) = session.child_stdio().unwrap();
+            File::from(stdout).write_all(b"the answer").unwrap();
+            drop((stdin, stderr));
+
+            // The control: nobody has said yet that the wall has ended.
+            thread::sleep(Duration::from_millis(pause));
+            assert!(!yard_has_stopped(&socket));
+            session.tell_stopped();
+            assert!(yard_has_stopped(&socket));
+            thread::sleep(Duration::from_millis(pause));
+            session.send_message(&broken_run()).unwrap();
+
+            let mut all = Incoming::default();
+            launcher.socket.read_to_end(&mut all.0).unwrap();
+            let mut seen = Vec::new();
+            while let Some((kind, content)) = all.next().unwrap() {
+                if kind != Kind::InputCredit {
+                    seen.push((kind, content));
+                }
+            }
+            let last = seen.pop().unwrap();
+            assert_eq!(parse(last.0, &last.1).unwrap(), broken_run());
+            let ready = seen.remove(0);
+            assert_eq!(parse(ready.0, &ready.1).unwrap(), SupervisorMessage::Ready);
+            let mut wanted = vec![(Kind::Output, b"the answer".to_vec())];
+            wanted.extend(
+                (0..told).map(|_| (Kind::ErrorOutput, being_written(has_tty).into_bytes())),
+            );
+            assert_eq!(seen, wanted, "terminal: {has_tty}, pause: {pause} ms");
+        }
+    }
+
+    /// The command can have stopped anywhere, and the launcher filters its error output and the line
+    /// as one stream.
+    #[test]
+    fn no_unfinished_sequence_swallows_the_line_about_the_end() {
+        let starts: [&[u8]; 14] = [
+            b"",
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[38;5",
+            b"\x1b(",
+            b"\x1b]0;half a title",
+            b"\x1b]0;half a title\x1b",
+            b"\x1bPhalf",
+            b"\x1bXhalf",
+            b"\x1b_half",
+            b"\x1b^half",
+            b"\x9b1",
+            b"\x9d0;half",
+            b"\x1b]0;half a letter\xe2\x82",
+        ];
+        for has_tty in [false, true] {
+            let line = match has_tty {
+                true => END_IS_BEING_WRITTEN.replace('\n', "\r\n"),
+                false => END_IS_BEING_WRITTEN.to_owned(),
+            };
+            for start in starts {
+                let mut filter = OutputFilter::new();
+                assert_eq!(filter.filter(start), b"", "{start:?}");
+                let shown = filter.filter(being_written(has_tty).as_bytes());
+                assert_eq!(String::from_utf8(shown).unwrap(), line, "{start:?}");
+                assert_eq!(filter.filter(b"after"), b"after", "{start:?}");
+            }
+            // Half a letter gets its sign, as ever.
+            let mut filter = OutputFilter::new();
+            assert_eq!(filter.filter(b"\xe2\x82"), b"");
+            let shown = filter.filter(being_written(has_tty).as_bytes());
+            assert_eq!(String::from_utf8(shown).unwrap(), format!("\u{fffd}{line}"));
+        }
     }
 
     /// One has sent half of its request, and one has only come.
@@ -4174,6 +6201,109 @@ mod tests {
         session.send_message(&broken_run()).unwrap();
     }
 
+    /// A pump outside of its thread, with the session that gives it orders and the other end of its
+    /// launcher. The command has ended its output, and the launcher has got nothing yet.
+    fn idle_pump(dir: &Path) -> (TerminalSession, Pump, UnixStream) {
+        let socket = dir.join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::Unattended, false).unwrap();
+        let mut pump = session.pump.take().unwrap();
+        let (launcher, client) = UnixStream::pair().unwrap();
+        launcher.set_nonblocking(true).unwrap();
+        pump.launcher = Some(launcher);
+        pump.outputs.clear();
+        pump.begin();
+        (session, pump, client)
+    }
+
+    /// 1 MiB of output waits, far more than the socket takes at once, when the launcher asks to
+    /// leave. After the end of the yard, with the last message ordered or not yet, that changes
+    /// nothing: the last message still comes, after all of the output. The control is a yard that
+    /// goes on: there the launcher hears that it has left, and the rest of the output stays away.
+    #[test]
+    fn a_launcher_that_leaves_after_the_end_still_gets_the_last_message() {
+        for (rest, last) in [(false, true), (true, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, mut client) = idle_pump(dir.path());
+            for chunk in vec![b'o'; 1024 * 1024].chunks(CHUNK) {
+                pump.say(&frame(Kind::Output, chunk));
+            }
+            client.write_all(&frame(Kind::Detach, &[])).unwrap();
+            let mut message = Vec::new();
+            write_supervisor_message(&mut message, &broken_run()).unwrap();
+            let (orders, mut bell) = session.orders.take().unwrap();
+            let (done, all_done) = channel();
+            if rest {
+                orders.send(Order::Rest(Instant::now(), done)).unwrap();
+            } else if last {
+                orders.send(Order::Last(message.clone())).unwrap();
+            }
+            // Nobody reads during the first round, so it hears the wish while output still waits.
+            assert!(pump.take_orders());
+            pump.carry(&mut vec![0; CHUNK], Some(Duration::from_secs(5)))
+                .unwrap();
+            let pump = thread::spawn(move || pump.run());
+            let reader = thread::spawn(move || {
+                let mut all = Incoming::default();
+                let _ = client.read_to_end(&mut all.0);
+                let mut kinds = Vec::new();
+                while let Ok(Some((kind, content))) = all.next() {
+                    kinds.push((kind, content.len()));
+                }
+                kinds
+            });
+            if rest {
+                all_done.recv_timeout(LAST_OUTPUT * 2).unwrap();
+                orders.send(Order::Last(message.clone())).unwrap();
+                let _ = bell.write_all(b".");
+            }
+            let got = reader.join().unwrap();
+            // The pump of a yard that goes on ends only now, without orders.
+            drop((orders, bell));
+            pump.join().unwrap().unwrap();
+            let output: usize = (got.iter())
+                .filter(|(kind, _)| *kind == Kind::Output)
+                .map(|(_, length)| length)
+                .sum();
+            let end = got.last().unwrap().0;
+            if last {
+                assert_eq!((end, output), (Kind::Message, 1024 * 1024), "rest {rest}");
+            } else {
+                assert!(end == Kind::Detached && output < 1024 * 1024, "{end:?}");
+            }
+        }
+    }
+
+    /// The old launcher hangs up and a new one attaches before the pump wakes up once. While the
+    /// command leaves a full piece of input unread, `poll` reports only the hang-up of the old one,
+    /// without anything to read, and that must not end the connection of the new one.
+    #[test]
+    fn a_new_attach_survives_the_hang_up_of_the_old_launcher() {
+        for unread in [0, CHUNK] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, old) = idle_pump(dir.path());
+            let door = session.door.take().unwrap();
+            door.set_nonblocking(true).unwrap();
+            pump.door = Some(door);
+            pump.requests_enabled = true;
+            pump.to_command.extend(vec![b'i'; unread]);
+            let mut new = UnixStream::connect(dir.path().join("run/socket")).unwrap();
+            let request = br#"{"op":"attach","has_tty":false,"size":[],"paced":true}"#;
+            new.write_all(&frame(Kind::Request, request)).unwrap();
+            drop(old);
+            let mut buffer = vec![0; CHUNK];
+            // The first round takes the new launcher, the second one answers it.
+            for _ in 0..2 {
+                pump.carry(&mut buffer, Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert!(pump.launcher.is_some(), "{unread} bytes unread");
+            }
+            new.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut head = [0; HEADER];
+            new.read_exact(&mut head).unwrap();
+            assert_eq!(header(head).unwrap().0, Kind::Taken);
+        }
+    }
+
     /// A relay whose command wrote `earlier` (still waiting for the launcher) and `rest` (still in
     /// its pipe), and exited with 3; nothing has driven the relay since.
     fn exited(earlier: usize, rest: usize) -> (ExecRelay, LauncherChannel, File) {
@@ -4201,7 +6331,15 @@ mod tests {
     type Collected = SandyardResult<(RunEnd, Vec<u8>, Vec<u8>)>;
 
     fn collect(ch: LauncherChannel) -> JoinHandle<Collected> {
-        thread::spawn(move || run_exec_collect(ch, b""))
+        let (running, runs) = channel();
+        let launcher = thread::spawn(move || {
+            running.send(()).unwrap();
+            run_exec_collect(ch, b"")
+        });
+        // The end of a yard waits only [`LAST_WORD`] for a launcher, and on a busy computer the
+        // start of its thread alone can take that long.
+        runs.recv().unwrap();
+        launcher
     }
 
     #[test]
@@ -4243,6 +6381,109 @@ mod tests {
         );
     }
 
+    /// A launcher whose command wrote 60 KiB and exited with 3, after the yard has ended without
+    /// reading the launcher's input. Closing a socket with unread bytes makes the other side read
+    /// `ConnectionReset`, but only after everything that was sent to it.
+    fn cut_with_unread_input() -> LauncherChannel {
+        let (relay, ch, stdout) = exited(40 * 1024, 20 * 1024);
+        drop(stdout);
+        let input = frame(Kind::Input, b"unread");
+        (&ch.socket).write_all(&input).unwrap();
+        // All that is left fits into the socket, so the end of the yard reads no input any more.
+        ExecRelay::end_with_yard([relay]);
+        ch
+    }
+
+    #[test]
+    fn a_yard_that_ends_with_unread_input_still_reads_as_closed() {
+        let (end, out, err) = run_exec_collect(cut_with_unread_input(), b"").unwrap();
+        assert_eq!(
+            (end.reason, end.exit_code, out.len(), &*err),
+            (EndReason::CommandExited, Some(3), 60 * 1024, &b"said\n"[..])
+        );
+
+        // One that still runs reads as closed, and not as a failure to read.
+        let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+        let (mut relay, _stdio) = ExecRelay::new(sup_sock, false, &[]).unwrap();
+        relay.mark_opened();
+        assert!(!relay.drive(&[]));
+        let input = frame(Kind::Input, b"unread");
+        (&client_sock).write_all(&input).unwrap();
+        ExecRelay::end_with_yard([relay]);
+        let ch = LauncherChannel {
+            socket: client_sock,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let cut = run_exec_collect(ch, b"").unwrap_err();
+        assert_eq!(
+            (cut.kind, &*cut.message),
+            (
+                RefusalKind::YardStopped,
+                "The connection to the yard closed before the command finished."
+            )
+        );
+    }
+
+    #[test]
+    fn exec_shows_all_output_of_a_yard_that_ends_with_unread_input() {
+        const INNER: &str = "SANDYARD_TEST_UNREAD_INPUT";
+        if std::env::var_os(INNER).is_some() {
+            // The launcher writes to the output of its process, so it has a process of its own.
+            let end = connect_launcher_channel(cut_with_unread_input(), || ()).unwrap();
+            let RunOutcome::Finished(end) = end else {
+                panic!("{end:?}")
+            };
+            assert_eq!(end.reason, EndReason::CommandExited);
+            std::process::exit(end.exit_code.unwrap());
+        }
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let launcher = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal::tests::exec_shows_all_output_of_a_yard_that_ends_with_unread_input",
+            ])
+            .env(INNER, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(guard);
+        let shown = launcher.wait_with_output().unwrap();
+        let mut whole = vec![b'e'; 40 * 1024];
+        whole.extend(vec![b'r'; 20 * 1024]);
+        assert_eq!(
+            (
+                shown.status.code(),
+                shown.stdout.ends_with(&whole),
+                &*shown.stderr
+            ),
+            (Some(3), true, &b"said\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_port_request_that_the_yard_never_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        ensure_private_dir(&runtime).unwrap();
+        let path = runtime.join("RUN.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let yard = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut request = [watch(Some(&socket), libc::POLLIN)];
+            wait_in_time(&mut request, Duration::from_secs(60)).unwrap();
+        });
+        let refused = open_port_stream(&path, 8080).unwrap_err();
+        assert_eq!(
+            (refused.kind, &*refused.message),
+            (RefusalKind::YardStopped, "The yard refused the connection.")
+        );
+        yard.join().unwrap();
+    }
+
     #[test]
     fn launchers_that_do_not_read_cost_the_end_of_the_yard_one_short_time() {
         let (first, _first_launcher, _) = exited(1024 * 1024, 0);
@@ -4271,6 +6512,371 @@ mod tests {
             (EndReason::CommandExited, Some(3), &b"said\n"[..])
         );
         assert_eq!(out.len(), PIPE_MOST);
+    }
+
+    /// The time without progress in these tests, instead of [`LAST_OUTPUT`].
+    const PATIENCE: Duration = Duration::from_millis(200);
+
+    /// Drives `relay` as the supervisor does until it is done, and says how long that took.
+    fn drive_to_end(mut relay: ExecRelay, limit: Duration) -> Duration {
+        let begin = Instant::now();
+        loop {
+            let mut files = Vec::new();
+            relay.push_poll_fds(&mut files);
+            let rest = relay.next_timeout().unwrap_or(PATIENCE);
+            wait(&mut files, Some(rest.min(PATIENCE)), None).unwrap();
+            if relay.drive(&files) {
+                return begin.elapsed();
+            }
+            assert!(begin.elapsed() < limit, "the relay did not end");
+        }
+    }
+
+    /// Passes on what comes from `from`, in small pieces and slowly, as a launcher does that shows
+    /// output to a slow reader, and says as often as such a launcher that it took some. A launcher
+    /// that is fast itself gets it.
+    fn slow_reader(mut from: UnixStream, pause: Duration) -> (LauncherChannel, JoinHandle<()>) {
+        let (mut to, client) = UnixStream::pair().unwrap();
+        let reader = thread::spawn(move || {
+            let mut piece = [0; PIECE];
+            let mut told = Instant::now();
+            while let Ok(n @ 1..) = from.read(&mut piece) {
+                if to.write_all(&piece[..n]).is_err() {
+                    return;
+                }
+                if told.elapsed() >= PATIENCE / 4 {
+                    told = Instant::now();
+                    let _ = from.write_all(&frame(Kind::Took, &[]));
+                }
+                thread::sleep(pause);
+            }
+        });
+        let ch = LauncherChannel {
+            socket: client,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        (ch, reader)
+    }
+
+    /// The reader takes 572 KiB in pieces of 1 KiB, one each 2 ms, so it needs far more
+    /// than the time without progress. What it takes counts as progress, so nothing is lost, the
+    /// code comes, and nothing says that output was cut.
+    #[test]
+    fn a_slow_reader_of_exec_gets_all_output_and_the_code() {
+        let (mut relay, ch, stdout) = exited(512 * 1024, 60 * 1024);
+        relay.patience = PATIENCE;
+        relay.finish_deadline = Some(Instant::now() + PATIENCE);
+        drop(stdout);
+        let (ch, reader) = slow_reader(ch.socket, Duration::from_millis(2));
+        let launcher = collect(ch);
+        let begin = Instant::now();
+        drive_to_end(relay, Duration::from_secs(60));
+        let (end, out, err) = launcher.join().unwrap().unwrap();
+        reader.join().unwrap();
+        let took = begin.elapsed();
+        assert!(took > PATIENCE * 3, "the reader was not slow: {took:?}");
+        let mut whole = vec![b'e'; 512 * 1024];
+        whole.extend(vec![b'r'; 60 * 1024]);
+        assert_eq!(
+            (end.reason, end.exit_code, out.len(), out == whole),
+            (EndReason::CommandExited, Some(3), whole.len(), true)
+        );
+        assert_eq!(String::from_utf8_lossy(&err), "said\n");
+    }
+
+    /// The reader stands still for longer than the time without progress, and then reads again.
+    /// What still waits in the pipes up to [`PIPE_MOST`] on each output is taken before the pipes
+    /// close, so the reader still gets all of it, the code, and no cut warning when every output
+    /// reached its end. If an output has not reached its end (a silent program holding the pipe or
+    /// output beyond [`PIPE_MOST`]), any further output is dropped with the code and the cut
+    /// warning on standard error.
+    #[test]
+    fn a_reader_that_stands_still_gets_the_code_and_hears_that_output_was_cut() {
+        for (stands, held, extra) in [
+            (false, false, None),
+            (true, false, None),
+            (true, true, None),
+            (true, false, Some(PIPE_MOST)),
+            (true, false, Some(PIPE_MOST + 1)),
+        ] {
+            let (mut relay, ch, stdout) =
+                exited(1024 * 1024, if extra.is_some() { 0 } else { 60 * 1024 });
+            relay.patience = PATIENCE;
+            relay.finish_deadline = Some(Instant::now() + PATIENCE);
+            let _held = held.then_some(stdout);
+            if let Some(len) = extra {
+                let mut waiting = tempfile::tempfile().unwrap();
+                waiting.write_all(&vec![b'w'; len]).unwrap();
+                std::io::Seek::rewind(&mut waiting).unwrap();
+                relay.outputs[0].1 = waiting;
+            }
+            let (go, wait_for_go) = channel();
+            let launcher = thread::spawn(move || {
+                wait_for_go.recv().unwrap();
+                run_exec_collect(ch, b"")
+            });
+            if !stands {
+                go.send(()).unwrap();
+            }
+            let begin = Instant::now();
+            let mut relay = Some(relay);
+            let mut closed_at = None;
+            // Long after the pipes close, the buffered output and code are still there.
+            while stands && closed_at.is_none_or(|at: Instant| at.elapsed() < PATIENCE * 3) {
+                let r = relay.as_mut().unwrap();
+                let mut files = Vec::new();
+                r.push_poll_fds(&mut files);
+                wait(&mut files, Some(Duration::from_millis(10)), None).unwrap();
+                assert!(!r.drive(&files), "the relay ended without its last frames");
+                if r.sent_last && closed_at.is_none() {
+                    assert!(begin.elapsed() >= PATIENCE, "{:?}", begin.elapsed());
+                    closed_at = Some(Instant::now());
+                }
+            }
+            let _ = go.send(());
+            drive_to_end(relay.take().unwrap(), Duration::from_secs(30));
+            let (end, out, err) = launcher.join().unwrap().unwrap();
+            assert_eq!(
+                (end.reason, end.exit_code),
+                (EndReason::CommandExited, Some(3))
+            );
+            let err = String::from_utf8_lossy(&err);
+            let mut expected = vec![b'e'; 1024 * 1024];
+            match extra {
+                None => {
+                    expected.extend(vec![b'r'; 60 * 1024]);
+                    assert!(
+                        out == expected,
+                        "stands={stands} held={held}: {}",
+                        out.len()
+                    );
+                    let want_err = if held {
+                        format!("said\n{OUTPUT_CUT}")
+                    } else {
+                        "said\n".to_owned()
+                    };
+                    assert_eq!(err, want_err);
+                }
+                Some(len) if len <= PIPE_MOST => {
+                    expected.extend(vec![b'w'; len]);
+                    assert!(out == expected, "len={len}: {}", out.len());
+                    assert_eq!(err, "said\n");
+                }
+                Some(len) => {
+                    expected.extend(vec![b'w'; PIPE_MOST]);
+                    assert!(out == expected, "len={len}: {}", out.len());
+                    assert_eq!(err, format!("said\n{OUTPUT_CUT}"));
+                }
+            }
+        }
+    }
+
+    /// A program left behind that goes on writing to a real pipe while the reader stands still
+    /// past the time without progress must always hear that output was cut, even when the drain
+    /// catches the pipe momentarily empty (`WouldBlock`) before [`PIPE_MOST`].
+    #[test]
+    fn a_writer_left_behind_while_the_reader_stands_still_always_says_output_was_cut() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
+        let patience = Duration::from_millis(20);
+        for round in 0..20 {
+            let (mut relay, ch, mut stdout) = exited(1024 * 1024, 0);
+            relay.patience = patience;
+            relay.finish_deadline = Some(Instant::now() + patience);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_writer = Arc::clone(&stop);
+            let paced = round % 2 == 1;
+            let (wrote_tx, wrote_rx) = channel();
+            let writer = thread::spawn(move || {
+                let piece = if paced {
+                    vec![b'w'; 1024]
+                } else {
+                    vec![b'w'; 16 * 1024]
+                };
+                if stdout.write_all(&piece).is_err() {
+                    let _ = wrote_tx.send(());
+                    return;
+                }
+                let _ = wrote_tx.send(());
+                while !stop_writer.load(Relaxed) {
+                    if paced {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if stdout.write_all(&piece).is_err() {
+                        break;
+                    }
+                }
+            });
+            wrote_rx.recv().unwrap();
+            let (go, wait_for_go) = channel();
+            let launcher = thread::spawn(move || {
+                wait_for_go.recv().unwrap();
+                run_exec_collect(ch, b"")
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !relay.sent_last {
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: relay did not close"
+                );
+                let mut files = Vec::new();
+                relay.push_poll_fds(&mut files);
+                wait(&mut files, Some(Duration::from_millis(5)), None).unwrap();
+                assert!(!relay.drive(&files), "round {round}: relay ended early");
+            }
+            stop.store(true, Relaxed);
+            go.send(()).unwrap();
+            drive_to_end(relay, Duration::from_secs(30));
+            writer.join().unwrap();
+            let (end, out, err) = launcher.join().unwrap().unwrap();
+            assert_eq!(
+                (end.reason, end.exit_code),
+                (EndReason::CommandExited, Some(3)),
+                "round {round}"
+            );
+            assert!(
+                out.len() >= 1024 * 1024 && out.len() <= 1024 * 1024 + PIPE_MOST,
+                "round {round}: {}",
+                out.len()
+            );
+            let err = String::from_utf8_lossy(&err);
+            assert_eq!(err, format!("said\n{OUTPUT_CUT}"), "round {round}");
+        }
+    }
+
+    /// A relay whose pipes are empty while output still waits for the launcher, which has taken
+    /// nothing yet: 512 KiB, more than the socket holds. With `held`, a program that the command
+    /// left behind keeps the output open.
+    fn waiting_for_the_reader(held: bool) -> (ExecRelay, LauncherChannel, Option<File>) {
+        let (mut relay, ch, stdout) = exited(512 * 1024, 0);
+        relay.patience = PATIENCE;
+        // Without a time limit, only the end of the pipe can close the output here.
+        relay.finish_deadline = None;
+        let stdout = held.then_some(stdout);
+        let mut files = Vec::new();
+        relay.outputs.retain(|(kind, _)| *kind == Kind::Output);
+        relay.push_poll_fds(&mut files);
+        files[2].revents = libc::POLLIN;
+        // One round reads the pipe to its end. But a test beside this one that is just starting a
+        // program holds a copy of the other end until that program runs, so the end can come later.
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(!relay.drive(&files));
+            if held || relay.outputs.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < end, "the output does not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(relay.outputs.is_empty(), !held);
+        if held {
+            relay.finish_deadline = Some(Instant::now() + PATIENCE);
+        }
+        assert!(!relay.to_client.is_empty());
+        (relay, ch, stdout)
+    }
+
+    /// Drives `relay` for this long, as the supervisor does. It must not end.
+    fn drive_for(relay: &mut ExecRelay, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            let mut files = Vec::new();
+            relay.push_poll_fds(&mut files);
+            wait(&mut files, Some(PATIENCE / 20), None).unwrap();
+            assert!(!relay.drive(&files), "the relay ended before its reader");
+        }
+    }
+
+    /// The pipes are empty, but output still waits. A reader that goes on so slowly that the
+    /// socket has no room for far longer than the time without progress, one that comes back just
+    /// within that time, and one that comes back long after it: each gets all of the output and
+    /// the code, and no word about a cut.
+    #[test]
+    fn output_that_has_left_the_pipes_waits_for_its_reader_with_the_code() {
+        for held in [false, true] {
+            for (stands, pause) in [
+                (Duration::ZERO, Duration::from_millis(8)),
+                (PATIENCE * 9 / 10, Duration::ZERO),
+                (PATIENCE * 6, Duration::ZERO),
+            ] {
+                let (mut relay, ch, _stdout) = waiting_for_the_reader(held);
+                drive_for(&mut relay, stands);
+                let (ch, reader) = slow_reader(ch.socket, pause);
+                let launcher = collect(ch);
+                drive_to_end(relay, Duration::from_secs(60));
+                let (end, out, err) = launcher.join().unwrap().unwrap();
+                reader.join().unwrap();
+                assert_eq!(
+                    (end.reason, end.exit_code, out == vec![b'e'; 512 * 1024]),
+                    (EndReason::CommandExited, Some(3), true),
+                    "held {held}, stood for {stands:?}: {}",
+                    out.len()
+                );
+                assert_eq!(String::from_utf8_lossy(&err), "", "{stands:?}");
+            }
+        }
+    }
+
+    /// What waits for a reader that never comes back costs no time and goes with its launcher.
+    #[test]
+    fn a_reader_that_stops_for_good_holds_the_relay_only_while_its_launcher_is_there() {
+        let (mut relay, ch, _) = waiting_for_the_reader(false);
+        drive_for(&mut relay, PATIENCE * 6);
+        assert!(relay.sent_last && relay.next_timeout().is_none());
+        drop(ch);
+        let took = drive_to_end(relay, Duration::from_secs(30));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Bytes arrive in the pipe after the time without progress has passed. The check whether
+    /// something waits takes nothing, so they still reach the launcher, and so does the code.
+    #[test]
+    fn the_check_for_waiting_output_takes_none_of_it() {
+        let (mut relay, ch, mut stdout) = exited(0, 0);
+        relay.patience = PATIENCE;
+        relay.finish_deadline = Some(Instant::now());
+        let launcher = collect(ch);
+        stdout.write_all(b"late\n").unwrap();
+        // Without a poll, nothing is read here but by the check.
+        assert!(!relay.drive(&[]));
+        drop(stdout);
+        drive_to_end(relay, Duration::from_secs(30));
+        let (end, out, err) = launcher.join().unwrap().unwrap();
+        assert_eq!(
+            (end.exit_code, &*out, &*err),
+            (Some(3), &b"late\n"[..], &b"said\n"[..])
+        );
+    }
+
+    /// A program that the command left behind holds the output, silent or writing without end.
+    /// Neither holds `exec`: the code comes once the time without progress has passed, or once
+    /// more has come than a pipe can hold.
+    #[test]
+    fn a_program_left_behind_does_not_hold_exec() {
+        let (mut relay, ch, _silent) = exited(0, 0);
+        relay.patience = PATIENCE;
+        relay.finish_deadline = Some(Instant::now() + PATIENCE);
+        let launcher = collect(ch);
+        let took = drive_to_end(relay, Duration::from_secs(30));
+        assert!(took < PATIENCE * 10, "{took:?}");
+        let (end, out, _) = launcher.join().unwrap().unwrap();
+        assert_eq!((end.exit_code, out.len()), (Some(3), 0));
+
+        let (mut relay, ch, _stdout) = exited(0, 0);
+        relay.patience = PATIENCE;
+        relay.finish_deadline = Some(Instant::now() + PATIENCE);
+        let mut endless = tempfile::tempfile().unwrap();
+        endless.write_all(&vec![b'w'; 3 * PIPE_MOST]).unwrap();
+        std::io::Seek::rewind(&mut endless).unwrap();
+        relay.outputs[0].1 = endless;
+        let launcher = collect(ch);
+        drive_to_end(relay, Duration::from_secs(30));
+        let (end, out, _) = launcher.join().unwrap().unwrap();
+        assert_eq!((end.exit_code, out.len()), (Some(3), PIPE_MOST));
     }
 
     #[test]

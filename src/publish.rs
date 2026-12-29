@@ -18,31 +18,38 @@
 //!   port cannot exhaust descriptors, spin `poll(2)`, starve another published port, or stall the
 //!   agent's terminal.
 
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
 };
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::folders::{at, child, optional_anchor, owned, pinned, private, refuse};
-use crate::printed::here;
+use crate::folders::{
+    at, child, open_checked_file, optional_anchor, owned, pinned, private, refuse,
+};
+use crate::printed::start_again;
 use crate::starter::StarterLink;
 use crate::supervisor::running;
 use crate::terminal::{RunSocketRequest, call_run_socket, watch, write_run_reply};
 use crate::types::{
     LogEvent, PublishSpec, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp,
-    YardId,
+    YardId, YardLayout,
 };
-use crate::yards::{find_existing_yard, identify_project};
+use crate::yards::{find_existing_yard, identify_project, stopped_or_in_use};
 
 /// Maximum concurrent published listeners in one running yard.
 pub(crate) const MAX_PUBLISHED_LISTENERS: usize = 32;
+/// File in a run folder holding the JSON array of [`PublishedPort`] for `sandyard ls`.
+pub(crate) const PORTS_FILE: &str = "ports.json";
+/// Maximum bytes read from a run's [`PORTS_FILE`].
+const MAX_PORTS_FILE_BYTES: u64 = 4096;
 /// Maximum concurrent active or pending bridged connections on a single published listener.
 pub(crate) const MAX_CONNECTIONS_PER_LISTENER: usize = 32;
 /// Maximum concurrent active or pending bridged connections across all published listeners of a yard.
@@ -59,6 +66,7 @@ const UNPUBLISH_RPC_TIMEOUT: Duration = Duration::from_millis(1800);
 
 /// One port pair active after `publish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishedPort {
     pub host_port: u16,
     pub yard_port: u16,
@@ -220,12 +228,119 @@ fn wrap_bound_sockets(v4: TcpListener, v6: Option<TcpListener>) -> Vec<BoundLoop
 /// Supervisor-side table of loopback (`127.0.0.1` and `[::1]`) listeners bridged to `open port`
 /// channels on the starter.
 #[derive(Default)]
-pub(crate) struct PublishedListeners {
+pub struct PublishedListeners {
     entries: Vec<PublishedListener>,
     cursor: usize,
 }
 
+/// Listeners are kept alive until the supervisor takes ownership of the whole set.
+pub struct StartupPorts {
+    pub listeners: PublishedListeners,
+    pub mappings: Vec<PublishedPort>,
+    pub events: Vec<LogEvent>,
+}
+
+pub fn bind_startup(ports: &[PublishSpec]) -> SandyardResult<StartupPorts> {
+    bind_startup_with(ports, |port| {
+        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    })
+}
+
+/// What a start refuses about its port list before it binds anything: too many listeners, or
+/// one fixed host port twice. A preview and a real start ask the same.
+pub(crate) fn check_startup_ports(ports: &[PublishSpec]) -> SandyardResult<()> {
+    if ports.len() > MAX_PUBLISHED_LISTENERS {
+        return Err(Refusal::new(
+            RefusalKind::InvalidCommand,
+            format!(
+                "At most {MAX_PUBLISHED_LISTENERS} ports may be published at once in one yard, and this start asks for {}.",
+                ports.len()
+            ),
+        )
+        .with_hint(
+            "Leave out some of the ports. `sandyard publish` can open another one later, after you close one.",
+        ));
+    }
+    for (idx, spec) in ports.iter().enumerate() {
+        if spec.yard_port == 0 || spec.host_port == Some(0) {
+            let message = "Published ports must be between 1 and 65535.";
+            return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+        }
+        if let Some(host_port) = spec.host_port
+            && let Some(first) = ports[..idx].iter().find(|p| p.host_port == Some(host_port))
+        {
+            return Err(Refusal::new(
+                RefusalKind::InvalidCommand,
+                format!(
+                    "This start asks twice for the host port 127.0.0.1:{host_port} (for the yard ports {} and {}).",
+                    first.yard_port, spec.yard_port
+                ),
+            )
+            .with_hint(
+                "Choose another free host port with `HOST_PORT:PORT`, or omit `HOST_PORT:` to pick a free port automatically.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bind_startup_with(
+    ports: &[PublishSpec],
+    mut bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
+) -> SandyardResult<StartupPorts> {
+    check_startup_ports(ports)?;
+
+    // Bind fixed host ports first, then automatic ones, preserving the owner's order within
+    // each group. An automatic bind must not take a number that a later entry names.
+    let mut bind_order: Vec<usize> = (0..ports.len()).collect();
+    bind_order.sort_by_key(|&idx| ports[idx].host_port.is_none());
+
+    let mut listeners = PublishedListeners::default();
+    let mut results: Vec<Option<(PublishedPort, LogEvent)>> =
+        (0..ports.len()).map(|_| None).collect();
+    for &idx in &bind_order {
+        // On error, returning here drops `listeners`, closing every port opened so far on
+        // both loopback addresses. No partial set is ever handed back.
+        let outcome = listeners.publish_with(ports[idx], &mut bind_v4)?;
+        results[idx] = Some(outcome);
+    }
+
+    // Restore the owner's order in the returned mappings and events, which were collected
+    // in binding order above.
+    let mut mappings = Vec::with_capacity(ports.len());
+    let mut events = Vec::with_capacity(ports.len());
+    for outcome in results {
+        let (published, event) = outcome.expect("every entry was bound");
+        mappings.push(published);
+        events.push(event);
+    }
+
+    // Keep `listeners.entries` in the owner's order too, to match `mappings` and `events`.
+    // `entries[i]` currently corresponds to `bind_order[i]`.
+    let taken = std::mem::take(&mut listeners.entries);
+    let mut paired: Vec<(usize, PublishedListener)> = bind_order.into_iter().zip(taken).collect();
+    paired.sort_by_key(|(idx, _)| *idx);
+    listeners.entries = paired.into_iter().map(|(_, entry)| entry).collect();
+
+    Ok(StartupPorts {
+        listeners,
+        mappings,
+        events,
+    })
+}
+
 impl PublishedListeners {
+    /// The current list of published ports, in the order they were opened.
+    pub(crate) fn published_ports(&self) -> Vec<PublishedPort> {
+        self.entries
+            .iter()
+            .map(|entry| PublishedPort {
+                host_port: entry.host_port,
+                yard_port: entry.yard_port,
+            })
+            .collect()
+    }
+
     fn prune_finished(&mut self, starter: &StarterLink) -> usize {
         let mut total = 0;
         for entry in &mut self.entries {
@@ -560,15 +675,141 @@ impl PublishedListeners {
             for ch in removed.channels {
                 starter.close_channel(ch);
             }
-            events.push(LogEvent::Unpublished {
-                time: Timestamp::now(),
-                host_port: removed.host_port,
-                yard_port: removed.yard_port,
-            });
+            events.push(unpublished_event(removed.host_port, removed.yard_port));
         }
         self.cursor = 0;
         events
     }
+
+    /// Closes every listener still held before the command started, with no starter behind them
+    /// and no connection accepted yet, and returns one [`LogEvent::Unpublished`] per closed
+    /// port in opening order.
+    pub(crate) fn close_unused(&mut self) -> Vec<LogEvent> {
+        let mut events = Vec::with_capacity(self.entries.len());
+        for removed in self.entries.drain(..) {
+            events.push(unpublished_event(removed.host_port, removed.yard_port));
+        }
+        self.cursor = 0;
+        events
+    }
+
+    /// Anyone who has seen Unpublished in the log must also see the new list in `ls`.
+    /// If the write fails, remove the stale list so `ls` reports the ports as unknown.
+    pub(crate) fn record_closed(
+        &self,
+        run_dir: &Path,
+        events: Vec<LogEvent>,
+        log: impl FnMut(LogEvent) -> SandyardResult<()>,
+    ) -> SandyardResult<()> {
+        if write_published_ports(run_dir, &self.published_ports()).is_err() {
+            let _ = fs::remove_file(run_dir.join(PORTS_FILE));
+        }
+        events.into_iter().try_for_each(log)
+    }
+}
+
+fn unpublished_event(host_port: u16, yard_port: u16) -> LogEvent {
+    LogEvent::Unpublished {
+        time: Timestamp::now(),
+        host_port,
+        yard_port,
+    }
+}
+
+/// The line that says one port is open on the loopback address, without its line end.
+pub(crate) fn published_line(published: &PublishedPort, yard_id: &YardId) -> String {
+    format!(
+        "Published: 127.0.0.1:{} -> port {} of yard {yard_id}.",
+        published.host_port, published.yard_port
+    )
+}
+
+/// Atomically replaces `ports.json` in `run_dir` with the JSON array of `ports`.
+///
+/// Writes a new file beside it (mode 0600, `create_new`, after removing a left one) and
+/// renames it over the old name, so a reader sees the old or the new list and never a half.
+/// No `fsync`: the folder is gone with the run.
+pub(crate) fn write_published_ports(run_dir: &Path, ports: &[PublishedPort]) -> SandyardResult<()> {
+    let body = serde_json::to_vec(ports).map_err(|e| {
+        Refusal::new(
+            RefusalKind::InternalError,
+            format!("Could not encode the published ports: {e}."),
+        )
+    })?;
+    let tmp = run_dir.join(format!(".{PORTS_FILE}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| {
+            Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not write {PORTS_FILE}: {e}."),
+            )
+        })?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| {
+            Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not set permissions on {PORTS_FILE}: {e}."),
+            )
+        })?;
+    file.write_all(&body).map_err(|e| {
+        Refusal::new(
+            RefusalKind::InternalError,
+            format!("Could not write {PORTS_FILE}: {e}."),
+        )
+    })?;
+    drop(file);
+    fs::rename(&tmp, run_dir.join(PORTS_FILE)).map_err(|e| {
+        Refusal::new(
+            RefusalKind::InternalError,
+            format!("Could not replace {PORTS_FILE}: {e}."),
+        )
+    })
+}
+
+/// Reads the published ports recorded for `run_id`, or `None` when the run folder or file is
+/// not there, cannot be read safely, or does not hold a valid list.
+///
+/// The folder must be private (0700) and owned by the owner; the file is opened only as a
+/// regular file with one link, never following a link, and at most
+/// [`MAX_PORTS_FILE_BYTES`] bytes are read. Unknown fields, more than
+/// [`MAX_PUBLISHED_LISTENERS`] entries, port 0, and a repeated host port all give `None`.
+pub(crate) fn read_published_ports(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+) -> Option<Vec<PublishedPort>> {
+    let run_dir = paths.runtime_dir.join(run_id.as_str());
+    let dir = optional_anchor(&run_dir).ok()??;
+    private(&dir).ok()?;
+    let checked = open_checked_file(&run_dir, Path::new(PORTS_FILE), true).ok()?;
+    let mut bytes = Vec::new();
+    File::open(checked.fd_path())
+        .ok()?
+        .take(MAX_PORTS_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let ports: Vec<PublishedPort> = serde_json::from_slice(&bytes).ok()?;
+    if ports.len() > MAX_PUBLISHED_LISTENERS {
+        return None;
+    }
+    if ports
+        .iter()
+        .any(|port| port.host_port == 0 || port.yard_port == 0)
+    {
+        return None;
+    }
+    let mut seen_host_ports = std::collections::HashSet::new();
+    if !ports
+        .iter()
+        .all(|port| seen_host_ports.insert(port.host_port))
+    {
+        return None;
+    }
+    Some(ports)
 }
 
 pub(crate) fn reply_published(stream: &OwnedFd, port: PublishedPort) {
@@ -585,22 +826,23 @@ pub(crate) fn reply_unpublished(stream: &OwnedFd, ports: &[UnpublishedPort]) {
     }
 }
 
-fn stopped_refusal(yard_id: &YardId) -> Refusal {
-    Refusal::new(
+fn stopped_refusal(layout: &YardLayout) -> Refusal {
+    let stopped = Refusal::new(
         RefusalKind::YardStopped,
-        format!("The yard {yard_id} is not running."),
+        format!("The yard {} is not running.", layout.yard_id),
     )
     .with_hint(format!(
-        "Start it with `{}`, or choose a running yard with `--yard NAME`.",
-        here("sandyard run")
-    ))
+        "{} Or choose a running yard with `--yard NAME`.",
+        start_again()
+    ));
+    stopped_or_in_use(layout, stopped)
 }
 
 fn resolve_running_yard(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
-) -> SandyardResult<(YardId, RunId)> {
+) -> SandyardResult<(YardLayout, RunId)> {
     let project_dir = match project {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().map_err(|e| {
@@ -614,7 +856,8 @@ fn resolve_running_yard(
     let layout = match find_existing_yard(paths, &project, None, yard) {
         Ok(layout) => layout,
         Err(err)
-            if err.kind == RefusalKind::UnsafeFolder && err.message.starts_with("There is no ") =>
+            if err.kind == RefusalKind::InvalidCommand
+                && err.message.starts_with("There is no ") =>
         {
             let mut stopped = Refusal::new(RefusalKind::YardStopped, err.message);
             stopped.hint = err.hint;
@@ -623,25 +866,25 @@ fn resolve_running_yard(
         Err(err) => return Err(err),
     };
     let Some(run_id) = running(&layout.yard_dir)? else {
-        return Err(stopped_refusal(&layout.yard_id));
+        return Err(stopped_refusal(&layout));
     };
-    Ok((layout.yard_id, run_id))
+    Ok((layout, run_id))
 }
 
 fn connect_verified_run_socket(
     paths: &SandyardPaths,
-    yard_id: &YardId,
+    layout: &YardLayout,
     run_id: &RunId,
 ) -> SandyardResult<UnixStream> {
     let Some(runtime_dir) = optional_anchor(&paths.runtime_dir)? else {
-        return Err(stopped_refusal(yard_id));
+        return Err(stopped_refusal(layout));
     };
     private(&runtime_dir).map_err(at(&paths.runtime_dir))?;
     let sock_name = format!("{}.sock", run_id.as_str());
     let sock_full = paths.runtime_dir.join(&sock_name);
     let sock_handle = match child(&runtime_dir, Path::new(&sock_name)) {
         Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(stopped_refusal(yard_id)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(stopped_refusal(layout)),
         Err(e) => {
             return Err(at(&sock_full)(refuse(format!(
                 "unsafe run socket {sock_name:?}: {e}"
@@ -668,7 +911,7 @@ fn connect_verified_run_socket(
     let socket = match UnixStream::connect(pinned(&runtime_dir).join(&sock_name)) {
         Ok(socket) => socket,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            return Err(stopped_refusal(yard_id));
+            return Err(stopped_refusal(layout));
         }
         Err(e) => {
             return Err(Refusal::new(
@@ -679,6 +922,24 @@ fn connect_verified_run_socket(
     };
     crate::control::check_peer_owner(&socket)?;
     Ok(socket)
+}
+
+/// The answer of the run to this request. A run that has closed its door gives no next step, and it
+/// can still hold the yard.
+fn ask_run(
+    paths: &SandyardPaths,
+    layout: &YardLayout,
+    run_id: &RunId,
+    request: &RunSocketRequest,
+    timeout: Duration,
+) -> SandyardResult<Vec<u8>> {
+    let socket = connect_verified_run_socket(paths, layout, run_id)?;
+    call_run_socket(socket, request, timeout).map_err(|refusal| {
+        match refusal.kind == RefusalKind::YardStopped && refusal.hint.is_none() {
+            true => stopped_refusal(layout),
+            false => refusal,
+        }
+    })
 }
 
 /// Publishes `spec` on host loopback for the running yard of `(project, yard)` and returns the
@@ -695,15 +956,11 @@ pub fn publish_port(
             "Published ports must be between 1 and 65535.",
         ));
     }
-    let (yard_id, run_id) = resolve_running_yard(paths, project, yard)?;
-    let socket = connect_verified_run_socket(paths, &yard_id, &run_id)?;
-    let raw = call_run_socket(
-        socket,
-        &RunSocketRequest::Publish { spec },
-        PUBLISH_RPC_TIMEOUT,
-    )?;
+    let (layout, run_id) = resolve_running_yard(paths, project, yard)?;
+    let request = RunSocketRequest::Publish { spec };
+    let raw = ask_run(paths, &layout, &run_id, &request, PUBLISH_RPC_TIMEOUT)?;
     match serde_json::from_slice::<PublishReply>(&raw) {
-        Ok(PublishReply::Published { port }) => Ok((yard_id, port)),
+        Ok(PublishReply::Published { port }) => Ok((layout.yard_id, port)),
         _ => Err(Refusal::new(
             RefusalKind::InternalError,
             "The supervisor returned an invalid publish acknowledgement.",
@@ -725,15 +982,11 @@ pub fn unpublish_port(
             "Published ports must be between 1 and 65535.",
         ));
     }
-    let (yard_id, run_id) = resolve_running_yard(paths, project, yard)?;
-    let socket = connect_verified_run_socket(paths, &yard_id, &run_id)?;
-    let raw = call_run_socket(
-        socket,
-        &RunSocketRequest::Unpublish { spec },
-        UNPUBLISH_RPC_TIMEOUT,
-    )?;
+    let (layout, run_id) = resolve_running_yard(paths, project, yard)?;
+    let request = RunSocketRequest::Unpublish { spec };
+    let raw = ask_run(paths, &layout, &run_id, &request, UNPUBLISH_RPC_TIMEOUT)?;
     match serde_json::from_slice::<PublishReply>(&raw) {
-        Ok(PublishReply::Unpublished { ports }) if !ports.is_empty() => Ok((yard_id, ports)),
+        Ok(PublishReply::Unpublished { ports }) if !ports.is_empty() => Ok((layout.yard_id, ports)),
         _ => Err(Refusal::new(
             RefusalKind::InternalError,
             "The supervisor returned an invalid unpublish acknowledgement.",
@@ -753,10 +1006,7 @@ pub fn run_publish_command(
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
     let (yard_id, published) = publish_port(paths, spec, project, yard)?;
-    say(&format!(
-        "Published: 127.0.0.1:{} -> port {} of yard {yard_id}.\n",
-        published.host_port, published.yard_port
-    ));
+    say(&format!("{}\n", published_line(&published, &yard_id)));
     Ok(())
 }
 
@@ -786,12 +1036,502 @@ pub fn run_unpublish_command(
 mod tests {
     use super::*;
     use crate::frames::{Frame, FrameLink};
-    use crate::terminal::wait;
+    use crate::terminal::{wait, wait_in_time};
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_run_that_has_closed_its_door_gives_a_next_step() {
+        use crate::yards::tests::{held_yard, release, with_closing_door};
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let (paths, layout, lock) = held_yard(folder.path());
+        let run = RunId::new("run-1").unwrap();
+        let socket = paths.run_socket_path(&run);
+        let spec = PublishSpec {
+            host_port: None,
+            yard_port: 3000,
+        };
+        let ask = || {
+            let request = RunSocketRequest::Publish { spec };
+            ask_run(&paths, &layout, &run, &request, PUBLISH_RPC_TIMEOUT).unwrap_err()
+        };
+        let both = |said: &str, never: &str| {
+            for refusal in [ask(), with_closing_door(&socket, ask)] {
+                assert_eq!(refusal.kind, RefusalKind::YardStopped);
+                let all = format!("{} {}", refusal.message, refusal.hint.unwrap());
+                assert!(all.contains(said) && !all.contains(never), "{all}");
+            }
+        };
+        both("in a moment", "sandyard run");
+        release(lock);
+        both("sandyard run", "in a moment");
+    }
 
     fn pair_links() -> (StarterLink, FrameLink) {
         let (sup, st) = UnixStream::pair().unwrap();
         (StarterLink::new(sup).unwrap(), FrameLink::new(st).unwrap())
+    }
+
+    // `StartupPorts` is not `Debug`, so `expect_err` cannot be used on its results.
+    fn startup_refusal(result: SandyardResult<StartupPorts>) -> Refusal {
+        match result {
+            Err(err) => err,
+            Ok(_) => panic!("bind_startup_with unexpectedly succeeded"),
+        }
+    }
+
+    /// Frees the address of `listener` at once. Closing is not enough: a child that another test
+    /// starts at this moment holds a copy until it runs its program. A listener that was shut down
+    /// takes the address from nobody, whoever still has a copy.
+    fn let_go(listener: TcpListener) {
+        // SAFETY: `listener` is open, and the call takes plain numbers.
+        let done = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn assert_both_addresses_closed(port: u16) {
+        assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+        assert_port_closed_soon(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            port,
+            0,
+            0,
+        )));
+    }
+
+    fn assert_both_addresses_answer(port: u16) {
+        let _v4 = TcpStream::connect(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
+            .unwrap_or_else(|e| panic!("127.0.0.1:{port} did not answer: {e}"));
+        let _v6 = TcpStream::connect(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            port,
+            0,
+            0,
+        )))
+        .unwrap_or_else(|e| panic!("[::1]:{port} did not answer: {e}"));
+    }
+
+    #[test]
+    fn bind_startup_with_no_ports_returns_empty() {
+        let mut calls = 0usize;
+        let startup = bind_startup_with(&[], |_port| {
+            calls += 1;
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(startup.listeners.entries.is_empty());
+        assert!(startup.mappings.is_empty());
+        assert!(startup.events.is_empty());
+
+        let startup = bind_startup(&[]).unwrap();
+        assert!(startup.listeners.entries.is_empty());
+        assert!(startup.mappings.is_empty());
+        assert!(startup.events.is_empty());
+    }
+
+    #[test]
+    fn close_unused_closes_every_port_and_reports_in_owner_order() {
+        let Some(KeptPort {
+            port: first_port,
+            v4: mut held_first,
+            v6: first_v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        let Some(KeptPort {
+            port: second_port,
+            v4: mut held_second,
+            v6: second_v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        let_go(first_v6);
+        let_go(second_v6);
+        let mut startup = bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: Some(first_port),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(second_port),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                if port == first_port {
+                    Ok(held_first.take().expect("a kept port is handed over once"))
+                } else if port == second_port {
+                    Ok(held_second.take().expect("a kept port is handed over once"))
+                } else {
+                    panic!("unexpected bind port {port}");
+                }
+            },
+        )
+        .unwrap();
+        let events = startup.listeners.close_unused();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            LogEvent::Unpublished {
+                host_port,
+                yard_port: 3000,
+                ..
+            } if *host_port == first_port
+        ));
+        assert!(matches!(
+            &events[1],
+            LogEvent::Unpublished {
+                host_port,
+                yard_port: 4000,
+                ..
+            } if *host_port == second_port
+        ));
+        // A sibling test forking a child holds a copy of every open socket until exec,
+        // so a just-closed port can stay taken for a few milliseconds; retry till 5 s.
+        let bind_again = |addr: SocketAddr| -> io::Result<TcpListener> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpListener::bind(addr) {
+                    Ok(listener) => return Ok(listener),
+                    Err(_e) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        for port in [first_port, second_port] {
+            let _v4 = bind_again(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
+                .unwrap_or_else(|e| panic!("127.0.0.1:{port} not bindable again: {e}"));
+            let _v6 = bind_again(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                port,
+                0,
+                0,
+            )))
+            .unwrap_or_else(|e| panic!("[::1]:{port} not bindable again: {e}"));
+        }
+    }
+
+    #[test]
+    fn bind_startup_binds_fixed_first_and_reports_in_owner_order() {
+        let Some(KeptPort {
+            port: fixed_port,
+            v4: mut held_v4,
+            v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        // Release `[::1]` so `publish_with` can bind it itself; the kept `127.0.0.1`
+        // listener is handed over below, so no other test can take the number meanwhile.
+        let_go(v6);
+        let mut seen: Vec<u16> = Vec::new();
+        // Automatic entry first in the owner's list, fixed entry second.
+        let startup = bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: None,
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(fixed_port),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                seen.push(port);
+                if port == fixed_port {
+                    Ok(held_v4.take().expect("a kept port is handed over once"))
+                } else {
+                    assert_eq!(port, 0);
+                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen.first(),
+            Some(&fixed_port),
+            "the fixed port must be bound before the automatic one"
+        );
+        assert_eq!(seen.get(1), Some(&0));
+        assert_eq!(startup.mappings.len(), 2);
+        // Owner order, not binding order: automatic (3000) first, fixed (4000) second.
+        assert_eq!(startup.mappings[0].yard_port, 3000);
+        assert_ne!(startup.mappings[0].host_port, fixed_port);
+        // `sandyard ls` shows them in this order as well.
+        assert_eq!(startup.listeners.published_ports(), startup.mappings);
+        assert_eq!(
+            startup.mappings[1],
+            PublishedPort {
+                host_port: fixed_port,
+                yard_port: 4000
+            }
+        );
+        assert_eq!(startup.events.len(), 2);
+        assert!(matches!(
+            &startup.events[0],
+            LogEvent::Published {
+                host_port,
+                yard_port: 3000,
+                ..
+            } if *host_port == startup.mappings[0].host_port
+        ));
+        assert!(matches!(
+            &startup.events[1],
+            LogEvent::Published {
+                host_port,
+                yard_port: 4000,
+                ..
+            } if *host_port == fixed_port
+        ));
+        for mapping in &startup.mappings {
+            assert_both_addresses_answer(mapping.host_port);
+        }
+    }
+
+    #[test]
+    fn bind_startup_refuses_ipv4_clash_and_closes_the_first_port_on_both() {
+        let Some(KeptPort {
+            port: first_port,
+            v4: mut held_v4,
+            v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        let_go(v6);
+        // Someone else holds the second entry's number on `127.0.0.1` only.
+        let blocker = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+        assert_ne!(busy_port, first_port);
+        let err = startup_refusal(bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: Some(first_port),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(busy_port),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                if port == first_port {
+                    Ok(held_v4.take().expect("a kept port is handed over once"))
+                } else {
+                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                }
+            },
+        ));
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        assert!(
+            err.message.contains(&format!("127.0.0.1:{busy_port}")),
+            "expected 127.0.0.1:{busy_port} in refusal message, got: {err}"
+        );
+        drop(blocker);
+        // All or none: the first port is closed on both addresses.
+        assert_both_addresses_closed(first_port);
+    }
+
+    #[test]
+    fn bind_startup_refuses_ipv6_clash_and_closes_both_ports() {
+        let Some(KeptPort {
+            port: first_port,
+            v4: mut held_first_v4,
+            v6: first_v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        let_go(first_v6);
+        // Someone else holds the second entry's number on `[::1]` only: its `127.0.0.1`
+        // listener is handed over, so `publish_with` binds IPv4 and must then refuse on
+        // IPv6 and close that IPv4 socket again.
+        let KeptPort {
+            port: clash_port,
+            v4: mut held_clash_v4,
+            v6: clash_v6,
+        } = keep_port().expect("[::1] can be bound");
+        assert_ne!(clash_port, first_port);
+        let err = startup_refusal(bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: Some(first_port),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(clash_port),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                if port == first_port {
+                    Ok(held_first_v4
+                        .take()
+                        .expect("a kept port is handed over once"))
+                } else {
+                    assert_eq!(port, clash_port);
+                    Ok(held_clash_v4
+                        .take()
+                        .expect("a kept port is handed over once"))
+                }
+            },
+        ));
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        assert!(
+            err.message.contains(&format!("[::1]:{clash_port}")),
+            "expected [::1]:{clash_port} in refusal message, got: {err}"
+        );
+        let_go(clash_v6);
+        // All or none: the first port and the second port's `127.0.0.1` socket are closed.
+        assert_both_addresses_closed(first_port);
+        assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            clash_port,
+        )));
+    }
+
+    #[test]
+    fn bind_startup_refuses_too_many_and_duplicate_host_ports_before_binding() {
+        let mut calls = 0usize;
+        let too_many: Vec<PublishSpec> = (3000..=3032u16)
+            .map(|yard_port| PublishSpec {
+                host_port: None,
+                yard_port,
+            })
+            .collect();
+        assert_eq!(too_many.len(), MAX_PUBLISHED_LISTENERS + 1);
+        let err = startup_refusal(bind_startup_with(&too_many, |port| {
+            calls += 1;
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        }));
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        assert_eq!(
+            err.message,
+            "At most 32 ports may be published at once in one yard, and this start asks for 33."
+        );
+        assert_eq!(
+            err.hint.as_deref(),
+            Some(
+                "Leave out some of the ports. `sandyard publish` can open another one later, after you close one."
+            )
+        );
+        assert_eq!(calls, 0, "no bind may happen when the count check fails");
+
+        let err = startup_refusal(bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: Some(8080),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(8080),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                calls += 1;
+                TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            },
+        ));
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        assert_eq!(
+            err.message,
+            "This start asks twice for the host port 127.0.0.1:8080 (for the yard ports 3000 and 4000)."
+        );
+        assert_eq!(
+            err.hint.as_deref(),
+            Some(
+                "Choose another free host port with `HOST_PORT:PORT`, or omit `HOST_PORT:` to pick a free port automatically."
+            )
+        );
+        assert_eq!(
+            calls, 0,
+            "no bind may happen when the duplicate check fails"
+        );
+    }
+
+    #[test]
+    fn bind_startup_binds_32_automatic_entries_with_distinct_ports() {
+        let specs: Vec<PublishSpec> = (3000..3032u16)
+            .map(|yard_port| PublishSpec {
+                host_port: None,
+                yard_port,
+            })
+            .collect();
+        let startup = bind_startup_with(&specs, |port| {
+            assert_eq!(port, 0);
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        })
+        .unwrap();
+        assert_eq!(startup.mappings.len(), MAX_PUBLISHED_LISTENERS);
+        for (mapping, spec) in startup.mappings.iter().zip(&specs) {
+            assert_eq!(mapping.yard_port, spec.yard_port);
+            assert_ne!(mapping.host_port, 0);
+        }
+        let mut host_ports: Vec<u16> = startup.mappings.iter().map(|m| m.host_port).collect();
+        host_ports.sort_unstable();
+        host_ports.dedup();
+        assert_eq!(
+            host_ports.len(),
+            MAX_PUBLISHED_LISTENERS,
+            "all 32 automatic host ports must be different"
+        );
+        assert_eq!(startup.events.len(), MAX_PUBLISHED_LISTENERS);
+        // The tests of a refusal show that dropping the listeners closes them. Asking 64 freed numbers
+        // here would meet a listener of a sibling test now and then.
+    }
+
+    #[test]
+    fn bind_startup_first_number_is_bindable_again_after_an_ipv4_refusal() {
+        let Some(KeptPort {
+            port: first_port,
+            v4: mut held_v4,
+            v6,
+        }) = keep_port()
+        else {
+            return;
+        };
+        let_go(v6);
+        let blocker = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+        assert_ne!(busy_port, first_port);
+        let err = startup_refusal(bind_startup_with(
+            &[
+                PublishSpec {
+                    host_port: Some(first_port),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: Some(busy_port),
+                    yard_port: 4000,
+                },
+            ],
+            |port| {
+                if port == first_port {
+                    Ok(held_v4.take().expect("a kept port is handed over once"))
+                } else {
+                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                }
+            },
+        ));
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        drop(blocker);
+        // The refusal dropped the first listener; allow the brief window a sibling test
+        // may hold a copied descriptor, then the number must bind again at once.
+        assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            first_port,
+        )));
+        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, first_port))
+            .unwrap_or_else(|e| panic!("127.0.0.1:{first_port} is not bindable again: {e}"));
     }
 
     fn assert_port_closed_soon(addr: SocketAddr) {
@@ -921,11 +1661,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ipv6_loopback_binds_with_ipv4_refuses_explicit_v6_clash_and_auto_picks_around_it() {
-        let external_v6 = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)) {
+    /// A port number kept to this test on both loopback addresses: `v4`, bound on `127.0.0.1`, is
+    /// handed to a publish in place of the bind it would make itself; `v6`, bound on `[::1]`, plays
+    /// a listener of someone else.
+    struct KeptPort {
+        port: u16,
+        v4: Option<TcpListener>,
+        v6: TcpListener,
+    }
+
+    impl KeptPort {
+        fn hand_over(&mut self) -> TcpListener {
+            self.v4.take().expect("a kept port is handed over once")
+        }
+    }
+
+    /// Returns `None` on a computer without IPv6 loopback, after printing `SKIPPED`.
+    fn keep_port() -> Option<KeptPort> {
+        // `127.0.0.1` is bound first and the listener kept, so no test running at the same time can
+        // take the number on the IPv4 side; `[::1]` follows on the same number. A number only asked
+        // from `[::1]:0` says nothing about `127.0.0.1`, where the publishes below bind it as well,
+        // and a listener of another test there made the first of them refuse for another reason.
+        let v4 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
             Ok(listener) => listener,
-            Err(error) => {
+            Err(error) if is_ipv6_loopback_unavailable(&error) => {
                 if std::env::var_os("GITHUB_ACTIONS").is_some() {
                     panic!(
                         "[::1] could not be bound, but this machine must have IPv6 loopback: {error}"
@@ -934,22 +1695,46 @@ mod tests {
                 eprintln!(
                     "SKIPPED publish::tests::ipv6_loopback_binds_with_ipv4_refuses_explicit_v6_clash_and_auto_picks_around_it: [::1] is not available here ({error})."
                 );
-                return;
+                return None;
+            }
+            Err(error) => {
+                panic!(
+                    "[::1]:{port} could not be bound although this test keeps the number: {error}"
+                )
             }
         };
-        let busy_v6_port = external_v6.local_addr().unwrap().port();
+        Some(KeptPort {
+            port,
+            v4: Some(v4),
+            v6,
+        })
+    }
+
+    #[test]
+    fn ipv6_loopback_binds_with_ipv4_refuses_explicit_v6_clash_and_auto_picks_around_it() {
+        let Some(mut clash) = keep_port() else {
+            return;
+        };
+        let mut candidate = keep_port().expect("[::1] can be bound");
 
         let (mut starter, mut starter_end) = pair_links();
         let mut listeners = PublishedListeners::default();
+        let busy_v6_port = clash.port;
 
-        // 1. Someone else holds `[::1]:busy_v6_port` while `127.0.0.1:busy_v6_port` is free:
-        //    an explicit port named by the owner must refuse with a clear message and must not
+        // 1. Someone else holds `[::1]:busy_v6_port` while `127.0.0.1:busy_v6_port` belongs to this
+        //    test: an explicit port named by the owner must refuse with a clear message and must not
         //    leave `127.0.0.1:busy_v6_port` listening.
         let err = listeners
-            .publish(PublishSpec {
-                host_port: Some(busy_v6_port),
-                yard_port: 3000,
-            })
+            .publish_with(
+                PublishSpec {
+                    host_port: Some(busy_v6_port),
+                    yard_port: 3000,
+                },
+                |port| {
+                    assert_eq!(port, busy_v6_port);
+                    Ok(clash.hand_over())
+                },
+            )
             .expect_err("explicit host port must refuse when [::1] is held by another listener");
         assert_eq!(err.kind, RefusalKind::InvalidCommand);
         assert!(
@@ -960,10 +1745,13 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             busy_v6_port,
         )));
+        let_go(clash.v6);
 
         // 2. When Sandyard picks the host port (`host_port: None`) and its first IPv4 candidate
         //    hits a port whose `[::1]` is held by someone else, it picks another port that binds
-        //    both `127.0.0.1` and `[::1]`.
+        //    both `127.0.0.1` and `[::1]`. The first candidate is a second kept number: the first
+        //    one has no listener on `127.0.0.1` any more, and binding it again would need it to be
+        //    free, which another test may make false at any time.
         let mut calls = 0usize;
         let (picked, _) = listeners
             .publish_with(
@@ -975,7 +1763,7 @@ mod tests {
                     assert_eq!(port, 0);
                     calls += 1;
                     if calls == 1 {
-                        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, busy_v6_port))
+                        Ok(candidate.hand_over())
                     } else {
                         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
                     }
@@ -983,11 +1771,12 @@ mod tests {
             )
             .expect("auto port picker must skip clashing [::1] port and pick another");
         assert!(calls >= 2);
-        assert_ne!(picked.host_port, busy_v6_port);
+        assert_ne!(picked.host_port, candidate.port);
         assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
-            busy_v6_port,
+            candidate.port,
         )));
+        let_go(candidate.v6);
 
         // 3. Connections to BOTH `127.0.0.1:picked` and `[::1]:picked` are accepted and bridged.
         let _v4_client = TcpStream::connect(SocketAddr::V4(SocketAddrV4::new(
@@ -1039,36 +1828,38 @@ mod tests {
             0,
             0,
         )));
-        drop(external_v6);
     }
 
     #[test]
     fn v6_post_bind_check_refuses_a_listener_bound_to_wildcard_instead_of_v6_loopback() {
         // The check after the `[::1]` bind is the only guard on a computer with
         // `net.ipv6.bindv6only=1`, where a `[::]` bind would not clash with the IPv4 listener
-        // (PR #125 review). Inject a bind that hands back a `[::]` listener on a port that is
-        // free on `[::1]`: the check must refuse it, and removing the check alone must turn
-        // this test red.
-        let probe = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)) {
+        // (PR #125 review). Inject a bind that hands back a `[::]` listener: the check must refuse
+        // it, and removing the check alone must turn this test red.
+        //
+        // The wildcard listener is bound once on a number the system picks and kept to the end.
+        // With `net.ipv6.bindv6only=0` it holds that number on `127.0.0.1` and on `[::1]` together,
+        // so no test running at the same time can take it. A number only asked from `[::1]:0` and
+        // released says nothing about `127.0.0.1`, and the wildcard bind failed with `InUse`
+        // whenever a listener of another test had it there.
+        let wildcard = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)) {
             Ok(listener) => listener,
             Err(error) => {
                 if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                    panic!(
-                        "[::1] could not be bound, but this machine must have IPv6 loopback: {error}"
-                    );
+                    panic!("[::] could not be bound, but this machine must have IPv6: {error}");
                 }
                 eprintln!(
-                    "SKIPPED publish::tests::v6_post_bind_check_refuses_a_listener_bound_to_wildcard_instead_of_v6_loopback: [::1] is not available here ({error})."
+                    "SKIPPED publish::tests::v6_post_bind_check_refuses_a_listener_bound_to_wildcard_instead_of_v6_loopback: IPv6 is not available here ({error})."
                 );
                 return;
             }
         };
-        let free_port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let free_port = wildcard.local_addr().unwrap().port();
 
         let result = bind_v6_loopback_with(free_port, &mut |port| {
             // Stands in for a bind that hands back the wildcard address instead of `[::1]`.
-            TcpListener::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0))
+            assert_eq!(port, free_port);
+            wildcard.try_clone()
         });
         match result {
             Err(V6BindError::Fatal(refusal)) => {
@@ -1193,7 +1984,7 @@ mod tests {
         );
 
         let _on_p2 = TcpStream::connect(("127.0.0.1", p2.host_port)).unwrap();
-        wait(&mut pfds, Some(Duration::from_secs(1)), None).unwrap();
+        wait_in_time(&mut pfds, Duration::from_secs(1)).unwrap();
         listeners.drive(&pfds[s..e], &mut starter);
 
         starter_end.read_available().unwrap();
@@ -1309,7 +2100,7 @@ mod tests {
             pfds[s..e].iter().all(|pfd| pfd.fd >= 0),
             "closing one channel must re-arm all non-saturated listeners"
         );
-        wait(&mut pfds, Some(Duration::from_secs(1)), None).unwrap();
+        wait_in_time(&mut pfds, Duration::from_secs(1)).unwrap();
         listeners.drive(&pfds[s..e], &mut starter);
 
         starter_end.read_available().unwrap();
@@ -1348,7 +2139,7 @@ mod tests {
         let _pending = TcpStream::connect(("127.0.0.1", published.host_port)).unwrap();
         let mut pfds = Vec::new();
         let (s, e) = listeners.push_poll_fds(&mut pfds, &starter);
-        wait(&mut pfds, Some(Duration::from_secs(1)), None).unwrap();
+        wait_in_time(&mut pfds, Duration::from_secs(1)).unwrap();
 
         // Simulate a transient `EMFILE` accept failure on the ready IPv4 listener socket.
         listeners.drive_with(&pfds[s..e], &mut starter, |_| {
@@ -1370,11 +2161,182 @@ mod tests {
             rearmed_pfds[rs].fd >= 0,
             "listener socket must re-arm on the subsequent tick"
         );
-        wait(&mut rearmed_pfds, Some(Duration::from_secs(1)), None).unwrap();
+        wait_in_time(&mut rearmed_pfds, Duration::from_secs(1)).unwrap();
         listeners.drive(&rearmed_pfds[rs..re], &mut starter);
 
         starter_end.read_available().unwrap();
         let frame = starter_end.next_frame().unwrap().unwrap();
         assert!(matches!(frame, Frame::OpenPort { port: 3000, .. }));
+    }
+
+    fn ports_run_dir() -> (tempfile::TempDir, SandyardPaths, RunId) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run_id = RunId::new("run-1").unwrap();
+        crate::folders::ensure_private_dir(&paths.runtime_dir.join(run_id.as_str())).unwrap();
+        (dir, paths, run_id)
+    }
+
+    fn write_raw_ports(run_dir: &Path, body: &str) {
+        let path = run_dir.join(PORTS_FILE);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn ls_stops_listing_a_port_before_unpublished_is_logged() {
+        let (_dir, paths, run_id) = ports_run_dir();
+        let run_dir = paths.runtime_dir.join(run_id.as_str());
+        let mut startup = bind_startup(&[PublishSpec {
+            host_port: None,
+            yard_port: 3000,
+        }])
+        .unwrap();
+        write_published_ports(&run_dir, &startup.mappings).unwrap();
+        assert_eq!(
+            read_published_ports(&paths, &run_id),
+            Some(startup.mappings)
+        );
+
+        let closed = startup.listeners.close_unused();
+        let mut logged = 0;
+        startup
+            .listeners
+            .record_closed(&run_dir, closed, |event| {
+                assert!(matches!(
+                    event,
+                    LogEvent::Unpublished {
+                        yard_port: 3000,
+                        ..
+                    }
+                ));
+                assert_eq!(read_published_ports(&paths, &run_id), Some(vec![]));
+                logged += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(logged, 1);
+    }
+
+    #[test]
+    fn published_ports_write_and_read_back_and_second_write_replaces_first() {
+        let (_dir, paths, run_id) = ports_run_dir();
+        let run_dir = paths.runtime_dir.join(run_id.as_str());
+
+        write_published_ports(&run_dir, &[]).unwrap();
+        assert_eq!(read_published_ports(&paths, &run_id), Some(Vec::new()));
+        assert_eq!(
+            fs::metadata(run_dir.join(PORTS_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let first = vec![
+            PublishedPort {
+                host_port: 8080,
+                yard_port: 3000,
+            },
+            PublishedPort {
+                host_port: 8081,
+                yard_port: 3001,
+            },
+        ];
+        write_published_ports(&run_dir, &first).unwrap();
+        assert_eq!(read_published_ports(&paths, &run_id), Some(first.clone()));
+
+        let second = vec![PublishedPort {
+            host_port: 9000,
+            yard_port: 4000,
+        }];
+        write_published_ports(&run_dir, &second).unwrap();
+        assert_eq!(read_published_ports(&paths, &run_id), Some(second));
+    }
+
+    #[test]
+    fn published_ports_reports_current_listeners_in_open_order() {
+        let mut listeners = PublishedListeners::default();
+        assert_eq!(listeners.published_ports(), Vec::<PublishedPort>::new());
+        let first = listeners
+            .publish(PublishSpec {
+                host_port: None,
+                yard_port: 3000,
+            })
+            .unwrap()
+            .0;
+        let second = listeners
+            .publish(PublishSpec {
+                host_port: None,
+                yard_port: 3001,
+            })
+            .unwrap()
+            .0;
+        assert_eq!(listeners.published_ports(), vec![first, second]);
+    }
+
+    #[test]
+    fn read_published_ports_refuses_bad_lists_and_missing_files() {
+        let (_dir, paths, run_id) = ports_run_dir();
+        let run_dir = paths.runtime_dir.join(run_id.as_str());
+
+        // Nothing there gives nothing: no file, and no folder at all.
+        assert_eq!(read_published_ports(&paths, &run_id), None);
+        assert_eq!(
+            read_published_ports(&paths, &RunId::new("run-never-created").unwrap()),
+            None
+        );
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "unknown field",
+                r#"[{"host_port":8080,"yard_port":3000,"extra":1}]"#,
+            ),
+            ("host port 0", r#"[{"host_port":0,"yard_port":3000}]"#),
+            ("yard port 0", r#"[{"host_port":8080,"yard_port":0}]"#),
+            (
+                "duplicate host port",
+                r#"[{"host_port":8080,"yard_port":3000},{"host_port":8080,"yard_port":3001}]"#,
+            ),
+        ];
+        for (label, body) in cases {
+            write_raw_ports(&run_dir, body);
+            assert_eq!(
+                read_published_ports(&paths, &run_id),
+                None,
+                "{label} must be refused"
+            );
+        }
+
+        // More than MAX_PUBLISHED_LISTENERS entries is refused; exactly that many reads back.
+        let too_many: Vec<String> = (0..=MAX_PUBLISHED_LISTENERS)
+            .map(|i| format!(r#"{{"host_port":{},"yard_port":{}}}"#, 8000 + i, 3000 + i))
+            .collect();
+        write_raw_ports(&run_dir, &format!("[{}]", too_many.join(",")));
+        assert_eq!(read_published_ports(&paths, &run_id), None);
+        let at_limit: Vec<String> = (0..MAX_PUBLISHED_LISTENERS)
+            .map(|i| format!(r#"{{"host_port":{},"yard_port":{}}}"#, 8000 + i, 3000 + i))
+            .collect();
+        write_raw_ports(&run_dir, &format!("[{}]", at_limit.join(",")));
+        assert_eq!(
+            read_published_ports(&paths, &run_id).map(|ports| ports.len()),
+            Some(MAX_PUBLISHED_LISTENERS)
+        );
+
+        // A link in the place of the file is never followed.
+        let target = run_dir.join("elsewhere.json");
+        write_raw_ports(&run_dir, r#"[{"host_port":8080,"yard_port":3000}]"#);
+        fs::rename(run_dir.join(PORTS_FILE), &target).unwrap();
+        std::os::unix::fs::symlink(&target, run_dir.join(PORTS_FILE)).unwrap();
+        assert_eq!(read_published_ports(&paths, &run_id), None);
+
+        // A file with two links is refused.
+        fs::remove_file(run_dir.join(PORTS_FILE)).unwrap();
+        write_raw_ports(&run_dir, r#"[{"host_port":8080,"yard_port":3000}]"#);
+        fs::hard_link(run_dir.join(PORTS_FILE), run_dir.join("ports-copy.json")).unwrap();
+        assert_eq!(read_published_ports(&paths, &run_id), None);
     }
 }

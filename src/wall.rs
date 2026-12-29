@@ -19,7 +19,8 @@ use crate::folders::{
     anchor, at, check_no_protected_overlap, child, error, mkdir, only_ours, owned, pinned, refuse,
     remove_child, trusted,
 };
-use crate::presets::{Setting, setting};
+use crate::presets::{Setting, codex::is_release, setting};
+use crate::tools::{Fault, Refused, no_tool_folder};
 use crate::types::{
     CheckedDir, CheckedFile, CheckedHandle, INSIDE_COPY_DIR, INSIDE_YARD_HOME, MountAccess,
     MountPlan, MountStep, PresetSpec, ProbeKind, ProbeReport, ProbeStatus, ProtectedEntryKind,
@@ -43,8 +44,8 @@ const ROOT_LINKS: [&str; 4] = ["bin", "lib", "lib64", "sbin"];
 const ROOT_PLACES: [&str; 10] = [
     "dev", "etc", "home", "proc", "root", "run", "tmp", "usr", "var", "work",
 ];
-/// Places with a size that the command may fill. `/etc` and `/work` are closed after they have
-/// been prepared.
+/// Places with a size that the command may fill. `/etc`, `/run` and `/work` are closed after they
+/// have been prepared.
 const TEMPORARY: [&str; 7] = ["/etc", "/home", "/root", "/run", "/tmp", "/var", "/work"];
 /// Where a yard shows the folders of `--read-only`: on the fresh `/var` of the yard.
 pub const INSIDE_READ_ONLY: &str = "/var/ro";
@@ -80,6 +81,8 @@ const HOSTS: &[u8] = b"127.0.0.1 localhost\n::1 localhost\n";
 const COMMONDIR: &str = ".git/commondir";
 const SAME_FOLDER: &[u8] = b"./\n";
 const EXCLUDE: &str = ".git/info/exclude";
+
+pub(crate) const PROJECT_SETTINGS: &str = ".sandyard.toml";
 
 const COPY_FILES: [&str; 4] = [
     ".git/config",
@@ -162,6 +165,50 @@ fn parents(path: &Path) -> Vec<&Path> {
     all.pop();
     all.reverse();
     all
+}
+
+/// Pin settings already in the copy without creating a file or a Git exclusion.
+pub fn existing_project_settings(copy_dir: &CheckedDir) -> SandyardResult<Option<VerifiedMount>> {
+    let Some(file) = project_settings_file(copy_dir)? else {
+        return Ok(None);
+    };
+    // Only the owner's recorded base can establish that this is the agent's own file.
+    // A missing note or an unreachable commit must leave the lock in place.
+    let note = copy_dir.path().with_extension("json");
+    let entries = crate::yards::read_copy_metadata(&note).and_then(|meta| {
+        crate::safe_git::SafeGit::owner(&meta.place)
+            .args([
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                &meta.base_commit,
+                "--",
+                PROJECT_SETTINGS,
+            ])
+            .read()
+    });
+    if entries.is_ok_and(|list| list.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedMount {
+        source: handle(file, copy_dir.path().join(PROJECT_SETTINGS), Need::File)?,
+        target: inside(ProtectedRoot::Copy).join(PROJECT_SETTINGS),
+        access: MountAccess::ReadOnly,
+    }))
+}
+
+pub(crate) fn project_settings_file(copy_dir: &CheckedDir) -> SandyardResult<Option<File>> {
+    let copy = Tree::new(copy_dir)?;
+    let path = Path::new(PROJECT_SETTINGS);
+    copy.open(path, Need::File).map_err(|e| {
+        if e.hint.as_deref() == Some(REPLACE) {
+            e.with_hint(
+                "Inspect it from outside the yard, then delete it. The yard starts without it.",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// Ensures every protected path exists (creating empty placeholder files or directories inside
@@ -302,6 +349,9 @@ pub fn prepare_placeholders_with_git_route(
         for path in parents(&p.relative_path) {
             add(p, path, Need::Parent)?;
         }
+    }
+    if let Some(settings) = existing_project_settings(copy_dir)? {
+        mounts.insert(settings.target.clone(), settings);
     }
     // In this order every folder comes before what lies in it.
     Ok(mounts.into_values().collect())
@@ -710,7 +760,8 @@ pub fn build_mount_plan_showing(
     for file in ETC {
         system.extend(["--ro-bind-try", file, file]);
     }
-    let mut run = vec!["--remount-ro", "/etc", "--dir", INSIDE_NONO_HOME];
+    let mut run = vec!["--remount-ro", "/etc"];
+    run.extend(["--size", &size, "--tmpfs", INSIDE_NONO_HOME]);
     run.extend(["--size", &state_size, "--tmpfs", INSIDE_NONO_STATE]);
     let (hosts, mut writer) = io::pipe().map_err(error)?;
     writer.write_all(HOSTS).map_err(error)?;
@@ -719,11 +770,21 @@ pub fn build_mount_plan_showing(
     let tools = tool_mounts(inputs.tool_dirs, &inputs.paths)?;
     let shown = read_only_mounts(read_only_dirs)?;
     let mut mounts = inputs.run_files;
+    let below_run = mounts.len();
     for m in &mounts {
         if !m.target.starts_with("/run") || m.access != MountAccess::ReadOnly {
             let reason = format!("{:?} must be read-only and below /run", m.target);
             return Err(refuse(reason));
         }
+    }
+    let settings = inside(ProtectedRoot::Copy).join(PROJECT_SETTINGS);
+    if !inputs
+        .protected_mounts
+        .iter()
+        .any(|m| m.target == settings && m.access == MountAccess::ReadOnly)
+        && existing_project_settings(&copy)?.is_some()
+    {
+        return Err(overlap(format!("{settings:?} is not protected")));
     }
     for (dir, place) in [(home, INSIDE_YARD_HOME), (copy, INSIDE_COPY_DIR)] {
         mounts.push(VerifiedMount {
@@ -751,7 +812,12 @@ pub fn build_mount_plan_showing(
     steps.extend(tools.into_iter().chain(shown).map(MountStep::Bind));
     // Closed, so that no second worktree can be made there, which would be lost at the end.
     steps.push(args(&["--dir", INSIDE_COPY_DIR, "--remount-ro", "/work"]));
+    let after_run = mounts.split_off(below_run);
     steps.extend(mounts.into_iter().map(MountStep::Bind));
+    // Everything below `/run` has its place now. Only the two folders of nono there, which are mounts
+    // of their own, stay writable, and nono keeps the command out of them.
+    steps.push(args(&["--remount-ro", "/run"]));
+    steps.extend(after_run.into_iter().map(MountStep::Bind));
     Ok(MountPlan::new(steps, inputs.inner_command))
 }
 
@@ -763,25 +829,24 @@ fn read_only(source: CheckedHandle, target: impl Into<PathBuf>) -> VerifiedMount
     }
 }
 
-/// Refuses a tool folder that has no place in a yard, or touches Sandyard's own folders.
-pub(crate) fn check_tool_place(dir: &Path, paths: &SandyardPaths) -> SandyardResult<()> {
-    let stop = |reason: &str, hint: &str| {
-        Err(refuse(format!("The tool folder {dir:?} {reason}")).with_hint(hint))
-    };
+/// Refuses a tool folder that has no place in a yard, or touches Sandyard's own folders. It looks at
+/// the path only.
+pub(crate) fn tool_place(dir: &Path, paths: &SandyardPaths) -> Result<(), Refused> {
+    let stop = |fault, reason: &str| Err((fault, reason.to_owned()));
     if !TOOL_PLACES
         .iter()
         .any(|p| dir.starts_with(p) && dir != Path::new(p))
     {
-        return stop(
-            "cannot appear in a yard",
-            "Use a folder below /home, /root, /var or /work. A yard has no other place for it.",
-        );
+        return stop(Fault::Place, "cannot appear in a yard");
     }
-    if check_no_protected_overlap(&[dir.to_owned()], &own_folders(paths)).is_err() {
-        return stop(
-            "touches the yard or Sandyard's own folders",
-            "Choose a folder that neither contains them nor lies in them.",
-        );
+    let touches = |own: &[PathBuf]| check_no_protected_overlap(&[dir.to_owned()], own).is_err();
+    if touches(&[INSIDE_YARD_HOME, INSIDE_COPY_DIR].map(PathBuf::from)) {
+        let reason = "touches a place where each yard has a folder of its own";
+        return stop(Fault::YardsOwn, reason);
+    }
+    if touches(&own_folders(paths)) {
+        let reason = "touches the yard or Sandyard's own folders";
+        return stop(Fault::SandyardsOwn, reason);
     }
     Ok(())
 }
@@ -843,13 +908,17 @@ fn tool_mounts(dirs: Vec<CheckedDir>, paths: &SandyardPaths) -> SandyardResult<V
     for dir in dirs {
         let path = fs::read_link(dir.fd_path()).map_err(error)?;
         let stop = |reason: &str, hint: &str| {
-            let reason = format!("The tool folder {:?} {reason}", dir.path());
+            let what = match is_release(dir.path()) {
+                true => "Codex release",
+                false => "tool folder",
+            };
+            let reason = format!("The {what} {:?} {reason}", dir.path());
             Err(refuse(reason).with_hint(hint))
         };
         if path != dir.path() {
             return stop("has been moved", "Start again.");
         }
-        check_tool_place(&path, paths)?;
+        tool_place(&path, paths).map_err(|refused| no_tool_folder(&path, refused))?;
         if mounts.iter().any(|m| m.target.starts_with(&path)) {
             return stop(
                 "is listed twice, or after a folder that lies in it",
@@ -993,14 +1062,12 @@ pub fn detect_ca_bundle() -> SandyardResult<CheckedFile> {
     open().map_err(at(place))
 }
 
-/// Protection probe checking kernel Landlock/seccomp/syscall support for the outer wall, and that
-/// bubblewrap can take an open folder. Whether a yard starts at all is for `doorway::probe`.
+/// Protection probe checking kernel Landlock/seccomp/syscall support for the outer wall. It says
+/// nothing about bubblewrap: that is [`check_bubblewrap`] and `doorway::probe`.
 pub fn probe() -> ProbeReport {
-    let help = Command::new(BWRAP).arg("--help").env_clear().output();
-    let help = help.map(|out| out.stdout);
-    let status = match check_kernel().and_then(|()| check_bwrap(help)) {
+    let status = match check_kernel() {
         Ok(()) => ProbeStatus::Pass {
-            detail: "Landlock, seccomp, open folders for bubblewrap".to_owned(),
+            detail: "Landlock, seccomp and the system calls that Sandyard needs".to_owned(),
         },
         Err(e) => ProbeStatus::Fail {
             reason: e.message,
@@ -1018,7 +1085,8 @@ fn missing(what: &str, hint: &str) -> Refusal {
 }
 
 fn check_kernel() -> SandyardResult<()> {
-    const HINT: &str = "Use Linux 6.8 or newer with this part enabled.";
+    const HINT: &str = "Use Linux 6.8 or newer with this feature enabled. A container or another \
+                        filter around Sandyard can also block it.";
     let action = libc::SECCOMP_RET_USER_NOTIF;
     let none = std::ptr::null::<libc::c_void>();
     // SAFETY: takes no structure and returns the version of Landlock.
@@ -1035,24 +1103,58 @@ fn check_kernel() -> SandyardResult<()> {
         let fd = libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0u32);
         libc::close(fd as i32)
     };
+    // Stands for openat2, with which Sandyard opens every folder.
+    let folder = anchor(Path::new("/")).is_ok();
     let found = [
         // Linux 6.8 has version 4 of Landlock.
-        ("Landlock", landlock >= 4),
-        ("seccomp", seccomp == 0),
-        ("close_range", close == 0),
-        ("pidfd_open", pidfd == 0),
+        (
+            "Landlock",
+            landlock >= 4,
+            "keep a yard away from your files",
+        ),
+        (
+            "seccomp",
+            seccomp == 0,
+            "limit what a program in a yard may ask of the kernel",
+        ),
+        (
+            "close_range",
+            close == 0,
+            "keep your open files out of a yard",
+        ),
+        (
+            "pidfd_open",
+            pidfd == 0,
+            "follow the programs that it starts",
+        ),
+        ("openat2", folder, "open folders safely"),
     ];
-    if let Some((name, _)) = found.iter().find(|(_, ok)| !ok) {
-        return Err(missing(&format!("The kernel has no usable {name}"), HINT));
+    match found.iter().find(|(_, ok, _)| !ok) {
+        Some((name, _, purpose)) => Err(missing(
+            &format!("The kernel has no usable {name}, which Sandyard needs to {purpose}."),
+            HINT,
+        )),
+        None => Ok(()),
     }
-    anchor(Path::new("/")).map(drop)
+}
+
+/// Whether bubblewrap starts and can take an open folder.
+#[doc(hidden)]
+pub fn check_bubblewrap() -> SandyardResult<()> {
+    let help = Command::new(BWRAP).arg("--help").env_clear().output();
+    check_bwrap(help.map(|out| out.stdout))
 }
 
 /// Looks at the help text of bubblewrap. It does not start the program itself, so that its test
 /// starts none either: a new process holds the locks of the other tests for a moment.
 fn check_bwrap(help: io::Result<Vec<u8>>) -> SandyardResult<()> {
-    let help =
-        help.map_err(|e| missing(&format!("Cannot start {BWRAP}: {e}"), "Install bubblewrap."))?;
+    let help = help.map_err(|e| {
+        let hint = match e.kind() {
+            ErrorKind::NotFound => "Install the package bubblewrap.",
+            _ => "Check that you may run this file, or install the package bubblewrap again.",
+        };
+        missing(&format!("Cannot start {BWRAP}: {e}"), hint)
+    })?;
     let text = String::from_utf8_lossy(&help);
     if ["--bind-fd FD", "--ro-bind-fd FD"]
         .iter()
@@ -1061,7 +1163,7 @@ fn check_bwrap(help: io::Result<Vec<u8>>) -> SandyardResult<()> {
         return Ok(());
     }
     Err(missing(
-        "This bubblewrap cannot take an open folder (--bind-fd)",
+        "This bubblewrap is too old for Sandyard: it has no --bind-fd.",
         "Update the package bubblewrap. Ubuntu 24.04 needs 0.9.0-1ubuntu0.1 or newer.",
     ))
 }
@@ -1069,6 +1171,20 @@ fn check_bwrap(help: io::Result<Vec<u8>>) -> SandyardResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_tool_folder_lies_where_the_yard_has_its_own() {
+        let paths = SandyardPaths::with_base(Path::new("/home/somebody"));
+        for dir in [
+            "/home/yard",
+            "/home/yard/.codex/packages/standalone/releases/1",
+            "/work/shop/tools",
+        ] {
+            let (fault, reason) = tool_place(Path::new(dir), &paths).unwrap_err();
+            assert_eq!(fault, Fault::YardsOwn, "{dir}: {reason}");
+        }
+        tool_place(Path::new("/home/yardner/tools"), &paths).unwrap();
+    }
 
     #[test]
     fn the_git_route_takes_every_address_of_the_one_repository() {
@@ -1096,10 +1212,105 @@ mod tests {
         // Says nothing about open folders, like the older package of Ubuntu.
         let old = check_bwrap(Ok(b"    --bind SRC DEST\n".into())).unwrap_err();
         assert_eq!(old.kind, RefusalKind::MissingProtection);
-        assert!(old.message.contains("--bind-fd"));
+        assert_eq!(
+            old.message,
+            "This bubblewrap is too old for Sandyard: it has no --bind-fd."
+        );
         assert!(old.hint.unwrap().starts_with("Update the package"));
-        let none = check_bwrap(Err(ErrorKind::NotFound.into())).unwrap_err();
-        assert!(none.message.starts_with("Cannot start"));
+        for (error, advice) in [
+            (ErrorKind::NotFound, "Install the package bubblewrap."),
+            (
+                ErrorKind::PermissionDenied,
+                "Check that you may run this file, or install the package bubblewrap again.",
+            ),
+        ] {
+            let none = check_bwrap(Err(error.into())).unwrap_err();
+            assert!(none.message.starts_with("Cannot start"), "{none}");
+            assert_eq!(none.hint.as_deref(), Some(advice));
+        }
+    }
+
+    /// Makes one system call fail with `EPERM` for this thread and no other, as the filter of a
+    /// container does.
+    fn block(number: libc::c_long) {
+        let step = |code: u32, jt, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let refuse = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let mut program = [
+            // The number of the call is the first word of what a filter sees.
+            step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            step(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                0,
+                1,
+                number as u32,
+            ),
+            step(libc::BPF_RET | libc::BPF_K, 0, 0, refuse),
+            step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let filter = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_mut_ptr(),
+        };
+        // SAFETY: plain numbers. It only keeps this thread from gaining rights.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0
+        );
+        let set = libc::SECCOMP_SET_MODE_FILTER;
+        // SAFETY: `filter` and `program` live during the call, and the kernel copies them.
+        let done = unsafe { libc::syscall(libc::SYS_seccomp, set, 0u32, &raw const filter) };
+        assert_eq!(done, 0);
+    }
+
+    #[test]
+    fn each_kernel_part_that_is_blocked_is_named_with_what_it_is_for() {
+        for (number, name, purpose) in [
+            (
+                libc::SYS_landlock_create_ruleset,
+                "Landlock",
+                "keep a yard away from your files",
+            ),
+            (
+                libc::SYS_seccomp,
+                "seccomp",
+                "limit what a program in a yard may ask of the kernel",
+            ),
+            (
+                libc::SYS_close_range,
+                "close_range",
+                "keep your open files out of a yard",
+            ),
+            (
+                libc::SYS_pidfd_open,
+                "pidfd_open",
+                "follow the programs that it starts",
+            ),
+            (libc::SYS_openat2, "openat2", "open folders safely"),
+        ] {
+            let thread = std::thread::spawn(move || {
+                block(number);
+                check_kernel()
+            });
+            let refusal = thread.join().unwrap().unwrap_err();
+            assert_eq!(
+                refusal.message,
+                format!("The kernel has no usable {name}, which Sandyard needs to {purpose}.")
+            );
+            assert_eq!(
+                refusal.hint.as_deref(),
+                Some(
+                    "Use Linux 6.8 or newer with this feature enabled. A container or another \
+                     filter around Sandyard can also block it."
+                )
+            );
+        }
+        // The control: the filters ended with their threads.
+        check_kernel().unwrap();
     }
 
     #[test]

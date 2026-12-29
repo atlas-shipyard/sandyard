@@ -6,6 +6,7 @@
 
 mod helpers;
 
+use helpers::needs::{self, Need};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,8 +26,8 @@ use std::time::{Duration, Instant};
 use sandyard::nono::*;
 use sandyard::nono_words::{PROGRAM, TO_THE_FILTER};
 use sandyard::types::{
-    AllowedServer, CheckedFile, ConnectionDecision, EffectiveRules, LogEvent, NonoAuditStatus,
-    RefusalKind,
+    AllowedServer, CheckedFile, ConnectionDecision, EffectiveRules, EventSource, LogEvent,
+    NonoAuditStatus, RefusalKind,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -109,6 +110,10 @@ fn the_first_file_with_the_name_counts() {
     );
     assert_eq!(e.message, format!("nono is not installed. {names}"));
     let hint = e.hint.unwrap();
+    assert!(
+        hint.starts_with("Install Sandyard again, or get nono-v0.83.0-"),
+        "{hint}"
+    );
     assert!(hint.contains("nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz"));
     assert!(hint.contains(NONO_BINARY_SHA256));
 }
@@ -161,11 +166,7 @@ fn the_open_file_stays_the_checked_one_when_the_path_is_exchanged() {
     helpers::install(&program(), &path);
     let checked = verify_nono_binary(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    let src = path.with_extension("src");
-    fs::write(&src, "#!/bin/sh\necho another program\n").unwrap();
-    set_mode(&src, 0o755);
-    helpers::install(&src, &path);
-    fs::remove_file(&src).unwrap();
+    helpers::write(&path, "#!/bin/sh\necho another program\n", 0o755);
     let version = |program: &Path| {
         let output = Command::new(program).arg("--version").output().unwrap();
         String::from_utf8(output.stdout).unwrap()
@@ -213,6 +214,53 @@ fn the_profile_is_exactly_this() {
     assert_eq!(written("empty", &[], false), expected(nobody));
     let offline = json!({ "block": true });
     assert_eq!(written("offline", &servers, true), expected(offline));
+}
+
+#[test]
+fn af_unix_mediation_is_pathname_in_ordinary_live_and_offline_profiles() {
+    let dir = folder();
+    let servers = [("b.test", 443), ("a.test", 8443)];
+    let routes = ["git.sandyard.internal".to_owned()];
+    let shown = [PathBuf::from("/var/ro/lib")];
+    let vars = ["PATH".to_owned()];
+
+    let cases = [
+        ("ordinary-listed", &servers[..], NameCheck::Listed, &[][..]),
+        ("ordinary-empty", &[][..], NameCheck::Listed, &[][..]),
+        (
+            "ordinary-routes",
+            &servers[..],
+            NameCheck::Listed,
+            &routes[..],
+        ),
+        ("live-listed", &servers[..], NameCheck::FilterAlone, &[][..]),
+        ("live-empty", &[][..], NameCheck::FilterAlone, &[][..]),
+        (
+            "live-routes",
+            &servers[..],
+            NameCheck::FilterAlone,
+            &routes[..],
+        ),
+        ("offline-listed", &servers[..], NameCheck::Offline, &[][..]),
+        ("offline-empty", &[][..], NameCheck::Offline, &[][..]),
+    ];
+
+    for (name, list, check, run_routes) in cases {
+        let path = dir.path().join(format!("{name}.json"));
+        let effective = rules(list, &["/home/owner/tools"]);
+        if run_routes.is_empty() {
+            write_profile_for(&path, &effective, &vars, check).unwrap();
+        } else {
+            write_profile_with_routes(&path, &effective, &vars, check, run_routes, &shown).unwrap();
+        }
+        let raw = fs::read(&path).unwrap();
+        check_written_profile(&raw, check).unwrap();
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            parsed["linux"]["af_unix_mediation"], "pathname",
+            "{name}: unexpected af_unix_mediation in {parsed}"
+        );
+    }
 }
 
 #[test]
@@ -294,6 +342,22 @@ impl Plan<'_> {
     /// bubblewrap and its words. The yard shares the network of the test, so that nono reaches
     /// the test's filter. The command has only the network that nono gives it.
     fn command(&self, dir: &Path, nono: &CheckedFile, command: &[&str]) -> Vec<OsString> {
+        let check = if self.offline {
+            NameCheck::Offline
+        } else {
+            NameCheck::Listed
+        };
+        self.command_for(dir, nono, check, command)
+    }
+
+    fn command_for(
+        &self,
+        dir: &Path,
+        nono: &CheckedFile,
+        check: NameCheck,
+        command: &[&str],
+    ) -> Vec<OsString> {
+        let offline = check == NameCheck::Offline;
         let mut words: Vec<OsString> = "/usr/bin/bwrap --die-with-parent --unshare-user \
             --unshare-pid --unshare-ipc --unshare-uts --clearenv --setenv PATH /usr/bin:/bin \
             --proc /proc --dev /dev --size 67108864 --tmpfs /dev/shm --ro-bind /usr /usr \
@@ -320,7 +384,7 @@ impl Plan<'_> {
         let profile = dir.join("profile.json");
         let _ = fs::remove_file(&profile);
         let vars = ["PATH".to_owned()];
-        write_profile(&profile, &self.rules, &vars, self.offline).unwrap();
+        write_profile_for(&profile, &self.rules, &vars, check).unwrap();
         add(&[
             "--ro-bind",
             profile.to_str().unwrap(),
@@ -334,7 +398,7 @@ impl Plan<'_> {
         }
         words.push(PROGRAM[1].into());
         let filter = format!("127.0.0.1:{}", self.filter);
-        for word in build_nono_args(Path::new("/run/profile.json"), self.offline, &command) {
+        for word in build_nono_args(Path::new("/run/profile.json"), offline, &command) {
             let real = word == TO_THE_FILTER[1];
             words.push(if real { (&filter).into() } else { word });
         }
@@ -343,6 +407,39 @@ impl Plan<'_> {
 
     fn start(&self, command: &[&str]) -> Yard {
         self.start_changed(command, |_| ())
+    }
+
+    fn start_for(&self, check: NameCheck, command: &[&str]) -> Yard {
+        let dir = folder();
+        let nono = nono();
+        let words = self.command_for(dir.path(), &nono, check, command);
+        let (mut output, theirs) = std::io::pipe().unwrap();
+        let mut child = keep(&nono, Command::new(&words[0]).args(&words[1..]))
+            .stdin(Stdio::piped())
+            .stdout(theirs.try_clone().unwrap())
+            .stderr(theirs)
+            .spawn()
+            .unwrap();
+        let (sender, lines) = channel();
+        thread::spawn(move || {
+            for line in BufReader::new(&mut output).lines() {
+                let _ = sender.send(line.unwrap());
+            }
+        });
+        Yard {
+            input: child.stdin.take(),
+            child,
+            lines,
+            _dir: dir,
+        }
+    }
+
+    fn says_for(&self, check: NameCheck, command: &[&str]) -> Vec<String> {
+        let mut yard = self.start_for(check, command);
+        drop(yard.input.take());
+        let (lines, status) = yard.end();
+        assert_eq!(status.code(), Some(0), "{lines:?}");
+        lines
     }
 
     /// Changes the words first, for a control.
@@ -433,13 +530,16 @@ impl Yard {
         while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(15)) {
             lines.push(line);
         }
-        let ended = self.child.try_wait().unwrap();
         // The last line can come a moment before the end.
-        let ended = ended.or_else(|| {
-            thread::sleep(Duration::from_millis(500));
-            self.child.try_wait().unwrap()
-        });
-        (lines, ended.expect("the yard does not end"))
+        let limit = Instant::now() + Duration::from_secs(15);
+        let ended = loop {
+            if let Some(ended) = self.child.try_wait().unwrap() {
+                break ended;
+            }
+            assert!(Instant::now() < limit, "the yard does not end");
+            thread::sleep(Duration::from_millis(10));
+        };
+        (lines, ended)
     }
 }
 
@@ -497,6 +597,9 @@ ask(sys.argv[-1])
 
 #[test]
 fn the_command_reads_and_writes_only_what_the_profile_names() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let dir = folder();
     let at = |name: &str| dir.path().join(name);
     for name in ["home", "shop", "tool", "sandyard"] {
@@ -564,6 +667,9 @@ fn the_command_reads_and_writes_only_what_the_profile_names() {
 
 #[test]
 fn a_local_socket_is_refused_even_in_a_writable_folder() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let dir = folder();
     let _listener = UnixListener::bind(dir.path().join("socket")).unwrap();
     let script = "
@@ -587,9 +693,132 @@ except OSError as e:
     assert_eq!(says(true), [DENIED]);
 }
 
+#[test]
+fn named_unix_sockets_are_refused_in_ordinary_live_and_offline_profiles() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = folder();
+    let sock_path = dir.path().join("outside.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop.clone();
+    let hits_bg = hits.clone();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(mut conn) = stream {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = conn.write_all(b"pong\n");
+            }
+        }
+    });
+
+    // Positive control from outside the yard: the listener answers.
+    let ping_outside = || {
+        let mut s = UnixStream::connect(&sock_path).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "pong\n");
+    };
+    ping_outside();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let probe = "
+import errno, os, socket
+def check_bind(path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.bind(path)
+        s.listen(1)
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(path)
+        c.close()
+        s.close()
+        os.unlink(path)
+        print(f'bind {path}: ok')
+    except OSError as e:
+        s.close()
+        print(f'bind {path}: errno={e.errno}')
+
+def check_connect(path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+        data = s.recv(32).decode().strip()
+        s.close()
+        print(f'connect {path}: {data}')
+    except OSError as e:
+        s.close()
+        print(f'connect {path}: errno={e.errno}')
+
+check_bind('/home/yard/new.sock')
+check_bind('/tmp/new.sock')
+check_connect('/home/yard/outside.sock')
+";
+    let (port, _) = filter();
+    let run = |with_nono, check| {
+        let plan = Plan {
+            rules: rules(&[("a.test", 443)], &[]),
+            offline: check == NameCheck::Offline,
+            filter: port,
+            with_nono,
+            mounts: &[("--bind", dir.path().into(), "/home/yard")],
+        };
+        plan.says_for(check, &["/usr/bin/python3", "-I", "-c", probe])
+    };
+
+    // Control without nono: bind and connect succeed.
+    assert_eq!(
+        run(false, NameCheck::Offline),
+        [
+            "bind /home/yard/new.sock: ok",
+            "bind /tmp/new.sock: ok",
+            "connect /home/yard/outside.sock: pong",
+        ]
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Released profiles (ordinary, live, offline): every named Unix socket fails with EACCES.
+    let refused = [
+        format!("bind /home/yard/new.sock: errno={}", libc::EACCES),
+        format!("bind /tmp/new.sock: errno={}", libc::EACCES),
+        format!("connect /home/yard/outside.sock: errno={}", libc::EACCES),
+    ];
+    for check in [
+        NameCheck::Listed,
+        NameCheck::FilterAlone,
+        NameCheck::Offline,
+    ] {
+        assert_eq!(run(true, check), refused, "profile {check:?}");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "no yard under nono may reach the outside listener"
+    );
+
+    // Post-refusal positive control: listener still answers outside.
+    ping_outside();
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock_path);
+    server.join().unwrap();
+}
+
 /// Everything that only a look from inside shows, in one yard.
 #[test]
 fn the_command_is_alone_and_gets_no_other_variable() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let script = "
 import os, socket
 for name in ('net', 'ipc', 'uts'): print(os.readlink(f'/proc/self/ns/{name}'))
@@ -623,6 +852,9 @@ input()";
 
 #[test]
 fn programs_share_memory_in_a_folder_of_the_yard() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let outside = tempfile::tempdir_in("/dev/shm").unwrap();
     let script = "
 import multiprocessing, os, sys
@@ -646,6 +878,9 @@ open('/dev/shm/' + sys.argv[1], 'w').close()";
 
 #[test]
 fn a_file_in_the_project_does_not_configure_nono() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let policy = |enforcement: &str| {
         let policy = json!({
             "predicate": "https://nono.sh/attestation/trust-policy/v1",
@@ -684,6 +919,9 @@ fn a_file_in_the_project_does_not_configure_nono() {
 
 #[test]
 fn nono_keeps_nothing_to_undo_the_work() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let names = |undo: bool| {
         let plan = Plan {
             rules: rules(&[], &[]),
@@ -715,6 +953,9 @@ fn nono_keeps_nothing_to_undo_the_work() {
 
 #[test]
 fn an_empty_list_opens_nothing() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let (port, hits) = filter();
     let codes = |servers: &[(&str, u16)]| {
         let plan = Plan {
@@ -743,6 +984,9 @@ fn an_empty_list_opens_nothing() {
 
 #[test]
 fn no_question_appears_after_a_blocked_file_even_when_enter_waits() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let dir = folder();
     let marker = dir.path().join("marker");
     fs::write(&marker, SECRET).unwrap();
@@ -823,6 +1067,9 @@ fn seen(events: Vec<LogEvent>) -> Vec<(String, u16, bool)> {
 
 #[test]
 fn the_record_of_a_yard_is_read_from_outside_and_checked() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let (port, _) = filter();
     let plan = Plan {
         rules: rules(&[("a.test", 443)], &[]),
@@ -956,6 +1203,9 @@ fn the_record_of_a_yard_is_read_from_outside_and_checked() {
 /// the first one down as a refusal, and the log may not take it for a blocked server.
 #[test]
 fn a_request_without_the_sign_in_has_a_rule_of_its_own() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     const LIKE_GIT: &str = "
 import base64, os, socket, urllib.parse
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
@@ -1077,7 +1327,8 @@ fn only_connections_are_passed_on_and_a_half_line_waits() {
 }
 
 /// Only `authentication_failed` on a deny is the missing sign-in of the proxy. Every other
-/// category, none at all, or one that is not text stays `nono`, and an allowed line never is.
+/// category, none at all, or one that is not text stays `nono`, and an allowed line never is. A
+/// refusal of the filter is none of nono, see [`a_refusal_of_the_filter_is_no_refusal_of_nono`].
 #[test]
 fn only_a_deny_without_the_proxy_sign_in_gets_the_new_rule() {
     let (dir, _, mut file) = written_record();
@@ -1089,12 +1340,7 @@ fn only_a_deny_without_the_proxy_sign_in_gets_the_new_rule() {
             Some(r#""authentication_failed""#),
         ),
         network_with_denial_category("a.test", "443", "deny", Some(r#""host_denied""#)),
-        network_with_denial_category(
-            "b.test",
-            "443",
-            "deny",
-            Some(r#""external_proxy_rejected""#),
-        ),
+        network_with_denial_category("b.test", "443", "deny", Some(r#""endpoint_policy""#)),
         network_with_denial_category("c.test", "443", "deny", None),
         network_with_denial_category("d.test", "443", "deny", Some("42")),
         network_with_denial_category("e.test", "443", "allow", Some(r#""authentication_failed""#)),
@@ -1119,6 +1365,190 @@ fn only_a_deny_without_the_proxy_sign_in_gets_the_new_rule() {
             (ConnectionDecision::Allowed, "nono".to_owned()),
         ]
     );
+}
+
+/// nono has let these pass, and the filter has logged its refusal itself. Only what says so in every
+/// part is left out: each other line stays, with nono as the one that refused.
+#[test]
+fn a_refusal_of_the_filter_is_no_refusal_of_nono() {
+    let (dir, _, mut file) = written_record();
+    // As nono 0.83.0 writes it for a tunnel and for a plain request.
+    let line = |target: &str, port: u16, decision: &str, category: &str, reason: &str| {
+        let event = json!({
+            "timestamp_unix_ms": 1797080974250u64, "decision": decision, "target": target,
+            "port": port, "denial_category": category, "reason": reason,
+        });
+        json!({ "event": { "type": "network", "event": event } }).to_string() + "\n"
+    };
+    let status = |target: &str, port: u16, status: u16| {
+        format!("enterprise proxy rejected CONNECT to {target}:{port} with status {status}")
+    };
+    let said = |target: &str, port: u16| status(target, port, 403);
+    let (tunnel, plain) = ("external_proxy_rejected", "upstream_connect_failed");
+    let of = |target: &str| format!("Upstream connect to {target} failed: {}", said(target, 80));
+    let silent = "failed to read response from external proxy: connection reset";
+    let lines = [
+        line(
+            "tunnel.test",
+            8443,
+            "deny",
+            tunnel,
+            &said("tunnel.test", 8443),
+        ),
+        line("plain.test", 80, "deny", plain, &of("plain.test")),
+        // The filter has not answered, so it has perhaps written nothing.
+        line("silent.test", 80, "deny", plain, silent),
+        // The answer to another connection.
+        line("other.test", 80, "deny", plain, &of("plain.test")),
+        line("port.test", 8080, "deny", plain, &of("port.test")),
+        // The filter did not know the server, and only this line names it.
+        line(
+            "a_b.test",
+            443,
+            "deny",
+            tunnel,
+            &status("a_b.test", 443, 400),
+        ),
+        line(
+            "slow.test",
+            443,
+            "deny",
+            tunnel,
+            &status("slow.test", 443, 408),
+        ),
+        line(
+            "busy.test",
+            443,
+            "deny",
+            tunnel,
+            &status("busy.test", 443, 503),
+        ),
+        // A route that does not answer is named by the filter.
+        line(
+            "a.sandyard.internal",
+            80,
+            "deny",
+            plain,
+            &status("a.sandyard.internal", 80, 503),
+        ),
+        // Nobody knows what such an answer means.
+        line(
+            "odd.test",
+            443,
+            "deny",
+            tunnel,
+            &status("odd.test", 443, 500),
+        ),
+        line(
+            "mute.test",
+            443,
+            "deny",
+            tunnel,
+            "enterprise proxy rejected CONNECT",
+        ),
+        // nono itself, whatever the agent has put into the name.
+        line(
+            "host.test",
+            443,
+            "deny",
+            "host_denied",
+            &said("host.test", 443),
+        ),
+        line(
+            "sign.test",
+            443,
+            "deny",
+            "authentication_failed",
+            &said("sign.test", 443),
+        ),
+        line("open.test", 443, "allow", tunnel, &said("open.test", 443)),
+    ];
+    file.write_all(lines.concat().as_bytes()).unwrap();
+    let events = record_in(dir.path()).finish().unwrap();
+    let who = events.iter().map(|event| match event {
+        LogEvent::Connection { source, rule, .. } => (*source, rule.as_str()),
+        other => panic!("{other:?}"),
+    });
+    let who: Vec<_> = who.collect();
+    let (nono, filter) = (EventSource::Nono, EventSource::Filter);
+    let expected = [
+        ("silent.test", 80, false, nono, "nono"),
+        ("other.test", 80, false, nono, "nono"),
+        ("port.test", 8080, false, nono, "nono"),
+        ("a_b.test", 443, false, filter, "unclear-request"),
+        ("slow.test", 443, false, filter, "request-timeout"),
+        ("busy.test", 443, false, filter, "too-many-connections"),
+        ("odd.test", 443, false, nono, "nono"),
+        ("mute.test", 443, false, nono, "nono"),
+        ("host.test", 443, false, nono, "nono"),
+        ("sign.test", 443, false, nono, "no-sign-in"),
+        ("open.test", 443, true, nono, "nono"),
+    ];
+    assert_eq!(who, expected.map(|(.., source, rule)| (source, rule)));
+    let names = expected.map(|(name, port, allowed, ..)| (name.to_owned(), port, allowed));
+    assert_eq!(seen(events), names);
+}
+
+/// The same with the real nono, and with a filter that refuses, one that closes at once, and none.
+#[test]
+fn the_real_nono_says_which_refusal_is_the_one_of_the_filter() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
+    let answering = |answer: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        port
+    };
+    let refusing = answering("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    // The answer to a name that the filter does not take. Only nono can say which one it was.
+    let unclear = answering("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    let closing = answering("");
+    // Nobody listens there any more.
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+    let none = gone.local_addr().unwrap().port();
+    drop(gone);
+    let blocked = |name: &str, port| (name.to_owned(), port, false);
+    let unlisted = blocked("x.test", 443);
+    let both = [
+        blocked("a.test", 443),
+        blocked("a.test", 80),
+        unlisted.clone(),
+    ];
+    for (filter, expected) in [
+        (refusing, &[unlisted][..]),
+        (unclear, &both),
+        (closing, &both),
+        (none, &both),
+    ] {
+        let plan = Plan {
+            rules: rules(&[("a.test", 443)], &[]),
+            offline: false,
+            filter,
+            with_nono: true,
+            mounts: &[],
+        };
+        let requests = [
+            "CONNECT a.test:443",
+            "GET http://a.test/",
+            "CONNECT x.test:443",
+        ];
+        let command = [&["/usr/bin/python3", "-c", ASK, ""], &requests[..]].concat();
+        let mut yard = plan.start(&command);
+        assert_eq!(yard.line(), "CONNECT a.test:443 502");
+        assert_eq!(yard.line(), "GET http://a.test/ 502");
+        let mut record = NonoRecord::new(yard.state().into());
+        yard.go_on();
+        assert_eq!(yard.end().1.code(), Some(0));
+        assert_eq!(seen(record.finish().unwrap()), expected);
+    }
 }
 
 #[test]
@@ -1231,6 +1661,9 @@ fn a_damaged_record_is_an_error() {
 
 #[test]
 fn the_probe_runs_in_an_offline_yard() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let dir = folder();
     let binary = nono();
     let run = |with_nono| {

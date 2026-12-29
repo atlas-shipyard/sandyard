@@ -1,11 +1,13 @@
 //! Export inside both walls, then import only checked objects into a fresh bare repository.
 use crate::{
-    folders, nono,
+    folders,
+    nono::KeptNono,
     offline::{self, invalid},
     printed::here,
     safe_git::{self, Input, SafeGit},
     service,
     types::*,
+    work::Eye,
     yards::{self, YardLock},
 };
 
@@ -102,12 +104,11 @@ fn rewritten(base: &str) -> Refusal {
 }
 
 /// So many earlier places of the owner's branch are remembered.
-const MAX_GIVEN: usize = 50;
+pub(crate) const MAX_GIVEN: usize = 50;
 
 /// The copy has got this commit of the owner, beside the base.
 pub(crate) fn remember(meta: &mut CopyMetadata, commit: String) {
-    meta.given.retain(|known| *known != commit);
-    meta.given.push(commit);
+    remember_given(meta, commit);
     let base = &meta.base_commit;
     let place = &meta.place;
     // What the base has needs no place here. If the owner's Git does not know a commit any more, it
@@ -126,8 +127,26 @@ pub(crate) fn remember(meta: &mut CopyMetadata, commit: String) {
         more.is_ok_and(|more| more.status_code == 0 && more.stdout == b"0\n")
     };
     meta.given.retain(|commit| !is_in_base(commit));
-    let old = meta.given.len().saturating_sub(MAX_GIVEN);
-    meta.given.drain(..old);
+    limit_given(meta);
+}
+
+fn remember_given(meta: &mut CopyMetadata, commit: String) {
+    meta.given.retain(|known| *known != commit);
+    meta.given.push(commit);
+}
+
+// Open offers go first: every handover puts them back into `given`, so dropping one loses
+// nothing, while dropping another entry would forget it for good. Only when no entry is an offer
+// is the oldest dropped.
+pub(crate) fn limit_given(meta: &mut CopyMetadata) {
+    while meta.given.len() > MAX_GIVEN {
+        let drop = meta
+            .given
+            .iter()
+            .position(|commit| meta.offers.contains(commit))
+            .unwrap_or(0);
+        meta.given.remove(drop);
+    }
 }
 
 /// The agent's work continues this commit of the owner now.
@@ -183,13 +202,10 @@ fn alternates(objects: &Path) -> SandyardResult<Vec<u8>> {
     Ok([path, b"\n"].concat())
 }
 
-/// Use the recorded common directory even for linked worktrees. The agent's commits continue the
-/// base, so the owner's branch must end there. A review also reads the older commits from the
-/// owner's project, and Git deletes those after a rewrite.
-fn borrow_base(repo: &Path, meta: &CopyMetadata) -> SandyardResult<()> {
-    if owner_tip(meta)? != meta.base_commit {
-        return Err(not_merged());
-    }
+/// Use the recorded common directory even for linked worktrees. A review also reads the older
+/// commits from the owner's project, and Git deletes those after a rewrite. Which commit of the owner
+/// the agent's work continues is decided after the import, see [`settle`].
+fn borrow(repo: &Path, meta: &CopyMetadata) -> SandyardResult<()> {
     let common = &meta.place.common_dir;
     let line = alternates(&common.join("objects"))?;
     folders::open_checked_dir(common, Path::new("objects"))?;
@@ -198,10 +214,246 @@ fn borrow_base(repo: &Path, meta: &CopyMetadata) -> SandyardResult<()> {
         let shallow = folders::open_checked_file(common, Path::new("shallow"), true)?;
         fs::copy(shallow.fd_path(), repo.join("shallow")).map_err(invalid)?;
     }
-    SafeGit::own(repo)
-        .args(["update-ref", "refs/heads/base", &meta.base_commit])
-        .read()?;
     Ok(())
+}
+
+/// Limit offline questions at startup only.
+pub(crate) const MAX_OFFERS: usize = 8;
+
+fn priority(owner: &str, offers: &[String], base: &str) -> Vec<String> {
+    let mut order = vec![owner.to_owned()];
+    order.extend(offers.iter().rev().cloned());
+    order.push(base.to_owned());
+    let mut seen = HashSet::new();
+    order.retain(|c| seen.insert(c.clone()));
+    order
+}
+
+/// The commits of the owner that may become the base, in the order in which they are tried: where
+/// the owner's branch ends now, the offers from the newest to the oldest, and the recorded base. Only
+/// those that the owner's Git still has as commits: the receiving repository borrows their objects.
+pub(crate) fn candidates(meta: &CopyMetadata, owner_tip: &str) -> SandyardResult<Vec<String>> {
+    let mut found = vec![];
+    for name in priority(owner_tip, &meta.offers, &meta.base_commit) {
+        let commit = oid(name.as_bytes())?;
+        let kind = format!("{commit}^{{commit}}");
+        let there = SafeGit::owner(&meta.place)
+            .args(["rev-parse", "-q", "--verify", &kind])
+            .run()?;
+        match there.status_code {
+            0 if there.stdout.trim_ascii() == commit.as_bytes() => found.push(commit),
+            0 => {
+                return Err(invalid(
+                    "Git names another commit for a number of your branch.",
+                ));
+            }
+            _ => (),
+        }
+    }
+    Ok(found)
+}
+
+/// What the agent's work continues, by checks in a repository that Sandyard trusts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// The newest commit of the owner that the agent's history has as it is.
+    pub(crate) base: String,
+    /// Closed offers outside the base. A later merge could bring them back.
+    pub(crate) discarded: Vec<String>,
+    /// The offers that stay open, in the order of delivery.
+    pub(crate) offers: Vec<String>,
+}
+
+/// The one rule for `diff`, the report after a run and a start. `has(of, commit)` says whether
+/// `commit` is `of` or one of its ancestors, and is false for a commit that is not there.
+///
+/// The commits of `order` are tried one after the other, see [`candidates`]. A commit counts only if
+/// the agent's history `tip` has that very commit, never because both share an ancestor. An offer
+/// that lies behind the recorded base counts only when the agent has given up the base too. The
+/// owner's present commit always counts as it is, unless a start detects a rollback. The list of offers is
+/// written before the transfer, so it can name commits that never arrived: it is only a list of
+/// questions here. Offers that the chosen commit has, and those delivered before it, are done.
+/// Each pair `(of, commit)` is asked at most once, with the answer remembered for this call.
+pub(crate) fn settle<'a>(
+    order: &'a [String],
+    owner_tip: &'a str,
+    recorded: &'a str,
+    offers_in: &'a [String],
+    tip: &'a str,
+    has: &mut dyn FnMut(&str, &str) -> SandyardResult<bool>,
+) -> SandyardResult<Option<Settled>> {
+    let mut cache: HashMap<(&'a str, &'a str), bool> = HashMap::new();
+    let mut ask = |of: &'a str, commit: &'a str| -> SandyardResult<bool> {
+        if let Some(&answer) = cache.get(&(of, commit)) {
+            return Ok(answer);
+        }
+        let answer = has(of, commit)?;
+        cache.insert((of, commit), answer);
+        Ok(answer)
+    };
+    for commit in order {
+        if !ask(tip, commit)? {
+            continue;
+        }
+        let is_offer = commit != owner_tip && commit != recorded;
+        if is_offer && ask(recorded, commit)? && ask(tip, recorded)? {
+            continue;
+        }
+        let mut inside = Vec::with_capacity(offers_in.len());
+        for offer in offers_in {
+            inside.push(ask(commit, offer)?);
+        }
+        let last = inside.iter().rposition(|is| *is);
+        let mut discarded = vec![];
+        let mut offers = vec![];
+        for (at, offer) in offers_in.iter().enumerate() {
+            if inside[at] {
+                continue;
+            }
+            if last.is_some_and(|last| at < last) || ask(tip, offer)? {
+                discarded.push(offer.clone());
+            } else {
+                offers.push(offer.clone());
+            }
+        }
+        return Ok(Some(Settled {
+            base: commit.clone(),
+            discarded,
+            offers,
+        }));
+    }
+    Ok(None)
+}
+
+/// Whether `commit` is `of` or one of its ancestors in the receiving repository. A commit that is
+/// not there is no ancestor: the import has brought every object of the agent's history that the
+/// owner does not have.
+fn is_ancestor(repo: &Path, commit: &str, of: &str) -> SandyardResult<bool> {
+    if commit == of {
+        return Ok(true);
+    }
+    let answer = SafeGit::own(repo)
+        .args(["merge-base", "--is-ancestor", commit, of])
+        .run()?;
+    match answer.status_code {
+        0 => return Ok(true),
+        1 => return Ok(false),
+        _ => (),
+    }
+    for id in [commit, of] {
+        let kind = format!("{id}^{{commit}}");
+        let there = SafeGit::own(repo).args(["cat-file", "-e", &kind]).run()?;
+        if there.status_code != 0 {
+            return Ok(false);
+        }
+    }
+    Err(safe_git::failed("merge-base", &answer))
+}
+
+/// What the copy says about the history to hand over. It is only a hint: the checks outside must
+/// find the same.
+pub(crate) struct Hint {
+    /// `refs/heads/BRANCH` or `HEAD`.
+    pub(crate) source: String,
+    pub(crate) tip: String,
+    exclude: Vec<String>,
+}
+
+/// Asks the Git of the copy which history goes on from the owner's commits: the agent's branch, or
+/// `HEAD` when the branch does not continue the same commit. Delivery refs and other branches do
+/// not count. `ask` returns what Git prints, and nothing when `rev-parse -q` finds no commit.
+///
+/// HEAD may stand on the recorded base, but standing on a different owner commit does not integrate it.
+pub(crate) fn choose_in_copy(
+    branch: &str,
+    meta: &CopyMetadata,
+    order: &[String],
+    ask: &mut dyn FnMut(&[&str]) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<Option<Hint>> {
+    let commit = |ask: &mut dyn FnMut(&[&str]) -> SandyardResult<Vec<u8>>, name: &str| {
+        let id = ask(&["rev-parse", "-q", "--verify", name])?;
+        SandyardResult::Ok(match id.is_empty() {
+            true => None,
+            false => Some(oid(id.trim_ascii())?),
+        })
+    };
+    let (named, head) = (commit(ask, branch)?, commit(ask, "HEAD")?);
+    let head = head.filter(|id| {
+        named.is_none()
+            || (Some(id) != named.as_ref()
+                && (id == &meta.base_commit
+                    || (!order.contains(id)
+                        && !meta.offers.contains(id)
+                        && !meta.given.contains(id))))
+    });
+    if order.is_empty() {
+        return Ok(None);
+    }
+    let mut query = |options: &[&str], end: &[&str]| {
+        let mut args = vec!["rev-list", "--ignore-missing"];
+        args.extend(options);
+        args.extend(order.iter().map(String::as_str));
+        args.extend(end);
+        let ids = ask(&args)?;
+        ids.split(|b| *b == b'\n')
+            .filter(|id| !id.is_empty())
+            .map(oid)
+            .collect::<SandyardResult<HashSet<_>>>()
+    };
+    let present = query(&["--no-walk"], &["--"])?;
+    let mut hints = vec![];
+    for (source, tip) in [(branch, named), ("HEAD", head)] {
+        let Some(tip) = tip else { continue };
+        let missing = query(&[], &["--not", &tip, "--"])?;
+        let exclude = order
+            .iter()
+            .filter(|id| present.contains(*id) && !missing.contains(*id))
+            .cloned()
+            .collect();
+        hints.push(Hint {
+            source: source.into(),
+            tip,
+            exclude,
+        });
+    }
+    // Prefer work beyond a candidate to a branch parked exactly on it.
+    Ok(hints
+        .into_iter()
+        .filter(|h| !h.exclude.is_empty())
+        .min_by_key(|h| {
+            let base = &h.exclude[0];
+            (order.iter().position(|id| id == base), &h.tip == base)
+        }))
+}
+
+// When no delivery is pending we can refuse before exporting anything.
+fn review_order<'a>(meta: &CopyMetadata, tip: &str, order: &'a [String]) -> &'a [String] {
+    if meta.offers.is_empty() {
+        order
+            .first()
+            .filter(|id| *id == tip)
+            .map_or(&[], std::slice::from_ref)
+    } else {
+        order
+    }
+}
+
+// Retain at most one line for each candidate, even for a long or repeated history.
+pub(crate) fn matching_history(order: &[String], pipe: &mut dyn Read) -> SandyardResult<Vec<u8>> {
+    let mut wanted: HashSet<_> = order.iter().map(String::as_bytes).collect();
+    let mut reader = BufReader::new(pipe);
+    let mut row = [0; 41];
+    let mut found = vec![];
+    while !reader.fill_buf().map_err(invalid)?.is_empty() {
+        reader.read_exact(&mut row).map_err(invalid)?;
+        if row[40] != b'\n' {
+            return Err(invalid("Invalid commit number."));
+        }
+        if wanted.remove(&row[..40]) {
+            found.extend_from_slice(&row);
+        }
+    }
+    Ok(found)
 }
 
 type Number = [u8; 20];
@@ -310,7 +562,12 @@ fn index_pack(
     Ok(Arrived { numbers, copied })
 }
 
-/// Reads each record of a long answer. No file name is longer than this.
+/// The longest record of an answer, with its end mark and with what Git writes before a path
+/// (up to 55 bytes in `ls-tree`). Only a path can make a record longer, and Git can write a commit
+/// with such a path without a file of that name.
+const LONGEST_RECORD: u64 = 65536;
+
+/// Reads each record of a long answer, and refuses one that is longer than [`LONGEST_RECORD`].
 fn each(
     end: u8,
     git: SafeGit,
@@ -321,30 +578,45 @@ fn each(
         let mut record = vec![];
         loop {
             record.clear();
-            let mut piece = (&mut input).take(65536);
+            let mut piece = (&mut input).take(LONGEST_RECORD);
             if piece.read_until(end, &mut record).map_err(invalid)? == 0 {
                 return Ok(());
             }
             if record.pop() != Some(end) {
-                return Err(invalid("Incomplete or oversized answer from Git."));
+                // One byte was taken away, and the answer went on.
+                if record.len() as u64 + 1 == LONGEST_RECORD {
+                    return Err(invalid(TOO_LONG).with_hint(
+                        "Rename or remove the file with that path, and try again. If it is in the \
+                         agent's copy, ask the agent to do it, also in its earlier commits.",
+                    ));
+                }
+                return Err(invalid("Incomplete answer from Git."));
             }
             read(&record)?;
         }
     })
 }
 
+const TOO_LONG: &str =
+    "A path in the commits has about 65,536 bytes or more, which Sandyard does not read.";
+
 /// The receiving repository can read every object of the owner, also those of other branches. A
 /// commit names objects only by their numbers, so the agent could name one that it never had, and
 /// a private file would become part of its work. So each object that the new commits reach must
 /// have arrived, or belong to the history of the base. The same counts for copied objects.
-fn check_objects(repo: &Path, arrived: Arrived, base: &str, tip: &str) -> SandyardResult<()> {
+///
+/// Only candidates verified as ancestors in this repository may supply missing objects.
+fn check_objects(repo: &Path, arrived: Arrived, bases: &[String], tip: &str) -> SandyardResult<()> {
     let mut open = arrived.copied;
-    // The base, and every older commit of its history that a new commit continues.
-    let mut known = format!("{base}\n").into_bytes();
+    // The bases, and every older commit of their history that a new commit continues.
+    let mut known = (bases.join("\n") + "\n").into_bytes();
     let objects = || SafeGit::own(repo).args(["rev-list", "--objects", "--no-object-names"]);
     each(
         b'\n',
-        objects().args(["--boundary", tip, "--not", base, "--"]),
+        objects()
+            .args(["--boundary", tip, "--not"])
+            .args(bases)
+            .args(["--"]),
         |line| {
             if let Some(commit) = line.strip_prefix(b"-") {
                 known.extend_from_slice(oid(commit)?.as_bytes());
@@ -362,7 +634,7 @@ fn check_objects(repo: &Path, arrived: Arrived, base: &str, tip: &str) -> Sandya
     let near = objects()
         .args(["--no-walk", "--stdin"])
         .input(Input::Bytes(known));
-    for list in [near, objects().args([base, "--"])] {
+    for list in [near, objects().args(bases).args(["--"])] {
         if open.is_empty() {
             return Ok(());
         }
@@ -488,47 +760,90 @@ fn check_commits(repo: &Path, base: &str, tip: &str, limit: u64) -> SandyardResu
     Ok((commits.len(), last.map_or(0, |at| sums[at])))
 }
 
+/// What arrives from the offline yard.
+enum Import<'a> {
+    /// The file, the name of the branch in it, and the commit that the offline yard chose.
+    Bundle(File, &'a str, &'a str),
+    /// The agent's history ends at this commit of the owner, so there is nothing to send.
+    At(&'a str),
+}
+
+/// The refusal when no commit of the owner qualifies as the base.
+fn no_base(meta: &CopyMetadata, owner_tip: &str) -> Refusal {
+    match owner_tip == meta.base_commit {
+        true => rewritten(&meta.base_commit),
+        false => not_merged(),
+    }
+}
+
 fn receive(
     repo: &Path,
     meta: &CopyMetadata,
-    // The file, the name of the branch in it, and the commit that the offline yard chose.
-    bundle: Option<(File, &str, &str)>,
+    owner_tip: &str,
+    order: &[String],
+    import: Import<'_>,
     limit: u64,
-) -> SandyardResult<HandoverSummary> {
-    let base = &meta.base_commit;
-    oid(base.as_bytes())?;
+) -> SandyardResult<(HandoverSummary, Settled, CopyMetadata)> {
+    oid(meta.base_commit.as_bytes())?;
     let git = |args: &[&str]| SafeGit::own(repo).args(args).read();
     git(&["init", "-q", "--bare", "--template="])?;
-    borrow_base(repo, meta)?;
-    let (mut tip, mut count, mut bytes) = (base.clone(), 0, 0);
-    if let Some((mut file, branch, selected)) = bundle {
-        tip = header(&mut file, branch)?;
-        if tip != selected {
-            return Err(invalid(
-                "The exported commit does not match the selected branch.",
-            ));
+    borrow(repo, meta)?;
+    let (tip, arrived) = match import {
+        Import::Bundle(mut file, branch, selected) => {
+            let tip = header(&mut file, branch)?;
+            if tip != selected {
+                return Err(invalid(
+                    "The exported commit does not match the selected branch.",
+                ));
+            }
+            (tip, Some(index_pack(repo, file, MAX_BUNDLE, MAX_PACK)?))
         }
-        let arrived = index_pack(repo, file, MAX_BUNDLE, MAX_PACK)?;
-        if git(&["cat-file", "-t", &tip])? != b"commit\n" {
-            return Err(invalid("Branch does not name a commit."));
+        Import::At(commit) => (commit.into(), None),
+    };
+    if git(&["cat-file", "-t", &tip])? != b"commit\n" {
+        return Err(invalid("Branch does not name a commit."));
+    }
+    let mut has = |of: &str, commit: &str| is_ancestor(repo, commit, of);
+    let settled = settle(
+        order,
+        owner_tip,
+        &meta.base_commit,
+        &meta.offers,
+        &tip,
+        &mut has,
+    )?;
+    let settled = settled.ok_or_else(|| no_base(meta, owner_tip))?;
+    let mut note = meta.clone();
+    if settled.base != meta.base_commit {
+        move_base(&mut note, &settled.base);
+        note.invalidate_review();
+    }
+    note.offers = settled.offers.clone();
+    // Both lists exclude ancestors of the chosen base. An open delivery can
+    // return as a cherry-pick even if the agent never merged it.
+    for offer in &settled.discarded {
+        remember_given(&mut note, offer.clone());
+    }
+    for offer in &settled.offers {
+        if settled.base == owner_tip || !has(owner_tip, offer)? {
+            remember_given(&mut note, offer.clone());
         }
-        let lacks = [
-            "rev-list",
-            "--count",
-            "--max-count=1",
-            base,
-            "--not",
-            &tip,
-            "--",
-        ];
-        if number(&git(&lacks)?)? != 0 {
-            return Err(rewritten(base));
+    }
+    let base = &settled.base;
+    let (mut count, mut bytes) = (0, 0);
+    if let Some(arrived) = arrived {
+        let mut bases = vec![];
+        for id in order {
+            if has(&tip, id)? {
+                bases.push(id.clone());
+            }
         }
-        check_objects(repo, arrived, base, &tip)?;
+        check_objects(repo, arrived, &bases, &tip)?;
         (count, bytes) = check_commits(repo, base, &tip, limit)?;
     }
+    git(&["update-ref", "refs/heads/base", base])?;
     git(&["update-ref", "refs/heads/review", &tip])?;
-    Ok(HandoverSummary {
+    let summary = HandoverSummary {
         review_repo_dir: repo.into(),
         base_commit: base.clone(),
         head_commit: tip,
@@ -538,10 +853,54 @@ fn receive(
         left_behind: vec![],
         other_branch_count: 0,
         worktrees: Worktrees::default(),
-        given: meta.given.clone(),
+        left: LeftFiles::default(),
+        given: note.given.clone(),
         admitted: BTreeMap::new(),
         unpacked_bytes: bytes,
-    })
+    };
+    // The report needs every offer. Only the persisted history is capped.
+    limit_given(&mut note);
+    Ok((summary, settled, note))
+}
+
+// Keep a verified intermediate base even if the current tip is still missing.
+fn finish(
+    file: &Path,
+    meta: &CopyMetadata,
+    note: &CopyMetadata,
+    tip: &str,
+    for_review: bool,
+) -> SandyardResult<()> {
+    if for_review {
+        write_if_unchanged(file, meta, note)?;
+    }
+    if note.base_commit != tip {
+        return Err(not_merged());
+    }
+    Ok(())
+}
+
+/// Writes the note only if nobody has changed it since `read`. A sync records its offer in the same
+/// note, and an old value must not come back over it.
+pub(crate) fn write_if_unchanged(
+    file: &Path,
+    read: &CopyMetadata,
+    note: &CopyMetadata,
+) -> SandyardResult<()> {
+    if yards::read_copy_metadata(file)? != *read {
+        return Err(Refusal::new(
+            RefusalKind::BranchMoved,
+            format!(
+                "The note of the copy has changed while Sandyard read the agent's work, so nothing \
+                 is noted. Run `{}` again.",
+                here("sandyard diff")
+            ),
+        ));
+    }
+    if read == note {
+        return Ok(());
+    }
+    yards::write_copy_metadata(file, note)
 }
 
 /// So many names are shown, and so many places are asked whether a branch has their commits too.
@@ -554,7 +913,6 @@ pub(crate) struct Inventory {
     /// The folder for the bundle, and the bundle.
     stage: PathBuf,
     bundle: Option<File>,
-    files: usize,
     pub(crate) names: Vec<Left>,
     pub(crate) extra: usize,
     worktrees: Worktrees,
@@ -625,12 +983,6 @@ impl Inventory {
         let mut reader = BufReader::new(pipe);
         match command {
             "bundle" => self.bundle = Some(save(&self.stage, reader, MAX_BUNDLE)?),
-            "status" => {
-                while self.files <= 10_000 && reader.skip_until(0).map_err(invalid)? != 0 {
-                    self.files += 1;
-                }
-                std::io::copy(&mut reader, &mut std::io::sink()).map_err(invalid)?;
-            }
             "for-each-ref" => {
                 let mut row = Vec::new();
                 loop {
@@ -670,6 +1022,11 @@ impl Inventory {
     }
 }
 
+/// The number for [`HandoverSummary::uncommitted_count`], and whether there are more.
+fn capped(files: u64) -> (usize, bool) {
+    (files.min(10_000) as usize, files > 10_000)
+}
+
 fn copy_error(output: &SafeGitOutput) -> Refusal {
     let reason = crate::escape::escape_untrusted(output.stderr.trim_ascii(), 600);
     invalid(format!(
@@ -688,7 +1045,7 @@ pub fn cleanup_handover(layout: &YardLayout, lock: &YardLock) -> SandyardResult<
     let stage = layout
         .review_repo_dir
         .with_file_name(format!(".handover-{}", layout.yard_id));
-    if stage.try_exists().map_err(invalid)? {
+    if !matches!(stage.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         folders::remove_dir_no_follow(&stage)?
     }
     Ok(())
@@ -719,30 +1076,129 @@ pub(crate) fn publish(stage: &Path, target: &Path) -> SandyardResult<()> {
     Ok(())
 }
 
-/// For the supervisor and the offline role. Keep the same lock until publication and cleanup.
+/// What the checked commits are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// `diff` shows them. They take the place of the last review.
+    Review,
+    /// Somebody only looks at what `diff` would show. It refuses where `diff` does.
+    Look,
+    /// The same, also when the owner's branch has gone on without the agent, for example because
+    /// another yard has landed.
+    LookAnyway,
+}
+
+/// Commits that have passed every check.
+pub(crate) struct Checked {
+    /// Its folder has the base as `refs/heads/base` and the last commit as `refs/heads/review`.
+    pub(crate) handover: HandoverSummary,
+    /// The agent's work has the present commit of the owner's branch. Without that, `diff` and
+    /// `land` refuse it.
+    pub(crate) up_to_date: bool,
+}
+
+/// For the offline role. Keep the same lock until publication and cleanup.
 ///
-/// Without `for_review`, the last review and its note stay as they are. The commits are then only in
-/// the unfinished folder, which the caller removes under the same lock.
-pub fn handover_locked(
+/// The note gets what the checks outside have found, see [`settle`], but only if nobody has changed it
+/// in the meantime. A sync writes the same note, so every sync of the run must have ended before this
+/// begins.
+pub(crate) fn handover_locked(
     layout: &YardLayout,
     lock: &YardLock,
     limits: &YardLimits,
-    binary: &Path,
-    for_review: bool,
+    binary: &KeptNono,
 ) -> SandyardResult<HandoverSummary> {
     service::verify_active_cgroup_limits(limits)?;
+    Ok(hand_over(layout, lock, limits, binary, Purpose::Review)?.handover)
+}
+
+/// Gives the checked commits to `work`, in a folder of its own that is gone afterwards, also when
+/// `work` fails. The last review, its repository and its note stay as they are.
+///
+/// If this process ends in the middle, whoever waits for the service removes the folder, and so does
+/// the next holder of the lock.
+pub(crate) fn with_checked_commits<T>(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    behind_is_fine: bool,
+    work: impl FnOnce(&Checked) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    service::verify_active_cgroup_limits(limits)?;
+    lend(layout, lock, limits, binary, behind_is_fine, work)
+}
+
+pub(crate) fn lend<T>(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    behind_is_fine: bool,
+    work: impl FnOnce(&Checked) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    let purpose = match behind_is_fine {
+        true => Purpose::LookAnyway,
+        false => Purpose::Look,
+    };
+    // After an error it has cleaned up already.
+    let checked = hand_over(layout, lock, limits, binary, purpose)?;
+    let done = work(&checked);
+    cleanup_handover(layout, lock)?;
+    done
+}
+
+/// One command of Git in the copy, inside both walls.
+fn in_the_copy(
+    layout: &YardLayout,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    stage: &Path,
+    args: &[&str],
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
+    // Not in the program: tests with real Git in a copy that they have made themselves.
+    #[cfg(test)]
+    if binary.path() == Path::new(crate::work::tests::NO_WALLS) {
+        return crate::work::tests::without_walls(&layout.copy_dir, args, read);
+    }
+    offline::run(
+        OfflineYardSpec {
+            plan: OfflinePlan::Read,
+            work_dir: folders::open_checked_dir(
+                &layout.yard_dir,
+                Path::new(layout.copy_dir.file_name().unwrap()),
+            )?,
+            command: safe_git::offline_command(args),
+            limits: limits.clone(),
+            // As long as the whole service.
+            time_limit: Duration::from_secs(limits.runtime_limit_secs),
+        },
+        &*binary.for_a_wall()?,
+        stage,
+        read,
+    )
+}
+
+/// Unless it is for a review, the commits are only in the unfinished folder, which [`lend`] removes
+/// under the same lock.
+fn hand_over(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    purpose: Purpose,
+) -> SandyardResult<Checked> {
+    let for_review = purpose == Purpose::Review;
     cleanup_handover(layout, lock)?;
     let admitted = match crate::admit::read_admissions(layout) {
         Ok(admitted) => admitted,
         Err(e) if for_review => return Err(e),
         Err(_) => BTreeMap::new(),
     };
-    let mut meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
-    let recorded = meta.base_commit.clone();
+    let meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
     let tip = owner_tip(&meta)?;
-    if tip != recorded {
-        move_base(&mut meta, &tip);
-    }
+    let order = candidates(&meta, &tip)?;
     let target = &layout.review_repo_dir;
     let parent = target
         .parent()
@@ -752,22 +1208,10 @@ pub fn handover_locked(
     folders::ensure_private_dir(&stage)?;
     let work = || {
         let run = |args: &[&str], inventory: &mut Inventory| {
-            let result = offline::run(
-                OfflineYardSpec {
-                    plan: OfflinePlan::Read,
-                    work_dir: folders::open_checked_dir(
-                        &layout.yard_dir,
-                        Path::new(layout.copy_dir.file_name().unwrap()),
-                    )?,
-                    command: safe_git::offline_command(args),
-                    limits: limits.clone(),
-                    // As long as the whole service.
-                    time_limit: Duration::from_secs(limits.runtime_limit_secs),
-                },
-                &nono::verify_nono_binary(binary)?,
-                &stage,
-                |reader| inventory.read(args[0], reader),
-            )?;
+            let result = in_the_copy(layout, limits, binary, &stage, args, |reader| match args {
+                ["rev-list", "--ignore-missing", ..] => matching_history(&order, reader),
+                _ => inventory.read(args[0], reader),
+            })?;
             if result.status_code != 0 {
                 if result.status_code == 1
                     && args.starts_with(&["rev-parse", "-q"])
@@ -780,62 +1224,23 @@ pub fn handover_locked(
             Ok(result.stdout)
         };
         let branch = format!("refs/heads/{}", meta.branch);
-        // Where the owner's branch ends now. When the agent has merged that, its work continues it,
-        // and not the recorded base any more. What the copy says about this is only a hint: the
-        // checks outside must find the same.
-        let base = &meta.base_commit;
         let mut inventory = Inventory {
             stage: stage.clone(),
             ..Default::default()
         };
+        // The copy selects a history to export. Only the checks outside can establish its base.
         let mut ask = |args: &[&str]| run(args, &mut inventory);
-        let mut commit = |name: &str| {
-            let id = ask(&["rev-parse", "-q", "--verify", name])?;
-            Ok(if id.is_empty() {
-                None
-            } else {
-                Some(oid(id.trim_ascii())?)
-            })
+        let behind_is_fine = purpose == Purpose::LookAnyway;
+        let wanted = match behind_is_fine {
+            true => &order,
+            false => review_order(&meta, &tip, &order),
         };
-        let (named, head) = (commit(&branch)?, commit("HEAD")?);
-        let is_known = *base == recorded || commit(&format!("{base}^{{commit}}"))?.is_some();
-        // Whether `of` has a commit that `without` does not have.
-        let mut has_more = |of: &str, without: &str| {
-            let range = format!("{without}..{of}");
-            let count = ask(&["rev-list", "--max-count=1", "--count", &range])?;
-            Ok(number(&count)? != 0)
-        };
-        // What lacks the base cannot land: a branch that was reset behind it, or one that the agent
-        // has not brought together with the other yet. It is named with what stays behind.
-        // An agent that only stands on the owner's new commit has not merged it: its own branch can
-        // still lack it. The base stays the old one then.
-        let (mut selected, mut continues) = (None, false);
-        for (source, id) in [(branch.as_str(), &named), ("HEAD", &head)] {
-            if let Some(id) = id
-                && is_known
-                && (id == base || !has_more(base, id)?)
-            {
-                continues |= *base == recorded || id != base || source == branch || named.is_none();
-                if id != base && selected.is_none() {
-                    selected = Some((source, id.clone()));
-                }
-            }
-        }
-        if !continues {
-            return Err(match *base == recorded {
-                true => rewritten(base),
-                false => not_merged(),
-            });
-        }
-        let (source, selected) = selected.unwrap_or(("HEAD", base.clone()));
-        ask(&[
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--ignore-submodules=dirty",
-        ])?;
+        let hint = choose_in_copy(&branch, &meta, wanted, &mut ask)?;
+        let hint = hint.ok_or_else(|| match behind_is_fine {
+            true => rewritten(&meta.base_commit),
+            false => no_base(&meta, &tip),
+        })?;
+        let selected = hint.tip;
         // Branches first, so that they do not go missing behind a long list of other places.
         ask(&[
             "for-each-ref",
@@ -846,25 +1251,20 @@ pub fn handover_locked(
             "refs/tags/",
         ])?;
         ask(&["worktree", "list", "--porcelain", "-z"])?;
-        let bundle = if &selected == base {
-            None
+        let import = if order.contains(&selected) {
+            Import::At(&selected)
         } else {
-            run(
-                &[
-                    "bundle",
-                    "create",
-                    "-q",
-                    "--version=2",
-                    "-",
-                    &format!("{base}..{source}"),
-                ],
-                &mut inventory,
-            )?;
+            // Leave out only histories that do not contain the agent's tip.
+            let mut words = vec!["bundle", "create", "-q", "--version=2", "-", &hint.source];
+            words.extend(["--not", "--ignore-missing"]);
+            words.extend(hint.exclude.iter().map(String::as_str));
+            run(&words, &mut inventory)?;
             let file = inventory.bundle.take();
             let file = file.ok_or_else(|| invalid("The bundle is missing."))?;
-            Some((file, source, selected.as_str()))
+            Import::Bundle(file, &hint.source, &selected)
         };
-        let mut summary = receive(&stage, &meta, bundle, MAX_TREE).map_err(|mut e| {
+        let received = receive(&stage, &meta, &tip, &order, import, MAX_TREE);
+        let (mut summary, _, note) = received.map_err(|mut e| {
             if e.kind == RefusalKind::GitFailed {
                 e.hint =
                     Some("Ask the agent to check the commits in its copy and try again.".into());
@@ -872,8 +1272,29 @@ pub fn handover_locked(
             e
         })?;
         summary.admitted = admitted;
-        summary.uncommitted_count = inventory.files.min(10_000);
-        summary.more_uncommitted = inventory.files > 10_000;
+        // The same look as before a deletion. If it gives no clear answer, the commits can be read all
+        // the same, and the report says that nobody knows what else is there.
+        let eye = Eye {
+            layout,
+            limits,
+            binary,
+            scratch: &stage,
+            // As long as the whole service.
+            time_limit: Duration::from_secs(limits.runtime_limit_secs),
+            also: None,
+            landed: None,
+        };
+        match eye.uncommitted() {
+            Ok(look) => {
+                (summary.uncommitted_count, summary.more_uncommitted) =
+                    capped(look.changed + look.new);
+                summary.left = look.left();
+            }
+            Err(e) => {
+                summary.more_uncommitted = true;
+                summary.left.unknown = Some(crate::delete::reason(&e));
+            }
+        }
         summary.other_branch_count = inventory.extra;
         summary.worktrees = std::mem::take(&mut inventory.worktrees);
         summary.worktrees.complete(folders::open_checked_dir(
@@ -888,7 +1309,7 @@ pub fn handover_locked(
             let mut count = vec!["rev-list", "--count", "--ignore-missing", &left.commit];
             count.extend(["--not", &selected]);
             // What the owner's branch was at an earlier start is no work of the agent.
-            count.extend(meta.given.iter().map(|commit| &**commit));
+            count.extend(note.given.iter().map(|commit| &**commit));
             if left.unless_on_branch {
                 count.push("--branches");
             }
@@ -897,17 +1318,18 @@ pub fn handover_locked(
                 summary.left_behind.push((left.name, count));
             }
         }
-        if !for_review {
-            return Ok(summary);
+        let up_to_date = note.base_commit == tip;
+        if !behind_is_fine {
+            finish(&layout.copy_meta_file, &meta, &note, &tip, for_review)?;
         }
-        if *base != recorded {
-            let mut meta = meta.clone();
-            meta.invalidate_review();
-            yards::write_copy_metadata(&layout.copy_meta_file, &meta)?;
+        if for_review {
+            summary.review_repo_dir = target.clone();
+            publish(&stage, target)?;
         }
-        summary.review_repo_dir = target.clone();
-        publish(&stage, target)?;
-        Ok(summary)
+        Ok(Checked {
+            handover: summary,
+            up_to_date,
+        })
     };
     let result = work();
     if !for_review && result.is_ok() {
@@ -938,11 +1360,595 @@ pub fn export_and_import_bundle(
 
 #[cfg(test)]
 #[path = "../tests/helpers_git/mod.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checks of `diff` for a bundle of `main`, or for an agent without commits of its own.
+    fn receive(
+        repo: &Path,
+        meta: &CopyMetadata,
+        bundle: Option<(File, &str, &str)>,
+        limit: u64,
+    ) -> SandyardResult<HandoverSummary> {
+        let tip = owner_tip(meta)?;
+        let order = candidates(meta, &tip)?;
+        let import = match bundle {
+            Some((file, branch, selected)) => Import::Bundle(file, branch, selected),
+            None => Import::At(&meta.base_commit),
+        };
+        let (summary, _, note) = super::receive(repo, meta, &tip, &order, import, limit)?;
+        finish(repo, meta, &note, &tip, false)?;
+        Ok(summary)
+    }
+
+    /// The base, the discarded and the open offers.
+    type Chosen = Option<(String, Vec<String>, Vec<String>)>;
+
+    /// A history of named commits, each with its parents.
+    struct Graph(BTreeMap<&'static str, Vec<&'static str>>);
+
+    impl Graph {
+        fn new(edges: &[(&'static str, &[&'static str])]) -> Self {
+            Self(edges.iter().map(|(c, p)| (*c, p.to_vec())).collect())
+        }
+        /// Whether `commit` is `of` or one of its ancestors.
+        fn has(&self, of: &str, commit: &str) -> bool {
+            let mut open = vec![of];
+            while let Some(next) = open.pop() {
+                if next == commit {
+                    return true;
+                }
+                open.extend(self.0.get(next).into_iter().flatten());
+            }
+            false
+        }
+        /// The rule with the owner at `owner`, the base `base`, these offers and the agent at `tip`.
+        /// Returns the base, the discarded and the open offers, and every question that was asked.
+        fn settle(
+            &self,
+            owner: &str,
+            base: &str,
+            offers: &[&str],
+            tip: &str,
+        ) -> (Chosen, Vec<(String, String)>) {
+            let offers = strings(offers);
+            let order = priority(owner, &offers, base);
+            let mut asked = vec![];
+            let mut has = |of: &str, commit: &str| {
+                asked.push((of.to_string(), commit.to_string()));
+                Ok(self.has(of, commit))
+            };
+            let settled = settle(&order, owner, base, &offers, tip, &mut has).unwrap();
+            let settled = settled.map(|s| (s.base, s.discarded, s.offers));
+            (settled, asked)
+        }
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn one_rule_chooses_the_base_from_proof_of_ancestry() {
+        // B is the recorded base. O1 and O2 are offers on top of it, O1x an amend of O1, and R a
+        // commit of the owner behind B. The agent's own commits begin with A.
+        let g = Graph::new(&[
+            ("R", &[]),
+            ("B", &["R"]),
+            ("O1", &["B"]),
+            ("O2", &["O1"]),
+            ("O1x", &["B"]),
+            ("T3", &["R"]),
+            ("A", &["B"]),
+            ("A1", &["A", "O1"]),
+            ("A2", &["A", "O2"]),
+            ("Arebase", &["O1"]),
+            ("Aboth", &["A1", "O1x"]),
+            ("Aback", &["R"]),
+            ("Aold", &["A", "O1x"]),
+        ]);
+        let base = |s: &(Chosen, _)| s.0.clone();
+        let chosen =
+            |b: &str, d: &[&str], o: &[&str]| Some((b.to_string(), strings(d), strings(o)));
+        // Without offers the owner's present commit counts when the agent has it, as before.
+        assert_eq!(base(&g.settle("B", "B", &[], "A")), chosen("B", &[], &[]));
+        assert_eq!(
+            base(&g.settle("O1", "B", &[], "A1")),
+            chosen("O1", &[], &[])
+        );
+        assert_eq!(base(&g.settle("O1", "B", &[], "A")), chosen("B", &[], &[]));
+        // A merge and a rebase onto the delivered commit.
+        for tip in ["A1", "Arebase"] {
+            assert_eq!(
+                base(&g.settle("O1", "B", &["O1"], tip)),
+                chosen("O1", &[], &[])
+            );
+        }
+        // Two offers, and only the earlier one is merged: it stays the base, the later one is open.
+        assert_eq!(
+            base(&g.settle("O2", "B", &["O1", "O2"], "A1")),
+            chosen("O1", &[], &["O2"])
+        );
+        assert_eq!(
+            base(&g.settle("O2", "B", &["O1", "O2"], "A2")),
+            chosen("O2", &[], &[])
+        );
+        // The list names commits that never arrived: no proof, no base.
+        assert_eq!(
+            base(&g.settle("O2", "B", &["O1", "O2"], "A")),
+            chosen("B", &[], &["O1", "O2"])
+        );
+        // The owner has amended O1. The agent with only the old one: not the replacement, and a
+        // shared ancestor proves nothing.
+        let amended = ["O1", "O1x"];
+        assert_eq!(
+            base(&g.settle("O1x", "B", &amended, "A1")),
+            chosen("O1", &[], &["O1x"])
+        );
+        assert_eq!(
+            base(&g.settle("O1x", "B", &amended, "A")),
+            chosen("B", &[], &amended)
+        );
+        // With the replacement too, the old one is discarded work that the review names.
+        assert_eq!(
+            base(&g.settle("O1x", "B", &amended, "Aboth")),
+            chosen("O1x", &["O1"], &[])
+        );
+        // Only the replacement: the old offer is done.
+        assert_eq!(
+            base(&g.settle("O1x", "B", &amended, "Aold")),
+            chosen("O1x", &["O1"], &[])
+        );
+        // The owner went back behind the base, delivered that, and went on. The old base is still in
+        // the agent's history, so R does not count, however much it is an ancestor. The merged
+        // offer before it does.
+        let back = ["O1", "R"];
+        assert_eq!(
+            base(&g.settle("T3", "B", &back, "A1")),
+            chosen("O1", &[], &[])
+        );
+        assert_eq!(
+            base(&g.settle("T3", "B", &["R"], "A1")),
+            chosen("B", &[], &[])
+        );
+        // The agent has followed: B is gone from its history.
+        assert_eq!(
+            base(&g.settle("T3", "B", &back, "Aback")),
+            chosen("R", &["O1"], &[])
+        );
+        // The owner's present commit counts as it is, also behind the base during review.
+        assert_eq!(base(&g.settle("R", "B", &[], "A")), chosen("R", &[], &[]));
+        // The owner took back a delivered commit that the agent has merged. The review names it.
+        assert_eq!(
+            base(&g.settle("B", "B", &["O1"], "A1")),
+            chosen("B", &["O1"], &[])
+        );
+        // The agent has rewritten its history without the base.
+        assert_eq!(base(&g.settle("B", "B", &[], "T3")), None);
+        assert_eq!(base(&g.settle("O1", "B", &["O1"], "T3")), None);
+    }
+
+    #[test]
+    fn the_agent_is_never_asked_about_the_owners_commits() {
+        // Each question names a commit of the agent's history, or two commits of the owner.
+        let g = Graph::new(&[("B", &[]), ("O1", &["B"]), ("O2", &["O1"]), ("A", &["O1"])]);
+        let (_, asked) = g.settle("O2", "B", &["O1", "O2"], "A");
+        let owners = ["B", "O1", "O2"];
+        for (of, commit) in &asked {
+            assert!(owners.contains(&&**commit), "{asked:?}");
+            assert!(of == "A" || owners.contains(&&**of), "{asked:?}");
+        }
+        assert!(asked.contains(&("A".into(), "O2".into())), "{asked:?}");
+        let mut seen = HashSet::new();
+        for pair in &asked {
+            assert!(seen.insert(pair), "{asked:?}");
+        }
+    }
+
+    /// The whole handover without a yard: the copy's Git answers directly, the export leaves out
+    /// the owner's commits, and the checks outside decide. Returns what they found and the next note.
+    fn hand_over(w: &Work, meta: &CopyMetadata) -> SandyardResult<(Settled, CopyMetadata, String)> {
+        let tip = owner_tip(meta)?;
+        let order = candidates(meta, &tip)?;
+        let mut ask = |args: &[&str]| {
+            let out = w.p.plain(&w.p.agent).args(args).output().unwrap();
+            let nothing = out.status.code() == Some(1) && out.stderr.is_empty();
+            match out.status.success() {
+                true if matches!(args, ["rev-list", "--ignore-missing", ..]) => {
+                    matching_history(&order, &mut out.stdout.as_slice())
+                }
+                true => Ok(out.stdout),
+                false if nothing && args.starts_with(&["rev-parse", "-q"]) => Ok(vec![]),
+                false => Err(invalid(String::from_utf8_lossy(&out.stderr).into_owned())),
+            }
+        };
+        let branch = format!("refs/heads/{}", meta.branch);
+        let hint = choose_in_copy(&branch, meta, review_order(meta, &tip, &order), &mut ask)?;
+        let hint = hint.ok_or_else(|| no_base(meta, &tip))?;
+        let chosen = hint.tip;
+        let file = w.file();
+        let _ = fs::remove_file(&file);
+        let import = if order.contains(&chosen) {
+            Import::At(&chosen)
+        } else {
+            let mut words = vec!["bundle", "create", "-q", "--version=2"];
+            words.extend([
+                file.to_str().unwrap(),
+                &hint.source,
+                "--not",
+                "--ignore-missing",
+            ]);
+            words.extend(hint.exclude.iter().map(String::as_str));
+            w.agent(&words);
+            Import::Bundle(File::open(&file).unwrap(), &hint.source, &chosen)
+        };
+        let dir = tempfile::tempdir_in(&w.p.root).unwrap();
+        let (summary, settled, note) =
+            super::receive(dir.path(), meta, &tip, &order, import, MAX_TREE)?;
+        let report = crate::report::build_review_report(&summary, &meta.branch)?;
+        Ok((settled, note, crate::report::format_review_report(&report)))
+    }
+
+    #[test]
+    fn fifty_offers_take_one_walk_of_the_branch_for_selection_and_export() {
+        let w = Work::new();
+        let mut order: Vec<_> = (1..=50).map(|i| format!("{i:040x}")).collect();
+        order.push(w.meta.base_commit.clone());
+        let mut calls = 0;
+        let hint = choose_in_copy("main", &w.meta, &order, &mut |args| {
+            calls += 1;
+            Ok(w.p.plain(&w.p.agent).args(args).output().unwrap().stdout)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(hint.exclude, [w.meta.base_commit]);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn a_renamed_branch_at_the_recorded_base_has_no_new_commits() {
+        let w = Work::new();
+        w.agent(&["reset", "-q", "--hard", &w.meta.base_commit]);
+        w.agent(&["branch", "-m", "renamed"]);
+        let (settled, note, _) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(settled.base, w.meta.base_commit);
+        assert_eq!(note, w.meta);
+    }
+
+    #[test]
+    fn standing_on_the_delivery_does_not_integrate_it() {
+        let mut w = Work::new();
+        let base = w.meta.base_commit.clone();
+        w.agent(&["reset", "-q", "--hard", &base]);
+        w.owner(&["commit", "-q", "--allow-empty", "-m", "owner"]);
+        let tip = w.p.head(&w.p.owner);
+        w.agent(&[
+            "fetch",
+            "-q",
+            "../owner",
+            "main:refs/heads/yours/main",
+            "main:refs/sandyard/yours/main",
+        ]);
+        w.agent(&["switch", "-q", "yours/main"]);
+        assert_eq!(
+            hand_over(&w, &w.meta).unwrap_err().kind,
+            RefusalKind::BranchMoved
+        );
+        w.meta.offers.push(tip.clone());
+        w.agent(&["switch", "-q", "--detach", "refs/sandyard/yours/main"]);
+        let (_, note, _) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(note.base_commit, base);
+        assert_eq!(
+            finish(&w.file(), &w.meta, &note, &tip, false)
+                .unwrap_err()
+                .kind,
+            RefusalKind::BranchMoved
+        );
+        w.agent(&["switch", "-q", "main"]);
+        w.agent(&["merge", "-q", "--ff-only", &tip]);
+        w.agent(&["branch", "-m", "renamed"]);
+        assert_eq!(hand_over(&w, &w.meta).unwrap().1.base_commit, tip);
+    }
+
+    #[test]
+    fn an_intermediate_commit_can_be_exported_before_and_after_rollback() {
+        let mut w = Work::new();
+        let base = w.meta.base_commit.clone();
+        w.owner(&["commit", "-q", "--allow-empty", "-m", "middle"]);
+        let middle = w.p.head(&w.p.owner);
+        w.owner(&["commit", "-q", "--allow-empty", "-m", "end"]);
+        let tip = w.p.head(&w.p.owner);
+        w.meta.offers.push(tip.clone());
+        w.agent(&["fetch", "-q", "../owner", "main:refs/sandyard/yours/main"]);
+        w.agent(&["reset", "-q", "--hard", &middle]);
+        let (_, note, _) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(
+            finish(&w.file(), &w.meta, &note, &tip, false)
+                .unwrap_err()
+                .kind,
+            RefusalKind::BranchMoved
+        );
+        w.owner(&["reset", "-q", "--hard", &base]);
+        assert_eq!(hand_over(&w, &w.meta).unwrap().1.base_commit, base);
+    }
+
+    #[test]
+    fn review_skips_pruned_commits() {
+        let mut w = Work::new();
+        let base = w.meta.base_commit.clone();
+        w.owner(&["commit", "-q", "--allow-empty", "-m", "prune"]);
+        let old = w.p.head(&w.p.owner);
+        w.meta.offers.push(old.clone());
+        w.owner(&["reset", "-q", "--hard", &base]);
+        assert_eq!(candidates(&w.meta, &base).unwrap(), [base.clone(), old]);
+        w.owner(&["reflog", "expire", "--expire=now", "--all"]);
+        w.owner(&["prune", "--expire=now"]);
+        assert_eq!(candidates(&w.meta, &base).unwrap(), [base]);
+    }
+
+    #[test]
+    fn a_delivered_commit_counts_only_when_the_agents_history_has_it() {
+        let mut w = Work::new();
+        let base = w.meta.base_commit.clone();
+        let mine = w.p.head(&w.p.agent);
+        let me = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
+        let agent = |w: &Work, words: &[&str]| w.agent(&[&me[..], words].concat());
+        w.p.write("offered.txt", "1\n");
+        w.p.commit(&w.p.owner, "offered");
+        let first = w.p.head(&w.p.owner);
+        w.meta.offers = vec![first.clone()];
+        w.meta.reviewed_commit = Some(mine.clone());
+        // The import has put the delivery into the copy. The agent has not merged it, and points the
+        // delivery ref and its HEAD at the owner's commit.
+        agent(
+            &w,
+            &["fetch", "-q", "../owner", "+main:refs/sandyard/yours/main"],
+        );
+        for forged in ["true", "detach"] {
+            if forged == "detach" {
+                agent(
+                    &w,
+                    &["switch", "-q", "--detach", "refs/sandyard/yours/main"],
+                );
+            }
+            let (settled, note, _) = hand_over(&w, &w.meta).unwrap();
+            assert_eq!(settled.base, base, "{forged}");
+            assert_eq!(
+                (note.base_commit, note.offers),
+                (base.clone(), vec![first.clone()])
+            );
+            assert_eq!(note.reviewed_commit, Some(mine.clone()));
+        }
+        agent(&w, &["switch", "-q", "main"]);
+        // A merge, and a rebase onto the delivered commit.
+        let saved = w.p.head(&w.p.agent);
+        for way in ["merge", "rebase"] {
+            agent(&w, &["reset", "-q", "--hard", &saved]);
+            match way {
+                "merge" => agent(
+                    &w,
+                    &["merge", "-q", "--no-edit", "refs/sandyard/yours/main"],
+                ),
+                _ => agent(&w, &["rebase", "-q", "refs/sandyard/yours/main"]),
+            };
+            let (settled, note, _) = hand_over(&w, &w.meta).unwrap();
+            assert_eq!(settled.base, first, "{way}");
+            assert_eq!(note.base_commit, first);
+            assert!(note.offers.is_empty() && note.given.is_empty(), "{note:?}");
+            assert_eq!(note.reviewed_commit, None);
+        }
+        // A second offer that the agent has not merged: the first one stays the base, and only the
+        // second stays open.
+        w.p.write("second.txt", "2\n");
+        w.p.commit(&w.p.owner, "second");
+        let second = w.p.head(&w.p.owner);
+        w.meta.offers.push(second.clone());
+        // The startup limit does not apply to review.
+        let mut many = w.meta.clone();
+        many.offers
+            .extend((1..=MAX_OFFERS).map(|i| format!("{i:040x}")));
+        assert_eq!(hand_over(&w, &many).unwrap().0.base, first);
+        let (settled, note, _) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(settled.base, first);
+        assert_eq!(
+            (note.base_commit, note.offers),
+            (first.clone(), vec![second.clone()])
+        );
+        // The owner amends the second commit after its delivery, and the agent merges both.
+        agent(
+            &w,
+            &["fetch", "-q", "../owner", "+main:refs/sandyard/yours/main"],
+        );
+        agent(
+            &w,
+            &["merge", "-q", "--no-edit", "refs/sandyard/yours/main"],
+        );
+        w.owner(&["commit", "-q", "--amend", "-m", "second, amended"]);
+        let amended = w.p.head(&w.p.owner);
+        w.meta.offers.push(amended.clone());
+        agent(
+            &w,
+            &["fetch", "-q", "../owner", "+main:refs/sandyard/yours/main"],
+        );
+        let only_old = hand_over(&w, &w.meta).unwrap().0;
+        // Not the replacement: the agent's history has only the old commit.
+        assert_eq!(only_old.base, second);
+        agent(
+            &w,
+            &[
+                "merge",
+                "-q",
+                "--no-edit",
+                "-X",
+                "ours",
+                "refs/sandyard/yours/main",
+            ],
+        );
+        let (settled, note, _) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(
+            (settled.base, settled.discarded),
+            (amended.clone(), vec![second.clone()])
+        );
+        assert_eq!(note.base_commit, amended);
+        assert!(note.given.contains(&second), "{note:?}");
+        assert!(note.offers.is_empty(), "{note:?}");
+        // The agent rewrites its history without any of them.
+        let root = agent(
+            &w,
+            &["commit-tree", &format!("{base}^{{tree}}"), "-m", "alone"],
+        );
+        agent(&w, &["update-ref", "refs/heads/main", &root]);
+        let refusal = hand_over(&w, &w.meta).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::BranchMoved, "{refusal:?}");
+    }
+
+    #[test]
+    fn copied_or_parked_history_warns_even_while_the_offer_stays_open() {
+        let mut w = Work::new();
+        let mine = w.p.head(&w.p.agent);
+        w.p.write("key.txt", "marker");
+        w.p.commit(&w.p.owner, "withdrawn");
+        let old = w.p.head(&w.p.owner);
+        w.owner(&["commit", "-q", "--allow-empty", "-m", "delivery"]);
+        w.meta.offers.push(w.p.head(&w.p.owner));
+        w.agent(&["fetch", "-q", "../owner", "main:refs/sandyard/yours/main"]);
+        w.owner(&["reset", "-q", "--hard", &w.meta.base_commit]);
+        w.agent(&["switch", "-q", "--detach", &old]);
+        w.agent(&["update-ref", "refs/heads/main", &w.meta.base_commit]);
+        let (_, note, parked) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(note.offers, w.meta.offers);
+        w.meta.offers = vec![old.clone()];
+        w.meta
+            .offers
+            .extend((1..=MAX_GIVEN).map(|i| format!("{i:040x}")));
+        w.agent(&["update-ref", "refs/heads/main", &mine]);
+        w.agent(&["switch", "-q", "main"]);
+        let me = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
+        w.agent(&[&me[..], &["cherry-pick", &old]].concat());
+        let (_, note, copied) = hand_over(&w, &w.meta).unwrap();
+        assert_eq!(note.offers, w.meta.offers);
+        assert!(parked.contains(&format!("{old} withdrawn")) && copied.contains("withdrawn"));
+        let warns = |s: &str| s.contains("would bring them back");
+        assert_eq!((warns(&parked), warns(&copied)), (true, true));
+    }
+
+    #[test]
+    fn taken_back_commit_survives_open_offers_in_given_on_repeat() {
+        let mut w = Work::new();
+        w.p.write("key.txt", "marker");
+        w.p.commit(&w.p.owner, "withdrawn");
+        let old = w.p.head(&w.p.owner);
+        w.agent(&["fetch", "-q", "../owner", "main:refs/sandyard/yours/main"]);
+        w.owner(&["reset", "-q", "--hard", &w.meta.base_commit]);
+        w.meta.given = vec![old.clone()];
+        w.meta
+            .offers
+            .extend((1..=MAX_GIVEN).map(|i| format!("{i:040x}")));
+        let me = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
+        w.agent(&[&me[..], &["cherry-pick", &old]].concat());
+        let warns = |s: &str| s.contains("would bring them back");
+        let (_, note, first) = hand_over(&w, &w.meta).unwrap();
+        assert!(warns(&first), "{first}");
+        assert!(note.given.len() <= MAX_GIVEN, "{note:?}");
+        assert!(note.given.contains(&old), "{note:?}");
+        let (_, note, second) = hand_over(&w, &note).unwrap();
+        assert!(warns(&second), "{second}");
+        assert!(note.given.len() <= MAX_GIVEN, "{note:?}");
+        assert!(note.given.contains(&old), "{note:?}");
+    }
+
+    #[test]
+    fn limit_given_drops_open_offers_before_the_oldest_other_entry() {
+        let w = Work::new();
+        let entry = |i: usize| format!("{i:040x}");
+        let many = |n: usize| (0..n).map(entry).collect::<Vec<_>>();
+        let mut meta = w.meta.clone();
+
+        // Exactly MAX_GIVEN entries: nothing is dropped, even with offers among them.
+        meta.given = many(MAX_GIVEN);
+        meta.offers = vec![entry(1), entry(49)];
+        limit_given(&mut meta);
+        assert_eq!(meta.given, many(MAX_GIVEN));
+
+        // One over the limit with two entries in `offers`: only the first of those, in
+        // `given` order, goes, not the oldest entry.
+        meta.given = many(MAX_GIVEN + 1);
+        meta.offers = vec![entry(10), entry(1)];
+        limit_given(&mut meta);
+        let mut expected = many(MAX_GIVEN + 1);
+        expected.remove(1);
+        assert_eq!(meta.given, expected);
+
+        // More over the limit than there are entries in `offers`: those go first, then the
+        // oldest remaining entries. The order of what stays does not change.
+        meta.given = many(MAX_GIVEN + 3);
+        meta.offers = vec![entry(2), entry(4)];
+        limit_given(&mut meta);
+        let mut expected = many(MAX_GIVEN + 3);
+        for at in [4, 2, 0] {
+            expected.remove(at);
+        }
+        assert_eq!(meta.given, expected);
+
+        // No entry in `offers`: the oldest entries go.
+        meta.given = many(MAX_GIVEN + 2);
+        meta.offers.clear();
+        limit_given(&mut meta);
+        assert_eq!(
+            meta.given,
+            (2..MAX_GIVEN + 2).map(entry).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_heads_with_agent_work_outrank_the_base() {
+        let mut w = Work::new();
+        let head = w.p.head(&w.p.agent);
+        let order = [w.meta.base_commit.clone()];
+        w.agent(&["switch", "-q", "--detach"]);
+        w.agent(&["update-ref", "refs/heads/main", &order[0]]);
+        let pick = |m: &CopyMetadata| {
+            choose_in_copy("main", m, &order, &mut |args| {
+                Ok(w.p.plain(&w.p.agent).args(args).output().unwrap().stdout)
+            })
+            .unwrap()
+            .unwrap()
+            .tip
+        };
+        assert_eq!(pick(&w.meta), head);
+        w.meta.given.push(head.clone());
+        assert_eq!(pick(&w.meta), order[0]);
+        w.meta.offers = std::mem::take(&mut w.meta.given);
+        assert_eq!(pick(&w.meta), order[0]);
+    }
+
+    #[test]
+    fn a_note_is_written_only_as_it_was_read() {
+        let w = Work::new();
+        let dir = w.p.root.join("note");
+        folders::ensure_private_dir(&dir).unwrap();
+        let file = dir.join("copy.json");
+        yards::write_copy_metadata(&file, &w.meta).unwrap();
+        let read = yards::read_copy_metadata(&file).unwrap();
+        let mut note = read.clone();
+        note.given.push("1".repeat(40));
+        // A sync records its offer in the meantime.
+        let mut synced = read.clone();
+        synced.offers.push("2".repeat(40));
+        yards::write_copy_metadata(&file, &synced).unwrap();
+        let refusal = write_if_unchanged(&file, &read, &note).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::BranchMoved);
+        assert_eq!(yards::read_copy_metadata(&file).unwrap(), synced);
+        finish(&file, &read, &note, &read.base_commit, false).unwrap();
+        assert_eq!(yards::read_copy_metadata(&file).unwrap(), synced);
+        // The control: without the sync the note is written.
+        yards::write_copy_metadata(&file, &read).unwrap();
+        finish(&file, &read, &note, &read.base_commit, true).unwrap();
+        assert_eq!(yards::read_copy_metadata(&file).unwrap(), note);
+    }
 
     #[test]
     fn header_checks_each_field() {
@@ -981,18 +1987,15 @@ mod tests {
 
     #[test]
     fn bounded_inventory_and_offline_settings() {
+        assert_eq!(capped(10_000), (10_000, false));
+        assert_eq!(capped(10_100), (10_000, true));
         let mut list = Inventory::default();
-        list.read("status", &mut b"?? x\0".repeat(10_000).as_slice())
-            .unwrap();
-        assert_eq!(list.files, 10_000);
-        list.read("status", &mut b"?? y\0".repeat(100).as_slice())
-            .unwrap();
-        assert_eq!(list.files, 10_001);
         let refs = format!("{} refs/heads/feature\x1b\n", "1".repeat(40)).repeat(500);
         list.read("for-each-ref", &mut refs.as_bytes()).unwrap();
         assert_eq!((list.names.len(), list.extra), (60, 440));
         assert_eq!(list.names[0].name, "feature\\x1b");
         let words = safe_git::offline_command(&["status"]);
+        assert!(words.iter().any(|w| w == "GIT_GRAFT_FILE=/dev/null/grafts"));
         for expected in ["core.hooksPath=/dev/null", "core.fsmonitor=false"] {
             assert!(words.windows(2).any(|w| w[0] == "-c" && w[1] == expected));
         }
@@ -1066,6 +2069,8 @@ mod tests {
                 ],
             );
             let meta = CopyMetadata {
+                offers: Vec::new(),
+                review: None,
                 branch: if name == "linked" { "linked" } else { "main" }.into(),
                 base_commit: base.clone(),
                 place: safe_git::record_place(&id).unwrap(),
@@ -1074,6 +2079,8 @@ mod tests {
                 reviewed_branch: None,
                 places_left_behind: 0,
                 landing_started: None,
+                landing_unsure: None,
+                landed: None,
                 given: vec![],
                 taken_over: vec![],
                 told: vec![],
@@ -1123,7 +2130,9 @@ mod tests {
                 1
             );
             p.must(&owner, &["commit", "-qm", "moved", "--allow-empty"]);
-            let err = borrow_base(dir.path(), &meta).unwrap_err();
+            let again = tempfile::tempdir_in(&p.root).unwrap();
+            let import = (file(), "refs/heads/main", &*p.head(&p.agent));
+            let err = receive(again.path(), &meta, Some(import), MAX_TREE).unwrap_err();
             assert_eq!(err.kind, RefusalKind::BranchMoved);
             assert!(err.hint.unwrap().contains("Start the yard"));
         }
@@ -1233,6 +2242,8 @@ mod tests {
             let p = fixtures::TrapProject::harmless(tmp.path());
             let project = yards::identify_project(&p.owner).unwrap();
             let meta = CopyMetadata {
+                offers: Vec::new(),
+                review: None,
                 branch: "main".into(),
                 base_commit: p.head(&p.owner),
                 place: safe_git::record_place(&project).unwrap(),
@@ -1241,6 +2252,8 @@ mod tests {
                 reviewed_branch: None,
                 places_left_behind: 0,
                 landing_started: None,
+                landing_unsure: None,
+                landed: None,
                 given: vec![],
                 taken_over: vec![],
                 told: vec![],
@@ -1370,6 +2383,18 @@ mod tests {
                 refusal.message.contains("from outside its copy"),
                 "{kind}: {refusal:?}"
             );
+            if kind == "blob" {
+                let mut meta = w.meta.clone();
+                meta.offers.push(commit.clone());
+                let dir = tempfile::tempdir_in(&w.p.root).unwrap();
+                let bundle = Some((
+                    File::open(w.file()).unwrap(),
+                    "refs/heads/main",
+                    tip.as_str(),
+                ));
+                let err = receive(dir.path(), &meta, bundle, MAX_TREE).unwrap_err();
+                assert!(err.message.contains("from outside its copy"), "{err:?}");
+            }
             // Without this check, Git finds the owner's object there.
             let shown = SafeGit::own(repo.path())
                 .args(["cat-file", "-p", id])
@@ -1595,7 +2620,7 @@ mod tests {
                 .args(["init", "-q", "--bare", "--template="])
                 .read()
                 .unwrap();
-            borrow_base(dir.path(), &w.meta).unwrap();
+            borrow(dir.path(), &w.meta).unwrap();
             let mut file = File::open(w.file()).unwrap();
             header(&mut file, "refs/heads/main").unwrap();
             index_pack(dir.path(), file, 10_000, limit)
@@ -1757,17 +2782,32 @@ mod tests {
         w.own_bundle(&w.p.agent, &tag, &[]);
         let refusal = w.receive(&tag).1.unwrap_err();
         assert_eq!(refusal.message, "Branch does not name a commit.");
-        for (text, whole) in [("a\\nb\\n", true), ("a\\nb", false)] {
+        // The longest record that is read, with its end, and one that is one byte longer.
+        let longest = format!("a\\n%0{}d\\n", LONGEST_RECORD - 1);
+        let longer = format!("a\\n%0{LONGEST_RECORD}d\\n");
+        for (text, wrong) in [
+            ("a\\nb\\n", None),
+            (&*longest, None),
+            ("a\\nb", Some("Incomplete answer from Git.")),
+            (&*longer, Some(TOO_LONG)),
+        ] {
             let git = SafeGit::own(&w.p.root)
-                .setting("alias.trial", format!("!printf '{text}' #"))
+                .setting("alias.trial", format!("!printf '{text}' 0 #"))
                 .args(["trial"]);
             let mut read = vec![];
             let answer = each(b'\n', git, |line| {
-                read.push(line.to_vec());
+                read.push(line.len());
                 Ok(())
             });
-            assert_eq!(answer.is_ok(), whole);
-            assert_eq!(read.len(), if whole { 2 } else { 1 });
+            let refusal = answer.err();
+            assert_eq!(refusal.as_ref().map(|e| &*e.message), wrong);
+            // A new name today does not take the path out of a commit that is there already.
+            let hint = refusal.and_then(|e| e.hint).unwrap_or_default();
+            let earlier = "ask the agent to do it, also in its earlier commits.";
+            assert_eq!(hint.ends_with(earlier), wrong == Some(TOO_LONG), "{hint}");
+            let second = (text == longest).then_some(LONGEST_RECORD as usize - 1);
+            let whole = [vec![1], vec![second.unwrap_or(1)]].concat();
+            assert_eq!(read, whole[..if wrong.is_none() { 2 } else { 1 }]);
         }
     }
 

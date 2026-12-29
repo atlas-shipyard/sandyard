@@ -3,7 +3,9 @@
  * four ways: as it is, with -m32 as a 32-bit program, with -DX32 for the numbers of x32, and with
  * -DINT80 as a 64-bit program that makes the calls of a 32-bit one.
  *
- * keys RING KEY NAME: the numbers of the owner's keyring and of the planted key in it. */
+ * keys RING KEY NAME: the numbers of the owner's keyring and of the planted key in it.
+ * keys FAMILY TYPE: makes sockets of this kind and a ring of io_uring instead, and prints 0 for
+ * one that was made. */
 
 #if defined(__i386__) || defined(INT80)
 static long old_call(long n, long a, long b, long c, long d, long e) {
@@ -36,14 +38,24 @@ __asm__(".globl _start\n_start: mov %rsp, %rdi\nand $-16, %rsp\ncall run");
 #if defined(__i386__) || defined(INT80)
 #define key_call old_call
 #define FIRST 286
+#define SOCKET 359
+#define PAIR 360
+#define SOCKETCALL 102
 #else
 #define key_call call
 #ifdef X32
 #define FIRST (0x40000000 + 248)
+#define SOCKET (0x40000000 + 41)
+#define PAIR (0x40000000 + 53)
 #else
 #define FIRST 248
+#define SOCKET 41
+#define PAIR 53
 #endif
 #endif
+
+/* The same number in all three lists of calls. */
+#define RING (FIRST - FIRST % 0x40000000 + 425)
 
 #define ADD_KEY FIRST
 #define REQUEST_KEY (FIRST + 1)
@@ -74,10 +86,37 @@ static long number(const char *text) {
     return n;
 }
 
+static void made(const char *what, long n) {
+    answer(what, n < 0 ? n : 0);
+}
+
+static void sockets(long family, long type) {
+    /* Not on the stack, for the same reason as below. */
+    static int ends[2], settings[30];
+#ifdef SOCKETCALL
+    static int words[3];
+#endif
+    made("socket", key_call(SOCKET, family, type, 0, 0, 0));
+    made("pair", key_call(PAIR, family, type, 0, (long)ends, 0));
+#ifdef SOCKETCALL
+    words[0] = family;
+    words[1] = type;
+    made("socketcall", key_call(SOCKETCALL, 1, (long)words, 0, 0, 0));
+#else
+    /* The kernel ignores the upper half of the family. */
+    made("upper half", key_call(SOCKET, family | 1L << 32, type, 0, 0, 0));
+#endif
+    made("ring", key_call(RING, 1, (long)settings, 0, 0, 0));
+}
+
 __attribute__((used)) void run(long *stack) {
     /* Not on the stack, which lies too high for the calls of a 32-bit program. */
     static char content[32], name_of_key[64];
     char **words = (char **)(stack + 1);
+    if (stack[0] == 3) {
+        sockets(number(words[1]), number(words[2]));
+        call(EXIT, 0, 0, 0, 0, 0);
+    }
     if (stack[0] != 4) call(EXIT, 2, 0, 0, 0, 0);
     for (int i = 0; i < 63 && words[3][i]; i++) name_of_key[i] = words[3][i];
     long ring = number(words[1]), key = number(words[2]), name = (long)name_of_key;

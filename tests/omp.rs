@@ -36,15 +36,25 @@ fn key_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-fn add_test_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) -> SandyardResult<()> {
+/// `sandyard key add --project PROJECT`, with the key on its standard input.
+fn add_test_key(
+    paths: &SandyardPaths,
+    project: &Path,
+    binding: &KeyBinding,
+    key: &str,
+) -> SandyardResult<()> {
+    // A start that comes later finds no older store.
+    sandyard::upgrade::require(paths).unwrap();
     let mut input = std::io::Cursor::new(format!("{key}\n").into_bytes());
-    sandyard::keys::run_key_add_with(
+    sandyard::keys::run_key_add_scoped_with(
         paths,
         binding,
+        &[project.to_owned()],
         false,
         &mut input,
         &mut std::io::sink(),
         &mut std::io::sink(),
+        None,
         None,
     )
 }
@@ -68,6 +78,7 @@ fn omp_sign_in_servers_cannot_hold_a_key() {
         for host in [host.to_owned(), format!("eu.{host}"), host.to_uppercase()] {
             let err = add_test_key(
                 &paths,
+                dir.path(),
                 &binding("openai", &host, "Authorization"),
                 "openai-made-up",
             )
@@ -542,6 +553,7 @@ fn real_omp() {
     let real_key = "sk-made-up-test-key-0123456789abcdef0123456789abcdef";
     add_test_key(
         &paths,
+        &owner.base.join("project"),
         &binding("openai", "api.openai.com", "Authorization"),
         real_key,
     )

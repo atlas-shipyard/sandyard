@@ -1,14 +1,18 @@
 # Runs in the new copy, in an offline yard that sees nothing else. The owner's bundle is the input.
 # Words:
 #   how      `merge`, or `give`: only put the owner's branch beside the agent's. `busy` is the same
-#            when the agent is in the middle of something.
+#            when the agent is in the middle of something. `again`: put landed commits of the agent
+#            onto the owner's branch.
 #   new ref  the owner's new commit, and their branch.
 #   ours     the commits of the owner that the copy has got before, the base first.
 #   locked   the protected places.
+#   again    only for `again`: where the landing ended, and the agent's commits of it, each after its
+#            parents.
 # and then the start of every Git command. Ends with 10 and the list of files at a conflict, with 11
-# when files are in the way, and with 13 when the branch is open in another worktree.
-how=$1 new=$2 ref=$3 ours=$4 locked=$5
-shift 5
+# when files are in the way, with 13 when the branch is open in another worktree, and with 14 when it is
+# not certain that only the agent's own changes come back, or when they do not fit.
+how=$1 new=$2 ref=$3 ours=$4 locked=$5 again=$6
+shift 6
 git="$*"
 # The same Git with another list of files. The words begin with a clean environment.
 own="/usr/bin/env -i GIT_INDEX_FILE=/tmp/index ${git#/usr/bin/env -i }"
@@ -55,7 +59,7 @@ untouched() {
     return 1
 }
 
-if [ "$how" != merge ]; then
+if [ "$how" = give ] || [ "$how" = busy ]; then
     # Git cannot have `yours` beside `yours/main`, so the number is in the first part.
     n=1 name=refs/heads/yours/${ref#refs/heads/}
     until is_free "$name" && $git update-ref --no-deref "$name" "$new" "$old" 2>/dev/null; do
@@ -92,6 +96,103 @@ if [ "$how" != merge ]; then
     exit
 fi
 
+# ------------------------------------------------------------------ a landing that was taken away
+
+# Prints the same commit as it is on top of `$tip`, with the files of `$put`: its author, time, encoding
+# and message, and no signature, which would be wrong now.
+made_again() {
+    {
+        echo "tree $put"
+        echo "parent $tip"
+        $git cat-file commit "$1" | sed -n '1,/^$/{/^author /p}'
+        echo "committer $($git var GIT_COMMITTER_IDENT)"
+        $git cat-file commit "$1" | sed -n '1,/^$/{/^encoding /p}'
+        echo
+        $git cat-file commit "$1" | sed '1,/^$/d'
+    } | $git hash-object -t commit -w --stdin
+}
+
+# Prints two numbers: for the author, time and message of a commit, and for each line that it takes
+# away from its parent or adds. Only the place of the lines and their neighbours are not in it.
+shape() {
+    $git cat-file commit "$1" >/tmp/text || return 1
+    $git diff-tree -r -p -U0 --no-renames --binary --full-index --no-ext-diff --no-textconv --no-color \
+        --ignore-submodules=none "$1^" "$1" -- >/tmp/lines || return 1
+    said=$(sed -e '1,/^$/{/^author /b' -e '/^encoding /b' -e '/^$/b' -e 'd' -e '}' /tmp/text |
+        $git hash-object --stdin) || return 1
+    did=$(sed -e '/^index /d' -e 's/^@@ .*/@@/' /tmp/lines | $git hash-object --stdin) || return 1
+    echo "$said $did"
+}
+
+# Prints the last of the commits on top of the new one. The first word is where the landing ended.
+# Each commit comes back whole, or the owner's branch has exactly the same one, or it is a merge with
+# nothing of its own. Whatever else it can be ends this.
+put_again() {
+    [ "$($git symbolic-ref -q HEAD)" = "$ref" ] || exit 14
+    $git merge-base --is-ancestor "$1" "$head" || exit 14
+    shift
+    # A cherry-pick, an amend and a rebase keep the author and the time. So a commit that has those of
+    # one that the owner has taken back can be theirs. If the copy has lost one of the owner's commits,
+    # nobody can compare.
+    who='%at %ae %an'
+    $git rev-list --no-walk --no-merges --no-commit-header "--format=$who" "$@" >/tmp/mine || exit 14
+    $git rev-list --no-commit-header "--format=%H $who" $ours --not "$new" -- >/tmp/gone || exit 14
+    while IFS= read -r line; do
+        case " $* " in *" ${line%% *} "*) ;; *) echo "${line#* }" ;; esac
+    done </tmp/gone | sort -u >/tmp/theirs
+    sort -u /tmp/mine | comm -12 - /tmp/theirs >/tmp/both || exit 14
+    [ ! -s /tmp/both ] || exit 14
+    # The same for what the owner's branch has now. Such a commit can be one of these that the owner has
+    # kept, a changed one, or only another one of the same second.
+    $git rev-list --no-commit-header "--format=%H $who" "$new" --not $ours -- >/tmp/new || exit 14
+    grep -F -f /tmp/mine /tmp/new >/tmp/alike
+    [ $? -le 1 ] || exit 14
+    while IFS= read -r line; do
+        if grep -qxF -e "${line#* }" /tmp/mine; then shape "${line%% *}" || exit 14; fi
+    done </tmp/alike >/tmp/kept
+
+    tip=$new back=0 there=0 merges=0
+    for commit; do
+        parents=$($git rev-list --no-walk --parents "$commit" --) || exit 14
+        tree=$($git rev-parse -q --verify "$commit^{tree}") || exit 14
+        set -- $parents
+        case $# in
+        2) ;;
+        3)
+            # A merge brings nothing of its own if Git makes the same of its two parents.
+            put=$($git merge-tree --write-tree --no-messages "$2" "$3") || exit 14
+            [ "$put" = "$tree" ] || exit 14
+            merges=$((merges + 1))
+            continue
+            ;;
+        *) exit 14 ;;
+        esac
+        shape=$(shape "$commit") || exit 14
+        put=$($git merge-tree --write-tree --no-messages "--merge-base=$2" "$tip" "$commit") || exit 14
+        line=$(grep -nxF -m 1 -e "$shape" /tmp/kept)
+        if [ -n "$line" ]; then
+            # The owner can have taken it back again later. And it stands for one commit only.
+            [ "$put" = "$($git rev-parse "$tip^{tree}")" ] || exit 14
+            sed -i "${line%%:*}d" /tmp/kept || exit 14
+            there=$((there + 1))
+            continue
+        fi
+        # Sandyard tells the agent to commit the owner's version of these.
+        touched=$($git diff-tree -r --name-only --no-renames "$2" "$commit" -- $locked) || exit 14
+        [ -z "$touched" ] || exit 14
+        # The same number would count as the commit that the owner has taken back.
+        while made=$(made_again "$commit") && [ "$made" = "$commit" ]; do sleep 1; done
+        [ -n "$made" ] || exit 14
+        # The owner's branch can have it already in another form, such as a squash, or a part of it.
+        [ "$(shape "$made")" = "$shape" ] || exit 14
+        tip=$made back=$((back + 1))
+    done
+    # One that looks like these and is the same as none of them.
+    [ ! -s /tmp/kept ] || exit 14
+    echo "$back $there $merges" >/tmp/back
+    echo "$tip"
+}
+
 # ------------------------------------------------------------------ a merge
 
 # Prints a commit with the work of both. The first parent of a merge is the agent's.
@@ -116,7 +217,11 @@ stop() {
     exit "$1"
 }
 
-to=$(both "$head") || stop $?
+if [ "$how" = again ]; then
+    to=$(put_again $again) || exit $?
+else
+    to=$(both "$head") || stop $?
+fi
 # The agent can be on another branch. Its work on the owner's branch gets the new commits too, unless
 # the agent has merged them itself. Then it decides what becomes of its other branches. An agent that
 # only stands on the owner's commit has not merged anything yet.
@@ -149,8 +254,13 @@ for mark in --no-skip-worktree --no-assume-unchanged; do
     $git update-index -z "$mark" --stdin </tmp/marked || fail
 done
 # Nothing is merged here any more. Git only moves the files to the commit that is ready.
-$git merge --ff-only --no-overwrite-ignore --no-autostash --no-squash --no-verify-signatures \
-    --no-stat "$to" >/dev/null || exit 11
+if [ "$how" = again ]; then
+    $git checkout -q --no-overwrite-ignore -B "${ref#refs/heads/}" "$to" >/dev/null || exit 11
+    cat /tmp/back
+else
+    $git merge --ff-only --no-overwrite-ignore --no-autostash --no-squash --no-verify-signatures \
+        --no-stat "$to" >/dev/null || exit 11
+fi
 [ "$($git rev-parse HEAD)" = "$to" ] || fail "Git has not moved the files to the merge."
 restore_locked
 # The old copy is deleted soon, so this one must be on the disk.

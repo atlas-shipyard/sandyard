@@ -35,6 +35,7 @@
 
 use super::PresetStartCheck;
 use super::Setting::{self, Locked, ResetOnStart};
+use crate::folders::{child, optional_anchor, pinned};
 use crate::types::{
     AllowedServer, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath, ProtectedRoot,
     Refusal, RefusalKind, SandyardResult, escape_control_chars,
@@ -42,8 +43,10 @@ use crate::types::{
 use std::{
     ffi::OsStr,
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
+
+pub const CHECKED_VERSION: &str = "1.0.112";
 
 /// The model API server that a Grok key route binds to (port 443).
 pub const KEY_HOST: &str = "api.x.ai";
@@ -51,7 +54,8 @@ pub const KEY_HOST: &str = "api.x.ai";
 /// The one sentence about the file in which the supervisor lists what it has blocked.
 const BLOCKED_HINT: &str = "\
 If a download or a connection fails, read /run/sandyard/blocked: it names each blocked server \
-and the command with which the owner of this computer can allow it.";
+and the command with which the owner of this computer can allow it. \
+Read /run/sandyard/yard.txt for this yard's current limits and access.";
 
 /// `~/.grok/config.toml`, written again before each start and read-only during the run. Only
 /// command-line options and variables are stronger, and the yard has none but Sandyard's. Grok
@@ -255,21 +259,28 @@ fn check_links(yard_home: &Path) -> SandyardResult<()> {
     };
     let unreadable =
         |path: &Path, e: std::io::Error| unsafe_place(path, &format!("cannot be read: {e}"));
-    match fs::symlink_metadata(&top) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(unreadable(&top, e)),
-        Ok(m) if m.file_type().is_symlink() => return Err(unsafe_place(&top, "is a link")),
-        // The wall refuses anything else in the place of the folder.
-        Ok(m) if !m.is_dir() => return Ok(()),
-        Ok(_) => {}
-    }
+    let Some(home) = optional_anchor(yard_home)? else {
+        return Ok(());
+    };
     let mut seen = 0;
-    let mut todo = vec![top.clone()];
-    while let Some(dir) = todo.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| unreadable(&dir, e))?;
-            let path = entry.path();
+    // Below the home, and each one opened from there without following a link.
+    let mut todo = vec![PathBuf::from(".grok")];
+    while let Some(folder) = todo.pop() {
+        let shown = yard_home.join(&folder);
+        let dir = match child(&home, &folder) {
+            Err(e) if shown == top && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(unsafe_place(&shown, "is a link"));
+            }
+            dir => dir.map_err(|e| unreadable(&shown, e))?,
+        };
+        // The wall refuses anything else in the place of the folder.
+        if shown == top && !dir.metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        for entry in fs::read_dir(pinned(&dir)).map_err(|e| unreadable(&shown, e))? {
+            let entry = entry.map_err(|e| unreadable(&shown, e))?;
+            let path = shown.join(entry.file_name());
             seen += 1;
             if seen > MAX_HOME_ENTRIES {
                 let reason = format!("holds more than {MAX_HOME_ENTRIES} files and folders");
@@ -278,14 +289,14 @@ fn check_links(yard_home: &Path) -> SandyardResult<()> {
             let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
             let below: Vec<_> = path.strip_prefix(&top).unwrap_or(&path).iter().collect();
             if kind.is_symlink() {
-                let target = fs::read_link(&path).map_err(|e| unreadable(&path, e))?;
+                let target = fs::read_link(entry.path()).map_err(|e| unreadable(&path, e))?;
                 if below == ["debug", "latest.txt"] && names_a_neighbour(&target) {
                     continue;
                 }
                 return Err(unsafe_place(&path, "is a link"));
             }
             if kind.is_dir() && !is_left_out(&below) {
-                todo.push(path);
+                todo.push(folder.join(entry.file_name()));
             }
         }
     }

@@ -1,16 +1,16 @@
 # Sandyard
 
-Sandyard lets an autonomous coding agent work without asking before every step, inside a closed workspace (**yard**) with its own copy of your project. The agent cannot see the rest of your files, can open only the servers on a list you control and the routes that you switch on (keys and pushing), and runs with no virtual machine and no extra user account.
+Sandyard lets an autonomous coding agent work without asking before every step, inside a closed workspace (**yard**) with its own copy of your project. The agent cannot see the rest of your files, can reach only the servers on a list you control, can use your stored API keys or GitHub pushing only when you switch them on, while the keys themselves stay outside the yard, and runs with no virtual machine and no extra user account.
 
-Built-in presets cover Claude Code, Codex, Grok Build, and OMP, and `--` runs any other command-line program. Under the hood, Sandyard combines `bubblewrap`, a SHA-256-verified `nono` sandbox, a SHA-256-verified `pixi` binary for user-space tools, a per-yard network filter and gateway, and `systemd --user` resource limits. Uncommitted files stay out unless you admit them, and if a required protection is missing, Sandyard refuses to start.
+Sandyard has ready settings for Claude Code, Codex, Grok Build, and OMP, and `--` runs any other command-line program. Under the hood, Sandyard combines `bubblewrap`, a SHA-256-verified `nono` sandbox, a SHA-256-verified `pixi` binary for user-space tools, a per-yard network filter and gateway, and `systemd --user` resource limits. A yard gets your current branch with its whole history. Uncommitted files stay out unless you copy one in with `sandyard admit`, and if a required protection is missing, Sandyard refuses to start.
 
 ## Status
 
-**Version 0.2 — not released yet** (version 0.1 is not released either). Linux only: Arch, Omarchy, and Ubuntu 24.04 on a 64-bit PC (`x86_64`). Unattended use is still being tested. Do not rely on this repository to protect secrets or isolate untrusted code until a version is tested and released.
+**Version 0.5.0.** Earlier versions were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before this version are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
 
 ## Who it is for
 
-Developers on Linux desktops or servers who run coding agents with permission prompts turned off and want walls outside the agent without maintaining custom sandboxes or VMs by hand.
+Developers on Linux desktops or servers who run coding agents with permission prompts turned off and want walls outside the agent without maintaining custom sandboxes or VMs by hand. Sandyard is open source (Apache-2.0); the agent uses your own subscription or API key.
 
 ## What it does not do
 
@@ -20,21 +20,50 @@ Developers on Linux desktops or servers who run coding agents with permission pr
 - **No inspection inside allowed servers.** The server list does not mean "only these sites"; some servers host many sites (including `conda.anaconda.org`), and data can leave through any allowed server.
 - **A key or login can still be misused.** Any credential or key route given to a yard can do everything its binding or account permits, including deleting remote data.
 - **Limited, GitHub-only agent pushing.** With `sandyard push on`, an agent can push (including force-push) only its own `agent/YARD/...` branches and open pull requests; your protected branch stays put only when GitHub's active ruleset restricts updates and the App cannot bypass it. Pushing was tried against the real GitHub with one private test repository; [what was tried, and what was not](docs/limits.md#11-pushing-to-github-and-repository-rules).
-- **No Docker, local sockets, or root installs.** Ordinary yards block local Unix sockets (including for tools installed with `pixi`), do not run Docker, and `pixi` installs tools and libraries from `conda-forge` only, not root or system packages.
+- **No Docker, local sockets, or root installs.** Ordinary yards block local Unix sockets (including for tools installed with `pixi`), and do not run Docker. `pixi` installs no root or system packages, only tools and libraries from `conda-forge` (and other channels on `conda.anaconda.org` when that host is allowed).
 
 See [Limits](docs/limits.md) for the full list.
 
-## Five commands to begin
+## Install
 
-After [installing Sandyard, nono, and pixi](docs/install.md) (and running `sandyard setup` on Ubuntu 24.04), run these in a Git repository:
+First install `bubblewrap`, `git`, `curl` and `ca-certificates`, on Ubuntu also `apparmor`, with the package manager of your system ([the commands](docs/install.md#what-you-need)). Then, as your own user, run these commands in an empty folder. The first replaces any `install.sh` there.
 
 ```sh
-sandyard check
-sandyard run claude
-sandyard allow registry.npmjs.org
-sandyard diff
-sandyard land
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh && sh install.sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
+
+The second line is for this terminal; [After the installation](docs/install.md#after-the-installation) says how new terminals find `sandyard`. [Install, update and remove](docs/install.md) says how to [check the file first](docs/install.md#check-the-file-first) and how to [build it yourself](docs/install.md#build-the-archive-yourself).
+
+On Ubuntu, run `sandyard setup` now, and again after every update. It uses `sudo`, and like the packages it needs administrator rights.
+
+## Your first yard
+
+Run `sandyard check` and follow the advice for any failed check. In a Git repository on a branch with at least one commit, preview the settings without starting a yard. This works even before you install Claude Code, so it does not show whether a yard can start your copy of it.
+
+```sh
+sandyard run --dry-run claude
+```
+
+To start, install Claude Code on this computer and choose an unused name with `sandyard ls`. This example uses `hello`. If that name is taken, use your chosen name in every `--yard hello` below. Run `sandyard run --yard hello claude`. The [Guide](docs/guide.md) also shows how to try a yard without an agent.
+
+If Sandyard refuses to start and prints a `tool_dirs` line, check the folders first. The agent can read everything in them. Put the line at the top of the settings file named in the message (normally `~/.config/sandyard/config.toml`), replacing any existing `tool_dirs` line. Create the folder and file if necessary, then try again. If you use a version manager, follow the message to find the actual program. For Claude Code's own installer it is this line, with your user name in place of `you`:
+
+```toml
+tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions"]
+```
+
+Sign in inside the yard if prompted ([Codex needs Device Code](docs/agents.md#sign-in-1)). If the agent needs another server, exit the agent, run `sandyard allow --yard hello registry.npmjs.org` with the server you trust, then repeat `sandyard run --yard hello claude`. Ask it to commit its work and exit. Review `sandyard diff --yard hello` before you decide whether to run `sandyard land --yard hello`. Landing puts those commits on your own branch.
+
+## Working on Sandyard
+
+To see which tests pass and which are skipped, prepare the tools below and run this on a throwaway Ubuntu 24.04 machine as an ordinary user.
+
+```sh
+cargo test --all-targets -- --show-output
+```
+
+The tests need the pinned nono and pixi in `target/`. With Sandyard installed, copy them with `for name in nono pixi; do install -D -m755 ~/.local/lib/sandyard/current/$name target/$name/$name; done`; without it, fetch them as the two "Download and check" steps for them in [`ci.yml`](.github/workflows/ci.yml) do. A test that needs what your computer does not have prints a line with `SKIPPED` and the reason, and counts as passed. On Ubuntu that is most tests that start a sandbox, so a clean result here says little about the walls. To run the rest, run the steps of `ci.yml` on a throwaway Ubuntu 24.04 or 26.04 machine, such as GitHub's runner. They use `sudo` and change the computer, so never run them on your own.
 
 ## Documentation
 
@@ -42,8 +71,10 @@ sandyard land
 - [Install, update and remove](docs/install.md)
 - [Commands](docs/commands.md)
 - [What each agent gets](docs/agents.md)
+- [Settings of a project](docs/settings.md)
 - [Service-bound API keys](docs/keys.md)
 - [Pushing from a yard](docs/pushing.md)
+- [Trying the promises on your computer](docs/prove.md)
 - [Looking into a running yard](docs/looking-in.md)
 - [Going back: checkpoint and undo](docs/going-back.md)
 - [Tools and libraries inside a yard](docs/tools.md)

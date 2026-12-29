@@ -122,6 +122,7 @@ fn no_sign_in_from_nono_gives_no_hint() {
 fn closed_ssh_to_github_is_named_as_such() {
     for (host, port) in [
         ("github.com", 22),
+        ("GitHub.com.", 22),
         ("ssh.github.com", 443),
         ("ssh.github.com", 22),
     ] {
@@ -389,9 +390,10 @@ fn the_agent_and_the_owner_read_the_same_at_once_and_the_agent_cannot_change_it(
         .map(|name| format!("{name} Read-only file system"))
         .into();
     assert_eq!(lines[1..8], refused);
-    // Its folder lies in `/run`, where the command may only read. The mount of the folder, which
-    // nothing can rename either, stands behind that.
-    assert_eq!(lines[8], "replace Permission denied");
+    // Its folder lies in `/run`, whose mount is closed for writing, and that refuses before nono is
+    // asked. The rules of nono, which let a command only read there, and the mount of the folder,
+    // which nothing can rename either, stand behind that.
+    assert_eq!(lines[8], "replace Read-only file system");
     assert_eq!(lines[9..11], ["blocked", "sandyard"]);
     let hints = "  blocked  forbidden.example, port 443. Not on the list.
            To allow it from the next start: sandyard allow forbidden.example
@@ -521,18 +523,19 @@ fn a_listed_server_is_never_called_missing() {
         assert_eq!(sorted(&text), sorted(hints), "{text}");
     }
 
-    // The log has both decisions, and says whose they are.
+    // The log has each refusal once, and says whose it is. nono writes the one of the filter down too.
     let log = lab.sandyard().args(["log", "--run", &run.name]).output();
     let log = String::from_utf8(log.unwrap().stdout).unwrap();
     println!("{log}");
     for line in [
         "gone.invalid, port 443, by the filter. Refused by the filter: lookup-failed.\n",
-        "gone.invalid, port 443, by nono. On the list, but refused.\n",
         "metadata.google.internal, port 443, by nono. This name is never allowed.\n",
         "gone.invalid, port 8443, by the filter. Not on the list.\n",
+        "localhost, port 443, by nono. This name is never allowed.\n",
         "other.invalid, port 443, by nono. Not on the list.\n",
     ] {
         assert!(log.contains(line), "{line}{log}");
     }
+    assert_eq!(log.matches("  blocked  ").count(), 5, "{log}");
     assert!(!log.contains("allow gone.invalid\n") && !log.contains("allow metadata"));
 }

@@ -2,32 +2,68 @@
 # Builds a release: one archive for 64-bit PCs and its checksum file.
 #
 #   sh packaging/archive.sh OUT              builds the programs, then packs them into OUT
+#   sh packaging/archive.sh OUT --reproduce  uses the source ID and time of a published release
 #   sh packaging/archive.sh OUT PROGRAMS     packs the programs that are in the folder PROGRAMS
 #
 # The same commit gives the same bytes, with the same Rust (rust-toolchain.toml), C compiler and C
-# library, tar and gzip. Build a release on Ubuntu 24.04: programs built there also run on Arch,
-# and not the other way round.
+# library, tar and gzip. Build a release on Ubuntu 24.04: programs built there also run on Arch
+# and Ubuntu 26.04, and not the other way round.
 set -eu
 umask 022
 
 case $# in
 1 | 2) ;;
 *)
-    echo "Usage: sh packaging/archive.sh OUT [PROGRAMS]" >&2
+    echo "Usage: sh packaging/archive.sh OUT [PROGRAMS | --reproduce]" >&2
     exit 2
     ;;
 esac
 source=$(cd "$(dirname "$0")/.." && pwd -P)
+# Never take the commit or time from a caller's repository or an enclosing checkout.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+if [ ! -e "$source/.git" ] && [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    echo "Set SOURCE_DATE_EPOCH when building without a Git checkout." >&2
+    exit 1
+fi
 mkdir -p "$1"
 out=$(cd "$1" && pwd -P)
 programs=${2-}
-if [ -z "$programs" ]; then
+if [ -z "$programs" ] || [ "$programs" = --reproduce ]; then
     # The folders of this computer must not be part of the programs.
     flags=$(printf -- '--remap-path-prefix=%s=.\037--remap-path-prefix=%s=cargo' \
         "$source" "${CARGO_HOME:-$HOME/.cargo}")
+    # `sandyard --version` names the commit, because the number stays the same between two releases.
+    # Only what the commit alone decides may stand there: the same length everywhere, no date, no
+    # tag, and no word about files that Git does not know.
+    commit=
+    if [ -e "$source/.git" ]; then
+        # Each Git call stands alone in its line, because only then does its failure end the build.
+        commit=$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" rev-parse --verify HEAD)
+        commit=$(printf '%.12s' "$commit")
+        changed=$(git -c maintenance.auto=false -c gc.auto=0 --no-optional-locks -C "$source" \
+            status --porcelain --untracked-files=no)
+        [ -z "$changed" ] || commit="$commit, changed"
+    fi
+    if [ "$programs" = --reproduce ]; then
+        # Only the exact public tree that publish.py recorded can name the release's build.
+        if [ -z "$commit" ] || [ -n "$changed" ]; then
+            echo "Rebuilding a release needs a clean Git checkout." >&2
+            exit 1
+        fi
+        tree=$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" rev-parse 'HEAD^{tree}')
+        record=$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" log -1 --format=%b)
+        if ! printf '%s' "$record" | grep -zxEq "Sandyard-source: [0-9a-f]{12} [0-9]+ $tree"; then
+            echo "Check out the published release commit to reproduce its archive." >&2
+            exit 1
+        fi
+        values=${record#Sandyard-source: }
+        commit=${values%% *}
+        SOURCE_DATE_EPOCH=${values#* }
+        SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH% *}
+    fi
     # cargo build --bins fetches only the programs. The licence list also needs the packages of the tests.
-    (cd "$source" && cargo fetch --locked)
-    (cd "$source" && CARGO_ENCODED_RUSTFLAGS=$flags \
+    (cd "$source" && cargo fetch --locked --target x86_64-unknown-linux-gnu)
+    (cd "$source" && CARGO_ENCODED_RUSTFLAGS=$flags SANDYARD_COMMIT=$commit \
         cargo build --release --locked --bins --target-dir target/dist)
     programs=$source/target/dist/release
 fi

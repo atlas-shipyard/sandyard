@@ -3,19 +3,23 @@
 //! Sandyard never downloads nono. Nothing but the pinned file starts: every function here that
 //! starts nono takes the open file that was measured, and not a path.
 
-use std::ffi::OsString;
+use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::doorway::programs_dir;
+use crate::filter::{REQUEST_TIMEOUT, TOO_MANY, UNCLEAR_REQUEST};
 use crate::folders::{
     anchor, at, child, ensure_private_dir, only_ours, pinned, refuse, remove_dir_no_follow, trusted,
 };
@@ -58,10 +62,22 @@ const SECONDS: &str = if cfg!(test) { "1" } else { "10" };
 /// knows nothing of the owner's `PATH`. So only these places count: the installed one, then the
 /// one beside Sandyard's other programs, then the one of the system.
 pub fn locate_and_verify_nono() -> SandyardResult<CheckedFile> {
+    locate_verified_nono(&places()?)
+}
+
+/// The same place, for a service that checks the file itself before it uses it.
+pub(crate) fn locate_nono() -> SandyardResult<PathBuf> {
+    let places = places()?;
+    first_existing(&places)
+        .cloned()
+        .ok_or_else(|| not_installed(&places))
+}
+
+fn places() -> SandyardResult<Vec<PathBuf>> {
     let beside = programs_dir()?.join("nono");
     let mut places = vec![PROGRAM[0].into(), beside, "/usr/bin/nono".into()];
     places.dedup();
-    locate_verified_nono(&places)
+    Ok(places)
 }
 
 /// The first place that has a file counts, right or wrong.
@@ -73,21 +89,28 @@ pub(crate) fn first_existing(places: &[PathBuf]) -> Option<&PathBuf> {
 
 /// The first place that has a file counts, right or wrong.
 pub fn locate_verified_nono(places: &[PathBuf]) -> SandyardResult<CheckedFile> {
-    if let Some(path) = first_existing(places) {
-        return verify_nono_binary(path);
+    match first_existing(places) {
+        Some(path) => verify_nono_binary(path),
+        None => Err(not_installed(places)),
     }
+}
+
+fn not_installed(places: &[PathBuf]) -> Refusal {
     let names: Vec<_> = places
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    Err(wrong(format!(
+    wrong(format!(
         "nono is not installed. It must be one of these files: {}.",
         names.join(", ")
-    )))
+    ))
 }
 
-/// Opens the file once, measures it and returns the open file. Whoever mounts or starts this
-/// file gets what was measured, also when somebody exchanges the path afterwards.
+/// Opens the file once, measures it and returns the open file.
+///
+/// A yard does not always run this open file. The one that `sandyard setup` installs on Ubuntu runs
+/// by its path in the `/usr` of the yard, because the AppArmor rule names that path and allows no
+/// mount over it. And bubblewrap finds the name of an open file and mounts that name.
 pub fn verify_nono_binary(path: &Path) -> SandyardResult<CheckedFile> {
     verify_pinned_binary(path, NONO_BINARY_SHA256, PROGRAM_LIMIT_BYTES).map_err(|e| {
         let reason = e.message;
@@ -97,6 +120,207 @@ pub fn verify_nono_binary(path: &Path) -> SandyardResult<CheckedFile> {
     })
 }
 
+/// A file changed less than this before its check can change again with the same time.
+const TOO_RECENT: Duration = Duration::from_secs(2);
+
+/// What a file has when nobody has written to it or exchanged it. The second time is the one of the
+/// entry, which programs cannot choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64),
+    size: u64,
+    written: (i64, i64),
+    entry: (i64, i64),
+}
+
+impl Stamp {
+    fn of(m: &fs::Metadata) -> Self {
+        Self {
+            file: (m.dev(), m.ino()),
+            size: m.len(),
+            written: (m.mtime(), m.mtime_nsec()),
+            entry: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    /// Checks everything but the checksum. Nothing when that fails.
+    fn at(path: &Path) -> Option<Self> {
+        open_program(path, PROGRAM_LIMIT_BYTES)
+            .ok()
+            .map(|(_, m)| Self::of(&m))
+    }
+
+    /// A clock before 1970 counts as zero, and no time is before that. A time of zero is none: not
+    /// every file system keeps both.
+    fn is_settled(&self, now: SystemTime) -> bool {
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let before = now.saturating_sub(TOO_RECENT);
+        let before = (before.as_secs() as i64, i64::from(before.subsec_nanos()));
+        [self.written, self.entry]
+            .iter()
+            .all(|time| (0, 0) < *time && *time < before)
+    }
+}
+
+/// Whether the kernel of this computer itself sets the time of the last change on this file system,
+/// in steps of a second or less. Others can take it from a server or from a program, or have none.
+fn keeps_times(kind: libc::__fsword_t) -> bool {
+    // The first one also stands for ext2 and ext3.
+    matches!(
+        kind,
+        libc::EXT4_SUPER_MAGIC
+            | libc::BTRFS_SUPER_MAGIC
+            | libc::XFS_SUPER_MAGIC
+            | libc::F2FS_SUPER_MAGIC
+            | libc::TMPFS_MAGIC
+    )
+}
+
+fn kind_of_file_system(file: &impl AsRawFd) -> io::Result<libc::__fsword_t> {
+    // SAFETY: zeros are a valid value of this plain structure of numbers.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open, and the kernel writes only into this structure.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut found) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(found.f_type)
+}
+
+/// One moment on the clock that files get their times from, and on one that nobody can set.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    clock: SystemTime,
+    since: Instant,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            clock: SystemTime::now(),
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the clock was set back since then. One second is for a clock that is only corrected.
+    /// Only a clock that is more than [`TOO_RECENT`] back can give a file its old time again.
+    fn is_ahead_of_the_clock(&self) -> bool {
+        self.clock + self.since.elapsed() > SystemTime::now() + Duration::from_secs(1)
+    }
+}
+
+/// nono for all walls of one offline service. The checksum is computed before the first wall, and
+/// again before a later one only if the file at the path is not certainly the same as then. The kept
+/// file stays open, so no other file can get its number.
+///
+/// This does not notice a change between the comparison and the start of the wall, like every check
+/// before it, or one that keeps all values of [`Stamp`], for example with a clock that was set back
+/// and forth between two walls.
+#[derive(Debug)]
+pub struct KeptNono {
+    path: PathBuf,
+    kept: RefCell<Option<Kept>>,
+}
+
+#[derive(Debug)]
+struct Kept {
+    file: Rc<CheckedFile>,
+    stamp: Stamp,
+    /// Whether the same values later mean the same file.
+    can_compare: bool,
+    checked: Moment,
+}
+
+impl KeptNono {
+    /// Checks nothing yet.
+    pub fn at(path: &Path) -> Self {
+        Self {
+            path: path.into(),
+            kept: RefCell::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Right before each wall.
+    pub fn for_a_wall(&self) -> SandyardResult<Rc<CheckedFile>> {
+        #[cfg(debug_assertions)]
+        hold_for_a_test();
+        self.checked_with(verify_nono_binary)
+    }
+
+    fn checked_with(
+        &self,
+        check: impl FnMut(&Path) -> SandyardResult<CheckedFile>,
+    ) -> SandyardResult<Rc<CheckedFile>> {
+        let mut kept = self.kept.borrow_mut();
+        if let Some(kept) = &*kept
+            && kept.can_compare
+            && !kept.checked.is_ahead_of_the_clock()
+            && Stamp::at(&self.path) == Some(kept.stamp)
+        {
+            return Ok(kept.file.clone());
+        }
+        // After an error nothing is kept.
+        *kept = None;
+        let new = check_unchanged(&self.path, check)?;
+        Ok(kept.insert(new).file.clone())
+    }
+}
+
+/// A debug build waits here before one of its checks, so a test can change something meanwhile. A
+/// test asks for it with `hold check NUMBER`. The check at the beginning of a service has number 1.
+#[cfg(debug_assertions)]
+fn hold_for_a_test() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let plan = fs::read_to_string(home.join("fail")).unwrap_or_default();
+    if plan != format!("hold check {number}") {
+        return;
+    }
+    let _ = fs::write(home.join("held"), "");
+    let end = SystemTime::now() + Duration::from_secs(20);
+    while !home.join("release").exists() && SystemTime::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The values are those of the file whose checksum was computed only if they were the same before
+/// and after it.
+fn check_unchanged(
+    path: &Path,
+    mut check: impl FnMut(&Path) -> SandyardResult<CheckedFile>,
+) -> SandyardResult<Kept> {
+    for _ in 0..2 {
+        let checked_at = Moment::now();
+        let before = Stamp::at(path);
+        let checked = check(path);
+        if before != Stamp::at(path) {
+            continue;
+        }
+        let file = checked?;
+        let opened = fs::metadata(file.fd_path()).map_err(refuse)?;
+        if let Some(stamp) = before.filter(|stamp| *stamp == Stamp::of(&opened)) {
+            let known = kind_of_file_system(&file.raw_fd()).is_ok_and(keeps_times);
+            return Ok(Kept {
+                file: Rc::new(file),
+                stamp,
+                can_compare: known && stamp.is_settled(checked_at.clock),
+                checked: checked_at,
+            });
+        }
+    }
+    Err(wrong(format!(
+        "{path:?} has changed twice while Sandyard checked it."
+    )))
+}
+
 /// Opens `path` without following symlinks, checks ownership/permissions and size, hashes it,
 /// verifies `expected_sha256`, and returns the open `CheckedFile` descriptor.
 pub(crate) fn verify_pinned_binary(
@@ -104,18 +328,7 @@ pub(crate) fn verify_pinned_binary(
     expected_sha256: &str,
     limit_bytes: u64,
 ) -> SandyardResult<CheckedFile> {
-    let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
-    // A link is refused here. Nothing is read before the kind of the file is known.
-    let found = child(&dir, Path::new(path.file_name().unwrap_or_default()))
-        .map_err(|e| refuse(format!("it is a link or cannot be opened ({e})")))?;
-    let m = found.metadata().map_err(refuse)?;
-    if !m.is_file() || m.len() > limit_bytes {
-        return Err(refuse("it is no ordinary file, or too large"));
-    }
-    if !only_ours(&m, None) {
-        return Err(refuse("others can write to it"));
-    }
-    let file = File::open(pinned(&found)).map_err(refuse)?;
+    let (file, m) = open_program(path, limit_bytes)?;
     let mut hash = Sha256::new();
     let mut reader = (&file).take(limit_bytes);
     // Larger chunks avoid thousands of read syscalls on 76 MiB binaries.
@@ -140,6 +353,23 @@ pub(crate) fn verify_pinned_binary(
         links,
         size,
     ))
+}
+
+/// Opens an ordinary file that only the owner or the system can write, and reads nothing.
+fn open_program(path: &Path, limit_bytes: u64) -> SandyardResult<(File, fs::Metadata)> {
+    let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
+    // A link is refused here. Nothing is read before the kind of the file is known.
+    let found = child(&dir, Path::new(path.file_name().unwrap_or_default()))
+        .map_err(|e| refuse(format!("it is a link or cannot be opened ({e})")))?;
+    let m = found.metadata().map_err(refuse)?;
+    if !m.is_file() || m.len() > limit_bytes {
+        return Err(refuse("it is no ordinary file, or too large"));
+    }
+    if !only_ours(&m, None) {
+        return Err(refuse("others can write to it"));
+    }
+    let file = File::open(pinned(&found)).map_err(refuse)?;
+    Ok((file, m))
 }
 
 /// Where nono is in a yard. The Ubuntu rule names the installed place, which every yard sees
@@ -397,10 +627,13 @@ fn run(nono: &CheckedFile, dir: &Path, args: &[OsString]) -> SandyardResult<Outp
         });
     }
     command
-        .args(["--kill-after=1", SECONDS, &program])
-        .args(args)
+        .args(["--kill-after=1", SECONDS])
         .env_clear()
-        .envs(own_places(home, state, tmp))
+        .envs(own_places(home, state, tmp));
+    let mut words = vec![OsStr::new(&program)];
+    words.extend(args.iter().map(OsString::as_os_str));
+    crate::timeout::program(&mut command, &words);
+    command
         .current_dir("/")
         // `output` passes no input on.
         .output()
@@ -576,9 +809,38 @@ fn without_sign_in(target: &str) -> &str {
 /// down when the first request comes without the sign-in of its proxy; the program asks again
 /// with it, so no server has been refused yet.
 pub(crate) const NO_SIGN_IN_RULE: &str = "no-sign-in";
+/// Every other refusal of nono: the name is not on its list, or nono does not say why.
+pub(crate) const NONO_RULE: &str = "nono";
+
+/// The answer of Sandyard's filter, when nono let a connection pass and wrote only down that the
+/// filter has refused it. For a tunnel nono has a category. For a plain request it has only the one
+/// of every failed connection. The reason names the server and the answer in both.
+///
+/// `None` for every refusal of nono itself, and for a filter that did not answer.
+fn answer_of_the_filter(event: &Value) -> Option<u16> {
+    if event["decision"].as_str() != Some("deny") {
+        return None;
+    }
+    let category = event["denial_category"].as_str()?;
+    if !["external_proxy_rejected", "upstream_connect_failed"].contains(&category) {
+        return None;
+    }
+    let (target, port) = (event["target"].as_str()?, &event["port"]);
+    let before = format!(" rejected CONNECT to {target}:{port} with status ");
+    let (_, status) = event["reason"].as_str()?.split_once(&before)?;
+    status
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
 
 /// One line of the record. Lines without a port are no connections that the owner could allow:
 /// refused local sockets, their summary, and a plain request that the filter has logged already.
+///
+/// The filter writes a line of its own before it refuses a connection, so the one of nono would be
+/// the second. Where the filter did not know the server yet, only nono can name it. Then this gives
+/// the refusal of the filter with the name, and the supervisor leaves out the line without one.
 fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
     let line: Value = serde_json::from_slice(line).map_err(|_| broken("a line is damaged"))?;
     let kind = line["event"]["type"].as_str();
@@ -586,22 +848,31 @@ fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
     if kind.ok_or_else(|| broken("a line is damaged"))? != "network" || event["port"].is_null() {
         return Ok(None);
     }
+    let is_route = || is_route_name(event["target"].as_str().unwrap_or_default());
+    let of_the_filter = match answer_of_the_filter(event) {
+        Some(403) => return Ok(None),
+        Some(503) if is_route() => return Ok(None),
+        Some(503) => Some(TOO_MANY),
+        Some(408) => Some(REQUEST_TIMEOUT),
+        Some(400) => Some(UNCLEAR_REQUEST),
+        _ => None,
+    };
     let read = || {
         let decision = match event["decision"].as_str()? {
             "allow" => ConnectionDecision::Allowed,
             "deny" => ConnectionDecision::Blocked,
             _ => return None,
         };
-        let rule = if decision == ConnectionDecision::Blocked
-            && event["denial_category"].as_str() == Some("authentication_failed")
-        {
-            NO_SIGN_IN_RULE
-        } else {
-            "nono"
+        let is_sign_in = decision == ConnectionDecision::Blocked
+            && event["denial_category"].as_str() == Some("authentication_failed");
+        let (source, rule) = match of_the_filter {
+            Some(rule) => (EventSource::Filter, rule),
+            None if is_sign_in => (EventSource::Nono, NO_SIGN_IN_RULE),
+            None => (EventSource::Nono, NONO_RULE),
         };
         Some(LogEvent::Connection {
             time: Timestamp::from_unix_ms(event["timestamp_unix_ms"].as_u64()?),
-            source: EventSource::Nono,
+            source,
             host: without_sign_in(event["target"].as_str()?).to_owned(),
             port: event["port"].as_u64()?.try_into().ok()?,
             decision,
@@ -623,6 +894,10 @@ fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
 
 pub use crate::nono_words::PROBE_COMMAND;
 
+/// For a checked nono that ran in a yard and did not do its work. No step of the owner changes that.
+pub(crate) const NO_KNOWN_REPAIR: &str =
+    "No repair of this is known. Report the problem with what nono said.";
+
 /// Passes only when [`PROBE_COMMAND`] ran, showed the name, and was refused the folder.
 pub fn judge_probe(output: &Output) -> SandyardResult<()> {
     let shown = String::from_utf8_lossy(&output.stdout);
@@ -634,7 +909,8 @@ pub fn judge_probe(output: &Output) -> SandyardResult<()> {
         return Err(Refusal::new(
             RefusalKind::NonoVerificationFailed,
             format!("nono did not protect a test folder. It said: {said}"),
-        ));
+        )
+        .with_hint(NO_KNOWN_REPAIR));
     }
     Ok(())
 }
@@ -649,8 +925,9 @@ fn not_there(e: &io::Error) -> bool {
 
 fn wrong(reason: impl Into<String>) -> Refusal {
     Refusal::new(RefusalKind::NonoVerificationFailed, reason).with_hint(format!(
-        "Install the program from nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz, \
-         a release of nolabs-ai/nono on GitHub. Its checksum is {NONO_BINARY_SHA256}."
+        "Install Sandyard again, or get nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz \
+         from nolabs-ai/nono on GitHub and put nono (SHA-256 {NONO_BINARY_SHA256}) in the same \
+         folder as sandyard or in /usr/bin."
     ))
 }
 
@@ -663,11 +940,39 @@ fn broken(reason: impl std::fmt::Display) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::process::Stdio;
 
     /// The open file of a program whose path now belongs to another one, which does nothing.
     fn exchanged(program: &str, path: &str) -> CheckedFile {
         let file = File::open(program).unwrap().into();
         CheckedFile::from_verified(file, path.into(), 0, 0, 1, 0)
+    }
+
+    /// A program of this test, started later through its open file. The system's `sleep` and
+    /// `env` are one file with many names here, and that file refuses any other name.
+    fn stand_in(dir: &Path, name: &str, text: &str) -> CheckedFile {
+        let path = dir.join(name);
+        // A child writes the program, so sibling test threads that fork never inherit an open
+        // write descriptor to its inode (`ETXTBSY`).
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "cat > \"$1\" && chmod 0755 \"$1\"",
+                "_",
+                path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        exchanged(path.to_str().unwrap(), "/usr/bin/true")
     }
 
     #[test]
@@ -692,11 +997,280 @@ mod tests {
         );
     }
 
+    /// A file in the place of nono, with its own checksum.
+    struct Place {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        /// How often the checksum was computed.
+        times: std::cell::Cell<u32>,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            fs::create_dir_all("target/tmp").unwrap();
+            let dir = tempfile::tempdir_in("target/tmp").unwrap();
+            let path = dir.path().canonicalize().unwrap().join("nono");
+            let place = Self {
+                _dir: dir,
+                path,
+                times: Default::default(),
+            };
+            place.put("right");
+            place
+        }
+
+        /// Another file with this content takes the place.
+        fn put(&self, text: &str) {
+            let new = self.path.with_extension("new");
+            fs::write(&new, text).unwrap();
+            fs::rename(new, &self.path).unwrap();
+        }
+
+        /// The clock of files goes on in steps of a few milliseconds.
+        fn later(&self) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        fn check(&self, path: &Path) -> SandyardResult<CheckedFile> {
+            self.times.set(self.times.get() + 1);
+            verify_pinned_binary(path, &format!("{:x}", Sha256::digest("right")), 100)
+        }
+
+        /// The number of the file for a wall, or why there is none.
+        fn ask(&self, kept: &KeptNono) -> Result<u64, String> {
+            let file = kept.checked_with(|path| self.check(path));
+            file.map(|file| file.ino()).map_err(|e| e.message)
+        }
+
+        fn number(&self) -> u64 {
+            fs::metadata(&self.path).unwrap().ino()
+        }
+
+        /// One that has been checked, as if the file had been there for a long time.
+        fn settled(&self) -> KeptNono {
+            let kept = KeptNono::at(&self.path);
+            assert_eq!(self.ask(&kept), Ok(self.number()));
+            kept.kept.borrow_mut().as_mut().unwrap().can_compare = true;
+            self.times.set(0);
+            kept
+        }
+    }
+
+    #[test]
+    fn the_checksum_is_computed_again_only_after_a_change() {
+        let place = Place::new();
+        let kept = place.settled();
+        for _ in 0..3 {
+            assert_eq!(place.ask(&kept), Ok(place.number()));
+        }
+        assert_eq!(place.times.get(), 0);
+
+        // The same nono installed again takes the place of the old one.
+        let old = place.number();
+        place.put("right");
+        assert_ne!(place.number(), old);
+        assert_eq!(place.ask(&kept), Ok(place.number()));
+        assert_eq!(place.times.get(), 1);
+
+        // Exchanged by its path.
+        let kept = place.settled();
+        place.put("wrong");
+        assert!(place.ask(&kept).unwrap_err().contains("its checksum is"));
+        // Nothing is kept after that, and the right one counts again.
+        assert!(place.ask(&kept).unwrap_err().contains("its checksum is"));
+        assert_eq!(place.times.get(), 2);
+        place.put("right");
+        assert_eq!(place.ask(&kept), Ok(place.number()));
+
+        // Overwritten in place, as long as before, and with the old time of its content.
+        let kept = place.settled();
+        let (number, before) = (place.number(), fs::metadata(&place.path).unwrap());
+        place.later();
+        fs::write(&place.path, "wrong").unwrap();
+        let file = File::options().write(true).open(&place.path).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        assert_eq!(place.number(), number);
+        assert!(place.ask(&kept).unwrap_err().contains("its checksum is"));
+        assert_eq!(place.times.get(), 1);
+
+        // Everything but the checksum is looked at each time.
+        place.put("right");
+        let kept = place.settled();
+        let folder = place.path.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o777)).unwrap();
+        let reason = place.ask(&kept).unwrap_err();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            reason.contains("others can write to the folder"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_was_changed_a_moment_ago_is_measured_each_time() {
+        let place = Place::new();
+        let kept = KeptNono::at(&place.path);
+        for times in 1..4 {
+            assert_eq!(place.ask(&kept), Ok(place.number()));
+            assert_eq!(place.times.get(), times);
+        }
+        let stamp = Stamp::at(&place.path).unwrap();
+        let at = |time: (i64, i64)| UNIX_EPOCH + Duration::new(time.0 as u64, time.1 as u32);
+        let changed = at(stamp.entry);
+        assert!(!stamp.is_settled(changed));
+        assert!(!stamp.is_settled(changed + TOO_RECENT));
+        assert!(stamp.is_settled(changed + TOO_RECENT + Duration::from_millis(1)));
+        // A clock that was set back, and a content from the future.
+        assert!(!stamp.is_settled(changed - Duration::from_secs(60)));
+        let later = (stamp.written.0 + 60, 0);
+        let written = Stamp {
+            written: later,
+            ..stamp
+        };
+        assert!(!written.is_settled(changed + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_time_of_zero_or_a_clock_before_1970_settles_nothing() {
+        let place = Place::new();
+        let stamp = Stamp::at(&place.path).unwrap();
+        let far = SystemTime::now() + Duration::from_secs(1000);
+        assert!(stamp.is_settled(far));
+        let zero = (0, 0);
+        assert!(
+            !Stamp {
+                entry: zero,
+                ..stamp
+            }
+            .is_settled(far)
+        );
+        assert!(
+            !Stamp {
+                written: zero,
+                ..stamp
+            }
+            .is_settled(far)
+        );
+
+        let clock = UNIX_EPOCH - Duration::from_secs(50);
+        assert!(!stamp.is_settled(clock));
+        let old = Stamp {
+            written: (-100, 0),
+            entry: (-100, 0),
+            ..stamp
+        };
+        assert!(!old.is_settled(clock));
+    }
+
+    #[test]
+    fn a_clock_that_went_back_makes_the_checksum_count_again() {
+        let place = Place::new();
+        let kept = place.settled();
+        assert_eq!(place.ask(&kept), Ok(place.number()));
+        assert_eq!(place.times.get(), 0);
+        // As if the clock had been three seconds later at the check.
+        let back = Duration::from_secs(3);
+        kept.kept.borrow_mut().as_mut().unwrap().checked.clock += back;
+        assert_eq!(place.ask(&kept), Ok(place.number()));
+        assert_eq!(place.times.get(), 1);
+    }
+
+    #[test]
+    fn only_a_known_file_system_counts_for_the_comparison() {
+        for (kind, known) in [
+            (0xef53, true),      // ext2, ext3, ext4
+            (0x9123_683e, true), // btrfs
+            (0x5846_5342, true), // xfs
+            (0xf2f5_2010, true), // f2fs
+            (0x0102_1994, true), // tmpfs
+            (0, false),
+            (0x4d44, false),      // vfat
+            (0x2011_bab0, false), // exfat
+            (0x6573_5546, false), // fuse
+            (0x6969, false),      // nfs
+            (0xff53_4d42, false), // cifs
+            (0x0102_1997, false), // 9p
+            (0x794c_7630, false), // overlay
+        ] {
+            assert_eq!(keeps_times(kind), known, "{kind:#x}");
+        }
+
+        // The same steps for a file of the kernel, and for one below `target`, once both are old
+        // enough. The open file keeps the times of the first one.
+        let place = Place::new();
+        let version = Path::new("/proc/version");
+        let open = [
+            File::open(version).unwrap(),
+            File::open(&place.path).unwrap(),
+        ];
+        let sum = format!("{:x}", Sha256::digest(fs::read(version).unwrap()));
+        let end = Instant::now() + Duration::from_secs(10);
+        for path in [version, &place.path] {
+            while !Stamp::at(path).unwrap().is_settled(SystemTime::now()) {
+                assert!(Instant::now() < end, "{path:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let (times, kept) = (std::cell::Cell::new(0), KeptNono::at(version));
+        for _ in 0..3 {
+            let check = |path: &Path| {
+                times.set(times.get() + 1);
+                verify_pinned_binary(path, &sum, 4096)
+            };
+            kept.checked_with(check).unwrap();
+        }
+        assert_eq!(times.get(), 3);
+        let kept = KeptNono::at(&place.path);
+        for _ in 0..3 {
+            assert_eq!(place.ask(&kept), Ok(place.number()));
+        }
+        let known = keeps_times(kind_of_file_system(&open[1]).unwrap());
+        assert_eq!(place.times.get(), if known { 1 } else { 3 });
+    }
+
+    #[test]
+    fn a_change_during_the_check_repeats_it_once() {
+        let place = Place::new();
+        let changes = |most: u32, text: &'static str| {
+            let place = &place;
+            move |path: &Path| {
+                let checked = place.check(path);
+                if place.times.get() <= most {
+                    place.put(text);
+                }
+                checked
+            }
+        };
+        let kept = KeptNono::at(&place.path);
+        let file = kept.checked_with(changes(1, "right")).unwrap();
+        assert_eq!((file.ino(), place.times.get()), (place.number(), 2));
+
+        place.times.set(0);
+        let e = KeptNono::at(&place.path).checked_with(changes(1, "wrong"));
+        let e = e.unwrap_err();
+        assert!(e.message.contains("its checksum is"), "{}", e.message);
+        assert_eq!(place.times.get(), 2);
+
+        // The wrong file is gone again.
+        place.times.set(0);
+        let file = KeptNono::at(&place.path).checked_with(changes(1, "right"));
+        assert_eq!(file.unwrap().ino(), place.number());
+        assert_eq!(place.times.get(), 2);
+
+        place.put("right");
+        place.times.set(0);
+        let e = KeptNono::at(&place.path).checked_with(changes(9, "right"));
+        let e = e.unwrap_err();
+        assert_eq!(e.kind, RefusalKind::NonoVerificationFailed);
+        assert!(e.message.contains("has changed twice"), "{}", e.message);
+        assert_eq!(place.times.get(), 2);
+    }
+
     #[test]
     fn a_program_that_hangs_is_stopped() {
         crate::secrets::make_process_non_dumpable().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let sleep = exchanged("/usr/bin/sleep", "/usr/bin/true");
+        let sleep = stand_in(dir.path(), "hang", "#!/bin/sh\nexec /usr/bin/sleep 30\n");
         let output = run(&sleep, dir.path(), &["30".into()]).unwrap();
         assert_eq!(output.status.code(), Some(124));
     }
@@ -725,7 +1299,16 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let env = exchanged("/usr/bin/env", "/usr/bin/true");
+        let env = stand_in(
+            dir.path(),
+            "show",
+            "#!/bin/sh\n\
+             if [ \"$1\" = --null ]; then\n\
+             /usr/bin/cat /proc/$$/environ\n\
+             exit\n\
+             fi\n\
+             exec /usr/bin/cat\n",
+        );
         let says = |word: &str| {
             let output = run(&env, dir.path(), &[word.into()]).unwrap();
             String::from_utf8_lossy(&output.stdout).into_owned()
@@ -742,6 +1325,12 @@ mod tests {
             "another value, or another name: {names:?}"
         );
         assert_eq!(says("/usr/bin/cat"), "");
+        // The extra step for a non-UTF-8 session must leave the same environment.
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(b"x\xff".to_vec());
+        let output = run(&env, dir.path(), &["--null".into(), odd]).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout == expected.as_bytes());
     }
 
     fn listing(servers: &[&str]) -> EffectiveRules {

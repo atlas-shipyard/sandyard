@@ -12,23 +12,23 @@ Open a terminal in your Orca worktree and start an agent or a command with one c
 sandyard run claude
 ```
 
-You can also run Codex (`sandyard run codex`), Grok Build (`sandyard run grok`), OMP (`sandyard run omp`), or any plain command after `--` (`sandyard run -- npm test`), or point to the worktree from another folder with `--project`:
+You can also run Codex (`sandyard run codex`), Grok Build (`sandyard run grok`), OMP (`sandyard run omp`), or any plain command after `--` (`sandyard run -- /usr/bin/true`), or point to the worktree from another folder with `--project`:
 
 ```sh
 sandyard run --project /path/to/worktree claude
 ```
 
-On the first start, Sandyard clones only the committed files of that worktree's branch into a private copy. Uncommitted files in the worktree stay outside unless you explicitly admit one with `sandyard admit FILE`. Several worktrees of the same project share an idle yard, each with its own isolated copy; if a yard is already running, starting a second run creates another yard (`yard-2`, `claude-2`, and so on), and later commands select it with `--yard NAME`.
+On the first start, Sandyard clones only what is committed on that worktree's branch, with its [whole history](limits.md#4-data-can-leave-through-an-allowed-server), into a private copy. Uncommitted files in the worktree stay outside unless you explicitly admit one with `sandyard admit FILE`. Several worktrees of the same project share an idle yard, each with its own isolated copy; if a yard is already running, starting a second run creates another yard (`yard-2`, `claude-2`, and so on), and later commands select it with `--yard NAME`.
 
 ## Watch yards with `ls --json`
 
-To list every yard on this computer as machine-readable data without starting a yard, taking a lock, or running Git inside any copy, run:
+To list every yard on this computer as machine-readable data without starting a yard, holding up another command, or running Git inside any copy, run:
 
 ```sh
 sandyard ls --json
 ```
 
-`sandyard ls --json` writes one JSON object on one line, beginning with `schema_version`. Each entry in `yards` identifies the `yard` name, `project` root, active `worktree` path (plus all `worktrees` recorded in that yard), `kind`, `agent`, `state` (`running`, `stopped`, `stale`, `broken`, or `unknown`), `run` name, `started_at` timestamp, live cgroup `memory_bytes`, `unlanded_commits` counted from the receiving repository, and allocated `disk_bytes`. The full schema is committed in [docs/schema/ls.json](schema/ls.json).
+`sandyard ls --json` writes one JSON object on one line, beginning with `schema_version`, with `more_yards_fit` (an estimated count of how many more default yards fit right now, or `null` when unknown) and `yards`. Each entry in `yards` identifies the `yard` name, `project` root, active `worktree` path (plus all `worktrees` recorded in that yard), `kind`, `agent`, `state` (`running`, `stopped`, `stale`, `broken`, `starting`, `interrupted`, or `unknown`), `reason`, `run` name, `started_at` timestamp, live held `memory_bytes` (without reclaimable file cache), `memory_guaranteed_bytes`, `memory_limit_bytes`, `unlanded_commits` counted from the receiving repository, `blocked_connections` and `blocked_connections_more` from the run's log, allocated `disk_bytes`, and `disk_bytes_more`. `reason` is null for a `running` or `stopped` yard, and otherwise says why the yard is in that state. `disk_bytes_more` is true when `disk_bytes` is only a lower bound. `ports` lists the open published ports of a yard that runs, as objects with `host_port` and `yard_port`. It is empty when no port is open, and always for a `stopped` yard; `null` means that the list is not known, as for a yard that is `stale`, `starting`, `interrupted` or `unknown`, or `broken` and not running. `starting` is a yard whose first start goes on; it has no `run` yet. `interrupted` is a yard whose first start was cut off; its `reason` says whether its command may have run. `state` says whether the yard runs, not `ports`. The full schema is committed in [docs/schema/ls.json](schema/ls.json). When `sandyard ls --json` refuses before it writes the list, the refusal goes to standard error and standard output has no JSON object. That includes a yards folder that is not private, and a failure to find the folders of Sandyard.
 
 ## Follow live connections with `log --follow --json`
 
@@ -48,11 +48,12 @@ Once the run finishes, inspect what the agent committed before anything touches 
 sandyard diff --json
 ```
 
-`sandyard diff --json` builds the same security-first report as `sandyard diff` from the verified receiving repository, without running any agent code, Git hook, filter, or editor task. It writes one JSON object on one line beginning with `schema_version`, identifying `yard`, `project`, `worktree`, `branch`, `base_commit`, `head_commit`, `reviewed`, `commits`, grouped `risks` (with `runs_itself` and hidden-item counts), `admitted` matches, `taken_back` warnings, and work left behind in the yard. The full schema is committed in [docs/schema/diff.json](schema/diff.json).
+`sandyard diff --json` builds the same security-first report as `sandyard diff` from the verified receiving repository, without running any agent code, Git hook, filter, or editor task. It writes one JSON object on one line beginning with `schema_version`, identifying `yard`, `project`, `worktree`, `branch`, `base_commit`, `head_commit`, `reviewed`, `files_changed`, `files_touched`, `commits_total`, `commits_more`, `commits`, `risks_total`, grouped `risks` (with `runs_itself` and hidden-item counts), `admitted_total`, `admitted_more`, `admitted` matches, `taken_back` warnings (`is_any`, `commits_total`, `commits_more`, `commits`, `files_total`, `files_more`, `files`, `deleted`), `uncommitted_in_yard`, `more_uncommitted`, `left_behind`, `other_branch_count`, `left_behind_worktrees`, `hidden_in_yard`, `nested_in_yard`, `unfinished_in_yard`, `ignored_in_yard`, `ignored_folders`, and `left_unknown`. When `left_unknown` is not null, it says why Sandyard cannot tell what is not committed; the numbers about it are then 0 and mean nothing. The full schema is committed in [docs/schema/diff.json](schema/diff.json).
 
-Two important notes when driving `sandyard diff --json` from a program:
+Three important notes when driving `sandyard diff --json` from a program:
 
 - **Exit code 0 is required.** `reviewed: true` is written in the JSON line before the review record is persisted to disk. If writing to stdout breaks, if stdout leads to `/dev/null`, or if saving the review record fails, the command exits non-zero and nothing counts as reviewed. Callers must treat a JSON line as a recorded review only when `sandyard diff --json` exits with status `0`.
+- **A refusal before the report.** When `sandyard diff --json` refuses before it writes the JSON line, the refusal goes to standard error and standard output has no JSON object. That includes a failure to find the folders of Sandyard.
 - **Summary caps and file contents.** `sandyard diff --json` counts as the review for `sandyard land`, even though it omits file contents and full file lists, names at most the newest 100 commits (`commits_more` counts hidden older commits), and caps risk items per category (`more_runs_itself` and `more_other`). `sandyard land` still lands all commits up to `head_commit`. Run plain `sandyard diff` without `--json` whenever `commits_more`, `admitted_more`, `taken_back.commits_more`, `taken_back.files_more`, `more_runs_itself`, or `more_other` is above `0`, or whenever you want to read the line-by-line file contents before landing.
 
 After reviewing, land those exact commits onto the worktree's branch:
@@ -65,9 +66,9 @@ Your worktree remains unchanged until `sandyard land` runs, and `sandyard land` 
 
 ## Versioned JSON contract
 
-All three JSON commands (`ls --json`, `log --follow --json`, and `diff --json`) share one writer and emit `schema_version` as their first field. `schema_version` increases whenever a field is removed, renamed, or changes type; adding a new field keeps the same version. Untrusted text from inside a yard is always serialized inside string values with control and invisible characters escaped, and never becomes a JSON key.
+All three JSON commands (`ls --json`, `log --follow --json`, and `diff --json`) share one writer and emit `schema_version` as their first field. `schema_version` increases whenever a field is removed, renamed, or changes type; adding a new field keeps the same version. So does a new value of `state` in `ls --json`, such as `starting` or `interrupted`: treat a state that you do not know as `unknown`. The schema files allow no field that they do not name, so check an output with the schema files of the version that wrote it. Untrusted text from inside a yard is always serialized inside string values with control and invisible characters escaped, and never becomes a JSON key.
 
-In `sandyard diff --json`, `project` and `worktree` are raw host paths matching `sandyard ls --json`. Strings that originate from inside a yard's commits (`branch`, `commits[].subject`, `risks[].items[].path`, `risks[].items[].details`, `admitted[].path`, `admitted[].same_as`, `taken_back.files[].path`, `left_behind[].name`, and `left_behind_worktrees`) are escaped text rather than raw filesystem paths: control characters, invisible characters, invalid UTF-8 bytes, quotes, and backslashes appear as visible escape sequences, while consecutive spaces are preserved so distinct paths such as `x  y.sh` and `x y.sh` never collapse into the same JSON value.
+In `sandyard diff --json`, `project` and `worktree` are raw host paths matching `sandyard ls --json`. Strings that originate from inside a yard's commits (`branch`, `commits[].subject`, `risks[].items[].path`, `risks[].items[].details`, `admitted[].path`, `admitted[].same_as`, `taken_back.files[].path`, `left_behind[].name`, `left_behind_worktrees`, `ignored_folders[].name`, and `left_unknown`) are escaped text rather than raw filesystem paths: control characters, invisible characters, invalid UTF-8 bytes, quotes, and backslashes appear as visible escape sequences, while consecutive spaces are preserved so distinct paths such as `x  y.sh` and `x y.sh` never collapse into the same JSON value.
 
 ## What stays out of a yard
 

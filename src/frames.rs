@@ -4,7 +4,8 @@
 //! Only the supervisor and the starter hold the two ends of this Unix connection. Channel `0`
 //! belongs to the main command of the run; every later channel (`1..=u32::MAX`) carries either
 //! one `open exec` child (whose input and output travel over its own terminal or pipes handed
-//! over with `SCM_RIGHTS`) or one `open port` stream to `127.0.0.1:PORT` in the yard's network.
+//! over with `SCM_RIGHTS`), one `open port` stream to `127.0.0.1:PORT` in the yard's network, or one
+//! `open import` stream to the process in the yard that stores the owner's commits in the copy.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsString};
@@ -41,6 +42,9 @@ const OUTBOUND_DATA_HIGH_WATER: usize = 256 * 1024;
 
 /// Maximum descriptors buffered ahead of unparsed frames on the link.
 const MAX_BUFFERED_FDS: usize = 32;
+
+/// Descriptors of one [`Frame::OpenExec`]: its input and its two outputs.
+const EXEC_FDS: usize = 3;
 
 /// Bound on non-blocking loopback `connect` completion inside the yard.
 const PORT_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -80,6 +84,7 @@ pub enum FrameKind {
     HalfClose = 7,
     Close = 8,
     Exit = 9,
+    OpenImport = 10,
 }
 
 impl FrameKind {
@@ -94,6 +99,7 @@ impl FrameKind {
             7 => Ok(Self::HalfClose),
             8 => Ok(Self::Close),
             9 => Ok(Self::Exit),
+            10 => Ok(Self::OpenImport),
             _ => Err(broken("The starter link carried an unknown frame kind.")),
         }
     }
@@ -110,9 +116,12 @@ pub enum Frame {
     },
     /// Supervisor to starter (`channel != 0`): connect to `127.0.0.1:port` in the yard.
     OpenPort { channel: u32, port: u16 },
-    /// Starter to supervisor (`channel != 0`): `OpenExec` or `OpenPort` is ready.
+    /// Supervisor to starter (`channel != 0`): start the import that `request` describes. The bundle
+    /// and the answers follow as `Data` in the same window as every other stream.
+    OpenImport { channel: u32, request: Vec<u8> },
+    /// Starter to supervisor (`channel != 0`): `OpenExec`, `OpenPort` or `OpenImport` is ready.
     Opened { channel: u32 },
-    /// Starter to supervisor (`channel != 0`): `OpenExec` or `OpenPort` failed with `errno`.
+    /// Starter to supervisor (`channel != 0`): opening a channel failed with `errno`.
     OpenFailed { channel: u32, errno: i32 },
     /// Bidirectional (`channel != 0`): `1..=MAX_FRAME_DATA` bytes of stream data.
     Data { channel: u32, data: Vec<u8> },
@@ -124,6 +133,28 @@ pub enum Frame {
     Close { channel: u32 },
     /// Starter to supervisor: child exit code (`channel == 0` for the agent, `!= 0` for `exec`).
     Exit { channel: u32, code: i32 },
+    /// The main command died from this signal.
+    AgentSignal(i32),
+    /// The main command could not be executed (126 or 127).
+    AgentNotStarted(i32),
+}
+
+impl Frame {
+    pub fn channel(&self) -> u32 {
+        match self {
+            Self::OpenExec { channel, .. }
+            | Self::OpenPort { channel, .. }
+            | Self::OpenImport { channel, .. }
+            | Self::Opened { channel }
+            | Self::OpenFailed { channel, .. }
+            | Self::Data { channel, .. }
+            | Self::Window { channel, .. }
+            | Self::HalfClose { channel }
+            | Self::Close { channel }
+            | Self::Exit { channel, .. } => *channel,
+            Self::AgentSignal(_) | Self::AgentNotStarted(_) => AGENT_CHANNEL,
+        }
+    }
 }
 
 /// Encodes `command` into length-prefixed arguments, rejecting empty commands and NUL bytes.
@@ -214,8 +245,9 @@ pub fn parse_header(head: [u8; HEADER_BYTES]) -> SandyardResult<(FrameKind, u32,
             channel != AGENT_CHANNEL && length == 0
         }
         FrameKind::OpenFailed => channel != AGENT_CHANNEL && length == 4,
-        FrameKind::Data => channel != AGENT_CHANNEL && length >= 1,
+        FrameKind::Data | FrameKind::OpenImport => channel != AGENT_CHANNEL && length >= 1,
         FrameKind::Window => channel != AGENT_CHANNEL && length == 4,
+        FrameKind::Exit if channel == AGENT_CHANNEL => length == 5,
         FrameKind::Exit => length == 4,
     };
     if !valid {
@@ -224,6 +256,17 @@ pub fn parse_header(head: [u8; HEADER_BYTES]) -> SandyardResult<(FrameKind, u32,
         ));
     }
     Ok((kind, channel, length))
+}
+
+// Only channel zero prefixes the signed big-endian value with a cause.
+const EXITED: u8 = 0;
+const SIGNALED: u8 = 1;
+const NOT_STARTED: u8 = 2;
+
+fn agent_payload(tag: u8, value: i32) -> Vec<u8> {
+    let mut payload = vec![tag];
+    payload.extend(value.to_be_bytes());
+    payload
 }
 
 fn encode_frame(frame: Frame) -> SandyardResult<(Vec<u8>, Vec<OwnedFd>)> {
@@ -249,6 +292,12 @@ fn encode_frame(frame: Frame) -> SandyardResult<(Vec<u8>, Vec<OwnedFd>)> {
                 port.to_be_bytes().to_vec(),
                 Vec::new(),
             )
+        }
+        Frame::OpenImport { channel, request } => {
+            if channel == AGENT_CHANNEL || request.is_empty() || request.len() > MAX_FRAME_DATA {
+                return Err(broken("An import frame has an invalid channel or size."));
+            }
+            (FrameKind::OpenImport, channel, request, Vec::new())
         }
         Frame::Opened { channel } => (FrameKind::Opened, channel, Vec::new(), Vec::new()),
         Frame::OpenFailed { channel, errno } => (
@@ -276,6 +325,27 @@ fn encode_frame(frame: Frame) -> SandyardResult<(Vec<u8>, Vec<OwnedFd>)> {
         }
         Frame::HalfClose { channel } => (FrameKind::HalfClose, channel, Vec::new(), Vec::new()),
         Frame::Close { channel } => (FrameKind::Close, channel, Vec::new(), Vec::new()),
+        Frame::AgentSignal(signal) => (
+            FrameKind::Exit,
+            AGENT_CHANNEL,
+            agent_payload(SIGNALED, signal),
+            Vec::new(),
+        ),
+        Frame::AgentNotStarted(code) => (
+            FrameKind::Exit,
+            AGENT_CHANNEL,
+            agent_payload(NOT_STARTED, code),
+            Vec::new(),
+        ),
+        Frame::Exit {
+            channel: AGENT_CHANNEL,
+            code,
+        } => (
+            FrameKind::Exit,
+            AGENT_CHANNEL,
+            agent_payload(EXITED, code),
+            Vec::new(),
+        ),
         Frame::Exit { channel, code } => (
             FrameKind::Exit,
             channel,
@@ -311,9 +381,30 @@ pub struct FrameLink {
     out: VecDeque<OutboundFrame>,
     out_bytes: usize,
     eof: bool,
+    /// How many bytes one read may leave waiting for the parser: [`MAX_INBOUND_BUFFER`].
+    read_cap: usize,
 }
 
 impl FrameLink {
+    /// Ends the connection at once, also while a child of another test still holds its socket.
+    #[cfg(test)]
+    pub(crate) fn hang_up(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+
+    /// Makes one read as small as a socket of a test can fill it. The largest frame of the test
+    /// must fit into it.
+    #[cfg(test)]
+    pub(crate) fn set_read_cap(&mut self, bytes: usize) {
+        self.read_cap = bytes;
+    }
+
+    /// How many bytes of whole frames this side has taken out so far.
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> u64 {
+        self.parsed_pos
+    }
+
     pub fn new(socket: UnixStream) -> SandyardResult<Self> {
         socket
             .set_nonblocking(true)
@@ -326,6 +417,7 @@ impl FrameLink {
             out: VecDeque::new(),
             out_bytes: 0,
             eof: false,
+            read_cap: MAX_INBOUND_BUFFER,
         })
     }
 
@@ -418,6 +510,49 @@ impl FrameLink {
         Ok(true)
     }
 
+    /// Queues once more, as one piece, every exit frame that `other` has not sent whole. The last
+    /// one comes first: that is the one of the main command, and the first always finds room.
+    pub fn repeat_unsent_exits(&mut self, other: &Self) {
+        let exits = other.out.iter().rev();
+        let exits = exits.filter(|frame| frame.bytes[0] == FrameKind::Exit as u8);
+        let bytes: Vec<u8> = exits.flat_map(|frame| frame.bytes.clone()).collect();
+        if !bytes.is_empty() {
+            self.out_bytes += bytes.len();
+            self.out.push_back(OutboundFrame {
+                bytes,
+                offset: 0,
+                fds: Vec::new(),
+            });
+        }
+    }
+
+    /// True when the starter closed the link in the middle of a frame, as it does when it ends
+    /// while the link is full. What has come must be the beginning of a frame that it may send.
+    pub fn is_cut_off(&self) -> bool {
+        use FrameKind::{OpenExec, OpenImport, OpenPort};
+        let kind = self
+            .in_bytes
+            .first()
+            .map(|kind| FrameKind::from_byte(*kind));
+        self.eof
+            && self.in_fds.is_empty()
+            && matches!(kind, Some(Ok(kind)) if !matches!(kind, OpenExec | OpenPort | OpenImport))
+            && self.in_bytes.first_chunk().is_none_or(|head| {
+                parse_header(*head)
+                    .is_ok_and(|(_, _, length)| self.in_bytes.len() < HEADER_BYTES + length)
+            })
+    }
+
+    /// Drops the beginning of a frame whose rest never comes.
+    pub fn forget_cut_off(&mut self) {
+        self.in_bytes.clear();
+    }
+
+    /// True while something has come that is no whole frame.
+    pub fn has_rest(&self) -> bool {
+        !self.in_bytes.is_empty() || !self.in_fds.is_empty()
+    }
+
     /// Drops unsent outbound frames after the link's peer has closed.
     pub fn discard_outbound(&mut self) {
         self.out.clear();
@@ -448,13 +583,14 @@ impl FrameLink {
 
     /// Reads available bytes and descriptors from the non-blocking socket via `recvmsg`, stopping
     /// once `in_bytes` reaches [`MAX_INBOUND_BUFFER`] so callers parse frames with bounded memory.
+    /// It also stops before the descriptors of one more exec could pass [`MAX_BUFFERED_FDS`].
     pub fn read_available(&mut self) -> SandyardResult<()> {
         if self.eof {
             return Ok(());
         }
         let mut scratch = vec![0u8; HEADER_BYTES + MAX_FRAME_DATA];
-        while self.in_bytes.len() < MAX_INBOUND_BUFFER {
-            let cap = (MAX_INBOUND_BUFFER - self.in_bytes.len()).min(scratch.len());
+        while self.in_bytes.len() < self.read_cap && !self.waits_for_parser() {
+            let cap = (self.read_cap - self.in_bytes.len()).min(scratch.len());
             match recv_bytes_and_fds(self.socket.as_raw_fd(), &mut scratch[..cap]) {
                 Ok((0, fds)) => {
                     drop(fds);
@@ -493,10 +629,34 @@ impl FrameLink {
         Ok(())
     }
 
-    /// True when `read_available` filled the bounded input buffer and more bytes may still wait on
-    /// the socket once parsed frames are drained.
+    /// True when `read_available` filled the bounded input buffer, with bytes or with descriptors,
+    /// and more may still wait on the socket once parsed frames are drained.
     pub fn hit_read_cap(&self) -> bool {
-        !self.eof && self.in_bytes.len() >= MAX_INBOUND_BUFFER
+        !self.eof && (self.in_bytes.len() >= self.read_cap || self.waits_for_parser())
+    }
+
+    /// True when one more exec could bring too many descriptors, and [`Self::next_frame`] can take
+    /// some out first. Without a whole frame it cannot. Then the reading goes on, and what passes
+    /// [`MAX_BUFFERED_FDS`] is an error.
+    fn waits_for_parser(&self) -> bool {
+        self.in_fds.len() + EXEC_FDS > MAX_BUFFERED_FDS
+            && self.in_bytes.first_chunk().is_some_and(|head| {
+                parse_header(*head)
+                    .is_ok_and(|(_, _, length)| self.in_bytes.len() >= HEADER_BYTES + length)
+            })
+    }
+
+    /// True when the other side can write nothing more: it has closed the connection or its
+    /// sending half. What waits in the socket is then all that ever comes, so reading it to its
+    /// end takes a bounded time. The kernel says this, and the other side cannot take it back.
+    pub fn peer_has_ended(&self) -> bool {
+        if self.eof {
+            return true;
+        }
+        let mut files = [crate::terminal::watch(Some(&self.socket), libc::POLLRDHUP)];
+        let ended = libc::POLLHUP | libc::POLLRDHUP;
+        crate::terminal::wait(&mut files, Some(Duration::ZERO), None).is_ok()
+            && files[0].revents & ended != 0
     }
 
     /// Parses and returns the next complete frame from the input buffer, if one has arrived.
@@ -574,6 +734,10 @@ impl FrameLink {
                 }
                 Frame::OpenPort { channel, port }
             }
+            FrameKind::OpenImport => Frame::OpenImport {
+                channel,
+                request: payload,
+            },
             FrameKind::Opened => Frame::Opened { channel },
             FrameKind::OpenFailed => {
                 let errno = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -592,6 +756,18 @@ impl FrameLink {
             }
             FrameKind::HalfClose => Frame::HalfClose { channel },
             FrameKind::Close => Frame::Close { channel },
+            FrameKind::Exit if channel == AGENT_CHANNEL => {
+                let value = i32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                match (payload[0], value) {
+                    (EXITED, 0..=255) => Frame::Exit {
+                        channel,
+                        code: value,
+                    },
+                    (SIGNALED, 1..=64) => Frame::AgentSignal(value),
+                    (NOT_STARTED, 126 | 127) => Frame::AgentNotStarted(value),
+                    _ => return Err(broken("The starter sent an invalid agent status.")),
+                }
+            }
             FrameKind::Exit => {
                 let code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 Frame::Exit { channel, code }
@@ -1795,9 +1971,32 @@ mod tests {
         assert!(parse_header([FrameKind::Data as u8, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
         assert!(parse_header([FrameKind::OpenPort as u8, 0, 0, 0, 0, 0, 0, 0, 2]).is_err());
         assert_eq!(
-            parse_header([FrameKind::Exit as u8, 0, 0, 0, 0, 0, 0, 0, 4]).unwrap(),
-            (FrameKind::Exit, 0, 4)
+            parse_header([FrameKind::Exit as u8, 0, 0, 0, 0, 0, 0, 0, 5]).unwrap(),
+            (FrameKind::Exit, 0, 5)
         );
+    }
+
+    #[test]
+    fn an_import_request_has_a_channel_a_text_and_a_limit() {
+        let head = |channel: u32, length: u32| {
+            let mut head = [0u8; HEADER_BYTES];
+            head[0] = FrameKind::OpenImport as u8;
+            head[1..5].copy_from_slice(&channel.to_be_bytes());
+            head[5..].copy_from_slice(&length.to_be_bytes());
+            parse_header(head)
+        };
+        let most = MAX_FRAME_DATA as u32;
+        assert_eq!(
+            head(3, most).unwrap(),
+            (FrameKind::OpenImport, 3, most as usize)
+        );
+        for (channel, length) in [(0, 5), (3, 0), (3, most + 1)] {
+            head(channel, length).unwrap_err();
+        }
+        for (channel, length) in [(0, 5), (3, 0), (3, MAX_FRAME_DATA + 1)] {
+            let request = vec![0; length];
+            encode_frame(Frame::OpenImport { channel, request }).unwrap_err();
+        }
     }
 
     #[test]
@@ -1870,6 +2069,96 @@ mod tests {
             other => panic!("unexpected third frame: {other:?}"),
         }
         assert!(receiver.next_frame().unwrap().is_none());
+    }
+
+    /// The three descriptors of one exec, all of them the file with the number that comes back.
+    fn exec_files() -> ([OwnedFd; 3], u64) {
+        use std::os::unix::fs::MetadataExt;
+        let file = tempfile::tempfile().unwrap();
+        let number = file.metadata().unwrap().ino();
+        let again = || file.try_clone().unwrap().into();
+        ([again(), again(), again()], number)
+    }
+
+    /// Eleven execs bring 33 descriptors, one more than may wait. They come in one go when the
+    /// starter was busy. Each one must get its own files.
+    #[test]
+    fn many_waiting_execs_are_read_in_turns() {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut sender, mut receiver) = (FrameLink::new(a).unwrap(), FrameLink::new(b).unwrap());
+        let mut sent = Vec::new();
+        for channel in 1..=25 {
+            let (stdio, number) = exec_files();
+            let command = vec!["true".into()];
+            sender
+                .enqueue(Frame::OpenExec {
+                    channel,
+                    command,
+                    stdio,
+                })
+                .unwrap();
+            sent.push((channel, [number; 3]));
+        }
+        sender.flush().unwrap();
+        assert!(!sender.wants_write(), "the control: all of them wait");
+
+        // As the starter reads.
+        let mut came = Vec::new();
+        loop {
+            receiver.read_available().unwrap();
+            assert!(receiver.in_fds.len() <= MAX_BUFFERED_FDS);
+            let more = receiver.hit_read_cap();
+            while let Some(frame) = receiver.next_frame().unwrap() {
+                let Frame::OpenExec { channel, stdio, .. } = frame else {
+                    panic!("{frame:?}");
+                };
+                let number = |fd| std::fs::File::from(fd).metadata().unwrap().ino();
+                came.push((channel, stdio.map(number)));
+            }
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(came, sent);
+        assert!(!receiver.has_rest());
+    }
+
+    /// Descriptors that no whole frame takes out are too many, also behind a frame that is whole.
+    #[test]
+    fn too_many_descriptors_for_one_frame_end_the_link() {
+        for whole_first in [false, true] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut receiver = FrameLink::new(b).unwrap();
+            let (bytes, _) = encode_frame(Frame::OpenExec {
+                channel: 1,
+                command: vec!["x".repeat(100).into()],
+                stdio: exec_files().0,
+            })
+            .unwrap();
+            if whole_first {
+                send_bytes_with_fds(a.as_raw_fd(), &bytes, &exec_files().0).unwrap();
+            }
+            for byte in &bytes[..11] {
+                send_bytes_with_fds(a.as_raw_fd(), &[*byte], &exec_files().0).unwrap();
+            }
+            let mut frames = 0;
+            let error = loop {
+                if let Err(e) = receiver.read_available() {
+                    break e;
+                }
+                assert!(receiver.hit_read_cap(), "the rest was not read");
+                while receiver.next_frame().unwrap().is_some() {
+                    frames += 1;
+                }
+                assert!(frames <= 1 && !receiver.waits_for_parser());
+            };
+            assert_eq!(
+                error.message,
+                "The starter link carried too many open descriptors."
+            );
+            assert_eq!(frames, usize::from(whole_first));
+        }
     }
 
     #[test]
@@ -1994,6 +2283,11 @@ mod tests {
         mux.insert_connected(1, socket.into()).unwrap();
         let reply = [vec![b'a'; MAX_FRAME_DATA], b"marked tail".to_vec()].concat();
         service.write_all(&reply).unwrap();
+        // Closing the descriptor alone does not close the socket for sure: a program that another
+        // test starts at this moment still holds a copy of it for the instant between `fork` and
+        // `exec`, so the reply goes through instead of failing. A shutdown changes the socket
+        // itself, which no copy of the descriptor delays.
+        service.shutdown(std::net::Shutdown::Both).unwrap();
         drop(service);
         mux.handle_frame(
             Frame::Data {
@@ -3369,7 +3663,7 @@ mod tests {
         let mut caller_threads = Vec::new();
         let mut svc_threads = Vec::new();
         let abort_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let blob = vec![b'e'; 2 * 1024 * 1024];
+        let blob = std::sync::Arc::new(vec![b'e'; 64 * 1024]);
         for ch in 1..=CALLERS {
             let (mut caller, sup_tcp) = capped_tcp_pair(32 * 1024);
             let (st_tcp, mut svc) = capped_tcp_pair(32 * 1024);
@@ -3378,19 +3672,18 @@ mod tests {
             caller.set_nonblocking(true).unwrap();
             sup_mux.insert_connected(ch, sup_tcp.into()).unwrap();
             st_mux.insert_connected(ch, st_tcp.into()).unwrap();
-            let to_send = blob.clone();
+            let to_send = std::sync::Arc::clone(&blob);
             let abort_flag = std::sync::Arc::clone(&abort_now);
             caller_threads.push(std::thread::spawn(move || {
-                let mut sent = 0usize;
-                while sent < to_send.len() && !abort_flag.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    match caller.write(&to_send[sent..]) {
-                        Ok(0) => break,
-                        Ok(n) => sent += n,
+                // It never runs out of data. The kernel lets a receive buffer grow, on some computers
+                // until it holds megabytes, and only when that is full do the windows fill.
+                while !abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    match caller.write(&to_send) {
+                        Ok(1..) => {}
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Ok(0) | Err(_) => break,
                     }
                 }
                 while !abort_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -3408,10 +3701,10 @@ mod tests {
             }));
         }
 
-        // Pump until at least one channel (and in practice all 40) saturates both directions'
-        // flow-control windows so the echo handlers are blocked in `write_all` while `recv_buf`
-        // holds data on both sides, then abort all 40 callers without reading.
-        let sat_deadline = Instant::now() + Duration::from_secs(2);
+        // Pump until all 40 channels saturate both directions' flow-control windows, so the echo
+        // handlers are blocked in `write_all` while `recv_buf` holds data on both sides, then
+        // abort all 40 callers without reading. The time only ends a test that has failed.
+        let sat_deadline = Instant::now() + Duration::from_secs(30);
         let mut saturated = 0usize;
         while Instant::now() < sat_deadline {
             saturated = (1..=CALLERS)
@@ -3434,9 +3727,9 @@ mod tests {
                 Duration::ZERO,
             );
         }
-        assert!(
-            saturated > 0,
-            "expected at least one channel to saturate both windows"
+        assert_eq!(
+            saturated, CALLERS as usize,
+            "channels with both windows saturated"
         );
         abort_now.store(true, std::sync::atomic::Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);

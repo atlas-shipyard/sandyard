@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use helpers::{
     failpoints::{ASK, outside, roles, skipped, until},
+    needs::{self, Need},
     owner::{Owner, end, wait, words},
     servers::{PUBLIC, SILENT_INSIDE, client_hello, private_network},
 };
@@ -131,6 +132,14 @@ fn no_rules_file_can_make_a_yard_live() {
     fs::create_dir(&yard_dir).unwrap();
     fs::set_permissions(&yard_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let yard_rules = yard_dir.join("rules.toml");
+    // The file that says which project the yard belongs to. Without it Sandyard refuses the yard
+    // before it reads any rule.
+    let identity = format!(
+        "{{\"project_id\":\"{}\",\"preset\":null,\"project\":\"/nowhere\"}}",
+        "a".repeat(64)
+    );
+    fs::write(yard_dir.join("identity"), identity).unwrap();
+    fs::set_permissions(yard_dir.join("identity"), fs::Permissions::from_mode(0o600)).unwrap();
     for text in [
         "live = true\n",
         "[network]\nlive = true\n",
@@ -167,7 +176,7 @@ fn small_yard_can_start() -> bool {
     if !here {
         skipped("nono may make user namespaces only in the step \"Run tests\" of ci.yml");
     }
-    here
+    here && !needs::skip(&[Need::Bubblewrap])
 }
 
 fn nono() -> CheckedFile {
@@ -648,10 +657,14 @@ open('/home/yard/asked', 'w').write(ask('platform.claude.com') + '|' + ask('api.
         .args(["allow", "--global", "platform.claude.com"]));
     assert_eq!(code, Some(0), "{err}");
     assert!(
-        out.starts_with("Allowed from the next start: platform.claude.com:443\n"),
+        out.starts_with(
+            "platform.claude.com:443 is on the global list from the next start.\n\
+             It stays closed in yard yard-1: to open it there, run "
+        ),
         "{out}"
     );
-    assert!(out.contains("1 running yard without --live keeps"), "{out}");
+    let keeps = "This changes nothing in 1 running yard without --live while it runs:";
+    assert!(out.contains(keeps), "{out}");
     let (code, out, err) = end(owner.sandyard().args(["allow", "api.anthropic.com"]));
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Yard yard-1 runs without --live"), "{out}");
@@ -839,7 +852,10 @@ fn allow_opens_a_name_within_two_seconds_in_its_live_yard_alone() {
         out.starts_with("Allowed from the next start: chatgpt.com:443\n"),
         "{out}"
     );
-    assert!(out.contains("Yard yard-3 runs without --live, so chatgpt.com:443 stays refused"));
+    assert!(out.contains(
+        "Yard yard-3 runs without --live, so this takes effect there from the next start"
+    ));
+    assert!(!out.contains("stays refused"), "{out}");
     thread::sleep(Duration::from_millis(2500));
     touch(&owner, "yard-3", "allowed");
     let closed = read(&owner, "yard-3", "after");
@@ -966,6 +982,60 @@ fn allow_opens_a_name_within_two_seconds_in_its_live_yard_alone() {
     owner.nothing_is_left();
 }
 
+/// A running yard without `--live` can already have the name. `allow` then still answers
+/// `not-live`, and it must not say that the yard goes on refusing the name.
+#[test]
+fn allow_does_not_say_an_ordinary_yard_refuses_a_name_it_already_has() {
+    let Some(owner) = Owner::new() else { return };
+    let (first, _) = profile_of_run(&owner, "yard-1", &[]);
+    assert_eq!(
+        network(&first),
+        json!({ "allow_domain": [], "deny_domain": ["*"] })
+    );
+    let (code, _, err) = end(owner.sandyard().args(["allow", "chatgpt.com"]));
+    assert_eq!(code, Some(0), "{err}");
+
+    let home = owner.paths().yards_dir.join("yard-1").join("home");
+    for name in ["ready", "go"] {
+        let _ = fs::remove_file(home.join(name));
+    }
+    let run = owner
+        .run(&["--yard", "yard-1", "--", "/bin/sh", "-c", HOLD])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the yard is ready", Duration::from_secs(60), || {
+        home.join("ready").exists()
+    });
+    let id = newest_run(&owner);
+    let path = owner.paths().runtime_dir.join(&id).join("profile.json");
+    let profile: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        network(&profile),
+        json!({ "allow_domain": ["chatgpt.com"] }),
+        "the control: the running yard already has the name"
+    );
+
+    let (code, out, err) = end(owner
+        .sandyard()
+        .args(["allow", "--yard", "yard-1", "chatgpt.com"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(
+            "Yard yard-1 runs without --live, so this takes effect there from the next start"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("stays refused"), "{out}");
+    assert!(!out.contains("refused there"), "{out}");
+
+    fs::write(home.join("go"), "").unwrap();
+    let (code, _, err) = words_of(run);
+    assert_eq!(code, Some(0), "{err}");
+    owner.nothing_is_left();
+}
+
 /// `allow --global` reaches running `--live` yards without a list of their own, and only them.
 #[test]
 fn a_global_allow_opens_only_live_yards_that_follow_the_global_list() {
@@ -996,7 +1066,7 @@ fn a_global_allow_opens_only_live_yards_that_follow_the_global_list() {
     );
     for part in [
         "Allowed: chatgpt.com:443. It is open now in 1 running yard with --live",
-        "1 running yard without --live keeps chatgpt.com:443 refused until it starts again",
+        "This changes nothing in 1 running yard without --live while it runs: ",
         "1 running yard with --live has a list of its own, so chatgpt.com:443 stays closed",
     ] {
         assert!(out.contains(part), "{part}: {out}");
@@ -1020,7 +1090,8 @@ fn a_global_allow_opens_only_live_yards_that_follow_the_global_list() {
 /// A `--live` yard of a preset whose own list leaves out a server of the preset, which the owner
 /// has taken away with `deny`: no `allow` of another name, no `allow --global` of that server and
 /// no `Allow` sent to `RUN.ctl` opens it again while the yard runs, and none of them writes it
-/// into the yard's list. Only the preset adds its servers again at the next start, as `deny` says.
+/// into the yard's list. The next start is refused until the owner allows the server again, as
+/// `deny` says.
 #[test]
 fn an_allow_never_brings_back_a_server_of_the_preset_that_was_denied() {
     use helpers::terminal::Window;
@@ -1112,8 +1183,9 @@ while True:
     );
     assert!(opens("shop.example"));
     let (_, err) = sandyard(&["deny", "--yard", "codex-1", "chatgpt.com"]);
-    let back = "preset codex (used by yard codex-1) adds chatgpt.com:443 back at its next start";
-    assert!(err.contains(back), "{err}");
+    let needed = "preset codex (used by yard codex-1) requires chatgpt.com:443, so its next start \
+        will refuse until you run";
+    assert!(err.contains(needed), "{err}");
     assert!(!opens("chatgpt.com"));
 
     // Another name for all yards: it stays out of the yard's own list, and chatgpt.com stays out.
@@ -1156,11 +1228,27 @@ while True:
     }
     finish(run);
 
-    // The next start: the own list holds, and the preset adds its servers again, as `deny` said.
+    // The next start: refused while one server that the preset needs is still denied.
+    let refused = |server: &str, excluded: &str| {
+        let (code, _, err) = end(&mut owner.run(&["--live", "codex"]));
+        assert_ne!(code, Some(0), "{err}");
+        let why =
+            format!("requires {server}:443, which is excluded {excluded}. Nothing was started.");
+        assert!(err.contains(&why), "{err}");
+    };
+    sandyard(&["allow", "--global", "auth.openai.com"]);
+    refused("chatgpt.com", "for yard codex-1");
+    sandyard(&["deny", "--global", "auth.openai.com"]);
+    sandyard(&["allow", "--yard", "codex-1", "chatgpt.com"]);
+    refused("auth.openai.com", "globally");
+    sandyard(&["allow", "--global", "auth.openai.com"]);
+
+    // Both are allowed again: the yard starts, and its own list still holds.
     let run = start();
     assert!(opens("shop.example"));
     assert!(!opens("api.anthropic.com"));
     assert!(opens("chatgpt.com"));
+    assert!(opens("auth.openai.com"));
     finish(run);
     owner.nothing_is_left();
 }

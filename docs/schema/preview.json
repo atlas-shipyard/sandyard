@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "data": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "would_delete",
+        "yard",
+        "project",
+        "copies",
+        "checkpoints",
+        "sign_ins",
+        "named_first"
+      ],
+      "properties": {
+        "would_delete": {
+          "type": "boolean"
+        },
+        "named_first": {
+          "type": "boolean"
+        },
+        "yard": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "copies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "folder",
+              "gone",
+              "safe",
+              "look",
+              "reason"
+            ],
+            "properties": {
+              "folder": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "gone": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "safe": {
+                "type": "boolean"
+              },
+              "look": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "commits",
+                  "unnamed",
+                  "places",
+                  "more_places",
+                  "changed",
+                  "staged",
+                  "unstaged",
+                  "new",
+                  "hidden",
+                  "nested",
+                  "ignored",
+                  "folders",
+                  "admitted",
+                  "unfinished",
+                  "worktrees"
+                ],
+                "properties": {
+                  "commits": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unnamed": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "places": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "prefixItems": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      ],
+                      "minItems": 2,
+                      "maxItems": 2
+                    }
+                  },
+                  "more_places": {
+                    "type": "boolean"
+                  },
+                  "changed": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "staged": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unstaged": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "new": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "hidden": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "nested": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "ignored": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "folders": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "prefixItems": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      ],
+                      "minItems": 2,
+                      "maxItems": 2
+                    }
+                  },
+                  "admitted": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unfinished": {
+                    "type": "boolean"
+                  },
+                  "worktrees": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "names",
+                      "more"
+                    ],
+                    "properties": {
+                      "names": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "more": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                }
+              },
+              "reason": {
+                "enum": [
+                  null,
+                  "missing_copy",
+                  "unreadable"
+                ]
+              }
+            }
+          }
+        },
+        "checkpoints": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "sign_ins": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "preset",
+              "state"
+            ],
+            "properties": {
+              "preset": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "there",
+                  "maybe"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "data": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "error": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

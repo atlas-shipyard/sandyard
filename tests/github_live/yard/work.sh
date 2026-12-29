@@ -2,7 +2,7 @@
 # What a yard can and cannot do with the real GitHub behind the routes.
 set -u
 # Every Git call with automatic maintenance off, as for every test here.
-G='git -c maintenance.auto=false -c gc.auto=0'
+G='git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git'
 repo=$1
 url="https://github.com/$repo"
 own="refs/heads/agent/$YARD_NAME/work"

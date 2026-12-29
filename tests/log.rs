@@ -62,6 +62,7 @@ fn start(run: &str, yard: &str, ms: u64) -> LogEvent {
             port: 443,
         }],
         limits: YardLimits::default(),
+        shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     }
 }
@@ -70,6 +71,7 @@ fn end(reason: EndReason) -> LogEvent {
     LogEvent::End {
         time: Timestamp::from_unix_ms(9),
         reason,
+        memory_cause: None,
         exit_code: None,
         nono_audit: NonoAuditStatus::Intact,
     }
@@ -268,6 +270,7 @@ fn also_an_equal_name_and_the_last_line_have_their_place_in_a_full_log() {
     let longest = LogEvent::End {
         time: Timestamp::from_unix_ms(0),
         reason: EndReason::LogLimitExceeded,
+        memory_cause: None,
         exit_code: Some(i32::MIN),
         nono_audit: NonoAuditStatus::Unavailable { detail },
     };
@@ -488,7 +491,9 @@ fn only_the_owner_reads_a_log_and_none_is_written_over() {
     assert_eq!(fs::read_to_string(&link).unwrap(), "keep");
     assert!(again("linked").message.contains("File exists"));
     assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
-    assert!(read_run_log(&link).is_err());
+    let refused = read_run_log(&link).unwrap_err();
+    assert_eq!(refused.code, "unsafe-folder", "{}", refused.message);
+    assert!(read_run_log(&log.path).is_ok());
 }
 
 /// A kill can stop a write only between two pages, and then no number may be half old.
@@ -666,7 +671,7 @@ fn a_killed_writer_loses_nothing_that_it_had_recorded() {
 // `sandyard log`
 // ---------------------------------------------------------------------------
 
-fn sandyard_log(folder: &Folder, args: &[&str]) -> (String, String) {
+fn sandyard_log(folder: &Folder, args: &[&str]) -> (Option<i32>, String, String) {
     let state = folder.paths.logs_dir.parent().unwrap().parent().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
         .env_clear()
@@ -677,13 +682,14 @@ fn sandyard_log(folder: &Folder, args: &[&str]) -> (String, String) {
         .output()
         .unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
-    (text(out.stdout), text(out.stderr))
+    (out.status.code(), text(out.stdout), text(out.stderr))
 }
 
 #[test]
 fn the_command_shows_the_newest_run_of_a_yard_and_how_to_allow_a_name() {
     let folder = Folder::new();
-    let (_, err) = sandyard_log(&folder, &["--yard", "yard-1"]);
+    let (code, _, err) = sandyard_log(&folder, &["--yard", "yard-1"]);
+    assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("refused: no-log"), "{err}");
     for (run, yard, ms) in [("a", "yard-1", 5), ("b", "yard-1", 9), ("c", "yard-2", 99)] {
         let mut log = folder.open(run);
@@ -699,13 +705,15 @@ fn the_command_shows_the_newest_run_of_a_yard_and_how_to_allow_a_name() {
         let end = LogEvent::End {
             time: Timestamp::from_unix_ms(0),
             reason: EndReason::CommandExited,
+            memory_cause: None,
             exit_code: Some(42),
             nono_audit: changed,
         };
         record_event(&mut log, end).unwrap();
     }
-    let (out, err) = sandyard_log(&folder, &["--yard", "yard-1"]);
+    let (code, out, err) = sandyard_log(&folder, &["--yard", "yard-1"]);
     println!("{out}");
+    assert_eq!(code, Some(0), "{err}");
     assert_eq!(err, "");
     for part in [
         "Run b, yard yard-1, claude",
@@ -720,25 +728,92 @@ fn the_command_shows_the_newest_run_of_a_yard_and_how_to_allow_a_name() {
         assert!(out.contains(part), "{part}");
     }
     assert!(!out.contains("Not believed"));
-    assert!(
-        sandyard_log(&folder, &["--run", "c"])
-            .0
-            .contains("Run c, yard yard-2")
-    );
+    let (code, out, err) = sandyard_log(&folder, &["--run", "c"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Run c, yard yard-2"), "{out}");
 
     // A file without a start, and one whose name belongs to another run.
     let logs = &folder.paths.logs_dir;
     fs::write(logs.join("d.jsonl"), "{\"event\":\"sta").unwrap();
     fs::copy(logs.join("b.jsonl"), logs.join("e.jsonl")).unwrap();
-    let (out, _) = sandyard_log(&folder, &["--yard", "yard-1"]);
+    let (code, out, err) = sandyard_log(&folder, &["--yard", "yard-1"]);
+    assert_eq!(code, Some(0), "{err}");
     assert!(
         out.contains("Run b,") && out.contains("Not believed: 2 files"),
         "{out}"
     );
-    let (out, _) = sandyard_log(&folder, &["--run", "d"]);
+    let (code, out, err) = sandyard_log(&folder, &["--run", "d"]);
+    assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("Not believed: Line 1 has no end"), "{out}");
-    let (_, err) = sandyard_log(&folder, &["--run", "f"]);
-    assert!(err.contains("refused: no-log"), "{err}");
+    let (code, _, err) = sandyard_log(&folder, &["--run", "f"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(
+        err,
+        "sandyard: refused: no-log\nThere is no log of run f.\nCheck the name in the start message. A stopped yard keeps its runs in the folder of the logs; `sandyard ls` shows a run name only while that yard runs. Without `--run`, `sandyard log` shows the last run of the yard.\n"
+    );
+}
+
+#[test]
+fn the_log_is_read_behind_a_linked_state_folder_and_not_behind_a_link_below_it() {
+    let folder = Folder::new();
+    let mut log = folder.open("a");
+    record_event(&mut log, start("a", "yard-1", 5)).unwrap();
+    let base = folder.paths.logs_dir.ancestors().nth(3).unwrap();
+    // The home was moved and left a link, or only `~/.local/state` was.
+    fs::create_dir_all(base.join("owner/.local")).unwrap();
+    symlink(base.join("state"), base.join("owner/.local/state")).unwrap();
+    symlink("owner", base.join("home")).unwrap();
+    let read = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("HOME", base.join("home"))
+            .args(["log", "--yard", "yard-1"])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8([out.stdout, out.stderr].concat()).unwrap(),
+        )
+    };
+    let (ok, said) = read();
+    assert!(ok, "{said}");
+    assert!(said.contains("Run a, yard yard-1"), "{said}");
+
+    // The same log, now behind a link where Sandyard's own folder stands.
+    fs::rename(base.join("state/sandyard"), base.join("moved")).unwrap();
+    symlink(base.join("moved"), base.join("state/sandyard")).unwrap();
+    let (ok, said) = read();
+    assert!(!ok, "{said}");
+    assert!(said.contains("refused: unsafe-folder"), "{said}");
+    assert!(!said.contains("Run a,"), "{said}");
+}
+
+/// The state folder can be on a disk that is not there now. Then nobody knows whether there is a
+/// log, and "its first run writes one" would be wrong.
+#[test]
+fn a_state_link_that_leads_nowhere_is_not_called_a_missing_log() {
+    let folder = Folder::new();
+    let state = folder.paths.logs_dir.ancestors().nth(2).unwrap();
+    for words in [
+        &["--yard", "yard-1"][..],
+        &["--yard", "yard-1", "--follow"],
+        &["--run", "a"],
+        &["--run", "a", "--follow"],
+    ] {
+        let ask = || {
+            let (code, _, err) = sandyard_log(&folder, words);
+            (code, err)
+        };
+        // The control: a folder that is only missing.
+        let (code, said) = ask();
+        assert_eq!(code, Some(1), "{words:?}: {said}");
+        assert!(said.contains("refused: no-log"), "{words:?}: {said}");
+        symlink(folder.dir.path().join("away"), state).unwrap();
+        let (code, said) = ask();
+        assert_eq!(code, Some(1), "{words:?}: {said}");
+        assert!(said.contains("refused: unsafe-folder"), "{words:?}: {said}");
+        fs::remove_file(state).unwrap();
+    }
 }
 
 #[test]
@@ -752,6 +827,22 @@ fn the_end_says_that_memory_ran_out_and_not_whose_limit_it_was() {
         last.ends_with("  end    The yard was ended because memory ran out"),
         "{text}"
     );
+}
+
+/// Others end a run in the same way as `sandyard stop`: systemd at the last logout of an owner
+/// without lingering and at a shutdown, and any program that sends the same signal. The name of
+/// the reason says "owner", and the words must not, nor may they look like a complete list.
+#[test]
+fn the_end_says_who_can_have_stopped_the_run() {
+    let folder = Folder::new();
+    let mut log = folder.started("run");
+    record_event(&mut log, end(EndReason::StoppedByOwner)).unwrap();
+    let text = show(&read_run_log(&log.path).unwrap());
+    let last = text.lines().rev().nth(1).unwrap();
+    let said = "  end    The run was stopped, for example by `sandyard stop`, by another program, \
+        or by systemd at a logout or a shutdown";
+    assert!(last.ends_with(said), "{text}");
+    assert!(!text.contains("owner"), "{text}");
 }
 
 // ---------------------------------------------------------------------------

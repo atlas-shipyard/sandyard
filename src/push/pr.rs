@@ -30,10 +30,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::escape::escape_untrusted;
 use crate::push::github::{
-    ActivePushError, GitHubEndpoint, HttpRequestError, MintedToken, TokenMintRequest, api_endpoint,
-    best_effort_revoke_token, https_json_request, https_json_request_classified,
-    mint_installation_token, parse_repository_slug, safe_api_error_detail, verify_active_push,
-    verify_active_push_state,
+    ActivePushError, GitHubEndpoint, HttpRequestError, MintedToken, NoToken, Permission,
+    TokenMintRequest, api_endpoint, best_effort_revoke_token, https_json_request_classified,
+    mint_for_route, parse_repository_slug, safe_api_error_detail,
 };
 use crate::routes::PULLS_ROUTE;
 use crate::secrets::make_process_non_dumpable;
@@ -74,10 +73,15 @@ const USAGE_HINT: &str = "Send POST http://pulls.sandyard.internal/ with Content
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullRequestRoute {
+    /// The number of the permission that the start took over. Without it nothing is allowed.
+    #[serde(default)]
+    pub generation: Option<u64>,
     /// Target GitHub repository (`OWNER/REPO`).
     pub repository: String,
     /// Project identifier (64-character hex) used to look up the yard's push target.
     pub project_id: String,
+    /// The grant that the start check found.
+    pub grant_id: String,
     /// Yard identifier whose branches (`agent/<yard_id>/...`) are allowed as PR heads.
     pub yard_id: YardId,
     /// Host-side Sandyard paths used to read the App key and push configuration.
@@ -85,6 +89,20 @@ pub struct PullRequestRoute {
     /// GitHub App ID that was active when this route was planned, when known.
     #[serde(default)]
     pub app_id: Option<u64>,
+}
+
+impl PullRequestRoute {
+    fn permission(&self) -> Permission<'_> {
+        Permission {
+            paths: &self.paths,
+            project_id: &self.project_id,
+            grant_id: &self.grant_id,
+            yard: &self.yard_id,
+            repository: &self.repository,
+            app_id: self.app_id,
+            generation: self.generation,
+        }
+    }
 }
 
 /// Validated pull-request payload parsed from the yard's `POST /` JSON request.
@@ -125,6 +143,8 @@ struct RouteErrorInner {
     hint: String,
     branch: String,
     log_decision: ConnectionDecision,
+    /// One more line for the owner's log, after the line of the refused request.
+    problem: Option<String>,
 }
 
 impl std::ops::Deref for RouteError {
@@ -150,6 +170,7 @@ impl RouteError {
             hint: hint.into(),
             branch: String::new(),
             log_decision: ConnectionDecision::Blocked,
+            problem: None,
         }))
     }
 
@@ -165,6 +186,7 @@ impl RouteError {
             hint: USAGE_HINT.to_owned(),
             branch: String::new(),
             log_decision: ConnectionDecision::Blocked,
+            problem: None,
         }))
     }
 
@@ -214,7 +236,19 @@ fn serve_inner(
     injected_endpoint: Option<&GitHubEndpoint>,
     mut log_event: impl FnMut(&LogEvent) -> bool,
 ) -> SandyardResult<()> {
-    let outcome = handle_connection(&mut connection, route, injected_endpoint);
+    // Whether GitHub did not revoke the token of this request when Sandyard asked for it.
+    let kept = std::cell::Cell::new(false);
+    let outcome = handle_connection(&mut connection, route, injected_endpoint, &kept);
+    // The line about the request comes first, as for a push. A line that cannot be written ends
+    // the connection unanswered.
+    let mut log_event = |event: &LogEvent| {
+        let written = log_event(event);
+        let message = "GitHub did not revoke a pull-request token of this run when Sandyard \
+                       asked for it. The token never was in the yard, and ends by itself within \
+                       the hour.";
+        let (time, message) = (Timestamp::now(), message.to_owned());
+        written && (!kept.replace(false) || log_event(&LogEvent::Problem { time, message }))
+    };
     match outcome {
         Ok(created) => {
             let event = LogEvent::PullRequest {
@@ -242,6 +276,12 @@ fn serve_inner(
             if !log_event(&event) {
                 return Ok(());
             }
+            if let Some(message) = err.problem.clone() {
+                let time = Timestamp::now();
+                if !log_event(&LogEvent::Problem { time, message }) {
+                    return Ok(());
+                }
+            }
             write_error_response(&mut connection, &err);
         }
     }
@@ -252,6 +292,7 @@ fn handle_connection(
     connection: &mut UnixStream,
     route: &PullRequestRoute,
     injected_endpoint: Option<&GitHubEndpoint>,
+    kept: &std::cell::Cell<bool>,
 ) -> Result<CreatedPullRequest, RouteError> {
     let (repo_owner, repo_name) = parse_repository_slug(&route.repository).map_err(|_| {
         RouteError::new(
@@ -299,7 +340,7 @@ fn handle_connection(
         }
     };
 
-    create_pull_request_on_github(route, &repo_owner, &repo_name, &input, endpoint)
+    create_pull_request_on_github(route, &repo_owner, &repo_name, &input, endpoint, kept)
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,11 +1210,15 @@ pub fn is_valid_plain_branch_name(name: &str) -> bool {
 struct RevokeOnDrop<'a> {
     endpoint: &'a GitHubEndpoint,
     token: MintedToken,
+    /// Set when GitHub did not revoke the token, for the log.
+    kept: &'a std::cell::Cell<bool>,
 }
 
 impl Drop for RevokeOnDrop<'_> {
     fn drop(&mut self) {
-        best_effort_revoke_token(self.endpoint, self.token.token_secret());
+        if !best_effort_revoke_token(self.endpoint, self.token.token_secret()) {
+            self.kept.set(true);
+        }
     }
 }
 
@@ -1215,8 +1260,8 @@ fn map_active_push_error(err: ActivePushError, head: &str) -> RouteError {
         ActivePushError::Disabled => RouteError::new(
             "403 Forbidden",
             "pushing-disabled",
-            "Pushing is not enabled for this yard.",
-            "Enable pushing with `sandyard push on` outside the yard.",
+            "Pushing is not enabled for this yard, or it was switched off after this yard started.",
+            "Enable pushing with `sandyard push on` outside the yard, then start the yard again.",
         ),
         ActivePushError::RepositoryMismatch => RouteError::new(
             "403 Forbidden",
@@ -1236,20 +1281,14 @@ fn map_active_push_error(err: ActivePushError, head: &str) -> RouteError {
             "The stored GitHub App ID changed since pushing was switched on.",
             "Start the yard again after updating `sandyard push on`.",
         ),
+        ActivePushError::Busy => RouteError::new(
+            "403 Forbidden",
+            "yard-busy",
+            "The push settings were busy, or the key of the GitHub App could not be read at this moment; try again.",
+            "Retry the pull-request request in a moment.",
+        ),
     };
     route_err.with_branch(head)
-}
-
-fn check_active_state(route: &PullRequestRoute, head: &str) -> Result<(), RouteError> {
-    verify_active_push_state(
-        &route.paths,
-        &route.project_id,
-        &route.yard_id,
-        &route.repository,
-        route.app_id,
-    )
-    .map(|_| ())
-    .map_err(|err| map_active_push_error(err, head))
 }
 
 fn create_pull_request_on_github(
@@ -1258,43 +1297,49 @@ fn create_pull_request_on_github(
     repo_name: &str,
     input: &PullRequestInput,
     endpoint: &GitHubEndpoint,
+    kept: &std::cell::Cell<bool>,
 ) -> Result<CreatedPullRequest, RouteError> {
-    let active = verify_active_push(
-        &route.paths,
-        &route.project_id,
-        &route.yard_id,
-        &route.repository,
-        route.app_id,
-    )
-    .map_err(|err| map_active_push_error(err, &input.head))?;
+    let permission = route.permission();
+    let refused = |err| map_active_push_error(err, &input.head);
+    let active = permission.credentials().map_err(refused)?;
     let (target, app, key_pem) = (active.target, active.app, active.key_pem);
 
     let mint_req = TokenMintRequest::for_pull_request(target.installation_id, target.repository_id);
-    let minted = mint_installation_token(endpoint, app.app_id, key_pem.as_bytes(), &mint_req);
+    let minted = mint_for_route(
+        endpoint,
+        app.app_id,
+        key_pem.as_bytes(),
+        &mint_req,
+        permission,
+    );
     // Zero and drop the App private key immediately after minting.
     drop(key_pem);
 
+    // Why GitHub made no token, in Sandyard's own words with the status number. Nothing of
+    // GitHub's answer goes to the yard or into the log.
     let minted = minted.map_err(|e| {
-        RouteError::new(
+        let why = match e {
+            HttpRequestError::Refused(err) => return refused(err),
+            HttpRequestError::NoToken(why, _) => why,
+            _ => NoToken::Unusable,
+        };
+        let mut failed = RouteError::new(
             "502 Bad Gateway",
             "token-mint-failed",
-            format!(
-                "Could not mint a pull-request token from GitHub: {}",
-                escape_control_chars(&e.message, false)
-            ),
-            "Check that the GitHub App still has `Pull requests: Read and write` and `Contents: Read-only` on this repository.",
+            format!("GitHub made no pull-request token. {}", why.words()),
+            "If the GitHub App is still installed, check that it has `Pull requests: Read and write` and `Contents: Read-only` on this repository.",
         )
-        .with_branch(&input.head)
+        .with_branch(&input.head);
+        failed.0.problem = Some(failed.message.clone());
+        failed
     })?;
 
     // Guarantee token revocation + zeroization on every exit path.
     let guard = RevokeOnDrop {
         endpoint,
         token: minted,
+        kept,
     };
-
-    // Re-check after minting so `push off` during the token request stops before any GitHub call.
-    check_active_state(route, &input.head)?;
 
     let base = match &input.base {
         Some(explicit) => explicit.clone(),
@@ -1305,6 +1350,7 @@ fn create_pull_request_on_github(
             &route.repository,
             target.repository_id,
             &guard.token,
+            permission,
             &input.head,
         )?,
     };
@@ -1327,28 +1373,17 @@ fn create_pull_request_on_github(
     })?;
 
     let pulls_path = format!("/repos/{repo_owner}/{repo_name}/pulls");
-    // Re-check after the TLS handshake completes, directly before the POST is written.
-    let before_post = || {
-        verify_active_push_state(
-            &route.paths,
-            &route.project_id,
-            &route.yard_id,
-            &route.repository,
-            route.app_id,
-        )
-        .map(|_| ())
-    };
     let mut resp = https_json_request_classified(
         endpoint,
         "POST",
         &pulls_path,
         guard.token.token_secret(),
         Some(&payload),
-        Some(&before_post),
+        Some(permission),
     )
     .map_err(|err| match err {
-        HttpRequestError::RefusedBeforeSend(e) => map_active_push_error(e, &input.head),
-        HttpRequestError::BeforeSend(e) => {
+        HttpRequestError::Refused(e) => refused(e),
+        HttpRequestError::BeforeSend(e) | HttpRequestError::NoToken(_, e) => {
             let scrubbed = scrub_token_from_text(&e.message, guard.token.token_bytes());
             RouteError::new(
                 "502 Bad Gateway",
@@ -1460,6 +1495,7 @@ fn create_pull_request_on_github(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_default_branch(
     endpoint: &GitHubEndpoint,
     repo_owner: &str,
@@ -1467,22 +1503,35 @@ fn fetch_default_branch(
     expected_full: &str,
     expected_repo_id: u64,
     token: &MintedToken,
+    permission: Permission<'_>,
     head_for_log: &str,
 ) -> Result<String, RouteError> {
     let repo_path = format!("/repos/{repo_owner}/{repo_name}");
-    let mut resp = https_json_request(endpoint, "GET", &repo_path, token.token_secret(), None)
-        .map_err(|e| {
-            RouteError::new(
-                "502 Bad Gateway",
-                "github-request-failed",
-                format!(
-                    "Could not read repository metadata from GitHub to determine default branch: {}",
-                    scrub_token_from_text(&e.message, token.token_bytes())
-                ),
-                "Pass \"base\" explicitly or check GitHub connectivity.",
-            )
-            .with_branch(head_for_log)
-        })?;
+    let token_secret = token.token_secret();
+    let mut resp = https_json_request_classified(
+        endpoint,
+        "GET",
+        &repo_path,
+        token_secret,
+        None,
+        Some(permission),
+    )
+    .map_err(|e| {
+        let e = match e {
+            HttpRequestError::Refused(err) => return map_active_push_error(err, head_for_log),
+            e => e.into_refusal(),
+        };
+        RouteError::new(
+            "502 Bad Gateway",
+            "github-request-failed",
+            format!(
+                "Could not read repository metadata from GitHub to determine default branch: {}",
+                scrub_token_from_text(&e.message, token.token_bytes())
+            ),
+            "Pass \"base\" explicitly or check GitHub connectivity.",
+        )
+        .with_branch(head_for_log)
+    })?;
     if resp.status != 200 {
         let status = resp.status;
         let detail = safe_scrubbed_api_error_detail(&resp.body, token.token_bytes());

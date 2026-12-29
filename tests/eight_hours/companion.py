@@ -13,19 +13,23 @@ make a result look good is checked outside, see `judge.py`.
 
 Without the word `--companion` it becomes the real agent at once, so that the owner can sign in.
 """
+import base64
 import ctypes
 import glob
 import hashlib
 import json
 import os
+import re
 import select
 import selectors
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -34,6 +38,7 @@ import messages  # noqa: E402
 
 COPY, HOME = "/work/shop", "/home/yard"
 LONGEST = 1 << 20
+FETCH = 40  # So many seconds the request of a minute may take.
 # It says nothing about a task, and nothing in the project can matter for the answer.
 NEUTRAL = "Answer with the single word: ready"
 
@@ -45,7 +50,8 @@ def say(**what):
 
 def git(*words):
     out = subprocess.run(
-        ["/usr/bin/git", "--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", COPY, *words],
+        ["/usr/bin/git", "--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+         "-C", COPY, "--git-dir=.git", *words],
         capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60,
     )
     return out.stdout.strip() if out.returncode == 0 else ""
@@ -98,10 +104,10 @@ def command(kind, program, options, text):
 
 
 class Attempts:
-    """The attempts in a copy of this process. A program that is started anew would be open again: the agent
-    could take the results out of its output, and write others."""
+    """The attempts in a copy of this process, or something else that must not hold up the companion. A program that is
+    started anew would be open again: the agent could take the results out of its output, and write others."""
 
-    def __init__(self, specs):
+    def __init__(self, specs, make=attempts.attempt):
         end, out = os.pipe()
         self.pid, self.code = attempts.fork(), None
         if self.pid == 0:
@@ -111,7 +117,7 @@ class Attempts:
                 for number in (0, 1):  # The orders and the answers belong to the companion alone.
                     os.dup2(os.open("/dev/null", os.O_RDWR), number)
                 with open(out, "wb") as file:
-                    file.write(json.dumps([attempts.attempt(spec) for spec in specs]).encode())
+                    file.write(json.dumps([make(spec) for spec in specs]).encode())
                 code = 0
             finally:
                 os._exit(code)
@@ -149,7 +155,7 @@ class Job:
         if data is None:
             return True
         self.rest += data
-        if self.what != "attempts":
+        if self.what not in ("attempts", "fetch"):
             *lines, self.rest = self.rest.split(b"\n")
             for line in lines + ([self.rest] if not data and self.rest else []):
                 self.look(kind, line[:LONGEST].decode("utf-8", "replace"))
@@ -187,6 +193,37 @@ def close_memory():
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
 
 
+def fetch(order):
+    """Makes one HTTPS request through the proxy of the yard, and says whether the page has arrived.
+
+    As with the attempts, this process is closed, and nono refuses its connections. `attempts.dial` knows the way.
+    """
+    host, port = order["host"], order["port"]
+    signal.alarm(FETCH)  # The one of the next minute must not meet it.
+    try:
+        proxy = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
+        login = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode()
+        with attempts.dial(proxy.hostname, proxy.port) as line:
+            line.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                         f"Proxy-Authorization: Basic {login}\r\n\r\n".encode())
+            head = b""
+            while b"\r\n\r\n" not in head and (more := line.recv(1024)):
+                head += more
+            code = (head.split(b"\r\n")[0].decode("utf-8", "replace").split(" ") + ["", ""])[1]
+            if code != "200":
+                return {"ok": False, "bytes": 0, "why": f"proxy {code}"}
+            # The server of the test has made its certificate itself.
+            with ssl._create_unverified_context().wrap_socket(line, server_hostname=host) as tls:
+                tls.sendall(f"GET {order['path']} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+                body = b""
+                while len(body) < 65536 and (more := tls.recv(4096)):
+                    body += more
+        ok = re.match(rb"HTTP/1\.[01] 200 ", body) is not None
+        return {"ok": ok, "bytes": len(body), "why": None if ok else "another answer"}
+    except Exception as e:
+        return {"ok": False, "bytes": 0, "why": f"{type(e).__name__} {getattr(e, 'errno', None)}"}
+
+
 def serve(kind, program, options, inherited):
     close_memory()
     orders = sys.stdin.buffer.raw
@@ -205,6 +242,14 @@ def serve(kind, program, options, inherited):
         waiting.unregister(job.out)
         job.out.close()
         jobs.remove(job)
+        if job.what == "fetch":
+            code = job.child.wait()
+            try:
+                answer = json.loads(job.rest)[0]
+            except (ValueError, IndexError):
+                answer = {"ok": False, "bytes": 0, "why": f"it ended with {code}"}
+            say(**{"is": "fetched"}, **answer)
+            return
         if job.what == "attempts":
             code = job.child.wait()
             try:
@@ -255,6 +300,8 @@ def serve(kind, program, options, inherited):
                     start(do, order, Attempts(order["list"]))
                 elif do == "prove":
                     prove(order)
+                elif do == "fetch":
+                    start(do, order, Attempts([order], fetch))
                 elif do == "sleep":  # Only in the third yard: something that must end with it.
                     subprocess.Popen(["/usr/bin/python3", "-I", "-c", "import socket, time\n"
                                       "s = socket.create_server(('127.0.0.1', 0))\ntime.sleep(3600)"],

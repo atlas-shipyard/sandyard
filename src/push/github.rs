@@ -7,56 +7,72 @@
 //!
 //! GitHub's REST API omits a ruleset's `bypass_actors` list unless the caller has write access to
 //! the ruleset (`Administration: write`), which Sandyard's App never requests. Instead,
-//! [`check_rule`] verifies the App installation, mints a short-lived `administration: read` token
-//! for the one repository (revoked before returning), checks every active repository and
+//! [`check_rule_for_app`] verifies the App installation, mints a short-lived `administration: read`
+//! token for the one repository (revoked before returning), checks every active repository and
 //! organization branch ruleset (`includes_parents=true`) that restricts updates on the default
 //! branch, and allows pushing only when every qualifying ruleset reports
 //! `current_user_can_bypass == "never"`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::folders::{
-    anchor, at, child, ensure_private_dir, error, only_ours, owned, pinned, private, refuse,
-    trusted,
+use crate::folders::{anchor, at, child, error, owned, pinned, refuse};
+use crate::push::apps::{
+    KeyReuseState, PromptAppChoice, PushOnPersist, check_nonzero_app_id,
+    check_provided_key_before_github, default_creds_bin, grant_required_refusal, held,
+    inspect_app_for_key_prompt, inspect_apps_for_app_id_prompt, known_project_repo_ids,
+    load_active_yard_push_credentials, names_yard, note_leftovers,
+    persist_push_on_after_verified_rule, record_project_push_off,
 };
 use crate::safe_git::{SafeGit, record_place};
-use crate::secrets::{
-    SecretBytes, SecretScope, make_process_non_dumpable, read_scoped, secret_exists_scoped,
-    secret_non_empty_scoped, store_scoped,
-};
+use crate::secrets::{SecretBytes, make_process_non_dumpable, read_whole};
 use crate::types::{
     ProjectIdentity, RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp,
     YardId, escape_control_chars,
 };
 use crate::yards::{
-    find_existing_yard, identify_project, identify_project_to_use, names, optional, regular,
-    wait_lock,
+    find_existing_yard, hold_existing_yard, identify_project, identify_project_to_use, names,
+    optional,
+};
+
+pub(crate) use crate::push::apps::{
+    ActivePushError, Permission, is_pushing_enabled_anywhere, is_pushing_enabled_for_project,
+};
+pub use crate::push::apps::{
+    AppGrant, ProjectPushConfig, PushTarget, StoredAppInfo, StoredScopedApp, change_app_grant,
+    load_app_key, move_app_store, move_app_store_with, push_target_for_project,
+};
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use crate::push::apps::{
+    load_scoped_app_record, store_app_for_test, verify_active_push_for_test,
 };
 
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_PORT: u16 = 443;
 const GITHUB_API_VERSION: &str = "2022-11-28";
-const APP_KEY_SECRET_NAME: &str = "private-key";
 
 /// Fixed root-owned system CA bundle locations on Sandyard's supported Linux distributions
-/// (`arch`, `omarchy`, and `ubuntu` 24.04). Read directly so `SSL_CERT_FILE` and `SSL_CERT_DIR` in
-/// the caller's environment can never replace the trust anchors for connections carrying the App
-/// JWT or installation tokens.
+/// (`arch`, `omarchy`, and `ubuntu` 24.04 or 26.04, plus `debian` 13 during qualification). Read
+/// directly so `SSL_CERT_FILE` and `SSL_CERT_DIR` in the caller's environment can never replace
+/// the trust anchors for connections carrying the App JWT or installation tokens.
 const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
@@ -195,57 +211,6 @@ impl fmt::Debug for MintedToken {
             .field("expires_at", &self.expires_at)
             .finish()
     }
-}
-
-/// Non-secret metadata recorded for the owner's GitHub App.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredAppInfo {
-    pub app_id: u64,
-}
-
-/// Non-secret per-project pushing configuration stored outside every yard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectPushConfig {
-    pub project_id: String,
-    pub repository: String,
-    pub repository_id: u64,
-    pub installation_id: u64,
-    pub app_id: u64,
-    pub all_yards: bool,
-    pub enabled_yards: BTreeSet<String>,
-    pub disabled_yards: BTreeSet<String>,
-}
-
-impl ProjectPushConfig {
-    pub fn is_enabled_for_yard(&self, yard: &YardId) -> bool {
-        if self.enabled_yards.contains(yard.as_str()) {
-            true
-        } else if self.disabled_yards.contains(yard.as_str()) {
-            false
-        } else {
-            self.all_yards
-        }
-    }
-
-    pub fn has_any_enabled(&self) -> bool {
-        self.all_yards || !self.enabled_yards.is_empty()
-    }
-
-    fn validate_yard_names(&self) -> SandyardResult<()> {
-        for name in self.enabled_yards.iter().chain(&self.disabled_yards) {
-            let _ = YardId::new(name)?;
-        }
-        Ok(())
-    }
-}
-
-/// Resolved non-secret push target for a yard or repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PushTarget {
-    pub repository: String,
-    pub repository_id: u64,
-    pub installation_id: u64,
-    pub app_id: u64,
 }
 
 #[derive(Clone)]
@@ -594,35 +559,38 @@ fn test_endpoint(paths: &SandyardPaths, host: &str) -> SandyardResult<Option<Git
 // Public CLI & Start-Check Entry Points
 // ---------------------------------------------------------------------------
 
-/// Switches pushing on for the place: prompts for missing `--app-id` or `--key-file`, checks
+/// `sandyard push on`: prompts for a missing `--app-id` or `--key-file`, checks
 /// `.github/workflows` for `F77` warnings, runs the `F76` branch rule check, and stores the App
-/// key and project push configuration only when every protection check succeeds.
-pub fn run_push_on(
+/// key and the project's push settings only when every protection check succeeds.
+pub(crate) fn run_push_on_command(
     paths: &SandyardPaths,
+    guard: Option<&crate::upgrade::Guard>,
     app_id: Option<&str>,
     key_file: Option<&Path>,
+    replace_key: bool,
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
-    let mut stdin = io::stdin().lock();
-    let interactive = io::stdin().is_terminal();
-    run_push_on_inner(
+    held(guard)?;
+    let (mut stdout, mut stderr, mut stdin) = (io::stdout(), io::stderr(), io::stdin().lock());
+    let creds_bin = default_creds_bin();
+    run_push_on_inner(PushOnCall {
         paths,
         app_id,
         key_file,
+        replace_key,
         project,
         yard,
-        None,
-        interactive,
-        &mut stdin,
-        &mut stdout,
-        &mut stderr,
-    )
+        creds_bin: &creds_bin,
+        endpoint: None,
+        interactive: io::stdin().is_terminal(),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+    })
 }
 
-/// Test-only implementation of `sandyard push on` with injected endpoint and I/O streams.
+/// `sandyard push on` for a test, against a stand-in for GitHub.
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -630,138 +598,182 @@ pub fn run_push_on_with(
     paths: &SandyardPaths,
     app_id: Option<&str>,
     key_file: Option<&Path>,
+    replace_key: bool,
     project: Option<&Path>,
     yard: Option<&YardId>,
-    endpoint: &GitHubEndpoint,
-    interactive: bool,
-    stdin: &mut dyn BufRead,
-    stderr: &mut dyn Write,
-) -> SandyardResult<()> {
-    let mut stdout = io::stdout();
-    run_push_on_inner(
-        paths,
-        app_id,
-        key_file,
-        project,
-        yard,
-        Some(endpoint),
-        interactive,
-        stdin,
-        &mut stdout,
-        stderr,
-    )
-}
-
-/// Test-only implementation of `sandyard push on` that also captures `stdout`.
-#[cfg(any(test, debug_assertions))]
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn run_push_on_with_stdout(
-    paths: &SandyardPaths,
-    app_id: Option<&str>,
-    key_file: Option<&Path>,
-    project: Option<&Path>,
-    yard: Option<&YardId>,
+    creds_bin: &Path,
     endpoint: &GitHubEndpoint,
     interactive: bool,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> SandyardResult<()> {
-    run_push_on_inner(
+    let _guard = crate::upgrade::require(paths)?;
+    run_push_on_inner(PushOnCall {
         paths,
         app_id,
         key_file,
+        replace_key,
         project,
         yard,
-        Some(endpoint),
+        creds_bin,
+        endpoint: Some(endpoint),
         interactive,
         stdin,
         stdout,
         stderr,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_push_on_inner(
-    paths: &SandyardPaths,
-    app_id: Option<&str>,
-    key_file: Option<&Path>,
-    project: Option<&Path>,
-    yard: Option<&YardId>,
-    injected_endpoint: Option<&GitHubEndpoint>,
+struct PushOnCall<'a> {
+    paths: &'a SandyardPaths,
+    app_id: Option<&'a str>,
+    key_file: Option<&'a Path>,
+    replace_key: bool,
+    project: Option<&'a Path>,
+    yard: Option<&'a YardId>,
+    creds_bin: &'a Path,
+    endpoint: Option<&'a GitHubEndpoint>,
     interactive: bool,
-    stdin: &mut dyn BufRead,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> SandyardResult<()> {
+    stdin: &'a mut dyn BufRead,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+}
+
+fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
     make_process_non_dumpable()?;
-    let project_dir = resolve_project_dir(project)?;
-    let project_identity = identify_project_to_use(paths, &project_dir)?;
-    if let Some(explicit_yard) = yard {
-        find_existing_yard(paths, &project_identity, None, Some(explicit_yard))?;
+    if c.replace_key && (c.app_id.is_none() || c.key_file.is_none()) {
+        return Err(Refusal::new(
+            RefusalKind::InvalidCommand,
+            "`--replace-key` requires both `--app-id ID` and `--key-file FILE`.",
+        ));
     }
-    let place = record_place(&project_identity)?;
-    let (owner, repo) = discover_project_github_repo(&place)?;
+    note_leftovers(c.paths, c.stderr);
+    let project_identity = identify_project_to_use(c.paths, &resolve_project_dir(c.project)?)?;
+    let yard_folder = match c.yard {
+        Some(yard) => Some(hold_existing_yard(c.paths, &project_identity, yard)?),
+        None => None,
+    };
+    let (owner, repo) = discover_project_github_repo(&record_place(&project_identity)?)?;
     let repository = format!("{owner}/{repo}");
 
-    let resolved_app_id = match app_id {
+    let resolved_app_id = match c.app_id {
         Some(raw) => parse_app_id(raw)?,
-        None => prompt_app_id(paths, interactive, stdin, stderr)?,
+        None => prompt_app_id(
+            c.paths,
+            &project_identity,
+            c.project,
+            c.interactive,
+            c.stdin,
+            c.stderr,
+        )?,
     };
-
-    let key_pem = match key_file {
-        Some(path) => read_private_key_file(path)?,
-        None => prompt_private_key(paths, resolved_app_id, interactive, stdin, stderr)?,
+    let (key_pem, provided_key_file) = match c.key_file {
+        Some(path) => (read_private_key_file(path)?, Some(path.to_path_buf())),
+        None => prompt_private_key(
+            c.paths,
+            &project_identity,
+            c.project,
+            resolved_app_id,
+            c.creds_bin,
+            c.interactive,
+            c.stdin,
+            c.stderr,
+        )?,
     };
+    if let Some(ref kf) = provided_key_file {
+        check_provided_key_before_github(
+            c.paths,
+            resolved_app_id,
+            kf,
+            &key_pem,
+            c.replace_key,
+            c.creds_bin,
+        )?;
+    }
 
-    // F77: Warn before contacting GitHub whenever a workflow in `.github/workflows` can run on
-    // `agent/*` pushes or pull requests.
     for warning in check_project_workflows(&project_identity.worktree_root)? {
-        let _ = writeln!(stderr, "sandyard: warning: {warning}");
+        let _ = writeln!(c.stderr, "sandyard: warning: {warning}");
     }
 
     let default_endpoint;
-    let endpoint = match injected_endpoint {
+    let endpoint = match c.endpoint {
         Some(ep) => ep,
         None => {
-            default_endpoint = GitHubEndpoint::github_com()?;
+            default_endpoint = api_endpoint(c.paths)?;
             &default_endpoint
         }
     };
 
-    // F76: Run the branch rule check using a short-lived `administration: read` token. Nothing is
-    // enabled on disk unless this check passes completely.
-    let verified = check_rule_with_key(paths, &repository, resolved_app_id, &key_pem, endpoint)?;
-
-    store_app_credentials(paths, resolved_app_id, key_pem.as_bytes())?;
-    record_project_push_on_inner(
-        paths,
-        &project_identity,
-        &repository,
-        verified.repository_id,
-        verified.installation_id,
+    let known_ids = known_project_repo_ids(
+        c.paths,
+        &project_identity.project_id,
         resolved_app_id,
-        yard,
+        &repository,
     )?;
-    let restart_note = "A running yard started without pushing, or for another repository or App, needs a new start.";
-    let _ = match yard {
-        Some(y) => writeln!(stdout, "Pushing on: {repository}, yard {y}. {restart_note}"),
-        None => writeln!(stdout, "Pushing on: {repository}. {restart_note}"),
+    let verified =
+        check_rule_with_key(&repository, resolved_app_id, &key_pem, known_ids, endpoint)?;
+    if let Some(note) = rule_tokens_not_revoked(verified.not_revoked) {
+        let _ = writeln!(c.stderr, "sandyard: note: {note}");
+    }
+
+    persist_push_on_after_verified_rule(
+        c.paths,
+        &PushOnPersist {
+            project: &project_identity,
+            repository: &repository,
+            repository_id: verified.repository_id,
+            installation_id: verified.installation_id,
+            app_id: resolved_app_id,
+            key_pem: &key_pem,
+            provided_key_file: provided_key_file.as_deref(),
+            replace_key: c.replace_key,
+            yard: c.yard.zip(yard_folder.as_ref()),
+            creds_bin: c.creds_bin,
+        },
+        c.stderr,
+    )?;
+    let restart_note = "A running yard that was started without pushing, for another repository or App, or before `push off` or `push revoke`, needs a new start.";
+    let _ = match c.yard {
+        Some(y) => writeln!(
+            c.stdout,
+            "Pushing on: {repository}, yard {y}. {restart_note}"
+        ),
+        None => writeln!(c.stdout, "Pushing on: {repository}. {restart_note}"),
     };
     Ok(())
 }
 
-/// Switches pushing off for the project (or for one `--yard`).
+/// `sandyard push off` for a test.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
 pub fn run_push_off(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
+    let guard = crate::upgrade::require(paths)?;
+    run_push_off_command(paths, Some(&guard), project, yard)
+}
+
+/// `sandyard push off`, for the project or for one `--yard`.
+pub(crate) fn run_push_off_command(
+    paths: &SandyardPaths,
+    guard: Option<&crate::upgrade::Guard>,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+) -> SandyardResult<()> {
+    held(guard)?;
+    note_leftovers(paths, &mut io::stderr());
     let project_dir = resolve_project_dir(project)?;
     let project_identity = identify_project(&project_dir)?;
-    if let Some(explicit_yard) = yard {
-        find_existing_yard(paths, &project_identity, None, Some(explicit_yard))?;
+    if let Some(explicit_yard) = yard
+        && let Err(no_yard) = find_existing_yard(paths, &project_identity, None, Some(explicit_yard))
+        // A name that the settings hold can always go out of them, with its yard or without it.
+        // One that they do not hold needs its yard, so that a slip of the hand is noticed.
+        && !names_yard(paths, &project_identity, explicit_yard).unwrap_or(true)
+    {
+        return Err(no_yard);
     }
     let outcome = record_project_push_off(paths, &project_identity, yard)?;
     let label = match &outcome.repository {
@@ -769,56 +781,68 @@ pub fn run_push_off(
         None => escape_control_chars(&project_identity.project_name, true),
     };
     let _ = match (outcome.was_enabled, yard) {
+        (true, Some(_)) if outcome.repository.is_none() => writeln!(
+            io::stdout(),
+            "Pushing off for the whole project {label}. The damaged push settings were removed."
+        ),
         (true, Some(y)) => writeln!(
             io::stdout(),
-            "Pushing off: {label}, yard {y}. Only yard {y} stops on its next request."
+            "Pushing off: {label}, yard {y}. Only yard {y} stops pushing, also a push on its way, and needs a new start to push again."
         ),
         (true, None) => writeln!(
             io::stdout(),
-            "Pushing off: {label}. Running yards stop on their next request."
+            "Pushing off: {label}. Running yards stop pushing, also a push on its way, and need a new start to push again."
         ),
         (false, Some(y)) => writeln!(
             io::stdout(),
-            "Pushing already off: {label}, yard {y} (nothing changed). Only yard {y} stops on its next request."
+            "Pushing already off: {label}, yard {y} (nothing changed). Only yard {y} stops pushing, also a push on its way, and needs a new start to push again."
         ),
         (false, None) => writeln!(
             io::stdout(),
-            "Pushing already off: {label} (nothing changed). Running yards stop on their next request."
+            "Pushing already off: {label} (nothing changed). Running yards stop pushing, also a push on its way, and need a new start to push again."
         ),
     };
     Ok(())
 }
 
-/// The rule check for `repository` (`OWNER/REPO`), for step 4 of a start (`F76`).
-///
-/// Refuses unless an active branch rule restricts updates to the default branch and the App cannot
-/// bypass it.
-pub fn check_rule(paths: &SandyardPaths, repository: &str) -> SandyardResult<()> {
-    let endpoint = api_endpoint(paths)?;
-    check_rule_inner(paths, repository, &endpoint)
+/// The branch rule check of step 4 of a start (`F76`), with the stored key of the App that the
+/// planned route names. Only the process of the hidden role `internal-rule-check` runs it, so
+/// neither the launcher nor the supervisor ever holds the key.
+pub fn check_rule_for_app(
+    paths: &SandyardPaths,
+    app_id: u64,
+    repository: &str,
+    known_ids: Option<(u64, u64)>,
+) -> SandyardResult<u32> {
+    check_rule_inner(paths, app_id, repository, known_ids, &api_endpoint(paths)?)
 }
 
-/// Test-only rule check against an explicit [`GitHubEndpoint`]. Excluded from release builds.
+/// The same check for a test, against a stand-in for GitHub.
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
-pub fn check_rule_against(
+pub fn check_rule_for_app_against(
     paths: &SandyardPaths,
+    app_id: u64,
     repository: &str,
+    known_ids: Option<(u64, u64)>,
     endpoint: &GitHubEndpoint,
-) -> SandyardResult<()> {
-    check_rule_inner(paths, repository, endpoint)
+) -> SandyardResult<u32> {
+    check_rule_inner(paths, app_id, repository, known_ids, endpoint)
 }
 
 fn check_rule_inner(
     paths: &SandyardPaths,
+    app_id: u64,
     repository: &str,
+    known_ids: Option<(u64, u64)>,
     endpoint: &GitHubEndpoint,
-) -> SandyardResult<()> {
+) -> SandyardResult<u32> {
+    check_nonzero_app_id(app_id)?;
     make_process_non_dumpable()?;
     let _ = parse_repository_slug(repository)?;
-    let (app_info, key_pem) = load_app_credentials(paths)?;
-    let _verified = check_rule_with_key(paths, repository, app_info.app_id, &key_pem, endpoint)?;
-    Ok(())
+    let key_pem = load_app_key(paths, app_id, &default_creds_bin())?;
+    let rule = check_rule_with_key(repository, app_id, &key_pem, known_ids, endpoint)?;
+    Ok(rule.not_revoked)
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,8 +1103,31 @@ pub fn mint_installation_token(
     app_key_pem: &[u8],
     request: &TokenMintRequest,
 ) -> SandyardResult<MintedToken> {
-    let repository_id = validate_mint_request(request)?;
-    let jwt = sign_app_jwt(app_id, app_key_pem, current_unix_secs())?;
+    mint(endpoint, app_id, app_key_pem, request, None).map_err(HttpRequestError::into_refusal)
+}
+
+/// Like [`mint_installation_token`], for a route: no byte of the request leaves without
+/// `permission`.
+pub(crate) fn mint_for_route(
+    endpoint: &GitHubEndpoint,
+    app_id: u64,
+    app_key_pem: &[u8],
+    request: &TokenMintRequest,
+    permission: Permission<'_>,
+) -> Result<MintedToken, HttpRequestError> {
+    mint(endpoint, app_id, app_key_pem, request, Some(permission))
+}
+
+fn mint(
+    endpoint: &GitHubEndpoint,
+    app_id: u64,
+    app_key_pem: &[u8],
+    request: &TokenMintRequest,
+    permission: Option<Permission<'_>>,
+) -> Result<MintedToken, HttpRequestError> {
+    let unsent = |e| HttpRequestError::NoToken(NoToken::Unusable, e);
+    let repository_id = validate_mint_request(request).map_err(unsent)?;
+    let jwt = sign_app_jwt(app_id, app_key_pem, current_unix_secs()).map_err(unsent)?;
 
     #[derive(Serialize)]
     struct MintBody<'a> {
@@ -1092,14 +1139,26 @@ pub fn mint_installation_token(
         repository_ids: [repository_id],
         permissions: &request.permissions,
     })
-    .map_err(|e| Refusal::new(RefusalKind::InternalError, e.to_string()))?;
+    .map_err(|e| unsent(Refusal::new(RefusalKind::InternalError, e.to_string())))?;
 
     let path = format!(
         "/app/installations/{}/access_tokens",
         request.installation_id
     );
     let minted_at = Instant::now();
-    let resp = https_json_request(endpoint, "POST", &path, &jwt, Some(&body))?;
+    let resp =
+        https_json_request_classified(endpoint, "POST", &path, &jwt, Some(&body), permission)
+            .map_err(|e| match e {
+                HttpRequestError::BeforeSend(e) | HttpRequestError::AfterSend(e) => {
+                    HttpRequestError::NoToken(NoToken::NoAnswer, e)
+                }
+                HttpRequestError::Redirect(e) => HttpRequestError::NoToken(NoToken::Unusable, e),
+                other => other,
+            })?;
+    let why = match resp.status {
+        200 | 201 => NoToken::Unusable,
+        status => NoToken::of_answer(status, &resp.body),
+    };
     parse_minted_token_response(
         endpoint,
         resp,
@@ -1108,63 +1167,28 @@ pub fn mint_installation_token(
         &request.permissions,
         minted_at,
     )
+    .map_err(|e| match e.message.ends_with(UNUSABLE_TOKEN_NOT_REVOKED) {
+        true => HttpRequestError::NoToken(NoToken::NotRevoked, e),
+        false => HttpRequestError::NoToken(why, e),
+    })
 }
 
-/// Mints a fresh push token (`contents: write` only) for `yard` in `project_id`.
-pub fn mint_push_token_for_yard(
+/// A push token, or with `pull_request` a pull-request token, for `yard` of `project`, after the
+/// same checks as its route. For the live test against the real GitHub.
+pub fn mint_token_for_yard(
     paths: &SandyardPaths,
-    project_id: &str,
+    project: &ProjectIdentity,
     yard: &YardId,
+    pull_request: bool,
 ) -> SandyardResult<MintedToken> {
-    let endpoint = GitHubEndpoint::github_com()?;
-    mint_yard_token_against(
-        paths,
-        project_id,
-        yard,
-        &endpoint,
-        TokenMintRequest::for_push,
-    )
-}
-
-/// Mints a fresh pull-request token (`pull_requests: write`, `contents: read` only) for `yard` in
-/// `project_id`.
-pub fn mint_pull_request_token_for_yard(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: &YardId,
-) -> SandyardResult<MintedToken> {
-    let endpoint = GitHubEndpoint::github_com()?;
-    mint_yard_token_against(
-        paths,
-        project_id,
-        yard,
-        &endpoint,
-        TokenMintRequest::for_pull_request,
-    )
-}
-
-pub(crate) fn mint_yard_token_against(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: &YardId,
-    endpoint: &GitHubEndpoint,
-    make_req: fn(u64, u64) -> TokenMintRequest,
-) -> SandyardResult<MintedToken> {
-    let target = push_target_for_yard(paths, project_id, yard)?.ok_or_else(|| {
-        Refusal::new(
-            RefusalKind::MissingProtection,
-            format!("Pushing is not switched on for yard {yard}."),
-        )
-    })?;
-    let (app, key_pem) = load_app_credentials(paths)?;
-    if app.app_id != target.app_id {
-        return Err(Refusal::new(
-            RefusalKind::MissingProtection,
-            "The stored GitHub App ID changed since pushing was switched on; run `sandyard push on` again.",
-        ));
-    }
-    let req = make_req(target.installation_id, target.repository_id);
-    mint_installation_token(endpoint, app.app_id, key_pem.as_bytes(), &req)
+    let (target, app, key_pem) =
+        load_active_yard_push_credentials(paths, project, yard, &default_creds_bin())?;
+    let make = match pull_request {
+        true => TokenMintRequest::for_pull_request,
+        false => TokenMintRequest::for_push,
+    };
+    let req = make(target.installation_id, target.repository_id);
+    mint_installation_token(&api_endpoint(paths)?, app.app_id, key_pem.as_bytes(), &req)
 }
 
 #[derive(Deserialize)]
@@ -1242,8 +1266,10 @@ fn parse_minted_token_response(
         ));
     }
     let token = SecretBytes::new(std::mem::take(&mut parsed.token).into_bytes());
-    let revoke_and_refuse = |msg: String| -> SandyardResult<MintedToken> {
-        best_effort_revoke_token(endpoint, &token);
+    let revoke_and_refuse = |mut msg: String| -> SandyardResult<MintedToken> {
+        if !best_effort_revoke_token(endpoint, &token) {
+            msg.push_str(UNUSABLE_TOKEN_NOT_REVOKED);
+        }
         Err(Refusal::new(RefusalKind::MissingProtection, msg))
     };
 
@@ -1349,6 +1375,46 @@ pub(crate) fn best_effort_revoke_token(endpoint: &GitHubEndpoint, token: &Secret
 struct VerifiedRepoRule {
     repository_id: u64,
     installation_id: u64,
+    /// How many short-lived tokens of this check GitHub did not revoke when asked.
+    not_revoked: u32,
+}
+
+/// What the owner reads about tokens of a rule check that GitHub did not revoke: in the terminal
+/// after `push on`, and in the log of a run after the check of its start. It never names a token.
+pub fn rule_tokens_not_revoked(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(
+            "GitHub did not revoke a short-lived token of the rule check when Sandyard asked \
+             for it. It never was in a yard, and ends by itself within the hour."
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "GitHub did not revoke {n} short-lived tokens of the rule check when Sandyard asked \
+             for it. They never were in a yard, and each ends by itself within the hour."
+        )),
+    }
+}
+
+/// The same words for a check that refused: its refusal ends with them, and may also say that a
+/// token which was not the one asked for was not revoked. The log of a run gets only these fixed
+/// words, never the refusal, which can name folders of the owner.
+pub fn rule_tokens_not_revoked_in(refusal: &Refusal) -> Option<String> {
+    let said = refusal.message.as_str();
+    let ends_with = |count| rule_tokens_not_revoked(count).is_some_and(|n| said.ends_with(&n));
+    let counted = (1..=2).find(|&count| ends_with(count)).unwrap_or(0);
+    let unusable = said
+        .matches(UNUSABLE_TOKEN_NOT_REVOKED.trim_start())
+        .count();
+    rule_tokens_not_revoked(counted + u32::try_from(unusable).unwrap_or(u32::MAX - 2))
+}
+
+/// A refusal of the check says it too.
+fn with_tokens_not_revoked(mut refusal: Refusal, count: u32) -> Refusal {
+    if let Some(note) = rule_tokens_not_revoked(count) {
+        refusal.message = format!("{} {note}", refusal.message);
+    }
+    refusal
 }
 
 #[derive(Deserialize)]
@@ -1429,10 +1495,10 @@ struct BranchRuleEntry {
 }
 
 fn check_rule_with_key(
-    paths: &SandyardPaths,
     repository: &str,
     app_id: u64,
     key_pem: &SecretBytes,
+    known_ids: Option<(u64, u64)>,
     endpoint: &GitHubEndpoint,
 ) -> SandyardResult<VerifiedRepoRule> {
     let (owner, repo) = parse_repository_slug(repository)?;
@@ -1478,39 +1544,52 @@ fn check_rule_with_key(
         ));
     }
 
-    // 2. Resolve the numeric `repository_id` (using stored configuration when available, or a
-    //    short-lived single-repository discovery token that reads `meta.id` and is revoked at once),
-    //    then mint the rule-check token strictly by numeric `repository_ids: [repository_id]`
-    //    through `mint_installation_token`.
-    let known_target = push_target_for_repository(paths, repository)?;
+    // 2. Resolve the numeric `repository_id` (using this project's stored configuration when
+    //    available, or a short-lived single-repository discovery token that reads `meta.id` and is
+    //    revoked at once), then mint the rule-check token strictly by numeric
+    //    `repository_ids: [repository_id]` through `mint_installation_token`.
+    let mut not_revoked = 0;
     let repository_id =
-        match known_target.filter(|t| t.installation_id == inst.id && t.repository_id > 0) {
-            Some(target) => target.repository_id,
-            None => discover_repository_id_by_name(endpoint, &jwt, inst.id, &owner, &repo)?,
+        match known_ids.filter(|&(inst_id, repo_id)| inst_id == inst.id && repo_id > 0) {
+            Some((_, repo_id)) => repo_id,
+            None => {
+                let (id, revoked) =
+                    discover_repository_id_by_name(endpoint, &jwt, inst.id, &owner, &repo)?;
+                not_revoked += u32::from(!revoked);
+                id
+            }
         };
 
     let req = TokenMintRequest::for_rule_check(inst.id, repository_id);
-    let read_token = mint_installation_token(endpoint, app_id, key_pem.as_bytes(), &req)?;
+    let read_token = mint_installation_token(endpoint, app_id, key_pem.as_bytes(), &req)
+        .map_err(|e| with_tokens_not_revoked(e, not_revoked))?;
 
-    // Always revoke the short-lived `administration: read` token before returning.
+    // Always revoke the short-lived `administration: read` token before returning. A token that
+    // GitHub does not revoke is counted, and the caller tells the owner.
     let result =
         inspect_branch_rules_with_token(endpoint, &owner, &repo, app_id, inst.id, &read_token);
-    best_effort_revoke_token(endpoint, &read_token.token);
-    result
+    not_revoked += u32::from(!best_effort_revoke_token(endpoint, &read_token.token));
+    match result {
+        Ok(rule) => Ok(VerifiedRepoRule {
+            not_revoked,
+            ..rule
+        }),
+        Err(e) => Err(with_tokens_not_revoked(e, not_revoked)),
+    }
 }
 
 /// Discovers the numeric `repository_id` of a private or public repository when it is not yet
 /// stored on disk (`GET /repos/{owner}/{repo}` requires an installation token on private
 /// repositories). Mints a single-repository `administration: read` token scoped to `[repo_name]`,
 /// cross-checks the token's repository ID against `GET /repos/{owner}/{repo}`, and immediately
-/// revokes that discovery token before returning `meta.id`.
+/// revokes that discovery token before returning `meta.id`, with whether GitHub has revoked it.
 fn discover_repository_id_by_name(
     endpoint: &GitHubEndpoint,
     jwt: &SecretBytes,
     installation_id: u64,
     owner: &str,
     repo_name: &str,
-) -> SandyardResult<u64> {
+) -> SandyardResult<(u64, bool)> {
     if installation_id == 0 || repo_name.is_empty() || repo_name.contains('/') {
         return Err(Refusal::new(
             RefusalKind::InvalidRules,
@@ -1546,8 +1625,11 @@ fn discover_repository_id_by_name(
     )?;
 
     let meta_res = fetch_verified_repo_metadata(endpoint, owner, repo_name, &disc_token);
-    best_effort_revoke_token(endpoint, &disc_token.token);
-    Ok(meta_res?.id)
+    let revoked = best_effort_revoke_token(endpoint, &disc_token.token);
+    match meta_res {
+        Ok(meta) => Ok((meta.id, revoked)),
+        Err(e) => Err(with_tokens_not_revoked(e, u32::from(!revoked))),
+    }
 }
 
 fn fetch_verified_repo_metadata(
@@ -1907,6 +1989,7 @@ fn inspect_branch_rules_with_token(
     Ok(VerifiedRepoRule {
         repository_id: meta.id,
         installation_id,
+        not_revoked: 0,
     })
 }
 
@@ -2916,98 +2999,125 @@ fn invalid_remote_refusal(raw: &str) -> Refusal {
     )
 }
 
+/// Hides everything up to the last `@`, wherever it stands: a password can hold an `@` itself, and
+/// also a `/`, `?` or `#` that somebody forgot to write as `%2F`. An `@` in a path hides more than
+/// needed.
 fn redact_url_userinfo(raw: &str) -> String {
-    if let Some((scheme, rest)) = raw.split_once("://")
-        && let Some((_, after_at)) = rest.split_once('@')
-    {
-        return format!("{scheme}://[REDACTED]@{after_at}");
+    let Some((before, after)) = raw.rsplit_once('@') else {
+        return raw.to_owned();
+    };
+    let is_scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => format!("{scheme}://[REDACTED]@{after}"),
+        _ => format!("[REDACTED]@{after}"),
     }
-    if let Some((_, after_at)) = raw.split_once('@') {
-        return format!("[REDACTED]@{after_at}");
-    }
-    raw.to_owned()
+}
+
+fn prompt_line(
+    stdin: &mut dyn BufRead,
+    stderr: &mut dyn Write,
+    prompt: &str,
+    what: &str,
+) -> SandyardResult<String> {
+    let _ = write!(stderr, "{prompt}");
+    let _ = stderr.flush();
+    let mut line = String::new();
+    stdin.read_line(&mut line).map_err(|e| {
+        Refusal::new(
+            RefusalKind::OutputFailed,
+            format!("Could not read {what} from standard input: {e}"),
+        )
+    })?;
+    Ok(line)
 }
 
 fn prompt_app_id(
     paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    explicit_project_arg: Option<&Path>,
     interactive: bool,
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
 ) -> SandyardResult<u64> {
-    let existing = load_stored_app_info(paths)?.map(|info| info.app_id);
     if !interactive {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
             "`--app-id ID` is required when `sandyard push on` runs without a terminal.",
         ));
     }
-    match existing {
-        Some(prev) => {
-            let _ = write!(stderr, "GitHub App ID [{prev}]: ");
-        }
-        None => {
-            let _ = write!(stderr, "GitHub App ID: ");
-        }
-    }
-    let _ = stderr.flush();
-    let mut line = String::new();
-    stdin.read_line(&mut line).map_err(|e| {
-        Refusal::new(
-            RefusalKind::OutputFailed,
-            format!("Could not read GitHub App ID from standard input: {e}"),
-        )
-    })?;
+    let choice = inspect_apps_for_app_id_prompt(paths, project)?;
+    let prompt = match choice {
+        PromptAppChoice::DefaultGranted(prev) => format!("GitHub App ID [{prev}]: "),
+        _ => "GitHub App ID: ".to_owned(),
+    };
+    let line = prompt_line(stdin, stderr, &prompt, "GitHub App ID")?;
     let trimmed = line.trim();
-    if trimmed.is_empty()
-        && let Some(prev) = existing
-    {
-        return Ok(prev);
+    if !trimmed.is_empty() {
+        return parse_app_id(trimmed);
     }
-    parse_app_id(trimmed)
+    match choice {
+        PromptAppChoice::DefaultGranted(prev) => Ok(prev),
+        PromptAppChoice::UngrantedStored(ref ids) if ids.len() == 1 => {
+            Err(grant_required_refusal(ids[0], project, explicit_project_arg))
+        }
+        PromptAppChoice::UngrantedStored(_) => Err(Refusal::new(
+            RefusalKind::GrantRequired,
+            format!(
+                "Project `{}` has no grant to reuse any stored GitHub App.",
+                escape_control_chars(&project.project_name, false)
+            ),
+        )
+        .with_hint(
+            "Run `sandyard push grant --app-id ID` outside the yard first, or enter an App ID and `--key-file FILE`.",
+        )),
+        PromptAppChoice::NoneStored => parse_app_id(trimmed),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_private_key(
     paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    explicit_project_arg: Option<&Path>,
     app_id: u64,
+    creds_bin: &Path,
     interactive: bool,
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
-) -> SandyardResult<SecretBytes> {
-    let can_reuse_existing = load_stored_app_info(paths)?.is_some_and(|info| info.app_id == app_id)
-        && secret_exists_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME)?;
+) -> SandyardResult<(SecretBytes, Option<PathBuf>)> {
     if !interactive {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
             "`--key-file FILE` is required when `sandyard push on` runs without a terminal.",
         ));
     }
-    if can_reuse_existing {
-        let _ = write!(
-            stderr,
-            "Path to the GitHub App private key PEM file [press Enter to reuse stored key]: "
-        );
+    let reuse_state = inspect_app_for_key_prompt(paths, project, app_id)?;
+    let prompt = if matches!(reuse_state, KeyReuseState::CanReuse) {
+        "Path to the GitHub App private key PEM file [press Enter to reuse stored key]: "
     } else {
-        let _ = write!(stderr, "Path to the GitHub App private key PEM file: ");
-    }
-    let _ = stderr.flush();
-    let mut line = String::new();
-    stdin.read_line(&mut line).map_err(|e| {
-        Refusal::new(
-            RefusalKind::OutputFailed,
-            format!("Could not read private key path from standard input: {e}"),
-        )
-    })?;
+        "Path to the GitHub App private key PEM file: "
+    };
+    let line = prompt_line(stdin, stderr, prompt, "private key path")?;
     let trimmed = line.trim();
-    if trimmed.is_empty() && can_reuse_existing {
-        return read_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME);
-    }
     if trimmed.is_empty() {
-        return Err(Refusal::new(
-            RefusalKind::InvalidCommand,
-            "No private key file was given.",
-        ));
+        return match reuse_state {
+            KeyReuseState::StoredUngranted => Err(grant_required_refusal(
+                app_id,
+                project,
+                explicit_project_arg,
+            )),
+            KeyReuseState::CanReuse => Ok((load_app_key(paths, app_id, creds_bin)?, None)),
+            KeyReuseState::NotStored => Err(Refusal::new(
+                RefusalKind::InvalidCommand,
+                "No private key file was given.",
+            )),
+        };
     }
-    read_private_key_file(Path::new(trimmed))
+    let path = PathBuf::from(trimmed);
+    Ok((read_private_key_file(&path)?, Some(path)))
 }
 
 fn read_private_key_file(path: &Path) -> SandyardResult<SecretBytes> {
@@ -3029,544 +3139,12 @@ fn read_private_key_file(path: &Path) -> SandyardResult<SecretBytes> {
             "The GitHub App private key file exceeds 32 KiB.",
         ));
     }
-    let mut buf = Vec::new();
-    if let Err(e) = f.take(MAX_APP_KEY_PEM_BYTES + 1).read_to_end(&mut buf) {
-        buf.fill(0);
-        return Err(at(path)(error(e)));
-    }
+    let buf = read_whole(f, MAX_APP_KEY_PEM_BYTES)
+        .map_err(error)
+        .map_err(at(path))?;
     let secret = SecretBytes::new(buf);
     parse_rsa_key_pair(secret.as_bytes())?;
     Ok(secret)
-}
-
-fn push_state_dir_path(paths: &SandyardPaths) -> SandyardResult<(PathBuf, bool)> {
-    let base = paths
-        .yards_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| refuse("invalid Sandyard data directory"))?;
-    let raw = base.join("push");
-    let xdg_prefix = raw
-        .ancestors()
-        .nth(2)
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| refuse("invalid push state directory path"))?;
-    let mut existing = xdg_prefix;
-    while let Err(e) = existing.symlink_metadata() {
-        let above = existing.parent().filter(|p| !p.as_os_str().is_empty());
-        let above = above.filter(|_| e.kind() == ErrorKind::NotFound);
-        existing = above.ok_or_else(|| at(&raw)(error(e)))?;
-    }
-    let prefix_exists = existing == xdg_prefix;
-    let tail = raw.strip_prefix(existing).map_err(refuse)?;
-    Ok((
-        trusted(existing).map_err(at(&raw))?.join(tail),
-        prefix_exists,
-    ))
-}
-
-fn ensure_push_subdir(paths: &SandyardPaths, sub: Option<&str>) -> SandyardResult<(PathBuf, File)> {
-    let (mut dir_path, _) = push_state_dir_path(paths)?;
-    if let Some(sub) = sub {
-        dir_path = dir_path.join(sub);
-    }
-    let checked = ensure_private_dir(&dir_path)?;
-    let fd: File = checked.into_fd().into();
-    private(&fd).map_err(at(&dir_path))?;
-    Ok((dir_path, fd))
-}
-
-fn open_existing_push_subdir(
-    paths: &SandyardPaths,
-    sub: Option<&str>,
-) -> SandyardResult<(PathBuf, Option<File>)> {
-    let (mut dir_path, prefix_exists) = push_state_dir_path(paths)?;
-    let depth = if let Some(sub) = sub {
-        dir_path = dir_path.join(sub);
-        3
-    } else {
-        2
-    };
-    if !prefix_exists {
-        return Ok((dir_path, None));
-    }
-    let prefix = dir_path
-        .ancestors()
-        .nth(depth)
-        .ok_or_else(|| refuse("invalid push state directory"))?;
-    let mut cur = anchor(prefix)?;
-    let mut cur_path = prefix.to_path_buf();
-    let rel = dir_path.strip_prefix(prefix).map_err(refuse)?;
-    for part in rel.components() {
-        let name = Path::new(part.as_os_str());
-        cur_path.push(name);
-        match child(&cur, name) {
-            Ok(next) => {
-                let m = next.metadata().map_err(error).map_err(at(&cur_path))?;
-                owned(&m).map_err(at(&cur_path))?;
-                if !m.is_dir() {
-                    return Err(at(&cur_path)(refuse("expected directory")));
-                }
-                if cur_path != dir_path && !only_ours(&m, None) {
-                    let mode = m.mode() & 0o7777;
-                    return Err(at(&cur_path)(refuse(format!(
-                        "others can write to the folder (mode {mode:04o})"
-                    ))));
-                }
-                cur = next;
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((dir_path, None)),
-            Err(e) => return Err(at(&cur_path)(error(e))),
-        }
-    }
-    private(&cur).map_err(at(&dir_path))?;
-    Ok((dir_path, Some(cur)))
-}
-
-fn write_private_json<T: Serialize>(
-    dir: &File,
-    dir_path: &Path,
-    file_name: &str,
-    value: &T,
-) -> SandyardResult<()> {
-    private(dir).map_err(at(dir_path))?;
-    let lock_file = File::open(pinned(dir))
-        .map_err(error)
-        .map_err(at(dir_path))?;
-    wait_lock(&lock_file, "the folder of push settings")?;
-
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| Refusal::new(RefusalKind::InternalError, e.to_string()))?;
-    let temp_name = format!(".{file_name}.tmp");
-    let temp_pinned = pinned(dir).join(&temp_name);
-    let dest_pinned = pinned(dir).join(file_name);
-
-    if let Some(stale) = optional(dir, &temp_name).map_err(at(&dir_path.join(&temp_name)))? {
-        let m = stale.metadata().map_err(error)?;
-        owned(&m)?;
-        if m.is_dir() {
-            return Err(refuse("unexpected directory at staging path"));
-        }
-        fs::remove_file(&temp_pinned).map_err(error)?;
-    }
-
-    let replace = || -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp_pinned)?;
-        f.set_permissions(Permissions::from_mode(0o600))?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        fs::rename(&temp_pinned, &dest_pinned)
-    };
-    if let Err(e) = replace() {
-        let _ = fs::remove_file(&temp_pinned);
-        return Err(Refusal::new(
-            RefusalKind::InternalError,
-            format!("{:?} is unchanged: {e}", dir_path.join(file_name)),
-        ));
-    }
-    let _ = lock_file.sync_all();
-    Ok(())
-}
-
-fn read_private_json<T: for<'de> Deserialize<'de>>(
-    dir: &File,
-    dir_path: &Path,
-    file_name: &str,
-) -> SandyardResult<Option<T>> {
-    let file_path = dir_path.join(file_name);
-    let Some(found) = optional(dir, file_name).map_err(at(&file_path))? else {
-        return Ok(None);
-    };
-    regular(&found).map_err(at(&file_path))?;
-    let reader = File::open(pinned(&found))
-        .map_err(error)
-        .map_err(at(&file_path))?
-        .take(65_536);
-    let parsed = serde_json::from_reader(reader)
-        .map_err(refuse)
-        .map_err(at(&file_path))?;
-    Ok(Some(parsed))
-}
-
-/// Validates and stores the owner's GitHub App ID and RSA private key in [`crate::secrets`].
-pub fn store_app_credentials(
-    paths: &SandyardPaths,
-    app_id: u64,
-    key_pem: &[u8],
-) -> SandyardResult<()> {
-    if app_id == 0 {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            "GitHub App ID must be greater than zero.",
-        ));
-    }
-    let _ = parse_rsa_key_pair(key_pem)?;
-    store_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME, key_pem)?;
-    let (dir_path, dir) = ensure_push_subdir(paths, None)?;
-    write_private_json(&dir, &dir_path, "app.json", &StoredAppInfo { app_id })
-}
-
-/// Loads the stored App ID and RSA private key from [`crate::secrets`].
-pub fn load_app_credentials(paths: &SandyardPaths) -> SandyardResult<(StoredAppInfo, SecretBytes)> {
-    let info = load_stored_app_info(paths)?.ok_or_else(|| {
-        Refusal::new(
-            RefusalKind::MissingProtection,
-            "No GitHub App is configured yet; run `sandyard push on` first.",
-        )
-    })?;
-    let key = read_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME)?;
-    let _ = parse_rsa_key_pair(key.as_bytes())?;
-    Ok((info, key))
-}
-
-fn load_stored_app_info(paths: &SandyardPaths) -> SandyardResult<Option<StoredAppInfo>> {
-    let (dir_path, Some(dir)) = open_existing_push_subdir(paths, None)? else {
-        return Ok(None);
-    };
-    let info: Option<StoredAppInfo> = read_private_json(&dir, &dir_path, "app.json")?;
-    if let Some(ref i) = info
-        && i.app_id == 0
-    {
-        return Err(at(&dir_path.join("app.json"))(refuse(
-            "stored GitHub App ID is zero",
-        )));
-    }
-    Ok(info)
-}
-
-fn validate_project_id_hex(project_id: &str) -> SandyardResult<()> {
-    if project_id.len() != 64 || !project_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            "Invalid project identifier.",
-        ));
-    }
-    Ok(())
-}
-
-fn record_project_push_on_inner(
-    paths: &SandyardPaths,
-    project: &ProjectIdentity,
-    repository: &str,
-    repository_id: u64,
-    installation_id: u64,
-    app_id: u64,
-    yard: Option<&YardId>,
-) -> SandyardResult<()> {
-    validate_project_id_hex(&project.project_id)?;
-    let _ = parse_repository_slug(repository)?;
-    if repository_id == 0 || installation_id == 0 || app_id == 0 {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            "Repository ID, installation ID, and App ID must all be non-zero.",
-        ));
-    }
-    let (dir_path, dir) = ensure_push_subdir(paths, Some("projects"))?;
-    let file_name = format!("{}.json", project.project_id);
-    let mut cfg = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name)?
-        .unwrap_or_else(|| ProjectPushConfig {
-            project_id: project.project_id.clone(),
-            repository: repository.to_owned(),
-            repository_id,
-            installation_id,
-            app_id,
-            all_yards: false,
-            enabled_yards: BTreeSet::new(),
-            disabled_yards: BTreeSet::new(),
-        });
-    cfg.project_id = project.project_id.clone();
-    cfg.repository = repository.to_owned();
-    cfg.repository_id = repository_id;
-    cfg.installation_id = installation_id;
-    cfg.app_id = app_id;
-    match yard {
-        Some(y) => {
-            cfg.disabled_yards.remove(y.as_str());
-            cfg.enabled_yards.insert(y.as_str().to_owned());
-        }
-        None => {
-            cfg.all_yards = true;
-            cfg.disabled_yards.clear();
-        }
-    }
-    cfg.validate_yard_names()?;
-    write_private_json(&dir, &dir_path, &file_name, &cfg)
-}
-
-struct PushOffOutcome {
-    repository: Option<String>,
-    was_enabled: bool,
-}
-
-fn record_project_push_off(
-    paths: &SandyardPaths,
-    project: &ProjectIdentity,
-    yard: Option<&YardId>,
-) -> SandyardResult<PushOffOutcome> {
-    validate_project_id_hex(&project.project_id)?;
-    let (dir_path, Some(dir)) = open_existing_push_subdir(paths, Some("projects"))? else {
-        return Ok(PushOffOutcome {
-            repository: None,
-            was_enabled: false,
-        });
-    };
-    let file_name = format!("{}.json", project.project_id);
-    let Some(mut cfg) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name)? else {
-        return Ok(PushOffOutcome {
-            repository: None,
-            was_enabled: false,
-        });
-    };
-    cfg.validate_yard_names()?;
-    let repository = Some(cfg.repository.clone());
-    let was_enabled = match yard {
-        Some(y) => cfg.is_enabled_for_yard(y),
-        None => cfg.has_any_enabled(),
-    };
-    match yard {
-        Some(y) => {
-            cfg.enabled_yards.remove(y.as_str());
-            if cfg.all_yards {
-                cfg.disabled_yards.insert(y.as_str().to_owned());
-            }
-        }
-        None => {
-            cfg.all_yards = false;
-            cfg.enabled_yards.clear();
-            cfg.disabled_yards.clear();
-        }
-    }
-    if cfg.has_any_enabled() {
-        write_private_json(&dir, &dir_path, &file_name, &cfg)?;
-    } else {
-        let lock_file = File::open(pinned(&dir))
-            .map_err(error)
-            .map_err(at(&dir_path))?;
-        wait_lock(&lock_file, "the folder of push settings")?;
-        let file_path = dir_path.join(&file_name);
-        if let Some(entry) = optional(&dir, &file_name).map_err(at(&file_path))? {
-            regular(&entry).map_err(at(&file_path))?;
-            fs::remove_file(pinned(&dir).join(&file_name))
-                .map_err(error)
-                .map_err(at(&file_path))?;
-            let _ = lock_file.sync_all();
-        }
-    }
-    Ok(PushOffOutcome {
-        repository,
-        was_enabled,
-    })
-}
-
-/// Why a running yard's Git or pull-request route may not use pushing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActivePushError {
-    ConfigInvalid,
-    Disabled,
-    RepositoryMismatch,
-    AppCredentialsMissing,
-    AppIdMismatch,
-}
-
-impl ActivePushError {
-    pub(crate) const fn code(self) -> &'static str {
-        match self {
-            Self::ConfigInvalid => "pushing-config-invalid",
-            Self::Disabled => "pushing-disabled",
-            Self::RepositoryMismatch => "repository-mismatch",
-            Self::AppCredentialsMissing => "app-credentials-missing",
-            Self::AppIdMismatch => "app-id-mismatch",
-        }
-    }
-}
-
-/// Verified, currently enabled push state for one yard route, with the App's credentials.
-pub(crate) struct ActivePush {
-    pub(crate) target: PushTarget,
-    pub(crate) app: StoredAppInfo,
-    pub(crate) key_pem: SecretBytes,
-}
-
-/// Reads and verifies the stored pushing state on disk without decrypting the App private key.
-///
-/// Any unreadable, missing, or inconsistent state fails closed, including a missing App secret
-/// file. When `expected_app_id` is `Some`, both the stored project target and the stored App
-/// metadata must still match that App ID.
-pub(crate) fn verify_active_push_state(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: &YardId,
-    expected_repository: &str,
-    expected_app_id: Option<u64>,
-) -> Result<(PushTarget, StoredAppInfo), ActivePushError> {
-    let target = push_target_for_yard(paths, project_id, yard)
-        .map_err(|_| ActivePushError::ConfigInvalid)?
-        .ok_or(ActivePushError::Disabled)?;
-    if !target.repository.eq_ignore_ascii_case(expected_repository) {
-        return Err(ActivePushError::RepositoryMismatch);
-    }
-    if expected_app_id.is_some_and(|id| id != target.app_id) {
-        return Err(ActivePushError::AppIdMismatch);
-    }
-    let app = load_stored_app_info(paths)
-        .map_err(|_| ActivePushError::AppCredentialsMissing)?
-        .ok_or(ActivePushError::AppCredentialsMissing)?;
-    if !secret_non_empty_scoped(paths, SecretScope::GitHubApp, APP_KEY_SECRET_NAME).unwrap_or(false)
-    {
-        return Err(ActivePushError::AppCredentialsMissing);
-    }
-    if app.app_id != target.app_id || expected_app_id.is_some_and(|id| id != app.app_id) {
-        return Err(ActivePushError::AppIdMismatch);
-    }
-    Ok((target, app))
-}
-
-/// Reads and verifies the stored pushing state on disk for a running route, loading the App's
-/// private key so a token can be minted.
-///
-/// Any unreadable, missing, or inconsistent state fails closed. When `expected_app_id` is `Some`,
-/// both the stored project target and the stored App credentials must still match that App ID.
-pub(crate) fn verify_active_push(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: &YardId,
-    expected_repository: &str,
-    expected_app_id: Option<u64>,
-) -> Result<ActivePush, ActivePushError> {
-    let (target, _) = verify_active_push_state(
-        paths,
-        project_id,
-        yard,
-        expected_repository,
-        expected_app_id,
-    )?;
-    let (app, key_pem) =
-        load_app_credentials(paths).map_err(|_| ActivePushError::AppCredentialsMissing)?;
-    if app.app_id != target.app_id || expected_app_id.is_some_and(|id| id != app.app_id) {
-        drop(key_pem);
-        return Err(ActivePushError::AppIdMismatch);
-    }
-    Ok(ActivePush {
-        target,
-        app,
-        key_pem,
-    })
-}
-
-/// Returns whether pushing is currently enabled for `(project_id, yard)` (or any yard of the
-/// project when `yard` is `None`), reading only `push/projects/<project_id>.json` and no secrets.
-pub(crate) fn is_pushing_enabled_for_project(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: Option<&YardId>,
-) -> bool {
-    if validate_project_id_hex(project_id).is_err() {
-        return false;
-    }
-    let Ok((dir_path, Some(dir))) = open_existing_push_subdir(paths, Some("projects")) else {
-        return false;
-    };
-    let file_name = format!("{project_id}.json");
-    let Ok(Some(cfg)) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name) else {
-        return false;
-    };
-    if cfg.validate_yard_names().is_err() {
-        return false;
-    }
-    match yard {
-        Some(y) => cfg.is_enabled_for_yard(y),
-        None => cfg.has_any_enabled(),
-    }
-}
-
-/// Returns whether pushing is currently enabled for at least one project, reading only
-/// `push/projects/*.json` and no secrets.
-pub(crate) fn is_pushing_enabled_anywhere(paths: &SandyardPaths) -> bool {
-    let Ok((dir_path, Some(dir))) = open_existing_push_subdir(paths, Some("projects")) else {
-        return false;
-    };
-    let Ok(entries) = names(&dir) else {
-        return false;
-    };
-    for entry in entries {
-        if !entry.ends_with(".json") {
-            continue;
-        }
-        let Ok(Some(cfg)) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &entry) else {
-            continue;
-        };
-        if cfg.validate_yard_names().is_ok() && cfg.has_any_enabled() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns the active [`PushTarget`] for `(project_id, yard)` if pushing is switched on for it.
-pub fn push_target_for_yard(
-    paths: &SandyardPaths,
-    project_id: &str,
-    yard: &YardId,
-) -> SandyardResult<Option<PushTarget>> {
-    validate_project_id_hex(project_id)?;
-    let (dir_path, Some(dir)) = open_existing_push_subdir(paths, Some("projects"))? else {
-        return Ok(None);
-    };
-    let file_name = format!("{project_id}.json");
-    let Some(cfg) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &file_name)? else {
-        return Ok(None);
-    };
-    cfg.validate_yard_names()?;
-    let _ = parse_repository_slug(&cfg.repository)?;
-    if cfg.repository_id == 0 || cfg.installation_id == 0 || cfg.app_id == 0 {
-        return Err(at(&dir_path.join(&file_name))(refuse(
-            "invalid zero identifier in stored push configuration",
-        )));
-    }
-    if !cfg.is_enabled_for_yard(yard) {
-        return Ok(None);
-    }
-    Ok(Some(PushTarget {
-        repository: cfg.repository,
-        repository_id: cfg.repository_id,
-        installation_id: cfg.installation_id,
-        app_id: cfg.app_id,
-    }))
-}
-
-/// Finds a stored [`PushTarget`] matching `repository` (`OWNER/REPO`), if any project has recorded
-/// its `repository_id` and `installation_id`.
-pub fn push_target_for_repository(
-    paths: &SandyardPaths,
-    repository: &str,
-) -> SandyardResult<Option<PushTarget>> {
-    let _ = parse_repository_slug(repository)?;
-    let (dir_path, Some(dir)) = open_existing_push_subdir(paths, Some("projects"))? else {
-        return Ok(None);
-    };
-    for entry_name in names(&dir).map_err(at(&dir_path))? {
-        if entry_name.starts_with('.') || !entry_name.ends_with(".json") {
-            continue;
-        }
-        if let Some(cfg) = read_private_json::<ProjectPushConfig>(&dir, &dir_path, &entry_name)?
-            && cfg.repository.eq_ignore_ascii_case(repository)
-            && cfg.repository_id > 0
-            && cfg.installation_id > 0
-            && cfg.app_id > 0
-        {
-            return Ok(Some(PushTarget {
-                repository: cfg.repository,
-                repository_id: cfg.repository_id,
-                installation_id: cfg.installation_id,
-                app_id: cfg.app_id,
-            }));
-        }
-    }
-    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -3696,20 +3274,124 @@ pub(crate) enum HttpRequestError {
     /// Failed before any byte of the HTTP request was written to the TLS stream (validation, DNS
     /// lookup, address check, TCP connect, TLS handshake, or a timeout during any of those steps).
     BeforeSend(Refusal),
-    /// Refused by the caller's pre-send check after TLS connected, before any byte was written.
-    RefusedBeforeSend(ActivePushError),
+    /// The permission of the route was gone before the whole request had left. GitHub never got
+    /// a complete request.
+    Refused(ActivePushError),
     /// GitHub answered with a 3xx redirect, which Sandyard refuses to follow.
     Redirect(Refusal),
     /// Failed while writing/flushing the request or reading/parsing/timing out on the response
     /// after bytes started leaving over TLS.
     AfterSend(Refusal),
+    /// No token was made, for every reason but a permission that was taken away. Only
+    /// [`mint_for_route`] and its like give this.
+    NoToken(NoToken, Refusal),
+}
+
+/// Why no token was made, as far as Sandyard can tell. A yard and the log get only the fixed words
+/// of this list and the status number of GitHub's answer, never a text of that answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoToken {
+    /// GitHub gave no answer: no network, a name that does not resolve, a connection that broke
+    /// or an answer that did not come in time.
+    NoAnswer,
+    /// GitHub refused the sign-in of the App because of its times. They come from the clock of
+    /// this computer.
+    Clock(u16),
+    /// GitHub's limit of requests is reached.
+    RateLimit(u16),
+    /// The App, its key at GitHub or its installation is gone or suspended, or its rights or its
+    /// repositories were changed.
+    AppOrRights(u16),
+    /// Any other status, such as an error of GitHub's own servers.
+    Status(u16),
+    /// Sandyard could not make the request, or GitHub's answer was not the token asked for.
+    Unusable,
+    /// GitHub sent a token that was not the one asked for, and did not revoke it when asked.
+    NotRevoked,
+}
+
+/// The end of a refusal about a token that was not the one asked for and that GitHub kept.
+const UNUSABLE_TOKEN_NOT_REVOKED: &str = " GitHub did not revoke that token when Sandyard asked \
+                                          for it. It never was in a yard, and ends by itself \
+                                          within the hour.";
+
+impl NoToken {
+    /// The reason in the log and in the answer to the yard.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NoAnswer => "no-token-network",
+            Self::Clock(_) => "no-token-clock",
+            Self::RateLimit(_) => "no-token-rate-limit",
+            Self::AppOrRights(_) => "no-token-app",
+            Self::Status(_) | Self::Unusable | Self::NotRevoked => "no-token",
+        }
+    }
+
+    /// One sentence in Sandyard's own words, with the status number and nothing else of the
+    /// answer.
+    pub fn words(self) -> String {
+        match self {
+            Self::NoAnswer => "GitHub gave no answer: there is no network, or GitHub cannot be \
+                               reached. Try again later."
+                .to_owned(),
+            Self::Clock(status) => format!(
+                "GitHub refused the times in the sign-in of the GitHub App (HTTP {status}): the \
+                 clock of this computer is wrong. The owner sets the clock, then try again."
+            ),
+            Self::RateLimit(status) => {
+                format!("GitHub's limit of requests is reached (HTTP {status}). Try again later.")
+            }
+            Self::AppOrRights(status) => {
+                // GitHub answers a sign-in with wrong times with 401 too, and Sandyard knows its
+                // words for that only from GitHub's own pages.
+                let clock = match status {
+                    401 => " A wrong clock on this computer can give the same answer.",
+                    _ => "",
+                };
+                format!(
+                    "GitHub refused the GitHub App (HTTP {status}): the App, its key at GitHub \
+                     or its installation is gone or suspended, or its rights or repositories \
+                     were changed.{clock} The owner runs `sandyard push on` outside the yard, \
+                     which names what is missing."
+                )
+            }
+            Self::Status(status) => {
+                format!("GitHub answered with an error (HTTP {status}). Try again later.")
+            }
+            Self::Unusable => "Sandyard could not ask GitHub for the token, or GitHub's answer \
+                               was not the token asked for."
+                .to_owned(),
+            Self::NotRevoked => {
+                format!("GitHub's answer was not the token asked for.{UNUSABLE_TOKEN_NOT_REVOKED}")
+            }
+        }
+    }
+
+    /// Tells the answers apart by the status and by the words that GitHub uses for the times of
+    /// a sign-in and for its limits. Those words are only compared, and never shown.
+    pub fn of_answer(status: u16, body: &[u8]) -> Self {
+        let message = serde_json::from_slice::<GitHubErrorPayload>(body)
+            .ok()
+            .and_then(|parsed| parsed.message)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let says = |words: &[&str]| words.iter().any(|word| message.contains(word));
+        match status {
+            429 => Self::RateLimit(status),
+            403 if says(&["rate limit"]) => Self::RateLimit(status),
+            401 if says(&["'exp'", "'iat'", "expiration time", "issued at"]) => Self::Clock(status),
+            401 | 403 | 404 | 422 => Self::AppOrRights(status),
+            _ => Self::Status(status),
+        }
+    }
 }
 
 impl HttpRequestError {
     pub(crate) fn into_refusal(self) -> Refusal {
         match self {
             Self::BeforeSend(r) | Self::Redirect(r) | Self::AfterSend(r) => r,
-            Self::RefusedBeforeSend(_) => {
+            Self::NoToken(_, r) => r,
+            Self::Refused(_) => {
                 Refusal::new(RefusalKind::NetworkBlocked, "Pushing is no longer active.")
             }
         }
@@ -3727,13 +3409,15 @@ pub(crate) fn https_json_request(
         .map_err(HttpRequestError::into_refusal)
 }
 
+/// One request to GitHub's API. With a `permission`, each piece is handed to the kernel only while
+/// the store still has it.
 pub(crate) fn https_json_request_classified(
     endpoint: &GitHubEndpoint,
     method: &str,
     path_and_query: &str,
     bearer_secret: &SecretBytes,
     body: Option<&[u8]>,
-    before_send: Option<&dyn Fn() -> Result<(), ActivePushError>>,
+    permission: Option<Permission<'_>>,
 ) -> Result<HttpResponse, HttpRequestError> {
     if !path_and_query.starts_with('/') || path_and_query.bytes().any(|b| b < 0x21 || b == 0x7f) {
         return Err(HttpRequestError::BeforeSend(Refusal::new(
@@ -3797,7 +3481,7 @@ pub(crate) fn https_json_request_classified(
                 path_and_query,
                 auth_bytes,
                 body,
-                before_send,
+                permission,
                 &mut request_written,
             ),
         )
@@ -3819,6 +3503,54 @@ pub(crate) fn https_json_request_classified(
     })
 }
 
+/// The connection below TLS. Each write asks for the permission, and the bytes go to the kernel
+/// before the store can change.
+struct PermittedStream<'a> {
+    tcp: TcpStream,
+    permission: Option<Permission<'a>>,
+    refused: &'a Cell<Option<ActivePushError>>,
+}
+
+impl AsyncRead for PermittedStream<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermittedStream<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let Some(permission) = self.permission else {
+            return Pin::new(&mut self.tcp).poll_write(cx, buf);
+        };
+        if self.refused.get().is_some() {
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        match permission.while_held(|| Pin::new(&mut self.tcp).poll_write(cx, buf)) {
+            Ok(written) => written,
+            Err(err) => {
+                self.refused.set(Some(err));
+                Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_https_once(
     addrs: &[SocketAddr],
@@ -3830,7 +3562,7 @@ async fn send_https_once(
     path_and_query: &str,
     auth_bytes: &[u8],
     body: Option<&[u8]>,
-    before_send: Option<&dyn Fn() -> Result<(), ActivePushError>>,
+    permission: Option<Permission<'_>>,
     request_written: &mut bool,
 ) -> Result<HttpResponse, HttpRequestError> {
     let mut last_err = None;
@@ -3860,16 +3592,19 @@ async fn send_https_once(
         }
     };
 
+    let refused = Cell::new(None);
+    let tcp = PermittedStream {
+        tcp,
+        permission,
+        refused: &refused,
+    };
+    let failed = |other: HttpRequestError| refused.get().map_or(other, HttpRequestError::Refused);
     let mut tls = connector.connect(server_name, tcp).await.map_err(|e| {
-        HttpRequestError::BeforeSend(Refusal::new(
+        failed(HttpRequestError::BeforeSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("TLS verification of GitHub API failed: {e}."),
-        ))
+        )))
     })?;
-
-    if let Some(check) = before_send {
-        check().map_err(HttpRequestError::RefusedBeforeSend)?;
-    }
 
     let mut req = Vec::with_capacity(512 + body.map_or(0, <[u8]>::len));
     req.extend_from_slice(
@@ -3904,16 +3639,16 @@ async fn send_https_once(
     req.fill(0);
     std::hint::black_box(req.as_mut_slice());
     write_res.map_err(|e| {
-        HttpRequestError::AfterSend(Refusal::new(
+        failed(HttpRequestError::AfterSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("Failed to send HTTPS request to GitHub: {e}."),
-        ))
+        )))
     })?;
     tls.flush().await.map_err(|e| {
-        HttpRequestError::AfterSend(Refusal::new(
+        failed(HttpRequestError::AfterSend(Refusal::new(
             RefusalKind::NetworkBlocked,
             format!("Failed to flush HTTPS request to GitHub: {e}."),
-        ))
+        )))
     })?;
 
     let mut was_redirect = false;
@@ -4407,6 +4142,39 @@ mod tests {
         let non_gh_cred = format!("https://user:{planted}@gitlab.com/owner/repo.git");
         let err2 = parse_github_remote_url(&non_gh_cred).unwrap_err();
         assert!(!err2.to_string().contains(planted));
+
+        // A password can hold an `@`, and signs that should have been written as `%2F`.
+        for (address, shown) in [
+            (
+                "ssh://user:one@TWO@github.com/o/r.git",
+                "`ssh://[REDACTED]@github.com/o/r.git`",
+            ),
+            (
+                "http://user:one@TWO@github.com/o/r",
+                "`http://[REDACTED]@github.com/o/r`",
+            ),
+            (
+                "user:one@TWO@host.example:o/r",
+                "`[REDACTED]@host.example:o/r`",
+            ),
+            (
+                "https://user:one/TWO@github.com/o/r",
+                "`https://[REDACTED]@github.com/o/r`",
+            ),
+            (
+                "ssh://user:one#TWO@host.example/o/r",
+                "`ssh://[REDACTED]@host.example/o/r`",
+            ),
+            (
+                "user:one://TWO@host.example:o/r",
+                "`[REDACTED]@host.example:o/r`",
+            ),
+            ("http://host.example/o/r", "`http://host.example/o/r`"),
+        ] {
+            let said = parse_github_remote_url(address).unwrap_err().to_string();
+            assert!(said.contains(shown), "{said}");
+            assert!(!said.contains("one") && !said.contains("TWO"), "{said}");
+        }
     }
 
     #[test]

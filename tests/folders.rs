@@ -132,10 +132,18 @@ fn mounted_proc_and_foreign_owners() {
     );
     let usr = Path::new("/usr");
     fs::File::open(usr).unwrap();
-    fs::File::open(usr.join("bin/env")).unwrap();
+    // A link would be refused before the owner is checked.
+    let bash = Path::new("bin/bash");
+    let path = usr.join(bash);
+    let meta = path
+        .symlink_metadata()
+        .expect("this test needs /usr/bin/bash");
+    assert!(meta.is_file(), "{path:?} must be a regular file");
+    assert_eq!(meta.uid(), 0, "{path:?} must belong to root");
+    fs::File::open(&path).unwrap();
     for e in [
         open_checked_dir(usr, Path::new(".")).unwrap_err(),
-        open_checked_file(usr, Path::new("bin/env"), false).unwrap_err(),
+        open_checked_file(usr, bash, false).unwrap_err(),
     ] {
         assert_eq!(e.message, "unexpected owner");
         assert!(e.hint.unwrap().contains("/usr"));
@@ -238,7 +246,7 @@ sudo chown "$(id -u):$(id -g)" mount
         assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
         writeln!(
             std::io::stdout(),
-            "SKIP read_only_subvolume requires a btrfs checkout"
+            "SKIPPED read_only_subvolume requires a btrfs checkout"
         )
         .unwrap();
         return;

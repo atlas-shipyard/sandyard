@@ -1,6 +1,7 @@
 //! Read only the checked receiving repository, and show on the screen only [`Shown`] text from it.
 use crate::{
     escape::escape_untrusted,
+    nono::KeptNono,
     printed::here,
     safe_git::{Input, SafeGit},
     types::{RiskCategory::*, *},
@@ -24,7 +25,7 @@ use std::{
 /// The attributes come from the empty tree, because a commit can bring some that hide its content.
 const LOG: &str = "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 log --no-renames --diff-merges=separate --no-show-signature --no-mailmap";
 /// The number of the content of every empty file.
-const EMPTY_FILE: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+pub(crate) const EMPTY_FILE: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 /// SHA-256 of an empty file. Empty files only match an admitted file under the same name.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /// Upper bound on uncompressed bytes hashed across unique candidate blobs in one review.
@@ -75,19 +76,33 @@ impl From<&'static str> for Shown {
     }
 }
 
-/// Several spaces or tabs become the first one. Otherwise the agent could fill the line of a
-/// terminal with them, and its next word would look like a line of Sandyard.
+/// Several spaces become the first one, and a mark that no name can produce says how many were
+/// left out. Otherwise the agent could fill the line of a terminal with them, and its next word
+/// would look like a line of Sandyard. Tabs stay `\t` and never join a run of spaces. Without the
+/// count, two names that differ only by a second space would look the same, and a name that holds
+/// `...` itself would look like a dropped run.
 impl fmt::Display for Shown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (mut letters, mut after_blank) = (self.0.chars(), false);
+        let mut letters = self.0.chars().peekable();
         while let Some(letter) = letters.next() {
-            let escaped = if letter == '\\' { letters.next() } else { None };
-            let is_blank = letter == ' ' || escaped == Some('t');
-            if !(is_blank && after_blank) {
-                f.write_char(letter)?;
-                escaped.map_or(Ok(()), |escaped| f.write_char(escaped))?;
+            if letter == '\\' {
+                f.write_char('\\')?;
+                if let Some(escaped) = letters.next() {
+                    f.write_char(escaped)?;
+                }
+                continue;
             }
-            after_blank = is_blank;
+            f.write_char(letter)?;
+            if letter == ' ' {
+                let mut dropped = 0usize;
+                while letters.peek() == Some(&' ') {
+                    letters.next();
+                    dropped += 1;
+                }
+                if dropped > 0 {
+                    write!(f, "\\…({dropped} more spaces)")?;
+                }
+            }
         }
         Ok(())
     }
@@ -121,34 +136,49 @@ const RULES: &[(RiskCategory, u8, &str)] = &[
     (
         HookInstaller,
         0,
-        ".huskyrc* lefthook lefthook.* .lefthook.* .pre-commit-config.yaml .pre-commit-config.yml .simple-git-hooks.json .lintstagedrc* lint-staged.config.* .npmrc .yarnrc .yarnrc.yml .pnpmfile.* bunfig.toml",
+        ".huskyrc* lefthook lefthook.* .lefthook.* .pre-commit-config.yaml .pre-commit-config.yml .simple-git-hooks.json .lintstagedrc* lint-staged.config.* .npmrc .yarnrc .yarnrc.yml .pnpmfile.* bunfig.toml .lefthook .lefthook/*/* lefthook-local.* .lefthook-local.* .overcommit.yml prek.toml pnpm-workspace.yaml .pnp.* .yarn/releases .yarn/releases/* .yarn/plugins .yarn/plugins/*",
     ),
     (HookInstaller, 2, "package.json"),
     (
         AgentSetting,
         0,
-        ".omp .agent mcp.json .agents .claude .codex .cursor .gemini .grok .kiro .opencode .windsurf .continue .roo .clinerules .mcp.json agents.md agents.override.md claude.md claude.local.md gemini.md qwen.md .cursorrules .windsurfrules copilot-instructions.md .github/instructions .github/hooks *.instructions.md opencode.json opencode.jsonc .roorules* .aider.conf.yml",
+        ".sandyard.toml .omp .agent mcp.json .agents .claude .codex .cursor .gemini .grok .kiro .opencode .windsurf .continue .roo .clinerules .mcp.json agents.md agents.override.md claude.md claude.local.md gemini.md qwen.md .cursorrules .windsurfrules copilot-instructions.md .github/instructions .github/hooks *.instructions.md opencode.json opencode.jsonc .roorules* .aider.conf.yml .qwen .junie .amazonq .goosehints .rules .github/prompts .github/agents .github/skills *.prompt.md *.agent.md",
     ),
     (
         EditorTask,
         0,
-        ".vscode .idea .zed .direnv .config/direnv .config/mise .mise .devcontainer .vscode/tasks.json .vscode/settings.json .vscode/launch.json .vscode/mcp.json .idea/workspace.xml .idea/runconfigurations/* .zed/tasks.json .zed/settings.json .config/direnv/direnvrc .config/mise/config.toml .mise/config.toml .envrc .mise.toml mise.toml pixi.toml .mise.local.toml mise.local.toml .tool-versions .devcontainer.json devcontainer.json .nvim.lua .nvimrc .exrc .dir-locals.el *.code-workspace",
+        ".vscode .idea .zed .direnv .config/direnv .config/mise .mise .devcontainer .vscode/tasks.json .vscode/settings.json .vscode/launch.json .vscode/mcp.json .idea/workspace.xml .idea/runconfigurations/* .zed/tasks.json .zed/settings.json .config/direnv/direnvrc .config/mise/config.toml .mise/config.toml .envrc .mise.toml mise.toml pixi.toml .mise.local.toml mise.local.toml .tool-versions .devcontainer.json devcontainer.json .nvim.lua .nvimrc .exrc .dir-locals.el *.code-workspace .helix .helix/* .lazy.lua .vimrc .gdbinit .lldbinit *.run.xml devbox.json .gitpod.yml",
     ),
     (
         BuildScript,
         0,
-        "makefile gnumakefile build.rs .cargo/config .cargo/config.toml setup.py conftest.py noxfile.py tox.ini cmakelists.txt build.gradle build.gradle.kts settings.gradle settings.gradle.kts justfile .justfile rakefile gemfile dockerfile compose.yaml compose.yml docker-compose.yaml docker-compose.yml flake.nix .gitlab-ci.yml .github/workflows .github/workflows/* .github/actions .github/actions/*/action.yml .github/actions/*/action.yaml",
+        "makefile gnumakefile build.rs .cargo/config .cargo/config.toml setup.py conftest.py noxfile.py tox.ini cmakelists.txt *.gradle *.gradle.kts justfile .justfile rakefile gemfile dockerfile compose.yaml compose.yml docker-compose.yaml docker-compose.yml flake.nix .gitlab-ci.yml jenkinsfile .circleci/config.yml .travis.yml azure-pipelines.yml bitbucket-pipelines.yml .drone.yml .github/workflows .github/workflows/* .github/actions .github/actions/*/action.yml .github/actions/*/action.yaml",
+    ),
+    (
+        BuildScript,
+        0,
+        ".forgejo/workflows .forgejo/workflows/* .gitea/workflows .gitea/workflows/* .woodpecker .woodpecker/* .woodpecker.yml .woodpecker.yaml .buildkite .buildkite/* .circleci .cirrus.yml appveyor.yml .appveyor.yml azure-pipelines.yaml .drone.yaml",
+    ),
+    (
+        BuildScript,
+        0,
+        ".mvn .mvn/* .mvn/wrapper/* gradle.properties gradle-wrapper.jar buildsrc build.xml *.sbt project/build.properties rust-toolchain rust-toolchain.toml .bazelrc .bazeliskrc .bazelversion module.bazel workspace.bazel build.bazel *.bzl tools/bazel directory.build.props directory.build.targets nuget.config",
+    ),
+    (
+        BuildScript,
+        0,
+        "*.config.js *.config.cjs *.config.mjs *.config.ts *.config.mts *.config.cts .eslintrc* .prettierrc* .babelrc* .mocharc* gulpfile.* gruntfile.* pytest.ini sitecustomize.py gems.rb *.rake podfile fastfile mix.exs package.swift build.zig magefile.go configure configure.ac *.cmake cmakepresets.json meson.build conanfile.py sconstruct wscript taskfile.yml taskfile.yaml containerfile dockerfile.* *.dockerfile docker-compose.* compose.override.yaml compose.override.yml tiltfile vagrantfile shell.nix default.nix devenv.nix",
     ),
     (BuildScript, 1, "*.mk *.gemspec"),
     (
         BuildScript,
         2,
-        "cargo.toml pyproject.toml composer.json gradle-wrapper.properties",
+        "cargo.toml pyproject.toml composer.json gradle-wrapper.properties pom.xml setup.cfg pipfile *requirements.txt go.mod go.work deno.json deno.jsonc *.csproj *.fsproj *.vbproj dotnet-tools.json global.json",
     ),
     (
         GitConfiguration,
         0,
-        ".gitattributes .gitmodules .gitconfig .git/info .git/config .git/config.worktree .git/commondir",
+        ".gitattributes .gitmodules .gitconfig .lfsconfig .git/info .git/config .git/config.worktree .git/commondir",
     ),
     (
         DependencyFolder,
@@ -527,6 +557,10 @@ impl Changes {
                         (End::Circle, _) => "goes in a circle or through too many links".into(),
                     };
                     let path = Shown::new(path, usize::MAX);
+                    // It ends elsewhere than in the base. So a merge did not only touch it.
+                    if let (None, Some(file)) = (n, self.files.get_mut(&path)) {
+                        file.changed = true;
+                    }
                     let details = [Shown::quoted("to ", target), end];
                     self.flag(ExternalSymlink, &path, n, danger, details);
                 }
@@ -846,11 +880,18 @@ pub fn build_review_report(
         changes.follow(repo, handover, &commits)?;
     }
     let Changes {
-        files,
+        mut files,
         risks,
         admitted,
         ..
     } = changes;
+    let files_touched = files.len();
+    // One parent of a merge can be an old commit that has the same file. The landing changes it.
+    let files_changed = landing_files(repo, base, head, |name| {
+        if let Some(file) = files.get_mut(&Shown::new(name, usize::MAX)) {
+            file.changed = true;
+        }
+    })?;
     let mut admitted_items: Vec<_> = admitted.into_iter().collect();
     admitted_items.sort_by(|(pa, ha), (pb, hb)| (!ha.by_path, pa).cmp(&(!hb.by_path, pb)));
     let admitted = admitted_items
@@ -867,10 +908,14 @@ pub fn build_review_report(
         .collect();
     let changed = |path: &Shown| files.get(path).is_none_or(|f| f.changed);
     let mut risks: Vec<_> = risks.into_iter().collect();
-    // What a merge only touches comes last, whatever it is.
+    // What only a merge touches and what then ends as in the base comes last, whatever it is.
     let order = |path: &Shown, history: &History| {
+        // For a dependency folder, only the files in it count: an older commit can have a file there.
         let folder = &history.dependencies;
-        let first = changed(path) && (folder.is_empty() || folder.iter().any(&changed));
+        let first = match folder.is_empty() {
+            true => changed(path),
+            false => folder.iter().any(&changed),
+        };
         if first { history.danger } else { 3 }
     };
     let main = |category: RiskCategory, path: &Shown| {
@@ -911,7 +956,8 @@ pub fn build_review_report(
         admitted,
         taken_back: taken_back(repo, handover, &commits)?,
         commits,
-        files_changed: files.len(),
+        files_changed,
+        files_touched,
         uncommitted_in_yard: handover.uncommitted_count,
         more_uncommitted: handover.more_uncommitted,
         left_behind: (handover.left_behind.iter())
@@ -919,6 +965,16 @@ pub fn build_review_report(
             .collect(),
         other_branch_count: handover.other_branch_count,
         worktrees: handover.worktrees.line().map(|line| Shown::again(&line)),
+        left: LeftFiles {
+            hidden: handover.left.hidden,
+            nested: handover.left.nested,
+            unfinished: handover.left.unfinished,
+            ignored: handover.left.ignored,
+            folders: (handover.left.folders.iter())
+                .map(|(name, n)| (Shown::again(name), *n))
+                .collect(),
+            unknown: handover.left.unknown.as_deref().map(Shown::again),
+        },
         risks,
     })
 }
@@ -1110,6 +1166,13 @@ pub struct DiffLeftBehind {
     pub commits: u64,
 }
 
+/// A folder at the top of the copy, with the number of files in it that Git ignores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffIgnoredFolder {
+    pub name: String,
+    pub files: u64,
+}
+
 /// Complete report payload emitted by `sandyard diff --json` (wrapped with `schema_version` by
 /// [`crate::json`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1122,6 +1185,7 @@ pub struct DiffOutput {
     pub head_commit: String,
     pub reviewed: bool,
     pub files_changed: usize,
+    pub files_touched: usize,
     pub commits_total: usize,
     pub commits_more: usize,
     pub commits: Vec<DiffCommit>,
@@ -1136,6 +1200,14 @@ pub struct DiffOutput {
     pub left_behind: Vec<DiffLeftBehind>,
     pub other_branch_count: usize,
     pub left_behind_worktrees: Option<String>,
+    pub hidden_in_yard: u64,
+    pub nested_in_yard: u64,
+    pub unfinished_in_yard: bool,
+    pub ignored_in_yard: u64,
+    /// Only those with the most files.
+    pub ignored_folders: Vec<DiffIgnoredFolder>,
+    /// Why Sandyard cannot tell what is not committed. Then the numbers say nothing.
+    pub left_unknown: Option<String>,
 }
 
 struct RiskGroupView<'a> {
@@ -1223,6 +1295,7 @@ pub fn diff_output_from_report(
         head_commit: report.head_commit.clone(),
         reviewed: !report.commits.is_empty(),
         files_changed: report.files_changed,
+        files_touched: report.files_touched,
         commits_total: report.commits.len(),
         commits_more,
         commits: commits_slice.iter().map(diff_commit).collect(),
@@ -1288,6 +1361,17 @@ pub fn diff_output_from_report(
             .worktrees
             .as_ref()
             .map(|line| line.as_str().to_owned()),
+        hidden_in_yard: report.left.hidden,
+        nested_in_yard: report.left.nested,
+        unfinished_in_yard: report.left.unfinished,
+        ignored_in_yard: report.left.ignored,
+        ignored_folders: (report.left.folders.iter())
+            .map(|(name, files)| DiffIgnoredFolder {
+                name: name.as_str().to_owned(),
+                files: *files,
+            })
+            .collect(),
+        left_unknown: (report.left.unknown.as_ref()).map(|why| why.as_str().to_owned()),
     }
 }
 
@@ -1304,11 +1388,16 @@ pub fn write_diff_json(
     show(out, &line)
 }
 
+/// A title stands on its own, outside quotes. Keep every other escape, including doubled backslashes.
+fn title(commit: &CommitSummary) -> String {
+    commit.subject.to_string().replace("\\\"", "\"")
+}
+
 fn list(commits: &[CommitSummary]) -> String {
     let (shown, more) = capped(commits);
     let mut out = String::new();
     for c in shown {
-        out += &format!("  {} {}\n", c.oid, c.subject)
+        out += &format!("  {} {}\n", c.oid, title(c))
     }
     if more > 0 {
         out += &format!("  {}\n", count(more, "more commit"));
@@ -1367,7 +1456,7 @@ pub fn format_review_report(report: &ReviewReport) -> String {
         out += "Your branch had these files in the same version, and does not have them any more, but commits of the agent do. `sandyard land` would bring them back:\n";
         let (shown, more) = capped(files);
         for (path, commit) in shown {
-            out += &format!("  \"{path}\" from {} {}\n", commit.oid, commit.subject);
+            out += &format!("  \"{path}\" from {} {}\n", commit.oid, title(commit));
         }
         if more > 0 {
             out += &format!("  {}\n", count(more, "more file"));
@@ -1413,14 +1502,68 @@ pub fn format_review_report(report: &ReviewReport) -> String {
     }
     out += &format!("Commits ({})\n", report.commits.len());
     out += &list(&report.commits);
-    out + &count(report.files_changed, "file") + " changed\n" + &stays_behind(report)
+    out + &changed_files(report) + &stays_behind(report)
+}
+
+/// What a landing changes, and when the commits on the way touched more, that number too.
+fn changed_files(report: &ReviewReport) -> String {
+    let mut line = count(report.files_changed, "file") + " changed";
+    if report.files_touched > report.files_changed {
+        line += &format!(
+            "; the commits touched {}",
+            count(report.files_touched, "file")
+        );
+    }
+    line + "\n"
+}
+
+/// Counts the paths that `git diff` of the base against the end lists, and gives each to `found`.
+/// A landing brings exactly those.
+fn landing_files(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    mut found: impl FnMut(&[u8]),
+) -> SandyardResult<usize> {
+    if base == head {
+        return Ok(0);
+    }
+    let mut n = 0usize;
+    SafeGit::own(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            base,
+            head,
+            "--",
+        ])
+        .stream(|r| {
+            let mut reader = BufReader::new(r);
+            while let Some(name) = record(&mut reader, false)? {
+                if !name.is_empty() {
+                    n += 1;
+                    found(&name);
+                }
+            }
+            Ok(())
+        })?;
+    Ok(n)
 }
 
 /// What this review does not bring over, with the step that does.
 fn stays_behind(report: &ReviewReport) -> String {
     let files = count(report.uncommitted_in_yard, "uncommitted file");
     let more = ["", "more than "][usize::from(report.more_uncommitted)];
-    let mut out = format!("Left in the yard: {more}{files}\n");
+    let mut out = match report.left.unknown {
+        Some(_) => String::new(),
+        None => format!("Left in the yard: {more}{files}\n"),
+    };
+    for line in report.left.lines() {
+        out += &format!("Left in the yard: {line}\n");
+    }
     if let Some(worktrees) = &report.worktrees {
         out += &format!("Left in the yard: {worktrees}\n  {REMOVE_WORKTREES}\n");
     }
@@ -1522,8 +1665,25 @@ pub fn run_diff_command(
     yard: Option<&YardId>,
     json: bool,
 ) -> SandyardResult<ReviewReport> {
+    diff_with(
+        paths,
+        project,
+        yard,
+        json,
+        screen()?,
+        crate::handover::export_and_import_bundle,
+    )
+}
+
+fn diff_with(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    json: bool,
+    mut out: impl Write,
+    export: impl FnOnce(&SandyardPaths, &YardLayout, &CopyMetadata) -> SandyardResult<HandoverSummary>,
+) -> SandyardResult<ReviewReport> {
     use crate::yards;
-    let mut out = screen()?;
     let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
     let layout = yards::find_existing_yard(paths, &project, None, yard)?;
     if json {
@@ -1538,20 +1698,24 @@ pub fn run_diff_command(
         crate::land::finish_interrupted(paths, &project, &layout.yard_id)?;
     }
     let mut before = yards::read_copy_metadata(&layout.copy_meta_file)?;
-    let handover = crate::handover::export_and_import_bundle(paths, &layout, &before)?;
+    let handover = export(paths, &layout, &before)?;
     if before.base_commit != handover.base_commit {
         // The agent has merged the owner's branch as it is now, and the handover has noted that.
         before.base_commit = handover.base_commit.clone();
-        before.given = handover.given.clone();
         before.invalidate_review();
     }
+    // Commits of the owner that the agent has and the base does not, and the delivered ones that are
+    // done now.
+    before.given = handover.given.clone();
 
     // The service released its lock before returning. Pin the same yard again
     // and reject any intervening replacement of the copy or received history.
+    // The handover may only have closed offers, never added one.
     let (locked, _lock) = yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
     let current_admitted = crate::admit::read_admissions(&locked)?;
+    let now = yards::read_copy_metadata(&locked.copy_meta_file)?;
     if locked.review_repo_dir != handover.review_repo_dir
-        || yards::read_copy_metadata(&locked.copy_meta_file)? != before
+        || !same_note(before, &now)
         || current_admitted != handover.admitted
         || SafeGit::own(&locked.review_repo_dir)
             .args(["rev-parse", "refs/heads/base", "refs/heads/review"])
@@ -1601,15 +1765,14 @@ pub(crate) fn after_a_run_locked(
     layout: &YardLayout,
     lock: &crate::yards::YardLock,
     limits: &YardLimits,
-    binary: &Path,
+    binary: &KeptNono,
 ) -> SandyardResult<String> {
-    use crate::handover::{cleanup_handover, handover_locked};
+    use crate::handover::with_checked_commits;
     let admitted_error = crate::admit::read_admissions(layout).err();
-    let handover = handover_locked(layout, lock, limits, binary, false)?;
-    let meta = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
-    let report = review(&handover, &meta);
-    cleanup_handover(layout, lock)?;
-    let report = report?;
+    let report = with_checked_commits(layout, lock, limits, binary, false, |checked| {
+        let meta = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
+        review(&checked.handover, &meta)
+    })?;
     let warning = admitted_error.map_or_else(String::new, |refusal| {
         let mut text = format!("{}\n", refusal.message);
         if let Some(hint) = refusal.hint {
@@ -1617,31 +1780,80 @@ pub(crate) fn after_a_run_locked(
         }
         text
     });
+    Ok(warning + &short_text(&report))
+}
+
+/// What the owner reads after a run. "No new commits." alone says that the yard holds no work.
+pub(crate) fn short_text(report: &ReviewReport) -> String {
     let diff = here("sandyard diff");
     if !report.commits.is_empty() {
-        return Ok(format!(
-            "{warning}{}Next: `{diff}` shows the changes, and then `{}` puts them on your branch.\n",
-            format_review_report(&report),
+        return format!(
+            "{}Next: `{diff}` shows the changes, and then `{}` puts them on your branch.\n",
+            format_review_report(report),
             here("sandyard land")
-        ));
+        );
     }
     let all_is_there = report.uncommitted_in_yard == 0
         && report.left_behind.is_empty()
         && report.other_branch_count == 0
-        && report.worktrees.is_none();
-    Ok(match all_is_there {
-        true => format!("{warning}No new commits.\n"),
-        false => format!(
-            "{warning}No new commits. Other work stays in the yard, and `{diff}` says what it is.\n"
-        ),
-    })
+        && report.worktrees.is_none()
+        && !report.left.has_work();
+    match all_is_there {
+        true => "No new commits.\n".into(),
+        false => {
+            format!("No new commits. Other work stays in the yard, and `{diff}` says what it is.\n")
+        }
+    }
 }
 
-/// Compare with a fresh handover while holding the yard lock.
+/// Compare with a fresh handover while holding the yard lock. Both records of the review must name
+/// the same base and commit: they are written together, see [`note_review`], and only
+/// [`CopyMetadata::invalidate_review`] clears them.
 pub fn review_matches(meta: &CopyMetadata, head: &str) -> bool {
+    previous_review(meta, head)
+        && meta
+            .review
+            .as_ref()
+            .is_some_and(|review| review.base == meta.base_commit && review.tip == head)
+}
+
+fn same_note(mut before: CopyMetadata, now: &CopyMetadata) -> bool {
+    let only_closed = now.offers.iter().all(|offer| before.offers.contains(offer));
+    before.offers = now.offers.clone();
+    crate::handover::limit_given(&mut before);
+    only_closed && *now == before
+}
+
+pub(crate) fn previous_review(meta: &CopyMetadata, head: &str) -> bool {
     meta.reviewed_commit.as_deref() == Some(head)
         && meta.reviewed_base.as_ref() == Some(&meta.base_commit)
         && meta.reviewed_branch.as_ref() == Some(&meta.branch)
+}
+
+/// Whether the review of this note was made for the copy of this yard.
+pub fn review_is_of(meta: &CopyMetadata, copy: &YardId) -> bool {
+    meta.review
+        .as_ref()
+        .is_some_and(|review| review.copy == *copy)
+}
+
+/// The note of a copy lies in the folder of its yard.
+fn yard_of(meta_file: &Path) -> SandyardResult<YardId> {
+    let yard = meta_file.parent().and_then(Path::file_name);
+    let yard = yard.and_then(|name| name.to_str()).unwrap_or_default();
+    YardId::new(yard)
+}
+
+/// A complete `diff` of this copy, from its base to exactly this received commit.
+fn note_review(meta: &mut CopyMetadata, copy: YardId, base: &str, tip: &str) {
+    meta.reviewed_commit = Some(tip.into());
+    meta.reviewed_base = Some(base.into());
+    meta.reviewed_branch = Some(meta.branch.clone());
+    meta.review = Some(Review {
+        copy,
+        base: base.into(),
+        tip: tip.into(),
+    });
 }
 
 fn record_review(
@@ -1649,6 +1861,7 @@ fn record_review(
     handover: &HandoverSummary,
     emit: impl FnOnce(&CopyMetadata, &ReviewReport) -> SandyardResult<()>,
 ) -> SandyardResult<ReviewReport> {
+    let copy = yard_of(meta_file)?;
     let mut meta = crate::yards::read_copy_metadata(meta_file)?;
     meta.invalidate_review();
     crate::yards::write_copy_metadata(meta_file, &meta)?;
@@ -1661,9 +1874,7 @@ fn record_review(
     let report = review(handover, &meta)?;
     emit(&meta, &report)?;
     if !report.commits.is_empty() {
-        meta.reviewed_commit = Some(report.head_commit.clone());
-        meta.reviewed_base = Some(report.base_commit.clone());
-        meta.reviewed_branch = Some(meta.branch.clone());
+        note_review(&mut meta, copy, &report.base_commit, &report.head_commit);
         meta.places_left_behind = report.left_behind.len() + report.other_branch_count;
         crate::yards::write_copy_metadata(meta_file, &meta)?;
     }
@@ -1710,8 +1921,170 @@ mod tests {
     const DIFF_SCHEMA: &str = include_str!("../docs/schema/diff.json");
 
     #[test]
+    fn a_sync_between_handover_and_the_second_lock_stops_review() {
+        use crate::{handover::fixtures::TrapProject, yards};
+        let tmp = tempfile::tempdir_in("target").unwrap();
+        let p = TrapProject::harmless(tmp.path());
+        let paths = SandyardPaths::with_base(&p.root);
+        let project = yards::identify_project(&p.owner).unwrap();
+        let (stage, lock) = yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = yards::finalize_staging_yard(&stage).unwrap();
+        crate::copy::create_initial_copy(&project, &layout.copy_dir, &layout.copy_meta_file)
+            .unwrap();
+        yards::tests::release(lock);
+        let base = p.head(&p.owner);
+        let tip = p.head(&p.agent);
+        let repo = &layout.review_repo_dir;
+        std::fs::create_dir_all(repo).unwrap();
+        p.must(repo, &["init", "--bare", "-q", "--template="]);
+        p.must(
+            repo,
+            &[
+                "fetch",
+                "-q",
+                p.agent.to_str().unwrap(),
+                "main:refs/heads/review",
+            ],
+        );
+        p.must(repo, &["update-ref", "refs/heads/base", &base]);
+        let run = |add: bool| {
+            diff_with(
+                &paths,
+                Some(&p.owner),
+                None,
+                false,
+                Vec::new(),
+                |_, locked, before| {
+                    let mut now = before.clone();
+                    if add {
+                        now.offers.push(tip.clone());
+                    } else {
+                        now.offers.clear();
+                    }
+                    yards::write_copy_metadata(&locked.copy_meta_file, &now)?;
+                    Ok(HandoverSummary {
+                        review_repo_dir: repo.clone(),
+                        base_commit: base.clone(),
+                        head_commit: tip.clone(),
+                        commit_count: 1,
+                        uncommitted_count: 0,
+                        more_uncommitted: false,
+                        left_behind: vec![],
+                        other_branch_count: 0,
+                        worktrees: Default::default(),
+                        left: Default::default(),
+                        given: vec![],
+                        admitted: Default::default(),
+                        unpacked_bytes: 0,
+                    })
+                },
+            )
+        };
+        assert_eq!(run(true).unwrap_err().kind, RefusalKind::BranchMoved);
+        assert!(
+            yards::read_copy_metadata(&layout.copy_meta_file)
+                .unwrap()
+                .review
+                .is_none()
+        );
+        run(false).unwrap();
+        assert!(review_matches(
+            &yards::read_copy_metadata(&layout.copy_meta_file).unwrap(),
+            &tip
+        ));
+    }
+
+    #[test]
+    fn closing_an_offer_limits_given_with_the_new_offers() {
+        use crate::{handover::fixtures::TrapProject, yards};
+        let tmp = tempfile::tempdir_in("target").unwrap();
+        let p = TrapProject::harmless(tmp.path());
+        let paths = SandyardPaths::with_base(&p.root);
+        let project = yards::identify_project(&p.owner).unwrap();
+        let (stage, lock) = yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = yards::finalize_staging_yard(&stage).unwrap();
+        crate::copy::create_initial_copy(&project, &layout.copy_dir, &layout.copy_meta_file)
+            .unwrap();
+        yards::tests::release(lock);
+        let base = p.head(&p.owner);
+        let tip = p.head(&p.agent);
+        let repo = &layout.review_repo_dir;
+        std::fs::create_dir_all(repo).unwrap();
+        p.must(repo, &["init", "--bare", "-q", "--template="]);
+        p.must(
+            repo,
+            &[
+                "fetch",
+                "-q",
+                p.agent.to_str().unwrap(),
+                "main:refs/heads/review",
+            ],
+        );
+        p.must(repo, &["update-ref", "refs/heads/base", &base]);
+        // One older entry that is not an offer, then the two offers, then fillers: 51 in
+        // all. Limiting with the old offers drops `closed`; limiting with the new ones,
+        // after this diff closes it, drops `open` instead.
+        let entry = |i: usize| format!("{i:040x}");
+        let closed = entry(901);
+        let open = entry(902);
+        let mut given = vec![entry(900), closed.clone(), open.clone()];
+        given.extend((0..48).map(entry));
+        assert_eq!(given.len(), 51);
+        let old_offers = vec![closed.clone(), open.clone()];
+        let new_offers = vec![open.clone()];
+        let mut initial = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        initial.offers = old_offers;
+        initial.given = given.clone();
+        yards::write_copy_metadata(&layout.copy_meta_file, &initial).unwrap();
+        diff_with(
+            &paths,
+            Some(&p.owner),
+            None,
+            false,
+            Vec::new(),
+            |_, locked, before| {
+                // The handover writes the note limited with its own, new offers, and
+                // returns every entry of `given` for the report.
+                let mut now = before.clone();
+                now.offers = new_offers.clone();
+                now.given = given.clone();
+                crate::handover::limit_given(&mut now);
+                yards::write_copy_metadata(&locked.copy_meta_file, &now)?;
+                Ok(HandoverSummary {
+                    review_repo_dir: repo.clone(),
+                    base_commit: base.clone(),
+                    head_commit: tip.clone(),
+                    commit_count: 1,
+                    uncommitted_count: 0,
+                    more_uncommitted: false,
+                    left_behind: vec![],
+                    other_branch_count: 0,
+                    worktrees: Default::default(),
+                    left: Default::default(),
+                    given,
+                    admitted: Default::default(),
+                    unpacked_bytes: 0,
+                })
+            },
+        )
+        .unwrap();
+        let mut expected = initial.given.clone();
+        expected.remove(2);
+        assert_eq!(
+            yards::read_copy_metadata(&layout.copy_meta_file)
+                .unwrap()
+                .given,
+            expected
+        );
+    }
+    #[test]
     fn omp_agent_settings_are_risks() {
-        for name in [".omp/config.yml", ".agent/hooks/tool", "mcp.json"] {
+        for name in [
+            ".omp/config.yml",
+            ".agent/hooks/tool",
+            "mcp.json",
+            ".sandyard.toml",
+        ] {
             let mut changes = Changes::default();
             changes
                 .inspect(
@@ -1783,6 +2156,7 @@ mod tests {
                 deleted: vec!["5555555555555555555555555555555555555555".to_owned()],
             },
             files_changed: 11,
+            files_touched: 12,
             uncommitted_in_yard: 10_000,
             more_uncommitted: true,
             left_behind: vec![(Shown::again("side  branch"), 2)],
@@ -1790,6 +2164,14 @@ mod tests {
             worktrees: Some(Shown::again(
                 "1 further worktree, where files can be that are not committed: \"../extra  wt\"",
             )),
+            left: LeftFiles {
+                hidden: 1,
+                nested: 2,
+                unfinished: true,
+                ignored: 4,
+                folders: vec![(Shown::again("build  dir"), 3)],
+                unknown: Some(Shown::again("no  answer")),
+            },
             risks: vec![
                 RiskItem {
                     category: GitHook,
@@ -1892,11 +2274,13 @@ mod tests {
             r#""branch":"feat/two  spaces","#,
             r#""commits":[{"oid":"2222222222222222222222222222222222222222","subject":"Add  task config"}],"#,
             r#""commits_more":0,"commits_total":1,"#,
-            r#""files_changed":11,"#,
-            r#""head_commit":"2222222222222222222222222222222222222222","#,
+            r#""files_changed":11,"files_touched":12,"#,
+            r#""head_commit":"2222222222222222222222222222222222222222","hidden_in_yard":1,"#,
+            r#""ignored_folders":[{"files":3,"name":"build  dir"}],"ignored_in_yard":4,"#,
             r#""left_behind":[{"commits":2,"name":"side  branch"}],"#,
             r#""left_behind_worktrees":"1 further worktree, where files can be that are not committed: \"../extra  wt\"","#,
-            r#""more_uncommitted":true,"other_branch_count":3,"#,
+            r#""left_unknown":"no  answer","#,
+            r#""more_uncommitted":true,"nested_in_yard":2,"other_branch_count":3,"#,
             r#""project":"/projects/my  shop","reviewed":true,"#,
             r#""risks":["#,
             r#"{"category":"git-hook","items":[{"commit_count":1,"details":[],"path":".githooks/pre-commit","runs_itself":true}],"label":"Git hooks can run when you commit","more_other":0,"more_runs_itself":0,"total":1},"#,
@@ -1910,7 +2294,7 @@ mod tests {
             r#"{"category":"dependency-folder","items":[{"commit_count":1,"details":["1 file"],"path":"vendor","runs_itself":false}],"label":"Dependency folders can supply code to the project","more_other":0,"more_runs_itself":0,"total":1}"#,
             r#"],"risks_total":10,"#,
             r#""taken_back":{"commits":[{"oid":"3333333333333333333333333333333333333333","subject":"Removed  commit"}],"commits_more":0,"commits_total":1,"deleted":["5555555555555555555555555555555555555555"],"files":[{"commit":{"oid":"4444444444444444444444444444444444444444","subject":"Earlier  file commit"},"path":"restored  file.txt"}],"files_more":0,"files_total":1,"is_any":true},"#,
-            r#""uncommitted_in_yard":10000,"worktree":"/projects/my  shop-wt","yard":"yard-1"}"#,
+            r#""uncommitted_in_yard":10000,"unfinished_in_yard":true,"worktree":"/projects/my  shop-wt","yard":"yard-1"}"#,
         );
         assert_eq!(trimmed, golden);
 
@@ -1971,6 +2355,29 @@ mod tests {
     }
 
     #[test]
+    fn run_summary_shows_quotes_in_titles_and_keeps_controls_visible() {
+        let mut report = complete_report();
+        let title = Shown::new(b"Say \"hello\" \\\" \x1b[31m\n\xe2\x80\xae", 200);
+        report.commits[0].subject = title.clone();
+        let text = short_text(&report);
+        assert!(
+            text.contains(r#"Say "hello" \\" \x1b[31m\n\u{202e}"#),
+            "{text}"
+        );
+
+        let mut wire = Vec::new();
+        write_diff_json(
+            &YardId::new("yard-1").unwrap(),
+            &sample_place(),
+            &report,
+            &mut wire,
+        )
+        .unwrap();
+        let json: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(json["commits"][0]["subject"], title.as_str());
+    }
+
+    #[test]
     fn diff_json_escapes_control_chars_and_refuses_broken_pipe() {
         struct BrokenPipeWriter;
         impl Write for BrokenPipeWriter {
@@ -2003,5 +2410,46 @@ mod tests {
 
         let err = write_diff_json(&yard, &place, &report, &mut BrokenPipeWriter).unwrap_err();
         assert_eq!(err.kind, RefusalKind::OutputFailed);
+    }
+
+    #[test]
+    fn a_dropped_space_in_the_plain_report_leaves_a_mark() {
+        let report = complete_report();
+        let text = format_review_report(&report);
+        assert!(text.contains("\"bin/x \\…(1 more spaces)y.sh\""), "{text}");
+        assert!(text.contains("\"bin/x y.sh\""), "{text}");
+        let gap = Shown::new(
+            format!("left{}right", " ".repeat(40)).as_bytes(),
+            usize::MAX,
+        );
+        assert_eq!(gap.to_string(), "left \\…(39 more spaces)right");
+        assert!(!gap.to_string().contains("  "));
+    }
+
+    #[test]
+    fn two_plain_names_never_print_the_same() {
+        let names = [
+            "bin/x  y.sh",
+            "bin/x   y.sh",
+            "bin/x \ty.sh",
+            "bin/x ...y.sh",
+        ];
+        let shown: Vec<_> = names
+            .iter()
+            .map(|name| Shown::new(name.as_bytes(), usize::MAX).to_string())
+            .collect();
+        assert_eq!(shown[0], "bin/x \\…(1 more spaces)y.sh");
+        assert_eq!(shown[1], "bin/x \\…(2 more spaces)y.sh");
+        assert_eq!(shown[2], "bin/x \\ty.sh");
+        assert_eq!(shown[3], "bin/x ...y.sh");
+        for (i, left) in shown.iter().enumerate() {
+            for right in shown.iter().skip(i + 1) {
+                assert_ne!(left, right);
+            }
+        }
+        // A name that holds the mark itself is escaped, so it cannot pass for a dropped run.
+        let forged = Shown::new("bin/x \\…(1 more spaces)y.sh".as_bytes(), usize::MAX);
+        assert_eq!(forged.to_string(), r"bin/x \\…(1 more spaces)y.sh");
+        assert_ne!(forged.to_string(), shown[0]);
     }
 }

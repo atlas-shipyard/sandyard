@@ -227,7 +227,7 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""));
         let first = missing.split(", ").next().unwrap();
         let start = format!(
-            "{REFUSED}missing-protection\nMissing protections: {missing}. {first}: failed\n"
+            "{REFUSED}missing-protection\nThese checks of this computer failed: {missing}. {first}: failed\n"
         );
         assert!(err.starts_with(&start), "{err}");
         assert!(err.contains(reason), "{reason}: {err}");
@@ -271,13 +271,14 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
     let refusal = "#!/bin/sh\necho 'planted wall refusal' >&2\nexit 125\n";
     let wall = owner.program("wall", refusal);
     let missing = "bubblewrap, nono";
-    if on_ubuntu {
-        let nono = owner.program("nono", "not nono");
-        let empty = owner.base.join("empty");
-        fs::create_dir(&empty).unwrap();
+    let has_admin = on_ubuntu || std::env::var_os("GITHUB_ACTIONS").is_some();
+    if has_admin {
         // The control: the launcher behind it has every right that it needs.
         let same = Path::new("/usr/bin/true");
         runs_behind(&exchanged(same, "/usr/bin/true"));
+    }
+    if on_ubuntu {
+        let nono = owner.program("nono", "not nono");
         for (file, target, missing, reason) in [
             // Ubuntu's rule for the helper holds for the planted one too, so its shell cannot start.
             (
@@ -293,11 +294,57 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
                 "nono",
                 "is not nono 0.83.0: it is a link or cannot be opened",
             ),
+        ] {
+            refuses_behind(&exchanged(file, target), missing, reason);
+        }
+    } else {
+        let bin = owner.base.join("bin");
+        fs::rename(bin.join("sandyard-wall"), owner.base.join("saved")).unwrap();
+        fs::rename(&wall, bin.join("sandyard-wall")).unwrap();
+        refuses_behind(&plain, missing, "planted wall refusal");
+        fs::rename(owner.base.join("saved"), bin.join("sandyard-wall")).unwrap();
+
+        // The check and the start look in the same places, and the `PATH` of the owner is none.
+        fs::remove_file(bin.join("nono")).unwrap();
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/nono");
+        assert!(target.join("nono").exists(), "the control failed");
+        let path = format!("{}:/usr/bin:/bin", target.display());
+        let reason = "nono is not installed. It must be one of these files: ";
+        let (code, _, err) = end(owner.script(MARK).env("PATH", &path));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+        assert!(err.contains("These checks of this computer failed: nono. nono: failed"));
+        assert!(err.contains(reason), "{err}");
+        let (code, out, _) = end(owner.sandyard().arg("check").env("PATH", &path));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+        assert_eq!(out.matches(": failed").count(), 1, "{out}");
+        assert!(out.contains(&format!("nono: failed\n  {reason}")), "{out}");
+        assert!(!mark.exists());
+
+        // One byte more, in the right place and with the right name.
+        let changed = bin.join("nono");
+        let mut newer = fs::read(target.join("nono")).unwrap();
+        newer.push(b'x');
+        let mode = fs::metadata(target.join("nono"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        helpers::write(&changed, &newer, mode);
+        refuses_behind(&plain, "nono", "is not nono 0.83.0: its checksum is ");
+        fs::remove_file(&changed).unwrap();
+        fs::hard_link(target.join("nono"), &changed).unwrap();
+        assert_eq!(end(owner.sandyard().arg("check")).0, Some(0));
+    }
+
+    if has_admin {
+        let empty = owner.base.join("empty");
+        fs::create_dir(&empty).unwrap();
+        for (file, target, missing, reason) in [
             (
-                &owner.program("os", "ID=debian\nVERSION_ID=13\n"),
+                &owner.program("os", "ID=debian\nVERSION_ID=12\n"),
                 "/etc/os-release",
                 "system",
-                "Unsupported system debian 13",
+                "Unsupported system debian 12 (x86_64).",
             ),
             (
                 &owner.program("git", "#!/bin/sh\necho git version 2.42.9\n"),
@@ -332,90 +379,53 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         runs_behind(&exchanged(&file, &limit));
         drop(waits);
 
-        // After an update of Sandyard, and before `sandyard setup`: the installed helper or rule is
-        // an old one that still works. Nothing may use it, also no command that only looks.
-        let no_other_command = |front: &[OsString], reason: &str| {
-            for (words, code) in [
-                (&["diff"][..], "missing-protection"),
-                (&["delete"], "work-unknown"),
-                (&["delete", "--dry-run"], "work-unknown"),
-            ] {
-                let mut command = owner.sandyard();
-                let said = refuses(&mut behind(front, command.args(words)), code);
-                assert!(said.contains(reason), "{words:?}: {said}");
-                assert!(said.contains("Run `sandyard setup`."), "{words:?}: {said}");
-            }
-        };
-        let missing = "bubblewrap, nono";
-        let shipped = owner.base.join("bin/sandyard-wall");
-        let mut newer = fs::read(&shipped).unwrap();
-        newer.push(0);
-        fs::rename(&shipped, owner.base.join("saved")).unwrap();
-        let src = shipped.with_extension("src");
-        fs::write(&src, &newer).unwrap();
-        fs::set_permissions(
-            &src,
-            fs::metadata(owner.base.join("saved"))
+        if on_ubuntu {
+            // After an update of Sandyard, and before `sandyard setup`: the installed helper or
+            // rule is an old one that still works. Nothing may use it, also no command that only
+            // looks.
+            let no_other_command = |front: &[OsString], reason: &str| {
+                for (words, code) in [
+                    (&["diff"][..], "missing-protection"),
+                    (&["delete"], "work-unknown"),
+                    (&["delete", "--dry-run"], "work-unknown"),
+                ] {
+                    let mut command = owner.sandyard();
+                    let said = refuses(&mut behind(front, command.args(words)), code);
+                    assert!(said.contains(reason), "{words:?}: {said}");
+                    assert!(said.contains("Run `sandyard setup`."), "{words:?}: {said}");
+                }
+            };
+            let missing = "bubblewrap, nono";
+            let shipped = owner.base.join("bin/sandyard-wall");
+            let mut newer = fs::read(&shipped).unwrap();
+            newer.push(0);
+            fs::rename(&shipped, owner.base.join("saved")).unwrap();
+            let mode = fs::metadata(owner.base.join("saved"))
                 .unwrap()
-                .permissions(),
-        )
-        .unwrap();
-        helpers::install(&src, &shipped);
-        fs::remove_file(&src).unwrap();
-        let reason = "The installed wall helper does not match this version of Sandyard.";
-        refuses_behind(&plain, missing, reason);
-        no_other_command(&plain, reason);
-        fs::rename(owner.base.join("saved"), &shipped).unwrap();
-        let rule = Path::new("/etc/apparmor.d/sandyard");
-        let mut old = fs::read_to_string(rule).unwrap();
-        old += "# An older one.\n";
-        let old = exchanged(&owner.program("rule", &old), rule.to_str().unwrap());
-        let reason = "The installed AppArmor rule is missing or outdated.";
-        refuses_behind(&old, missing, reason);
-        no_other_command(&old, reason);
-        // The control: with the right ones, the review works.
-        assert!(sandyard(&owner, &["diff"]).starts_with("No new commits\n"));
+                .permissions()
+                .mode()
+                & 0o777;
+            helpers::write(&shipped, &newer, mode);
+            let reason = "The installed wall helper does not match this version of Sandyard.";
+            refuses_behind(&plain, missing, reason);
+            no_other_command(&plain, reason);
+            fs::rename(owner.base.join("saved"), &shipped).unwrap();
+            let rule = Path::new("/etc/apparmor.d/sandyard");
+            let mut old = fs::read_to_string(rule).unwrap();
+            old += "# An older one.\n";
+            let old = exchanged(&owner.program("rule", &old), rule.to_str().unwrap());
+            let reason = "The installed AppArmor rule is missing or outdated.";
+            refuses_behind(&old, missing, reason);
+            no_other_command(&old, reason);
+            // The control: with the right ones, the review works.
+            assert!(sandyard(&owner, &["diff"]).starts_with("No new commits\n"));
+        }
 
         let mut alone = words_of("/usr/bin/sudo -n /usr/bin/unshare --net");
         alone.extend(as_the_owner());
         refuses_behind(&alone, "own-addresses", "found no addresses");
     } else {
         skipped("system, git, the limits and the own addresses need the administrator of GitHub");
-        let bin = owner.base.join("bin");
-        fs::rename(bin.join("sandyard-wall"), owner.base.join("saved")).unwrap();
-        fs::rename(&wall, bin.join("sandyard-wall")).unwrap();
-        refuses_behind(&plain, missing, "planted wall refusal");
-        fs::rename(owner.base.join("saved"), bin.join("sandyard-wall")).unwrap();
-
-        // The check and the start look in the same places, and the `PATH` of the owner is none.
-        fs::remove_file(bin.join("nono")).unwrap();
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/nono");
-        assert!(target.join("nono").exists(), "the control failed");
-        let path = format!("{}:/usr/bin:/bin", target.display());
-        let reason = "nono is not installed. It must be one of these files: ";
-        let (code, _, err) = end(owner.script(MARK).env("PATH", &path));
-        assert_eq!(code, Some(REFUSAL_EXIT_CODE));
-        assert!(err.contains("Missing protections: nono. nono: failed"));
-        assert!(err.contains(reason), "{err}");
-        let (code, out, _) = end(owner.sandyard().arg("check").env("PATH", &path));
-        assert_eq!(code, Some(REFUSAL_EXIT_CODE));
-        assert_eq!(out.matches(": failed").count(), 1, "{out}");
-        assert!(out.contains(&format!("nono: failed\n  {reason}")), "{out}");
-        assert!(!mark.exists());
-
-        // One byte more, in the right place and with the right name.
-        let changed = bin.join("nono");
-        let src = changed.with_extension("src");
-        fs::copy(target.join("nono"), &src).unwrap();
-        let mut file = File::options().append(true).open(&src).unwrap();
-        file.write_all(b"x").unwrap();
-        drop(file);
-        helpers::install(&src, &changed);
-        fs::remove_file(&src).unwrap();
-        refuses_behind(&plain, "nono", "is not nono 0.83.0: its checksum is ");
-        fs::remove_file(&changed).unwrap();
-        fs::hard_link(target.join("nono"), &changed).unwrap();
-        assert_eq!(end(owner.sandyard().arg("check")).0, Some(0));
     }
     // Everything is there again.
     runs_behind(&plain);
@@ -492,7 +502,7 @@ fn a_command_that_ends_takes_git_in_the_yard_along() {
     let held = || try_lock_yard(&owner.paths().yards_dir.join("yard-1")).is_err();
     // Other tests read their copies at the same time, so only the service of this command counts.
     let reads_now = |command: u32| {
-        let service = format!("/sandyard-offline@{command}.service");
+        let service = format!("/sandyard-offline-{command}.service");
         names(Path::new("/proc")).iter().any(|pid| {
             let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
             let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
@@ -522,6 +532,9 @@ fn a_command_that_ends_takes_git_in_the_yard_along() {
     let ended = "\nThere is no short report. You have ended it. To see the work in the yard:";
     assert!(err.contains(ended), "{err}");
     nothing_runs(&owner);
+    let unfinished = |name: &String| name.starts_with(".handover");
+    let kept = names(&owner.paths().reviews_dir);
+    assert!(!kept.iter().any(unfinished), "{kept:?}");
     let mut child = reads(&mut owner.script("true"));
     send(child.id() as i32, libc::SIGKILL);
     child.wait().unwrap();
@@ -1364,10 +1377,16 @@ fn while_a_run_goes_on_no_other_command_touches_its_yard() {
             // `run` with no name makes another yard, see below.
             let command = command.args([word, "--yard", "yard-1"]).args(rest);
             let reason = refuses(command.stdin(Stdio::null()), "yard-busy");
-            for part in [
-                "The yard yard-1 is running. Nothing was changed.",
-                "`sandyard stop --yard yard-1`",
-            ] {
+            // A preview by name finds the project itself, so what it prints names that project.
+            let stop = match rest.contains(&"--dry-run") {
+                true => {
+                    let project = project(&owner);
+                    let project = project.display();
+                    format!("`sandyard stop --project {project} --yard yard-1`")
+                }
+                false => "`sandyard stop --yard yard-1`".to_owned(),
+            };
+            for part in ["The yard yard-1 is running. Nothing was changed.", &stop] {
                 assert!(reason.contains(part), "{words:?}: {reason}");
             }
             run.tell(words[0]);
@@ -1445,6 +1464,46 @@ fn an_update_can_be_stopped_and_the_yard_of_a_broken_one_can_be_deleted() {
     }
 }
 
+/// A helper of the copy that ignores the order to stop, and leaves a child holding the pipes,
+/// must not keep the supervisor until systemd kills the yard. The next start uses the old copy.
+#[test]
+fn a_helper_that_ignores_the_stop_does_not_keep_the_update() {
+    let Some(owner) = Owner::with_patience(60) else {
+        return;
+    };
+    works(&mut owner.script("true"));
+    let copies = || {
+        let there = names(&owner.paths().yards_dir.join("yard-1")).into_iter();
+        there.filter(|name| name.starts_with("copy-")).count()
+    };
+    let one_copy = copies();
+
+    commit(&owner, "file", "two\n");
+    owner.fail("hang copy");
+    let mut run = owner.script("cat file");
+    let run = run.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let run = run.spawn().unwrap();
+    until("the update works", GONE, || copies() > one_copy);
+    until("the helper hangs", GONE, || {
+        owner.base.join("hanging").exists()
+    });
+    let began = Instant::now();
+    sandyard(&owner, &["stop"]);
+    let (code, out, err) = words(wait(run));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the stop took {:?}",
+        began.elapsed()
+    );
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""));
+    assert!(err.contains(&format!("{REFUSED}stopped\n")), "{err}");
+    nothing_runs(&owner);
+    owner.fail("");
+    let (code, out, err) = end(&mut owner.script("cat file"));
+    assert_eq!((code, &*out), (Some(0), "two\n"), "{err}");
+    no_temporary_files(&owner);
+}
+
 /// `land` can be killed after the merge and before its note. The next run writes the note, and the
 /// output of its command stays its own.
 #[test]
@@ -1519,5 +1578,325 @@ fn a_run_first_notes_a_landing_that_was_interrupted() {
     assert_eq!((code, &*out), (Some(0), "one\ntwo\nthree\n"), "{err}");
     assert!(err.contains("yard yard-1"), "{err}");
     assert_eq!(owner.yards(), ["yard-1"]);
+    owner.nothing_is_left();
+}
+
+// ------------------------------------------------------------------ limits of one yard
+
+/// Two processes work for four seconds. Prints how many processors they had.
+const WORKS: &str = r#"
+import os, time
+start = time.monotonic()
+for _ in range(2):
+    if os.fork() == 0:
+        while time.monotonic() < start + 4:
+            pass
+        os._exit(0)
+for _ in range(2):
+    os.wait()
+used = os.times()
+print((used.children_user + used.children_system) / (time.monotonic() - start))
+"#;
+
+#[test]
+fn a_yard_gets_no_more_of_the_processors_than_its_limit() {
+    let Some(owner) = Owner::new() else { return };
+    let python = ["/usr/bin/python3", "-I", "-c", WORKS];
+    let number = |(out, _): (String, String)| out.trim().parse::<f64>().unwrap();
+    // The control: outside, the same program gets more. A busy computer may need several tries.
+    until("more processors outside", Duration::from_secs(300), || {
+        number(works(Command::new(python[0]).args(&python[1..]))) > 0.8
+    });
+    let mut run = owner.sandyard();
+    run.args(["run", "--memory", "512M", "--cpus", "0.5", "--"]);
+    let inside = number(works(run.args(python).stdin(Stdio::null())));
+    println!("{inside} processors inside");
+    // It works, and a busy computer can only make this number smaller.
+    assert!(inside > 0.0 && inside < 0.65, "{inside}");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_yard_ends_when_its_time_is_over() {
+    let Some(owner) = Owner::new() else { return };
+    // With `exec` there is only one process, so that `kill` below ends the whole control.
+    let words = ["/bin/sh", "-c", "echo ready; exec sleep 600"];
+    // The control: outside, the same command goes on. It starts first and is still there at the end.
+    let mut outside = Command::new(words[0])
+        .args(&words[1..])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut run = owner.sandyard();
+    run.args(["run", "--memory", "512M", "--time-limit", "30s", "--"]);
+    let (code, out, err) = end(run.args(words).stdin(Stdio::null()));
+    let goes_on = outside.try_wait().unwrap().is_none();
+    outside.kill().unwrap();
+    outside.wait().unwrap();
+    assert!(goes_on, "the control has ended");
+    // Until then, the command works.
+    assert_eq!(out, "ready\n", "{err}");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    let run = owner.runs().pop().unwrap();
+    assert_eq!(owner.end_in_log(&run).0, EndReason::TimeLimitExceeded);
+    owner.nothing_is_left();
+}
+
+// ------------------------------------------------------------------ servers that no yard reaches
+
+/// Something of the administrator, only in the machine that ci.yml prepares, see [`outside`].
+fn sudo(words: &[&str]) -> Command {
+    let mut sudo = Command::new("sudo");
+    sudo.arg("-n").args(words);
+    sudo
+}
+
+/// Names that lead to other addresses of the server outside. Dropping it takes them away again.
+struct Names;
+
+impl Names {
+    /// A private network, a network of Tailscale, the address for the metadata of a cloud, and a
+    /// public network that this computer is connected to.
+    const INSIDE: [(&str, &str); 4] = [
+        ("private.example", "10.77.0.2"),
+        ("tailscale.example", "100.64.77.2"),
+        ("metadata.example", "169.254.169.254"),
+        ("connected.example", "51.15.21.2"),
+    ];
+    const MARK: &str = "# sandyard-test-names";
+
+    /// The same steps make the way to the addresses and take it away.
+    fn network(what: &str) -> bool {
+        let there = "ip netns exec outside ip addr";
+        let steps = [
+            format!("{there} {what} 100.64.77.2/32 dev lo"),
+            format!("{there} {what} 169.254.169.254/32 dev lo"),
+            format!("{there} {what} 51.15.21.2/24 dev v1"),
+            format!("ip addr {what} 51.15.21.1/24 dev v0"),
+            format!("ip route {what} 100.64.77.2 via 10.77.0.2"),
+            format!("ip route {what} 169.254.169.254 via 10.77.0.2"),
+        ];
+        let done = steps.map(|step| {
+            let words: Vec<_> = step.split(' ').collect();
+            sudo(&words).status().is_ok_and(|status| status.success())
+        });
+        done.iter().all(|done| *done)
+    }
+
+    fn new() -> Self {
+        let names = Self;
+        assert!(Self::network("add"));
+        let lines = Self::INSIDE.map(|(name, to)| format!("{to} {name} {}\n", Self::MARK));
+        let mut tee = sudo(&["tee", "-a", "/etc/hosts"]);
+        let tee = tee.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut tee = tee.spawn().unwrap();
+        let mut hosts = tee.stdin.take().unwrap();
+        hosts.write_all(lines.concat().as_bytes()).unwrap();
+        drop(hosts);
+        assert!(tee.wait().unwrap().success());
+        Self::wait_for_names();
+        names
+    }
+
+    // systemd-resolved may still be using the previous contents of /etc/hosts.
+    // Share one deadline across all four names, including time spent in getent.
+    fn wait_for_names() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        for (name, address) in Self::INSIDE {
+            let missed = format!("Outside resolver did not return {address} for {name} in 10s.");
+            loop {
+                let left = remaining();
+                assert!(!left.is_zero(), "{missed}");
+                let seconds = left.as_secs_f64().to_string();
+                let answer = Command::new("/usr/bin/timeout")
+                    .env_clear()
+                    .args(["--foreground", "--signal=KILL", &seconds])
+                    .args(["/usr/bin/getent", "ahostsv4", name])
+                    .output()
+                    .unwrap_or_else(|e| panic!("Cannot ask the outside resolver for {name}: {e}"));
+                assert!(!remaining().is_zero(), "{missed}");
+                // getent exits with 2 when the name is not yet known.
+                assert!(
+                    matches!(answer.status.code(), Some(0 | 2)),
+                    "Outside resolver lookup for {name} failed ({}): {}",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.stderr)
+                );
+                let records = String::from_utf8_lossy(&answer.stdout);
+                let found = records
+                    .lines()
+                    .any(|line| line.split_ascii_whitespace().next() == Some(address));
+                if answer.status.success() && found {
+                    break;
+                }
+                std::thread::sleep(remaining().min(Duration::from_millis(100)));
+            }
+        }
+    }
+}
+
+impl Drop for Names {
+    fn drop(&mut self) {
+        let lines = format!("/{}/d", Self::MARK);
+        let _ = sudo(&["sed", "-i", &lines, "/etc/hosts"]).status();
+        Self::network("del");
+    }
+}
+
+/// The rule of each refused connection to this server.
+fn refusals(owner: &Owner, host: &str, port: u16) -> Vec<String> {
+    let run = RunId::new(owner.runs().pop().unwrap()).unwrap();
+    let log = read_run_log(&owner.paths().run_log_path(&run)).unwrap();
+    let events = log.events.into_iter();
+    events
+        .filter_map(|event| match event {
+            LogEvent::Connection {
+                host: name,
+                port: number,
+                decision: ConnectionDecision::Blocked,
+                rule,
+                ..
+            } if (&*name, number) == (host, port) => Some(rule),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_listed_name_opens_no_private_network_and_no_metadata_address() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let _names = Names::new();
+    let page = "the page of shop.example\n";
+    let ask = |more: &str, host: &str| {
+        format!("echo '{host}:'; curl -skf {more} --max-time 60 https://{host}/page; ")
+    };
+    // The control: outside, every address answers, by its name and by its number.
+    for (name, number) in Names::INSIDE {
+        let mut shell = Command::new("/bin/sh");
+        let both = ask("", name) + &ask("", number);
+        let (out, _) = works(shell.env_clear().args(["-c", &both]));
+        assert_eq!(out, format!("{name}:\n{page}{number}:\n{page}"));
+    }
+
+    let names = Names::INSIDE
+        .map(|(name, _)| format!("\"{name}\", "))
+        .concat();
+    owner.rules(&format!("allowed_servers = [{names}\"shop.example\"]\n"));
+    let (mut script, mut refused) = (String::new(), String::new());
+    for (name, number) in Names::INSIDE {
+        script += &(ask("", name) + &ask("--noproxy '*'", number));
+        refused += &format!("{name}:\n{number}:\n");
+    }
+    // The neighbour: a name on the same list that leads to a public address far away.
+    script += &ask("", "shop.example");
+    let (out, err) = works(&mut owner.script(&script));
+    assert_eq!(out, format!("{refused}shop.example:\n{page}"), "{err}");
+    for (name, _) in Names::INSIDE {
+        let rules = refusals(&owner, name, 443);
+        // nono writes down the same refusal once more, under its own name.
+        assert!(rules.iter().any(|r| r == "address-refused"), "{rules:?}");
+        let known = ["address-refused", "nono"];
+        assert!(rules.iter().all(|r| known.contains(&&**r)), "{rules:?}");
+    }
+    owner.nothing_is_left();
+}
+
+/// Sends something that is no HTTP through the tunnel of the yard, and prints the answer.
+const OTHER_PROTOCOL: &str = r#"
+import base64, os, socket, urllib.parse
+proxy = urllib.parse.urlsplit(os.environ['HTTPS_PROXY'])
+key = base64.b64encode(f'{proxy.username or ""}:{proxy.password or ""}'.encode()).decode()
+s = socket.create_connection((proxy.hostname, proxy.port), 60)
+to = 'shop.example:8080'
+s.sendall(f'CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nProxy-Authorization: Basic {key}\r\n\r\n'.encode())
+answer = b''
+while b'\r\n\r\n' not in answer:
+    part = s.recv(4096)
+    if not part:
+        raise SystemExit(f'no tunnel: {answer}')
+    answer += part
+s.sendall(b'SSH-2.0-test\r\n')
+while part := s.recv(4096):
+    answer += part
+print(answer.decode())
+"#;
+
+#[test]
+fn a_yard_gets_out_neither_over_port_80_nor_with_plain_http() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    // The server of ci.yml gives the same page on both ports without encryption, and on 443 with it.
+    let page = "the page of shop.example";
+    let urls = ["http://shop.example/", "http://shop.example:8080/"];
+    // The control: outside, both ports answer.
+    for url in urls {
+        let mut curl = Command::new("/usr/bin/curl");
+        let (out, _) = works(curl.env_clear().args(["-sf", url]));
+        assert_eq!(out, format!("{page}\n"));
+    }
+
+    owner.rules("allowed_servers = [\"shop.example\", \"shop.example:8080\"]\n");
+    // Once as usual, and once through a tunnel, where the filter sees only bytes.
+    let mut script = String::new();
+    for url in urls {
+        for way in ["", "-p -x \"$HTTPS_PROXY\""] {
+            script += &format!("curl -s {way} --max-time 60 {url} | grep -F '{page}'; ");
+        }
+    }
+    script += "echo tried; ";
+    // The neighbours: another protocol on the same port, and the encrypted page.
+    script += &format!("/usr/bin/python3 -I -c \"$1\" | grep -F '{page}' | sed 's/^/other: /'; ");
+    script += "curl -skf --max-time 60 https://shop.example/page";
+    let words = ["--", "/bin/sh", "-c", &script, "sh", OTHER_PROTOCOL];
+    let (out, err) = works(&mut owner.run(&words));
+    let allowed = format!("tried\nother: {page}\n{page}\n");
+    assert_eq!(out, allowed, "{err}");
+    let rules = refusals(&owner, "shop.example", 8080);
+    assert!(rules.iter().any(|rule| rule == "plain-http"), "{rules:?}");
+    owner.nothing_is_left();
+}
+
+/// nono answers a request without the password of its proxy with 407 and then closes the connection
+/// without saying so. A Git that has to ask first gives up there, so it must give the password at once.
+#[test]
+fn git_fetches_over_https_from_a_listed_server() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    // The certificate of the server of ci.yml is only a planted one.
+    let fetch = "export GIT_SSL_NO_VERIFY=1; cd \"$(mktemp -d)\" && git init -q . && \
+        git fetch -q https://shop.example/shop.git main && git show FETCH_HEAD:WORD";
+    let word = "from the repository\n";
+    // The control: outside, without a proxy, the same commands work.
+    let mut shell = Command::new("/bin/sh");
+    let (out, _) = works(
+        shell
+            .env_clear()
+            .env("TMPDIR", &owner.base)
+            .args(["-c", fetch]),
+    );
+    assert_eq!(out, word);
+
+    owner.rules("allowed_servers = [\"shop.example\"]\n");
+    // The neighbour: the password opens no server that is not on the list.
+    let script = format!("{fetch}; git ls-remote https://chatgpt.com/shop.git; echo \"exit $?\"");
+    let (out, err) = works(&mut owner.script(&script));
+    assert_eq!(out, format!("{word}exit 128\n"), "{err}");
+    assert!(err.contains("response 403"), "{err}");
+    // And Git gave the password with its first request.
+    assert_eq!(refusals(&owner, "shop.example", 443), [""; 0], "{err}");
+    let other = refusals(&owner, "chatgpt.com", 443);
+    assert!(
+        !other.is_empty() && other.iter().all(|rule| rule == "nono"),
+        "{other:?}"
+    );
     owner.nothing_is_left();
 }

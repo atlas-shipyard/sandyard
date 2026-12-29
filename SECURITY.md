@@ -2,7 +2,7 @@
 
 ## Status
 
-Sandyard is version 0.1 (Linux only: Arch, Omarchy, and Ubuntu 24.04 on 64-bit PCs) and is not released yet. Unattended use is being tested. Do not rely on this repository to protect secrets or isolate untrusted code until a version is tested and released.
+No version before 0.5 was released. Sandyard targets 64-bit PCs running Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, or Ubuntu 26.04. Unattended use is being tested. Before you rely on it to protect secrets or isolate untrusted code, read [Limits of a yard](docs/limits.md).
 
 ## Reporting a vulnerability
 
@@ -19,7 +19,7 @@ Include, if you can:
 
 In scope: anything that lets code inside a yard read, modify, exhaust, or reach resources outside the boundaries in [docs/threat-model.md](docs/threat-model.md), or that causes `sandyard` commands to run untrusted code on the host.
 
-Out of scope by design for version 0.1 (see [docs/limits.md](docs/limits.md)):
+Out of scope by design for version 0.5 (see [docs/limits.md](docs/limits.md)):
 
 - Bugs in the Linux kernel or underlying hardware.
 - Other programs running under your own user account reaching into a yard, its sign-ins, or its logs.

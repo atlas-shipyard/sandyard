@@ -10,21 +10,21 @@
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use crate::printed;
-use crate::run::{Dropped, Viewer, search_log, texts};
-use crate::service::{forget_yard_service, run_cleanup_role, service_result};
+use crate::run::{Dropped, Viewer, nobody_knows_the_end, search_end, texts, wait_for_the_end};
+use crate::service::{forget_yard_service, run_cleanup_role, service_is_active, service_result};
 use crate::supervisor::running;
 use crate::terminal::{
-    ChannelOutcome, ReplayTap, connect_launcher_channel_detachable, open_attach_session,
+    ChannelOutcome, OutputFilter, ReplayTap, connect_launcher_channel_detachable,
+    open_attach_session,
 };
 use crate::types::{
     EndReason, ProjectIdentity, REFUSAL_EXIT_CODE, Refusal, RefusalKind, RunEnd, RunId, RunMode,
     RunOutcome, SandyardPaths, SandyardResult, YardId, escape_control_chars,
 };
 use crate::unattended::logout_warning_for_detached;
-use crate::yards::{find_existing_yard, identify_project, name_in_commands};
+use crate::yards::{find_existing_yard, identify_project, name_in_commands, stopped_or_in_use};
 
 /// Maximum raw output retained by the supervisor for replay on `sandyard attach` (256 KiB, F83).
 pub const REPLAY_CAPACITY: usize = 256 * 1024;
@@ -34,14 +34,6 @@ const MAX_DETACH_KEYS: usize = 8;
 
 /// Chunk size used inside [`ReplayBuffer`] so front eviction stays O(1) amortized.
 const BUFFER_PIECE: usize = 4096;
-
-/// Wait time for an ended run's transient systemd unit to settle when a run finishes while
-/// attached. Matches `run.rs::END_TIME`.
-const END_TIME: Duration = Duration::from_secs(35);
-
-/// How long the log may take to explain why the supervisor let go of this terminal. If the run goes
-/// on, the owner waits this long to hear so.
-const LET_GO_TIME: Duration = Duration::from_secs(3);
 
 /// Message shown to a terminal when a second `sandyard attach` takes its session over.
 pub(crate) const TAKEN_OVER_MESSAGE: &str = "\nThis session was taken by another terminal.\n";
@@ -74,15 +66,17 @@ fn tell(text: &str) {
 /// yard's stdout and stderr streams in arrival order.
 ///
 /// Raw bytes are kept here so every attaching terminal filters the replay snapshot and the live
-/// output that follows with one fresh [`crate::terminal::OutputFilter`] per stream (F82). When
-/// eviction cuts inside a multi-byte non-control UTF-8 character, its orphaned continuation bytes
-/// (up to 3) are trimmed so a split character can never masquerade as an 8-bit C1 control (such as
-/// `0x9D` or `0x9F`).
+/// output that follows with one fresh [`OutputFilter`] per stream (F82). The buffer may have
+/// dropped the beginning of a terminal string, of an escape sequence or of a letter whose rest it
+/// still holds. A fresh filter would take that rest for ordinary output. So `gone` goes along with
+/// what is dropped, and a snapshot leaves out the rest, up to the first byte where nothing is cut.
 #[derive(Debug, Clone)]
 pub struct ReplayBuffer {
     capacity: usize,
     total_bytes: usize,
     chunks: VecDeque<(bool, Vec<u8>)>,
+    /// The filter of stdout and the one of stderr, after all that was dropped of each.
+    gone: [OutputFilter; 2],
 }
 
 impl Default for ReplayBuffer {
@@ -97,6 +91,7 @@ impl ReplayBuffer {
             capacity,
             total_bytes: 0,
             chunks: VecDeque::new(),
+            gone: [OutputFilter::new(), OutputFilter::new()],
         }
     }
 
@@ -117,12 +112,16 @@ impl ReplayBuffer {
     }
 
     /// Returns the buffered raw chunks in chronological arrival order, coalescing adjacent chunks
-    /// from the same stream up to `max_chunk_len` bytes.
+    /// from the same stream up to `max_chunk_len` bytes. Each stream begins at a clean place. One
+    /// that has none ends with the few bytes that bring a fresh filter into what is cut there,
+    /// so the live output that follows is judged as if nothing were missing.
     pub fn snapshot_chunked(&self, max_chunk_len: usize) -> Vec<(bool, Vec<u8>)> {
         let max_chunk_len = max_chunk_len.max(1);
         let mut out: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut gone = self.gone.clone();
         for (is_stderr, data) in &self.chunks {
-            for piece in data.chunks(max_chunk_len) {
+            let cut = gone[usize::from(*is_stderr)].skip_to_clean(data);
+            for piece in data[cut..].chunks(max_chunk_len) {
                 if let Some((last_err, last_buf)) = out.last_mut()
                     && *last_err == *is_stderr
                     && last_buf.len() + piece.len() <= max_chunk_len
@@ -133,6 +132,14 @@ impl ReplayBuffer {
                 }
             }
         }
+        for (is_stderr, filter) in [false, true].into_iter().zip(&gone) {
+            let opener = filter.opener();
+            out.extend(
+                opener
+                    .chunks(max_chunk_len)
+                    .map(|p| (is_stderr, p.to_vec())),
+            );
+        }
         out
     }
 
@@ -141,65 +148,16 @@ impl ReplayBuffer {
     }
 
     fn evict_excess(&mut self) {
-        let mut last_evicted: Option<(bool, u8)> = None;
         while self.total_bytes > self.capacity {
             let excess = self.total_bytes - self.capacity;
             let Some((is_stderr, front)) = self.chunks.front_mut() else {
                 self.total_bytes = 0;
                 return;
             };
-            let stream = *is_stderr;
-            if front.len() <= excess {
-                if let Some(&last) = front.last() {
-                    last_evicted = Some((stream, last));
-                }
-                self.total_bytes -= front.len();
-                self.chunks.pop_front();
-            } else {
-                last_evicted = Some((stream, front[excess - 1]));
-                front.drain(..excess);
-                self.total_bytes -= excess;
-            }
-        }
-        if let Some((stream, evicted)) = last_evicted {
-            self.trim_split_utf8_front(stream, evicted);
-        }
-    }
-
-    fn trim_split_utf8_front(&mut self, evicted_stream: bool, last_evicted: u8) {
-        let first_byte = match self.chunks.front() {
-            Some((stream, buf)) if *stream == evicted_stream => buf.first().copied(),
-            _ => None,
-        };
-        let Some(first_byte) = first_byte else {
-            return;
-        };
-        // Only trim orphaned UTF-8 continuation bytes when eviction cut inside a multi-byte
-        // UTF-8 character. Keep `0x80..=0x9F` immediately after `0xC2` so OutputFilter still sees
-        // and drops the entire UTF-8 C1 control sequence (for example U+009D OSC 52).
-        let split_utf8 = matches!(last_evicted, 0x80..=0xBF | 0xC3..=0xF4)
-            || (last_evicted == 0xC2 && (0xA0..=0xBF).contains(&first_byte));
-        if !split_utf8 {
-            return;
-        }
-        let mut dropped = 0;
-        while dropped < 3 {
-            let Some((stream, front)) = self.chunks.front_mut() else {
-                break;
-            };
-            if *stream != evicted_stream {
-                break;
-            }
-            let mut take = 0;
-            while dropped + take < 3 && front.get(take).is_some_and(|b| (0x80..=0xBF).contains(b)) {
-                take += 1;
-            }
-            if take == 0 {
-                break;
-            }
-            front.drain(..take);
-            self.total_bytes -= take;
-            dropped += take;
+            let drop = front.len().min(excess);
+            self.gone[usize::from(*is_stderr)].skip(&front[..drop]);
+            front.drain(..drop);
+            self.total_bytes -= drop;
             if front.is_empty() {
                 self.chunks.pop_front();
             }
@@ -209,23 +167,6 @@ impl ReplayBuffer {
 
 impl ReplayTap for ReplayBuffer {
     fn record_output(&mut self, is_stderr: bool, raw_bytes: &[u8]) {
-        if raw_bytes.is_empty() || self.capacity == 0 {
-            return;
-        }
-        if raw_bytes.len() >= self.capacity {
-            self.chunks.clear();
-            self.total_bytes = 0;
-            let drop = raw_bytes.len() - self.capacity;
-            let last_evicted = drop.checked_sub(1).map(|i| raw_bytes[i]);
-            for piece in raw_bytes[drop..].chunks(BUFFER_PIECE) {
-                self.chunks.push_back((is_stderr, piece.to_vec()));
-                self.total_bytes += piece.len();
-            }
-            if let Some(evicted) = last_evicted {
-                self.trim_split_utf8_front(is_stderr, evicted);
-            }
-            return;
-        }
         for piece in raw_bytes.chunks(BUFFER_PIECE) {
             if let Some((last_err, last_buf)) = self.chunks.back_mut()
                 && *last_err == is_stderr
@@ -434,20 +375,29 @@ pub fn run_attach_command(
     let project_id = identify_project(project_dir)?;
     let layout = find_existing_yard(paths, &project_id, None, yard)?;
     name_in_commands(paths, &project_id, &layout.yard_id);
-    let run_id = running(&layout.yard_dir)?.ok_or_else(|| {
-        Refusal::new(
+    let not_running = || {
+        let stopped = Refusal::new(
             RefusalKind::YardStopped,
             format!("The yard {} is not running.", layout.yard_id),
         )
         .with_hint(format!(
             "Start a run first with `{}`.",
             printed::here("sandyard run ...")
-        ))
-    })?;
+        ));
+        stopped_or_in_use(&layout, stopped)
+    };
+    let run_id = running(&layout.yard_dir)?.ok_or_else(not_running)?;
 
     let has_tty =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
-    let channel = open_attach_session(&paths.run_socket_path(&run_id), has_tty)?;
+    let channel =
+        open_attach_session(&paths.run_socket_path(&run_id), has_tty).map_err(|refusal| {
+            // A yard that is just starting has said so itself, with a hint.
+            match refusal.kind == RefusalKind::YardStopped && refusal.hint.is_none() {
+                true => not_running(),
+                false => refusal,
+            }
+        })?;
     match connect_launcher_channel_detachable(channel, &keys, || {})? {
         ChannelOutcome::Detached => {
             tell(&detached_message(&run_id));
@@ -484,16 +434,19 @@ fn finish_attached(
 
     // If the socket broke without a final message from the supervisor, check whether the run is
     // still alive (for example if the supervisor let go of a stalled viewer) before touching the
-    // service. A supervisor that let go at the end writes that and the end into the log a moment
-    // later.
+    // service. A service that is ending is not still alive: wait for its end below. A supervisor
+    // that let go at the end writes that and the end into the log a moment later.
     let mut cut = None;
     if end.reason == EndReason::SupervisorError && end.log_path.is_none() {
-        let log = paths.run_log_path(run_id);
-        let found = search_log(&log, Viewer::Attached, LET_GO_TIME, || {
-            service_result(run_id).is_ok()
-        });
+        let found = search_end(paths, run_id, Viewer::Attached);
+        // First of all: the supervisor still writes, also when systemd calls the service ending.
+        if found.stopped && found.is_open() {
+            tell(&texts::end_is_not_written(run_id, found.systemd_answers));
+            return Ok(REFUSAL_EXIT_CODE);
+        }
         if found.end.is_none()
             && service_result(run_id).is_err_and(|e| e.kind == RefusalKind::YardRunning)
+            && service_is_active(run_id)
         {
             tell(&format!(
                 "\nThe connection to run {run_id} closed, and the run goes on.\n\
@@ -510,25 +463,55 @@ fn finish_attached(
         }
     }
 
-    let unit_reason = wait_for_service_end(run_id);
+    let service = wait_for_the_end(run_id);
+    let unit_reason = service.as_ref().ok().copied().flatten();
     if end.log_path.is_none()
-        && let Some(reason) =
+        && let Some((reason, memory_cause)) =
             unit_reason.or_else(|| crate::service::logged_memory_death(paths, run_id))
     {
         end.reason = reason;
+        end.memory_cause = memory_cause;
     }
-    for done in [forget_yard_service(run_id), run_cleanup_role(run_id)] {
-        if let Err(e) = done {
-            tell(&texts::warning(&e.message));
+    // Nothing is taken away from a service that still runs.
+    match service {
+        Err(e) if nobody_knows_the_end(&paths.run_log_path(run_id), &end, &e) => {
+            tell(&texts::end_is_not_known(run_id));
+            return Ok(REFUSAL_EXIT_CODE);
+        }
+        Err(e) => tell(&texts::warning(&texts::not_ended(run_id, &e.message))),
+        Ok(_) => {
+            for done in [forget_yard_service(run_id), run_cleanup_role(run_id)] {
+                if let Err(e) = done {
+                    tell(&texts::warning(&e.message));
+                }
+            }
         }
     }
     if let Some(cut) = &cut {
         tell(cut);
     }
+    let limits = (end.reason == EndReason::MemoryLimitExceeded)
+        .then(|| {
+            crate::log::read_run_log(&paths.run_log_path(run_id))
+                .ok()
+                .and_then(|log| {
+                    log.events.into_iter().find_map(|event| match event {
+                        crate::types::LogEvent::Start { limits, .. } => Some(limits),
+                        _ => None,
+                    })
+                })
+        })
+        .flatten();
+    // The log gives the yard's actual limit. Only the advice for a retry needs today's rules.
+    let rules = limits
+        .as_ref()
+        .and_then(|_| crate::rules::load_rules_of_the_files(paths, None).ok());
     tell(&texts::end(
         run_id,
         RunMode::Interactive,
         &end,
+        limits.as_ref(),
+        rules.as_ref().and_then(texts::advice_limit),
         cut.is_some(),
     ));
     let nothing_to_show = matches!(
@@ -547,23 +530,9 @@ fn finish_attached(
         .unwrap_or_else(|| end.signal.map_or(REFUSAL_EXIT_CODE, |sig| 128 + sig)))
 }
 
-fn wait_for_service_end(run_id: &RunId) -> Option<EndReason> {
-    let deadline = Instant::now() + END_TIME;
-    loop {
-        match service_result(run_id) {
-            Err(e) if e.kind == RefusalKind::YardRunning && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(Some(res)) => return res.reason,
-            _ => return None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::OutputFilter;
 
     #[test]
     fn default_detach_keys_and_custom_specs_parse_and_reject_invalid() {
@@ -715,5 +684,385 @@ mod tests {
                 (false, b"out2".to_vec()),
             ]
         );
+    }
+
+    fn filter_replay(buf: &ReplayBuffer) -> (Vec<u8>, Vec<u8>) {
+        let (mut out_f, mut err_f) = (OutputFilter::new(), OutputFilter::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for (is_stderr, chunk) in buf.snapshot() {
+            if is_stderr {
+                err_f.filter_into(&chunk, &mut err);
+            } else {
+                out_f.filter_into(&chunk, &mut out);
+            }
+        }
+        out.extend(out_f.finish());
+        err.extend(err_f.finish());
+        (out, err)
+    }
+
+    #[test]
+    fn replay_buffer_cut_inside_terminal_string_never_leaks_payload() {
+        let cap = 64;
+        let cases: &[(&str, &[u8], &[u8])] = &[
+            ("OSC 7-bit BEL", b"\x1b]52;c;", b"\x07"),
+            ("OSC 7-bit ST", b"\x1b]0;", b"\x1b\\"),
+            ("OSC 8-bit", b"\x9d52;c;", b"\x9c"),
+            ("OSC UTF-8", "\u{9d}52;c;".as_bytes(), "\u{9c}".as_bytes()),
+            ("DCS 7-bit", b"\x1bP", b"\x1b\\"),
+            ("DCS 8-bit", b"\x90", b"\x9c"),
+            ("DCS UTF-8", "\u{90}".as_bytes(), "\u{9c}".as_bytes()),
+            ("APC 7-bit", b"\x1b_", b"\x1b\\"),
+            ("APC 8-bit", b"\x9f", b"\x9c"),
+            ("APC UTF-8", "\u{9f}".as_bytes(), "\u{9c}".as_bytes()),
+            ("PM 7-bit", b"\x1b^", b"\x1b\\"),
+            ("PM 8-bit", b"\x9e", b"\x9c"),
+            ("PM UTF-8", "\u{9e}".as_bytes(), "\u{9c}".as_bytes()),
+            ("SOS 7-bit", b"\x1bX", b"\x1b\\"),
+            ("SOS 8-bit", b"\x98", b"\x9c"),
+            ("SOS UTF-8", "\u{98}".as_bytes(), "\u{9c}".as_bytes()),
+            ("Screen title", b"\x1bk", b"\x1b\\"),
+        ];
+
+        for &(name, open, close) in cases {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(open);
+            raw.extend_from_slice(&[b'A'; 48]);
+            raw.extend_from_slice(b"FORGED\r\n\x08OVERWRITE");
+            raw.extend_from_slice(close);
+            raw.extend_from_slice(b"CLEAN_AFTER\n");
+            assert!(raw.len() > cap, "{name}: payload must force eviction");
+
+            // Positive control: raw suffix cut inside the string leaks the forged text and
+            // control bytes when fed to a fresh ground-state OutputFilter.
+            let raw_tail = &raw[raw.len() - cap..];
+            let mut raw_filter = OutputFilter::new();
+            let mut leaked = raw_filter.filter(raw_tail);
+            leaked.extend(raw_filter.finish());
+            assert!(
+                leaked
+                    .windows(b"FORGED\r\n\x08OVERWRITE".len())
+                    .any(|w| w == b"FORGED\r\n\x08OVERWRITE"),
+                "{name}: positive control did not reproduce leak: {leaked:?}"
+            );
+
+            // Uninterrupted filter control: whole stream produces only CLEAN_AFTER\n.
+            let mut whole_filter = OutputFilter::new();
+            let mut whole = whole_filter.filter(&raw);
+            whole.extend(whole_filter.finish());
+            assert_eq!(whole, b"CLEAN_AFTER\n", "{name}");
+
+            // Single write into ReplayBuffer.
+            let mut buf = ReplayBuffer::new(cap);
+            buf.record_output(false, &raw);
+            let (out, err) = filter_replay(&buf);
+            assert_eq!(out, b"CLEAN_AFTER\n", "{name} (single write)");
+            assert!(err.is_empty(), "{name}");
+
+            // Multi-chunk writes (including 7-byte pieces splitting openers/terminators).
+            let mut buf_chunked = ReplayBuffer::new(cap);
+            for piece in raw.chunks(7) {
+                buf_chunked.record_output(false, piece);
+            }
+            let (out_chunked, _) = filter_replay(&buf_chunked);
+            assert_eq!(out_chunked, b"CLEAN_AFTER\n", "{name} (chunked writes)");
+        }
+    }
+
+    #[test]
+    fn replay_buffer_cut_inside_ordinary_escape_sequence_never_leaks_fragment() {
+        type CutCase<'a> = (&'a str, &'a [u8], &'a [u8], &'a [u8]);
+        let cases: &[CutCase<'_>] = &[
+            // (name, prefix_before_cut, kept_after_cut, expected_filtered)
+            ("CSI SGR after ESC", b"AAAA\x1b", b"[32;1mCLEAN", b"CLEAN"),
+            ("CSI SGR after CSI", b"AAA\x1b[", b"32;1mCLEAN", b"CLEAN"),
+            ("CSI SGR mid-param", b"AA\x1b[32;", b"1mCLEAN", b"CLEAN"),
+            ("CSI query after CSI", b"AAA\x1b[", b"6nCLEAN", b"CLEAN"),
+            ("CSI query DA2", b"AAA\x1b[", b">0qCLEAN", b"CLEAN"),
+            (
+                "CSI with CR LF BS",
+                b"AA\x1b[32",
+                b"\r\n\x08mCLEAN",
+                b"CLEAN",
+            ),
+            ("Choice charset", b"AAA\x1b(", b"BCLEAN", b"CLEAN"),
+            ("Choice line test", b"AAA\x1b#", b"8CLEAN", b"CLEAN"),
+            ("Two-byte ESC", b"AAAA\x1b", b"=CLEAN", b"CLEAN"),
+            (
+                "Broken CSI then valid SGR",
+                b"AAA\x1b[",
+                b"32\x1b[31mRED",
+                b"RED",
+            ),
+        ];
+
+        for &(name, evicted_part, kept_part, expected) in cases {
+            let cap = kept_part.len();
+            let mut raw = Vec::new();
+            raw.extend_from_slice(evicted_part);
+            raw.extend_from_slice(kept_part);
+
+            // Positive control: raw suffix leaks the fragment of the cut escape sequence.
+            let mut raw_filter = OutputFilter::new();
+            let mut leaked = raw_filter.filter(kept_part);
+            leaked.extend(raw_filter.finish());
+            assert_ne!(
+                leaked, expected,
+                "{name}: positive control did not reproduce fragment leak"
+            );
+
+            // Single write and byte-by-byte writes must both start clean.
+            let mut buf = ReplayBuffer::new(cap);
+            buf.record_output(false, &raw);
+            assert_eq!(filter_replay(&buf).0, expected, "{name} (single write)");
+
+            let mut buf_step = ReplayBuffer::new(cap);
+            for b in &raw {
+                buf_step.record_output(false, std::slice::from_ref(b));
+            }
+            assert_eq!(
+                filter_replay(&buf_step).0,
+                expected,
+                "{name} (byte by byte)"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_buffer_unclosed_string_and_cross_stream_eviction_protect_live_output() {
+        let cap = 64;
+        // 1. Unclosed strings spanning beyond capacity stay closed across ReplayEnd into live data.
+        let unclosed_cases: &[(&str, &[u8], &[u8])] = &[
+            ("OSC", b"\x1b]52;c;", b"FORGED\r\n\x08\x07REAL_LIVE\n"),
+            ("DCS", b"\x1bP", b"FORGED\r\n\x08\x1b\\REAL_LIVE\n"),
+            ("APC", b"\x1b_", b"FORGED\r\n\x08\x1b\\REAL_LIVE\n"),
+            ("PM", b"\x1b^", b"FORGED\r\n\x08\x1b\\REAL_LIVE\n"),
+            ("SOS", b"\x1bX", b"FORGED\r\n\x08\x1b\\REAL_LIVE\n"),
+        ];
+        for &(name, open, live) in unclosed_cases {
+            let mut buf = ReplayBuffer::new(cap);
+            let mut detached = open.to_vec();
+            detached.extend_from_slice(&[b'A'; 128]);
+            buf.record_output(false, &detached);
+
+            let mut filter = OutputFilter::new();
+            let mut shown = Vec::new();
+            for (is_stderr, chunk) in buf.snapshot() {
+                assert!(!is_stderr);
+                filter.filter_into(&chunk, &mut shown);
+            }
+            assert!(
+                shown.is_empty(),
+                "{name}: replay must emit nothing while unclosed"
+            );
+            // Live output arrives on the same OutputFilter after ReplayEnd.
+            filter.filter_into(live, &mut shown);
+            shown.extend(filter.finish());
+            assert_eq!(shown, b"REAL_LIVE\n", "{name}: live tail leaked");
+        }
+
+        // 2. TextEscape right at attach boundary (DCS ending in bare ESC, live brings `\` or new OSC).
+        for (live, expected) in [
+            (&b"\\REAL_LIVE\n"[..], &b"REAL_LIVE\n"[..]),
+            (
+                &b"]52;c;FORGED\r\n\x08\x07REAL_LIVE\n"[..],
+                &b"REAL_LIVE\n"[..],
+            ),
+        ] {
+            let mut buf = ReplayBuffer::new(cap);
+            let mut detached = b"\x1bP".to_vec();
+            detached.extend_from_slice(&[b'A'; 128]);
+            detached.push(0x1b);
+            buf.record_output(false, &detached);
+
+            let mut filter = OutputFilter::new();
+            let mut shown = Vec::new();
+            for (_, chunk) in buf.snapshot() {
+                filter.filter_into(&chunk, &mut shown);
+            }
+            filter.filter_into(live, &mut shown);
+            shown.extend(filter.finish());
+            assert_eq!(shown, expected);
+        }
+
+        // 3. Cross-stream eviction: stdout opens an OSC, stderr fills the buffer and evicts stdout.
+        let mut buf = ReplayBuffer::new(cap);
+        buf.record_output(false, b"\x1b]52;c;");
+        buf.record_output(true, &[b'E'; 128]);
+        let (mut out_f, mut err_f) = (OutputFilter::new(), OutputFilter::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for (is_stderr, chunk) in buf.snapshot() {
+            if is_stderr {
+                err_f.filter_into(&chunk, &mut err);
+            } else {
+                out_f.filter_into(&chunk, &mut out);
+            }
+        }
+        assert!(out.is_empty());
+        assert_eq!(err, vec![b'E'; cap]);
+        out_f.filter_into(b"FORGED\r\n\x08\x07REAL_OUT\n", &mut out);
+        out.extend(out_f.finish());
+        assert_eq!(out, b"REAL_OUT\n");
+    }
+
+    /// What a viewer sees, byte for byte with its stream, of these pieces of raw output.
+    fn seen<'a>(pieces: impl Iterator<Item = (bool, &'a [u8])>) -> Vec<(bool, u8)> {
+        let mut filters = [OutputFilter::new(), OutputFilter::new()];
+        let mut all = Vec::new();
+        for (is_stderr, piece) in pieces {
+            let shown = filters[usize::from(is_stderr)].filter(piece);
+            all.extend(shown.into_iter().map(|b| (is_stderr, b)));
+        }
+        for is_stderr in [false, true] {
+            let last = filters[usize::from(is_stderr)].finish();
+            all.extend(last.into_iter().map(|b| (is_stderr, b)));
+        }
+        all
+    }
+
+    /// Whether `late` is `all` without the first bytes of each stream.
+    fn is_the_end_of(late: &[(bool, u8)], all: &[(bool, u8)]) -> bool {
+        let count = |of: &[(bool, u8)], stream| of.iter().filter(|(s, _)| *s == stream).count();
+        let mut missing = [false, true].map(|s| count(all, s).saturating_sub(count(late, s)));
+        let rest = all.iter().filter(|(stream, _)| {
+            let missing = &mut missing[usize::from(*stream)];
+            let skip = *missing > 0;
+            *missing -= usize::from(skip);
+            !skip
+        });
+        rest.eq(late)
+    }
+
+    /// Made-up output of both streams, full of beginnings and ends of sequences and of broken
+    /// letters. Whoever attaches, at any moment and with a buffer of any size, sees in the replay
+    /// and after it only the end of what a viewer from the start saw. The control is a replay of
+    /// the same bytes that begins right where the buffer was cut: it often shows something else.
+    #[test]
+    fn a_late_viewer_sees_only_the_end_of_what_a_viewer_from_the_start_saw() {
+        let long = [b"\x1b[".to_vec(), vec![b'1'; 300]].concat();
+        let spaces = [b"\x1b".to_vec(), vec![b' '; 300]].concat();
+        let words: &[&[u8]] = &[
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b]",
+            b"\x1bP",
+            b"\x1b_",
+            b"\x1b^",
+            b"\x1bX",
+            b"\x1bk",
+            b"\x1b(",
+            b"\x1b#",
+            b"\x1b\\",
+            b"\x07",
+            b"\x18",
+            b"\x90",
+            b"\x98",
+            b"\x9b",
+            b"\x9c",
+            b"\x9d",
+            b"\x9e",
+            b"\x9f",
+            b"\xc2",
+            b"\xe2",
+            b"\xf0",
+            b"\x80",
+            b"\xbf",
+            b"31m",
+            b"?25h",
+            b"6n",
+            b"52;c;",
+            b"8",
+            b"B",
+            b"=",
+            b"c",
+            b"\\",
+            b"\r",
+            b"\n",
+            b"\x08",
+            b"word",
+            "é❯😀".as_bytes(),
+            &long,
+            &spaces,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % below
+        };
+        let (mut cut, mut control_differs) = (0, 0);
+        for round in 0..400 {
+            let raw: Vec<(bool, Vec<u8>)> = (0..30)
+                .map(|_| {
+                    let mut piece = words[random(words.len())].to_vec();
+                    if random(2) == 0 {
+                        piece.truncate(1 + random(piece.len()));
+                    }
+                    (random(4) == 0, piece)
+                })
+                .collect();
+            let view = |replay: Vec<(bool, Vec<u8>)>, live: &[(bool, Vec<u8>)]| {
+                let all = [&replay[..], live].concat();
+                seen(all.iter().map(|(s, b)| (*s, &b[..])))
+            };
+            let whole = view(Vec::new(), &raw);
+            let mut buf = ReplayBuffer::new(random(40));
+            for (i, (is_stderr, piece)) in raw.iter().enumerate() {
+                buf.record_output(*is_stderr, piece);
+                assert!(buf.len() <= buf.capacity());
+                let live = &raw[i + 1..];
+                let late = view(buf.snapshot(), live);
+                assert!(
+                    is_the_end_of(&late, &whole),
+                    "round {round}, piece {i}, room for {}: {raw:?}",
+                    buf.capacity()
+                );
+                cut += usize::from(late.len() < whole.len());
+                let plain = view(buf.chunks.iter().cloned().collect(), live);
+                control_differs += usize::from(!is_the_end_of(&plain, &whole));
+            }
+        }
+        assert!(
+            cut > 1000 && control_differs > 1000,
+            "{cut} {control_differs}"
+        );
+    }
+
+    #[test]
+    fn replay_buffer_uncut_control_is_unchanged() {
+        let mut buf = ReplayBuffer::new(1024);
+        let out_a = b"hello \x1b[32mgreen\x1b[0m\n";
+        let err_a = b"warn \x1b]0;hidden\x07line\n";
+        let out_b = b"split-utf8:\xe2";
+        buf.record_output(false, out_a);
+        buf.record_output(true, err_a);
+        buf.record_output(false, out_b);
+
+        assert_eq!(buf.len(), out_a.len() + err_a.len() + out_b.len());
+        assert_eq!(
+            buf.snapshot(),
+            vec![
+                (false, out_a.to_vec()),
+                (true, err_a.to_vec()),
+                (false, out_b.to_vec()),
+            ]
+        );
+
+        let (mut out_f, mut err_f) = (OutputFilter::new(), OutputFilter::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for (is_stderr, chunk) in buf.snapshot() {
+            if is_stderr {
+                err_f.filter_into(&chunk, &mut err);
+            } else {
+                out_f.filter_into(&chunk, &mut out);
+            }
+        }
+        // Finish the split UTF-8 letter `❯` (E2 9D AF) live after ReplayEnd.
+        out_f.filter_into(b"\x9d\xaf\n", &mut out);
+        out.extend(out_f.finish());
+        err.extend(err_f.finish());
+        assert_eq!(out, "hello \x1b[32mgreen\x1b[0m\nsplit-utf8:❯\n".as_bytes());
+        assert_eq!(err, b"warn line\n");
     }
 }

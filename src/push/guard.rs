@@ -28,15 +28,16 @@
 //! the new one ([`ask_fast_forward`]). Nothing of a pack is ever logged.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::push::github::{
-    ActivePushError, GitHubEndpoint, MintedToken, TokenMintRequest, api_endpoint,
-    best_effort_revoke_token, git_endpoint, mint_installation_token, verify_active_push,
-    verify_active_push_state,
+    ActivePushError, GitHubEndpoint, HttpRequestError, MintedToken, NoToken, Permission,
+    TokenMintRequest, api_endpoint, best_effort_revoke_token, git_endpoint, mint_for_route,
 };
 use crate::types::{
     ConnectionDecision, LogEvent, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp,
@@ -49,6 +50,10 @@ const MAX_HEAD: usize = 64 * 1024;
 const YARD_IDLE: Duration = Duration::from_secs(120);
 /// How long GitHub may be silent, for example while it checks a large pack.
 const GITHUB_IDLE: Duration = Duration::from_secs(300);
+/// How often a request that waits or streams looks whether the yard may still push.
+const LOOK: Duration = Duration::from_millis(250);
+/// How long the yard may be silent in the rest of a push that was stopped on its way.
+const REST_IDLE: Duration = Duration::from_secs(2);
 /// The most that the route keeps of an answer it must read whole: the list of references, and the
 /// report of a push.
 const MAX_BUFFERED_ANSWER: usize = 64 * 1024 * 1024;
@@ -102,12 +107,17 @@ const ADVERTISED: [&str; 8] = [
 ];
 
 /// What the route knows of the one repository of a yard with pushing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct GitRoute {
+    /// The number of the permission that the start took over. Without it nothing is allowed.
+    #[serde(default)]
+    pub generation: Option<u64>,
     /// `OWNER/REPO`, as stored by `sandyard push on`.
     pub repository: String,
     pub yard: YardId,
     pub project_id: String,
+    /// The grant that the start check found.
+    pub grant_id: String,
     pub paths: SandyardPaths,
     /// GitHub App ID active when this route was planned, when known.
     pub app_id: Option<u64>,
@@ -117,6 +127,18 @@ impl GitRoute {
     /// The beginning of every reference that the yard may push.
     pub fn own_prefix(&self) -> String {
         format!("refs/heads/agent/{}/", self.yard)
+    }
+
+    fn permission(&self) -> Permission<'_> {
+        Permission {
+            paths: &self.paths,
+            project_id: &self.project_id,
+            grant_id: &self.grant_id,
+            yard: &self.yard,
+            repository: &self.repository,
+            app_id: self.app_id,
+            generation: self.generation,
+        }
     }
 }
 
@@ -163,6 +185,8 @@ enum OpenError {
     Refused(ActivePushError),
     /// Could not mint a token or reach GitHub (`502 Bad Gateway`).
     Gateway(&'static str),
+    /// No token was made, and this is why (`502 Bad Gateway`).
+    NoToken(NoToken),
 }
 
 impl GitState {
@@ -175,34 +199,31 @@ impl GitState {
         }
     }
 
-    /// Checks the stored pushing state without decrypting the App key or revoking a token.
-    fn check_active(&self) -> Result<u64, ActivePushError> {
-        verify_active_push_state(
-            &self.route.paths,
-            &self.route.project_id,
-            &self.route.yard,
-            &self.route.repository,
-            self.route.app_id,
-        )
-        .map(|(target, _)| target.repository_id)
+    /// The end of a request whose permission is gone. Every token of the run is dropped and
+    /// revoked, but not when the store is merely busy.
+    fn refused(&self, err: ActivePushError) -> OpenError {
+        if err != ActivePushError::Busy {
+            self.revoke_all_tokens();
+        }
+        OpenError::Refused(err)
     }
 
-    /// Checks the stored pushing state, dropping and revoking every token of the run on failure.
-    fn check_active_or_revoke(&self) -> Result<u64, OpenError> {
-        self.check_active().map_err(|err| {
-            self.revoke_all_tokens();
-            OpenError::Refused(err)
-        })
+    /// Checks the stored pushing state without decrypting the App key.
+    fn check_active(&self) -> Result<u64, OpenError> {
+        let target = self.route.permission().check();
+        target
+            .map(|target| target.repository_id)
+            .map_err(|err| self.refused(err))
     }
 
     /// Verifies that pushing is still on for this yard, repository, and App, then returns a valid
     /// push token (reusing the cached one if still valid for the same repository, or minting a new
-    /// one). On any verification failure, drops and revokes every token before returning.
+    /// one). On any verification failure, drops and revokes any cached token before returning.
     ///
     /// The request holds the token until its connection to GitHub is closed. So a token that is
     /// renewed meanwhile is not revoked under a push that still uses it.
     fn token(&self) -> Result<Arc<MintedToken>, OpenError> {
-        let repository_id = self.check_active_or_revoke()?;
+        let repository_id = self.check_active()?;
         {
             let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref existing) = *held {
@@ -212,37 +233,24 @@ impl GitState {
                 self.give_up(held.take());
             }
         }
-        let active = match verify_active_push(
-            &self.route.paths,
-            &self.route.project_id,
-            &self.route.yard,
-            &self.route.repository,
-            self.route.app_id,
-        ) {
-            Ok(active) => active,
-            Err(err) => {
-                self.revoke_all_tokens();
-                return Err(OpenError::Refused(err));
-            }
-        };
+        let permission = self.route.permission();
+        let active = permission.credentials().map_err(|e| self.refused(e))?;
         let endpoint = api_endpoint(&self.route.paths).map_err(|_| OpenError::Gateway(NO_TOKEN))?;
         let req =
             TokenMintRequest::for_push(active.target.installation_id, active.target.repository_id);
-        let minted = mint_installation_token(
+        let minted = mint_for_route(
             &endpoint,
             active.app.app_id,
             active.key_pem.as_bytes(),
             &req,
+            permission,
         );
         drop(active);
-        let minted = minted.map_err(|_| OpenError::Gateway(NO_TOKEN))?;
-        // Re-check once after minting so `sandyard push off` running concurrently does not cache
-        // or send the freshly minted token.
-        if let Err(err) = self.check_active() {
-            self.revoke(&minted);
-            self.revoke_all_tokens();
-            return Err(OpenError::Refused(err));
-        }
+        let minted = minted.map_err(|e| match e {
+            HttpRequestError::Refused(err) => self.refused(err),
+            HttpRequestError::NoToken(why, _) => OpenError::NoToken(why),
+            _ => OpenError::Gateway(NO_TOKEN),
+        })?;
         // If a concurrent connection already cached a valid token for this repository, reuse it
         // and give up our unused one, so that no extra token stays alive.
         let minted = Arc::new(minted);
@@ -304,12 +312,11 @@ impl GitState {
 
     /// After a `401`: gives up the token of that request, if it is still the cached one. Another
     /// connection may have put a new one in its place, which GitHub has not refused.
-    fn forget_token(&self, answer: &Answer) {
-        let refused = &answer.body.inner.get_ref().token;
+    fn forget_token(&self, answer: &Answer<'_>) {
+        let refused = answer.body.inner.get_ref().sock.token.as_ref();
         let mut held = self.token.lock().unwrap_or_else(|e| e.into_inner());
-        if held
-            .as_ref()
-            .is_some_and(|cached| Arc::ptr_eq(cached, refused))
+        if let (Some(cached), Some(refused)) = (&*held, refused)
+            && Arc::ptr_eq(cached, refused)
         {
             self.give_up(held.take());
         }
@@ -334,6 +341,7 @@ pub fn serve(connection: UnixStream, state: &GitState, log: Log) -> SandyardResu
         .set_write_timeout(Some(YARD_IDLE))
         .map_err(failed)?;
     let mut answer = connection.try_clone().map_err(failed)?;
+    let connection = Watched::new(connection, state, YARD_IDLE, false);
     let mut yard = BufReader::with_capacity(64 * 1024, connection);
     let head = match read_request_head(&mut yard) {
         Ok(head) => head,
@@ -399,8 +407,11 @@ pub const REFUSED_WITH_OTHERS: &str = "refused-with-other-ref";
 pub const GITHUB_FAILED: &str = "github-failed";
 /// The token could not be minted.
 pub const NO_TOKEN: &str = "no-token";
-/// The route allowed an update, but GitHub did not take it, or did not answer.
+/// The route allowed an update, and GitHub answered that it did not take it.
 pub const NOT_ON_GITHUB: &str = "not-taken-by-github";
+/// The route allowed an update and sent it on, and nothing that GitHub answered says what became
+/// of it: no answer, one that broke off or cannot be read, or a push that asked for no report.
+pub const TAKEN_UNKNOWN: &str = "not-known-whether-taken";
 /// The route could not find out whether an allowed update was a fast-forward. It is logged as
 /// forced.
 pub const FORCE_UNKNOWN: &str = "fast-forward-unknown";
@@ -455,6 +466,28 @@ fn send_refusal(answer: &mut UnixStream, status: Status, code: &str, lfs: bool, 
             format!("sandyard: refused: {code}: {text}\n"),
         )
     };
+    send_answer(answer, status, kind, &body);
+}
+
+/// GitHub made no token. The log gets the reason in Sandyard's own words with the status number,
+/// after the line of the refused request, and the yard gets the same words. Nothing of GitHub's
+/// answer is in them. A refusal that cannot be logged ends the connection unanswered.
+fn no_token(log: Log, answer: &mut UnixStream, why: NoToken) {
+    let time = Timestamp::now();
+    let message = format!("GitHub made no push token. {}", why.words());
+    if !log(&LogEvent::Problem { time, message }) {
+        return;
+    }
+    let body = format!("sandyard: refused: {}: {}\n", why.code(), why.words());
+    send_answer(
+        answer,
+        Status::BadGateway,
+        "text/plain; charset=utf-8",
+        &body,
+    );
+}
+
+fn send_answer(answer: &mut UnixStream, status: Status, kind: &str, body: &str) {
     let _ = write!(
         answer,
         "HTTP/1.1 {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -525,7 +558,11 @@ fn explain(code: &str, route: &GitRoute) -> String {
         "pushing-config-invalid" => {
             "could not verify pushing configuration for this yard".to_owned()
         }
-        "pushing-disabled" => "pushing is switched off for this yard".to_owned(),
+        "pushing-disabled" => {
+            "pushing is switched off for this yard, or it was switched off after this yard started; \
+             if it is on again, start the yard again"
+                .to_owned()
+        }
         "repository-mismatch" => {
             "this yard's pushing configuration no longer matches this route's repository; start the yard again"
                 .to_owned()
@@ -535,6 +572,11 @@ fn explain(code: &str, route: &GitRoute) -> String {
         }
         "app-id-mismatch" => {
             "this yard's pushing configuration no longer matches this route's GitHub App; start the yard again"
+                .to_owned()
+        }
+        "yard-busy" => {
+            "the push settings were busy, or the key of the GitHub App could not be read at \
+             this moment; try again"
                 .to_owned()
         }
         _ => "the request is not one this route understands".to_owned(),
@@ -1139,7 +1181,7 @@ impl<R: BufRead> Read for Body<R> {
     }
 }
 
-/// Writes a body to GitHub in chunks.
+/// Writes a body to GitHub in chunks, each with its length and its end in one write.
 struct Chunked<W: Write>(W);
 
 impl<W: Write> Write for Chunked<W> {
@@ -1147,9 +1189,9 @@ impl<W: Write> Write for Chunked<W> {
         if data.is_empty() {
             return Ok(0);
         }
-        write!(self.0, "{:x}\r\n", data.len())?;
-        self.0.write_all(data)?;
-        self.0.write_all(b"\r\n")?;
+        let length = format!("{:x}\r\n", data.len());
+        self.0
+            .write_all(&[length.as_bytes(), data, b"\r\n"].concat())?;
         Ok(data.len())
     }
 
@@ -1181,94 +1223,184 @@ fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<u64> {
     }
 }
 
-enum StreamError {
-    Io,
-    Refused(ActivePushError),
+// ---------------------------------------------------------------------------
+// The permission while a request runs
+// ---------------------------------------------------------------------------
+
+/// One side of a request: the socket of the yard, or the one to GitHub below TLS. While it waits
+/// or reads, it looks at the permission every [`LOOK`]. Each write to GitHub hands its bytes to
+/// the kernel only while the store still has the permission. Once the permission is gone, every
+/// read and write fails, and `refused` says why.
+struct Watched<'a, S> {
+    socket: S,
+    state: &'a GitState,
+    /// How long the other side may be silent.
+    idle: Duration,
+    /// Whether a read looks at the permission.
+    watching: bool,
+    looked: Instant,
+    refused: Option<ActivePushError>,
+    /// The token of the request to GitHub on this connection, for as long as it is open.
+    token: Option<Arc<MintedToken>>,
 }
 
-/// Copies `initial` followed by `from` into `to`, holding back the last non-empty piece (at most
-/// one 64 KiB buffer) until `from` reaches EOF and `check` succeeds.
-fn copy_holding_last(
-    from: &mut impl Read,
-    to: &mut impl Write,
-    initial: &[u8],
-    check: impl FnOnce() -> Result<(), ActivePushError>,
-) -> Result<(), StreamError> {
-    let mut held = initial.to_vec();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(StreamError::Io),
-        };
-        if !held.is_empty() {
-            to.write_all(&held).map_err(|_| StreamError::Io)?;
+impl<'a, S> Watched<'a, S> {
+    fn new(socket: S, state: &'a GitState, idle: Duration, watching: bool) -> Self {
+        Self {
+            socket,
+            state,
+            idle,
+            watching,
+            looked: Instant::now(),
+            refused: None,
+            token: None,
         }
-        held.clear();
-        held.extend_from_slice(&buffer[..read]);
     }
-    check().map_err(StreamError::Refused)?;
-    if !held.is_empty() {
-        to.write_all(&held).map_err(|_| StreamError::Io)?;
+
+    fn lost<T>(&mut self, err: ActivePushError) -> io::Result<T> {
+        self.refused = Some(err);
+        Err(io::ErrorKind::PermissionDenied.into())
     }
-    Ok(())
 }
+
+impl<S: Read + AsRawFd> Read for Watched<'_, S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let until = Instant::now() + self.idle;
+        loop {
+            if let Some(err) = self.refused {
+                return self.lost(err);
+            }
+            if self.watching && self.looked.elapsed() >= LOOK {
+                if let Err(err) = self.state.route.permission().check() {
+                    return self.lost(err);
+                }
+                self.looked = Instant::now();
+            }
+            if is_ready(&self.socket, libc::POLLIN)? {
+                match self.socket.read(buffer) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    read => return read,
+                }
+            }
+            if Instant::now() >= until {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+    }
+}
+
+/// Only for the socket to GitHub, which never blocks.
+impl Write for Watched<'_, TcpStream> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[IoSlice::new(data)])
+    }
+
+    fn write_vectored(&mut self, data: &[IoSlice<'_>]) -> io::Result<usize> {
+        let until = Instant::now() + self.idle;
+        loop {
+            if let Some(err) = self.refused {
+                return self.lost(err);
+            }
+            let (permission, socket) = (self.state.route.permission(), &mut self.socket);
+            match permission.while_held(|| socket.write_vectored(data)) {
+                Err(err) => return self.lost(err),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(sent) => return sent,
+            }
+            if Instant::now() >= until {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            is_ready(&self.socket, libc::POLLOUT)?;
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits for `event` on `socket`, at most for [`LOOK`].
+fn is_ready(socket: &impl AsRawFd, event: libc::c_short) -> io::Result<bool> {
+    let mut wait = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: event,
+        revents: 0,
+    };
+    // SAFETY: the pointer leads to one live pollfd, the count says one, and `socket` keeps the
+    // descriptor open during the call.
+    let ready = unsafe { libc::poll(&mut wait, 1, LOOK.as_millis() as libc::c_int) };
+    if ready < 0 {
+        let e = io::Error::last_os_error();
+        return match e.kind() {
+            io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(e),
+        };
+    }
+    Ok(ready > 0)
+}
+
+/// The yard's side of a connection, and the body of its request.
+type Yard<'a> = BufReader<Watched<'a, UnixStream>>;
+type YardBody<'b, 'a> = Body<&'b mut Yard<'a>>;
 
 // ---------------------------------------------------------------------------
 // GitHub
 // ---------------------------------------------------------------------------
 
-/// A connection to GitHub, with the token of its request for as long as it is open.
-struct Tls {
-    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
-    token: Arc<MintedToken>,
-}
+type Tls<'a> = rustls::StreamOwned<rustls::ClientConnection, Watched<'a, TcpStream>>;
 
-impl Read for Tls {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
-    }
-}
-
-impl Write for Tls {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
+/// Ends a connection whose permission is gone. The kernel drops what it has not sent yet.
+fn cut_off(tls: Tls<'_>) {
+    let now = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: the socket is open, and the pointer leads to one live `linger` of the given size.
+    unsafe {
+        libc::setsockopt(
+            tls.sock.socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const now).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
 }
 
 /// The answer of GitHub, with its body still to be read.
-struct Answer {
+struct Answer<'a> {
     status: u16,
     content_type: Option<String>,
-    body: Body<BufReader<Tls>>,
+    body: Body<BufReader<Tls<'a>>>,
 }
 
 /// Sends the head of one request to GitHub, with the push token, and returns the connection for
 /// the body. The yard's own headers are never passed on, only the ones named here.
-fn open_request(
-    state: &GitState,
+fn open_request<'a>(
+    state: &'a GitState,
     method: &str,
     suffix: &str,
     head: &Head,
     service: Service,
     framing: Framing,
-) -> Result<(GitHubEndpoint, Tls), OpenError> {
-    state.check_active_or_revoke()?;
+) -> Result<(GitHubEndpoint, Tls<'a>), OpenError> {
+    state.check_active()?;
     let endpoint =
         git_endpoint(&state.route.paths).map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
-    let stream = endpoint
+    let connected = endpoint
         .connect_blocking(GITHUB_IDLE)
         .map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
+    let socket = connected.sock;
+    socket
+        .set_nonblocking(true)
+        .map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
+    let socket = Watched::new(socket, state, GITHUB_IDLE, true);
+    let mut tls = rustls::StreamOwned::new(connected.conn, socket);
+    // A piece of a push is encrypted as a whole, so that it leaves in one write.
+    tls.conn.set_buffer_limit(None);
     // Ask again after the TLS handshake completes so `push off` during a slow handshake refuses
     // before any request byte is written.
     let token = state.token()?;
-    let mut tls = Tls { stream, token };
     let mut request = String::with_capacity(512);
     let _ = write!(
         request,
@@ -1309,21 +1441,45 @@ fn open_request(
     }
     request.push_str("Connection: close\r\nAuthorization: Basic ");
     let mut credential = b"x-access-token:".to_vec();
-    credential.extend_from_slice(tls.token.token_bytes());
+    credential.extend_from_slice(token.token_bytes());
+    tls.sock.token = Some(token);
     let mut bytes = request.into_bytes();
     bytes.extend(base64(&credential));
     bytes.extend_from_slice(b"\r\n\r\n");
-    let sent = tls.write_all(&bytes);
+    let sent = tls.write_all(&bytes).and_then(|()| tls.flush());
     credential.fill(0);
     bytes.fill(0);
     std::hint::black_box((&mut credential, &mut bytes));
+    if let Some(err) = tls.sock.refused {
+        cut_off(tls);
+        return Err(state.refused(err));
+    }
     sent.map_err(|_| OpenError::Gateway(GITHUB_FAILED))?;
     Ok((endpoint, tls))
 }
 
 /// Reads the head of GitHub's answer.
-fn read_answer(tls: Tls) -> Result<Answer, &'static str> {
+fn read_answer(tls: Tls<'_>) -> Result<Answer<'_>, OpenError> {
     let mut reader = BufReader::with_capacity(64 * 1024, tls);
+    match read_answer_head(&mut reader) {
+        Ok((status, content_type, framing)) => Ok(Answer {
+            status,
+            content_type,
+            body: Body::new(reader, framing),
+        }),
+        Err(code) => {
+            let socket = &reader.get_ref().sock;
+            Err(match socket.refused {
+                Some(err) => socket.state.refused(err),
+                None => OpenError::Gateway(code),
+            })
+        }
+    }
+}
+
+fn read_answer_head(
+    mut reader: &mut impl BufRead,
+) -> Result<(u16, Option<String>, Framing), &'static str> {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut total = 0;
     loop {
@@ -1384,15 +1540,22 @@ fn read_answer(tls: Tls) -> Result<Answer, &'static str> {
         (false, None) => Framing::Close,
         (true, Some(_)) => return Err(GITHUB_FAILED),
     };
-    Ok(Answer {
-        status,
-        content_type,
-        body: Body::new(reader, framing),
-    })
+    Ok((status, content_type, framing))
+}
+
+/// Passes GitHub's answer to a fetch on as it comes. When the permission is taken away on the
+/// way, the yard gets an answer that breaks off.
+fn pass_on(state: &GitState, log: Log, answer: &mut Answer<'_>, yard: &mut UnixStream) {
+    let _ = copy(&mut answer.body, yard);
+    if let Some(err) = answer.body.inner.get_ref().sock.refused {
+        state.refused(err);
+        let event = push_event(state, ConnectionDecision::Blocked, "", ZERO_ID, ZERO_ID);
+        log(&with_reason(event, err.code()));
+    }
 }
 
 /// The type of an answer that the route passes on: one of Git's own, or plain text.
-fn passed_type(answer: &Answer) -> &'static str {
+fn passed_type(answer: &Answer<'_>) -> &'static str {
     const KNOWN: [&str; 5] = [
         "application/x-git-upload-pack-advertisement",
         "application/x-git-receive-pack-advertisement",
@@ -1431,7 +1594,7 @@ fn answer_head(
 }
 
 /// Answers the yard when GitHub did not answer with `200`: its status, never its headers or body.
-fn not_ok(state: &GitState, answer: &Answer, yard: &mut UnixStream) {
+fn not_ok(state: &GitState, answer: &Answer<'_>, yard: &mut UnixStream) {
     if answer.status == 401 {
         state.forget_token(answer);
     }
@@ -1455,7 +1618,7 @@ fn fetch_refs(state: &GitState, log: Log, head: &Head, service: Service, yard: &
     let mut answer = loop {
         tries += 1;
         let opened = open_request(state, "GET", &suffix, head, service, Framing::Length(0));
-        let answer = opened.and_then(|(_, tls)| read_answer(tls).map_err(OpenError::Gateway));
+        let answer = opened.and_then(|(_, tls)| read_answer(tls));
         match answer {
             Ok(answer) if answer.status == 401 && tries == 1 => state.forget_token(&answer),
             Ok(answer) => break answer,
@@ -1471,6 +1634,13 @@ fn fetch_refs(state: &GitState, log: Log, head: &Head, service: Service, yard: &
                 }
                 return;
             }
+            Err(OpenError::NoToken(why)) => {
+                let event = push_event(state, ConnectionDecision::Blocked, "", ZERO_ID, ZERO_ID);
+                if log(&with_reason(event, why.code())) {
+                    no_token(log, yard, why);
+                }
+                return;
+            }
         }
     };
     if answer.status != 200 {
@@ -1479,7 +1649,7 @@ fn fetch_refs(state: &GitState, log: Log, head: &Head, service: Service, yard: &
     let kind = passed_type(&answer);
     if service == Service::UploadPack {
         if answer_head(yard, 200, kind, None).is_ok() {
-            let _ = copy(&mut answer.body, yard);
+            pass_on(state, log, &mut answer, yard);
         }
         return;
     }
@@ -1491,6 +1661,11 @@ fn fetch_refs(state: &GitState, log: Log, head: &Head, service: Service, yard: &
         .ok()
         .filter(|_| body.len() <= MAX_BUFFERED_ANSWER)
         .and_then(|_| filter_advertisement(&body));
+    if let Some(err) = answer.body.inner.get_ref().sock.refused {
+        state.refused(err);
+        refuse(state, log, yard, Status::Forbidden, err.code(), None);
+        return;
+    }
     match filtered {
         Some(list) => {
             if answer_head(yard, 200, kind, Some(list.len())).is_ok() {
@@ -1512,7 +1687,7 @@ fn upload_pack(
     state: &GitState,
     log: Log,
     head: &Head,
-    yard_in: &mut BufReader<UnixStream>,
+    yard_in: &mut Yard<'_>,
     yard: &mut UnixStream,
 ) {
     let Ok(framing) = head.framing() else {
@@ -1544,8 +1719,10 @@ fn upload_pack(
         Err(OpenError::Gateway(_)) => {
             return send_refusal(yard, Status::BadGateway, GITHUB_FAILED, false, &state.route);
         }
+        Err(OpenError::NoToken(why)) => return no_token(log, yard, why),
     };
     continue_if_asked(head, yard);
+    yard_in.get_mut().watching = true;
     let mut body = Body::new(yard_in, framing);
     let sent = match framing {
         Framing::Chunked => {
@@ -1554,18 +1731,33 @@ fn upload_pack(
         }
         _ => copy(&mut body, &mut tls).and_then(|_| tls.flush()),
     };
+    if let Some(err) = tls.sock.refused.or(body.inner.get_ref().refused) {
+        cut_off(tls);
+        state.refused(err);
+        refuse(state, log, yard, Status::Forbidden, err.code(), None);
+        drain_stopped(body.inner);
+        return;
+    }
     if sent.is_err() {
         return;
     }
-    let Ok(mut answer) = read_answer(tls) else {
-        return send_refusal(yard, Status::BadGateway, GITHUB_FAILED, false, &state.route);
+    let mut answer = match read_answer(tls) {
+        Ok(answer) => answer,
+        Err(OpenError::Refused(err)) => {
+            refuse(state, log, yard, Status::Forbidden, err.code(), None);
+            return;
+        }
+        Err(OpenError::Gateway(_)) => {
+            return send_refusal(yard, Status::BadGateway, GITHUB_FAILED, false, &state.route);
+        }
+        Err(OpenError::NoToken(why)) => return no_token(log, yard, why),
     };
     if answer.status != 200 {
         return not_ok(state, &answer, yard);
     }
     let kind = passed_type(&answer);
     if answer_head(yard, 200, kind, None).is_ok() {
-        let _ = copy(&mut answer.body, yard);
+        pass_on(state, log, &mut answer, yard);
     }
 }
 
@@ -1580,7 +1772,7 @@ fn receive_pack(
     state: &GitState,
     log: Log,
     head: &Head,
-    yard_in: &mut BufReader<UnixStream>,
+    yard_in: &mut Yard<'_>,
     yard: &mut UnixStream,
 ) {
     let refused = |code| {
@@ -1686,6 +1878,14 @@ fn drain(body: &mut impl Read) {
     let _ = copy(&mut body.take(MAX_DRAIN), &mut io::sink());
 }
 
+/// Reads what still comes of a request that was stopped on its way, after its refusal was sent.
+/// Closing a connection with unread bytes could take the refusal away from Git.
+fn drain_stopped(yard: &mut Yard<'_>) {
+    let side = yard.get_mut();
+    (side.refused, side.watching, side.idle) = (None, false, REST_IDLE);
+    drain(yard);
+}
+
 fn log_refused_push(state: &GitState, log: Log, parsed: &Commands, code: &str) -> bool {
     let mut logged = if parsed.commands.is_empty() {
         let event = push_event(state, ConnectionDecision::Blocked, "", ZERO_ID, ZERO_ID);
@@ -1714,7 +1914,7 @@ fn forward_push(
     framing: Framing,
     parsed: Commands,
     pack: &[u8; 4],
-    body: &mut impl Read,
+    body: &mut YardBody<'_, '_>,
     yard: &mut UnixStream,
 ) {
     let opened = open_request(
@@ -1727,10 +1927,18 @@ fn forward_push(
     );
     let (_, mut tls) = match opened {
         Ok(opened) => opened,
+        Err(OpenError::NoToken(why)) => {
+            if log_refused_push(state, log, &parsed, why.code()) {
+                drain(body);
+                no_token(log, yard, why);
+            }
+            return;
+        }
         Err(err) => {
             let (status, code) = match err {
                 OpenError::Refused(e) => (Status::Forbidden, e.code()),
                 OpenError::Gateway(c) => (Status::BadGateway, c),
+                OpenError::NoToken(why) => (Status::BadGateway, why.code()),
             };
             if log_refused_push(state, log, &parsed, code) {
                 drain(body);
@@ -1739,41 +1947,37 @@ fn forward_push(
             return;
         }
     };
-    let (prefix, initial) = if parsed.commands.is_empty() {
-        (&[][..], parsed.raw.as_slice())
-    } else {
-        (parsed.raw.as_slice(), pack.as_slice())
-    };
-    let check = || state.check_active().map(|_| ());
+    let mut first = parsed.raw.clone();
+    if !parsed.commands.is_empty() {
+        first.extend_from_slice(pack);
+    }
+    body.inner.get_mut().watching = true;
     let sent = match framing {
         Framing::Chunked => {
             let mut chunked = Chunked(&mut tls);
             chunked
-                .write_all(prefix)
-                .map_err(|_| StreamError::Io)
-                .and_then(|()| copy_holding_last(body, &mut chunked, initial, check))
-                .and_then(|()| chunked.finish().map(drop).map_err(|_| StreamError::Io))
+                .write_all(&first)
+                .and_then(|()| copy(body, &mut chunked))
+                .and_then(|_| chunked.finish().map(drop))
         }
         _ => tls
-            .write_all(prefix)
-            .map_err(|_| StreamError::Io)
-            .and_then(|()| copy_holding_last(body, &mut tls, initial, check))
-            .and_then(|()| tls.flush().map_err(|_| StreamError::Io)),
+            .write_all(&first)
+            .and_then(|()| copy(body, &mut tls))
+            .and_then(|_| tls.flush()),
     };
-    let ok = match sent {
-        Ok(()) => true,
-        Err(StreamError::Io) => false,
-        Err(StreamError::Refused(err)) => {
-            let _ = tls.stream.sock.shutdown(std::net::Shutdown::Both);
-            drop(tls);
-            state.revoke_all_tokens();
-            if log_refused_push(state, log, &parsed, err.code()) {
-                send_refusal(yard, Status::Forbidden, err.code(), false, &state.route);
-            }
-            return;
+    if let Some(err) = tls.sock.refused.or(body.inner.get_ref().refused) {
+        cut_off(tls);
+        state.refused(err);
+        if log_refused_push(state, log, &parsed, err.code()) {
+            send_refusal(yard, Status::Forbidden, err.code(), false, &state.route);
+            drain_stopped(body.inner);
         }
-    };
-    let answer = ok.then(|| read_answer(tls).ok()).flatten();
+        return;
+    }
+    // The whole push has left. What GitHub made of it belongs into the log, whatever happens to
+    // the permission now.
+    tls.sock.watching = false;
+    let answer = sent.ok().and_then(|()| read_answer(tls).ok());
     let mut report = Vec::new();
     let answer = answer.and_then(|mut answer| {
         let read = (&mut answer.body)
@@ -1782,11 +1986,18 @@ fn forward_push(
         (read.is_ok() && report.len() <= MAX_BUFFERED_ANSWER).then_some(answer)
     });
     // The push is logged before its answer reaches the yard. An update that GitHub did not
-    // take is logged as allowed by the route, with the reason that it is not on GitHub.
+    // take is logged as allowed by the route, with the reason that it is not on GitHub. Only
+    // GitHub's word says that: its report for this reference, when the push asked for one, or
+    // its refusal of the whole request. Without it, the log says that nobody here knows.
     let sideband = parsed.capabilities.iter().any(|c| c == "side-band-64k");
-    let taken = match &answer {
-        Some(answer) if answer.status == 200 => updated_refs(&report, sideband),
-        _ => Some(Vec::new()),
+    let asked = parsed
+        .capabilities
+        .iter()
+        .any(|c| matches!(c.as_str(), "report-status" | "report-status-v2"));
+    let status = answer.as_ref().map(|answer| answer.status);
+    let said = match status {
+        Some(200) if asked => reported_refs(&report, sideband),
+        _ => None,
     };
     let mut logged = true;
     for c in &parsed.commands {
@@ -1797,18 +2008,15 @@ fn forward_push(
             &c.old,
             &c.new,
         );
-        let on_github = taken
-            .as_ref()
-            .is_none_or(|refs| refs.contains(&c.reference));
-        let (forced, reason) = if !on_github {
-            (false, Some(NOT_ON_GITHUB))
-        } else if c.old == ZERO_ID {
-            (false, None)
-        } else {
-            match ask_fast_forward(state, &c.old, &c.new) {
+        let on_github = taken_at(status, said.as_deref(), &c.reference);
+        let (forced, reason) = match on_github {
+            Taken::No => (false, Some(NOT_ON_GITHUB)),
+            Taken::Unknown => (false, Some(TAKEN_UNKNOWN)),
+            Taken::Yes if c.old == ZERO_ID => (false, None),
+            Taken::Yes => match ask_fast_forward(state, &c.old, &c.new) {
                 Some(fast_forward) => (!fast_forward, None),
                 None => (true, Some(FORCE_UNKNOWN)),
-            }
+            },
         };
         if let LogEvent::Push {
             forced: f,
@@ -1836,9 +2044,10 @@ fn forward_push(
     }
 }
 
-/// The references that GitHub's report of a push names as updated (`ok REF`), or `None` when the
-/// report cannot be read. With `side-band-64k` the report comes in band 1.
-pub fn updated_refs(report: &[u8], sideband: bool) -> Option<Vec<String>> {
+/// What GitHub's report of a push says of each reference that it names: taken (`ok REF`) or not
+/// (`ng REF REASON`). `None` when the report cannot be read. With `side-band-64k` the report comes
+/// in band 1.
+pub fn reported_refs(report: &[u8], sideband: bool) -> Option<Vec<(String, bool)>> {
     let mut inner = Vec::new();
     let report = if sideband {
         let mut outer = report;
@@ -1863,10 +2072,48 @@ pub fn updated_refs(report: &[u8], sideband: bool) -> Option<Vec<String>> {
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end_matches('\n');
         if let Some(reference) = line.strip_prefix("ok ") {
-            refs.push(reference.to_owned());
+            refs.push((reference.to_owned(), true));
+        } else if let Some(rest) = line.strip_prefix("ng ") {
+            let reference = rest.split(' ').next().unwrap_or(rest);
+            refs.push((reference.to_owned(), false));
         }
     }
     Some(refs)
+}
+
+/// What Sandyard knows of an update that it sent on to GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Only GitHub's own word about `reference` counts, and only one word. Everything else is not
+/// known: what the yard does with its request must not turn into a sentence about GitHub.
+fn taken(report: Option<&[(String, bool)]>, reference: &str) -> Taken {
+    let mut said = report
+        .unwrap_or_default()
+        .iter()
+        .filter(|(named, _)| named == reference)
+        .map(|(_, ok)| *ok);
+    match (said.next(), said.next()) {
+        (Some(true), None) => Taken::Yes,
+        (Some(false), None) => Taken::No,
+        _ => Taken::Unknown,
+    }
+}
+
+/// What GitHub's answer to a push says about `reference`. With `200` only the report counts. Another
+/// status of the `4xx` kind is a refusal of the whole request, except for a request that timed out
+/// (`408`) or that its sender gave up (`499`): what became of those, nobody here knows.
+fn taken_at(status: Option<u16>, report: Option<&[(String, bool)]>, reference: &str) -> Taken {
+    match status {
+        Some(200) => taken(report, reference),
+        Some(408 | 499) => Taken::Unknown,
+        Some(400..=499) => Taken::No,
+        _ => Taken::Unknown,
+    }
 }
 
 /// Asks GitHub whether `old` lies in the history of `new`, after a push: a fetch of version 2
@@ -1891,15 +2138,19 @@ fn ask_fast_forward(state: &GitState, old: &str, new: &str) -> Option<bool> {
         headers: vec![("git-protocol".to_owned(), "version=2".to_owned())],
     };
     let framing = Framing::Length(body.len() as u64);
-    let (_, mut tls) = open_request(
+    let opened = open_request(
         state,
         "POST",
         &Service::UploadPack.path(),
         &head,
         Service::UploadPack,
         framing,
-    )
-    .ok()?;
+    );
+    // The push itself is over, so only the line at the end of the connection can say this.
+    if let Err(OpenError::NoToken(NoToken::NotRevoked)) = opened {
+        state.not_revoked().count += 1;
+    }
+    let (_, mut tls) = opened.ok()?;
     tls.write_all(&body).ok()?;
     tls.flush().ok()?;
     let mut answer = read_answer(tls).ok()?;
@@ -1985,9 +2236,11 @@ mod tests {
 
     fn route() -> GitRoute {
         GitRoute {
+            generation: Some(1),
             repository: "Owner/Repo".to_owned(),
             yard: YardId::new("yard-1").unwrap(),
             project_id: "0".repeat(64),
+            grant_id: "0".repeat(64),
             paths: SandyardPaths::with_base(std::path::Path::new("/nonexistent")),
             app_id: None,
         }
@@ -2293,10 +2546,11 @@ mod tests {
         inner.extend(pkt("ok refs/heads/agent/yard-1/a\n"));
         inner.extend(pkt("ng refs/heads/agent/yard-1/b fetch first\n"));
         inner.extend_from_slice(b"0000");
-        assert_eq!(
-            updated_refs(&inner, false),
-            Some(vec!["refs/heads/agent/yard-1/a".to_owned()])
-        );
+        let said = vec![
+            ("refs/heads/agent/yard-1/a".to_owned(), true),
+            ("refs/heads/agent/yard-1/b".to_owned(), false),
+        ];
+        assert_eq!(reported_refs(&inner, false), Some(said.clone()));
         let mut banded = Vec::new();
         for part in inner.chunks(7) {
             let mut line = vec![1u8];
@@ -2305,11 +2559,20 @@ mod tests {
             banded.extend(line);
         }
         banded.extend_from_slice(b"0006\x02x0000");
+        assert_eq!(reported_refs(&banded, true), Some(said.clone()));
+        assert_eq!(reported_refs(b"zz", false), None);
+
+        // Only what the report says of a reference is known.
+        let (a, b) = ("refs/heads/agent/yard-1/a", "refs/heads/agent/yard-1/b");
+        assert_eq!(taken(Some(&said), a), Taken::Yes);
+        assert_eq!(taken(Some(&said), b), Taken::No);
         assert_eq!(
-            updated_refs(&banded, true),
-            Some(vec!["refs/heads/agent/yard-1/a".to_owned()])
+            taken(Some(&said), "refs/heads/agent/yard-1/c"),
+            Taken::Unknown
         );
-        assert_eq!(updated_refs(b"zz", false), None);
+        assert_eq!(taken(None, a), Taken::Unknown);
+        let both = [(a.to_owned(), true), (a.to_owned(), false)];
+        assert_eq!(taken(Some(&both), a), Taken::Unknown);
     }
 
     #[test]
@@ -2386,6 +2649,36 @@ mod tests {
         assert_eq!(base64(b"fo"), b"Zm8=");
         assert_eq!(base64(b"foo"), b"Zm9v");
         assert_eq!(base64(b"x-access-token:abc"), b"eC1hY2Nlc3MtdG9rZW46YWJj");
+    }
+
+    /// A status says that GitHub did not take a push only when it refuses the request. A request
+    /// that timed out (408), or that its sender gave up (499), may or may not have been taken.
+    #[test]
+    fn a_push_that_timed_out_or_was_given_up_is_not_called_not_taken() {
+        let name = "refs/heads/agent/yard-1/a";
+        let report = [(name.to_owned(), true)];
+        for status in [408, 499] {
+            assert_eq!(
+                taken_at(Some(status), None, name),
+                Taken::Unknown,
+                "{status}"
+            );
+            let with_report = taken_at(Some(status), Some(&report), name);
+            assert_eq!(with_report, Taken::Unknown, "{status}");
+        }
+        // The controls: a refusal, GitHub's own word, and no answer at all.
+        for status in [400, 401, 403, 404, 409, 422, 429] {
+            assert_eq!(taken_at(Some(status), None, name), Taken::No, "{status}");
+        }
+        assert_eq!(taken_at(Some(200), Some(&report), name), Taken::Yes);
+        assert_eq!(taken_at(Some(200), None, name), Taken::Unknown);
+        for status in [None, Some(201), Some(302), Some(500), Some(502)] {
+            assert_eq!(
+                taken_at(status, Some(&report), name),
+                Taken::Unknown,
+                "{status:?}"
+            );
+        }
     }
 
     /// Many failed revocations give one line at once and one more after a minute, with the number

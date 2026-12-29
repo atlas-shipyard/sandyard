@@ -54,7 +54,8 @@ fn stream_checks_exit_and_stops_the_group() {
         })
         .unwrap_err();
     assert_eq!(err.message, "too large");
-    for _ in 0..50 {
+    // Far less than the 20 seconds after which it would end by itself.
+    for _ in 0..500 {
         if !Path::new(&format!("/proc/{pid}")).exists() {
             break;
         }
@@ -78,15 +79,24 @@ fn stream_checks_exit_and_stops_the_group() {
 }
 
 mod helpers_git;
+#[path = "helpers/kept.rs"]
+mod kept;
+#[path = "helpers/locks.rs"]
+mod locks;
+#[path = "helpers/needs.rs"]
+#[allow(dead_code)]
+mod needs;
+use kept::{LETTER, kept};
 use sandyard::{
     folders,
     types::{HandoverSummary, SandyardPaths, SandyardResult},
     yards,
 };
 use std::{
-    fs,
+    fs::{self, Permissions},
     io::Write,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
     process::{Command, Stdio},
 };
 
@@ -103,7 +113,10 @@ static ENTRY: extern "C" fn() = {
             .and_then(|v| v.to_str())
         {
             Some("internal-offline") => std::process::exit(sandyard::cli::parse_and_dispatch()),
-            Some("offline-tmp-limit") => {
+            Some(
+                role @ ("offline-tmp-limit" | "offline-in-a-terminal" | "offline-two-seconds"),
+            ) => {
+                let look = (role == "offline-in-a-terminal").then(look_at_the_yard);
                 let work = std::env::args_os().nth(2).unwrap();
                 let work = Path::new(&work);
                 let dir = folders::open_checked_dir(
@@ -113,6 +126,7 @@ static ENTRY: extern "C" fn() = {
                 .unwrap();
                 let limits = sandyard::types::YardLimits {
                     memory_bytes: 256 << 20,
+                    guaranteed_memory_bytes: None,
                     max_processes: 64,
                     cpu_quota_percent: 100,
                     runtime_limit_secs: 60,
@@ -133,8 +147,15 @@ static ENTRY: extern "C" fn() = {
                         ]
                         .into(),
                         limits,
-                        time_limit: Duration::from_secs(30),
+                        time_limit: Duration::from_secs(match role {
+                            "offline-two-seconds" => 2,
+                            _ => 30,
+                        }),
                     });
+                if let Some(look) = look {
+                    println!("{}", look.join().unwrap());
+                    println!("after the end: {}", left_behind().len());
+                }
                 match out {
                     Ok(out) => {
                         let _ = std::io::stdout().write_all(&out.stdout);
@@ -189,7 +210,7 @@ fn client(
 ) -> std::process::Child {
     let binary = root.join("sandyard%$HOME-${HOME}");
     if !binary.exists() {
-        helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
+        helpers_git::install::install(&helpers_git::install::test_build(), &binary);
     }
     let mut client = Command::new(binary)
         .arg("handover-client")
@@ -214,6 +235,9 @@ fn through_both_walls() {
         && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
     {
         println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
         return;
     }
     let tmp = tempfile::Builder::new()
@@ -288,7 +312,7 @@ mounts=[line.split(' - ') for line in open('/proc/self/mountinfo')]
 disk=[a for a,b in mounts if 'rw' in a.split()[5].split(',') and b.split()[0] not in ('tmpfs','proc','devtmpfs','devpts','mqueue')]
 assert (not disk)==inside, disk
 # These and no other folders in memory can be written.
-places={{'/dev/shm','/home','/root','/run','/run/nono-state','/tmp','/var'}}
+places={{'/dev/shm','/home','/root','/run/nono-home','/run/nono-state','/tmp','/var'}}
 found={{a.split()[4] for a,b in mounts if 'rw' in a.split()[5].split(',') and b.split()[0]=='tmpfs'}}
 assert (found==places)==inside, found
 print('one')
@@ -320,7 +344,7 @@ print('one')
     fs::write(layout.copy_dir.join("kept.txt"), "two\n").unwrap();
     project.clear();
     let binary = root.join("sandyard%$HOME-${HOME}");
-    helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
+    helpers_git::install::install(&helpers_git::install::test_build(), &binary);
     install_wall(&root);
     let nono = if Path::new("/usr/lib/sandyard/nono").exists() {
         Path::new("/usr/lib/sandyard/nono")
@@ -384,6 +408,7 @@ print('one')
     let busy = run().unwrap_err();
     assert_eq!(busy.kind, RefusalKind::YardBusy, "{busy:?}");
     drop(lock);
+    locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
     let abandoned = paths
         .reviews_dir
         .join(format!(".handover-{}", layout.yard_id));
@@ -448,6 +473,7 @@ fn measure_handover() {
     for fixture in ["django", "git", "history", "large", "untracked"] {
         let tmp = tempfile::tempdir_in("target").unwrap();
         let root = tmp.path().canonicalize().unwrap();
+        install_wall(&root);
         let owner = Path::new("target")
             .join("measure")
             .join(if fixture == "untracked" {
@@ -496,6 +522,8 @@ fn measure_handover() {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         let meta = sandyard::types::CopyMetadata {
+            offers: Vec::new(),
+            review: None,
             branch: git(&["symbolic-ref", "--short", "HEAD"]),
             base_commit: git(&["rev-parse", "HEAD"]),
             place: sandyard::safe_git::record_place(&id).unwrap(),
@@ -504,6 +532,8 @@ fn measure_handover() {
             reviewed_branch: None,
             places_left_behind: 0,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: vec![],
             taken_over: vec![],
             told: vec![],
@@ -530,6 +560,7 @@ fn measure_handover() {
             }
         }
         drop(lock);
+        locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
         let start = std::time::Instant::now();
         let summary = launch(&root, &paths, &layout, &meta).unwrap();
         println!(
@@ -571,6 +602,9 @@ fn branch_choice_and_leftovers() {
         println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
         return;
     }
+    if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
+        return;
+    }
     let tmp = tempfile::tempdir_in("target").unwrap();
     let root = tmp.path().canonicalize().unwrap();
     install_wall(&root);
@@ -582,6 +616,7 @@ fn branch_choice_and_leftovers() {
     let meta =
         sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
     drop(lock);
+    locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
     let git = |args: &[&str]| project.must(&layout.copy_dir, args);
     let run = || launch(&root, &paths, &layout, &meta);
     git(&["switch", "-qc", "feature"]);
@@ -696,11 +731,11 @@ fn branch_choice_and_leftovers() {
         std::thread::sleep(Duration::from_millis(10));
     }
     fs::write(stage.join("large"), "partial").unwrap();
-    let unit = format!("sandyard-offline@{}.service", client.id());
+    let unit = format!("sandyard-offline-{}.service", client.id());
     // What systemd has really taken over, and the variables of the service.
     let shown = Command::new("/usr/bin/systemctl")
         .args(["--user", "show", &unit])
-        .arg("--property=KillMode,TimeoutStopUSec,CollectMode,MainPID,OOMPolicy")
+        .arg("--property=KillMode,TimeoutStopUSec,CollectMode,MainPID,OOMPolicy,Slice")
         .output()
         .unwrap();
     let shown = String::from_utf8(shown.stdout).unwrap();
@@ -710,7 +745,7 @@ fn branch_choice_and_leftovers() {
         .unwrap();
     // systemctl show can omit empty command lists. Ask for both arrays directly.
     let object = format!(
-        "/org/freedesktop/systemd1/unit/sandyard_2doffline_40{}_2eservice",
+        "/org/freedesktop/systemd1/unit/sandyard_2doffline_2d{}_2eservice",
         client.id()
     );
     let commands = Command::new("/usr/bin/busctl")
@@ -725,8 +760,11 @@ fn branch_choice_and_leftovers() {
         ])
         .output();
     let variables = fs::read_to_string(format!("/proc/{pid}/environ"));
+    // Only the main process: systemd then ends the others, as after a crash. When it is told to kill
+    // them all, systemd 255 also goes through their threads. On a kernel before 6.16 that fails with
+    // "Invalid argument" when one is still there, although every process has its signal.
     let stopped = Command::new("/usr/bin/systemctl")
-        .args(["--user", "kill", "--signal=KILL", &unit])
+        .args(["--user", "kill", "--kill-whom=main", "--signal=KILL", &unit])
         .status()
         .unwrap();
     assert!(stopped.success());
@@ -736,6 +774,8 @@ fn branch_choice_and_leftovers() {
     assert!(layout.review_repo_dir.join("HEAD").exists());
     // Only now, so that a wrong one does not leave the service running.
     for line in [
+        // A slice of its own would stay when the service has ended, also after a removal.
+        "Slice=app.slice",
         "KillMode=control-group",
         "TimeoutStopUSec=2s",
         "CollectMode=inactive-or-failed",
@@ -759,14 +799,307 @@ fn branch_choice_and_leftovers() {
     assert_eq!(variables, [&*home, "PATH=/usr/bin:/bin", &*runtime]);
 }
 
+/// A folder of the owner beside everything else.
+fn letters(root: &Path) -> PathBuf {
+    let letters = root.join("letters");
+    fs::create_dir_all(letters.join("old")).unwrap();
+    fs::write(letters.join("letter.txt"), LETTER).unwrap();
+    // Private like the folders of Sandyard, so that nothing but a link is wrong.
+    fs::set_permissions(&letters, Permissions::from_mode(0o700)).unwrap();
+    letters
+}
+
+/// A folder at `place`, or the one that is there, with links to the folder of the owner.
+fn with_links(letters: &Path, place: &Path) {
+    fs::create_dir_all(place.join("folder")).unwrap();
+    symlink(letters, place.join("all")).unwrap();
+    symlink(letters, place.join("folder/all")).unwrap();
+    symlink(letters.join("letter.txt"), place.join("one")).unwrap();
+}
+
+/// A handover that was killed has left its folder behind, with links that lead to the owner's
+/// files. The next one takes the folder away, and only that.
 #[test]
-fn offline_yard_bounds_temporary_space() {
+fn a_leftover_folder_with_links_takes_nothing_outside_with_it() {
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = helpers_git::TrapProject::harmless(&root);
+    let id = yards::identify_project(&project.owner).unwrap();
+    let paths = SandyardPaths::with_base(&root);
+    let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    let reviews = folders::ensure_private_dir(&paths.reviews_dir).unwrap();
+    let left = reviews.path().join(format!(".handover-{}", layout.yard_id));
+    let letters = letters(&root);
+    let before = kept(&letters);
+
+    let clean = || {
+        sandyard::handover::cleanup_handover(&layout, &lock).unwrap();
+        assert!(left.symlink_metadata().is_err());
+        assert_eq!(kept(&letters), before);
+    };
+    with_links(&letters, &left);
+    clean();
+    // The folder itself is a link, also one that leads nowhere.
+    symlink(&letters, &left).unwrap();
+    clean();
+    symlink(root.join("nowhere"), &left).unwrap();
+    clean();
+
+    // Control: who deletes what the names lead to deletes the file of the owner.
+    with_links(&letters, &left);
+    fs::remove_file(left.join("folder/all/letter.txt")).unwrap();
+    assert_ne!(kept(&letters), before);
+}
+
+/// The same with a whole handover, which also replaces the folder of the last review.
+#[test]
+fn a_handover_over_folders_with_links_leaves_their_targets_alone() {
     if std::env::var_os("GITHUB_ACTIONS").is_some()
         && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
     {
         println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
         return;
     }
+    if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
+        return;
+    }
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    install_wall(&root);
+    let project = helpers_git::TrapProject::harmless(&root);
+    let id = yards::identify_project(&project.owner).unwrap();
+    let paths = SandyardPaths::with_base(&root);
+    let (stage, lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    let meta =
+        sandyard::copy::create_initial_copy(&id, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    drop(lock);
+    locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
+    let letters = letters(&root);
+    let before = kept(&letters);
+    let review = &layout.review_repo_dir;
+    let left = review.with_file_name(format!(".handover-{}", layout.yard_id));
+    let hand_over = |message: &str| {
+        let commit = ["commit", "-qm", message, "--allow-empty"];
+        project.must(&layout.copy_dir, &commit);
+        let result = launch(&root, &paths, &layout, &meta);
+        assert_eq!(kept(&letters), before, "{message}: {result:?}");
+        let said = format!("{result:?}");
+        assert!(!said.contains(LETTER.trim()), "{said}");
+        let summary = result.unwrap();
+        assert_eq!(summary.head_commit, project.head(&layout.copy_dir));
+        assert!(review.join("HEAD").exists() && !review.is_symlink());
+        assert!(review.join("all").symlink_metadata().is_err());
+        assert!(left.symlink_metadata().is_err());
+    };
+    hand_over("nothing is there");
+    with_links(&letters, review);
+    with_links(&letters, &left);
+    hand_over("links in the last review and in a leftover");
+    fs::remove_dir_all(review).unwrap();
+    symlink(&letters, review).unwrap();
+    symlink(&letters, &left).unwrap();
+    hand_over("the last review and the leftover are links");
+
+    // Control: the same links do lead there.
+    with_links(&letters, &left);
+    fs::remove_file(left.join("all/letter.txt")).unwrap();
+    assert_ne!(kept(&letters), before);
+}
+
+/// The number of the terminal of a process, 0 without one, or `None` when it is gone.
+fn terminal_of(process: &str) -> Option<String> {
+    let line = fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+    // The name of the program can hold spaces and brackets.
+    let (_, rest) = line.rsplit_once(") ")?;
+    rest.split(' ').nth(4).map(str::to_owned)
+}
+
+/// What the script of [`an_offline_command_has_nothing_of_nono_and_leaves_nothing_behind`] leaves.
+fn left_behind() -> Vec<String> {
+    let all = fs::read_dir("/proc").unwrap().flatten();
+    let names = all.filter_map(|entry| entry.file_name().into_string().ok());
+    let is_it = |name: &String| {
+        let line = fs::read(format!("/proc/{name}/cmdline")).unwrap_or_default();
+        line.split(|b| *b == 0).any(|word| word == b"left-behind")
+    };
+    names.filter(is_it).collect()
+}
+
+/// Gives this process a terminal of its own, as the window of the owner. Then it waits until the
+/// command of the yard has left a program behind, and says which terminals the processes have.
+fn look_at_the_yard() -> std::thread::JoinHandle<String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // SAFETY: takes plain numbers, and each new descriptor gets one owner.
+    let ends = unsafe {
+        let outer = OwnedFd::from_raw_fd(libc::posix_openpt(flags));
+        assert_eq!(libc::unlockpt(outer.as_raw_fd()), 0);
+        let inner = libc::ioctl(outer.as_raw_fd(), libc::TIOCGPTPEER, flags);
+        assert!(inner > 2);
+        // The first process of a service has a session already.
+        libc::setsid();
+        assert_eq!(libc::ioctl(inner, libc::TIOCSCTTY, 0), 0);
+        (outer, OwnedFd::from_raw_fd(inner))
+    };
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while left_behind().is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let group = |process: &str| fs::read_to_string(format!("/proc/{process}/cgroup")).ok();
+        let own = std::process::id().to_string();
+        let mut with = std::collections::BTreeSet::new();
+        let mut without = with.clone();
+        for entry in fs::read_dir("/proc").unwrap().flatten() {
+            let process = entry.file_name().into_string().unwrap();
+            if !process.bytes().all(|b| b.is_ascii_digit()) || group(&process) != group(&own) {
+                continue;
+            }
+            let name = fs::read_to_string(format!("/proc/{process}/comm"));
+            let (Ok(name), Some(terminal)) = (name, terminal_of(&process)) else {
+                continue;
+            };
+            let name = if process == own {
+                "Sandyard"
+            } else {
+                name.trim()
+            };
+            let list = if terminal == "0" {
+                &mut without
+            } else {
+                &mut with
+            };
+            list.insert(name.to_owned());
+        }
+        // A closed terminal would end the process that it belongs to.
+        std::mem::forget(ends);
+        let left = left_behind().len();
+        format!("during the yard: {left}\nterminal: {with:?}\nno terminal: {without:?}")
+    })
+}
+
+/// No starter runs in an offline yard, so what closes the connection of nono there is a part of its
+/// own. The program that starts the yard has a terminal here, and the command leaves a program behind
+/// that has its own session and ignores every signal.
+#[test]
+fn an_offline_command_has_nothing_of_nono_and_leaves_nothing_behind() {
+    const LEAVE: &str = r#"
+import os, subprocess, sys, time
+DEAF = """
+import signal, sys, time
+for number in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP}:
+    signal.signal(number, signal.SIG_IGN)
+print('deaf', flush=True)
+time.sleep(600)
+"""
+files = [n for n in os.listdir('/proc/self/fd') if os.path.exists('/proc/self/fd/' + n)]
+print('open files:', *sorted(files, key=int))
+words = [sys.executable, '-I', '-c', DEAF, 'left' + '-behind']
+# It holds no output of the command, so nobody waits for its end.
+quiet = subprocess.DEVNULL
+child = subprocess.Popen(words, stdin=quiet, stdout=subprocess.PIPE, stderr=quiet, start_new_session=True)
+assert child.stdout.readline() == b'deaf\n'
+# The test looks from outside meanwhile.
+time.sleep(3)
+print('ended', flush=True)
+"#;
+    let Some(out) = in_offline_service("offline-in-a-terminal", LEAVE) else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    let [during, with, without, after, files, ended] = lines[..] else {
+        panic!("stdout={stdout}\nstderr={stderr}");
+    };
+    assert_eq!(during, "during the yard: 1", "the control: {stdout}");
+    assert_eq!(with, "terminal: {\"Sandyard\"}", "{stdout}");
+    for name in ["\"bwrap\"", "\"nono\"", "\"python3"] {
+        assert!(without.contains(name), "{name}: {stdout}");
+    }
+    assert_eq!(after, "after the end: 0");
+    assert_eq!((files, ended), ("open files: 0 1 2", "ended"));
+}
+
+/// Runs this program in this role as a small service, which starts an offline yard with this script.
+/// `None` where that cannot work.
+fn in_offline_service(role: &str, script: &str) -> Option<std::process::Output> {
+    if std::env::var_os("GITHUB_ACTIONS").is_some()
+        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
+    {
+        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return None;
+    }
+    // It takes an installed helper of any build, and needs one of its own only without one.
+    if needs::skip(&[needs::Need::UserSession])
+        || !Path::new("/usr/lib/sandyard/sandyard-wall").exists()
+            && needs::skip(&[needs::Need::BuiltHelper])
+    {
+        return None;
+    }
+    let tmp = tempfile::tempdir_in("target").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let binary = root.join("offline-runner");
+    helpers_git::install::install(&helpers_git::install::test_build(), &binary);
+    if !Path::new("/usr/lib/sandyard/sandyard-wall").exists() {
+        install_wall(&root);
+    }
+    let out = Command::new("/usr/bin/systemd-run")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+        )
+        .args([
+            "--user",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--expand-environment=no",
+            "--service-type=exec",
+            "-p",
+            "MemoryMax=268435456",
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            "OOMPolicy=kill",
+            "-p",
+            "KillMode=control-group",
+            "-p",
+            "TimeoutStopSec=2",
+            "-p",
+            "TasksMax=64",
+            "-p",
+            "CPUQuota=100%",
+            "-p",
+            "RuntimeMaxSec=60",
+        ])
+        .arg(format!("--unit=sandyard-{role}-{}", std::process::id()))
+        .args(["--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin"])
+        .arg(format!("HOME={}", home.display()))
+        .arg(format!(
+            "XDG_RUNTIME_DIR={}",
+            std::env::var("XDG_RUNTIME_DIR").unwrap()
+        ))
+        .arg(&binary)
+        .arg(role)
+        .arg(&work)
+        .arg(script)
+        .output()
+        .unwrap();
+    Some(out)
+}
+
+#[test]
+fn offline_yard_bounds_temporary_space() {
     const CHECK_TMPFS: &str = r#"
 import errno, os, sys
 if sys.argv[1] == 'control':
@@ -808,64 +1141,21 @@ print('alive')
     assert_eq!(outside.stdout, b"ok\n", "the control failed");
     fs::remove_file(&control).unwrap();
 
-    let work = root.join("work");
-    fs::create_dir(&work).unwrap();
-    let home = root.join("home");
-    fs::create_dir(&home).unwrap();
-    let binary = root.join("offline-runner");
-    helpers_git::install::install(&std::env::current_exe().unwrap(), &binary);
-    if !Path::new("/usr/lib/sandyard/sandyard-wall").exists() {
-        install_wall(&root);
-    }
-    let out = Command::new("/usr/bin/systemd-run")
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env(
-            "XDG_RUNTIME_DIR",
-            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
-        )
-        .args([
-            "--user",
-            "--wait",
-            "--pipe",
-            "--collect",
-            "--expand-environment=no",
-            "--service-type=exec",
-            "-p",
-            "MemoryMax=268435456",
-            "-p",
-            "MemorySwapMax=0",
-            "-p",
-            "OOMPolicy=kill",
-            "-p",
-            "KillMode=control-group",
-            "-p",
-            "TimeoutStopSec=2",
-            "-p",
-            "TasksMax=64",
-            "-p",
-            "CPUQuota=100%",
-            "-p",
-            "RuntimeMaxSec=60",
-        ])
-        .arg(format!(
-            "--unit=sandyard-offline-tmp-{}",
-            std::process::id()
-        ))
-        .args(["--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin"])
-        .arg(format!("HOME={}", home.display()))
-        .arg(format!(
-            "XDG_RUNTIME_DIR={}",
-            std::env::var("XDG_RUNTIME_DIR").unwrap()
-        ))
-        .arg(&binary)
-        .arg("offline-tmp-limit")
-        .arg(&work)
-        .arg(CHECK_TMPFS)
-        .output()
-        .unwrap();
+    let Some(out) = in_offline_service("offline-tmp-limit", CHECK_TMPFS) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert_eq!(stdout, "sized\nENOSPC\nalive\n", "stderr={stderr}");
+
+    // The same wall with a command that never ends.
+    let begin = std::time::Instant::now();
+    let out = in_offline_service("offline-two-seconds", "import time; time.sleep(50)").unwrap();
+    let took = begin.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("time limit of 2 seconds"), "{stderr}");
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }

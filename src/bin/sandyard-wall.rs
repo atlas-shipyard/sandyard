@@ -8,8 +8,8 @@
 //! 2. make a network with nothing but loopback, and for a normal yard open one port,
 //! 3. give the port to the filter, close the own copy, and wait for the filter's answer,
 //! 4. close every file that the plan does not name,
-//! 5. forbid the kernel's keyrings and new mounts for the whole yard ([`REFUSED_CALLS`]), and
-//!    become bubblewrap.
+//! 5. forbid the kernel's keyrings, new mounts and all sockets but [`FAMILIES`] for the whole yard
+//!    ([`REFUSED_CALLS`]), and become bubblewrap.
 //!
 //! It is started as `sandyard-wall CHANNEL PLAN...`. CHANNEL is the number of an open file, the
 //! socket to the filter. A yard with no filter has the name of its kind there instead, one of
@@ -93,7 +93,7 @@ fn start(words: &[OsString]) -> Result<Infallible> {
         hand_over(filter, port)?;
     }
     keep_only(&files)?;
-    forbid_calls().map_err(step("forbid the keyrings and new mounts"))?;
+    forbid_calls().map_err(step("forbid the keyrings, new mounts and other sockets"))?;
     let error = Command::new(BWRAP).args(plan).env_clear().exec();
     Err(format!("{BWRAP} does not start: {error}"))
 }
@@ -186,15 +186,15 @@ fn keep_only(files: &[RawFd]) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// The keyrings and new mounts
+// The keyrings, new mounts and sockets
 // ---------------------------------------------------------------------------
 
 pub const X86_64: u32 = 0xC000_003E;
 pub const I386: u32 = 0x4000_0003;
 /// Added to the numbers of x86-64 by programs of the kind "x32".
 pub const X32: u32 = 0x4000_0000;
-/// The answer of a kernel that has no keyrings. Programs know it and go on without one, while
-/// some take "not permitted" for a failure and stop.
+/// The answer of a kernel that has no keyrings, no `socketcall` or no `io_uring`. Programs know it
+/// and go on without them, while some take "not permitted" for a failure and stop.
 pub const NO_KEYRING: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
 /// The answer to a call that would make a new mount. Programs that mount know it from a process
 /// without the right.
@@ -213,33 +213,68 @@ pub const NEW_MOUNTS: [u32; 4] = [
     467,
 ];
 
+/// The answer to a socket outside [`FAMILIES`], the one of a kernel that does not know the family.
+/// Programs with another way go on.
+pub const NO_FAMILY: u32 = libc::SECCOMP_RET_ERRNO | libc::EAFNOSUPPORT as u32;
+
+/// The only kinds of socket in a yard, the same as in nono's own list. Not every other kind belongs
+/// to a network namespace: `AF_VSOCK` reaches from a virtual machine to its host, and `AF_ALG` uses
+/// keys of the kernel. So this names what is allowed, and a kind that Linux gets later is refused.
+///
+/// The kernel cuts the family to 32 bits, and the list reads the same 32. It cannot read what
+/// `socketcall` of 32-bit programs points to, so that call is refused as a whole. It cannot see what
+/// a ring of `io_uring` does, which can make sockets too, so nobody gets a [`NEW_RING`]. It does not
+/// see a finished socket or ring that another process hands over.
+pub const FAMILIES: [u32; 3] = [
+    libc::AF_UNIX as u32,
+    libc::AF_INET as u32,
+    libc::AF_INET6 as u32,
+];
+
+/// `io_uring_setup`, with the same number for x86-64, x32 and 32-bit programs.
+pub const NEW_RING: u32 = libc::SYS_io_uring_setup as u32;
+
 /// The owner's keyrings belong to the user and not to a namespace, so every process of the owner
 /// can read them, also in a yard. This list for the kernel refuses `add_key`, `request_key` and
-/// `keyctl`, whose numbers follow each other, the [`NEW_MOUNTS`], and every call of an unknown
-/// processor type. It holds for bubblewrap and all that it starts, also in namespaces made later,
-/// and nobody can take it off again.
+/// `keyctl`, whose numbers follow each other, the [`NEW_MOUNTS`], a [`NEW_RING`], every `socket` and
+/// `socketpair` outside [`FAMILIES`], and every call of an unknown processor type. It holds for
+/// bubblewrap and all that it starts, also in namespaces made later, and nobody can take it off
+/// again.
 ///
 /// The last two numbers of a line say how many lines to skip when the answer is yes, and when
 /// it is no.
-pub const REFUSED_CALLS: [libc::sock_filter; 17] = [
+pub const REFUSED_CALLS: [libc::sock_filter; 29] = [
     line(LOAD, 4, 0, 0), // the processor type
-    line(EQUAL, X86_64, 0, 4),
+    line(EQUAL, X86_64, 0, 6),
     line(LOAD, 0, 0, 0), // the number of the call
     line(AND, !X32, 0, 0),
-    line(AT_LEAST, 248, 0, 6),
-    line(ABOVE, 250, 5, 4),
-    line(EQUAL, I386, 0, 3),
+    line(EQUAL, 41, 11, 0), // socket
+    line(EQUAL, 53, 10, 0), // socketpair
+    line(AT_LEAST, 248, 0, 14),
+    line(ABOVE, 250, 13, 7),
+    line(EQUAL, I386, 0, 6),
     line(LOAD, 0, 0, 0),
-    line(AT_LEAST, 286, 0, 2),
-    line(ABOVE, 288, 1, 0),
+    line(EQUAL, 359, 5, 0), // socket
+    line(EQUAL, 360, 4, 0), // socketpair
+    line(EQUAL, 102, 2, 0), // socketcall
+    line(AT_LEAST, 286, 0, 7),
+    line(ABOVE, 288, 6, 0),
     line(RETURN, NO_KEYRING, 0, 0),
+    // Both processor types, for a new socket.
+    line(LOAD, 16, 0, 0), // the family
+    line(EQUAL, FAMILIES[0], 8, 0),
+    line(EQUAL, FAMILIES[1], 7, 0),
+    line(EQUAL, FAMILIES[2], 6, 0),
+    line(RETURN, NO_FAMILY, 0, 0),
     // Both processor types, with the number of the call loaded.
-    line(EQUAL, NEW_MOUNTS[0], 4, 0),
-    line(EQUAL, NEW_MOUNTS[1], 3, 0),
-    line(EQUAL, NEW_MOUNTS[2], 2, 0),
-    line(EQUAL, NEW_MOUNTS[3], 1, 0),
+    line(EQUAL, NEW_MOUNTS[0], 5, 0),
+    line(EQUAL, NEW_MOUNTS[1], 4, 0),
+    line(EQUAL, NEW_MOUNTS[2], 3, 0),
+    line(EQUAL, NEW_MOUNTS[3], 2, 0),
+    line(EQUAL, NEW_RING, 2, 0),
     line(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
     line(RETURN, NOT_PERMITTED, 0, 0),
+    line(RETURN, NO_KEYRING, 0, 0),
 ];
 
 pub const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -277,7 +312,7 @@ fn forbid_calls() -> io::Result<()> {
 /// The caller can choose: the offline kind (`offline`, `duplicate`, or `merge`), the numbers of
 /// open files for the fixed mounts, the `tmpfs` sizes, whether to bind `/run/nono` instead of
 /// using `/usr/lib/sandyard/nono`, and — for `offline` and `merge` — any non-empty command after
-/// `nono ... --` (`duplicate` allows only [`nono_words::DUPLICATE`]).
+/// `nono ... --` and [`nono_words::CLOSE`] (`duplicate` allows only [`nono_words::DUPLICATE`]).
 fn offline_plan(kind: &str, words: &[OsString]) -> Result<Vec<RawFd>> {
     let mut p = Plan {
         words,
@@ -304,7 +339,8 @@ fn offline_plan(kind: &str, words: &[OsString]) -> Result<Vec<RawFd>> {
     ] {
         p.fixed(&format!("--ro-bind-try /etc/{name} /etc/{name}"))?;
     }
-    p.fixed("--remount-ro /etc --dir /run/nono-home --dir /run/sandyard")?;
+    p.fixed("--remount-ro /etc --dir /run/sandyard")?;
+    p.temporary("/run/nono-home")?;
     p.temporary("/run/nono-state")?;
     p.file("--ro-bind-fd", "/run/profile.json")?;
     let program = if p.next_is("--ro-bind-fd") {
@@ -313,7 +349,7 @@ fn offline_plan(kind: &str, words: &[OsString]) -> Result<Vec<RawFd>> {
     } else {
         nono_words::PROGRAM[0]
     };
-    p.fixed("--dir /work/shop")?;
+    p.fixed("--remount-ro /run --dir /work/shop")?;
     if kind == "duplicate" {
         p.fixed("--dir /work/copy")?;
     }
@@ -331,6 +367,7 @@ fn offline_plan(kind: &str, words: &[OsString]) -> Result<Vec<RawFd>> {
     p.fixed("/run/profile.json")?;
     p.all(&nono_words::AFTER_PROFILE)?;
     p.fixed("--")?;
+    p.all(&nono_words::CLOSE)?;
     if kind == "duplicate" {
         p.all(&nono_words::DUPLICATE)?;
         if !p.words.is_empty() {
@@ -384,7 +421,8 @@ pub fn check_plan(words: &[OsString]) -> Result<Vec<RawFd>> {
     }
     plan.file("--ro-bind-data", "/etc/hosts")?;
     plan.file("--ro-bind-fd", "/etc/ssl/certs/ca-certificates.crt")?;
-    plan.fixed("--remount-ro /etc --dir /run/nono-home")?;
+    plan.fixed("--remount-ro /etc")?;
+    plan.temporary("/run/nono-home")?;
     plan.temporary("/run/nono-state")?;
     // Tool folders of the owner.
     while plan.next_is("--ro-bind-fd") {
@@ -395,6 +433,7 @@ pub fn check_plan(words: &[OsString]) -> Result<Vec<RawFd>> {
     while plan.next_is("--ro-bind-fd") {
         plan.file_below("--ro-bind-fd", &["/run/"])?;
     }
+    plan.fixed("--remount-ro /run")?;
     plan.file("--bind-fd", "/home/yard")?;
     plan.file("--bind-fd", "/work/shop")?;
     // The protected files, and the writable folders between them and the two above.
@@ -559,11 +598,16 @@ mod probe_tests {
         ] {
             plan.push_str(&format!(" --ro-bind-try /etc/{name} /etc/{name}"));
         }
-        plan.push_str(" --remount-ro /etc --dir /run/nono-home --dir /run/sandyard
+        plan.push_str(" --remount-ro /etc --dir /run/sandyard --size 4096 --tmpfs /run/nono-home
             --size 4096 --tmpfs /run/nono-state --ro-bind-fd 4 /run/profile.json --ro-bind-fd 5 /run/nono
-            --dir /work/shop --remount-ro /work --ro-bind-fd 6 /work/shop -- /run/nono run --silent --profile /run/profile.json
-            --trust-override --no-rollback --no-rollback-prompt --suppress-save-prompt / -- /usr/bin/true");
-        let words = |s: &str| s.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+            --remount-ro /run --dir /work/shop --remount-ro /work --ro-bind-fd 6 /work/shop -- /run/nono run --silent --profile /run/profile.json
+            --trust-override --no-rollback --no-rollback-prompt --suppress-save-prompt / -- CLOSE /usr/bin/true");
+        // The words of `CLOSE` have spaces.
+        let word = |word: &str| match word {
+            "CLOSE" => CLOSE.map(OsString::from).to_vec(),
+            word => vec![word.into()],
+        };
+        let words = |s: &str| s.split_whitespace().flat_map(word).collect::<Vec<_>>();
         let offline_plan = |plan: &[OsString]| offline_plan("offline", plan);
         assert_eq!(offline_plan(&words(&plan)).unwrap(), [3, 4, 5, 6]);
         assert!(check_plan(&words(&plan)).is_err());
@@ -573,12 +617,11 @@ mod probe_tests {
             ("/proc/key-users", "/proc/missing"),
             ("6 /work/shop", "6 /home/yard"),
             ("--ro-bind-fd 6", "--bind-fd 6"),
-            (
-                "-- /usr/bin/true",
-                "--upstream-proxy 127.0.0.1:3128 -- /usr/bin/true",
-            ),
+            ("-- CLOSE", "--upstream-proxy 127.0.0.1:3128 -- CLOSE"),
             ("-- /run/nono", "--bind-fd 7 /work/extra -- /run/nono"),
             ("--clearenv", "--clearenv --setenv HOME /home/yard"),
+            ("--remount-ro /run ", ""),
+            ("--size 4096 --tmpfs /run/nono-home", "--dir /run/nono-home"),
         ] {
             let error = offline_plan(&words(&plan.replace(before, after))).unwrap_err();
             assert!(error.contains("should be"), "{error}");
@@ -600,6 +643,14 @@ mod probe_tests {
             for (other, plan) in plans {
                 let passes = super::offline_plan(kind, &words(plan)).is_ok();
                 assert_eq!(passes, kind == other, "{other} as {kind}");
+            }
+        }
+        // None of them starts a command that gets the connection of nono.
+        for (kind, plan) in plans {
+            for less in ["", "/usr/bin/bash", "/usr/bin/bash -p -c true close"] {
+                let changed = plan.replace("CLOSE", less);
+                let error = super::offline_plan(kind, &words(&changed)).unwrap_err();
+                assert!(error.contains("should be"), "{kind} {less:?}: {error}");
             }
         }
         for (before, after) in [

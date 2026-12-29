@@ -1,0 +1,1 @@
+{"schema_version":1,"data":{"checks":[{"advice":"Install Git.","detail":"missing","name":"git","passed":false}]},"error":{"code":"failed-check","hint":null,"message":"One or more checks failed."}}

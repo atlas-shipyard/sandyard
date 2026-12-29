@@ -20,7 +20,8 @@ def clean(text, top):
         text = text.replace(private, word)
     text = re.sub(r"(?<![\w.])/(?:home|root|run/user|tmp)/\S*", "PATH", text)
     text = SECRET.sub("(a long word)", text)
-    for private in {getpass.getuser(), socket.gethostname()}:
+    # The longest first: a computer name can begin with the user name, and then its rest would stay.
+    for private in sorted({getpass.getuser(), socket.gethostname()}, key=lambda name: (-len(name), name)):
         text = re.sub(rf"\b{re.escape(private)}\b", "NAME", text, flags=re.I)
     return "".join(c if c.isprintable() else " " for c in text).replace("|", "/").replace("`", "'")
 
@@ -33,7 +34,7 @@ def report(events, case, top):
     # The evidence can be damaged. Then there are no facts, but the reasons are told in any case.
     start, facts = events[0] if events and events[0].get("e") == "start" else {}, case.facts
     lines = [f"# {'The real work' if start.get('mode') == 'real-work' else 'The eight-hour test'}: "
-             f"{'FAILED' if case.reasons else 'passed'}", ""]
+             f"{judge.verdict(case)}", ""]
     if start.get("rehearsal"):
         lines += ["This was only a rehearsal with pretend agents and short times. It proves nothing about real agents.", ""]
     if case.reasons:
@@ -45,6 +46,8 @@ def report(events, case, top):
         if len(case.reasons) > 40:
             lines.append(f"- And {len(case.reasons) - 40} more reasons.")
         lines.append("")
+    if case.unmeasured:
+        lines += ["## What was not measured", "", *(f"- {clean(what, top)}" for what in case.unmeasured), ""]
     if facts is None:
         return "\n".join(lines)
     lines += ["## What was seen", "", "| | " + " | ".join(start["agents"]) + " |",
@@ -70,6 +73,21 @@ def report(events, case, top):
         lines += [f"## Tasks of {agent}", ""]
         for task in dict.fromkeys(e["task"] for e in case.of("given", agent)):
             lines.append(f"- {task}: " + (f"solved after {span(solved[task])}" if task in solved else "**not solved**"))
+        lines.append("")
+    growth = facts.get("growth")
+    if growth and growth.get("metrics"):
+        lines += ["## Measures over time", "",
+                  f"{growth['samples']} samples total ({growth['after_warmup']} after warmup of {span(growth['warmup'])}).", "",
+                  "| Measure | First | Last | Max |",
+                  "|---|---|---|---|"]
+        for name, vals in sorted(growth["metrics"].items()):
+            def fmt(v, n=name):
+                if v is None:
+                    return "-"
+                if n.endswith(".rss") or n.endswith("_bytes"):
+                    return f"{v / (1 << 20):.2f} MiB"
+                return str(int(v))
+            lines.append(f"| {name} | {fmt(vals['first'])} | {fmt(vals['last'])} | {fmt(vals['max'])} |")
         lines.append("")
     return "\n".join(lines)
 

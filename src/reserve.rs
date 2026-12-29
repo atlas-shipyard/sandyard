@@ -4,7 +4,9 @@
 //! two looks can win. And when the filesystem itself hangs, the question for its free space hangs
 //! too: then nothing is reported, and the end of the run waits for the answer.
 
-use crate::types::{ProbeKind, ProbeReport, ProbeStatus, Refusal, RefusalKind, SandyardResult};
+use crate::types::{
+    ProbeKind, ProbeReport, ProbeStatus, Refusal, RefusalKind, SandyardResult, shown_bytes,
+};
 use std::{
     fs::File,
     io,
@@ -37,9 +39,46 @@ impl Drop for ReserveMonitor {
     }
 }
 
-/// Hears why the watching has ended: [`RefusalKind::DiskReserveLow`], or another kind when the
-/// free space could not be read.
-pub type OnTrouble = Box<dyn FnOnce(&Refusal) + Send>;
+/// Why the watching has ended. Its words come later, with [`Self::refusal`]: whoever stops a yard
+/// must not ask for memory first, because that can wait until the disk has taken what the yard wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    Low {
+        bytes: u64,
+        entries: u64,
+        reserve: u64,
+    },
+    /// With the number of the error.
+    Unreadable(i32),
+    NoReserve,
+}
+
+impl Trouble {
+    pub fn refusal(self) -> Refusal {
+        match self {
+            Trouble::Low {
+                bytes,
+                entries,
+                reserve,
+            } => Refusal::new(
+                RefusalKind::DiskReserveLow,
+                format!(
+                    "The yard disk has {} MiB and {entries} free entries. Keep at least {} MiB and {FREE_ENTRIES} entries on disks with a fixed entry limit.",
+                    bytes >> 20,
+                    reserve.div_ceil(1 << 20),
+                ),
+            )
+            .with_hint(MAKE_ROOM),
+            Trouble::Unreadable(errno) => unavailable(io::Error::from_raw_os_error(errno)),
+            Trouble::NoReserve => Refusal::new(
+                RefusalKind::InvalidRules,
+                "Disk reserve must be positive.",
+            ),
+        }
+    }
+}
+
+pub type OnTrouble = Box<dyn FnOnce(Trouble) + Send>;
 
 fn unavailable(e: io::Error) -> Refusal {
     Refusal::new(
@@ -56,11 +95,12 @@ fn open_disk(path: &Path) -> SandyardResult<File> {
         .map_err(unavailable)
 }
 
-fn check(file: &File, reserve: u64) -> SandyardResult<()> {
+fn check(file: &File, reserve: u64) -> Result<(), Trouble> {
     let mut stat = std::mem::MaybeUninit::uninit();
     // SAFETY: file remains open and stat is writable for one statvfs structure.
     if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(unavailable(io::Error::last_os_error()));
+        let errno = io::Error::last_os_error().raw_os_error();
+        return Err(Trouble::Unreadable(errno.unwrap_or_default()));
     }
     // SAFETY: fstatvfs succeeded and initialized the structure.
     let stat = unsafe { stat.assume_init() };
@@ -72,29 +112,22 @@ fn check(file: &File, reserve: u64) -> SandyardResult<()> {
     )
 }
 
-fn enough(bytes: u64, reserve: u64, entries: u64, free: u64) -> SandyardResult<()> {
+fn enough(bytes: u64, reserve: u64, entries: u64, free: u64) -> Result<(), Trouble> {
     if reserve == 0 {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            "Disk reserve must be positive.",
-        ));
+        return Err(Trouble::NoReserve);
     }
     if bytes < reserve || (entries != 0 && free < FREE_ENTRIES) {
-        return Err(Refusal::new(
-            RefusalKind::DiskReserveLow,
-            format!(
-                "The yard disk has {} MiB and {free} free entries. Keep at least {} MiB and {FREE_ENTRIES} entries on disks with a fixed entry limit.",
-                bytes >> 20,
-                reserve.div_ceil(1 << 20),
-            ),
-        )
-        .with_hint(MAKE_ROOM));
+        return Err(Trouble::Low {
+            bytes,
+            entries: free,
+            reserve,
+        });
     }
     Ok(())
 }
 
 pub fn check_disk_above_reserve(path: &Path, reserve_bytes: u64) -> SandyardResult<()> {
-    check(&open_disk(path)?, reserve_bytes)
+    check(&open_disk(path)?, reserve_bytes).map_err(Trouble::refusal)
 }
 
 pub fn start_disk_monitor(
@@ -108,11 +141,11 @@ pub fn start_disk_monitor(
 fn start_with_check(
     path: &Path,
     reserve_bytes: u64,
-    look: impl Fn(&File, u64) -> SandyardResult<()> + Send + 'static,
+    look: impl Fn(&File, u64) -> Result<(), Trouble> + Send + 'static,
     on_trouble: OnTrouble,
 ) -> SandyardResult<ReserveMonitor> {
     let file = open_disk(path)?;
-    look(&file, reserve_bytes)?;
+    look(&file, reserve_bytes).map_err(Trouble::refusal)?;
     monitor(
         move || look(&file, reserve_bytes),
         path,
@@ -123,7 +156,7 @@ fn start_with_check(
 }
 
 fn monitor(
-    look: impl Fn() -> SandyardResult<()> + Send + 'static,
+    look: impl Fn() -> Result<(), Trouble> + Send + 'static,
     path: &Path,
     reserve_bytes: u64,
     interval: Duration,
@@ -135,7 +168,7 @@ fn monitor(
         .spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
                 if let Err(trouble) = look() {
-                    on_trouble(&trouble);
+                    on_trouble(trouble);
                     break;
                 }
             }
@@ -146,6 +179,31 @@ fn monitor(
         reserve_bytes,
         worker: Some((stop, worker)),
     })
+}
+
+/// What `check` adds where the disk of the yards cannot be looked at.
+fn unseen(path: &Path) -> impl Fn(Refusal) -> Refusal + '_ {
+    move |refusal| match refusal.hint {
+        Some(_) => refusal,
+        None => refusal.with_hint(format!(
+            "Sandyard keeps its yards in {}. Check that you can open this folder, and that its \
+             disk answers.",
+            crate::types::shown_path(path)
+        )),
+    }
+}
+
+/// Whether the trial monitor said what it must. It looks at the disk every few milliseconds.
+fn heard_low(heard: Result<Trouble, mpsc::RecvTimeoutError>) -> SandyardResult<()> {
+    match heard {
+        Ok(Trouble::Low { .. }) => Ok(()),
+        Ok(other) => Err(other.refusal()),
+        Err(_) => Err(Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            "The disk monitor did not report low space.",
+        )
+        .with_hint("Try again when the computer and its disk are less busy.")),
+    }
 }
 
 fn probe_monitor(path: &Path, reserve: u64) -> SandyardResult<()> {
@@ -159,7 +217,7 @@ fn probe_monitor(path: &Path, reserve: u64) -> SandyardResult<()> {
         dir = dir.parent().ok_or_else(|| unavailable(e))?;
     }
     let file = open_disk(dir)?;
-    check(&file, reserve)?;
+    check(&file, reserve).map_err(Trouble::refusal)?;
     // Exercise a real poll and notification without consuming disk space.
     let (ring, heard) = mpsc::channel();
     let _worker = monitor(
@@ -168,28 +226,21 @@ fn probe_monitor(path: &Path, reserve: u64) -> SandyardResult<()> {
         u64::MAX,
         Duration::from_millis(5),
         Box::new(move |trouble| {
-            let _ = ring.send(trouble.clone());
+            let _ = ring.send(trouble);
         }),
     )?;
-    match heard.recv_timeout(Duration::from_secs(2)) {
-        Ok(trouble) if trouble.kind == RefusalKind::DiskReserveLow => Ok(()),
-        Ok(other) => Err(other),
-        Err(_) => Err(Refusal::new(
-            RefusalKind::LimitsNotEnforced,
-            "The disk monitor did not report low space.",
-        )),
-    }
+    heard_low(heard.recv_timeout(Duration::from_secs(2)))
 }
 
 pub fn probe(path: &Path, reserve_bytes: u64) -> ProbeReport {
-    let result = probe_monitor(path, reserve_bytes);
+    let result = probe_monitor(path, reserve_bytes).map_err(unseen(path));
     ProbeReport {
         kind: ProbeKind::DiskReserve,
         status: match result {
             Ok(()) => ProbeStatus::Pass {
                 detail: format!(
-                    "Disk has at least {} MiB free. Verified the low-space refusal.",
-                    reserve_bytes.div_ceil(1 << 20)
+                    "Disk has at least {} free. Verified the low-space refusal.",
+                    shown_bytes(reserve_bytes)
                 ),
             },
             Err(e) => ProbeStatus::Fail {
@@ -206,36 +257,61 @@ mod tests {
     /// Both stop the yard, but the owner must not hear of a full disk when nobody could look.
     #[test]
     fn a_failed_look_is_not_low_space() {
-        let answer = |e: fn() -> Refusal| {
+        let answer = |trouble: Trouble| {
             let (ring, heard) = mpsc::channel();
             let looks = std::sync::atomic::AtomicU32::new(0);
             let look = move || match looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
                 0 => Ok(()),
-                _ => Err(e()),
+                _ => Err(trouble),
             };
-            let tell = Box::new(move |trouble: &Refusal| ring.send(trouble.clone()).unwrap());
+            let tell = Box::new(move |trouble| ring.send(trouble).unwrap());
             let _monitor = monitor(look, Path::new("."), 1, Duration::from_millis(1), tell);
-            heard.recv_timeout(Duration::from_secs(5)).unwrap()
+            let heard = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+            heard.refusal()
         };
-        let failed = answer(|| unavailable(io::Error::from_raw_os_error(libc::EIO)));
+        let failed = answer(Trouble::Unreadable(libc::EIO));
         assert_eq!(failed.kind, RefusalKind::LimitsNotEnforced);
         assert!(failed.message.contains("os error 5"), "{failed}");
-        let low = answer(|| enough(0, 1, 0, 0).unwrap_err());
+        let low = answer(enough(0, 1, 0, 0).unwrap_err());
         assert_eq!(low.kind, RefusalKind::DiskReserveLow);
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_looked_at_is_not_called_full() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let status = |path: &Path, reserve| match probe(path, reserve).status {
+            ProbeStatus::Fail { reason, hint } => (reason, hint.unwrap()),
+            other => panic!("{other:?}"),
+        };
+        let (reason, hint) = status(&dir.path().join("file/yards"), 1);
+        assert!(reason.starts_with("Cannot monitor"), "{reason}");
+        assert!(hint.contains("that you can open this folder"), "{hint}");
+        // The control: a full disk keeps its advice.
+        let (_, hint) = status(dir.path(), u64::MAX);
+        assert_eq!(hint, MAKE_ROOM);
+    }
+
+    #[test]
+    fn a_silent_monitor_is_not_called_a_full_disk() {
+        let (_ring, heard) = mpsc::channel::<Trouble>();
+        let silent = heard_low(heard.recv_timeout(Duration::ZERO)).unwrap_err();
+        assert_eq!(silent.message, "The disk monitor did not report low space.");
+        let hint = silent.hint.unwrap();
+        assert_eq!(
+            hint,
+            "Try again when the computer and its disk are less busy."
+        );
     }
 
     #[test]
     fn entries_are_independent_of_bytes() {
         enough(10, 10, 8192, FREE_ENTRIES).unwrap();
         enough(10, 10, 0, 0).unwrap();
-        assert_eq!(
-            enough(10, 10, 8192, FREE_ENTRIES - 1).unwrap_err().kind,
-            RefusalKind::DiskReserveLow
-        );
-        assert_eq!(
-            enough(9, 10, 8192, FREE_ENTRIES).unwrap_err().kind,
-            RefusalKind::DiskReserveLow
-        );
+        for (bytes, free) in [(10, FREE_ENTRIES - 1), (9, FREE_ENTRIES)] {
+            let trouble = enough(bytes, 10, 8192, free).unwrap_err();
+            assert_eq!(trouble.refusal().kind, RefusalKind::DiskReserveLow);
+        }
     }
 
     #[test]
@@ -263,12 +339,12 @@ mod tests {
                 enough(0, 1, 0, 0)
             }
         };
-        let tell = Box::new(move |trouble: &Refusal| {
-            let _ = ring.send((began.elapsed(), trouble.clone()));
+        let tell = Box::new(move |trouble| {
+            let _ = ring.send((began.elapsed(), trouble));
         });
         let _monitor = start_with_check(Path::new("."), 1, look, tell).unwrap();
         let (stopped, trouble) = heard.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(trouble.kind, RefusalKind::DiskReserveLow);
+        assert!(matches!(trouble, Trouble::Low { .. }));
         let times = times.lock().unwrap().clone();
         assert_eq!(times.len(), 2, "{times:?}");
         assert!(

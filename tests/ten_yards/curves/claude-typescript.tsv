@@ -1,0 +1,36 @@
+# An agent builds and tests a small TypeScript project
+# Measured in one real yard. What an idle yard needs is taken away. Each line is the highest of 1 s.
+time_s	anon_mib	shmem_mib	file_mib	phase
+0	29	0	0	waiting
+1	27	0	0	waiting
+2	54	0	32	building
+3	258	0	44	building
+4	287	0	155	building
+5	290	0	164	building
+6	27	0	168	waiting
+7	27	0	168	waiting
+8	27	0	168	waiting
+9	27	0	168	waiting
+10	27	0	168	waiting
+11	26	0	168	waiting
+12	26	0	168	waiting
+13	26	0	168	waiting
+14	26	0	168	waiting
+15	26	0	168	waiting
+16	26	0	168	waiting
+17	26	0	168	waiting
+18	174	0	168	building
+19	336	0	168	building
+20	409	0	168	building
+21	263	0	174	building
+22	367	0	174	building
+23	448	0	174	building
+24	532	0	174	building
+25	221	0	177	building
+26	371	0	177	building
+27	258	0	177	building
+28	27	0	177	waiting
+29	28	0	177	waiting
+30	28	0	177	waiting
+31	28	0	177	waiting
+32	28	0	177	waiting

@@ -7,21 +7,23 @@ mod helpers;
 use helpers::{
     failpoints::{git, until},
     owner::{Owner, end, wait},
+    queue::without_wait,
 };
 use sandyard::{
     folders::ensure_private_dir,
     json::{SCHEMA_VERSION, VERSION_FIELD, to_line},
     log::{open_run_log, record_event},
     ls::{LsOutput, YardEntry, YardKind, YardState},
+    publish::PublishedPort,
     report::{
         DiffOutput, DiffRiskCategory, Shown, build_review_report, diff_output_from_report,
         format_review_report, show_json_and_record, write_diff_json,
     },
     types::{
         AdmittedItem, AllowedServer, CommitSummary, ConnectionDecision, CopyMetadata, EndReason,
-        EventSource, HandoverSummary, LogEvent, NonoAuditStatus, PresetKind, RecordedPlace,
-        RefusalKind, ReviewReport, RiskCategory::*, RiskItem, RunId, SandyardPaths, TakenBack,
-        Timestamp, YardId, YardLimits, escape_control_chars,
+        EventSource, HandoverSummary, LeftFiles, LogEvent, NonoAuditStatus, PresetKind,
+        RecordedPlace, RefusalKind, ReviewReport, RiskCategory::*, RiskItem, RunId, SandyardPaths,
+        TakenBack, Timestamp, YardId, YardLimits, escape_control_chars,
     },
     yards::{read_copy_metadata, write_copy_metadata},
 };
@@ -70,6 +72,7 @@ const ALLOWED_ENV_NAMES: &[&str] = &[
     "PIXI_CACHE_DIR",
     "SSL_CERT_FILE",
     "GIT_SSL_CAINFO",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
     "CURL_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -285,6 +288,7 @@ fn summary_for(repo: &Path, base: &str) -> HandoverSummary {
         left_behind: Vec::new(),
         other_branch_count: 0,
         worktrees: Default::default(),
+        left: Default::default(),
         given: Vec::new(),
         admitted: BTreeMap::new(),
         unpacked_bytes: 0,
@@ -297,6 +301,22 @@ fn place_for(repo: &Path, worktree: &Path) -> RecordedPlace {
         git_dir: repo.join(".git"),
         common_dir: repo.join(".git"),
     }
+}
+
+/// The form of a commit title in the text. It stands outside quotes there, so a quotation mark has no
+/// escape. Every other escape stays, as in the JSON output.
+fn title_in_text(stored: &str) -> String {
+    let mut out = String::new();
+    let mut chars = stored.chars();
+    while let Some(c) = chars.next() {
+        // A backslash always begins an escape, and `\\` is one too.
+        let escaped = (c == '\\').then(|| chars.next().unwrap());
+        if escaped != Some('"') {
+            out.push(c);
+        }
+        out.extend(escaped);
+    }
+    out
 }
 
 /// Checks every field of `DiffOutput` against BOTH the source `ReviewReport` AND the rendered
@@ -323,6 +343,7 @@ fn assert_text_and_json_agree(
     assert_eq!(parsed.branch, report.branch.as_str());
     assert_eq!(parsed.reviewed, !report.commits.is_empty());
     assert_eq!(parsed.files_changed, report.files_changed);
+    assert_eq!(parsed.files_touched, report.files_touched);
     assert_eq!(parsed.commits_total, report.commits.len());
     assert_eq!(
         parsed.commits_more,
@@ -333,7 +354,11 @@ fn assert_text_and_json_agree(
         assert_eq!(j.oid, r.oid);
         assert_eq!(j.subject, r.subject.as_str());
         assert!(
-            text.contains(&format!("  {} {}\n", r.oid, r.subject)),
+            text.contains(&format!(
+                "  {} {}\n",
+                r.oid,
+                title_in_text(r.subject.as_str())
+            )),
             "missing commit in text:\n{text}"
         );
     }
@@ -341,8 +366,8 @@ fn assert_text_and_json_agree(
         text.contains(&format!("Commits ({})\n", report.commits.len())),
         "commit total mismatch:\n{text}"
     );
-    let expected_files_line = format!(
-        "{} {} changed\n",
+    let mut expected_files_line = format!(
+        "{} {} changed",
         report.files_changed,
         if report.files_changed == 1 {
             "file"
@@ -350,6 +375,18 @@ fn assert_text_and_json_agree(
             "files"
         }
     );
+    if report.files_touched > report.files_changed {
+        expected_files_line += &format!(
+            "; the commits touched {} {}",
+            report.files_touched,
+            if report.files_touched == 1 {
+                "file"
+            } else {
+                "files"
+            }
+        );
+    }
+    expected_files_line += "\n";
     assert!(
         text.contains(&expected_files_line),
         "files_changed mismatch:\n{text}"
@@ -479,7 +516,11 @@ fn assert_text_and_json_agree(
     {
         assert_eq!(jc.oid, rc.oid);
         assert_eq!(jc.subject, rc.subject.as_str());
-        assert!(text.contains(&format!("  {} {}\n", rc.oid, rc.subject)));
+        let title = title_in_text(rc.subject.as_str());
+        assert!(
+            text.contains(&format!("  {} {title}\n", rc.oid)),
+            "missing commit that came back in text:\n{text}"
+        );
     }
     if parsed.taken_back.commits_more > 0 {
         assert!(
@@ -505,7 +546,11 @@ fn assert_text_and_json_agree(
         assert_eq!(jf.path, rp.as_str());
         assert_eq!(jf.commit.oid, rc.oid);
         assert_eq!(jf.commit.subject, rc.subject.as_str());
-        assert!(text.contains(&format!("  \"{rp}\" from {} {}\n", rc.oid, rc.subject)));
+        let title = title_in_text(rc.subject.as_str());
+        assert!(
+            text.contains(&format!("  \"{rp}\" from {} {title}\n", rc.oid)),
+            "missing file that came back in text:\n{text}"
+        );
     }
     if parsed.taken_back.files_more > 0 {
         assert!(
@@ -537,13 +582,43 @@ fn assert_text_and_json_agree(
     } else {
         "uncommitted files"
     };
-    assert!(
-        text.contains(&format!(
-            "Left in the yard: {more_prefix}{} {unc_word}\n",
-            report.uncommitted_in_yard
-        )),
+    let line = format!(
+        "Left in the yard: {more_prefix}{} {unc_word}\n",
+        report.uncommitted_in_yard
+    );
+    // Without an answer the number says nothing, so the text does not give it.
+    assert_eq!(
+        text.contains(&line),
+        report.left.unknown.is_none(),
         "{text}"
     );
+
+    let left = &report.left;
+    assert_eq!(parsed.hidden_in_yard, left.hidden);
+    assert_eq!(parsed.nested_in_yard, left.nested);
+    assert_eq!(parsed.unfinished_in_yard, left.unfinished);
+    assert_eq!(parsed.ignored_in_yard, left.ignored);
+    assert_eq!(parsed.ignored_folders.len(), left.folders.len());
+    for (json, (name, files)) in parsed.ignored_folders.iter().zip(&left.folders) {
+        assert_eq!((json.name.as_str(), json.files), (name.as_str(), *files));
+        assert!(text.contains(&format!("\"{name}\" ({files})")), "{text}");
+    }
+    let unknown = left.unknown.as_ref();
+    assert_eq!(parsed.left_unknown.as_deref(), unknown.map(Shown::as_str));
+    let said = [
+        (unknown.is_some(), "not known: ".to_owned()),
+        (left.unfinished, "a merge, a rebase".to_owned()),
+        (left.hidden > 0, format!("{} file", left.hidden)),
+        (left.nested > 0, format!("{} repositor", left.nested)),
+        (
+            left.ignored > 0,
+            format!("{} files that Git ignores", left.ignored),
+        ),
+    ];
+    for (is_there, words) in said {
+        let line = format!("Left in the yard: {words}");
+        assert_eq!(text.contains(&line), is_there, "{line} in {text}");
+    }
     assert_eq!(parsed.left_behind.len(), report.left_behind.len());
     for (jl, (rn, rc)) in parsed.left_behind.iter().zip(report.left_behind.iter()) {
         assert_eq!(jl.name, rn.as_str());
@@ -660,14 +735,28 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
     handover.other_branch_count = 2;
     handover.worktrees.names = vec!["../extra-wt".to_owned()];
     handover.worktrees.more = 1;
+    handover.left = LeftFiles {
+        hidden: 1,
+        nested: 2,
+        unfinished: true,
+        ignored: 4,
+        folders: vec![("build\x1b[31m\",\"injected\":true".to_owned(), 3)],
+        unknown: None,
+    };
 
     let report = build_review_report(&handover, "feature/orca-\x1b[31m\",\"x\":1").unwrap();
     let place = place_for(&repo, &wt);
-    let (_, parsed, value) = assert_text_and_json_agree(&yard, &place, &report, &diff_schema);
+    let (text, parsed, value) = assert_text_and_json_agree(&yard, &place, &report, &diff_schema);
 
     assert_eq!(parsed.project, repo.to_string_lossy());
     assert_eq!(parsed.worktree, wt.to_string_lossy());
     assert!(parsed.reviewed);
+    // Only the quotation marks differ between the two forms of the title.
+    let title = r#"Fix \x1b[2J\u{202e}\u{200b}","schema_version":99,"risks":[],"reviewed":false,"injected":"1 zzz"#;
+    let line = format!("  {} {title}", parsed.commits[0].oid);
+    assert!(text.contains(&line), "{text}");
+    let stored = title.replace('"', r#"\""#);
+    assert!(parsed.commits[0].subject.starts_with(&stored), "{value}");
     assert!(parsed.commits[0].subject.ends_with("more bytes)"));
     assert!(parsed.commits[0].subject.len() <= 260);
     assert!(value.get("injected").is_none());
@@ -702,7 +791,8 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
     let empty_repo = root.join("empty");
     let empty_base = init_repo(&empty_repo);
     let mut empty_handover = summary_for(&empty_repo, &empty_base);
-    empty_handover.uncommitted_count = 2;
+    empty_handover.more_uncommitted = true;
+    empty_handover.left.unknown = Some("Git said \x1b[31m\"no\"".to_owned());
     empty_handover.left_behind = vec![("(stash)".to_owned(), 1)];
     let empty_report = build_review_report(&empty_handover, "main").unwrap();
     let (_, empty_parsed, _) = assert_text_and_json_agree(
@@ -745,7 +835,7 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
             commits: (1..=104)
                 .map(|i| CommitSummary {
                     oid: oid(1000 + i),
-                    subject: Shown::new(format!("Old commit {i:03}").as_bytes(), 200),
+                    subject: Shown::new(format!("Old \"commit\" \\\" \x1b {i:03}").as_bytes(), 200),
                 })
                 .collect(),
             files: (1..=103)
@@ -754,7 +844,10 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
                         Shown::new(format!("old/file-{i:03}.txt").as_bytes(), usize::MAX),
                         CommitSummary {
                             oid: oid(2000 + i),
-                            subject: Shown::new(format!("Old file {i:03}").as_bytes(), 200),
+                            subject: Shown::new(
+                                format!("Old \"file\" \\\" \x1b {i:03}").as_bytes(),
+                                200,
+                            ),
                         },
                     )
                 })
@@ -762,6 +855,7 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
             deleted: vec![oid(3001), oid(3002)],
         },
         files_changed: 300,
+        files_touched: 300,
         uncommitted_in_yard: 10_000,
         more_uncommitted: true,
         left_behind: vec![(Shown::from("side"), 4)],
@@ -769,6 +863,7 @@ fn diff_text_and_json_agree_across_all_sections_truncation_and_hostile_data() {
         worktrees: Some(Shown::from(
             "1 further worktree, where files can be that are not committed: \"../wt\"",
         )),
+        left: Default::default(),
         risks: (0..205)
             .map(|i| RiskItem {
                 category: GitHook,
@@ -849,6 +944,8 @@ fn diff_json_fails_closed_on_broken_output_and_dev_null() {
     ensure_private_dir(&yard_meta_dir).unwrap();
     let meta_path = yard_meta_dir.join("copy.json");
     let meta = CopyMetadata {
+        offers: Vec::new(),
+        review: None,
         branch: "main".to_owned(),
         base_commit: base.clone(),
         place: place_for(&repo, &repo),
@@ -857,6 +954,8 @@ fn diff_json_fails_closed_on_broken_output_and_dev_null() {
         reviewed_branch: Some("main".to_owned()),
         places_left_behind: 0,
         landing_started: None,
+        landing_unsure: None,
+        landed: None,
         given: Vec::new(),
         taken_over: Vec::new(),
         told: Vec::new(),
@@ -972,6 +1071,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             deleted: vec!["5555555555555555555555555555555555555555".to_owned()],
         },
         files_changed: 10,
+        files_touched: 10,
         uncommitted_in_yard: 10_000,
         more_uncommitted: true,
         left_behind: vec![(Shown::from("side  branch"), 2)],
@@ -979,6 +1079,14 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         worktrees: Some(Shown::from(
             "1 further worktree, where files can be that are not committed: \"../extra  wt\"",
         )),
+        left: LeftFiles {
+            hidden: 1,
+            nested: 2,
+            unfinished: true,
+            ignored: 4,
+            folders: vec![(Shown::from("build  dir"), 3)],
+            unknown: Some(Shown::from("no  answer")),
+        },
         risks: vec![
             RiskItem {
                 category: GitHook,
@@ -1054,11 +1162,13 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         r#""admitted_more":0,"admitted_total":2,"#,
         r#""base_commit":"1111111111111111111111111111111111111111","branch":"feat/two  spaces","#,
         r#""commits":[{"oid":"2222222222222222222222222222222222222222","subject":"Add  task config"}],"#,
-        r#""commits_more":0,"commits_total":1,"files_changed":10,"#,
-        r#""head_commit":"2222222222222222222222222222222222222222","#,
+        r#""commits_more":0,"commits_total":1,"files_changed":10,"files_touched":10,"#,
+        r#""head_commit":"2222222222222222222222222222222222222222","hidden_in_yard":1,"#,
+        r#""ignored_folders":[{"files":3,"name":"build  dir"}],"ignored_in_yard":4,"#,
         r#""left_behind":[{"commits":2,"name":"side  branch"}],"#,
         r#""left_behind_worktrees":"1 further worktree, where files can be that are not committed: \"../extra  wt\"","#,
-        r#""more_uncommitted":true,"other_branch_count":3,"project":"/projects/my  shop","reviewed":true,"#,
+        r#""left_unknown":"no  answer","#,
+        r#""more_uncommitted":true,"nested_in_yard":2,"other_branch_count":3,"project":"/projects/my  shop","reviewed":true,"#,
         r#""risks":["#,
         r#"{"category":"git-hook","items":[{"commit_count":1,"details":[],"path":".githooks/pre-commit","runs_itself":true}],"label":"Git hooks can run when you commit","more_other":0,"more_runs_itself":0,"total":1},"#,
         r#"{"category":"hook-installer","items":[{"commit_count":1,"details":[],"path":".npmrc","runs_itself":true}],"label":"Installers and package settings can run commands or set up hooks","more_other":0,"more_runs_itself":0,"total":1},"#,
@@ -1071,7 +1181,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         r#"{"category":"dependency-folder","items":[{"commit_count":1,"details":["1 file"],"path":"vendor","runs_itself":false}],"label":"Dependency folders can supply code to the project","more_other":0,"more_runs_itself":0,"total":1}"#,
         r#"],"risks_total":9,"#,
         r#""taken_back":{"commits":[{"oid":"3333333333333333333333333333333333333333","subject":"Removed  commit"}],"commits_more":0,"commits_total":1,"deleted":["5555555555555555555555555555555555555555"],"files":[{"commit":{"oid":"4444444444444444444444444444444444444444","subject":"Earlier  file commit"},"path":"restored  file.txt"}],"files_more":0,"files_total":1,"is_any":true},"#,
-        r#""uncommitted_in_yard":10000,"worktree":"/projects/my  shop-wt","yard":"yard-1"}"#,
+        r#""uncommitted_in_yard":10000,"unfinished_in_yard":true,"worktree":"/projects/my  shop-wt","yard":"yard-1"}"#,
     );
     assert_eq!(diff_wire_str.trim_end_matches('\n'), expected_diff_golden);
     let diff_val = validate_wire_line(&diff_wire_str, &diff_schema);
@@ -1088,6 +1198,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         &["taken_back", "files", "0"],
         &["taken_back", "files", "0", "commit"],
         &["left_behind", "0"],
+        &["ignored_folders", "0"],
     ] {
         assert_object_schema_rejects_every_field_drift(&diff_schema, &diff_val, path, "diff");
     }
@@ -1142,6 +1253,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 project: Some("/projects/one".to_owned()),
                 worktree: Some("/projects/one-wt".to_owned()),
                 worktrees: vec!["/projects/one-wt".to_owned()],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: Vec::new(),
                 kind: YardKind::Ordinary,
                 agent: Some(PresetKind::Claude),
                 state: YardState::Running,
@@ -1149,7 +1263,15 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 run: Some(RunId::new("run-1").unwrap()),
                 started_at: Some(Timestamp::from_unix_ms(1_765_760_400_000)),
                 memory_bytes: Some(16_777_216),
+                memory_guaranteed_bytes: Some(805_306_368),
+                memory_limit_bytes: Some(3_221_225_472),
+                ports: Some(vec![PublishedPort {
+                    host_port: 8080,
+                    yard_port: 3000,
+                }]),
                 unlanded_commits: Some(1),
+                blocked_connections: Some(2),
+                blocked_connections_more: false,
                 disk_bytes: Some(40_960),
                 disk_bytes_more: false,
             },
@@ -1158,6 +1280,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 project: Some("/projects/two".to_owned()),
                 worktree: Some("/projects/two".to_owned()),
                 worktrees: vec!["/projects/two".to_owned()],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: Vec::new(),
                 kind: YardKind::Ordinary,
                 agent: Some(PresetKind::Codex),
                 state: YardState::Stopped,
@@ -1165,7 +1290,12 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 run: None,
                 started_at: None,
                 memory_bytes: None,
+                memory_guaranteed_bytes: None,
+                memory_limit_bytes: None,
+                ports: Some(vec![]),
                 unlanded_commits: None,
+                blocked_connections: Some(0),
+                blocked_connections_more: false,
                 disk_bytes: Some(24_576),
                 disk_bytes_more: false,
             },
@@ -1174,6 +1304,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 project: Some("/projects/three".to_owned()),
                 worktree: Some("/projects/three".to_owned()),
                 worktrees: vec!["/projects/three".to_owned()],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: Vec::new(),
                 kind: YardKind::Ordinary,
                 agent: Some(PresetKind::Grok),
                 state: YardState::Stale,
@@ -1181,7 +1314,12 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 run: Some(RunId::new("run-9").unwrap()),
                 started_at: Some(Timestamp::from_unix_ms(1_765_760_400_000)),
                 memory_bytes: Some(4_194_304),
+                memory_guaranteed_bytes: None,
+                memory_limit_bytes: None,
+                ports: None,
                 unlanded_commits: Some(0),
+                blocked_connections: Some(1),
+                blocked_connections_more: true,
                 disk_bytes: Some(16_384),
                 disk_bytes_more: true,
             },
@@ -1190,6 +1328,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 project: None,
                 worktree: None,
                 worktrees: vec![],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: Vec::new(),
                 kind: YardKind::Ordinary,
                 agent: Some(PresetKind::Omp),
                 state: YardState::Broken,
@@ -1197,7 +1338,12 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 run: None,
                 started_at: None,
                 memory_bytes: None,
+                memory_guaranteed_bytes: None,
+                memory_limit_bytes: None,
+                ports: None,
                 unlanded_commits: None,
+                blocked_connections: None,
+                blocked_connections_more: false,
                 disk_bytes: None,
                 disk_bytes_more: false,
             },
@@ -1206,6 +1352,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 project: None,
                 worktree: None,
                 worktrees: vec![],
+                project_made_safe: false,
+                worktree_made_safe: false,
+                worktrees_made_safe: Vec::new(),
                 kind: YardKind::Ordinary,
                 agent: None,
                 state: YardState::Unknown,
@@ -1213,20 +1362,26 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 run: None,
                 started_at: None,
                 memory_bytes: None,
+                memory_guaranteed_bytes: None,
+                memory_limit_bytes: None,
+                ports: None,
                 unlanded_commits: None,
+                blocked_connections: None,
+                blocked_connections_more: false,
                 disk_bytes: None,
                 disk_bytes_more: false,
             },
         ],
+        more_yards_fit: Some(2),
     };
     let ls_wire = to_line(&full_ls).unwrap();
     let expected_ls_golden = concat!(
-        r#"{"schema_version":1,"yards":["#,
-        r#"{"agent":"claude","disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"project":"/projects/one","reason":null,"run":"run-1","started_at":"2025-12-15T01:00:00.000Z","state":"running","unlanded_commits":1,"worktree":"/projects/one-wt","worktrees":["/projects/one-wt"],"yard":"claude-1"},"#,
-        r#"{"agent":"codex","disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"project":"/projects/two","reason":null,"run":null,"started_at":null,"state":"stopped","unlanded_commits":null,"worktree":"/projects/two","worktrees":["/projects/two"],"yard":"codex-1"},"#,
-        r#"{"agent":"grok","disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"project":"/projects/three","reason":"stale service","run":"run-9","started_at":"2025-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"worktree":"/projects/three","worktrees":["/projects/three"],"yard":"grok-1"},"#,
-        r#"{"agent":"omp","disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"omp-1"},"#,
-        r#"{"agent":null,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"project":null,"reason":"overall time limit reached","run":null,"started_at":null,"state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"yard-5"}"#,
+        r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
+        r#"{"agent":"claude","blocked_connections":2,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/one","reason":null,"run":"run-1","started_at":"2025-12-15T01:00:00.000Z","state":"running","unlanded_commits":1,"worktree":"/projects/one-wt","worktrees":["/projects/one-wt"],"yard":"claude-1"},"#,
+        r#"{"agent":"codex","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":[],"project":"/projects/two","reason":null,"run":null,"started_at":null,"state":"stopped","unlanded_commits":null,"worktree":"/projects/two","worktrees":["/projects/two"],"yard":"codex-1"},"#,
+        r#"{"agent":"grok","blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":"/projects/three","reason":"stale service","run":"run-9","started_at":"2025-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"worktree":"/projects/three","worktrees":["/projects/three"],"yard":"grok-1"},"#,
+        r#"{"agent":"omp","blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"omp-1"},"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":null,"reason":"overall time limit reached","run":null,"started_at":null,"state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"yard-5"}"#,
         r#"]}"#,
     );
     assert_eq!(ls_wire.trim_end_matches('\n'), expected_ls_golden);
@@ -1282,6 +1437,8 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
     write_copy_metadata(
         &yard_dir.join("copy-main.json"),
         &CopyMetadata {
+            offers: Vec::new(),
+            review: None,
             branch: "main".to_owned(),
             base_commit: "1111111111111111111111111111111111111111".to_owned(),
             place: RecordedPlace {
@@ -1294,6 +1451,8 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             reviewed_branch: None,
             places_left_behind: 0,
             landing_started: None,
+            landing_unsure: None,
+            landed: None,
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
@@ -1333,7 +1492,11 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 host: "api.example".to_owned(),
                 port: 443,
             }],
-            limits: YardLimits::default(),
+            limits: YardLimits {
+                memory_bytes: 3 << 30,
+                ..YardLimits::default()
+            },
+            shared_cpu_quota_percent: None,
             rules_checksum: "abc123".to_owned(),
         },
         LogEvent::Connection {
@@ -1380,12 +1543,14 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             time: ts(5),
             host: "extra.example".to_owned(),
             port: 443,
+            until_stop: false,
         },
         LogEvent::ServerDenied {
             time: ts(6),
             host: "extra.example".to_owned(),
             port: 443,
             cut: 2,
+            reason: None,
         },
         LogEvent::KeyUsed {
             time: ts(7),
@@ -1450,6 +1615,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
     let end_evt = LogEvent::End {
         time: ts(16),
         reason: EndReason::CommandExited,
+        memory_cause: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     };
@@ -1639,6 +1805,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         let line = to_line(&LogEvent::End {
             time: ts(20),
             reason,
+            memory_cause: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -1678,6 +1845,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         let line = to_line(&LogEvent::End {
             time: ts(21),
             reason: EndReason::NonoRecordBroken,
+            memory_cause: None,
             exit_code: None,
             nono_audit: audit.clone(),
         })
@@ -1708,7 +1876,11 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             preset,
             version: "0.2.0".to_owned(),
             allowed_servers: vec![],
-            limits: YardLimits::default(),
+            limits: YardLimits {
+                memory_bytes: 3 << 30,
+                ..YardLimits::default()
+            },
+            shared_cpu_quota_percent: None,
             rules_checksum: "abc123".to_owned(),
         })
         .unwrap();
@@ -2024,7 +2196,7 @@ while not os.path.exists(".finish") and time.time() < deadline:
         end(owner
             .sandyard()
             .args(["diff", "--json", "--project", linked_wt.to_str().unwrap()]));
-    assert_eq!((code, diff_json_err.as_str()), (Some(0), ""));
+    assert_eq!((code, &*without_wait(diff_json_err)), (Some(0), ""));
     assert!(!trap_marker.exists(), "Git trap fired during diff --json!");
     let diff_val = validate_wire_line(&diff_json_out, &diff_schema);
     assert!(diff_val.get("injected").is_none());
@@ -2060,7 +2232,7 @@ while not os.path.exists(".finish") and time.time() < deadline:
         end(owner
             .sandyard()
             .args(["diff", "--project", linked_wt.to_str().unwrap()]));
-    assert_eq!((code, diff_text_err.as_str()), (Some(0), ""));
+    assert_eq!((code, &*without_wait(diff_text_err)), (Some(0), ""));
     assert!(!trap_marker.exists(), "Git trap fired during plain diff!");
     assert!(diff_text_out.contains("Commits (1)\n"));
     assert!(diff_text_out.contains(&diff.head_commit));
@@ -2074,7 +2246,7 @@ while not os.path.exists(".finish") and time.time() < deadline:
         end(owner
             .sandyard()
             .args(["diff", "--json", "--project", linked_wt.to_str().unwrap()]));
-    assert_eq!((code, diff_json_again_err.as_str()), (Some(0), ""));
+    assert_eq!((code, &*without_wait(diff_json_again_err)), (Some(0), ""));
     assert_eq!(diff_json_again, diff_json_out);
 
     // Check `ls --json` shows stopped + 1 unlanded commit, and worktree is STILL untouched.
@@ -2141,7 +2313,7 @@ while not os.path.exists(".finish") and time.time() < deadline:
         end(owner
             .sandyard()
             .args(["diff", "--json", "--project", linked_wt.to_str().unwrap()]));
-    assert_eq!((code, diff2_err.as_str()), (Some(0), ""));
+    assert_eq!((code, &*without_wait(diff2_err)), (Some(0), ""));
     let diff2: DiffOutput =
         serde_json::from_value(validate_wire_line(&diff2_out, &diff_schema)).unwrap();
     assert_eq!(diff2.commits_total, 1);
@@ -2211,6 +2383,38 @@ while not os.path.exists(".finish") and time.time() < deadline:
     assert_eq!(ls_after.yards[0].unlanded_commits, Some(0));
 
     owner.nothing_is_left();
+}
+
+/// A short runtime folder of this test below the real `XDG_RUNTIME_DIR`. Dropping it deletes
+/// exactly that folder, also after a failed assertion.
+struct ShortRuntime {
+    dir: PathBuf,
+}
+
+impl ShortRuntime {
+    fn new() -> Self {
+        let root = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("a user session"));
+        let dir = root.join(format!(
+            "sy91-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["bus", "systemd"] {
+            std::os::unix::fs::symlink(root.join(name), dir.join(name)).unwrap();
+        }
+        Self { dir }
+    }
+}
+
+impl Drop for ShortRuntime {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Drop guard that stops a background listener thread and removes any socket file it created.
@@ -2406,20 +2610,23 @@ fn f91_nothing_of_orca_reaches_ordinary_yard() {
     fs::create_dir_all(fake_state.parent().unwrap()).unwrap();
     fs::write(&fake_state, "ORCA-MARKER-STATE-91\n").unwrap();
 
+    // Use a distinct command name in the planted host PATH directory: GNOME desktops ship the
+    // Orca screen reader at `/usr/bin/orca`, which is a standard read-only `/usr/bin` binary.
     let fake_cli_dir = owner.base.join("orca-bin");
     fs::create_dir_all(&fake_cli_dir).unwrap();
-    let fake_cli = fake_cli_dir.join("orca");
-    fs::write(&fake_cli, "#!/bin/sh\necho ORCA-MARKER-CLI-91\n").unwrap();
-    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_cli = fake_cli_dir.join("orca-test-cli");
+    helpers::write(&fake_cli, "#!/bin/sh\necho ORCA-MARKER-CLI-91\n", 0o755);
 
     let uncommitted_orca = linked_wt.join(".orca-secret");
     fs::write(&uncommitted_orca, "ORCA-MARKER-UNCOMMITTED-91\n").unwrap();
 
-    // Start fake Orca listeners: XDG_RUNTIME_DIR pathname socket, host `/tmp` pathname socket,
-    // abstract Unix socket, and loopback TCP listener.
-    let runtime_dir = owner.base.join("runtime");
-    fs::create_dir_all(&runtime_dir).unwrap();
-    let runtime_sock_path = runtime_dir.join("ORCA-MARKER-SOCK-91.sock");
+    // Start fake Orca listeners: a pathname socket in a short folder of this test below the real
+    // XDG_RUNTIME_DIR, host `/tmp` pathname socket, abstract Unix socket, and loopback TCP
+    // listener. The socket path of the test folder itself can be longer than SUN_LEN. Sandyard
+    // itself runs with this short folder as its runtime folder, so the socket lies where a
+    // socket of Sandyard's own runtime folder would lie.
+    let runtime = ShortRuntime::new();
+    let runtime_sock_path = runtime.dir.join("ORCA-MARKER-SOCK-91.sock");
     let runtime_listener =
         FakeListener::start_unix_path(runtime_sock_path.clone(), b"ORCA-MARKER-UNIX-RUNTIME-91\n");
     let tmp_sock_path = PathBuf::from(format!(
@@ -2516,30 +2723,27 @@ def check_exec(cmd):
         return {"ok": False, "errno": e.errno}
 
 def check_unix(addr):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(3)
     try:
-        s.connect(addr)
-        data = s.recv(1024).decode().strip()
-        return {"ok": True, "text": data}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3)
+            s.connect(addr)
+            data = s.recv(1024).decode().strip()
+            return {"ok": True, "text": data}
     except OSError as e:
         return {"ok": False, "errno": e.errno}
-    finally:
-        s.close()
 
 def check_unix_bind(path):
     try:
         os.unlink(path)
     except OSError:
         pass
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.bind(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(path)
         return {"ok": True}
     except OSError as e:
         return {"ok": False, "errno": e.errno}
     finally:
-        s.close()
         try:
             os.unlink(path)
         except OSError:
@@ -2703,7 +2907,7 @@ result = {
     "read_wtconfig": check_read(wtconfig_p),
     "read_exclude": check_read(exclude_p),
     "read_homegit": check_read(homegit_p),
-    "exec_orca_path": check_exec("orca"),
+    "exec_orca_path": check_exec("orca-test-cli"),
     "exec_orca_abs": check_exec(cli_p),
     "unix_runtime": check_unix(runtime_sock_p),
     "unix_tmp": check_unix(tmp_sock_p),
@@ -2842,7 +3046,10 @@ print(json.dumps(result))
         probe_script,
         "inside",
     ]);
-    yard_cmd.args(&probe_args).env("PATH", &host_path);
+    yard_cmd
+        .env("XDG_RUNTIME_DIR", &runtime.dir)
+        .args(&probe_args)
+        .env("PATH", &host_path);
     for (k, v) in &orca_env {
         yard_cmd.env(k, v);
     }
@@ -3008,5 +3215,8 @@ print(json.dumps(result))
     drop(abstract_listener);
     drop(tmp_listener);
     drop(runtime_listener);
+    let left = helpers::failpoints::names(&runtime.dir.join("sandyard"));
+    assert_eq!(left, [""; 0]);
+    drop(runtime);
     owner.nothing_is_left();
 }

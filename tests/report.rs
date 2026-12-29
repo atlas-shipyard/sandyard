@@ -56,6 +56,7 @@ fn summary(p: &Path, base: &str) -> HandoverSummary {
         left_behind: vec![],
         other_branch_count: 0,
         worktrees: Default::default(),
+        left: Default::default(),
         unpacked_bytes: 4,
     }
 }
@@ -408,7 +409,7 @@ fn quotes_in_the_patch_stay_as_they_are() {
 #[test]
 fn five_thousand_risks_are_counted() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
-        eprintln!("Skipping 5,000 risks outside GitHub Actions");
+        eprintln!("SKIPPED five_thousand_risks_are_counted: outside GitHub Actions");
         return;
     }
     let (temp, base) = fixture();
@@ -474,11 +475,16 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
     fs::write(p.join("file"), "test").unwrap();
     git(p, &["add", "file"]);
     git(p, &["commit", "-qm", "change"]);
-    let path = p.join("metadata");
+    // The note lies in the folder of its yard, whose name goes into the review.
+    let yard = p.join("yard-1");
+    fs::create_dir(&yard).unwrap();
+    let path = yard.join("metadata");
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&yard, fs::Permissions::from_mode(0o700)).unwrap();
     let mut summary = summary(p, &base);
     let meta = CopyMetadata {
+        offers: Vec::new(),
+        review: None,
         base_commit: base.clone(),
         branch: "main".into(),
         place: RecordedPlace {
@@ -491,6 +497,8 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
         reviewed_branch: None,
         places_left_behind: 0,
         landing_started: None,
+        landing_unsure: None,
+        landed: None,
         given: vec![],
         taken_over: vec![],
         told: vec![],
@@ -659,12 +667,12 @@ fn every_name_in_the_table_is_listed() {
         ),
         (
             BuildScript,
-            "composer.json Gemfile x.gemspec compose.yaml docker-compose.yml rules.mk flake.nix .justfile tox.ini noxfile.py gradle/wrapper/gradle-wrapper.properties Cargo.toml conftest.py settings.gradle settings.gradle.kts build.gradle .github/actions/a .github/workflows/a .cargo/config .cargo/config.toml build.rs",
+            "composer.json Gemfile x.gemspec compose.yaml docker-compose.yml rules.mk flake.nix .justfile tox.ini noxfile.py gradle/wrapper/gradle-wrapper.properties Cargo.toml conftest.py settings.gradle settings.gradle.kts build.gradle .github/actions/a .github/workflows/a .cargo/config .cargo/config.toml build.rs Jenkinsfile .circleci/config.yml .travis.yml azure-pipelines.yml bitbucket-pipelines.yml .drone.yml",
         ),
         (GitConfiguration, ".gitconfig .gitattributes .gitmodules"),
     ];
     // Plain folders with the names of tools, and names that only look like one of the table.
-    let plain = "src/mise/a src/direnv/a direnv mise .github/a.md instructions/a config.toml workflows/a lefthooks vendored/a my.npmrc kiro/a mk composer.lock";
+    let plain = "src/mise/a src/direnv/a direnv mise .github/a.md instructions/a config.toml workflows/a lefthooks vendored/a my.npmrc kiro/a mk composer.lock package-lock.json Cargo.lock";
     let each = || {
         names
             .iter()
@@ -685,6 +693,80 @@ fn every_name_in_the_table_is_listed() {
         let path = format!("deep/{n}/{name}");
         assert!(risk(&report, kind, &path).is_some(), "{kind:?} {name}");
     }
+}
+
+/// Names of further tools, each with the mark of a file that runs or steers by itself. A manifest and a
+/// file beside the known ones in a folder of the table do not have it.
+#[test]
+fn the_names_of_further_tools_are_listed_with_their_rank() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let names: &[(RiskCategory, bool, &str)] = &[
+        (
+            HookInstaller,
+            true,
+            ".lefthook/pre-commit/a.sh lefthook-local.yml .lefthook-local.yml .overcommit.yml prek.toml pnpm-workspace.yaml .pnp.cjs .pnp.loader.mjs .yarn/releases/yarn-4.cjs .yarn/plugins/a.cjs",
+        ),
+        (
+            AgentSetting,
+            true,
+            ".qwen/a .junie/guidelines.md .amazonq/rules/a.md .goosehints .rules .github/prompts/a.md .github/agents/a.md .github/skills/a/SKILL.md a.prompt.md a.agent.md",
+        ),
+        (
+            EditorTask,
+            true,
+            ".helix/languages.toml .lazy.lua .vimrc .gdbinit .lldbinit a.run.xml devbox.json .gitpod.yml",
+        ),
+        (
+            BuildScript,
+            true,
+            ".forgejo/workflows/a.yml .gitea/workflows/a.yml .woodpecker/a.yml .woodpecker.yml .woodpecker.yaml .buildkite/pipeline.yml .cirrus.yml appveyor.yml .appveyor.yml azure-pipelines.yaml .drone.yaml .mvn/extensions.xml .mvn/maven.config .mvn/jvm.config .mvn/wrapper/maven-wrapper.properties a.gradle a.gradle.kts gradle.properties gradle/wrapper/gradle-wrapper.jar build.xml build.sbt project/build.properties rust-toolchain rust-toolchain.toml .bazelrc .bazeliskrc .bazelversion MODULE.bazel WORKSPACE.bazel BUILD.bazel a.bzl tools/bazel Directory.Build.props Directory.Build.targets NuGet.Config",
+        ),
+        (
+            BuildScript,
+            true,
+            "vite.config.js a.config.cjs a.config.mjs a.config.ts a.config.mts a.config.cts .eslintrc.js .prettierrc.mjs .babelrc.js .mocharc.cjs gulpfile.js Gruntfile.js pytest.ini sitecustomize.py gems.rb a.rake Podfile Fastfile mix.exs Package.swift build.zig magefile.go configure configure.ac a.cmake CMakePresets.json meson.build conanfile.py SConstruct wscript Taskfile.yml Taskfile.yaml Containerfile Dockerfile.dev a.dockerfile docker-compose.override.yml compose.override.yaml compose.override.yml Tiltfile Vagrantfile shell.nix default.nix devenv.nix",
+        ),
+        (GitConfiguration, true, ".lfsconfig"),
+        (
+            BuildScript,
+            false,
+            "pom.xml setup.cfg Pipfile requirements.txt dev-requirements.txt go.mod go.work deno.json deno.jsonc a.csproj a.fsproj a.vbproj .config/dotnet-tools.json global.json locales/en/global.json buildSrc/src/a.kt .mvn/a/b .circleci/a/b",
+        ),
+    ];
+    // Ordinary names that look like one of the table.
+    let plain = "build/a workspace/a forgejo/workflows/a .gitea/a.md .yarn/a mvn/a pom.xml.md lfsconfig config.js app.config.json a.config requirements.md toolchain/a bazel/a a.props rules/a prompt.md agent.md configure.md go.sum";
+    for name in plain.split(' ') {
+        put(p, Path::new("plain").join(name), "");
+    }
+    let base = git(p, &["rev-parse", "HEAD"]);
+    commit(p, "plain");
+    assert_eq!(read(p, &base).risks, []);
+    let each: Vec<_> = names
+        .iter()
+        .flat_map(|(kind, itself, list)| list.split(' ').map(move |name| (*kind, *itself, name)))
+        .enumerate()
+        .map(|(n, (kind, itself, name))| (kind, itself, format!("deep/{n}/{name}")))
+        .collect();
+    for (.., path) in &each {
+        put(p, path, "");
+    }
+    commit(p, "all");
+    let report = read(p, &base);
+    let wrong: Vec<_> = each
+        .iter()
+        .filter(|(kind, itself, path)| {
+            let mut risks = report.risks.iter();
+            let found = risks.find(|r| r.category == *kind && r.path.to_string() == *path);
+            found.map(|r| r.runs_itself) != Some(*itself)
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {wrong:#?}",
+        wrong.len(),
+        each.len()
+    );
 }
 
 /// A project beside a file that nobody in it may reach, and a way to make a link.
@@ -1184,16 +1266,21 @@ fn the_agent_cannot_draw_a_line_with_blanks() {
     for line in text.lines() {
         assert!(!line.trim_start().contains("  "), "{line:?}");
     }
-    assert!(text.contains(r" Fix\tRisks none\tone \\\\t"), "{text}");
-    assert!(text.contains("\".vscode/a Risks/tasks.json\""), "{text}");
-    assert!(text.contains("\"side Risks\""), "{text}");
+    assert!(
+        text.contains(r" Fix\t \t \…(59 more spaces)Risks \…(59 more spaces)none\tone \\\\t"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\".vscode/a \\…(59 more spaces)Risks/tasks.json\""),
+        "{text}"
+    );
+    assert!(text.contains("\"side \\…(59 more spaces)Risks\""), "{text}");
     assert!(full(p, &report).contains("\n+        go\n"));
 }
 
 /// The settings of a repository of Sandyard never hold any of this. The options stay off anyway.
 #[test]
 fn no_setting_changes_or_runs_anything() {
-    use std::os::unix::fs::PermissionsExt;
     let (temp, base) = fixture();
     let p = &temp.path().canonicalize().unwrap();
     let marker = p.join("ran");
@@ -1202,11 +1289,7 @@ fn no_setting_changes_or_runs_anything() {
         "#!/bin/sh\necho ran >>'{}'\necho converted\n",
         marker.display()
     );
-    let src = trap.with_extension("src");
-    fs::write(&src, script).unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
-    helpers::install(&src, &trap);
-    fs::remove_file(&src).unwrap();
+    helpers::write(&trap, script, 0o700);
     put(p, "file", "content\n");
     git(p, &["add", "file"]);
     git(p, &["commit", "-qm", "change"]);
@@ -1362,6 +1445,195 @@ fn merges_roots_and_modes_are_counted_once() {
         assert!(place("loses-x") < place("z-new") && place("z-new") < place("old-00"));
         assert!(text.contains("\n    7 more are not named\n"), "{text}");
     }
+}
+
+/// An older commit of the owner has another version of a file. A merge with it can bring that version back,
+/// and then one parent has the same file. The landing still changes it.
+#[test]
+fn a_merge_cannot_make_a_change_look_as_if_it_only_touched_the_file() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let back = [
+        ".github/workflows/z.yml",
+        ".claude/z/settings.json",
+        "z-becomes-x",
+        "z-loses-x",
+        "z/node_modules/a",
+    ];
+    // Files that the owner has changed since then. The merge touches them all, and they stay.
+    let touched: Vec<_> = (0..25)
+        .flat_map(|n| {
+            [
+                format!(".github/workflows/a{n:02}.yml"),
+                format!(".claude/a{n:02}"),
+                format!("a{n:02}/node_modules/a"),
+            ]
+        })
+        .collect();
+    let write = |text: &str| {
+        for name in back.iter().copied().chain(touched.iter().map(|n| &**n)) {
+            put(p, name, text);
+        }
+    };
+    let executable = |name: &str, yes: bool| {
+        let mode = fs::Permissions::from_mode(if yes { 0o755 } else { 0o644 });
+        fs::set_permissions(p.join(name), mode).unwrap();
+    };
+    write("old");
+    executable("z-becomes-x", true);
+    for n in 0..25 {
+        put(p, format!("tool-{n:02}"), "old");
+        executable(&format!("tool-{n:02}"), true);
+    }
+    let old = commit(p, "old");
+    write("new");
+    executable("z-becomes-x", false);
+    executable("z-loses-x", true);
+    for n in 0..25 {
+        put(p, format!("tool-{n:02}"), "new");
+    }
+    let base = commit(p, "base");
+    put(p, "work", "");
+    let work = commit(p, "work");
+    git(p, &[&["checkout", "-q", &old, "--"][..], &back].concat());
+    git(p, &["add", "-A"]);
+    let tree = git(p, &["write-tree"]);
+    let make = |tree: &str, parents: &[&str]| {
+        let parents = parents.iter().flat_map(|parent| ["-p", *parent]);
+        let words = ["commit-tree", tree, "-m", "merge"].into_iter();
+        git(p, &words.chain(parents).collect::<Vec<_>>())
+    };
+    // Without a merge, these files are changed like any other.
+    let plain = make(&tree, &[&work]);
+    // A child of the old commit that changes nothing has the old files too.
+    let child = make(&format!("{old}^{{tree}}"), &[&old]);
+    let twice = make(&format!("{work}^{{tree}}"), &[&work]);
+    let merges = [
+        ("two parents", make(&tree, &[&work, &old])),
+        ("the other way round", make(&tree, &[&old, &work])),
+        ("the base itself", make(&tree, &[&base, &old])),
+        ("three parents", make(&tree, &[&work, &twice, &old])),
+        ("through a commit of its own", make(&tree, &[&work, &child])),
+        ("another commit behind it", {
+            let merge = make(&tree, &[&work, &old]);
+            make(&tree, &[&merge])
+        }),
+    ];
+    for (case, head) in [("no merge", plain)].into_iter().chain(merges) {
+        let report = read_range(p, &base, &head);
+        let text = format_review_report(&report);
+        let place = |name: &str| text.find(&format!("\"{name}\""));
+        for name in [&back[..4], &["z/node_modules"]].concat() {
+            let found = place(name).unwrap_or_else(|| panic!("{case}: {name} in {text}"));
+            for other in [
+                ".github/workflows/a00.yml",
+                ".claude/a00",
+                "tool-00",
+                "a00/node_modules",
+            ] {
+                let kind = |name: &str| {
+                    let mut risks = report.risks.iter();
+                    risks
+                        .find(|r| r.path.to_string() == name)
+                        .map(|r| r.category)
+                };
+                if kind(name) == kind(other) {
+                    assert!(
+                        place(other).is_none_or(|p| found < p),
+                        "{case}: {name} in {text}"
+                    );
+                }
+            }
+        }
+        let first: Vec<_> = report.risks.iter().filter(|r| r.runs_itself).collect();
+        let first: Vec<_> = first.iter().map(|r| r.path.to_string()).collect();
+        assert_eq!(
+            first,
+            [".claude/z/settings.json", ".github/workflows/z.yml"],
+            "{case}"
+        );
+    }
+    // What ends as in the base is only touched, also when the merge has the old commit as a parent.
+    let nothing = make(&format!("{work}^{{tree}}"), &[&work, &old]);
+    let report = read_range(p, &base, &nothing);
+    assert!(!report.risks.is_empty());
+    assert!(report.risks.iter().all(|r| !r.runs_itself), "{report:?}");
+}
+
+/// In the older commit, the dependency folder was an ordinary file. The merge takes that file away,
+/// which changes nothing for the owner, but the files in the folder are changed.
+#[test]
+fn a_merge_cannot_hide_a_dependency_folder_that_was_a_file() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "a/node_modules/a", "old");
+    put(p, "z/node_modules", "a file");
+    let old = commit(p, "old");
+    put(p, "a/node_modules/a", "new");
+    fs::remove_file(p.join("z/node_modules")).unwrap();
+    put(p, "z/node_modules/a", "new");
+    let base = commit(p, "base");
+    put(p, "z/node_modules/a", "of the agent");
+    let work = commit(p, "work");
+    let tree = format!("{work}^{{tree}}");
+    let words = ["commit-tree", &tree, "-m", "merge", "-p", &work, "-p", &old];
+    let merge = git(p, &words);
+    let folders = |head: &str| {
+        let report = read_range(p, &base, head);
+        let risks = report.risks.iter();
+        let folders = risks.filter(|r| r.category == DependencyFolder);
+        folders.map(|r| r.path.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(folders(&work), ["z/node_modules"]);
+    // The merge only touches the other folder, so that one comes last.
+    assert_eq!(folders(&merge), ["z/node_modules", "a/node_modules"]);
+}
+
+/// The merge only touches the link, but a folder on its way has become a link, so it ends outside now.
+#[test]
+fn a_merge_cannot_hide_a_link_whose_end_moves() {
+    let (_temp, p) = beside_a_secret();
+    let p = &p;
+    let many: Vec<_> = (0..25).map(|n| format!("a{n:02}")).collect();
+    link(p, "w", "elsewhere");
+    let old = commit(p, "old");
+    put(p, "sub/r/keep", "");
+    put(p, "sub/secret", "inner");
+    link(p, "w", "sub/r/../secret");
+    let base = commit(p, "base");
+    link(p, "sub/r", "..");
+    commit(p, "a folder becomes a link");
+    assert_eq!(text_at(p, "w"), "outer");
+    // Links with a bad end in a commit on the way, and not at the end.
+    let tip = git(p, &["rev-parse", "HEAD"]);
+    git(p, &["checkout", "-q", "--detach", &old]);
+    for name in &many {
+        link(p, name, "../secret");
+    }
+    let aside = commit(p, "aside");
+    git(p, &["checkout", "-q", "--detach", &tip]);
+    let tree = format!("{tip}^{{tree}}");
+    let merge = git(
+        p,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &tip,
+            "-p",
+            &aside,
+            "-m",
+            "merge",
+        ],
+    );
+    let report = read_range(p, &base, &merge);
+    let found: Vec<_> = report
+        .risks
+        .iter()
+        .filter(|r| r.category == ExternalSymlink)
+        .collect();
+    let w = found.iter().find(|r| r.path.to_string() == "w").unwrap();
+    assert!(w.runs_itself, "{found:?}");
 }
 
 #[test]
@@ -1580,6 +1852,83 @@ fn too_many_links_are_refused() {
 }
 
 #[test]
+fn two_names_that_differ_by_a_space_stay_apart_in_the_risks() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "bin/x  y.sh", "#!/bin/sh\necho double\n");
+    put(p, "bin/x y.sh", "#!/bin/sh\necho single\n");
+    fs::set_permissions(p.join("bin/x  y.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(p.join("bin/x y.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    commit(p, "scripts");
+    let report = read(p, &base);
+    let text = format_review_report(&report);
+    assert!(text.contains("\"bin/x \\…(1 more spaces)y.sh\""), "{text}");
+    assert!(text.contains("\"bin/x y.sh\""), "{text}");
+    assert_ne!(
+        text.matches("\"bin/x y.sh\"").count(),
+        text.matches("\"bin/x").count(),
+        "{text}"
+    );
+}
+
+#[test]
+fn four_names_of_the_plain_risk_list_stay_apart() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    let names = [
+        "bin/x  y.sh",
+        "bin/x   y.sh",
+        "bin/x \ty.sh",
+        "bin/x ...y.sh",
+    ];
+    for name in names {
+        put(p, name, "#!/bin/sh\necho x\n");
+        fs::set_permissions(p.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    commit(p, "scripts");
+    let report = read(p, &base);
+    let text = format_review_report(&report);
+    let shown = [
+        "\"bin/x \\…(1 more spaces)y.sh\"",
+        "\"bin/x \\…(2 more spaces)y.sh\"",
+        "\"bin/x \\ty.sh\"",
+        "\"bin/x ...y.sh\"",
+    ];
+    for mark in shown {
+        assert!(text.contains(mark), "{mark} missing in {text}");
+    }
+    for (i, left) in shown.iter().enumerate() {
+        for right in shown.iter().skip(i + 1) {
+            assert_ne!(left, right);
+        }
+    }
+}
+
+#[test]
+fn files_changed_counts_what_a_landing_changes() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, "kept.txt", "kept\n");
+    commit(p, "kept");
+    git(p, &["checkout", "-qb", "side"]);
+    put(p, "build.rs", "fn main() {}\n");
+    commit(p, "add build");
+    git(p, &["checkout", "-q", "main"]);
+    git(p, &["merge", "--no-ff", "-qm", "merge", "side"]);
+    git(p, &["rm", "-q", "build.rs"]);
+    commit(p, "remove build");
+    let report = read(p, &base);
+    assert_eq!(git(p, &["diff", "--name-only", &base, "HEAD"]), "kept.txt");
+    assert_eq!(report.files_changed, 1);
+    assert_eq!(report.files_touched, 2);
+    let text = format_review_report(&report);
+    assert!(
+        text.contains("1 file changed; the commits touched 2 files\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_renamed_file_shows_both_names_and_its_content() {
     let (temp, _) = fixture();
     let p = temp.path();
@@ -1601,6 +1950,12 @@ fn diff_through_both_walls() {
         && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
     {
         println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+        return;
+    }
+    if helpers::needs::skip(&[
+        helpers::needs::Need::Product,
+        helpers::needs::Need::UserSession,
+    ]) {
         return;
     }
     let (owner, _) = fixture();
@@ -1650,6 +2005,7 @@ fn diff_through_both_walls() {
         "{busy:?}"
     );
     drop(lock);
+    helpers::locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
     let empty = run("");
     assert!(empty.status.success(), "{empty:?}");
     assert_eq!(
@@ -1884,12 +2240,14 @@ fn admitted_files_are_named_before_every_other_danger() {
         assert!(!line.trim_start().contains("  "), "{line:?}");
     }
     assert!(
-        short.contains(&format!("  \"env-{SHOWN} a\" (1 commit)\n")),
+        short.contains(&format!(
+            "  \"env-{SHOWN} \\…(59 more spaces)a\" (1 commit)\n"
+        )),
         "{short}"
     );
     assert!(
         short.contains(&format!(
-            "  \"copy-{SHOWN} b\" (same content as \"env-{SHOWN} a\", 1 commit)\n"
+            "  \"copy-{SHOWN} \\…(59 more spaces)b\" (same content as \"env-{SHOWN} \\…(59 more spaces)a\", 1 commit)\n"
         )),
         "{short}"
     );
@@ -1990,4 +2348,26 @@ fn admitted_name_already_in_base_warns_only_for_admitted_content() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn project_settings_changed_only_in_the_index_are_a_risk() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let name = ".sandyard.toml";
+    put(p, name, "live = false\n");
+    let base = commit(p, "settings");
+    put(p, "replacement", "live = true\n");
+    let blob = git(p, &["hash-object", "-w", "replacement"]);
+    git(
+        p,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{blob},{name}"),
+        ],
+    );
+    git(p, &["commit", "-qm", "change settings"]);
+    assert_eq!(fs::read_to_string(p.join(name)).unwrap(), "live = false\n");
+    assert_eq!(risk(&read(p, &base), AgentSetting, name).unwrap().1, 1);
 }

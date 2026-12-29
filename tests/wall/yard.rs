@@ -1,4 +1,5 @@
 //! A throwaway yard that is started with the finished plan of mounts.
+use crate::helpers::needs::{self, Need};
 use crate::helpers::*;
 use sandyard::{folders::*, types::*, wall::*};
 use std::{
@@ -20,13 +21,18 @@ fn door() -> Option<PathBuf> {
 }
 
 /// Ubuntu starts no yard without its rule, and only the workflow installs one.
-/// That workflow fails when it finds the word SKIPPED.
+/// That workflow fails when it finds the word SKIPPED. Elsewhere, see [`needs`].
 pub fn can_start() -> bool {
+    can_start_with(&[Need::Bubblewrap])
+}
+
+/// The same for a test that needs something else than bubblewrap.
+pub fn can_start_with(needs: &[Need]) -> bool {
     let can = door().is_some() || std::env::var_os("GITHUB_ACTIONS").is_none();
     if !can {
         skipped("this step has no rule for yards, see \"The wall tests\" in ci.yml");
     }
-    can
+    can && !needs::skip(needs)
 }
 
 /// Writes past `cargo test`, which hides what a passing test prints.

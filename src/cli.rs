@@ -2,12 +2,14 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 
-use crate::escape::shell_word;
+use crate::escape::{shell_name, shell_word};
 use crate::types::{
     FilterRoleArgs, KeyBinding, NOT_BUILT_EXIT_CODE, PresetKind, PublishSpec, REFUSAL_EXIT_CODE,
     Refusal, RefusalKind, RouteRoleArgs, RunId, RunOutcome, RunOverrides, RunRequest,
@@ -16,15 +18,30 @@ use crate::types::{
 };
 use crate::{
     admit, attach, check, checkpoint, control, delete, filter, follow, keys, land, log, ls,
-    printed, publish, push, report, routes, run, service, session, setup, starter, supervisor,
+    printed, prove, publish, push, report, routes, run, service, session, setup, starter,
+    supervisor,
 };
 
 /// Runs a coding agent in a yard: a closed place with its own copy of your project.
 #[derive(Debug, Parser)]
-#[command(name = "sandyard", version)]
+#[command(name = "sandyard", version = version())]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Only archive.sh checks the checkout and supplies a commit for the version line.
+fn version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| version_of(option_env!("SANDYARD_COMMIT")));
+    &VERSION
+}
+
+fn version_of(commit: Option<&str>) -> String {
+    let number = env!("CARGO_PKG_VERSION");
+    match commit {
+        Some(commit) if !commit.is_empty() => format!("{number} ({commit})"),
+        _ => format!("{number} (commit unknown)"),
+    }
 }
 
 /// Which yard a command is about. The same two options everywhere.
@@ -63,28 +80,37 @@ impl Place {
 pub enum Command {
     /// Run an agent, or any command, in a yard.
     Run {
+        /// Show what this run would allow, without starting it or reserving anything.
+        #[arg(long)]
+        dry_run: bool,
+
         /// Let the run go on when the terminal or the connection closes.
         #[arg(long)]
         unattended: bool,
 
-        /// The most memory for this run, for example 3G or 512MiB.
+        /// The most memory for this run, at least 256MiB, for example 6G or 512MiB.
         #[arg(long)]
         memory: Option<String>,
 
-        /// The most processes and threads for this run.
+        /// The most processes and threads for this run, at least 64.
         #[arg(long)]
         max_processes: Option<u32>,
 
-        /// The most processors for this run, for example 1.5.
+        /// The most processors for this run, from 0.01 to 1024, for example 1.5.
         #[arg(long)]
         cpus: Option<f64>,
 
-        /// The run ends after this time, for example 12h, 30m or 45s.
+        /// The run ends after this time, for example 12h, 30m or 45s. The start of the yard counts too.
         #[arg(long)]
         time_limit: Option<String>,
 
-        #[command(flatten)]
-        place: Place,
+        /// The folder of your project. Without it, the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+
+        /// The name of the yard. Selects that yard, or makes it if it is missing, also when the project has none or one. Not with `--rm`.
+        #[arg(long, value_name = "NAME", value_parser = yard_name)]
+        yard: Option<YardId>,
 
         /// Start the agent also when your new commits do not fit its work. It gets them as a
         /// branch `yours/BRANCH`, so that you can ask it to merge them.
@@ -95,6 +121,9 @@ pub enum Command {
         /// decides about names.
         #[arg(long)]
         live: bool,
+
+        #[command(flatten)]
+        options: Box<crate::types::RunOptions>,
 
         /// Show this folder in the yard, and let nothing in it change. Can be given again.
         #[arg(long, value_name = "FOLDER")]
@@ -118,34 +147,88 @@ pub enum Command {
     },
 
     /// Check every protection that a yard needs on this computer.
-    Check,
+    Check {
+        /// Give one report with every check and its advice.
+        #[arg(long)]
+        json: bool,
+    },
 
-    /// Let a yard reach one more server, from its next start, or at once in a running live yard.
+    /// Try which promises of Sandyard hold on this computer today.
+    Prove {
+        /// Request a JSON report.
+        #[arg(long)]
+        json: bool,
+
+        /// Connect to this one server too, and try the promises that need one. Without it, no
+        /// connection leaves this computer.
+        #[arg(long, value_name = "NAME")]
+        server: Option<String>,
+
+        /// Then try ten yards at once too, with pretend agents that hold real memory. It first says
+        /// how much it takes and how long, and asks.
+        #[arg(long)]
+        ten: bool,
+
+        /// With --ten, start without the question.
+        #[arg(long, requires = "ten")]
+        yes: bool,
+    },
+
+    /// Review and approve the project settings file (`.sandyard.toml`).
+    Approve {
+        /// Select the project folder. Defaults to the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+        #[command(flatten)]
+        action: ApprovalOptions,
+    },
+
+    /// Send committed branch history to a running yard.
+    Sync {
+        #[command(flatten)]
+        place: Place,
+    },
+
+    /// Let a yard reach one more server, from its next start, or at once in a running live yard. Clears a deny of the same scope. `--until-stop` saves nothing.
     Allow {
         /// The server as NAME or NAME:PORT. Without a port it is 443, and 80 is always refused.
         #[arg(value_name = "SERVER")]
         target: String,
 
-        /// For all yards, and not only for this one.
-        #[arg(long)]
+        /// For all yards that have no list of their own. A yard gets one with its first
+        /// `sandyard allow NAME`. Not with `--project` or `--yard`.
+        #[arg(long, conflicts_with_all = ["project", "yard"])]
         global: bool,
 
         #[command(flatten)]
         place: Place,
+
+        /// Open the server, with its port written out, only until the run named by `--run` stops. Asks you first.
+        #[arg(long, requires = "run", conflicts_with_all = ["global", "project", "yard"])]
+        until_stop: bool,
+
+        /// The whole name of the run that `--until-stop` opens the server for.
+        #[arg(long, value_name = "NAME", value_parser = run_name, requires = "until_stop", conflicts_with_all = ["global", "project", "yard"])]
+        run: Option<RunId>,
     },
 
-    /// Take a server away from every running yard of the project, and from its rules.
+    /// Take a server away: from one yard with `--yard`, from the project without it, or from every project with `--global`. The exclusion stays.
     Deny {
         /// The server as NAME or NAME:PORT. Without a port it is 443, and 80 is always refused.
         #[arg(value_name = "SERVER")]
         target: String,
 
-        /// For all yards, and not only for this project.
-        #[arg(long)]
+        /// For all yards, and not only for this project. Not with `--yard` or `--project`.
+        #[arg(long, conflicts_with_all = ["project", "yard"])]
         global: bool,
 
-        #[command(flatten)]
-        place: Place,
+        /// The folder of your project. Without it, the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+
+        /// The name of the yard. Without it, the denial is for the whole project, also when the project has several yards.
+        #[arg(long, value_name = "NAME", value_parser = yard_name)]
+        yard: Option<YardId>,
     },
 
     /// Let the agent have one file that is not committed.
@@ -160,6 +243,16 @@ pub enum Command {
     /// Show what the agent has committed, with the risks first.
     Diff {
         /// Give the report as data, one JSON object, with the same content.
+        #[arg(long)]
+        json: bool,
+
+        #[command(flatten)]
+        place: Place,
+    },
+
+    /// Say in numbers what the last run of a stopped yard has left. This is no review.
+    Result {
+        /// Give the result as data, one JSON object, with the same content.
         #[arg(long)]
         json: bool,
 
@@ -188,16 +281,16 @@ pub enum Command {
         #[command(flatten)]
         place: Place,
 
-        /// The name of the run. Without it, the newest run of the yard.
+        /// The name of the run. Without it, the last run of the yard.
         #[arg(long, value_name = "NAME", value_parser = run_name)]
         run: Option<RunId>,
 
-        /// Go on showing each event of a running yard as it happens, until the run ends.
+        /// Go on showing each event as it happens, until the run ends.
         #[arg(long)]
         follow: bool,
 
-        /// With `--follow`: one JSON object for each event, on one line.
-        #[arg(long, requires = "follow")]
+        /// Give one summary, or one object per event with `--follow`.
+        #[arg(long)]
         json: bool,
     },
 
@@ -206,6 +299,36 @@ pub enum Command {
         /// Give the list as data, one JSON object.
         #[arg(long)]
         json: bool,
+    },
+
+    /// List the yards that could go, and remove only the ones you choose.
+    Prune {
+        /// Only list the yards, as without it. Cannot be combined with --yes.
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+
+        /// Give the list, or what was removed, as one JSON object.
+        #[arg(long)]
+        json: bool,
+
+        /// Remove the yards of these review tokens from the list, each only if it is unchanged.
+        #[arg(long)]
+        yes: bool,
+
+        /// Refused in every form: only reviewed yards are removed.
+        #[arg(
+            long,
+            hide = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "",
+            allow_hyphen_values = true
+        )]
+        force: Option<String>,
+
+        /// The review tokens of the yards to remove, from the last line of the list.
+        #[arg(value_name = "TOKEN")]
+        tokens: Vec<String>,
     },
 
     /// Run one command in a running yard, with the same walls and limits as the agent.
@@ -260,10 +383,13 @@ pub enum Command {
         place: Place,
     },
 
-    /// Bring the newest checkpoint of a stopped yard back, exactly.
+    /// Bring the newest checkpoint of a stopped yard back, exactly, or the one that you name. An old copy from a change of branch counts too, while you are on its branch.
     Undo {
         #[command(flatten)]
         place: Place,
+        /// Bring back this saved state instead, by its number, for example `000001`
+        #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
+        checkpoint: Option<u64>,
     },
 
     /// Let the agent push its own branches to GitHub, or not.
@@ -278,13 +404,16 @@ pub enum Command {
         action: KeyAction,
     },
 
-    /// Delete a yard, with its copies and its sign-ins. The logs stay.
+    /// Delete a yard, with its copies, checkpoints and sign-ins. The logs stay.
     Delete {
-        /// Delete it also with work that is nowhere else.
+        /// With `--dry-run`, give the preview as one JSON object.
+        #[arg(long, requires = "dry_run")]
+        json: bool,
+        /// Delete it also with work that is nowhere else. A running yard is still refused.
         #[arg(long)]
         force: bool,
 
-        /// Only say what would go, and whether this would refuse. Changes nothing.
+        /// Only say what would go, and whether this would refuse. Deletes nothing.
         #[arg(long, conflicts_with = "force")]
         dry_run: bool,
 
@@ -292,7 +421,7 @@ pub enum Command {
         place: Place,
     },
 
-    /// Ubuntu only: install the small rule and the helper that build the walls. Asks for your password.
+    /// Ubuntu only: install the small rule and the helper that build the walls. Asks for your password. Refused on WSL 2; `--remove` still works there.
     Setup {
         /// Take the rule and the helper away again.
         #[arg(long)]
@@ -329,6 +458,10 @@ pub enum Command {
     #[command(hide = true)]
     InternalRuleCheck,
 
+    /// Internal role: the harmless attempts of `sandyard prove`, outside and in its own yard.
+    #[command(name = "internal-prove", hide = true)]
+    InternalProve(prove::attempts::Planted),
+
     /// Internal role: the process of a run that hands names below `sandyard.internal` to the
     /// services behind them.
     #[command(name = "internal-route", hide = true)]
@@ -351,10 +484,62 @@ pub enum Command {
     },
 }
 
-/// `sandyard push`.
+/// Mutually exclusive operations on approved settings.
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+pub struct ApprovalOptions {
+    /// List approved versions.
+    #[arg(long)]
+    list: bool,
+    /// Remove approval for one SHA-256 digest.
+    #[arg(long, value_name = "DIGEST")]
+    revoke: Option<String>,
+    /// Withdraw all approvals, including approval of absence.
+    #[arg(long)]
+    revoke_all: bool,
+    /// Approve running without a settings file.
+    #[arg(long)]
+    absent: bool,
+}
+
+impl ApprovalOptions {
+    fn action(self) -> crate::project_settings::Approval {
+        use crate::project_settings::Approval;
+        if self.list {
+            Approval::List
+        } else if let Some(digest) = self.revoke {
+            Approval::Revoke(digest)
+        } else if self.revoke_all {
+            Approval::RevokeAll
+        } else if self.absent {
+            Approval::Absent
+        } else {
+            Approval::File
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PushAction {
-    /// Switch pushing on: store the key of your GitHub App, and check the rule of the branch.
+    /// Grant project access to a GitHub App.
+    Grant {
+        /// The ID of the GitHub App.
+        #[arg(long, value_name = "ID")]
+        app_id: String,
+        /// Select the project folder. Defaults to the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+    },
+    /// Revoke project access to a GitHub App.
+    Revoke {
+        /// The ID of the GitHub App.
+        #[arg(long, value_name = "ID")]
+        app_id: String,
+        /// Select the project folder. Defaults to the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+    },
+    /// Switch pushing on: store the key of your GitHub App, check the rule of the branch, and let the yard push and open pull requests. Without `--yard`, for the whole project.
     On {
         /// The ID of your GitHub App. Without it, you are asked.
         #[arg(long, value_name = "ID")]
@@ -364,22 +549,57 @@ pub enum PushAction {
         #[arg(long, value_name = "FILE")]
         key_file: Option<PathBuf>,
 
-        #[command(flatten)]
-        place: Place,
+        /// With `--app-id` and `--key-file`: replace the stored private key of this App after checking the new key at GitHub.
+        #[arg(long)]
+        replace_key: bool,
+
+        /// The folder of your project. Without it, the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+
+        /// The name of the yard. Without it, pushing is for the whole project.
+        #[arg(long, value_name = "NAME", value_parser = yard_name)]
+        yard: Option<YardId>,
     },
 
-    /// Switch pushing off.
+    /// Switch pushing off. The key of the GitHub App stays stored.
     Off {
-        #[command(flatten)]
-        place: Place,
+        /// The folder of your project. Without it, the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+
+        /// The name of the yard. Without it, pushing is switched off for the whole project.
+        #[arg(long, value_name = "NAME", value_parser = yard_name)]
+        yard: Option<YardId>,
     },
 }
 
 /// `sandyard key`.
 #[derive(Debug, Subcommand)]
 pub enum KeyAction {
+    /// Grant project access to a key.
+    Grant {
+        /// The name of the key.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Select the project folder. Defaults to the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+    },
+    /// Revoke project access to a key.
+    Revoke {
+        /// The name of the key.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Select the project folder. Defaults to the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+    },
     /// Store a key, read from the standard input, and bind it to one service.
     Add {
+        /// A project that may use the key. Can be given again. Needed for a new key, an unassigned key, and a key whose secret is gone. Any other key keeps its projects, and these are added.
+        #[arg(long = "project", value_name = "FOLDER")]
+        projects: Vec<PathBuf>,
         /// The name of the key.
         #[arg(value_name = "NAME")]
         name: String,
@@ -388,11 +608,11 @@ pub enum KeyAction {
         #[arg(long, value_name = "HOST")]
         host: String,
 
-        /// The port of that server.
+        /// The port of that server. Port 0 and port 80 are refused.
         #[arg(long, value_name = "PORT", default_value_t = 443)]
         port: u16,
 
-        /// The header that carries the key.
+        /// The header that carries the key. Framing and proxy headers are refused.
         #[arg(long, value_name = "HEADER")]
         header: String,
 
@@ -400,7 +620,7 @@ pub enum KeyAction {
         #[arg(long, value_name = "METHOD")]
         method: Vec<String>,
 
-        /// The beginning of a path that the key may be used for. Can be given again.
+        /// The beginning of a path that the key may be used for. Can be given again. `/` alone is refused.
         #[arg(long, value_name = "PREFIX", required = true)]
         path: Vec<String>,
     },
@@ -413,17 +633,21 @@ pub enum KeyAction {
     },
 
     /// List the names and bindings of the keys. Never a key.
-    Ls,
+    Ls {
+        /// Give the list as data, one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Command {
     fn place(&self) -> Option<&Place> {
         match self {
-            Self::Run { place, .. }
+            Self::Sync { place }
             | Self::Allow { place, .. }
-            | Self::Deny { place, .. }
             | Self::Admit { place, .. }
             | Self::Diff { place, .. }
+            | Self::Result { place, .. }
             | Self::Land { place }
             | Self::Stop { place, .. }
             | Self::Log { place, .. }
@@ -433,11 +657,8 @@ impl Command {
             | Self::Publish { place, .. }
             | Self::Unpublish { place, .. }
             | Self::Checkpoint { place }
-            | Self::Undo { place }
+            | Self::Undo { place, .. }
             | Self::Delete { place, .. } => Some(place),
-            Self::Push {
-                action: PushAction::On { place, .. } | PushAction::Off { place },
-            } => Some(place),
             _ => None,
         }
     }
@@ -458,7 +679,34 @@ pub fn parse_and_dispatch() -> i32 {
     }
     let paths = match SandyardPaths::from_env() {
         Ok(p) => p,
-        Err(refusal) => return write_refusal(&refusal, &mut stderr),
+        Err(refusal) => {
+            if preview_requested(std::env::args_os()) {
+                return write_refusal(&run::preview::refusal(refusal), &mut stderr);
+            }
+            // Path discovery can fail before dispatch. Only a valid single-object
+            // request has a report channel, never a clap error or a follow stream.
+            if let Ok(Cli {
+                command:
+                    Command::Check { json: true }
+                    | Command::Prove { json: true, .. }
+                    | Command::Key {
+                        action: KeyAction::Ls { json: true },
+                    }
+                    | Command::Delete { json: true, .. }
+                    | Command::Result { json: true, .. }
+                    | Command::Log {
+                        json: true,
+                        follow: false,
+                        ..
+                    },
+                ..
+            }) = Cli::try_parse()
+            {
+                return crate::json_commands::refused(refusal)
+                    .unwrap_or_else(|e| write_refusal(&e, &mut stderr));
+            }
+            return write_refusal(&refusal, &mut stderr);
+        }
     };
     run_with_args(std::env::args_os(), &paths, &mut stdout, &mut stderr)
 }
@@ -470,6 +718,124 @@ where
     T: Into<OsString> + Clone,
 {
     Cli::try_parse_from(itr)
+}
+
+/// Whether a command line of `prune` that cannot be read asked for `--json`, as one that it can
+/// read would: by the flag, and only before any `--`, after which the same word would be a
+/// review token.
+fn prune_json_requested(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(2)
+        .take_while(|word| word.as_encoded_bytes() != b"--")
+        .any(|word| {
+            let word = word.as_encoded_bytes();
+            word == b"--json" || word.starts_with(b"--json=")
+        })
+}
+
+/// A refusal of `sandyard prune` before anything is looked at. It always goes to `stderr`, with
+/// `--json` also as one JSON object to `stdout`, and it ends the command with
+/// [`crate::prune::USAGE_EXIT_CODE`].
+fn refuse_prune(refusal: Refusal, json: bool, stderr: &mut impl Write) -> i32 {
+    if json {
+        let _ = crate::json_commands::refused(refusal.clone());
+    }
+    write_refusal(&refusal, stderr);
+    crate::prune::USAGE_EXIT_CODE
+}
+
+// Even when clap stops at an earlier bad argument, its diagnostic may contain values.
+// After the separator the same word belongs to the command inside the yard.
+fn preview_requested(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
+    let mut words = args.into_iter().skip(1);
+    words.next().is_some_and(|w| w.as_ref() == "run")
+        && words.take_while(|w| w.as_ref() != "--").any(|w| {
+            let word = w.as_ref();
+            word == "--dry-run" || word.as_encoded_bytes().starts_with(b"--dry-run=")
+        })
+}
+
+/// The agent of a `sandyard run` that the parser refused for the `-p` behind its name: then the
+/// owner most likely meant the agent's own `-p`. The refused one is the first `-p` or `--publish`
+/// before `--` whose value is missing or no port, as the parser reads them in order. Nothing for
+/// `--publish` written out, or for a `-p` before the agent.
+fn agent_of_refused_p(args: &[OsString], err: &clap::Error) -> Option<PresetKind> {
+    use clap::error::{ContextKind, ContextValue};
+    use clap::{CommandFactory, ValueEnum};
+    if args.get(1).is_none_or(|word| word != "run")
+        || !matches!(
+            err.kind(),
+            ErrorKind::InvalidValue | ErrorKind::ValueValidation
+        )
+        || !matches!(
+            err.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(arg)) if arg.starts_with("--publish ")
+        )
+    {
+        return None;
+    }
+    let words: Vec<&[u8]> = args[2..]
+        .iter()
+        .map(|word| word.as_encoded_bytes())
+        .take_while(|word| *word != b"--")
+        .collect();
+    // Whether the value of a publish option, joined to it or else the next word, is refused. A
+    // word that starts with `-` is no value for the parser. The index moves past a value it takes.
+    let refused = |joined: Option<&[u8]>, at: &mut usize| {
+        let value = joined.or_else(|| {
+            let next = words
+                .get(*at + 1)
+                .filter(|n| *n == b"-" || !n.starts_with(b"-"))?;
+            *at += 1;
+            Some(next)
+        });
+        value
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .is_none_or(|value| value.parse::<PublishSpec>().is_err())
+    };
+    // The parser itself says which other options take a value, so a new one cannot be forgotten.
+    let cli = Cli::command();
+    let run = cli.find_subcommand("run")?;
+    let takes_value = |is_it: &dyn Fn(&clap::Arg) -> bool| {
+        run.get_arguments()
+            .any(|arg| arg.get_action().takes_values() && is_it(arg))
+    };
+    let mut agent = None;
+    let mut positional = false;
+    let mut at = 0;
+    while let Some(&word) = words.get(at) {
+        if let Some(long) = word.strip_prefix(b"--") {
+            let mut parts = long.splitn(2, |b| *b == b'=');
+            let (name, joined) = (parts.next().unwrap_or_default(), parts.next());
+            if name == b"publish" {
+                if refused(joined, &mut at) {
+                    return None;
+                }
+            } else if joined.is_none()
+                && takes_value(&|arg| arg.get_long().is_some_and(|l| l.as_bytes() == name))
+            {
+                at += 1;
+            }
+        } else if let [b'-', short, rest @ ..] = word {
+            if *short == b'p' {
+                let joined = (!rest.is_empty()).then(|| rest.strip_prefix(b"=").unwrap_or(rest));
+                if refused(joined, &mut at) {
+                    return agent;
+                }
+            } else if rest.is_empty()
+                && takes_value(&|arg| arg.get_short() == Some(char::from(*short)))
+            {
+                at += 1;
+            }
+        } else if !positional {
+            positional = true;
+            agent = std::str::from_utf8(word)
+                .ok()
+                .and_then(|word| PresetKind::from_str(word, false).ok());
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Parses and executes `argv`, preserving `--help`/`--version` (exit 0), converting every invalid
@@ -487,11 +853,39 @@ where
 {
     let raw_args: Vec<OsString> = argv.into_iter().map(Into::into).collect();
     match Cli::try_parse_from(&raw_args) {
-        Ok(cli) => dispatch_to(cli, paths, stderr),
+        Ok(cli) => match dispatch_with_output(cli, paths, stdout, stderr, None) {
+            Ok(code) => code,
+            Err(refusal) => write_refusal(&refusal, stderr),
+        },
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
                 let _ = write!(stdout, "{err}");
                 0
+            }
+            _ if preview_requested(&raw_args) => {
+                let refusal = Refusal::new(RefusalKind::InvalidCommand, "");
+                write_refusal(&run::preview::refusal(refusal), stderr)
+            }
+            _ if let Some(agent) = agent_of_refused_p(&raw_args, &err) => {
+                let text = err.to_string();
+                let text = text.strip_prefix("error: ").unwrap_or(&text);
+                let detail = escape_control_chars(text.trim_end(), true);
+                let refusal = Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(format!(
+                    "Words for the agent itself come after --, as in: sandyard run {agent} -- -p ..."
+                ));
+                write_refusal(&refusal, stderr)
+            }
+            // Every command line of `prune` that it cannot read is refused before anything is
+            // looked at, as one it can read and refuses.
+            _ if raw_args.get(1).is_some_and(|word| word == "prune") => {
+                let text = err.to_string();
+                let text = text.strip_prefix("error: ").unwrap_or(&text);
+                let detail = escape_control_chars(text.trim_end(), true);
+                let refusal = Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(
+                    "Nothing was looked at or removed. To see the list: sandyard prune. To remove \
+                     the yards that it shows as could go: sandyard prune --yes TOKEN...",
+                );
+                refuse_prune(refusal, prune_json_requested(&raw_args), stderr)
             }
             // The bare word `sandyard`.
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
@@ -502,7 +896,51 @@ where
                 let text = err.to_string();
                 let text = text.strip_prefix("error: ").unwrap_or(&text);
                 let detail = escape_control_chars(text.trim_end(), true);
-                write_refusal(&Refusal::new(RefusalKind::InvalidCommand, detail), stderr)
+                write_refusal(
+                    &Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(
+                        "`sandyard --help` lists the commands. `sandyard COMMAND --help` lists the options of that command.",
+                    ),
+                    stderr,
+                )
+            }
+        },
+    }
+}
+
+/// The same command path as [`run_with_args`], looking at made-up kernel files.
+#[cfg(test)]
+fn run_with_args_on<I, T>(
+    argv: I,
+    paths: &SandyardPaths,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    signs: WslSigns<'_>,
+) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let raw_args: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+    match Cli::try_parse_from(&raw_args) {
+        Ok(cli) => match dispatch_with_output(cli, paths, stdout, stderr, Some(signs)) {
+            Ok(code) => code,
+            Err(refusal) => write_refusal(&refusal, stderr),
+        },
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                let _ = write!(stdout, "{err}");
+                0
+            }
+            _ => {
+                let text = err.to_string();
+                let text = text.strip_prefix("error: ").unwrap_or(&text);
+                let detail = escape_control_chars(text.trim_end(), true);
+                write_refusal(
+                    &Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(
+                        "`sandyard --help` lists the commands. `sandyard COMMAND --help` lists the options of that command.",
+                    ),
+                    stderr,
+                )
             }
         },
     }
@@ -545,11 +983,12 @@ pub fn outcome_exit_code(outcome: RunOutcome, stderr: &mut impl Write) -> i32 {
 
 /// What of a `sandyard run` is typed again in a message that offers `--resolve`.
 struct Typed<'a> {
-    options: [(&'a str, Option<String>); 7],
+    run_options: &'a crate::types::RunOptions,
+    options: [(&'a str, Option<OsString>); 7],
     unattended: bool,
     live: bool,
     /// The whole paths.
-    read_only: Vec<String>,
+    read_only: Vec<PathBuf>,
     env: &'a [String],
     preset: Option<PresetKind>,
     command: &'a [String],
@@ -559,6 +998,7 @@ struct Typed<'a> {
 /// would not stand there as it was typed, so dots take its place.
 fn with_resolve(typed: Typed) -> String {
     let Typed {
+        run_options,
         options,
         unattended,
         live,
@@ -570,11 +1010,24 @@ fn with_resolve(typed: Typed) -> String {
     let mut words = vec!["sandyard run --resolve".to_owned()];
     words.extend(unattended.then(|| "--unattended".into()));
     words.extend(live.then(|| "--live".into()));
+    words.extend(run_options.no_live.then(|| "--no-live".into()));
+    words.extend(run_options.no_publish.then(|| "--no-publish".into()));
+    for key in &run_options.skip_key {
+        words.push(format!("--skip-key {}", shell_word(key)));
+    }
+    for spec in &run_options.publish {
+        let prefix = spec
+            .host_port
+            .map(|port| format!("{port}:"))
+            .unwrap_or_default();
+        words.push(format!("-p {prefix}{}", spec.yard_port));
+    }
     for (name, value) in options {
-        words.extend(value.map(|value| format!("{name} {}", shell_word(&value))));
+        words.extend(value.map(|value| format!("{name} {}", shell_name(value.as_bytes()))));
     }
     for folder in read_only {
-        words.push(format!("--read-only {}", shell_word(&folder)));
+        let folder = shell_name(folder.as_os_str().as_bytes());
+        words.push(format!("--read-only {folder}"));
     }
     for variable in env {
         words.push(format!("-e {}", shell_word(variable)));
@@ -583,10 +1036,19 @@ fn with_resolve(typed: Typed) -> String {
     if !command.is_empty() {
         let typed: Vec<_> = command.iter().map(|word| shell_word(word)).collect();
         let typed = typed.join(" ");
-        let is_plain = typed.len() <= 300 && escape_control_chars(&typed, false) == typed;
+        let as_typed = |word: &String| escape_control_chars(word, false) == *word;
+        let is_plain = typed.len() <= 300 && command.iter().all(as_typed);
         words.push(format!("-- {}", if is_plain { &typed } else { "..." }));
     }
     words.join(" ")
+}
+
+pub(crate) fn check_status(report: &crate::types::CheckReport) -> i32 {
+    if report.all_passed() {
+        0
+    } else {
+        REFUSAL_EXIT_CODE
+    }
 }
 
 /// Dispatches a parsed CLI command and returns either an exit code or a [`Refusal`].
@@ -595,92 +1057,281 @@ pub fn dispatch_result(
     paths: &SandyardPaths,
     stderr: &mut impl Write,
 ) -> SandyardResult<i32> {
+    dispatch_with_output(cli, paths, &mut io::stdout(), stderr, None)
+}
+
+/// Made-up kernel files for a test. A finished program always reads this computer.
+type WslSigns<'a> = (&'a Path, &'a Path);
+
+fn refuse_wsl_from(signs: Option<WslSigns<'_>>) -> SandyardResult<()> {
+    match signs {
+        Some((osrelease, version)) => check::refuse_wsl_at(osrelease, version),
+        None => check::refuse_wsl(),
+    }
+}
+
+/// Whether the command takes what it finds in the owner's folders for the owner's own. The others help
+/// the owner out of a wrong environment, or are a part of a run that has already started. A new
+/// command has to be named here.
+fn believes(command: &Command) -> bool {
+    match command {
+        Command::Run { .. }
+        | Command::Check { .. }
+        | Command::Prove { .. }
+        | Command::Approve { .. }
+        | Command::Sync { .. }
+        | Command::Allow { .. }
+        | Command::Deny { .. }
+        | Command::Admit { .. }
+        | Command::Diff { .. }
+        | Command::Result { .. }
+        | Command::Land { .. }
+        | Command::Prune { .. }
+        | Command::Exec { .. }
+        | Command::Shell { .. }
+        | Command::Attach { .. }
+        | Command::Publish { .. }
+        | Command::Unpublish { .. }
+        | Command::Checkpoint { .. }
+        | Command::Undo { .. }
+        | Command::Push { .. }
+        | Command::Key { .. }
+        | Command::Delete { force: false, .. }
+        | Command::Setup { remove: false } => true,
+        Command::Stop { .. }
+        | Command::Delete { force: true, .. }
+        | Command::Ls { .. }
+        | Command::Log { .. }
+        | Command::Setup { remove: true }
+        | Command::InternalOffline
+        | Command::InternalSupervisor { .. }
+        | Command::InternalCleanup { .. }
+        | Command::InternalFilter { .. }
+        | Command::InternalRuleCheck
+        | Command::InternalRoute { .. }
+        | Command::InternalStarter { .. }
+        | Command::InternalProve(_) => false,
+    }
+}
+
+fn dispatch_with_output(
+    cli: Cli,
+    paths: &SandyardPaths,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    signs: Option<WslSigns<'_>>,
+) -> SandyardResult<i32> {
+    // Before a check, a proof, a setup, a start or a preview asks, changes or starts anything.
+    match &cli.command {
+        Command::Check { json: true } | Command::Prove { json: true, .. } => {
+            if let Err(refusal) = refuse_wsl_from(signs) {
+                return crate::json_commands::refused_to(stdout, refusal);
+            }
+        }
+        Command::Check { json: false }
+        | Command::Prove { json: false, .. }
+        | Command::Run { .. }
+        | Command::Setup { remove: false } => {
+            refuse_wsl_from(signs)?;
+        }
+        _ => {}
+    }
+    // The same for the folders that Sandyard believes.
+    let is_delete = matches!(cli.command, Command::Delete { .. });
+    // The refusal of a `delete` names a command, which is about what was chosen.
+    if let Command::Delete { place, .. } = &cli.command {
+        printed::set_project(place.project.as_deref());
+        printed::set_yard(place.yard.clone());
+    }
+    if believes(&cli.command)
+        && let Err(refusal) = crate::yards::refuse_own_folder_in_a_yard(paths, is_delete)
+    {
+        return match &cli.command {
+            Command::Run { dry_run: true, .. } => Err(run::preview::refusal(refusal)),
+            Command::Prune { json, .. } => Ok(refuse_prune(refusal, *json, stderr)),
+            Command::Check { json: true }
+            | Command::Prove { json: true, .. }
+            | Command::Delete { json: true, .. }
+            | Command::Result { json: true, .. }
+            | Command::Key {
+                action: KeyAction::Ls { json: true },
+            } => crate::json_commands::refused_to(stdout, refusal),
+            _ => Err(refusal),
+        };
+    }
     // `run` and `delete` do this themselves, at the right place.
-    if let Command::Admit { .. } | Command::Diff { .. } | Command::Land { .. } = cli.command {
+    if let Command::Admit { .. }
+    | Command::Diff { .. }
+    | Command::Result { .. }
+    | Command::Land { .. } = cli.command
+    {
         run::clean_up(paths);
     }
     if let Some(place) = cli.command.place() {
         printed::set_project(place.project.as_deref());
+    } else if let Command::Run { project, .. }
+    | Command::Approve { project, .. }
+    | Command::Deny { project, .. }
+    | Command::Push {
+        action: PushAction::On { project, .. } | PushAction::Off { project, .. },
+    } = &cli.command
+    {
+        printed::set_project(project.as_deref());
     }
+    let guard = match &cli.command {
+        Command::Key {
+            action: KeyAction::Ls { json },
+        } => match crate::upgrade::before(paths, crate::upgrade::Operation::Read) {
+            Err(e) if *json => return crate::json_commands::refused(e),
+            other => other?,
+        },
+        Command::Key { .. } | Command::Push { .. } => {
+            crate::upgrade::before(paths, crate::upgrade::Operation::Credentials)?
+        }
+        _ => None,
+    };
     match cli.command {
         Command::Run {
+            dry_run,
             unattended,
             memory,
             max_processes,
             cpus,
             time_limit,
-            place,
+            project,
+            yard,
             resolve,
             live,
+            options: run_options,
             read_only,
             env,
             detach_keys,
             preset,
             command,
         } => {
-            // The whole path, as in `printed`.
-            let whole = |p: &PathBuf| {
-                let whole = std::path::absolute(p).unwrap_or(p.clone());
-                String::from(whole.to_string_lossy())
+            let resolve_command = if dry_run {
+                String::new()
+            } else {
+                // The whole path, as in `printed`.
+                let whole = |p: &PathBuf| std::path::absolute(p).unwrap_or(p.clone());
+                let number = |n: String| OsString::from(n);
+                with_resolve(Typed {
+                    run_options: &run_options,
+                    options: [
+                        ("--memory", memory.clone().map(Into::into)),
+                        (
+                            "--max-processes",
+                            max_processes.map(|n| number(n.to_string())),
+                        ),
+                        ("--cpus", cpus.map(|n| number(n.to_string()))),
+                        ("--time-limit", time_limit.clone().map(Into::into)),
+                        ("--project", project.as_ref().map(whole).map(Into::into)),
+                        ("--yard", yard.as_ref().map(|y| number(y.to_string()))),
+                        ("--detach-keys", detach_keys.clone().map(Into::into)),
+                    ],
+                    unattended,
+                    live,
+                    read_only: read_only.iter().map(whole).collect(),
+                    env: &env,
+                    preset,
+                    command: &command,
+                })
             };
-            let resolve_command = with_resolve(Typed {
-                options: [
-                    ("--memory", memory.clone()),
-                    ("--max-processes", max_processes.map(|n| n.to_string())),
-                    ("--cpus", cpus.map(|n| n.to_string())),
-                    ("--time-limit", time_limit.clone()),
-                    ("--project", place.project.as_ref().map(whole)),
-                    ("--yard", place.yard.as_ref().map(ToString::to_string)),
-                    ("--detach-keys", detach_keys.clone()),
-                ],
-                unattended,
-                live,
-                read_only: read_only.iter().map(whole).collect(),
-                env: &env,
-                preset,
-                command: &command,
-            });
-            let project_dir = resolve_project_dir(place.project)?;
-            let overrides = parse_run_overrides(memory, max_processes, cpus, time_limit)?;
+            let on_error = |e| if dry_run { run::preview::refusal(e) } else { e };
+            let project_dir = resolve_project_dir(project).map_err(on_error)?;
+            let overrides =
+                parse_run_overrides(memory, max_processes, cpus, time_limit).map_err(on_error)?;
             let request = RunRequest {
                 project_dir,
                 preset,
                 command,
-                yard: place.yard,
+                yard,
                 unattended_flag: unattended,
                 overrides,
                 resolve,
                 resolve_command,
                 live,
+                options: *run_options,
                 read_only,
                 env,
                 detach_keys,
             };
+            if dry_run {
+                return run::preview::show(paths, request, stdout).map_err(on_error);
+            }
             let outcome = run::run_command(paths, request)?;
             Ok(outcome_exit_code(outcome, stderr))
         }
-        Command::Check => {
+        Command::Approve { project, action } => {
+            crate::project_settings::run_approve(paths, project.as_deref(), action.action())
+        }
+        Command::Sync { place } => crate::sync::run_sync(paths, place.project(), place.yard()),
+        Command::Check { json: true } => crate::json_commands::check(paths),
+        Command::Check { json: false } => {
             let report = check::run_check_command(paths)?;
-            if report.all_passed() {
-                Ok(0)
-            } else {
-                Ok(REFUSAL_EXIT_CODE)
-            }
+            Ok(check_status(&report))
+        }
+        Command::Prove {
+            json: true,
+            server,
+            ten,
+            yes,
+        } => {
+            let ten = ten.then_some(yes);
+            crate::json_commands::prove(paths, version(), server.as_deref(), ten)
+        }
+        Command::Prove {
+            json: false,
+            server,
+            ten,
+            yes,
+        } => {
+            let server = server.as_deref();
+            let report = match ten {
+                true => prove::collect_with_ten(paths, version(), server, yes)?,
+                false => prove::collect(paths, version(), server)?,
+            };
+            prove::say(&report);
+            Ok(report.status())
         }
         Command::Allow {
             target,
             global,
             place,
+            until_stop,
+            run,
         } => {
-            control::run_allow_command(paths, &target, global, place.project(), place.yard())?;
+            if until_stop != run.is_some()
+                || (until_stop || run.is_some())
+                    && (global || place.project().is_some() || place.yard().is_some())
+            {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    "`--until-stop` needs `--run NAME`, `--run NAME` needs `--until-stop`, and neither \
+                     goes with `--global`, `--project` or `--yard`.",
+                ));
+            }
+            if let Some(run) = run {
+                let server = control::run_allow_until_stop_command(
+                    paths,
+                    &target,
+                    &run,
+                    &mut std::io::stdin().lock(),
+                    stderr,
+                )?;
+                println!("Open until run {run} stops: {server}.");
+            } else {
+                control::run_allow_command(paths, &target, global, place.project(), place.yard())?;
+            }
             Ok(0)
         }
         Command::Deny {
             target,
             global,
-            place,
+            project,
+            yard,
         } => {
-            control::run_deny_command(paths, &target, global, place.project(), place.yard())?;
+            control::run_deny_command(paths, &target, global, project.as_deref(), yard.as_ref())?;
             Ok(0)
         }
         Command::Admit { file, place } => {
@@ -690,6 +1341,14 @@ pub fn dispatch_result(
         Command::Diff { place, json } => {
             let (project, yard) = (place.project.as_deref(), place.yard.as_ref());
             let _report = report::run_diff_command(paths, project, yard, json)?;
+            Ok(0)
+        }
+        Command::Result { place, json } => {
+            let (project, yard) = (place.project(), place.yard());
+            if json {
+                return crate::json_commands::result(paths, project, yard);
+            }
+            crate::result::run_result_command(paths, project, yard)?;
             Ok(0)
         }
         Command::Land { place } => {
@@ -717,6 +1376,12 @@ pub fn dispatch_result(
             follow::run_follow_command(paths, project, yard, run.as_ref(), json)?;
             Ok(0)
         }
+        Command::Log {
+            place,
+            run,
+            json: true,
+            follow: false,
+        } => crate::json_commands::summary(paths, place.project(), place.yard(), run.as_ref()),
         Command::Log { place, run, .. } => {
             log::run_log_command(
                 paths,
@@ -730,6 +1395,18 @@ pub fn dispatch_result(
             ls::run_ls_command(paths, json)?;
             Ok(0)
         }
+        Command::Prune {
+            dry_run,
+            json,
+            yes,
+            force,
+            tokens,
+        } => match crate::prune::request(dry_run, yes, force.is_some(), &tokens) {
+            Err(refusal) => Ok(refuse_prune(refusal, json, stderr)),
+            Ok(None) => crate::prune::run_prune_command(paths, json).map(|()| 0),
+            Ok(Some(tokens)) if json => crate::json_commands::prune_removal(paths, &tokens),
+            Ok(Some(tokens)) => crate::prune::run_removal(paths, &tokens),
+        },
         Command::Exec { place, command } => {
             session::run_exec_command(paths, &command, place.project(), place.yard())
         }
@@ -751,32 +1428,77 @@ pub fn dispatch_result(
             checkpoint::run_checkpoint_command(paths, place.project(), place.yard())?;
             Ok(0)
         }
-        Command::Undo { place } => {
-            checkpoint::run_undo_command(paths, place.project(), place.yard())?;
+        Command::Undo { place, checkpoint } => {
+            checkpoint::run_undo_command(paths, place.project(), place.yard(), checkpoint)?;
             Ok(0)
         }
+        Command::Push {
+            action: PushAction::Grant { app_id, project },
+        } => crate::app_commands::change_with_guard(
+            paths,
+            guard.as_ref(),
+            &app_id,
+            project.as_deref(),
+            crate::types::GrantChange::Grant,
+        ),
+        Command::Push {
+            action: PushAction::Revoke { app_id, project },
+        } => crate::app_commands::change_with_guard(
+            paths,
+            guard.as_ref(),
+            &app_id,
+            project.as_deref(),
+            crate::types::GrantChange::Revoke,
+        ),
         Command::Push {
             action:
                 PushAction::On {
                     app_id,
                     key_file,
-                    place,
+                    replace_key,
+                    project,
+                    yard,
                 },
         } => {
-            let (project, yard) = (place.project(), place.yard());
             let (id, file) = (app_id.as_deref(), key_file.as_deref());
-            push::github::run_push_on(paths, id, file, project, yard)?;
+            push::github::run_push_on_command(
+                paths,
+                guard.as_ref(),
+                id,
+                file,
+                replace_key,
+                project.as_deref(),
+                yard.as_ref(),
+            )?;
             Ok(0)
         }
         Command::Push {
-            action: PushAction::Off { place },
+            action: PushAction::Off { project, yard },
         } => {
-            push::github::run_push_off(paths, place.project(), place.yard())?;
+            push::github::run_push_off_command(
+                paths,
+                guard.as_ref(),
+                project.as_deref(),
+                yard.as_ref(),
+            )?;
             Ok(0)
         }
         Command::Key { action } => {
             match action {
+                KeyAction::Grant { name, project } => crate::key_commands::change(
+                    paths,
+                    &name,
+                    project.as_deref(),
+                    crate::types::GrantChange::Grant,
+                )?,
+                KeyAction::Revoke { name, project } => crate::key_commands::change(
+                    paths,
+                    &name,
+                    project.as_deref(),
+                    crate::types::GrantChange::Revoke,
+                )?,
                 KeyAction::Add {
+                    projects,
                     name,
                     host,
                     port,
@@ -792,14 +1514,19 @@ pub fn dispatch_result(
                         methods: method,
                         paths: path,
                     };
-                    keys::run_key_add(paths, &binding)?;
+                    crate::key_commands::add(paths, &binding, &projects)?;
                 }
                 KeyAction::Rm { name } => keys::run_key_rm(paths, &name)?,
-                KeyAction::Ls => keys::run_key_ls(paths)?,
+                KeyAction::Ls { json: true } => return crate::json_commands::keys(paths),
+                KeyAction::Ls { json: false } => keys::run_key_ls(paths)?,
             }
             Ok(0)
         }
         Command::Delete {
+            json: true, place, ..
+        } => crate::json_commands::preview(paths, place.project(), place.yard()),
+        Command::Delete {
+            json: false,
             force,
             dry_run,
             place,
@@ -814,6 +1541,13 @@ pub fn dispatch_result(
             Ok(0)
         }
         Command::Setup { remove } => {
+            // Ubuntu setup asks for a password. A test that only needs to know whether the
+            // command went on past the WSL gate holds it here.
+            #[cfg(test)]
+            if tests::setup_is_held() {
+                tests::setup_was_reached(remove);
+                return Ok(0);
+            }
             setup::run_setup_command(remove)?;
             Ok(0)
         }
@@ -845,6 +1579,7 @@ pub fn dispatch_result(
             Ok(0)
         }
         Command::InternalRuleCheck => supervisor::rule_check_role(),
+        Command::InternalProve(planted) => Ok(prove::attempts::role(&planted)),
         Command::InternalRoute {
             spec,
             handoff_fd,
@@ -888,7 +1623,7 @@ fn resolve_project_dir(project: Option<PathBuf>) -> SandyardResult<PathBuf> {
     }
 }
 
-fn parse_run_overrides(
+pub fn parse_run_overrides(
     memory: Option<String>,
     max_processes: Option<u32>,
     cpus: Option<f64>,
@@ -899,6 +1634,17 @@ fn parse_run_overrides(
         return Err(Refusal::new(
             RefusalKind::InvalidRules,
             "`--max-processes` must be greater than zero.",
+        ));
+    }
+    if let Some(n) = max_processes
+        && n < crate::rules::MIN_MAX_PROCESSES
+    {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "`--max-processes` must be at least {}.",
+                crate::rules::MIN_MAX_PROCESSES
+            ),
         ));
     }
     let cpu_quota_percent = cpus.map(parse_cpus).transpose()?;
@@ -967,10 +1713,52 @@ pub fn parse_cpus(cpus: f64) -> SandyardResult<u32> {
     Ok((cpus * 100.0).round() as u32)
 }
 
+/// Keep the refusal checks beside the code that will implement each command.
+#[cfg(test)]
+pub(crate) fn assert_not_built(args: &str) {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let paths = SandyardPaths::with_base(dir.path());
+    // This makes the only folder there, for its lock.
+    crate::upgrade::require(&paths).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = run_with_args(
+        std::iter::once("sandyard").chain(args.split_whitespace()),
+        &paths,
+        &mut out,
+        &mut err,
+    );
+    let text = String::from_utf8(err).unwrap();
+    assert_eq!(status, 69, "{args}: {text}");
+    assert!(
+        text.starts_with("sandyard: refused: not-built\n"),
+        "{args}: {text}"
+    );
+    assert!(!text.contains("private-marker"));
+    assert!(out.is_empty(), "{args}");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1, "{args}");
+    let data = paths.yards_dir.parent().unwrap();
+    assert_eq!(data.read_dir().unwrap().count(), 1, "{args}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{EndReason, NonoAuditStatus, RunEnd};
+    use std::cell::Cell;
+    use std::fs;
+
+    thread_local! {
+        static HOLD_SETUP: Cell<bool> = const { Cell::new(false) };
+        static SETUP_REACHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn setup_is_held() -> bool {
+        HOLD_SETUP.get()
+    }
+
+    pub(super) fn setup_was_reached(_remove: bool) {
+        SETUP_REACHED.set(true);
+    }
 
     /// The owner can copy this command, so it must mean the same as the one that was typed.
     #[test]
@@ -979,8 +1767,9 @@ mod tests {
             let words = ["sandyard", "run"].iter().chain(typed);
             let Command::Run {
                 unattended,
-                place,
+                yard,
                 live,
+                options: run_options,
                 read_only,
                 env,
                 detach_keys,
@@ -993,21 +1782,36 @@ mod tests {
             };
             let mut options =
                 ["--memory", "", "", "", "--project", "--yard", ""].map(|n| (n, None));
-            options[5].1 = place.yard.map(|yard| yard.to_string());
-            options[6] = ("--detach-keys", detach_keys);
+            options[5].1 = yard.map(|yard| yard.to_string().into());
+            options[6] = ("--detach-keys", detach_keys.map(Into::into));
             with_resolve(Typed {
+                run_options: &run_options,
                 options,
                 unattended,
                 live,
-                read_only: read_only
-                    .iter()
-                    .map(|p| p.to_string_lossy().into())
-                    .collect(),
+                read_only,
                 env: &env,
                 preset,
                 command: &command,
             })
         };
+        assert_eq!(
+            named(&[
+                "--skip-key",
+                "model",
+                "--no-live",
+                "-p",
+                "4000:80",
+                "-p",
+                "81",
+                "claude"
+            ]),
+            "sandyard run --resolve --no-live --skip-key model -p 4000:80 -p 81 claude"
+        );
+        assert_eq!(
+            named(&["--no-publish", "claude"]),
+            "sandyard run --resolve --no-publish claude"
+        );
         assert_eq!(named(&["claude"]), "sandyard run --resolve claude");
         assert_eq!(
             named(&["codex", "--yard", "a", "--unattended"]),
@@ -1035,10 +1839,22 @@ mod tests {
             named(&["--detach-keys", "ctrl-p,ctrl-q", "--yard", "a", "codex"]),
             "sandyard run --resolve --yard a --detach-keys 'ctrl-p,ctrl-q' codex"
         );
+        assert_eq!(
+            named(&["--read-only", "/a\u{202e}b", "codex"]),
+            r"sandyard run --resolve --read-only $'/a\xe2\x80\xaeb' codex"
+        );
         let long = "x".repeat(400);
         for word in ["a\nb", "a\tb", "\u{1b}[2J", "\u{202e}", &long] {
             assert_eq!(named(&["--", word]), "sandyard run --resolve -- ...");
         }
+    }
+
+    /// `setup` asks for a password, so tests/own_folders.rs does not start it.
+    #[test]
+    fn setup_asks_about_the_folders_and_its_removal_does_not() {
+        let asks = |words: &[&str]| believes(&parse_args(words).unwrap().command);
+        assert!(asks(&["sandyard", "setup"]));
+        assert!(!asks(&["sandyard", "setup", "--remove"]));
     }
 
     fn test_paths() -> (tempfile::TempDir, SandyardPaths) {
@@ -1102,6 +1918,8 @@ mod tests {
             ],
             &["sandyard", "deny", "example.com:8443", "--global"],
             &["sandyard", "diff", "--json"],
+            &["sandyard", "result"],
+            &["sandyard", "result", "--json", "--yard", "yard-1"],
             &["sandyard", "log", "--follow", "--json"],
             &["sandyard", "log", "--follow", "--run", "run-1"],
             &["sandyard", "ls"],
@@ -1188,7 +2006,7 @@ mod tests {
         assert!(parse_args(["sandyard", "check", "--project", "."]).is_err());
         // Each of these is a mistake of the command line, and not a command that is not built.
         for bad in [
-            &["sandyard", "log", "--json"][..],
+            &["sandyard", "delete", "--json"][..],
             &["sandyard", "exec"],
             &["sandyard", "publish", "0"],
             &["sandyard", "publish", "70000"],
@@ -1232,19 +2050,68 @@ mod tests {
         }
     }
 
-    /// The commands and options that are not built yet say it in the file that they belong to,
-    /// with [`assert_not_built`]. `run` has no option of that kind now.
     #[test]
     fn a_refusal_is_not_a_command_that_is_not_built() {
         // A real refusal is not "not built", and a real mistake of the command line neither.
         assert_ne!(NOT_BUILT_EXIT_CODE, REFUSAL_EXIT_CODE);
         assert_ne!(NOT_BUILT_EXIT_CODE, 0);
-        let (code, _, err) = said(&["log", "--json"]);
+        let (code, _, err) = said(&["delete", "--json"]);
         assert_eq!(code, REFUSAL_EXIT_CODE, "{err}");
         assert!(
             err.starts_with("sandyard: refused: invalid-command\n"),
             "{err}"
         );
+    }
+
+    /// Every command and option whose help says "not built yet", each with a command line that
+    /// uses it. Each command line must answer `not-built` today, and nothing else may say so.
+    const NOT_BUILT_HELP: &[(&str, &str)] = &[];
+
+    #[test]
+    fn not_built_help_names_exactly_the_commands_that_answer_not_built() {
+        use clap::CommandFactory;
+
+        const WORDS: &str = "not built yet";
+        // `prefix` is the command path, such as `key add`; empty for the program itself.
+        fn walk(command: &clap::Command, prefix: &str, found: &mut Vec<String>) {
+            let says = |text: Option<&clap::builder::StyledStr>| {
+                text.is_some_and(|t| t.to_string().contains(WORDS))
+            };
+            let join = |word: &str| {
+                if prefix.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{prefix} {word}")
+                }
+            };
+            if says(command.get_about()) || says(command.get_long_about()) {
+                found.push(prefix.to_string());
+            }
+            for arg in command.get_arguments() {
+                if says(arg.get_help()) || says(arg.get_long_help()) {
+                    let name = match arg.get_long() {
+                        Some(long) => format!("--{long}"),
+                        None => arg.get_id().to_string(),
+                    };
+                    found.push(join(&name));
+                }
+            }
+            for sub in command.get_subcommands() {
+                walk(sub, &join(sub.get_name()), found);
+            }
+        }
+
+        let mut found = Vec::new();
+        walk(&Cli::command(), "", &mut found);
+        found.sort();
+        let mut expected: Vec<String> = NOT_BUILT_HELP.iter().map(|(n, _)| n.to_string()).collect();
+        expected.sort();
+        assert_eq!(found, expected, "help texts that say `{WORDS}`");
+
+        // The list must also match the program: each command line answers `not-built`.
+        for (_, command_line) in NOT_BUILT_HELP {
+            assert_not_built(command_line);
+        }
     }
 
     #[test]
@@ -1264,6 +2131,7 @@ mod tests {
         let mut stderr_started = Vec::new();
         let started_exit_1 = RunOutcome::Finished(RunEnd {
             reason: EndReason::CommandExited,
+            memory_cause: None,
             exit_code: Some(1),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -1292,6 +2160,7 @@ mod tests {
             let mut sink = Vec::new();
             let outcome = RunOutcome::Finished(RunEnd {
                 reason: EndReason::CommandExited,
+                memory_cause: None,
                 exit_code: Some(expected),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -1358,6 +2227,12 @@ mod tests {
             let start = format!("sandyard: refused: {code}\n");
             assert!(err.starts_with(&start) && err.contains(reason), "{err:?}");
             assert!(!err.contains('\x1b'), "{err:?}");
+            if code == "invalid-command" {
+                assert!(
+                    err.contains("`sandyard --help` lists the commands. `sandyard COMMAND --help` lists the options of that command."),
+                    "{err:?}"
+                );
+            }
         }
         // The bare word is a question and no mistake.
         let (code, _, err) = said(&[]);
@@ -1365,20 +2240,204 @@ mod tests {
         assert!(err.contains("Usage: sandyard") && !err.contains("refused"));
     }
 
+    /// A `-p` behind the agent that is no port was most likely meant for the agent: the refusal
+    /// stays, and one sentence says where such words go, without the words themselves.
+    #[test]
+    fn a_refused_p_behind_an_agent_says_that_its_words_come_after_the_separator() {
+        let hint = |agent: &str| {
+            format!(
+                "Words for the agent itself come after --, as in: sandyard run {agent} -- -p ..."
+            )
+        };
+        for (words, agent, reason) in [
+            (
+                &["run", "claude", "-p", "Fix the typo"][..],
+                "claude",
+                "invalid value",
+            ),
+            (&["run", "claude", "-p"], "claude", "a value is required"),
+            (&["run", "codex", "-p", "Fix it"], "codex", "invalid value"),
+            (&["run", "grok", "-pFix"], "grok", "invalid value"),
+            (&["run", "omp", "-p=Fix"], "omp", "invalid value"),
+            (
+                &["run", "claude", "-p", "--memory", "3G"],
+                "claude",
+                "a value is required",
+            ),
+            (
+                &["run", "-e", "A=1", "claude", "-p", "x"],
+                "claude",
+                "invalid value",
+            ),
+            // The `-p` that is refused counts, also when one before it is good.
+            (
+                &["run", "-p", "3000", "claude", "-p", "x"],
+                "claude",
+                "invalid value",
+            ),
+            (
+                &["run", "claude", "-p", "3000", "-p", "x"],
+                "claude",
+                "invalid value",
+            ),
+            (
+                &["run", "claude", "--publish", "3000", "-p", "x"],
+                "claude",
+                "invalid value",
+            ),
+        ] {
+            let (exit, out, err) = said(words);
+            assert_eq!((exit, &*out), (REFUSAL_EXIT_CODE, ""), "{words:?}");
+            assert!(
+                err.starts_with("sandyard: refused: invalid-command\n") && err.contains(reason),
+                "{err:?}"
+            );
+            assert!(
+                err.ends_with(&format!("\n{}\n", hint(agent))),
+                "{words:?}: {err:?}"
+            );
+            assert!(!hint(agent).contains("Fix"));
+        }
+        // No agent, `--publish` written out, `-p` before the agent or the refused one before it,
+        // another command, or the short message of `--dry-run`: no such sentence.
+        for words in [
+            &["run", "-p", "x", "--", "true"][..],
+            &["run", "-p"],
+            &["run", "-e", "claude", "-p", "x"],
+            &["run", "claude", "--publish", "x"],
+            &["run", "claude", "--publish=x"],
+            &["run", "claude", "--publish"],
+            &["run", "-p", "x", "claude"],
+            &["run", "-p", "x", "claude", "-p", "y"],
+            &["run", "claude", "--publish", "x", "-p", "y"],
+            &["run", "claude", "-p", "3000", "--publish", "x"],
+            &["publish", "x"],
+            &["publish", "-p", "x"],
+            &["run", "--dry-run", "claude", "-p", "x"],
+            &["run", "claude", "--dry-run", "-p"],
+        ] {
+            let (exit, out, err) = said(words);
+            assert_eq!((exit, &*out), (REFUSAL_EXIT_CODE, ""), "{words:?}");
+            assert!(
+                err.starts_with("sandyard: refused: invalid-command\n"),
+                "{words:?}: {err:?}"
+            );
+            assert!(!err.contains("come after"), "{words:?}: {err:?}");
+        }
+        // Sandyard never guesses: a port is still a port.
+        let Command::Run {
+            preset, options, ..
+        } = parse_args(["sandyard", "run", "claude", "-p", "3000"])
+            .unwrap()
+            .command
+        else {
+            panic!("not a run");
+        };
+        assert_eq!(preset, Some(PresetKind::Claude));
+        assert_eq!(options.publish, ["3000".parse::<PublishSpec>().unwrap()]);
+    }
+
+    /// The value of another option is no agent, also when it has the name of one.
+    #[test]
+    fn a_value_with_the_name_of_an_agent_is_no_agent() {
+        for option in ["--yard", "--project", "--memory", "--detach-keys", "-e"] {
+            let (exit, _, err) = said(&["run", option, "claude", "-p", "x"]);
+            assert_eq!(exit, REFUSAL_EXIT_CODE, "{option}: {err}");
+            assert!(err.contains("--publish"), "{option}: {err}");
+            assert!(!err.contains("come after"), "{option}: {err}");
+            // The control: behind that value stands an agent.
+            let (_, _, err) = said(&["run", option, "claude", "codex", "-p", "x"]);
+            assert!(err.contains("sandyard run codex -- -p"), "{option}: {err}");
+        }
+    }
+
+    #[test]
+    fn dry_run_with_yes_and_global_with_a_place_are_refused_at_parse() {
+        for words in [
+            &["sandyard", "prune", "--dry-run", "--yes"][..],
+            &[
+                "sandyard",
+                "allow",
+                "example.com",
+                "--global",
+                "--yard",
+                "yard-1",
+            ],
+            &[
+                "sandyard",
+                "allow",
+                "example.com",
+                "--global",
+                "--project",
+                ".",
+            ],
+            &[
+                "sandyard",
+                "deny",
+                "example.com",
+                "--global",
+                "--yard",
+                "yard-1",
+            ],
+            &[
+                "sandyard",
+                "deny",
+                "example.com",
+                "--global",
+                "--project",
+                ".",
+            ],
+        ] {
+            assert!(parse_args(words).is_err(), "{words:?}");
+        }
+        let (code, out, err) = said(&["prune", "--dry-run", "--yes"]);
+        assert_eq!((code, &*out), (crate::prune::USAGE_EXIT_CODE, ""), "{err}");
+        assert!(
+            err.starts_with("sandyard: refused: invalid-command\n"),
+            "{err}"
+        );
+        assert!(err.contains("--dry-run") && err.contains("--yes"), "{err}");
+        for words in [
+            &["allow", "example.com", "--global", "--yard", "yard-1"][..],
+            &["deny", "example.com", "--global", "--yard", "yard-1"],
+        ] {
+            let (code, out, err) = said(words);
+            assert_eq!((code, &*out), (REFUSAL_EXIT_CODE, ""), "{words:?}: {err}");
+            assert!(
+                err.starts_with("sandyard: refused: invalid-command\n"),
+                "{words:?}: {err}"
+            );
+            assert!(err.contains("--global") && err.contains("--yard"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_version_names_the_commit_when_the_build_knows_it() {
+        let number = env!("CARGO_PKG_VERSION");
+        assert_eq!(version_of(None), format!("{number} (commit unknown)"));
+        assert_eq!(version_of(Some("")), format!("{number} (commit unknown)"));
+        assert_eq!(
+            version_of(Some("0123456789ab, changed")),
+            format!("{number} (0123456789ab, changed)")
+        );
+        assert_eq!(said(&["--version"]).1, format!("sandyard {}\n", version()));
+    }
+
     /// The same two options mean the same everywhere.
     #[test]
     fn every_command_about_a_yard_takes_it_in_the_same_way() {
-        let (_, all, _) = said(&["run", "--help"]);
+        let (_, all, _) = said(&["sync", "--help"]);
         let line = |text: &str, name: &str| {
             let line = text.lines().find(|line| line.contains(name)).unwrap();
             let (_, meaning) = line.split_once("> ").unwrap();
             meaning.trim().to_owned()
         };
         for word in [
+            "sync",
             "allow",
-            "deny",
             "admit",
             "diff",
+            "result",
             "land",
             "stop",
             "log",
@@ -1396,6 +2455,46 @@ mod tests {
                 assert_eq!(line(&help, name), line(&all, name), "{word}");
             }
         }
+        let (_, deny, _) = said(&["deny", "--help"]);
+        assert_eq!(
+            line(&deny, "--project <FOLDER>"),
+            line(&all, "--project <FOLDER>")
+        );
+        assert_eq!(
+            line(&deny, "--yard <NAME>"),
+            "The name of the yard. Without it, the denial is for the whole project, also when the project has several yards"
+        );
+        let (_, run, _) = said(&["run", "--help"]);
+        assert_eq!(
+            line(&run, "--project <FOLDER>"),
+            line(&all, "--project <FOLDER>")
+        );
+        assert_eq!(
+            line(&run, "--yard <NAME>"),
+            "The name of the yard. Selects that yard, or makes it if it is missing, also when the project has none or one. Not with `--rm`"
+        );
+        for words in [
+            &["approve", "--help"][..],
+            &["push", "grant", "--help"],
+            &["push", "revoke", "--help"],
+            &["key", "grant", "--help"],
+            &["key", "revoke", "--help"],
+            &["key", "add", "--help"],
+        ] {
+            let (_, help, _) = said(words);
+            assert!(help.contains("--project <FOLDER>"), "{words:?}: {help}");
+            assert!(!help.contains("--project <DIR>"), "{words:?}: {help}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_command_names_help() {
+        let (exit, out, err) = said(&["diff", "--quick"]);
+        assert_eq!((exit, &*out), (REFUSAL_EXIT_CODE, ""));
+        assert_eq!(
+            err,
+            "sandyard: refused: invalid-command\nunexpected argument '--quick' found\n\nUsage: sandyard diff [OPTIONS]\n\nFor more information, try '--help'.\n`sandyard --help` lists the commands. `sandyard COMMAND --help` lists the options of that command.\n"
+        );
     }
 
     #[test]
@@ -1458,5 +2557,489 @@ mod tests {
             Some("12h".to_owned()),
         );
         assert_eq!(good.unwrap().memory_bytes, Some(256 * 1024 * 1024));
+    }
+
+    #[test]
+    fn max_processes_below_sixty_four_is_refused_at_the_option() {
+        let zero = parse_run_overrides(None, Some(0), None, None).unwrap_err();
+        assert_eq!(zero.kind, RefusalKind::InvalidRules);
+        assert!(
+            zero.message.contains("greater than zero"),
+            "{}",
+            zero.message
+        );
+        for n in [1, 63] {
+            let refused = parse_run_overrides(None, Some(n), None, None).unwrap_err();
+            assert_eq!(refused.kind, RefusalKind::InvalidRules, "{n}");
+            assert!(
+                refused.message.contains("at least 64"),
+                "{n}: {}",
+                refused.message
+            );
+        }
+        let kept = parse_run_overrides(None, Some(64), None, None).unwrap();
+        assert_eq!(kept.max_processes, Some(64));
+        let (code, out, err) = said(&["run", "--max-processes", "1", "claude"]);
+        assert_eq!((code, &*out), (REFUSAL_EXIT_CODE, ""), "{err}");
+        assert!(
+            err.starts_with("sandyard: refused: invalid-rules\n") && err.contains("at least 64"),
+            "{err}"
+        );
+        let (code, _, err) = said(&["run", "--max-processes", "0", "claude"]);
+        assert_eq!(code, REFUSAL_EXIT_CODE);
+        assert!(err.contains("greater than zero"), "{err}");
+    }
+
+    fn snapshot_files(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    out.insert(path.strip_prefix(root).unwrap_or(&path).to_owned(), bytes);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn allow_until_stop_wrong_forms_are_refused_and_write_nothing() {
+        // Every wrong form, one at a time: the command line refuses it, and the
+        // rules folder is the same byte for byte.
+        let (dir, paths) = test_paths();
+        let root = dir.path().to_owned();
+        let before = snapshot_files(&root);
+        let cases: &[(&[&str], &str)] = &[
+            // No `--run`.
+            (
+                &["allow", "--until-stop", "shop.example:443"][..],
+                "invalid-command",
+            ),
+            // No `--until-stop`.
+            (
+                &["allow", "--run", "run-1", "shop.example:443"][..],
+                "invalid-command",
+            ),
+            // Two servers.
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "shop.example:443",
+                    "other.example:443",
+                ][..],
+                "invalid-command",
+            ),
+            // No port: 443 must be written out.
+            (
+                &["allow", "--until-stop", "--run", "run-1", "shop.example"][..],
+                "invalid-rules",
+            ),
+            // No name.
+            (
+                &["allow", "--until-stop", "--run", "run-1", ":443"][..],
+                "invalid-rules",
+            ),
+            // `--global`, `--project`, `--yard`.
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "--global",
+                    "shop.example:443",
+                ][..],
+                "invalid-command",
+            ),
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "--project",
+                    ".",
+                    "shop.example:443",
+                ][..],
+                "invalid-command",
+            ),
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "--yard",
+                    "a",
+                    "shop.example:443",
+                ][..],
+                "invalid-command",
+            ),
+            // A bad ID: no shortened ID, no yard name, no "newest".
+            (
+                &["allow", "--until-stop", "--run", "../a", "shop.example:443"][..],
+                "invalid-command",
+            ),
+            // Two `--run`.
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "--run",
+                    "run-2",
+                    "shop.example:443",
+                ][..],
+                "invalid-command",
+            ),
+            // The ordinary checks, with the same codes: port 80, a wildcard, an address.
+            (
+                &["allow", "--until-stop", "--run", "run-1", "shop.example:80"][..],
+                "invalid-rules",
+            ),
+            (
+                &[
+                    "allow",
+                    "--until-stop",
+                    "--run",
+                    "run-1",
+                    "*.shop.example:443",
+                ][..],
+                "invalid-rules",
+            ),
+            (
+                &["allow", "--until-stop", "--run", "run-1", "127.0.0.1:443"][..],
+                "invalid-rules",
+            ),
+        ];
+        for (words, code) in cases {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let argv = ["sandyard"].iter().chain(words.iter());
+            let exit = run_with_args(argv, &paths, &mut out, &mut err);
+            let text = String::from_utf8(err).unwrap();
+            assert_eq!(
+                (exit, out.as_slice()),
+                (REFUSAL_EXIT_CODE, &[] as &[u8]),
+                "{words:?}: {text}"
+            );
+            assert!(
+                text.starts_with(&format!("sandyard: refused: {code}\n")),
+                "{words:?}: {text}"
+            );
+            assert_eq!(
+                snapshot_files(&root),
+                before,
+                "{words:?} changed the rules folder"
+            );
+        }
+        // The no-port refusal says the port must be written out.
+        let (_, _, err) = said(&["allow", "--until-stop", "--run", "run-1", "shop.example"]);
+        assert!(err.contains("port must be written out"), "{err}");
+    }
+
+    #[test]
+    fn allow_until_stop_parses_a_well_formed_command_and_is_shown() {
+        let cli = parse_args([
+            "sandyard",
+            "allow",
+            "--until-stop",
+            "--run",
+            "run-1",
+            "shop.example:443",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Allow {
+                until_stop: true,
+                run: Some(_),
+                ..
+            }
+        ));
+        let (_, help, _) = said(&["allow", "--help"]);
+        assert!(help.contains("--until-stop"), "{help}");
+        assert!(help.contains("--run <NAME>"), "{help}");
+    }
+
+    #[test]
+    fn allow_until_stop_without_a_running_run_names_the_id_and_writes_nothing() {
+        let (dir, paths) = test_paths();
+        let root = dir.path().to_owned();
+        let before = snapshot_files(&root);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = run_with_args(
+            [
+                "sandyard",
+                "allow",
+                "--until-stop",
+                "--run",
+                "run-1",
+                "shop.example:443",
+            ],
+            &paths,
+            &mut out,
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!((exit, out.as_slice()), (REFUSAL_EXIT_CODE, &[] as &[u8]));
+        assert!(
+            text.starts_with("sandyard: refused: yard-stopped\n") && text.contains("run-1"),
+            "{text}"
+        );
+        assert!(text.contains("No run with ID run-1 is running"), "{text}");
+        assert_eq!(snapshot_files(&root), before);
+    }
+
+    const WSL_SENTENCE: &str = "Sandyard does not support Linux inside Windows (WSL 2).";
+
+    fn write_signs(dir: &Path, osrelease: &str, version: &str) -> (PathBuf, PathBuf) {
+        let osrelease_path = dir.join("osrelease");
+        let version_path = dir.join("version");
+        fs::write(&osrelease_path, osrelease).unwrap();
+        fs::write(&version_path, version).unwrap();
+        (osrelease_path, version_path)
+    }
+
+    fn wsl_signs(dir: &Path) -> (PathBuf, PathBuf) {
+        write_signs(
+            dir,
+            "6.6.87.2-microsoft-standard-WSL2\n",
+            "Linux version 6.6.87.2-microsoft-standard-WSL2 (oe-user@oe-host)\n",
+        )
+    }
+
+    fn linux_signs(dir: &Path) -> (PathBuf, PathBuf) {
+        write_signs(
+            dir,
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02-amd64-051)\n",
+        )
+    }
+
+    fn hold_setup<R>(f: impl FnOnce() -> R) -> (R, bool) {
+        HOLD_SETUP.set(true);
+        SETUP_REACHED.set(false);
+        let result = f();
+        let reached = SETUP_REACHED.get();
+        HOLD_SETUP.set(false);
+        SETUP_REACHED.set(false);
+        (result, reached)
+    }
+
+    fn said_on(
+        words: &[&str],
+        paths: &SandyardPaths,
+        signs: (&Path, &Path),
+    ) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let argv = ["sandyard"].iter().chain(words);
+        let code = run_with_args_on(argv, paths, &mut out, &mut err, signs);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn refused_as_wsl(code: i32, out: &str, err: &str, words: &[&str]) {
+        assert_eq!(code, REFUSAL_EXIT_CODE, "{words:?}: {err}");
+        assert!(
+            err.starts_with("sandyard: refused: unsupported-system\n"),
+            "{words:?}: {err}"
+        );
+        assert!(err.contains(WSL_SENTENCE), "{words:?}: {err}");
+        assert!(out.is_empty(), "{words:?}: {out}");
+        assert!(!err.contains("password"), "{words:?}: {err}");
+        assert!(!err.contains("sudo"), "{words:?}: {err}");
+    }
+
+    #[test]
+    fn wsl_refuses_check_and_prove_at_once() {
+        for words in [["check"], ["prove"]] {
+            let (dir, paths) = test_paths();
+            let signs_dir = dir.path().join("signs");
+            fs::create_dir(&signs_dir).unwrap();
+            let (osrelease, version) = wsl_signs(&signs_dir);
+            let before = snapshot_files(dir.path());
+            let (code, out, err) = said_on(&words, &paths, (&osrelease, &version));
+            refused_as_wsl(code, &out, &err, &words);
+            // `prove` says each of its steps, and it has not come to the first one.
+            assert!(!err.contains("1 of "), "{words:?}: {err}");
+            assert_eq!(snapshot_files(dir.path()), before);
+            assert!(!paths.logs_dir.exists());
+        }
+    }
+
+    #[test]
+    fn wsl_refuses_check_json_and_prove_json_at_once() {
+        for words in [["check", "--json"], ["prove", "--json"]] {
+            let (dir, paths) = test_paths();
+            let signs_dir = dir.path().join("signs");
+            fs::create_dir(&signs_dir).unwrap();
+            let (osrelease, version) = wsl_signs(&signs_dir);
+            let before = snapshot_files(dir.path());
+            let (code, out, err) = said_on(&words, &paths, (&osrelease, &version));
+            assert_eq!(code, REFUSAL_EXIT_CODE, "{words:?}: {err}");
+            assert!(
+                err.starts_with("sandyard: refused: unsupported-system\n"),
+                "{words:?}: {err}"
+            );
+            assert!(err.contains(WSL_SENTENCE), "{words:?}: {err}");
+            assert!(!err.contains("1 of "), "{words:?}: {err}");
+            let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(report["schema_version"], 1);
+            assert!(report["data"].is_null(), "{out}");
+            assert_eq!(report["error"]["code"], "unsupported-system");
+            assert_eq!(report["error"]["message"], WSL_SENTENCE);
+            assert_eq!(snapshot_files(dir.path()), before);
+            assert!(!paths.logs_dir.exists());
+        }
+    }
+
+    #[test]
+    fn wsl_refuses_setup_at_once() {
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let (osrelease, version) = wsl_signs(&signs_dir);
+        let before = snapshot_files(dir.path());
+        let words = ["setup"];
+        let ((code, out, err), reached) =
+            hold_setup(|| said_on(&words, &paths, (&osrelease, &version)));
+        refused_as_wsl(code, &out, &err, &words);
+        assert!(!reached, "setup asked or started");
+        assert_eq!(snapshot_files(dir.path()), before);
+    }
+
+    #[test]
+    fn wsl_refuses_run_at_once() {
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let (osrelease, version) = wsl_signs(&signs_dir);
+        let before = snapshot_files(dir.path());
+        let project_word = project.to_str().unwrap();
+        let words = ["run", "--project", project_word, "--", "/bin/true"];
+        let (code, out, err) = said_on(&words, &paths, (&osrelease, &version));
+        refused_as_wsl(code, &out, &err, &words);
+        assert_eq!(snapshot_files(dir.path()), before);
+        assert!(!paths.yards_dir.exists());
+        assert!(!paths.runtime_dir.exists());
+    }
+
+    #[test]
+    fn wsl_refuses_preview_at_once() {
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let (osrelease, version) = wsl_signs(&signs_dir);
+        let before = snapshot_files(dir.path());
+        let project_word = project.to_str().unwrap();
+        let words = [
+            "run",
+            "--dry-run",
+            "--project",
+            project_word,
+            "--",
+            "/bin/true",
+        ];
+        let (code, out, err) = said_on(&words, &paths, (&osrelease, &version));
+        refused_as_wsl(code, &out, &err, &words);
+        assert_eq!(snapshot_files(dir.path()), before);
+        assert!(!paths.yards_dir.exists());
+    }
+
+    #[test]
+    fn wsl_lets_setup_remove_and_ls_go_on() {
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let (osrelease, version) = wsl_signs(&signs_dir);
+        let signs = (osrelease.as_path(), version.as_path());
+
+        let ((code, out, err), reached) =
+            hold_setup(|| said_on(&["setup", "--remove"], &paths, signs));
+        assert!(reached, "setup --remove did not go on: {err}");
+        assert_ne!(code, REFUSAL_EXIT_CODE, "{err}");
+        assert!(!err.contains("unsupported-system"), "{err}");
+        assert!(!err.contains(WSL_SENTENCE), "{err}");
+        assert!(out.is_empty(), "{out}");
+
+        let (code, _out, err) = said_on(&["ls"], &paths, signs);
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("unsupported-system"), "{err}");
+        assert!(!err.contains(WSL_SENTENCE), "{err}");
+    }
+
+    #[test]
+    fn ordinary_linux_lets_the_refused_commands_go_on() {
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let (osrelease, version) = linux_signs(&signs_dir);
+        let signs = (osrelease.as_path(), version.as_path());
+        let project_word = project.to_str().unwrap();
+
+        assert!(!paths.logs_dir.exists());
+        let (_code, _out, err) = said_on(&["check"], &paths, signs);
+        assert!(!err.contains("unsupported-system"), "check: {err}");
+        assert!(!err.contains(WSL_SENTENCE), "check: {err}");
+        assert!(paths.logs_dir.exists(), "check did not go on: {err}");
+
+        fs::remove_dir_all(&paths.logs_dir).unwrap();
+        assert!(!paths.logs_dir.exists());
+        let (_code, _out, err) = said_on(&["check", "--json"], &paths, signs);
+        assert!(!err.contains("unsupported-system"), "check --json: {err}");
+        assert!(!err.contains(WSL_SENTENCE), "check --json: {err}");
+        assert!(paths.logs_dir.exists(), "check --json did not go on: {err}");
+
+        for words in [
+            &["run", "--project", project_word, "--", "/bin/true"][..],
+            &[
+                "run",
+                "--dry-run",
+                "--project",
+                project_word,
+                "--",
+                "/bin/true",
+            ],
+        ] {
+            let (code, _out, err) = said_on(words, &paths, signs);
+            assert_eq!(code, REFUSAL_EXIT_CODE, "{words:?}: {err}");
+            assert!(
+                err.starts_with("sandyard: refused: not-a-git-repository\n"),
+                "{words:?}: {err}"
+            );
+            assert!(!err.contains("unsupported-system"), "{words:?}: {err}");
+            assert!(!err.contains(WSL_SENTENCE), "{words:?}: {err}");
+        }
+
+        let ((_code, _out, err), reached) = hold_setup(|| said_on(&["setup"], &paths, signs));
+        assert!(reached, "setup did not go on: {err}");
+        assert!(!err.contains("unsupported-system"), "{err}");
+        assert!(!err.contains(WSL_SENTENCE), "{err}");
     }
 }

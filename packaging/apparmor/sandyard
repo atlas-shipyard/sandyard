@@ -18,7 +18,7 @@ profile sandyard @{SANDYARD}/sandyard-wall {
 
 # Bubblewrap. no_new_privs keeps this profile under everything it starts, so
 # its broad lines are also the upper limit of the two profiles below.
-profile sandyard-wall flags=(attach_disconnected) {
+profile sandyard-wall flags=(attach_disconnected, mediate_deleted) {
   userns,
   capability sys_admin,
   capability setpcap,
@@ -74,7 +74,7 @@ profile sandyard-nono flags=(attach_disconnected) {
 
 # Everything else, on top of sandyard-wall: ordinary work, but no line for
 # userns, capability, mount or change_profile.
-profile sandyard-work flags=(attach_disconnected) {
+profile sandyard-work flags=(attach_disconnected, mediate_deleted) {
   network,
   signal,
   ptrace,

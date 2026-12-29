@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sandyard — Isolated workspaces for coding agents on Linux</title>
-  <meta name="description" content="Run Claude Code, Codex, Grok Build, OMP or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Versions 0.1 and 0.2 are unreleased.">
+  <meta name="description" content="Run Claude Code, Codex, Grok Build, OMP or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Version 0.5.0.">
   <meta property="og:title" content="Sandyard — Give your agent its own yard">
-  <meta property="og:description" content="An open-source Linux launcher for coding agents. Versions 0.1 and 0.2 are unreleased.">
+  <meta property="og:description" content="An open-source Linux launcher for coding agents. Version 0.5.0.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <meta property="og:image:alt" content="Sandyard’s orange robot in a fenced island workspace">
   <link rel="icon" href="assets/fence.svg">
@@ -23,7 +23,8 @@
   <nav aria-label="Main">
     <a class="wide" href="index.html#work">How it works</a>
     <a class="wide" href="#try">Try it</a>
-    <a href="limits.html">Limits</a>
+    <a href="install.html">Install</a>
+    <a class="narrow" href="limits.html">Limits</a>
     <a href="guide.html">Docs</a>
     <a class="wide" href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
     <button hidden id="theme" aria-label="Dark mode" aria-pressed="false">
@@ -32,30 +33,36 @@
   </nav>
 </header>
 <main id="main">
-  <div class="wrap hero">
-    <div>
-      <div class="label"><i></i> Open source · Linux only</div>
-      <h1>Give your agent<br>its own <em>yard.</em></h1>
-      <p>Run Claude Code, Codex, Grok Build, OMP or any command-line agent in a fenced workspace. It gets its own copy of your project and can reach only servers on your list and the routes you switch on (keys and pushing).</p>
-      <div class="actions">
-        <a href="guide.html">Read the guide <span aria-hidden="true">→</span></a>
-        <a href="https://github.com/atlas-shipyard/sandyard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> View source</a>
+  <div class="hero">
+    <div class="hills" aria-hidden="true"><div></div></div>
+    <div class="wrap">
+      <div class="lead">
+        <div class="label"><i></i> Open source · Linux only</div>
+        <h1>Give your agent<br>its own <em>yard.</em></h1>
+        <p>Run Claude Code, Codex, Grok Build, OMP or any command-line agent in a fenced workspace. It gets its own copy of your project and can reach only servers on your list. It uses your stored API keys or GitHub pushing only when you switch them on, and the keys themselves stay outside the yard.</p>
+        <div class="actions">
+          <a href="install.html">Install <span aria-hidden="true">→</span></a>
+          <a href="guide.html">Read the guide</a>
+        </div>
+        <small><b>Version 0.5.0</b>. Before you rely on it, read <a href="limits.html">the limits of a yard</a>.</small>
       </div>
-      <small><b>Version 0.2, not released yet</b> (version 0.1 is not released either). Do not rely on it until a version is released.</small>
-    </div>
-    <div class="scene">
-      <div class="island" role="img" aria-label="A robot inside its own fenced yard. It tries the fence, stops and goes back to work on a commit.">
-        <img src="assets/yard.png" alt="">
-        <img src="assets/trees.png" alt="">
-        <div class="walker"><img src="assets/bot.png" alt=""></div>
-        <img src="assets/gate.png" alt="">
-        <canvas width="200" height="166"></canvas>
+      <div class="scene" role="img" aria-label="Two fenced yards and the owner’s house. In the big yard, an orange robot works at its computer. In the second yard, a violet robot runs at its fence, which is there to stop it. At the gate of the big yard, the owner reads the finished work before it crosses the bridge to the house.">
+        <img src="assets/scene.png" width="275" height="262" alt="">
+        <canvas width="275" height="262"></canvas>
       </div>
-      <button hidden id="pause" aria-pressed="false" aria-label="Pause animations"></button>
     </div>
   </div>
-  <div class="horizon"><div></div></div>
-  <div class="systems">Arch <span>✦</span> Omarchy <span>✦</span> Ubuntu 24.04 <b>64-bit PC (x86_64)</b></div>
+  <div class="band">
+    <div class="wrap">
+      <button hidden id="pause" aria-pressed="false" aria-label="Pause animations"></button>
+      <ol class="beats">
+        <li><b>At work</b> An agent works in its own copy of your project.</li>
+        <li><b>In trouble</b> Another one tries to get out. The fence is there to stop it.</li>
+        <li><b>Going home</b> You look at the commits and bring them home.</li>
+      </ol>
+    </div>
+  </div>
+  <div class="systems"><strong>Arch</strong> <span aria-hidden="true">✦</span> <strong>Omarchy</strong> <span aria-hidden="true">✦</span> <strong>Debian 13</strong> <span aria-hidden="true">✦</span> <strong>Ubuntu 24.04</strong> <span aria-hidden="true">✦</span> <strong>Ubuntu 26.04</strong> <b>64-bit PC (x86_64)</b></div>
   <div class="wrap" id="work">
     <div class="label">How it works</div>
     <h2>From a copy to a commit.</h2>
@@ -68,7 +75,10 @@
           <p>On the first run, Sandyard copies your committed branch into a yard with its own home folder. Uncommitted files stay out unless you let them in.</p>
           <p>The agent can work with permission prompts off. If a required protection fails its check, Sandyard refuses to start.</p>
           <a href="agents.html">See what each agent gets →</a>
-          <div class="command"><code>sandyard run claude</code></div>
+          <pre class="shell" style="--n:19"><code><b>sandyard run claude</b>
+<span>The agent works in its own copy of "shop", branch "main", commit cb4830a0f8c3.
+Not committed, so the agent does not get:
+  ignored ".env"</span></code></pre>
           <div class="illustration" role="img" aria-label="A copy of the project crosses into the yard. The owner’s home, keys and mail stay behind.">
             <img src="assets/copy.png" width="320" height="235" alt="">
             <canvas width="320" height="235"></canvas>
@@ -77,9 +87,10 @@
         <section class="chapter">
           <div class="label">02 / Servers</div>
           <h3>Choose the servers</h3>
-          <p>Each preset starts with a fixed server list. A plain command starts with no servers by default. Add a server for the next run (or at once in a live yard), and remove one anytime with <code>deny</code> (a preset's own servers come back at the next start).</p>
+          <p>Each preset starts with a fixed server list. A plain command starts with no servers by default. Add a server for the next run (or at once in a live yard), and remove one anytime with <code>deny</code> (it stays removed until <code>sandyard allow</code>). <code>deny</code> does not close a key route or the push route.</p>
           <a href="commands.html#sandyard-allow">Read the server rules →</a>
-          <div class="command"><code>sandyard allow registry.npmjs.org</code></div>
+          <pre class="shell" style="--n:33"><code><b>sandyard allow registry.npmjs.org</b>
+<span>Allowed from the next start: registry.npmjs.org:443</span></code></pre>
           <div class="illustration" role="img" aria-label="A bridge brings a package from the listed server. A request to the unlisted server falls short.">
             <img src="assets/servers.png" width="320" height="235" alt="">
             <canvas width="320" height="235"></canvas>
@@ -87,13 +98,33 @@
         </section>
         <section class="chapter">
           <div class="label">03 / Review</div>
-          <h3>Review before you land</h3>
-          <p>The agent commits inside the yard. Inspect commits offline with <code>diff</code>, risks first, and <code>land</code> only what you saw—or turn on <code>push</code> to let it push its own branches and open pull requests on GitHub.</p>
-          <p>If your branch moved, Sandyard refuses to land. When landing locally, you push the changes yourself.</p>
+          <h3>Look before it lands</h3>
+          <p>The agent commits inside the yard. Before anything touches your project folder, inspect the commits offline with <code>diff</code>, risks first.</p>
           <a href="guide.html">Follow a complete run →</a>
-          <div class="command"><code>sandyard diff</code><code>sandyard land</code></div>
-          <div class="illustration" role="img" aria-label="The commit opens on a table, risks first. Only after review can it cross to the owner’s branch.">
+          <pre class="shell" style="--n:13"><code><b>sandyard diff</b>
+<span>Risks
+  none
+Commits (1)
+  a8ecb306d943896f9882ad06ef430dd539ff81ed Add world
+1 file changed
+Left in the yard: 0 uncommitted files</span></code></pre>
+          <div class="illustration" role="img" aria-label="The commit lies open on a table outside the yard, risks first.">
             <img src="assets/review.png" width="320" height="235" alt="">
+            <canvas width="320" height="235"></canvas>
+          </div>
+        </section>
+        <section class="chapter">
+          <div class="label">04 / Land</div>
+          <h3>Bring it home</h3>
+          <p><code>land</code> adds only what you saw to your branch. If your branch moved, Sandyard refuses to land. When landing locally, you push the changes yourself.</p>
+          <p>Or turn on <code>push</code> to let the agent push its own branches and open pull requests on GitHub.</p>
+          <a href="pushing.html">Read about pushing →</a>
+          <pre class="shell" style="--n:13"><code><b>sandyard land</b>
+<span>Landed 1 commit on your branch "main".
+  before cb4830a0f8c325ed3fb9fac26691d858b6248f7b
+  now    a8ecb306d943896f9882ad06ef430dd539ff81ed</span></code></pre>
+          <div class="illustration" role="img" aria-label="After the review, the parcel arrives at the owner’s house.">
+            <img src="assets/land.png" width="320" height="235" alt="">
             <canvas width="320" height="235"></canvas>
           </div>
         </section>
@@ -103,7 +134,7 @@
   <section class="play" id="try">
     <div class="wrap">
       <div class="controls">
-        <div class="label">Inside the yard</div>
+        <div class="label">Try it</div>
         <h2>Try to get out</h2>
         <p>You’re the agent. This illustrates real test results. No yard runs in your browser.</p>
         <dl>
@@ -142,13 +173,39 @@
       <a href="threat-model.html">Threat model →</a>
     </div>
   </section>
+  <section class="install" id="install">
+    <div class="wrap">
+      <div>
+        <div class="label">Install</div>
+        <h2>Install in one command</h2>
+        <p>First install <code>bubblewrap</code>, <code>git</code>, <code>curl</code> and <code>ca-certificates</code> on Arch, Omarchy, Debian 13, Ubuntu 24.04 and Ubuntu 26.04. On Ubuntu also install <code>apparmor</code>. See the <a href="install.html#what-you-need">full list and package commands</a>.</p>
+        <p>Run the installer in an empty folder, as your own user. No Rust is needed. The packages need administrator rights, and on Ubuntu so does <code>sandyard setup</code>. An agent in your home folder can need one more line in your settings, and then <code>sandyard run</code> prints it the first time. Codex from its own installer needs none.</p>
+        <a href="install.html">Install, update and remove →</a>
+        <a href="install.html#check-the-file-first">Check the file first →</a>
+        <a href="install.html#build-the-archive-yourself">Build it yourself →</a>
+      </div>
+      <pre class="shell"><code><i># Download the installer and run it</i>
+<b>curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh &amp;&amp; sh install.sh</b>
+<i># Add ~/.local/bin to PATH for this bash or zsh terminal (see the install page for new ones and other shells)</i>
+<b>export PATH="$HOME/.local/bin:$PATH"</b>
+<i># On Ubuntu only, once and after every update</i>
+<b>if grep -qx 'ID=ubuntu' /etc/os-release; then sandyard setup; fi</b>
+<i># Verify that every protection works</i>
+<b>sandyard check</b></code></pre>
+    </div>
+  </section>
 </main>
-<footer class="wrap">
-  <strong>Sandyard · Apache-2.0</strong>
-  <a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
-  <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
-  <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
-</footer>
+<div class="foot">
+  <div class="hills" aria-hidden="true"><div></div></div>
+  <footer>
+    <div class="wrap">
+      <strong>Sandyard · Apache-2.0</strong>
+      <a href="install.html">Install</a><a href="guide.html">Guide</a><a href="commands.html">Commands</a><a href="design.html">Design</a>
+      <a href="https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md">Security ↗</a>
+      <a href="https://github.com/atlas-shipyard/sandyard">GitHub ↗</a>
+    </div>
+  </footer>
+</div>
 </div>
 </body>
 </html>

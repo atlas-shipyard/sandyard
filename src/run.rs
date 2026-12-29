@@ -9,50 +9,66 @@ use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::attach::{self, DetachKeys};
 use crate::budget::SLICE;
 use crate::check::require_all_protections;
 use crate::escape::escape_untrusted;
-use crate::folders::ensure_private_dir;
+use crate::folders::{ensure_private_dir, refuse};
 use crate::land::{already_landed, finish_locked};
-use crate::log::{finish_run_log, read_run_log};
+use crate::log::{finish_run_log_with_cause, read_run_log};
 use crate::presets::{
     PresetStartCheck, StartCheckHook, apply_key_route_command, check_preset_start,
     find_agent_program, get_preset, has_sign_in, passed_over,
 };
 use crate::printed;
+use crate::project_settings::{self, ApprovedSettings, SETTINGS_FILE_NAME, launch_inputs};
+use crate::publish::check_startup_ports;
+use crate::push::apps::NoPushGrant;
 use crate::report::after_a_run;
-use crate::routes::{PresetKeyRoute, RouteKind, RoutePlan, plan_routes_for_preset};
-use crate::rules::load_effective_rules;
+use crate::routes::{PresetKeyRoute, RouteKind, RoutePlan, SkippedKey, plan_routes_of_start};
+use crate::rules::{ExcludedServer, load_rules_of_a_start};
 use crate::service::{
-    clean_dead_runs, forget_yard_service, run_cleanup_role, service_result, start_yard_service,
-    stop_yard_service, write_start_spec,
+    clean_dead_runs, forget_yard_service, run_cleanup_role, service_is_active, service_result,
+    start_yard_service, stop_yard_service, write_start_spec,
 };
 use crate::starter::{self, plan_env_names_with};
 use crate::terminal::{
-    ChannelOutcome, connect_launcher_channel_detachable, handoff_yard_lock, hold_interrupts,
-    was_interrupted,
+    ChannelOutcome, connect_launcher_channel_detachable, end_if_asked, handoff_yard_lock,
+    hold_interrupts, yard_has_stopped,
 };
 use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
-    AllowedServer, EndReason, LogEvent, NonoAuditStatus, PresetSpec, ProjectIdentity, Refusal,
-    RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunRequest, SandyardPaths, SandyardResult,
-    ServiceSpec, SupervisorStartSpec, Timestamp, YardLayout,
+    AllowedServer, CheckedDir, EffectiveRules, EndReason, LogEvent, MemoryCause, NonoAuditStatus,
+    PresetKind, PresetSpec, ProjectIdentity, ProjectRules, PublishSpec, Refusal, RefusalKind,
+    RunEnd, RunId, RunMode, RunOutcome, RunRequest, SandyardPaths, SandyardResult, ServiceSpec,
+    SharedLimits, SupervisorStartSpec, Timestamp, YardId, YardLayout, YardLimits,
 };
 use crate::unattended::{detect_run_mode, logout_warning, logout_warning_for_detached};
 use crate::wall::read_only_places;
 use crate::yards::{
-    YardLock, acquire_yard, cleanup_abandoned_temp_dirs, identify_project_to_use, name_in_commands,
-    read_copy_metadata, yards_in_use,
+    YardLock, acquire_fresh_yard, acquire_yard, cleanup_abandoned_temp_dirs, identify_project,
+    name_in_commands, read_copy_metadata, refuse_home_as_project, refuse_own_place, yards_in_use,
+    yards_not_ready,
 };
 
+pub(crate) mod preview;
 pub(crate) mod texts;
+pub(crate) mod throwaway;
+use throwaway::{Service, Throwaway};
 
 /// systemd gives a yard 15 seconds to end, and then 15 more to its cleanup.
-const END_TIME: Duration = Duration::from_secs(35);
+/// A static, so that a test can wait for a shorter time. Nothing else changes it.
+pub static END_SECS: AtomicU64 = AtomicU64::new(35);
+/// How long the log may take to explain why the supervisor let go of a terminal. An attached one
+/// hears only then that the run goes on.
+const LET_GO_TIME: Duration = Duration::from_secs(3);
+
+fn end_time() -> Duration {
+    Duration::from_secs(END_SECS.load(Ordering::Relaxed))
+}
 
 fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
     move |e| {
@@ -78,35 +94,413 @@ fn warn(message: &str) {
 /// same, except when the yard ended before confirming the start (then the message says that the
 /// command may have run).
 pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<RunOutcome> {
-    if request.preset.is_none() && request.command.is_empty() {
-        return Err(texts::nothing_to_run());
-    }
-    let detach_keys = DetachKeys::parse_or_default(request.detach_keys.as_deref())?;
-    // Before the first file is made. `prepare` reads the same list again, and then also knows the
-    // names that the preset and the routes set.
-    given_variables(&request.env)?;
-    let preset = request.preset.map(get_preset).transpose()?;
+    let _guard = crate::upgrade::before(paths, crate::upgrade::Operation::Launch)?;
+    let asked = Asked::read(paths, request)?;
     clean_up(paths);
-    let project = identify_project_to_use(paths, &request.project_dir)?;
-    let yard = request.yard.as_ref();
-    let (layout, lock) = acquire_yard(paths, &project, request.preset, yard)?;
-    if layout.staging_dir.is_some() && yard.is_none() {
-        let in_use = yards_in_use(paths, &project, request.preset).unwrap_or_default();
-        tell(&texts::another_yard(&in_use));
+    let (request, project) = (&asked.request, &asked.project);
+    let (yard, rm) = (request.yard.as_ref(), request.options.rm);
+    let (layout, lock) = match rm {
+        true => acquire_fresh_yard(paths, project, request.preset)?,
+        false => acquire_yard(paths, project, request.preset, yard)?,
+    };
+    if layout.staging_dir.is_some() && yard.is_none() && !rm {
+        let in_use = yards_in_use(paths, project, request.preset).unwrap_or_default();
+        let not_ready = yards_not_ready(paths, project, request.preset, &layout.yard_id);
+        let not_ready = not_ready.unwrap_or_default();
+        tell(&texts::another_yard(&layout.yard_id, &in_use, &not_ready));
     }
-    name_in_commands(paths, &project, &layout.yard_id);
-    match prepare(paths, &request, detach_keys, preset, project, layout, &lock) {
-        Ok(ready) => match launch(ready, lock) {
-            Ok(RunOutcome::Refused(refusal)) => Ok(RunOutcome::Refused(with_next_step(refusal))),
-            outcome => outcome.map_err(with_next_step),
+    if layout.staging_dir.is_some()
+        && !rm
+        && let Some(moved) = crate::yards::yards_at_an_old_place(paths, project, None)
+    {
+        tell(&format!("{moved}\nThis start makes a new yard.\n"));
+    }
+    name_in_commands(paths, project, &layout.yard_id);
+    printed::set_agent(request.preset);
+    let kept = layout.clone();
+    let explained = |refusal| with_next_step(with_old_copies(refusal, &kept));
+    let ready = prepare(paths, asked, layout, &lock);
+    let ready = ready.and_then(|ready| {
+        let throwaway = rm.then(|| Throwaway::begin(&ready.start, &lock));
+        Ok((ready, throwaway.transpose()?))
+    });
+    match ready {
+        Ok((ready, throwaway)) => match launch(ready, lock, throwaway) {
+            Ok(RunOutcome::Refused(refusal)) => Ok(RunOutcome::Refused(explained(refusal))),
+            outcome => outcome.map_err(explained),
         },
         Err(refusal) => {
             // A new yard is only an empty folder so far.
             drop(lock);
             delete_unfinished_yards(paths);
-            Err(with_next_step(refusal))
+            end_if_asked();
+            Err(explained(refusal))
         }
     }
+}
+
+/// With too little room on the disk, the owner hears which old copies the yard keeps. The check before a
+/// start names what is missing only in its message.
+fn with_old_copies(refusal: Refusal, layout: &YardLayout) -> Refusal {
+    let check = crate::types::ProbeKind::DiskReserve.to_string();
+    match refusal.code == RefusalKind::DiskReserveLow.default_code()
+        || refusal.message.contains(&check)
+    {
+        true => crate::checkpoint::name_kept(refusal, layout, None),
+        false => refusal,
+    }
+}
+
+/// What the same invocation would allow, from the configuration alone. Nothing is reserved,
+/// created, repaired or started, and no service, helper or GitHub is asked: binding, sign-in,
+/// programs, protections, capacity and the live service are left to the real start, which decides
+/// everything again from its own reading. A plan is never input to a start.
+///
+/// The yard is chosen as a start would choose it now, see [`crate::yards::preview_yard`]. The
+/// refusals are those of a real start with the same inputs.
+pub fn plan_launch(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<LaunchPlan> {
+    let _guard = crate::upgrade::inspect(paths)?;
+    let asked = Asked::read(paths, request)?;
+    let request = &asked.request;
+    let yard = request.yard.as_ref();
+    let preview = crate::yards::preview_yard(
+        paths,
+        &asked.project,
+        request.preset,
+        yard,
+        request.options.rm,
+    )?;
+    let layout = preview.layout.clone();
+    let recovery_pending = preview.recovery_pending;
+    // A yard that does not exist yet has no rules of its own. Its project still has exclusions.
+    let rules = layout
+        .staging_dir
+        .is_none()
+        .then_some(&*layout.yard_rules_file);
+    // The lock of an existing yard goes as soon as its rules are read, so that a start at the same
+    // time does not take the yard for busy.
+    let mut plan = resolve(paths, &asked, &layout, rules, || drop(preview))?;
+    plan.recovery_pending = recovery_pending;
+    // A start checks these last: the service the shared bounds, then the supervisor the ports.
+    check_startup_ports(&plan.ports)?;
+    // Last, as a start does after the yard, the rules and the ports: the branch and the commit.
+    let place = crate::safe_git::record_place(&asked.project)?;
+    crate::copy::branch_and_commit(&place)?;
+    Ok(plan)
+}
+
+/// What a start of this invocation would allow, as far as configuration decides it. Every public
+/// field can be shown to the owner: names, servers, numbers and folders. What can hold a value
+/// (the variables, the placeholders of key routes, the command and its arguments) stays private
+/// and is only for the real start.
+pub struct LaunchPlan {
+    pub yard_id: YardId,
+    /// The yard does not exist yet: a start makes it with this name, unless another start or a
+    /// recovery takes the name first.
+    pub new_yard: bool,
+    /// A start may first finish or remove a yard that an earlier start left unfinished, and that
+    /// can change the choice.
+    pub recovery_pending: bool,
+    /// The checksum of the approved settings of the project, if they take part.
+    pub settings_digest: Option<String>,
+    /// `None`: the raw command after `--`.
+    pub preset: Option<PresetKind>,
+    /// Only the filter checks names, see `--live`.
+    pub live: bool,
+    /// The servers that the yard reaches directly, after exclusions and key routes.
+    pub allowed_servers: Vec<AllowedServer>,
+    /// What the owner's exclusions took off the list.
+    pub excluded: Vec<ExcludedServer>,
+    /// `(key name, server)` of each key route.
+    pub key_routes: Vec<(String, AllowedServer)>,
+    /// `sandyard push on` gives this run a route for pushing.
+    pub push: bool,
+    /// The run has the route for pull requests.
+    pub pulls: bool,
+    /// Pushing is on for the project, but its GitHub App has no grant for it.
+    pub push_without_grant: Option<NoPushGrant>,
+    /// What each name of `--skip-key` does in this run.
+    pub skipped_keys: Vec<(String, SkippedKey)>,
+    pub limits: YardLimits,
+    /// Free disk space below which a yard stops.
+    pub disk_reserve_bytes: u64,
+    /// The bounds that all yards share, always there in a plan. Whether this run fits is decided
+    /// at the start.
+    pub shared_limits: Option<SharedLimits>,
+    /// `(folder of the owner, place in the yard)` of each `--read-only` folder.
+    pub read_only: Vec<(PathBuf, PathBuf)>,
+    /// The names of everything that the command finds in its environment.
+    pub variables: Vec<String>,
+    /// The names of the variables of the settings and of `-e`, in that order.
+    pub given_variables: Vec<String>,
+    /// How many of `given_variables` are the settings'.
+    pub settings_variables: usize,
+    /// The names of the variables of the routes: of the keys, and of pull requests.
+    pub route_variables: Vec<String>,
+    /// The requested port mappings. Whether a host port is free is decided at the start.
+    pub ports: Vec<PublishSpec>,
+    /// The line of a start about the exclusions.
+    pub excluded_notice: Option<String>,
+    /// Why the yard gets less memory than requested, if it does.
+    memory_notice: Option<String>,
+    cpu_notices: Vec<String>,
+    effective_rules: EffectiveRules,
+    routes: RoutePlan,
+    given: Vec<(String, String)>,
+    /// The preset's program stands first by its bare name, until the start finds it.
+    command: Vec<String>,
+    owner: Owner,
+    tool_dirs: Vec<CheckedDir>,
+}
+
+impl LaunchPlan {
+    /// What a start says before anything else.
+    fn warnings(&self) -> Vec<String> {
+        let skipped = self.skipped_keys.iter();
+        let mut all: Vec<_> = skipped
+            .map(|(key, skipped)| texts::key_skipped(key, skipped))
+            .collect();
+        all.extend(self.memory_notice.iter().chain(&self.cpu_notices).cloned());
+        if let Some(no_grant) = &self.push_without_grant {
+            all.push(texts::push_without_grant(
+                no_grant.app_id,
+                no_grant.has_record,
+            ));
+        }
+        all
+    }
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    /// Only what can be shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("yard_id", &self.yard_id)
+            .field("new_yard", &self.new_yard)
+            .field("recovery_pending", &self.recovery_pending)
+            .field("settings_digest", &self.settings_digest)
+            .field("preset", &self.preset)
+            .field("live", &self.live)
+            .field("allowed_servers", &self.allowed_servers)
+            .field("excluded", &self.excluded)
+            .field("key_routes", &self.key_routes)
+            .field("push", &self.push)
+            .field("pulls", &self.pulls)
+            .field("push_without_grant", &self.push_without_grant)
+            .field("skipped_keys", &self.skipped_keys)
+            .field("limits", &self.limits)
+            .field("disk_reserve_bytes", &self.disk_reserve_bytes)
+            .field("shared_limits", &self.shared_limits)
+            .field("read_only", &self.read_only)
+            .field("variables", &self.variables)
+            .field("given_variables", &self.given_variables)
+            .field("settings_variables", &self.settings_variables)
+            .field("route_variables", &self.route_variables)
+            .field("ports", &self.ports)
+            .field("excluded_notice", &self.excluded_notice)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The configuration part of a start, shared by [`plan_launch`] and the real start. `rules` is the
+/// yard's rules file, or `None` for a yard that does not exist yet. `rules_read` is called as soon
+/// as nothing of the yard is read any more. Nothing here prints, writes, reserves or contacts
+/// anything.
+fn resolve(
+    paths: &SandyardPaths,
+    asked: &Asked,
+    layout: &YardLayout,
+    rules: Option<&Path>,
+    rules_read: impl FnOnce(),
+) -> SandyardResult<LaunchPlan> {
+    let Asked {
+        request,
+        settings,
+        project,
+        preset,
+        ..
+    } = asked;
+    let options = &request.options;
+    let (mut effective_rules, excluded) = load_rules_of_a_start(
+        paths,
+        rules,
+        preset.as_ref(),
+        &settings.rules,
+        &request.overrides,
+        project,
+        &options.skip_key,
+    )?;
+    rules_read();
+    let shared = crate::budget::limits(&effective_rules.rules)?;
+    let cpu = effective_rules.rules.limits.cpu_quota_percent;
+    let small = texts::small_cpus(cpu, crate::budget::harmless_yard_cpu()?);
+    let cpu_notices = texts::shared_cpus_not_used(&effective_rules.rules, &shared)
+        .into_iter()
+        .chain(small)
+        .collect();
+    let limits = &mut effective_rules.rules.limits;
+    let mut memory_notice = None;
+    if limits.memory_bytes > shared.max_memory_bytes {
+        if options.guarantee_memory {
+            return Err(Refusal::new(
+                RefusalKind::SharedLimitExceeded,
+                format!(
+                    "This yard asks for {} guaranteed, but all yards together may use only {}.",
+                    crate::types::shown_bytes(limits.memory_bytes),
+                    crate::types::shown_bytes(shared.max_memory_bytes)
+                ),
+            )
+            .with_hint("Give it less memory with --memory, or leave out --guarantee-memory."));
+        }
+        memory_notice = Some(texts::memory_capped(
+            limits.memory_bytes,
+            shared.max_memory_bytes,
+        ));
+        limits.memory_bytes = shared.max_memory_bytes;
+    }
+    limits.guaranteed_memory_bytes = Some(if options.guarantee_memory {
+        limits.memory_bytes
+    } else {
+        shared.part_of(limits.memory_bytes)
+    });
+    effective_rules.checksum_sha256 =
+        crate::rules::checksum_effective_rules(&effective_rules.rules)?;
+    let is_new = layout.staging_dir.is_some();
+    // The same plan as the supervisor's, so that the list shown is the one that the starter takes.
+    let routes = plan_routes_of_start(
+        paths,
+        project,
+        &layout.yard_id,
+        &effective_rules.rules,
+        preset.as_ref().map(|p| p.kind),
+        &options.skip_key,
+        is_new,
+    )?;
+    let push_without_grant = match routes.pushing_target {
+        Some(_) => None,
+        None => crate::push::apps::push_without_grant_for_start(
+            paths,
+            project,
+            &layout.yard_id,
+            is_new,
+        )?,
+    };
+    let owner = Owner::from_env(paths)?;
+    let tool_dirs = validate_tool_dirs(&effective_rules.rules.tool_dirs, &owner)?;
+    let read_only = read_only_folders(&request.read_only, &owner, project)?;
+    let given = given_variables(&request.env)?;
+    let mut command = Vec::new();
+    if let Some(preset) = preset {
+        command.extend_from_slice(&preset.command);
+        if let Some(key) = routes.preset_key() {
+            apply_key_route_command(preset.kind, &mut command, key)?;
+            if preset.kind == crate::types::PresetKind::Omp {
+                crate::presets::omp::select_model(&mut command, &request.command);
+            }
+        }
+    }
+    command.extend_from_slice(&request.command);
+    // The names of `-e` stand in this list too. `given_lines` names them again, with their values.
+    let variables = plan_env_names_with(preset.as_ref(), false, &routes.variables, &given)?;
+    let allowed_servers = routes.without_bound(&effective_rules.rules.allowed_servers);
+    let key_routes: Vec<(String, AllowedServer)> = routes
+        .routes
+        .iter()
+        .filter_map(|route| match &route.kind {
+            RouteKind::Key {
+                key, host, port, ..
+            } => Some((
+                key.clone(),
+                AllowedServer {
+                    host: host.clone(),
+                    port: *port,
+                },
+            )),
+            _ => None,
+        })
+        .collect();
+    let pulls = routes
+        .routes
+        .iter()
+        .any(|route| matches!(route.kind, RouteKind::Pulls(_)));
+    let places = read_only_places(&read_only);
+    Ok(LaunchPlan {
+        yard_id: layout.yard_id.clone(),
+        new_yard: is_new,
+        recovery_pending: false,
+        settings_digest: settings.digest.clone(),
+        preset: preset.as_ref().map(|p| p.kind),
+        live: request.live,
+        allowed_servers,
+        excluded_notice: crate::rules::start_notice(&excluded, &key_routes),
+        excluded,
+        key_routes,
+        push: routes.pushing_target.is_some(),
+        pulls,
+        push_without_grant,
+        skipped_keys: routes.skipped.clone(),
+        memory_notice,
+        cpu_notices,
+        limits: effective_rules.rules.limits.clone(),
+        disk_reserve_bytes: effective_rules.rules.disk_reserve_bytes,
+        shared_limits: Some(shared),
+        read_only: read_only.iter().cloned().zip(places).collect(),
+        given_variables: given.iter().map(|(name, _)| name.clone()).collect(),
+        settings_variables: settings.variables,
+        route_variables: routes.variables.iter().map(|(n, _)| n.clone()).collect(),
+        variables,
+        ports: options.publish.clone(),
+        effective_rules,
+        routes,
+        given,
+        command,
+        owner,
+        tool_dirs,
+    })
+}
+
+/// What of a start comes from the approved settings of the project, next to what
+/// [`with_settings`] has put into the request.
+#[derive(Debug, Default)]
+struct FromSettings {
+    rules: ProjectRules,
+    /// How many of the variables in the request are the project's. They stand before the others.
+    variables: usize,
+    digest: Option<String>,
+}
+
+/// The request as the command line and the approved settings of the project make it together.
+fn with_settings(
+    request: RunRequest,
+    approved: Option<&ApprovedSettings>,
+) -> SandyardResult<(RunRequest, FromSettings)> {
+    let inputs = launch_inputs(&request, approved);
+    let variables = inputs.env.len() - request.env.len();
+    if variables > 0 && inputs.env.len() > MAX_GIVEN {
+        let (typed, all) = (request.env.len(), inputs.env.len());
+        let message = format!(
+            "The variables of {SETTINGS_FILE_NAME} ({variables}) and of `-e` ({typed}) are {all} \
+             together, and a run can have at most {MAX_GIVEN}."
+        );
+        return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+    }
+    let settings = FromSettings {
+        rules: inputs.rules,
+        variables,
+        digest: inputs.settings_digest,
+    };
+    let options = crate::types::RunOptions {
+        publish: inputs.publish,
+        ..request.options
+    };
+    let request = RunRequest {
+        options,
+        preset: inputs.preset,
+        env: inputs.env,
+        live: inputs.live,
+        ..request
+    };
+    Ok((request, settings))
 }
 
 /// Most refusals know better what helps.
@@ -122,13 +516,19 @@ pub(crate) fn clean_up(paths: &SandyardPaths) {
     match clean_dead_runs(paths) {
         Ok(sweep) => {
             for run in sweep.cleaned {
-                add_last_line(paths, &run.run_id, run.result.and_then(|r| r.reason));
+                add_last_line(
+                    paths,
+                    &run.run_id,
+                    run.result
+                        .and_then(|r| r.reason.map(|reason| (reason, r.memory_cause))),
+                );
             }
             sweep.problems.iter().for_each(|problem| warn(problem));
         }
         Err(e) => warn(&e.message),
     }
     delete_unfinished_yards(paths);
+    throwaway::tell_of_lost_runs(paths);
 }
 
 fn delete_unfinished_yards(paths: &SandyardPaths) {
@@ -138,18 +538,65 @@ fn delete_unfinished_yards(paths: &SandyardPaths) {
 }
 
 /// A run that was killed early has no log, and one that ended by itself has its last line.
-fn add_last_line(paths: &SandyardPaths, run: &RunId, reason: Option<EndReason>) {
+fn add_last_line(
+    paths: &SandyardPaths,
+    run: &RunId,
+    reason: Option<(EndReason, Option<MemoryCause>)>,
+) {
     if fs::symlink_metadata(paths.run_log_path(run)).is_ok() {
-        let reason = reason.unwrap_or(EndReason::SupervisorError);
-        if let Err(e) = finish_run_log(paths, run, reason, None) {
+        let (reason, cause) = reason.unwrap_or((EndReason::SupervisorError, None));
+        if let Err(e) = finish_run_log_with_cause(paths, run, reason, cause, None) {
             warn(&texts::no_last_line(run, &e.message));
         }
+    }
+}
+
+/// What the owner asks for, read from the command line and the settings of the project, once per
+/// invocation.
+struct Asked {
+    request: RunRequest,
+    settings: FromSettings,
+    detach_keys: DetachKeys,
+    project: ProjectIdentity,
+    preset: Option<PresetSpec>,
+}
+
+impl Asked {
+    /// The checks of the options, the project and its approved settings that a preview and a
+    /// start share. Nothing is made on disk.
+    fn read(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<Self> {
+        let detach_keys = DetachKeys::parse_or_default(request.detach_keys.as_deref())?;
+        // Before the first file is made. `resolve` reads the same list again, and then also
+        // knows the names that the preset and the routes set.
+        given_variables(&request.env)?;
+        let project = identify_project(&request.project_dir)?;
+        refuse_own_place(paths, &project)?;
+        refuse_home_as_project(paths, &project)?;
+        // The one look at the settings of the project. What it finds holds for the whole run.
+        let approved = project_settings::capture(paths, &project)?;
+        let (request, settings) = with_settings(request, approved.as_ref())?;
+        if request.preset.is_none() && request.command.is_empty() {
+            return Err(texts::nothing_to_run());
+        }
+        let preset = request.preset.map(get_preset).transpose()?;
+        if request.options.rm && (request.yard.is_some() || request.resolve) {
+            return Err(refuse("`--rm` always takes a new yard."));
+        }
+        Ok(Self {
+            request,
+            settings,
+            detach_keys,
+            project,
+            preset,
+        })
     }
 }
 
 /// A start that nothing has refused, and what only its message needs.
 struct Ready {
     start: SupervisorStartSpec,
+    /// How many of the variables come from the project's settings, see [`FromSettings`].
+    settings_variables: usize,
     detach_keys: DetachKeys,
     has_sign_in: bool,
     preset_key: Option<PresetKeyRoute>,
@@ -164,16 +611,15 @@ struct Ready {
     variables: Vec<String>,
     /// About another program of the same name, see [`passed_over`].
     other_program: Option<String>,
+    /// What the owner's exclusions took off the list, as the start says it in one line.
+    excluded_notice: Option<String>,
 }
 
 /// Everything that can refuse the start before there is a service. The strict check comes last,
 /// because the other answers are quicker.
 fn prepare(
     paths: &SandyardPaths,
-    request: &RunRequest,
-    detach_keys: DetachKeys,
-    preset: Option<PresetSpec>,
-    project: ProjectIdentity,
+    asked: Asked,
     layout: YardLayout,
     lock: &YardLock,
 ) -> SandyardResult<Ready> {
@@ -184,22 +630,33 @@ fn prepare(
     {
         tell(&already_landed(&there));
     }
-
-    let rules = Some(&*layout.yard_rules_file);
-    let effective_rules = load_effective_rules(paths, rules, preset.as_ref(), &request.overrides)?;
-    // The same plan as the supervisor's, so that the list shown is the one that the starter takes.
-    let routes = plan_routes_for_preset(
-        paths,
-        &project.project_id,
-        &layout.yard_id,
-        &effective_rules.rules,
-        preset.as_ref().map(|p| p.kind),
-    )?;
-    let owner = Owner::from_env(paths)?;
-    let tool_dirs = validate_tool_dirs(&effective_rules.rules.tool_dirs, &owner)?;
-    let read_only = read_only_folders(&request.read_only, &owner, &project)?;
-    let given = given_variables(&request.env)?;
-    let (mut command, mut other_program) = (Vec::new(), None);
+    let plan = resolve(paths, &asked, &layout, Some(&layout.yard_rules_file), || ())?;
+    let Asked {
+        request,
+        settings,
+        detach_keys,
+        project,
+        preset,
+    } = asked;
+    for warning in plan.warnings() {
+        warn(&warning);
+    }
+    let LaunchPlan {
+        allowed_servers,
+        key_routes,
+        push: push_route,
+        variables,
+        excluded_notice,
+        effective_rules,
+        routes,
+        given,
+        mut command,
+        owner,
+        tool_dirs,
+        read_only,
+        ..
+    } = plan;
+    let mut other_program = None;
     if let Some(preset) = &preset {
         let search = std::env::var_os("PATH");
         let program = find_agent_program(preset, &tool_dirs, &owner, search.as_deref())?;
@@ -208,16 +665,9 @@ fn prepare(
             let reason = format!("The path of {} is not valid UTF-8.", preset.display_name);
             Refusal::new(RefusalKind::SetupFailed, reason)
         })?;
-        command.push(program);
-        command.extend_from_slice(&preset.command[1..]);
-        if let Some(key) = routes.preset_key() {
-            apply_key_route_command(preset.kind, &mut command, key)?;
-            if preset.kind == crate::types::PresetKind::Omp {
-                crate::presets::omp::select_model(&mut command, &request.command);
-            }
-        }
+        command[0] = program;
     }
-    command.extend_from_slice(&request.command);
+    let read_only = read_only.into_iter().map(|(folder, _)| folder).collect();
 
     let terminals = [
         io::stdin().is_terminal(),
@@ -235,32 +685,24 @@ fn prepare(
         has_tty,
         &routes,
         check_preset_start,
-    )?;
+    )
+    .map_err(|refusal| match refusal.kind {
+        RefusalKind::SignInRequired if request.options.rm => refusal.with_hint(texts::RM_SIGN_IN),
+        _ => refusal,
+    })?;
 
-    // The names of `-e` stand in this list too. `given_lines` names them again, with their values.
-    let variables = plan_env_names_with(preset.as_ref(), false, &routes.variables, &given)?;
-    let allowed_servers = routes.without_bound(&effective_rules.rules.allowed_servers);
     let preset_key = routes.preset_key().cloned();
-    let push_route = routes.pushing.is_some();
-    let key_routes = routes
-        .routes
-        .iter()
-        .filter_map(|route| match &route.kind {
-            RouteKind::Key {
-                key, host, port, ..
-            } => Some((
-                key.clone(),
-                AllowedServer {
-                    host: host.clone(),
-                    port: *port,
-                },
-            )),
-            _ => None,
-        })
-        .collect();
     require_all_protections(paths, Some(&effective_rules.rules))?;
     let run_id = new_run_id(paths)?;
     let start = SupervisorStartSpec {
+        access: crate::types::StartAccess {
+            skip_keys: request.options.skip_key.clone(),
+            routes: routes.told(),
+            publish: request.options.publish.clone(),
+            rm: request.options.rm,
+            settings_digest: settings.digest,
+            project_servers: settings.rules.servers,
+        },
         socket_path: paths.run_socket_path(&run_id),
         run_id,
         paths: paths.clone(),
@@ -280,9 +722,11 @@ fn prepare(
     };
     Ok(Ready {
         start,
+        settings_variables: settings.variables,
         detach_keys,
         has_sign_in: signed_in,
         preset_key,
+        excluded_notice,
         key_routes,
         push_route,
         allowed_servers,
@@ -752,7 +1196,7 @@ fn looks_like_a_secret(value: &str) -> bool {
     let userinfo = lower.split("://").skip(1).any(|rest| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         authority
-            .split_once('@')
+            .rsplit_once('@')
             .is_some_and(|(user, _)| user.contains(':'))
     });
     // A long mixed string of letters and digits is far more likely a key than a setting. Plain
@@ -777,18 +1221,12 @@ fn looks_like_a_secret(value: &str) -> bool {
 /// value, which can be a secret.
 pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
     let shown = escape_untrusted(name.as_bytes(), SHOWN);
-    let refuse = |why: &str| {
+    let refuse = |why: &str, hint: &str| {
         let message = format!("The variable {shown} cannot be given with -e: {why}.");
-        Err(Refusal::new(RefusalKind::InvalidCommand, message))
-    };
-    let key_hint = |refusal: Refusal| {
-        refusal.with_hint(
-            "A key for a server goes in with `sandyard key add`, outside the yard. It is never \
-             given as a variable.",
-        )
+        Err(Refusal::new(RefusalKind::InvalidCommand, message).with_hint(hint))
     };
     if name.is_empty() {
-        return refuse("its name is empty");
+        return refuse("its name is empty", "Give a name.");
     }
     let plain = name.len() <= MAX_NAME
         && name
@@ -799,42 +1237,61 @@ pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
         return refuse(
             "its name is not a plain one (up to 128 letters, digits and `_`, not starting with \
              a digit)",
+            "Use a plain name: up to 128 letters, digits and `_`, not starting with a digit.",
         );
     }
     if value.len() > MAX_VALUE {
-        return refuse("its value is longer than 4096 bytes");
+        return refuse(
+            "its value is longer than 4096 bytes",
+            "Give a value of at most 4096 bytes.",
+        );
     }
     if value.chars().any(char::is_control) {
-        return refuse("its value has a control character, such as a newline");
+        return refuse(
+            "its value has a control character, such as a newline",
+            "Give a value without a line break or other control character.",
+        );
     }
     let upper = name.to_ascii_uppercase();
     if starter::own_names()
         .iter()
         .any(|own| own.to_ascii_uppercase() == upper)
     {
-        return refuse("Sandyard or nono sets it itself, and the yard's own value always stays");
+        return refuse(
+            "Sandyard or nono sets it itself, and the yard's own value always stays",
+            "Leave that name out. Sandyard or nono sets it in the yard.",
+        );
     }
     if ["SANDYARD_", "NONO_"]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
     {
-        return refuse("the names that start with SANDYARD_ or NONO_ belong to Sandyard and nono");
+        return refuse(
+            "the names that start with SANDYARD_ or NONO_ belong to Sandyard and nono",
+            "Leave names that start with SANDYARD_ or NONO_ out.",
+        );
     }
     if upper.contains("PROXY") {
-        return refuse("it is about the proxy that Sandyard sets for the yard");
+        return refuse(
+            "it is about the proxy that Sandyard sets for the yard",
+            "Leave proxy names out. Sandyard sets the proxy of the yard.",
+        );
     }
     let words = name_words(name);
     if words
         .iter()
         .any(|word| CERTIFICATE_WORDS.contains(&word.as_str()))
     {
-        return refuse("it is about the certificates that Sandyard sets for the yard");
+        return refuse(
+            "it is about the certificates that Sandyard sets for the yard",
+            "Leave certificate names out. Sandyard sets the certificates of the yard.",
+        );
     }
     for kind in REFUSED_NAMES {
         let hit = kind.exact.contains(&upper.as_str())
             || kind.prefixes.iter().any(|prefix| upper.starts_with(prefix));
         if hit {
-            return refuse(kind.why);
+            return refuse(kind.why, "Leave that name out.");
         }
     }
     let squeezed = upper.replace('_', "");
@@ -844,11 +1301,18 @@ pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
         || SECRET_PARTS.iter().any(|part| squeezed.contains(part))
         || SECRET_NAMES.contains(&upper.as_str());
     if secret_name {
-        return refuse("its name says that it holds a key, a token or a password")
-            .map_err(key_hint);
+        return refuse(
+            "its name says that it holds a key, a token or a password",
+            "A key for a server goes in with `sandyard key add`, outside the yard. It is never \
+             given as a variable.",
+        );
     }
     if looks_like_a_secret(value) {
-        return refuse("its value looks like a key, a token or a password").map_err(key_hint);
+        return refuse(
+            "its value looks like a key, a token or a password",
+            "A key for a server goes in with `sandyard key add`, outside the yard. It is never \
+             given as a variable.",
+        );
     }
     Ok(())
 }
@@ -880,8 +1344,26 @@ pub fn given_variables(typed: &[String]) -> SandyardResult<Vec<(String, String)>
         };
         given.push((name.to_owned(), value.to_owned()));
     }
-    check_variables(&given)?;
+    check_variables(&given).map_err(hint_for_e)?;
     Ok(given)
+}
+
+/// The shared checks name no option. `-e` adds how to type the pair.
+fn hint_for_e(mut err: Refusal) -> Refusal {
+    let hint = err.hint.clone();
+    err.hint = match hint.as_deref() {
+        Some("Give a name.") => Some("Give a name, as `-e NAME=VALUE`.".into()),
+        Some(text) if text.starts_with("Use a plain name:") => Some(format!(
+            "{}, as `-e NAME=VALUE`.",
+            text.trim_end_matches('.')
+        )),
+        Some(text) if text == format!("Give at most {MAX_GIVEN} variables.") => {
+            Some(format!("Give at most {MAX_GIVEN} variables with `-e`."))
+        }
+        Some("Give each name once.") => Some("Give each name once, as `-e NAME=VALUE`.".into()),
+        _ => return err,
+    };
+    err
 }
 
 /// Every pair through [`refuse_variable`], and the number and the names of all of them. The
@@ -893,7 +1375,8 @@ pub fn check_variables(given: &[(String, String)]) -> SandyardResult<()> {
             "`-e` was given {} times. At most {MAX_GIVEN} variables.",
             given.len()
         );
-        return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+        return Err(Refusal::new(RefusalKind::InvalidCommand, message)
+            .with_hint(format!("Give at most {MAX_GIVEN} variables.")));
     }
     for (at, (name, value)) in given.iter().enumerate() {
         refuse_variable(name, value)?;
@@ -904,25 +1387,34 @@ pub fn check_variables(given: &[(String, String)]) -> SandyardResult<()> {
             let shown = escape_untrusted(name.as_bytes(), SHOWN);
             let message =
                 format!("The variable {shown} cannot be given with -e: it is given twice.");
-            return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+            return Err(Refusal::new(RefusalKind::InvalidCommand, message)
+                .with_hint("Give each name once."));
         }
     }
     Ok(())
 }
 
-/// The lines that tell the owner which variables `-e` gave, with their values: what the yard
-/// has is what the owner has typed.
-fn given_lines(given: &[(String, String)]) -> Vec<String> {
-    if given.is_empty() {
-        return Vec::new();
-    }
-    let shown: Vec<_> = given
-        .iter()
-        // Never cut short: `refuse_variable` limits the bytes, and a byte can be written as
-        // several characters.
-        .map(|(name, value)| format!("{name}={}", escape_untrusted(value.as_bytes(), usize::MAX)))
-        .collect();
-    vec![format!("Given with -e: {}.", shown.join(", "))]
+/// The lines that tell the owner which variables the project's settings and `-e` gave, with their
+/// values: what the yard has is what the owner has approved or typed. The first `from_settings`
+/// pairs are the project's.
+fn given_lines(given: &[(String, String)], from_settings: usize) -> Vec<String> {
+    let line = |source: &str, pairs: &[(String, String)]| {
+        let shown: Vec<_> = pairs
+            .iter()
+            // Never cut short: `refuse_variable` limits the bytes, and a byte can be written as
+            // several characters.
+            .map(|(name, value)| {
+                format!("{name}={}", escape_untrusted(value.as_bytes(), usize::MAX))
+            })
+            .collect();
+        (!pairs.is_empty()).then(|| format!("{source}: {}.", shown.join(", ")))
+    };
+    let (project, typed) = given.split_at(from_settings.min(given.len()));
+    let lines = [
+        line("Given by the project settings", project),
+        line("Given with -e", typed),
+    ];
+    lines.into_iter().flatten().collect()
 }
 
 /// The real paths of the folders of `--read-only`, each once, after the rule for them. The
@@ -966,8 +1458,18 @@ fn new_run_id(paths: &SandyardPaths) -> SandyardResult<RunId> {
 }
 
 /// Starts the service, gives it the lock, and carries the input and the output until the end.
-fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
+fn launch(
+    ready: Ready,
+    lock: YardLock,
+    throwaway: Option<Throwaway>,
+) -> SandyardResult<RunOutcome> {
     let start = &ready.start;
+    let goes_on = || throwaway.iter().for_each(Throwaway::goes_on);
+    let taken_over = || {
+        goes_on();
+        taken_over_run_outcome(start)
+    };
+    throwaway.iter().for_each(Throwaway::warn);
     // Nothing runs yet, so there is still time to change it.
     if let Some(warning) = logout_warning(start.mode) {
         warn(&warning);
@@ -991,6 +1493,7 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
     let mut outcome = match run() {
         Ok(ChannelOutcome::Detached) => {
             tell(&attach::detached_message(&start.run_id));
+            goes_on();
             // An unattended run already printed F43's warning before starting; an interactive
             // run that detaches now goes on like an unattended one, so it prints it here.
             if start.mode == RunMode::Interactive
@@ -1000,6 +1503,7 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
             }
             return Ok(RunOutcome::Finished(RunEnd {
                 reason: EndReason::TerminalClosed,
+                memory_cause: None,
                 exit_code: Some(0),
                 signal: None,
                 nono_audit: NonoAuditStatus::Unavailable {
@@ -1010,7 +1514,7 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
             }));
         }
         Ok(ChannelOutcome::TakenOver) => {
-            return Ok(taken_over_run_outcome(start));
+            return Ok(taken_over());
         }
         Ok(ChannelOutcome::Outcome(outcome)) => Ok(outcome),
         Err(refusal) => Err(refusal),
@@ -1027,32 +1531,57 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
             end.reason == EndReason::SupervisorError,
         )
     {
-        return Ok(taken_over_run_outcome(start));
+        return Ok(taken_over());
     }
     let mut dropped = None;
-    if was_cut_off(start, &outcome) {
-        let (run, log) = (&start.run_id, start.paths.run_log_path(&start.run_id));
-        // Only a clear answer means that the run has ended.
-        let found = search_log(&log, Viewer::First, END_TIME, || {
-            service_result(run).is_ok()
-        });
+    let was_cut_off = was_cut_off(start, &outcome);
+    if was_cut_off {
+        let run = &start.run_id;
+        let found = search_end(&start.paths, run, Viewer::First);
         dropped = found.dropped;
-        match (found.end, &dropped) {
-            (Some(end), _) => outcome = Ok(RunOutcome::Finished(end)),
-            (None, Some(Dropped::During)) if !found.service_ended => {
-                tell(&texts::goes_on_alone(run));
-                return outcome;
-            }
-            _ => (),
+        // The supervisor still writes or the yard still runs, so nothing may be taken away.
+        let goes_on_without = match dropped {
+            _ if !found.is_open() => None,
+            _ if found.stopped => Some(texts::end_is_not_written(run, found.systemd_answers)),
+            Some(Dropped::During) => Some(texts::goes_on_alone(run)),
+            _ => None,
+        };
+        if let Some(text) = goes_on_without {
+            tell(&text);
+            goes_on();
+            return outcome;
+        }
+        if let Some(end) = found.end {
+            outcome = Ok(RunOutcome::Finished(end));
         }
     }
-    let mut outcome = settle(start, outcome);
+    let (mut outcome, service) = settle(start, outcome);
+    if service == Service::NotKnown {
+        tell(&texts::end_is_not_known(&start.run_id));
+        goes_on();
+        return outcome;
+    }
+    if service != Service::GoesOn
+        && let Some(end) = end_that_was_not_told(&start.paths.run_log_path(&start.run_id), &outcome)
+    {
+        outcome = Ok(RunOutcome::Finished(end));
+        dropped.get_or_insert(Dropped::NotTold);
+    }
     if let Ok(RunOutcome::Finished(end)) = &mut outcome {
         if let Some(dropped) = dropped {
             tell(&dropped.text());
         }
         let is_cut = dropped.is_some();
-        tell(&texts::end(&start.run_id, start.mode, end, is_cut));
+        tell(&texts::end(
+            &start.run_id,
+            start.mode,
+            end,
+            Some(&start.effective_rules.rules.limits),
+            (end.reason == EndReason::MemoryLimitExceeded)
+                .then(|| texts::advice_limit(&start.effective_rules.rules))
+                .flatten(),
+            is_cut,
+        ));
         let nothing_to_show = matches!(
             end.reason,
             EndReason::StartRefused | EndReason::CommandNotStarted | EndReason::TerminalClosed
@@ -1065,6 +1594,9 @@ fn launch(ready: Ready, lock: YardLock) -> SandyardResult<RunOutcome> {
             // the shortened output for the whole one. The message and the log have the true code.
             end.exit_code = None;
         }
+    }
+    if let Some(throwaway) = throwaway {
+        throwaway.finish(start, &outcome, service, was_cut_off || dropped.is_some());
     }
     outcome
 }
@@ -1081,6 +1613,7 @@ fn taken_over_run_outcome(start: &SupervisorStartSpec) -> RunOutcome {
     }
     RunOutcome::Finished(RunEnd {
         reason: EndReason::TerminalClosed,
+        memory_cause: None,
         exit_code: Some(attach::TAKEN_OVER_EXIT_CODE),
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -1137,7 +1670,7 @@ pub(crate) fn short_report(
     project: &ProjectIdentity,
     yard: &crate::types::YardId,
 ) {
-    // Ctrl-C ends only the report. The service in it ends when this program does.
+    // Ctrl-C ends only the report. Its service ends too, because `--rm` still has a question.
     hold_interrupts();
     let (send, report) = std::sync::mpsc::channel();
     let (paths, project, yard) = (paths.clone(), project.clone(), yard.clone());
@@ -1146,16 +1679,11 @@ pub(crate) fn short_report(
         printed::set(place);
         send.send(after_a_run(&paths, &project, &yard))
     });
-    let text = loop {
-        match report.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok(text)) => break text,
-            Ok(Err(e)) => break texts::refused_report(&e),
-            Err(RecvTimeoutError::Disconnected) => break texts::no_report("It has failed."),
-            Err(RecvTimeoutError::Timeout) if was_interrupted() => {
-                break texts::no_report("You have ended it.");
-            }
-            Err(RecvTimeoutError::Timeout) => (),
-        }
+    let text = match crate::offline::wait_or_stop(&report) {
+        (Some(Ok(text)), _) => text,
+        (_, true) => texts::no_report("You have ended it."),
+        (Some(Err(e)), false) => texts::refused_report(&e),
+        (None, false) => texts::no_report("It has failed."),
     };
     tell(&format!("\n{text}"));
 }
@@ -1189,15 +1717,20 @@ fn start_message(ready: &Ready) -> String {
         variables: &ready.variables,
         mode: start.mode,
         live: start.live,
+        excluded_notice: ready.excluded_notice.as_deref(),
     });
     // Right below the first line, so that the owner sees what the yard can read.
     let after_first = text.find('\n').map_or(text.len(), |end| end + 1);
     text.insert_str(after_first, &read_only_lines(&start.read_only));
-    add_given_lines(&mut text, &given_lines(&start.env));
+    if let Some(digest) = &start.access.settings_digest {
+        text.insert_str(after_first, &texts::project_settings(digest));
+    }
+    let given = given_lines(&start.env, ready.settings_variables);
+    add_given_lines(&mut text, &given);
     text
 }
 
-/// The values of `-e` stand right below the list of names, always written out.
+/// The values of the variables stand right below the list of names, always written out.
 fn add_given_lines(text: &mut String, given: &[String]) {
     // The last line that starts so: a path or a name above it can hold the same words.
     if let Some(at) = text.rfind("\nVariables inside: ").map(|at| at + 1) {
@@ -1232,12 +1765,28 @@ fn was_cut_off(start: &SupervisorStartSpec, outcome: &SandyardResult<RunOutcome>
         )
 }
 
+/// The end in the log, when the supervisor could not tell it and systemd gives another reason, or
+/// another cause for the lack of memory. The last line that was written first counts, as for `log`
+/// and `result`.
+fn end_that_was_not_told(log: &Path, outcome: &SandyardResult<RunOutcome>) -> Option<RunEnd> {
+    let Ok(RunOutcome::Finished(known)) = outcome else {
+        return None;
+    };
+    if known.log_path.is_some() || known.reason == EndReason::TerminalClosed {
+        return None;
+    }
+    let found = search_log(log, Viewer::First, Duration::ZERO, || true);
+    (found.end).filter(|end| (end.reason, end.memory_cause) != (known.reason, known.memory_cause))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Dropped {
     During,
     AtTheEnd,
     /// The supervisor could not write everything into the log, so a line about it may be missing.
     Perhaps,
+    /// The supervisor was killed after the last line of the log and before its last message.
+    NotTold,
 }
 
 impl Dropped {
@@ -1246,6 +1795,7 @@ impl Dropped {
             Self::During => texts::went_on_alone(),
             Self::AtTheEnd => texts::rest_is_gone(),
             Self::Perhaps => texts::output_may_be_missing().to_owned(),
+            Self::NotTold => texts::end_was_not_told().to_owned(),
         }
     }
 }
@@ -1256,6 +1806,17 @@ pub(crate) struct Found {
     pub dropped: Option<Dropped>,
     pub end: Option<RunEnd>,
     pub service_ended: bool,
+    /// The yard has stopped, and the owner has heard so.
+    pub stopped: bool,
+    /// The last question about the service had an answer.
+    pub systemd_answers: bool,
+}
+
+impl Found {
+    /// Neither an end in the log nor the end of the service.
+    pub(crate) fn is_open(&self) -> bool {
+        self.end.is_none() && !self.service_ended
+    }
 }
 
 /// Whose output was perhaps cut off.
@@ -1300,11 +1861,13 @@ pub(crate) fn search_log(
         let end = events.into_iter().find_map(|event| match event {
             LogEvent::End {
                 reason,
+                memory_cause,
                 exit_code,
                 nono_audit,
                 ..
             } => Some(RunEnd {
                 reason,
+                memory_cause,
                 exit_code,
                 signal: None,
                 nono_audit,
@@ -1327,10 +1890,45 @@ pub(crate) fn search_log(
                 dropped,
                 end,
                 service_ended,
+                stopped: false,
+                systemd_answers: true,
             };
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// [`search_log`] for a short time. Then this waits on for the end, but not when the run goes on
+/// without this viewer. As soon as the yard has stopped and only its end is missing, the owner hears
+/// so. This is the whole wait for an end: whoever finds none does not wait again.
+pub(crate) fn search_end(paths: &SandyardPaths, run: &RunId, viewer: Viewer) -> Found {
+    let log = paths.run_log_path(run);
+    let mut systemd_answers = true;
+    // Only a clear answer means that the run has ended.
+    let mut ended = || {
+        let result = service_result(run);
+        systemd_answers = !matches!(&result, Err(e) if e.kind != RefusalKind::YardRunning);
+        result.is_ok()
+    };
+    let mut found = search_log(&log, viewer, LET_GO_TIME, &mut ended);
+    let by = Instant::now() + end_time();
+    let mut stopped = false;
+    while found.is_open() && Instant::now() < by {
+        if !stopped && yard_has_stopped(&paths.run_socket_path(run)) {
+            tell(texts::END_IS_BEING_WRITTEN);
+            stopped = true;
+        }
+        let can_go_on = viewer == Viewer::Attached || found.dropped == Some(Dropped::During);
+        // A service that is ending is not active any more.
+        if !stopped && can_go_on && service_is_active(run) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        found = search_log(&log, viewer, Duration::ZERO, &mut ended);
+    }
+    found.stopped = stopped;
+    found.systemd_answers = systemd_answers;
+    found
 }
 
 /// Waits for the end of the service, because until then it holds the yard. Then this asks systemd
@@ -1341,7 +1939,7 @@ pub(crate) fn search_log(
 fn settle(
     start: &SupervisorStartSpec,
     mut outcome: SandyardResult<RunOutcome>,
-) -> SandyardResult<RunOutcome> {
+) -> (SandyardResult<RunOutcome>, Service) {
     let (run, paths) = (&start.run_id, &start.paths);
     let unattended = start.mode == RunMode::Unattended;
     // Only this launcher has lost its terminal. The run goes on without it.
@@ -1349,7 +1947,7 @@ fn settle(
         && let Ok(RunOutcome::Finished(end)) = &outcome
         && end.reason == EndReason::TerminalClosed
     {
-        return outcome;
+        return (outcome, Service::GoesOn);
     }
     let mut result = wait_for_the_end(run);
     // Nobody would see what happens in it any more. An unattended run is made for that.
@@ -1362,9 +1960,15 @@ fn settle(
     }
     let reason = match result {
         Ok(reason) => reason,
+        Err(e)
+            if let Ok(RunOutcome::Finished(end)) = &outcome
+                && nobody_knows_the_end(&paths.run_log_path(run), end, &e) =>
+        {
+            return (outcome, Service::NotKnown);
+        }
         Err(e) => {
             warn(&texts::not_ended(run, &e.message));
-            return outcome;
+            return (outcome, Service::GoesOn);
         }
     };
     if !matches!(
@@ -1380,9 +1984,19 @@ fn settle(
         let new_yard_deleted =
             start.layout.staging_dir.is_some() && !start.layout.yard_dir.exists();
         match (&mut outcome, reason) {
-            (Ok(RunOutcome::Finished(end)), Some(reason)) => end.reason = reason,
-            (Err(refusal), Some(reason)) => {
-                texts::ended_before_the_start(refusal, reason, new_yard_deleted);
+            (Ok(RunOutcome::Finished(end)), Some((reason, memory_cause))) => {
+                end.reason = reason;
+                end.memory_cause = memory_cause;
+            }
+            (Err(refusal), Some((reason, memory_cause))) => {
+                texts::ended_before_the_start(
+                    refusal,
+                    reason,
+                    memory_cause,
+                    Some(&start.effective_rules.rules.limits),
+                    texts::advice_limit(&start.effective_rules.rules),
+                    new_yard_deleted,
+                );
             }
             // The service was asked to start, and nobody had heard whether it did.
             (Err(refusal), None) => {
@@ -1396,27 +2010,43 @@ fn settle(
     }
     // In this order: what a sudden death in between leaves still has its record, and so the next
     // command finds it.
+    let mut service = Service::Ended;
     for done in [forget_yard_service(run), run_cleanup_role(run)] {
         if let Err(e) = done {
             warn(&e.message);
+            service = Service::NotCleaned;
         }
     }
     if outcome.is_err() {
         // Without a record of the run, the cleanup knows nothing of its new yard.
         delete_unfinished_yards(paths);
     }
-    outcome
+    (outcome, service)
 }
 
-/// The reason, if only systemd knows it.
-fn wait_for_the_end(run: &RunId) -> SandyardResult<Option<EndReason>> {
-    let end = Instant::now() + END_TIME;
+/// The connection to the run broke without a last message, systemd does not answer, and the log has no
+/// last line. An error in Sandyard is then only one of the things that can have happened.
+pub(crate) fn nobody_knows_the_end(log: &Path, end: &RunEnd, no_answer: &Refusal) -> bool {
+    end.reason == EndReason::SupervisorError
+        && end.log_path.is_none()
+        && no_answer.kind != RefusalKind::YardRunning
+        && (search_log(log, Viewer::First, Duration::ZERO, || true).end).is_none()
+}
+
+/// The reason, and memory cause if any, when only systemd knows it.
+pub(crate) fn wait_for_the_end(
+    run: &RunId,
+) -> SandyardResult<Option<(EndReason, Option<MemoryCause>)>> {
+    let end = Instant::now() + end_time();
     loop {
         match service_result(run) {
             Err(e) if e.kind == RefusalKind::YardRunning && Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            result => return Ok(result?.and_then(|result| result.reason)),
+            result => {
+                return Ok(result?
+                    .and_then(|result| result.reason.map(|reason| (reason, result.memory_cause))));
+            }
         }
     }
 }
@@ -1426,6 +2056,176 @@ mod tests {
     use super::*;
     use crate::log::{open_run_log, record_event};
     use crate::types::{NonoAuditStatus, YardId};
+
+    #[test]
+    fn resolution_keeps_the_captured_settings_when_the_file_changes() {
+        let base = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(base.path());
+        let project = base.path().join("work");
+        let git = project.join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let file = project.join(SETTINGS_FILE_NAME);
+        fs::write(
+            &file,
+            "allowed_servers = ['one.example']\n[env]\nMODE = 'first'\n",
+        )
+        .unwrap();
+        project_settings::run_approve_with(
+            &paths,
+            Some(&project),
+            project_settings::Approval::File,
+            true,
+            &mut &b"yes\n"[..],
+            &mut io::sink(),
+        )
+        .unwrap();
+        let request = RunRequest {
+            project_dir: project,
+            preset: None,
+            command: vec!["true".into()],
+            yard: None,
+            unattended_flag: false,
+            overrides: Default::default(),
+            resolve: false,
+            resolve_command: String::new(),
+            live: false,
+            options: Default::default(),
+            read_only: vec![],
+            env: vec![],
+            detach_keys: None,
+        };
+        let asked = Asked::read(&paths, request.clone()).unwrap();
+        let yard = crate::yards::preview_yard(&paths, &asked.project, None, None, false).unwrap();
+        let mut plan = resolve(&paths, &asked, &yard.layout, None, || {
+            fs::write(&file, "live = true\n[env]\nMODE = 'second'\n").unwrap();
+        })
+        .unwrap();
+        assert_eq!(plan.allowed_servers[0].host, "one.example");
+        assert_eq!(plan.given, [("MODE".into(), "first".into())]);
+        assert!(plan.warnings().is_empty(), "{:?}", plan.warnings());
+        plan.memory_notice = Some("memory".into());
+        plan.cpu_notices = vec!["shared cpus".into(), "small cpus".into()];
+        assert_eq!(plan.warnings(), ["memory", "shared cpus", "small cpus"]);
+        assert!(!plan.live);
+        assert!(
+            matches!(Asked::read(&paths, request), Err(e) if e.kind == RefusalKind::ApprovalRequired)
+        );
+    }
+
+    fn empty_request(project: PathBuf) -> RunRequest {
+        RunRequest {
+            project_dir: project,
+            preset: None,
+            command: vec![],
+            yard: None,
+            unattended_flag: false,
+            overrides: Default::default(),
+            resolve: false,
+            resolve_command: String::new(),
+            live: false,
+            options: Default::default(),
+            read_only: vec![],
+            env: vec![],
+            detach_keys: None,
+        }
+    }
+
+    fn fake_git(project: &Path) {
+        let git = project.join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    const NOT_A_GIT: &str = "This folder is not a Git project that Sandyard can use. Sandyard needs a folder with its own `.git` folder, or a linked working tree of that project (`git worktree`), with HEAD, objects and refs in the Git folder.";
+
+    fn not_a_git_hint(path: &Path) -> String {
+        format!(
+            "{} — Go to the folder of your project, or run the same command with `--project` and that folder.",
+            crate::types::shown_path(path)
+        )
+    }
+
+    #[test]
+    fn run_with_nothing_named_says_there_is_no_git_project() {
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = SandyardPaths::with_base(base.path());
+        let project = base.path().join("plain");
+        fs::create_dir(&project).unwrap();
+        let Err(refusal) = Asked::read(&paths, empty_request(project.clone())) else {
+            panic!("a folder that is not a Git project must refuse");
+        };
+        assert_eq!(refusal.kind, RefusalKind::NotAGitRepository);
+        assert_eq!(refusal.message, NOT_A_GIT);
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some(not_a_git_hint(&project).as_str())
+        );
+    }
+
+    #[test]
+    fn run_with_nothing_named_says_when_git_is_damaged() {
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = SandyardPaths::with_base(base.path());
+        let project = base.path().join("broken");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let Err(refusal) = Asked::read(&paths, empty_request(project.clone())) else {
+            panic!("a damaged Git folder must refuse");
+        };
+        assert_eq!(refusal.kind, RefusalKind::NotAGitRepository);
+        assert_eq!(refusal.message, NOT_A_GIT);
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some(not_a_git_hint(&project).as_str())
+        );
+    }
+
+    #[test]
+    fn run_with_nothing_named_in_a_git_project_says_there_is_nothing_to_run() {
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = SandyardPaths::with_base(base.path());
+        let project = base.path().join("work");
+        fs::create_dir(&project).unwrap();
+        fake_git(&project);
+        let Err(refusal) = Asked::read(&paths, empty_request(project)) else {
+            panic!("a Git project with nothing named must refuse");
+        };
+        assert_eq!(refusal.kind, RefusalKind::InvalidCommand);
+        assert_eq!(refusal.message, "There is nothing to run.");
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some(
+                "Name an agent: sandyard run claude, sandyard run codex, sandyard run grok, or sandyard run omp.\nFor any program: sandyard run -- COMMAND"
+            )
+        );
+    }
+
+    #[test]
+    fn a_refused_variable_says_what_to_give_instead() {
+        let empty = refuse_variable("", "1").unwrap_err();
+        assert_eq!(empty.hint.as_deref(), Some("Give a name."));
+        let typed = given_variables(&["=1".to_owned()]).unwrap_err();
+        assert_eq!(
+            typed.hint.as_deref(),
+            Some("Give a name, as `-e NAME=VALUE`.")
+        );
+        let plain = given_variables(&["1BAD=1".to_owned()]).unwrap_err();
+        assert_eq!(
+            plain.hint.as_deref(),
+            Some(
+                "Use a plain name: up to 128 letters, digits and `_`, not starting with a digit, as `-e NAME=VALUE`."
+            )
+        );
+        let secret = refuse_variable("API_TOKEN", "1").unwrap_err();
+        assert_eq!(
+            secret.hint.as_deref(),
+            Some(
+                "A key for a server goes in with `sandyard key add`, outside the yard. It is never given as a variable."
+            )
+        );
+    }
 
     fn refused_reason(name: &str, value: &str) -> String {
         let refusal = refuse_variable(name, value).expect_err(name);
@@ -1789,6 +2589,7 @@ mod tests {
             "a=b=AKIAABCDEFGHIJKLMNOP",
             "https://example.com https://user:pass@example.com",
             "see https://a.example/x, then ftp://user:pass@b.example",
+            "https://user@mail.example:pass@example.com",
             "https://ghp_0123456789abcdefghij@host.example/x.git",
             "https://host.example/sk-0123456789abcdefghij",
             "/srv/x/glpat-0123456789abcdefghij/y",
@@ -1821,7 +2622,7 @@ mod tests {
         ] {
             let value = letter.repeat(count);
             refuse_variable("SETTING", &value).unwrap();
-            let lines = given_lines(&[("SETTING".to_owned(), value)]);
+            let lines = given_lines(&[("SETTING".to_owned(), value)], 0);
             let whole = format!("Given with -e: SETTING={}.", written.repeat(count));
             assert_eq!(lines, [whole], "{written}");
         }
@@ -1866,12 +2667,16 @@ mod tests {
         assert_eq!(given, want.map(|(n, v)| (n.to_owned(), v.to_owned())));
         let twice = given_variables(&typed(&["A_VAR=1", "a_var=2"])).unwrap_err();
         assert!(twice.message.contains("given twice"), "{}", twice.message);
+        assert_eq!(
+            twice.hint.as_deref(),
+            Some("Give each name once, as `-e NAME=VALUE`.")
+        );
         let many: Vec<_> = (0..=MAX_GIVEN).map(|n| format!("V{n}=1")).collect();
-        assert!(
-            given_variables(&many)
-                .unwrap_err()
-                .message
-                .contains("At most")
+        let too_many = given_variables(&many).unwrap_err();
+        assert!(too_many.message.contains("At most"), "{}", too_many.message);
+        assert_eq!(
+            too_many.hint.as_deref(),
+            Some("Give at most 32 variables with `-e`.")
         );
         assert_eq!(
             given_variables(&many[..MAX_GIVEN]).unwrap().len(),
@@ -1881,12 +2686,60 @@ mod tests {
 
     #[test]
     fn the_lines_for_the_owner_show_the_values() {
-        assert!(given_lines(&[]).is_empty());
+        assert!(given_lines(&[], 0).is_empty());
         let given = [
             ("A_VAR".to_owned(), "x y".to_owned()),
             ("B_VAR".to_owned(), String::new()),
         ];
-        assert_eq!(given_lines(&given), ["Given with -e: A_VAR=x y, B_VAR=."]);
+        assert_eq!(
+            given_lines(&given, 0),
+            ["Given with -e: A_VAR=x y, B_VAR=."]
+        );
+    }
+
+    /// The supervisor has ended the yard for the other yards, and was killed before it could say so.
+    #[test]
+    fn an_end_that_was_not_told_counts_also_when_only_the_cause_is_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let (time, run_id) = (Timestamp::now(), RunId::new("run-1").unwrap());
+        let (reason, nono_audit) = (EndReason::MemoryLimitExceeded, NonoAuditStatus::Intact);
+        let written = Some(MemoryCause::ForOtherYards);
+        let mut log = open_run_log(&paths, &run_id).unwrap();
+        let start = LogEvent::Start {
+            time,
+            run_id: run_id.clone(),
+            yard: YardId::new("yard-1").unwrap(),
+            preset: None,
+            version: "1".into(),
+            allowed_servers: Vec::new(),
+            limits: Default::default(),
+            shared_cpu_quota_percent: None,
+            rules_checksum: "0".into(),
+        };
+        record_event(&mut log, start).unwrap();
+        let last = LogEvent::End {
+            time,
+            reason,
+            memory_cause: written,
+            exit_code: None,
+            nono_audit: nono_audit.clone(),
+        };
+        record_event(&mut log, last).unwrap();
+        for (memory_cause, counts) in [(Some(MemoryCause::MemoryGuard), true), (written, false)] {
+            let known = Ok(RunOutcome::Finished(RunEnd {
+                reason,
+                memory_cause,
+                exit_code: None,
+                signal: None,
+                nono_audit: nono_audit.clone(),
+                log_path: None,
+                blocked_hints: Vec::new(),
+            }));
+            let end = end_that_was_not_told(&paths.run_log_path(&run_id), &known);
+            let cause = end.map(|end| end.memory_cause);
+            assert_eq!(cause, counts.then_some(written), "{memory_cause:?}");
+        }
     }
 
     /// The launcher can wake up before the supervisor has written why.
@@ -1909,6 +2762,7 @@ mod tests {
         let last = |reason| LogEvent::End {
             time,
             reason,
+            memory_cause: None,
             exit_code: Some(7),
             nono_audit: NonoAuditStatus::Intact,
         };
@@ -1948,6 +2802,7 @@ mod tests {
                 version: "1".into(),
                 allowed_servers: Vec::new(),
                 limits: Default::default(),
+                shared_cpu_quota_percent: None,
                 rules_checksum: "0".into(),
             };
             record_event(&mut log, start).unwrap();

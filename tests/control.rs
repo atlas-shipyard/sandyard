@@ -6,12 +6,18 @@ mod helpers;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -19,7 +25,9 @@ use helpers::{
     failpoints::{Lab, outside, roles, until},
     owner::{Owner, end, property, unit, wait, words},
     servers::{PUBLIC, client_hello, private_network, read_rest, until as until_net},
+    terminal::Window,
 };
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sandyard::{
     control::{
         ControlListener, ControlRequest, ControlResponse, check_peer_owner, control_socket_path,
@@ -27,6 +35,8 @@ use sandyard::{
     },
     folders::ensure_private_dir,
     log::read_run_log,
+    push::github::{api_endpoint, run_push_on_with},
+    routes::GIT_ROUTE,
     supervisor::Step,
     types::{
         AllowedServer, ConnectionDecision, EndReason, EventSource, LogEvent, PresetKind,
@@ -481,6 +491,7 @@ done
                     host,
                     port: 443,
                     cut: 1,
+                    reason: None,
                 } if host == "shop.example" => Some((idx, *time)),
                 _ => None,
             })
@@ -948,15 +959,22 @@ fn global_deny_removes_from_per_yard_rules_and_persists_after_restart() {
     }
     let Some(owner) = Owner::new() else { return };
 
-    // Denying a name that is on no list changes nothing and says so.
+    // Denying a name that is on no list persists the global exclusion; repeating it reports that
+    // nothing changed.
     let (n0_code, n0_out, n0_err) =
         end(owner
             .sandyard()
             .args(["deny", "--global", "nothing.example"]));
     assert_eq!(n0_code, Some(0), "{n0_err}");
+    assert_eq!(n0_out, "Denied: nothing.example:443\n");
+    let (n1_code, n1_out, n1_err) =
+        end(owner
+            .sandyard()
+            .args(["deny", "--global", "nothing.example"]));
+    assert_eq!(n1_code, Some(0), "{n1_err}");
     assert_eq!(
-        n0_out,
-        "Not on the list: nothing.example:443 (nothing changed).\n"
+        n1_out,
+        "Already denied: nothing.example:443 (nothing changed).\n"
     );
 
     for host in ["shop.example", "chatgpt.com"] {
@@ -975,7 +993,8 @@ fn global_deny_removes_from_per_yard_rules_and_persists_after_restart() {
     assert_eq!(allow1, Some(0), "{allow1_err}");
     assert!(
         allow1_err.contains("yard yard-1 now has its own allowed_servers list")
-            && allow1_err.contains("later `sandyard allow --global` will not add servers to it"),
+            && allow1_err
+                .contains("later `sandyard allow --global SERVER` will not add servers to it"),
         "expected per-yard list note to name yard-1 and explain `allow --global`: {allow1_err}"
     );
 
@@ -1065,12 +1084,12 @@ curl -skS --max-time 5 https://chatgpt.com/page
     assert_eq!(again_code, Some(0), "{again_err}");
     assert_eq!(
         again_out,
-        "Not on the list: shop.example:443 (nothing changed).\n"
+        "Already denied: shop.example:443 (nothing changed).\n"
     );
 
-    // Preset defaults (F72): when a preset yard (`codex`) is in use, `deny --global chatgpt.com`
-    // must emit a plain `warning:` naming the preset in use, saying the server returns at its next
-    // start, and stating how to keep it away, and must mention the preset return on `Denied:`.
+    // Preset defaults: when a preset yard (`codex`) is in use, `deny --global chatgpt.com` must
+    // persist the exclusion, warn that preset `codex` requires `chatgpt.com:443` so its next start
+    // will refuse until reallowed, and mention the next-start refusal on `Denied:`.
     let project_id = identify_project(&owner.base.join("project")).unwrap();
     let p_id = YardId::new("p-yard").unwrap();
     let (p_stage, p_lock) = acquire_yard(
@@ -1087,14 +1106,13 @@ curl -skS --max-time 5 https://chatgpt.com/page
     assert_eq!(p_code, Some(0), "{p_err}");
     assert_eq!(
         p_out,
-        "Denied: chatgpt.com:443 (returns at next start of preset codex).\n"
+        "Denied: chatgpt.com:443 (required by preset codex; next start refuses until allowed).\n"
     );
     assert!(
         p_err.contains(
-            "sandyard: warning: preset codex (used by yard p-yard) adds chatgpt.com:443 back at its next start."
-        ) && p_err.contains("run without preset codex")
-            && p_err.contains("sandyard delete"),
-        "expected preset warning naming codex and how to keep chatgpt.com away: {p_err}"
+            "sandyard: warning: preset codex (used by yard p-yard) requires chatgpt.com:443, so its next start will refuse until you run `sandyard allow --global chatgpt.com`"
+        ) && p_err.contains("run without preset codex"),
+        "expected preset warning naming codex and reallow command: {p_err}"
     );
     fs::remove_dir_all(&p_layout.yard_dir).unwrap();
 
@@ -2626,6 +2644,7 @@ fn deny_bounds_parallel_lookups_across_many_stale_yards() {
         let (stage, lock) = acquire_yard(&paths, &project_id, None, Some(&yard_id)).unwrap();
         let layout = finalize_staging_yard(&stage).unwrap();
         drop(lock);
+        helpers::locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
         fs::write(
             layout.yard_dir.join(".lock"),
             format!("20261216T000000-000-{i:08x}"),
@@ -3119,8 +3138,6 @@ fn deny_during_supervisor_shutdown_sees_lock_cleared_before_control_closes() {
 
 #[test]
 fn deny_cli_prints_still_reachable_note_for_global_and_project() {
-    use std::os::unix::fs::OpenOptionsExt;
-
     let tmp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
     let home = tmp.path().join("home");
     let xdg_cfg = tmp.path().join("cfg");
@@ -3139,6 +3156,7 @@ fn deny_cli_prints_still_reachable_note_for_global_and_project() {
         runtime_dir: xdg_run.join("sandyard"),
     };
 
+    sandyard::upgrade::require(&paths).unwrap();
     let data_dir = xdg_data.join("sandyard");
     let keys_dir = data_dir.join("keys");
     fs::create_dir_all(&keys_dir).unwrap();
@@ -3178,6 +3196,7 @@ fn deny_cli_prints_still_reachable_note_for_global_and_project() {
     .unwrap();
     finalize_staging_yard(&layout).unwrap();
     drop(lock);
+    helpers::locks::wait_until_lock_free(&layout.yard_dir.join(".lock"));
 
     let run_cli = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
@@ -3256,4 +3275,1928 @@ fn deny_cli_prints_still_reachable_note_for_global_and_project() {
         );
         fs::remove_file(&bad).unwrap();
     }
+}
+
+#[test]
+fn persistent_deny_cuts_live_and_ordinary_yards_blocks_new_yards_and_enforces_preset_refusal() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    // Positive control outside the yard: both `shop.example` and `chatgpt.com` answer on the host.
+    for host in ["shop.example", "chatgpt.com"] {
+        let out = Command::new("/usr/bin/curl")
+            .args(["-skS", "--max-time", "5", &format!("https://{host}/page")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{host}: {out:?}");
+        assert_eq!(out.stdout, b"the page of shop.example\n");
+    }
+
+    // 1. Listed server denied across a `--live` yard and an ordinary yard, across restarts, and in
+    // a newly created yard of the project, while another project keeps reaching it.
+    let (g_allow, _, g_allow_err) =
+        end(owner.sandyard().args(["allow", "--global", "shop.example"]));
+    assert_eq!(g_allow, Some(0), "{g_allow_err}");
+
+    let stream_shop = "\
+set -u
+curl -skN https://shop.example/slow > /home/yard/shop.stream 2> /home/yard/shop.err &
+pid=$!
+while [ ! -s /home/yard/shop.stream ]; do sleep 0.02; done
+touch /home/yard/ready
+rc=0
+wait \"$pid\" || rc=$?
+echo \"$rc\" > /home/yard/shop.cut
+after_rc=0
+curl -skS --max-time 5 https://shop.example/page > /home/yard/after.out 2> /home/yard/after.err || after_rc=$?
+echo \"shop=$after_rc\" > /home/yard/after.status
+while [ ! -f /home/yard/finish ]; do sleep 0.02; done
+";
+    let ord_run = owner
+        .run(&["--yard", "ord-yard", "--", "/bin/sh", "-c", stream_shop])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let live_run = owner
+        .run(&[
+            "--live",
+            "--yard",
+            "live-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            stream_shop,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until(
+        "both ordinary and live yards are actively downloading from shop.example",
+        Duration::from_secs(30),
+        || {
+            owner.home("ord-yard").join("ready").exists()
+                && owner.home("live-yard").join("ready").exists()
+        },
+    );
+
+    let cut_began = Instant::now();
+    let (d_code, d_out, d_err) = end(owner.sandyard().args(["deny", "shop.example"]));
+    assert_eq!(d_code, Some(0), "{d_err}");
+    assert_eq!(
+        d_out,
+        "Denied: shop.example:443 (2 open connections ended).\n"
+    );
+    until(
+        "both open downloads are cut after project deny",
+        Duration::from_secs(5),
+        || {
+            owner.home("ord-yard").join("shop.cut").exists()
+                && owner.home("live-yard").join("shop.cut").exists()
+        },
+    );
+    assert!(
+        cut_began.elapsed() < Duration::from_secs(2),
+        "open downloads took too long to cut: {:?}",
+        cut_began.elapsed()
+    );
+
+    for yard in ["ord-yard", "live-yard"] {
+        fs::write(owner.home(yard).join("finish"), "go\n").unwrap();
+    }
+    let (ord_rc, _, ord_err) = words(wait(ord_run));
+    let (live_rc, _, live_err) = words(wait(live_run));
+    assert_eq!(ord_rc, Some(0), "{ord_err}");
+    assert_eq!(live_rc, Some(0), "{live_err}");
+
+    for yard in ["ord-yard", "live-yard"] {
+        let home = owner.home(yard);
+        let stream = fs::read_to_string(home.join("shop.stream")).unwrap();
+        assert!(
+            stream.contains("part\n") && !stream.contains("all\n"),
+            "{yard}: {stream:?}"
+        );
+        let status = fs::read_to_string(home.join("after.status")).unwrap();
+        assert!(!status.contains("shop=0"), "{yard}: {status}");
+    }
+
+    // Restart `ord-yard` and `live-yard`, AND start a brand-new `later-yard` of the same project:
+    // all three must refuse `shop.example`.
+    let blocked_shop_probe = "if curl -skS --max-time 5 https://shop.example/page; then exit 9; fi";
+    for args in [
+        &[
+            "--yard",
+            "ord-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            blocked_shop_probe,
+        ][..],
+        &[
+            "--live",
+            "--yard",
+            "live-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            blocked_shop_probe,
+        ][..],
+        &[
+            "--yard",
+            "later-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            blocked_shop_probe,
+        ][..],
+    ] {
+        let (rc, _, err) = end(&mut owner.run(args));
+        assert_eq!(rc, Some(0), "{args:?}: {err}");
+    }
+
+    // Positive control in a second project: global `shop.example` stays reachable there.
+    let other_project = owner.base.join("other-project");
+    fs::create_dir(&other_project).unwrap();
+    helpers::failpoints::git(&other_project, &["init", "-q", "--template=", "-b", "main"]);
+    helpers::failpoints::git(&other_project, &["config", "user.name", "Owner"]);
+    helpers::failpoints::git(
+        &other_project,
+        &["config", "user.email", "owner@example.invalid"],
+    );
+    fs::write(other_project.join("README"), "other\n").unwrap();
+    helpers::failpoints::git(&other_project, &["add", "."]);
+    helpers::failpoints::git(&other_project, &["commit", "-q", "-m", "init"]);
+
+    let (other_rc, other_out, other_err) = end(owner
+        .run(&[
+            "--yard",
+            "other-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            "curl -skS --max-time 5 https://shop.example/page",
+        ])
+        .current_dir(&other_project));
+    assert_eq!(other_rc, Some(0), "{other_err}");
+    assert_eq!(other_out, "the page of shop.example\n");
+
+    // 2. Required preset server (`codex` / `chatgpt.com`) across `--live` and ordinary preset
+    // yards, refusal before next launch, surviving global denial, and explicit reallow recovery.
+    let codex_bin = owner.program(
+        "tools/codex",
+        "#!/bin/sh\n\
+         set -u\n\
+         if [ ! -e ~/.codex/auth.json ]; then\n\
+             echo 'agent: open the link'\n\
+             read -r line\n\
+             mkdir -p ~/.codex\n\
+             echo \"$line\" > ~/.codex/auth.json\n\
+             echo 'agent: signed in'\n\
+             exit 0\n\
+         fi\n\
+         exec /bin/sh ~/preset_job.sh\n",
+    );
+    let config_text = fs::read_to_string(&owner.paths().config_file).unwrap_or_default();
+    owner.rules(&format!(
+        "{config_text}tool_dirs = [{:?}]\n",
+        codex_bin.parent().unwrap()
+    ));
+
+    for args in [
+        &["codex"][..],
+        &["--live", "--yard", "codex-live", "codex"][..],
+    ] {
+        let mut win = Window::new(50, 200);
+        let mut guard = win.start(&mut owner.run(args));
+        win.read_to("agent: open the link\r\n");
+        win.type_in("synthetic-sign-in\r");
+        win.read_to("agent: signed in\r\n");
+        assert_eq!(guard.end().code(), Some(0));
+    }
+
+    let preset_stream_job = "\
+set -u
+rm -f ~/p_ready ~/p_cut ~/p_after ~/p_finish
+curl -skN https://chatgpt.com/slow > ~/p.stream 2> ~/p.err &
+pid=$!
+while [ ! -s ~/p.stream ]; do sleep 0.02; done
+touch ~/p_ready
+rc=0
+wait \"$pid\" || rc=$?
+echo \"$rc\" > ~/p_cut
+chat_rc=0
+curl -skS --max-time 5 https://chatgpt.com/page > /dev/null 2>&1 || chat_rc=$?
+auth_rc=0
+curl -skS --max-time 5 https://auth.openai.com/page > /dev/null 2>&1 || auth_rc=$?
+echo \"chat=$chat_rc auth=$auth_rc\" > ~/p_after
+while [ ! -f ~/p_finish ]; do sleep 0.02; done
+";
+    for yard in ["codex-1", "codex-live"] {
+        fs::write(owner.home(yard).join("preset_job.sh"), preset_stream_job).unwrap();
+    }
+
+    let c_ord = owner
+        .run(&["codex"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_live = owner
+        .run(&["--live", "--yard", "codex-live", "codex"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until(
+        "both ordinary and live codex preset yards are streaming from chatgpt.com",
+        Duration::from_secs(30),
+        || {
+            owner.home("codex-1").join("p_ready").exists()
+                && owner.home("codex-live").join("p_ready").exists()
+        },
+    );
+
+    let p_cut_began = Instant::now();
+    let (pd_code, pd_out, pd_err) = end(owner.sandyard().args(["deny", "chatgpt.com"]));
+    assert_eq!(pd_code, Some(0), "{pd_err}");
+    assert_eq!(
+        pd_out,
+        "Denied: chatgpt.com:443 (2 open connections ended; required by preset codex; next start refuses until allowed).\n"
+    );
+    assert!(
+        pd_err.contains("requires chatgpt.com:443, so its next start will refuse until you run `sandyard allow chatgpt.com`"),
+        "expected preset refusal warning: {pd_err}"
+    );
+
+    until(
+        "both codex preset streams are cut",
+        Duration::from_secs(5),
+        || {
+            owner.home("codex-1").join("p_cut").exists()
+                && owner.home("codex-live").join("p_cut").exists()
+        },
+    );
+    assert!(p_cut_began.elapsed() < Duration::from_secs(2));
+
+    for yard in ["codex-1", "codex-live"] {
+        fs::write(owner.home(yard).join("p_finish"), "go\n").unwrap();
+    }
+    let (co_rc, _, co_err) = words(wait(c_ord));
+    let (cl_rc, _, cl_err) = words(wait(c_live));
+    assert_eq!(
+        co_rc,
+        Some(0),
+        "running yard must exit cleanly after deny: {co_err}"
+    );
+    assert_eq!(
+        cl_rc,
+        Some(0),
+        "running --live yard must exit cleanly after deny: {cl_err}"
+    );
+
+    for yard in ["codex-1", "codex-live"] {
+        let home = owner.home(yard);
+        let stream = fs::read_to_string(home.join("p.stream")).unwrap();
+        assert!(
+            stream.contains("part\n") && !stream.contains("all\n"),
+            "{yard}: {stream:?}"
+        );
+        let after = fs::read_to_string(home.join("p_after")).unwrap();
+        assert!(
+            !after.contains("chat=0") && after.contains("auth=0"),
+            "{yard}: denied chatgpt.com must fail while sibling auth.openai.com stays open: {after}"
+        );
+    }
+
+    // Next starts with preset `codex` (existing ordinary, existing `--live`, and a brand-new yard)
+    // must all refuse BEFORE starting a service.
+    let runs_before_refusals = owner.runs().len();
+    for args in [
+        &["codex"][..],
+        &["--live", "--yard", "codex-live", "codex"][..],
+        &["--yard", "codex-new", "codex"][..],
+    ] {
+        let (rc, _, err) = end(&mut owner.run(args));
+        assert_eq!(rc, Some(1), "{args:?}: expected launch refusal, got {err}");
+        assert!(
+            err.starts_with("sandyard: refused: invalid-rules\n")
+                && err.contains("chatgpt.com:443")
+                && err.contains("for this project")
+                && err.contains("`sandyard allow chatgpt.com`"),
+            "{args:?}: unexpected refusal stderr: {err}"
+        );
+    }
+    assert_eq!(
+        owner.runs().len(),
+        runs_before_refusals,
+        "refused preset launches must not start any service or create a run log"
+    );
+    assert!(
+        !owner.paths().yards_dir.join("codex-new").exists(),
+        "refused new preset yard must not leave a finalized yard behind"
+    );
+
+    // Starts without the preset (`sandyard run -- ...`) still succeed with `chatgpt.com` closed.
+    let (plain_rc, _, plain_err) = end(&mut owner.run(&[
+        "--yard",
+        "ord-yard",
+        "--",
+        "/bin/sh",
+        "-c",
+        "if curl -skS --max-time 5 https://chatgpt.com/page; then exit 9; fi",
+    ]));
+    assert_eq!(plain_rc, Some(0), "{plain_err}");
+
+    // Surviving global denial: `deny --global chatgpt.com` blocks project `allow chatgpt.com`
+    // until `allow --global chatgpt.com`, and the project exclusion survives `allow --global`.
+    let (gd_rc, _, gd_err) = end(owner.sandyard().args(["deny", "--global", "chatgpt.com"]));
+    assert_eq!(gd_rc, Some(0), "{gd_err}");
+
+    let (pa_bad, _, pa_bad_err) = end(owner.sandyard().args(["allow", "chatgpt.com"]));
+    assert_eq!(pa_bad, Some(1));
+    assert!(
+        pa_bad_err.starts_with("sandyard: refused: invalid-rules\n")
+            && pa_bad_err.contains("`sandyard allow --global chatgpt.com`"),
+        "{pa_bad_err}"
+    );
+
+    let (ga_ok, ga_out, ga_err) = end(owner.sandyard().args(["allow", "--global", "chatgpt.com"]));
+    assert_eq!(ga_ok, Some(0), "{ga_err}");
+    assert!(
+        ga_out.contains("Note: 1 project still excludes chatgpt.com:443"),
+        "expected remaining project note: {ga_out}"
+    );
+    let (still_refused, _, still_err) = end(&mut owner.run(&["codex"]));
+    assert_eq!(
+        still_refused,
+        Some(1),
+        "project exclusion must survive allow --global: {still_err}"
+    );
+
+    // Explicit `sandyard allow chatgpt.com` in the project clears the project exclusion and lets
+    // both `codex-1` and `codex-live` start and reach `chatgpt.com` again.
+    let (pa_ok, _, pa_ok_err) = end(owner.sandyard().args(["allow", "chatgpt.com"]));
+    assert_eq!(pa_ok, Some(0), "{pa_ok_err}");
+
+    let verify_recovered = "curl -skS --max-time 5 https://chatgpt.com/page > ~/recovered.out\n";
+    for (yard, args) in [
+        ("codex-1", &["codex"][..]),
+        (
+            "codex-live",
+            &["--live", "--yard", "codex-live", "codex"][..],
+        ),
+    ] {
+        fs::write(owner.home(yard).join("preset_job.sh"), verify_recovered).unwrap();
+        let (rc, _, err) = end(&mut owner.run(args));
+        assert_eq!(rc, Some(0), "{yard} must start after explicit allow: {err}");
+        assert_eq!(
+            fs::read_to_string(owner.home(yard).join("recovered.out")).unwrap(),
+            "the page of shop.example\n"
+        );
+    }
+
+    owner.nothing_is_left();
+}
+
+struct RouteStandIn {
+    addr: SocketAddr,
+    ca_pem: PathBuf,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl RouteStandIn {
+    fn start(dir: &Path) -> Self {
+        let run_openssl = |args: &[&str]| {
+            let out = Command::new("/usr/bin/openssl")
+                .env_clear()
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=Test Route CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-days",
+            "1",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+        ]);
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=api.anthropic.com",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+        ]);
+        fs::write(
+            dir.join("leaf.ext"),
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature,keyEncipherment\n\
+             extendedKeyUsage=serverAuth\n\
+             subjectAltName=DNS:api.anthropic.com,DNS:github.com,DNS:api.github.com\n",
+        )
+        .unwrap();
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "leaf.ext",
+            "-out",
+            "leaf.pem",
+        ]);
+
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_file_iter(dir.join("leaf.pem"))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+        let key = PrivateKeyDer::from_pem_file(dir.join("leaf.key")).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let join = thread::spawn(move || {
+            for tcp in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(tcp) = tcp else { continue };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                let cfg = Arc::clone(&tls_cfg);
+                thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        if let Some(end_hdr) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end_hdr]);
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= end_hdr + 4 + cl {
+                                break;
+                            }
+                        }
+                        match tls.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let req_body = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| &buf[i + 4..])
+                        .unwrap_or(&[]);
+                    let json_resp = |status: &str, val: serde_json::Value| {
+                        let s = val.to_string();
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                            s.len()
+                        )
+                    };
+                    let resp = if req_line.starts_with("POST /app/installations/") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(req_body).unwrap_or_default();
+                        let mut perms = parsed["permissions"]
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        perms.insert("metadata".to_owned(), serde_json::json!("read"));
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        let exp = now + 3600;
+                        let days = (exp / 86_400) as i64;
+                        let rest = exp % 86_400;
+                        let z = days + 719_468;
+                        let era = z.div_euclid(146_097);
+                        let doe = z - era * 146_097;
+                        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+                        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                        let mp = (5 * doy + 2) / 153;
+                        let day = doy - (153 * mp + 2) / 5 + 1;
+                        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+                        let year = yoe + era * 400 + i64::from(month <= 2);
+                        let expires_at = format!(
+                            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+                            rest / 3600,
+                            rest / 60 % 60,
+                            rest % 60
+                        );
+                        json_resp(
+                            "201 Created",
+                            serde_json::json!({
+                                "token": "ghs_synthetic_route_token",
+                                "expires_at": expires_at,
+                                "repository_selection": "selected",
+                                "permissions": perms,
+                                "repositories": [{"id": 4242, "name": "Repo"}],
+                            }),
+                        )
+                    } else if req_line.starts_with("DELETE /installation/token") {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else if req_line.starts_with("GET /repos/Owner/Repo/installation ") {
+                        json_resp("200 OK", serde_json::json!({"id": 313, "app_id": 77}))
+                    } else if req_line.starts_with("GET /repos/Owner/Repo ") {
+                        json_resp(
+                            "200 OK",
+                            serde_json::json!({
+                                "id": 4242,
+                                "full_name": "Owner/Repo",
+                                "default_branch": "main",
+                                "fork": false,
+                            }),
+                        )
+                    } else if req_line.starts_with("GET /repos/Owner/Repo/rulesets?") {
+                        json_resp(
+                            "200 OK",
+                            serde_json::json!([{"id": 42, "target": "branch"}]),
+                        )
+                    } else if req_line.starts_with("GET /repos/Owner/Repo/rulesets/42") {
+                        json_resp(
+                            "200 OK",
+                            serde_json::json!({
+                                "id": 42,
+                                "name": "protect-main",
+                                "target": "branch",
+                                "enforcement": "active",
+                                "current_user_can_bypass": "never",
+                                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                                "rules": [{"type": "update"}],
+                            }),
+                        )
+                    } else if req_line.starts_with("GET /repos/Owner/Repo/rules/branches/main") {
+                        json_resp(
+                            "200 OK",
+                            serde_json::json!([{"type": "update", "ruleset_id": 42}]),
+                        )
+                    } else if req_line.starts_with("GET /Owner/Repo.git/info/refs") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000"
+                            .to_owned()
+                    } else {
+                        json_resp("200 OK", serde_json::json!({"ok": true}))
+                    };
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+
+        Self {
+            addr,
+            ca_pem: dir.join("ca.pem"),
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn point_at(&self, paths: &SandyardPaths) {
+        let file = paths.config_file.with_file_name("test-github");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("{} {}\n", self.addr, self.ca_pem.display())).unwrap();
+    }
+}
+
+impl Drop for RouteStandIn {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn denied_key_server_exempts_preset_start_and_key_rm_and_push_off_stop_remaining_routes() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let tmp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+    let stand_in = RouteStandIn::start(tmp.path());
+    let paths = owner.paths();
+
+    // 1. Key-route exception for preset `claude` (`api.anthropic.com`) + `sandyard key rm`.
+    let claude_bin = owner.program(
+        "tools/claude",
+        "#!/bin/sh\nexec /usr/bin/python3 -I ~/claude_job.py\n",
+    );
+    owner.rules(&format!(
+        "tool_dirs = [{:?}]\n",
+        claude_bin.parent().unwrap()
+    ));
+    stand_in.point_at(&paths);
+
+    let mut key_add = owner.sandyard();
+    key_add
+        .args([
+            "key",
+            "add",
+            "--host",
+            "api.anthropic.com",
+            "--header",
+            "x-api-key",
+            "--method",
+            "POST",
+            "--path",
+            "/v1/messages",
+            "--project",
+            ".",
+            "claude-key",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut add_child = key_add.spawn().unwrap();
+    add_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"sk-ant-synthetic-control-test\n")
+        .unwrap();
+    let (add_rc, _, add_err) = words(wait(add_child));
+    assert_eq!(add_rc, Some(0), "{add_err}");
+
+    let (kd_rc, kd_out, kd_err) = end(owner.sandyard().args(["deny", "api.anthropic.com"]));
+    assert_eq!(kd_rc, Some(0), "{kd_err}");
+    assert!(
+        kd_out.contains("Denied: api.anthropic.com:443")
+            && kd_out.contains("Note: stored key claude-key is bound to api.anthropic.com:443")
+            && kd_out.contains("`sandyard key rm claude-key`"),
+        "expected key route note on deny: {kd_out}"
+    );
+
+    // Prepare `claude-1`'s job script after creating its home directory, or pass the job through
+    // the project folder (`/work/claude_job.py`) which is mounted on the very first start!
+    fs::write(
+        owner.base.join("project/claude_job.py"),
+        r#"import os, subprocess, time, urllib.error, urllib.request
+
+direct_api = subprocess.run(["curl", "-skS", "--max-time", "5", "https://api.anthropic.com/page"], capture_output=True).returncode
+direct_plat = subprocess.run(["curl", "-skS", "--max-time", "5", "https://platform.claude.com/page"], capture_output=True).returncode
+
+def call_key_route():
+    req = urllib.request.Request(
+        os.environ["SANDYARD_KEY_CLAUDE_KEY_URL"] + "/v1/messages",
+        data=b"{}",
+        method="POST",
+        headers={"x-api-key": os.environ["SANDYARD_KEY_CLAUDE_KEY"], "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+
+s1, b1 = call_key_route()
+open("/home/yard/first_key.txt", "w").write(f"api={direct_api} plat={direct_plat} s1={s1} b1={b1}\n")
+while not os.path.exists("/home/yard/key_removed"):
+    time.sleep(0.02)
+s2, b2 = call_key_route()
+open("/home/yard/second_key.txt", "w").write(f"s2={s2} b2={b2}\n")
+"#,
+    )
+    .unwrap();
+    owner.program(
+        "tools/claude",
+        "#!/bin/sh\nexec /usr/bin/python3 -I /work/shop/claude_job.py\n",
+    );
+    helpers::failpoints::git(&owner.base.join("project"), &["add", "claude_job.py"]);
+    helpers::failpoints::git(&owner.base.join("project"), &["commit", "-q", "-m", "job"]);
+
+    // Preset `claude` starts despite `api.anthropic.com` being denied because `claude-key` serves it.
+    let claude_child = owner
+        .run(&["claude"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let first_key = helpers::line(
+        "claude-1 completes first key-route call while direct api.anthropic.com is closed",
+        Duration::from_secs(30),
+        &owner.home("claude-1").join("first_key.txt"),
+        || {},
+    );
+    assert!(
+        !first_key.contains("api=0 ")
+            && first_key.contains("plat=0 ")
+            && first_key.contains("s1=200 "),
+        "direct api.anthropic.com must fail while platform.claude.com and key route succeed: {first_key}"
+    );
+
+    // Separate `sandyard key rm claude-key` stops the key route immediately in the running yard.
+    let (rm_rc, _, rm_err) = end(owner.sandyard().args(["key", "rm", "claude-key"]));
+    assert_eq!(rm_rc, Some(0), "{rm_err}");
+    fs::write(owner.home("claude-1").join("key_removed"), "1\n").unwrap();
+
+    let (c_rc, _, c_err) = words(wait(claude_child));
+    assert_eq!(c_rc, Some(0), "{c_err}");
+    let second_key = helpers::line(
+        "claude-1 writes the key-route answer after the key is removed",
+        Duration::from_secs(30),
+        &owner.home("claude-1").join("second_key.txt"),
+        || {},
+    );
+    assert!(
+        second_key.contains("s2=503 ") && second_key.contains("key-missing"),
+        "expected key route refusal after key rm: {second_key}"
+    );
+
+    // And now that `claude-key` is gone while `api.anthropic.com` remains denied, the next start
+    // of `sandyard run claude` refuses before starting!
+    let (next_rc, _, next_err) = end(&mut owner.run(&["claude"]));
+    assert_eq!(next_rc, Some(1));
+    assert!(
+        next_err.starts_with("sandyard: refused: invalid-rules\n")
+            && next_err.contains("api.anthropic.com:443")
+            && next_err.contains("`sandyard allow api.anthropic.com`"),
+        "expected launch refusal once key route is removed: {next_err}"
+    );
+
+    // 2. Push route disclosure on `sandyard deny github.com` + separate `sandyard push off`.
+    let app_pem_path = tmp.path().join("app.pem");
+    let key_out = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .current_dir(tmp.path())
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+            "app.pem",
+        ])
+        .output()
+        .unwrap();
+    assert!(key_out.status.success());
+    fs::set_permissions(&app_pem_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let push_project = owner.base.join("push-project");
+    fs::create_dir(&push_project).unwrap();
+    helpers::failpoints::git(&push_project, &["init", "-q", "--template=", "-b", "main"]);
+    helpers::failpoints::git(&push_project, &["config", "user.name", "Owner"]);
+    helpers::failpoints::git(
+        &push_project,
+        &["config", "user.email", "owner@example.invalid"],
+    );
+    fs::write(push_project.join("README"), "push\n").unwrap();
+    helpers::failpoints::git(&push_project, &["add", "."]);
+    helpers::failpoints::git(&push_project, &["commit", "-q", "-m", "init"]);
+    helpers::failpoints::git(
+        &push_project,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Owner/Repo.git",
+        ],
+    );
+
+    struct RestoreDumpable(libc::c_int);
+    impl Drop for RestoreDumpable {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                // SAFETY: restores the test runner's previous `PR_GET_DUMPABLE` state after
+                // `run_push_on_with` sets `PR_SET_DUMPABLE(0)`, so `/proc/self/ns/user`
+                // stays inspectable for sibling tests calling `send_control_request` in-process.
+                unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, self.0);
+                }
+            }
+        }
+    }
+    // SAFETY: `PR_GET_DUMPABLE` reads the calling process flag with no pointer arguments.
+    let _restore_dumpable = RestoreDumpable(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) });
+
+    let endpoint = api_endpoint(&paths).unwrap();
+    let mut push_stdout = Vec::new();
+    let mut push_stderr = Vec::new();
+    run_push_on_with(
+        &paths,
+        Some("77"),
+        Some(&app_pem_path),
+        false,
+        Some(&push_project),
+        None,
+        Path::new("/usr/bin/systemd-creds"),
+        &endpoint,
+        false,
+        &mut std::io::empty(),
+        &mut push_stdout,
+        &mut push_stderr,
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "push on against RouteStandIn failed: {e}\nstderr={}",
+            String::from_utf8_lossy(&push_stderr)
+        )
+    });
+
+    let (allow_gh, _, allow_gh_err) =
+        end(owner.sandyard().args(["allow", "--global", "github.com"]));
+    assert_eq!(allow_gh, Some(0), "{allow_gh_err}");
+
+    let push_probe = format!(
+        r#"python3 -I - <<'PY'
+import os, subprocess, time, urllib.error, urllib.request
+
+def ask_git_route():
+    url = "http://{GIT_ROUTE}/Owner/Repo.git/info/refs?service=git-upload-pack"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:
+        return 0, repr(e)
+
+s_before, b_before = ask_git_route()
+open("/home/yard/push_ready", "w").write(f"s_before={{s_before}} b_before={{b_before}}\n")
+while not os.path.exists("/home/yard/gh_denied"):
+    time.sleep(0.02)
+direct_gh = subprocess.run(["curl", "-skS", "--max-time", "5", "https://github.com/page"], capture_output=True).returncode
+s_mid, b_mid = ask_git_route()
+open("/home/yard/after_gh_deny", "w").write(f"direct_gh={{direct_gh}} s_mid={{s_mid}} b_mid={{b_mid}}\n")
+while not os.path.exists("/home/yard/push_turned_off"):
+    time.sleep(0.02)
+s_after, body_after = ask_git_route()
+open("/home/yard/after_push_off", "w").write(f"s_after={{s_after}} body={{body_after}}\n")
+PY
+"#
+    );
+
+    let mut push_yard = owner
+        .run(&["--yard", "push-yard", "--", "/bin/sh", "-c", &push_probe])
+        .current_dir(&push_project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let ready_text = helpers::line(
+        "push-yard reaches Git route before github.com is denied",
+        Duration::from_secs(30),
+        &owner.home("push-yard").join("push_ready"),
+        || {
+            if let Some(st) = push_yard.try_wait().unwrap() {
+                let mut err = String::new();
+                if let Some(mut se) = push_yard.stderr.take() {
+                    let _ = se.read_to_string(&mut err);
+                }
+                panic!("push-yard exited early ({st}): {err}");
+            }
+        },
+    );
+    assert!(
+        ready_text.contains("s_before=200"),
+        "expected 200 from Git route before deny: {ready_text}"
+    );
+
+    let (gd_code, gd_out, gd_err) = end(owner
+        .sandyard()
+        .current_dir(&push_project)
+        .args(["deny", "github.com"]));
+    assert_eq!(gd_code, Some(0), "{gd_err}");
+    assert!(
+        gd_out.contains("Denied: github.com:443")
+            && gd_out.contains(
+                "Note: pushing is on for this project; yards keep pushing through github.com until you run `sandyard push off`."
+            ),
+        "expected push route note on deny: {gd_out}"
+    );
+    fs::write(owner.home("push-yard").join("gh_denied"), "1\n").unwrap();
+
+    let after_gh_deny = helpers::line(
+        "push-yard checks direct github.com vs Git route after deny",
+        Duration::from_secs(15),
+        &owner.home("push-yard").join("after_gh_deny"),
+        || {},
+    );
+    assert!(
+        !after_gh_deny.contains("direct_gh=0") && after_gh_deny.contains("s_mid=200"),
+        "deny github.com must block direct github.com while Git route stays open until push off: {after_gh_deny}"
+    );
+
+    let (po_code, po_out, po_err) = end(owner
+        .sandyard()
+        .current_dir(&push_project)
+        .args(["push", "off"]));
+    assert_eq!(po_code, Some(0), "{po_err}");
+    assert!(po_out.contains("Pushing off:"), "{po_out}");
+    fs::write(owner.home("push-yard").join("push_turned_off"), "1\n").unwrap();
+
+    let (py_rc, _, py_err) = words(wait(push_yard));
+    assert_eq!(py_rc, Some(0), "{py_err}");
+    let after_push_off = helpers::line(
+        "push-yard writes the Git-route answer after push off",
+        Duration::from_secs(15),
+        &owner.home("push-yard").join("after_push_off"),
+        || {},
+    );
+    assert!(
+        after_push_off.contains("s_after=403") && after_push_off.contains("pushing-disabled"),
+        "push off must stop the Git route on the very next request: {after_push_off}"
+    );
+
+    owner.nothing_is_left();
+}
+
+#[test]
+fn project_deny_while_new_project_yard_is_starting_excludes_server_from_that_yard() {
+    if !outside() {
+        return;
+    }
+    let Some(lab) = Lab::new() else { return };
+
+    let probe = "\
+if curl -skS --max-time 5 https://shop.example/page; then
+    echo REACHED
+    exit 9
+fi
+curl -skS --max-time 5 https://chatgpt.com/page
+";
+
+    for host in ["shop.example", "chatgpt.com"] {
+        let (code, _, err) = end(lab.sandyard().args(["allow", "--global", host]));
+        assert_eq!(code, Some(0), "{err}");
+    }
+
+    // 1. Hold a brand-new yard (no pre-existing directory or `rules.toml`) at `Step::Lock`,
+    // `Step::Copy`, and `Step::Filter`, and run project-wide `sandyard deny shop.example`
+    // (without `--yard` or `--global`) while the yard is starting.
+    for (idx, step) in [Step::Lock, Step::Copy, Step::Filter]
+        .into_iter()
+        .enumerate()
+    {
+        if idx > 0 {
+            let (ac, _, ae) = end(lab.sandyard().args(["allow", "shop.example"]));
+            assert_eq!(ac, Some(0), "{ae}");
+            if idx > 1 {
+                // Multi-yard project: clear only the project exclusion, and each new yard below has
+                // no per-yard `rules.toml` of its own, so it inherits `shop.example` from global
+                // before `deny` runs.
+            }
+        }
+
+        let yard_name = format!("starting-proj-yard-{idx}");
+        lab.fail(&format!("wait {step:?}"));
+        let child = lab
+            .sandyard()
+            .args([
+                "run",
+                "--memory",
+                "512M",
+                "--max-processes",
+                "128",
+                "--cpus",
+                "1.5",
+                "--time-limit",
+                "120s",
+                "--yard",
+                &yard_name,
+                "--",
+                "/bin/sh",
+                "-c",
+                probe,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stage_dir = lab.paths().yards_dir.join(format!(".tmp-{yard_name}"));
+        let final_dir = lab.paths().yards_dir.join(&yard_name);
+        let mut run_name = String::new();
+        until(
+            "new project yard binds RUN.ctl during start",
+            Duration::from_secs(30),
+            || {
+                let lock_path = if stage_dir.join(".lock").exists() {
+                    stage_dir.join(".lock")
+                } else {
+                    final_dir.join(".lock")
+                };
+                run_name = fs::read_to_string(lock_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                !run_name.is_empty()
+                    && lab
+                        .paths()
+                        .runtime_dir
+                        .join(format!("{run_name}.ctl"))
+                        .exists()
+            },
+        );
+
+        if step == Step::Copy {
+            until("entered wait Copy", Duration::from_secs(30), || {
+                has_copy_meta(&stage_dir) || has_copy_meta(&final_dir)
+            });
+        } else if step == Step::Filter {
+            let svc_unit = unit(&run_name);
+            until("entered wait Filter", Duration::from_secs(30), || {
+                cgroup_has_cmd(&svc_unit, b"internal-filter")
+            });
+        }
+
+        lab.fail("");
+        let (d_code, _d_out, d_err) = end(lab.sandyard().args(["deny", "shop.example"]));
+        if d_code == Some(1) {
+            assert!(
+                d_err.contains("yard-not-confirmed"),
+                "{step:?}: unexpected deny failure: {d_err}"
+            );
+        } else {
+            assert_eq!(d_code, Some(0), "{step:?}: {d_err}");
+        }
+
+        let (r_code, r_out, r_err) = words(wait(child));
+        assert_eq!(
+            r_code,
+            Some(0),
+            "new yard starting during project deny at {step:?} must end without shop.example: out={r_out} err={r_err}"
+        );
+        assert_eq!(r_out, "the page of shop.example\n");
+    }
+
+    // 2. Unpaused concurrent race: clear the project exclusion, spawn a brand-new yard start, and
+    // fire project-wide `sandyard deny shop.example` as soon as `.tmp-unpaused-yard` appears.
+    let (ac, _, ae) = end(lab.sandyard().args(["allow", "shop.example"]));
+    assert_eq!(ac, Some(0), "{ae}");
+
+    let unpaused = lab
+        .sandyard()
+        .args([
+            "run",
+            "--memory",
+            "512M",
+            "--max-processes",
+            "128",
+            "--cpus",
+            "1.5",
+            "--time-limit",
+            "120s",
+            "--yard",
+            "unpaused-yard",
+            "--",
+            "/bin/sh",
+            "-c",
+            probe,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until(
+        "unpaused-yard enters staging",
+        Duration::from_secs(30),
+        || {
+            lab.paths().yards_dir.join(".tmp-unpaused-yard").exists()
+                || lab.paths().yards_dir.join("unpaused-yard").exists()
+        },
+    );
+    let (ud_code, _, ud_err) = end(lab.sandyard().args(["deny", "shop.example"]));
+    assert_eq!(ud_code, Some(0), "{ud_err}");
+
+    let (u_code, u_out, u_err) = words(wait(unpaused));
+    assert_eq!(
+        u_code,
+        Some(0),
+        "unpaused starting yard must end without shop.example: out={u_out} err={u_err}"
+    );
+    assert_eq!(u_out, "the page of shop.example\n");
+
+    until("all run files cleaned up", Duration::from_secs(30), || {
+        lab.run_files().is_empty()
+    });
+}
+
+/// A start says in one line what the owner's exclusions took off its list, in a terminal and
+/// without one, and the record of the run holds one `ServerDenied` line for the name, right after
+/// its `Start` line, with no connection cut. A start without an exclusion on its list says nothing.
+#[test]
+fn a_start_says_what_the_exclusions_took_off_and_the_record_holds_it() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+
+    let (code, _, err) = end(owner.sandyard().args(["allow", "--global", "shop.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    // The project has no yard yet, and excludes the name. A yard made later has it on its list
+    // and takes it off.
+    let (code, out, err) = end(owner.sandyard().args(["deny", "shop.example"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.starts_with("Denied: shop.example:443"), "{out}");
+
+    // Without a terminal.
+    let (code, out, err) =
+        end(&mut owner.run(&["--yard", "quiet", "--", "/bin/sh", "-c", "echo done"]));
+    assert_eq!((code, out.as_str()), (Some(0), "done\n"), "{err}");
+    assert!(
+        err.contains(" To add one: sandyard allow NAME\nExcluded by owner denial: shop.example:443 (project).\n"),
+        "{err}"
+    );
+    assert_eq!(err.matches("Excluded by owner denial").count(), 1, "{err}");
+
+    // In a terminal.
+    let mut win = Window::new(50, 200);
+    let mut guard =
+        win.start(&mut owner.run(&["--yard", "term", "--", "/bin/sh", "-c", "echo done"]));
+    let before = win.read_to("Excluded by owner denial: shop.example:443 (project).");
+    let before = before.replace("\r\n", "\n");
+    assert!(
+        before.ends_with(" To add one: sandyard allow NAME --yard term\n"),
+        "{before:?}"
+    );
+    assert_eq!(guard.end().code(), Some(0));
+
+    // The record of each run holds the name once, right after its first line.
+    let runs = owner.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for run in &runs {
+        let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+        assert!(log.problems.is_empty(), "{run}: {:?}", log.problems);
+        let denied: Vec<&LogEvent> = log
+            .events
+            .iter()
+            .filter(|event| matches!(event, LogEvent::ServerDenied { .. }))
+            .collect();
+        assert_eq!(denied.len(), 1, "{run}: {:?}", log.events);
+        assert!(
+            matches!(
+                (log.events.first(), denied[0]),
+                (Some(LogEvent::Start { .. }), LogEvent::ServerDenied { host, port: 443, cut: 0, .. }) if host == "shop.example"
+            ),
+            "{run}: {:?}",
+            log.events
+        );
+        assert!(
+            log.events
+                .iter()
+                .all(|event| !matches!(event, LogEvent::ServerDenied { cut, .. } if *cut > 0)),
+            "{run}: no connection was cut: {:?}",
+            log.events
+        );
+    }
+
+    // The control: with the exclusion taken back, a start says nothing and records nothing.
+    let (code, _, err) = end(owner.sandyard().args(["allow", "shop.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) =
+        end(&mut owner.run(&["--yard", "after", "--", "/bin/sh", "-c", "echo done"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("Excluded by owner denial"), "{err}");
+    let runs = owner.runs();
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{}.jsonl", runs[2]))).unwrap();
+    assert!(log.problems.is_empty(), "{:?}", log.problems);
+    assert!(
+        log.events
+            .iter()
+            .all(|event| !matches!(event, LogEvent::ServerDenied { .. })),
+        "{:?}",
+        log.events
+    );
+
+    owner.nothing_is_left();
+}
+
+/// What the agent of a yard does for the tests of `allow --until-stop`. It tries the server once,
+/// looks for the folder of the owner's control sockets, whose path is `$1`, says that it is
+/// ready, and then fetches each address that the owner writes into `try`, until `finish`.
+const UNTIL_STOP_AGENT: &str = r#"
+curl -skS --max-time 5 https://shop.example/page > /dev/null 2>&1
+test -e "$1"; echo $? > /home/yard/socket.code
+echo 'Press Enter to allow shop.example for this run.'
+touch /home/yard/ready
+while [ ! -f /home/yard/finish ]; do
+  if [ -f /home/yard/try ]; then
+    url=$(cat /home/yard/try)
+    rm -f /home/yard/try
+    curl -skS --max-time 3 "$url" > /home/yard/try.out 2> /home/yard/try.err
+    echo $? > /home/yard/try.new
+    mv /home/yard/try.new /home/yard/try.code
+  fi
+  if [ -f /home/yard/slow ]; then
+    rm -f /home/yard/slow
+    (curl -skN https://shop.example/slow > /home/yard/slow.stream 2> /dev/null
+     echo $? > /home/yard/slow.new; mv /home/yard/slow.new /home/yard/slow.code) &
+  fi
+  sleep 0.02
+done
+"#;
+
+const SHOP: &str = "https://shop.example/page";
+const PAGE: &str = "the page of shop.example\n";
+
+/// Starts a yard with [`UNTIL_STOP_AGENT`]. Files of an earlier run of the same yard go first.
+fn start_agent(owner: &Owner, yard: &str, live: bool) -> Child {
+    let home = owner.home(yard);
+    for name in [
+        "ready",
+        "socket.code",
+        "try",
+        "try.code",
+        "finish",
+        "slow",
+        "slow.code",
+    ] {
+        let _ = fs::remove_file(home.join(name));
+    }
+    let sockets = owner.paths().runtime_dir;
+    let mut words = vec![
+        "--yard",
+        yard,
+        "--",
+        "/bin/sh",
+        "-c",
+        UNTIL_STOP_AGENT,
+        "sh",
+    ];
+    words.push(sockets.to_str().unwrap());
+    if live {
+        words.insert(0, "--live");
+    }
+    owner
+        .run(&words)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Lets the agent of `yard` fetch `url` once, and returns curl's exit code and what it got.
+fn try_in(owner: &Owner, yard: &str, url: &str) -> (String, String) {
+    let home = owner.home(yard);
+    let _ = fs::remove_file(home.join("try.code"));
+    fs::write(home.join("try.next"), url).unwrap();
+    fs::rename(home.join("try.next"), home.join("try")).unwrap();
+    let mut code = String::new();
+    until("the agent has tried", Duration::from_secs(15), || {
+        code = fs::read_to_string(home.join("try.code")).unwrap_or_default();
+        !code.is_empty()
+    });
+    let out = fs::read_to_string(home.join("try.out")).unwrap_or_default();
+    (code.trim().to_owned(), out)
+}
+
+fn reaches_shop(owner: &Owner, yard: &str) -> bool {
+    try_in(owner, yard, SHOP) == ("0".to_owned(), PAGE.to_owned())
+}
+
+/// `allow --until-stop` in the owner's shell, with `answer` typed at its question.
+fn until_stop(
+    owner: &Owner,
+    run: &str,
+    server: &str,
+    answer: &str,
+) -> (Option<i32>, String, String) {
+    let mut child = owner
+        .sandyard()
+        .args(["allow", "--until-stop", "--run", run, server])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may refuse before it reads the answer.
+    let _ = child.stdin.take().unwrap().write_all(answer.as_bytes());
+    words(wait(child))
+}
+
+fn events_of(owner: &Owner, run: &str) -> Vec<LogEvent> {
+    let path = owner.paths().logs_dir.join(format!("{run}.jsonl"));
+    read_run_log(&path).unwrap().events
+}
+
+/// The `allow` events of a run, with their mark for an opening until the run stops.
+fn allowed_in_log(owner: &Owner, run: &str) -> Vec<(String, u16, bool)> {
+    let events = events_of(owner, run);
+    let allowed = events.into_iter().filter_map(|event| match event {
+        LogEvent::ServerAllowed {
+            host,
+            port,
+            until_stop,
+            ..
+        } => Some((host, port, until_stop)),
+        _ => None,
+    });
+    allowed.collect()
+}
+
+/// Whether the filter of `run` has refused `host:port` as off its list, as the log says.
+fn refused_in_log(owner: &Owner, run: &str, host: &str, port: u16) -> bool {
+    events_of(owner, run).iter().any(|event| {
+        matches!(event, LogEvent::Connection {
+            source: EventSource::Filter,
+            decision: ConnectionDecision::Blocked,
+            host: h,
+            port: p,
+            rule,
+            ..
+        } if h == host && *p == port && rule == "not-on-list")
+    })
+}
+
+/// The servers that the guide of `run` names as open until the run stops, and its `yard.txt`.
+fn guide_of(owner: &Owner, run: &str) -> (serde_json::Value, String) {
+    let shown = owner.paths().runtime_dir.join(run).join("shown");
+    let json = fs::read_to_string(shown.join("yard.json")).unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let text = fs::read_to_string(shown.join("yard.txt")).unwrap_or_default();
+    (json["until_stop_servers"].clone(), text)
+}
+
+/// Every file that holds saved rules or exclusions of the owner, with its bytes.
+fn saved_rules(owner: &Owner) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else {
+                files.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let paths = owner.paths();
+    let mut files = Vec::new();
+    walk(paths.config_file.parent().unwrap(), &mut files);
+    walk(
+        &paths.yards_dir.parent().unwrap().join("denials"),
+        &mut files,
+    );
+    for yard in fs::read_dir(&paths.yards_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for name in ["rules.toml", "denials.json"] {
+            let path = yard.path().join(name);
+            if let Ok(bytes) = fs::read(&path) {
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn signal(pid: &str, name: &str) {
+    let status = Command::new("/bin/kill")
+        .args([name, pid])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill {name} {pid}");
+}
+
+/// The filter of `run`: the child of its supervisor in the role `internal-filter`.
+fn filter_of(run: &str) -> String {
+    let supervisor = supervisor_of(run);
+    for task in fs::read_dir(format!("/proc/{supervisor}/task")).unwrap() {
+        let children = fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+        for pid in children.split_whitespace() {
+            let words = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if words.split(|b| *b == 0).any(|w| w == b"internal-filter") {
+                return pid.to_owned();
+            }
+        }
+    }
+    panic!("run {run} has no filter");
+}
+
+/// How many shared `flock` locks `pid` holds now.
+fn shared_locks_of(pid: &str) -> usize {
+    let locks = fs::read_to_string("/proc/locks").unwrap();
+    (locks.lines())
+        .filter(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            words.get(1) == Some(&"FLOCK")
+                && words.get(3) == Some(&"READ")
+                && words.get(4) == Some(&pid)
+        })
+        .count()
+}
+
+/// The process of the supervisor of `run`, which this test started.
+fn supervisor_of(run: &str) -> String {
+    let pid = property(&unit(run), "MainPID").trim().to_owned();
+    assert!(pid.parse::<u32>().unwrap() > 1, "{pid}");
+    pid
+}
+
+/// Asks `run` until its filter's refusal has reached the supervisor, and returns the last
+/// answer. Only `no-block-seen` is asked again.
+fn until_stop_once_seen(owner: &Owner, run: &str) -> (Option<i32>, String, String, Instant) {
+    use sandyard::supervisor::NO_BLOCK_SEEN;
+    let seen_by = Instant::now() + Duration::from_secs(10);
+    loop {
+        let began = Instant::now();
+        let (code, out, err) = until_stop(owner, run, "shop.example:443", "yes\n");
+        let unseen = err.starts_with(&format!("sandyard: refused: {NO_BLOCK_SEEN}\n"));
+        if !unseen || Instant::now() >= seen_by {
+            return (code, out, err, began);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `allow --until-stop` with two `--live` yards of one project that both have tried
+/// `shop.example`, and an ordinary one. Each wrong selection, Enter alone, and the agent
+/// inside open nothing, and the saved rules stay the same byte for byte. After `yes` only the
+/// named yard reaches the server, within two seconds, and only on that port; its log and its
+/// guide say so and when it closes. An unrelated rule leaves it open. A lost answer tells the
+/// owner that nobody knows, and the log, the guide and the filter still agree. `deny` closes
+/// it at once, and the guide follows within two seconds.
+#[test]
+fn allow_until_stop_opens_one_server_for_one_live_run() {
+    use sandyard::supervisor::{NO_BLOCK_SEEN, NOT_LIVE, NOT_THIS_RUN};
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let paths = owner.paths();
+
+    // Positive control outside the yard: `shop.example` is reachable directly from the host.
+    let host_check = Command::new("/usr/bin/curl")
+        .args(["-skS", "--max-time", "5", SHOP])
+        .output()
+        .unwrap();
+    assert!(host_check.status.success(), "{host_check:?}");
+    assert_eq!(host_check.stdout, PAGE.as_bytes());
+
+    // A run that has already ended, for the ID that is no longer running.
+    let (code, _, err) =
+        end(&mut owner.run(&["--yard", "ended", "--", "/bin/sh", "-c", "echo done"]));
+    assert_eq!(code, Some(0), "{err}");
+    let ended_id = owner.runs().last().unwrap().clone();
+
+    let run_1 = start_agent(&owner, "yard-1", true);
+    let run_2 = start_agent(&owner, "yard-2", true);
+    let run_3 = start_agent(&owner, "yard-3", false);
+    until("all three yards are ready", Duration::from_secs(60), || {
+        ["yard-1", "yard-2", "yard-3"]
+            .iter()
+            .all(|y| owner.home(y).join("ready").exists())
+    });
+    let run_id = |yard: &str| active_run_of_yard(&paths.yards_dir.join(yard));
+    let (id_1, id_2, id_3) = (run_id("yard-1"), run_id("yard-2"), run_id("yard-3"));
+    for id in [&id_1, &id_2] {
+        until(
+            "the filter's refusal is in the log",
+            Duration::from_secs(10),
+            || refused_in_log(&owner, id, "shop.example", 443),
+        );
+    }
+    let before = saved_rules(&owner);
+
+    // Nothing inside the yard reaches the owner's control sockets, which are there outside.
+    assert!(paths.runtime_dir.join(format!("{id_1}.ctl")).exists());
+    for yard in ["yard-1", "yard-2"] {
+        let code = fs::read_to_string(owner.home(yard).join("socket.code")).unwrap();
+        assert_eq!(code.trim(), "1", "{yard}");
+    }
+
+    // Enter alone, and any other answer than `yes`, send nothing.
+    for answer in ["\n", "", "y\n", "Press Enter\n"] {
+        let (code, out, err) = until_stop(&owner, &id_1, "shop.example:443", answer);
+        assert_eq!(code, Some(1), "{err}");
+        assert_eq!(out, "");
+        assert!(err.contains("uploads"), "{err}");
+        assert!(
+            err.contains("sandyard: refused: invalid-command\n")
+                && err.contains("nothing was sent"),
+            "{err}"
+        );
+    }
+    // A missing port, port 80 and a second server.
+    for words in [
+        vec!["shop.example"],
+        vec!["shop.example:80"],
+        vec!["shop.example:443", "other.example:443"],
+    ] {
+        let mut args = vec!["allow", "--until-stop", "--run", &id_1];
+        args.extend(&words);
+        let (code, out, err) = end(owner.sandyard().args(&args).stdin(Stdio::null()));
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{words:?}: {err}");
+        assert!(!err.contains("uploads"), "{words:?}: {err}");
+    }
+    // The right ID of the ordinary yard.
+    let (code, _, err) = until_stop(&owner, &id_3, "shop.example:443", "yes\n");
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        err.contains(&format!("sandyard: refused: {NOT_LIVE}\n")),
+        "{err}"
+    );
+    // Another yard's ID, sent to this yard's socket.
+    let ControlResponse::Refused { refusal } = send_control_request(
+        &paths,
+        &RunId::new(&id_1).unwrap(),
+        &ControlRequest::AllowUntilStop {
+            run: RunId::new(&id_2).unwrap(),
+            server: AllowedServer {
+                host: "shop.example".to_owned(),
+                port: 443,
+            },
+        },
+    )
+    .unwrap() else {
+        panic!("a request naming another run must be refused");
+    };
+    assert_eq!(refusal.code, NOT_THIS_RUN, "{}", refusal.message);
+    // An ID that has ended.
+    let (code, _, err) = until_stop(&owner, &ended_id, "shop.example:443", "yes\n");
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        err.contains("yard-stopped")
+            && err.contains(&format!("No run with ID {ended_id} is running")),
+        "{err}"
+    );
+    // A server that this run's filter never refused.
+    let (code, _, err) = until_stop(&owner, &id_1, "never.example:443", "yes\n");
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        err.contains(&format!("sandyard: refused: {NO_BLOCK_SEEN}\n")),
+        "{err}"
+    );
+    for yard in ["yard-1", "yard-2", "yard-3"] {
+        assert!(!reaches_shop(&owner, yard), "{yard}");
+    }
+    assert!(allowed_in_log(&owner, &id_1).is_empty());
+    assert_eq!(saved_rules(&owner), before, "the rules changed");
+
+    // `yes` for yard-1: open within two seconds, for yard-1 alone and on this port alone.
+    let (code, out, err, began) = until_stop_once_seen(&owner, &id_1);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        format!("Open until run {id_1} stops: shop.example:443.\n")
+    );
+    assert!(
+        err.contains("all of shop.example:443") && err.contains("uploads"),
+        "{err}"
+    );
+    // The guide names it within the same two seconds.
+    let marked = serde_json::json!([{"host": "shop.example", "port": 443}]);
+    until(
+        "yard-1 reaches the server and the guide names it",
+        Duration::from_secs(2),
+        || guide_of(&owner, &id_1).0 == marked && reaches_shop(&owner, "yard-1"),
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    let (code, _) = try_in(&owner, "yard-1", "https://shop.example:8443/page");
+    assert_ne!(code, "0");
+    until(
+        "the refusal of the other port is in the log",
+        Duration::from_secs(10),
+        || refused_in_log(&owner, &id_1, "shop.example", 8443),
+    );
+    assert!(!reaches_shop(&owner, "yard-2"));
+    assert!(!reaches_shop(&owner, "yard-3"));
+    assert_eq!(
+        allowed_in_log(&owner, &id_1),
+        [("shop.example".to_owned(), 443, true)]
+    );
+    let (json, text) = guide_of(&owner, &id_1);
+    assert_eq!(json, marked);
+    assert!(
+        text.contains("1 server closes when this run stops."),
+        "{text}"
+    );
+    assert_eq!(guide_of(&owner, &id_2).0, serde_json::json!([]));
+    assert_eq!(saved_rules(&owner), before, "the rules changed");
+
+    // An unrelated saved rule leaves it open.
+    let (code, _, err) = end(owner
+        .sandyard()
+        .args(["allow", "--yard", "yard-1", "other.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    thread::sleep(Duration::from_millis(500));
+    assert!(reaches_shop(&owner, "yard-1"));
+    assert_eq!(guide_of(&owner, &id_1).0, marked);
+
+    // A lost answer: the supervisor of yard-2 stands still beyond the owner's patience.
+    let pid = supervisor_of(&id_2);
+    signal(&pid, "-STOP");
+    let began = Instant::now();
+    let (code, _, err) = until_stop(&owner, &id_2, "shop.example:443", "yes\n");
+    signal(&pid, "-CONT");
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        began.elapsed() < Duration::from_millis(2_500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        err.contains("unknown") && err.contains(&format!("sandyard stop --run {id_2}")),
+        "{err}"
+    );
+    // Whatever came of it, the log, the guide and the filter of yard-2 agree.
+    thread::sleep(Duration::from_secs(2));
+    let opened = allowed_in_log(&owner, &id_2) == [("shop.example".to_owned(), 443, true)];
+    let guided = guide_of(&owner, &id_2).0 == marked;
+    assert_eq!((guided, reaches_shop(&owner, "yard-2")), (opened, opened));
+    if !opened {
+        assert!(allowed_in_log(&owner, &id_2).is_empty());
+    }
+
+    // `deny` cuts a download that runs, and the guide follows, together within two seconds.
+    let home_1 = owner.home("yard-1");
+    fs::write(home_1.join("slow"), "").unwrap();
+    until("the download runs", Duration::from_secs(10), || {
+        fs::read_to_string(home_1.join("slow.stream")).is_ok_and(|s| s.contains("part\n"))
+    });
+    let began = Instant::now();
+    let (code, _, err) = end(owner.sandyard().args(["deny", "shop.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    until(
+        "the download is cut and the guide no longer names it",
+        Duration::from_secs(2),
+        || home_1.join("slow.code").exists() && guide_of(&owner, &id_1).0 == serde_json::json!([]),
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    let stream = fs::read_to_string(home_1.join("slow.stream")).unwrap();
+    // Cut: it had begun, and it ended long before its end.
+    assert!(
+        stream.contains("part\n") && !stream.contains("all\n"),
+        "{stream:?}"
+    );
+    assert!(!reaches_shop(&owner, "yard-1"));
+    assert!(
+        !guide_of(&owner, &id_1)
+            .1
+            .contains("closes when this run stops")
+    );
+    assert!(!reaches_shop(&owner, "yard-2"));
+    // The denial is in the log before `deny` ends. The refusal after it comes a moment later.
+    until(
+        "a refusal after the denial is in the log",
+        Duration::from_secs(10),
+        || {
+            let events = events_of(&owner, &id_1);
+            let denied = events.iter().position(|event| {
+                matches!(event, LogEvent::ServerDenied { host, port: 443, .. } if host == "shop.example")
+            });
+            let denied = denied.expect("the log has the denial");
+            events[denied..].iter().any(|event| {
+                matches!(event, LogEvent::Connection {
+                    source: EventSource::Filter,
+                    decision: ConnectionDecision::Blocked,
+                    host,
+                    port: 443,
+                    ..
+                } if host == "shop.example")
+            })
+        },
+    );
+
+    // The filter of yard-1 stands still while it is asked to open the port it refused. The
+    // stores are held for at most a second, so a denial for yard-2 goes through, and the run
+    // of yard-1 ends, because nobody knows whether its filter opened the server.
+    let (supervisor, filter) = (supervisor_of(&id_1), filter_of(&id_1));
+    let locks_before = shared_locks_of(&supervisor);
+    signal(&filter, "-STOP");
+    let mut asking = owner
+        .sandyard()
+        .args(["allow", "--until-stop", "--run", &id_1, "shop.example:8443"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    asking.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    until("the stores are held", Duration::from_secs(5), || {
+        shared_locks_of(&supervisor) > locks_before
+    });
+    let began = Instant::now();
+    let (code, _, err) = end(owner
+        .sandyard()
+        .args(["deny", "--yard", "yard-2", "other.example"]));
+    assert_eq!(code, Some(0), "{err}");
+    let waited = began.elapsed();
+    let (code, _, err) = words(wait(asking));
+    // Only for a run without this repair, which would leave the filter stopped.
+    let _ = Command::new("/bin/kill").args(["-CONT", &filter]).status();
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert_ne!(code, Some(0), "{err}");
+    // On a busy computer the answer can come after the owner's command has stopped waiting.
+    let is_told = err.contains("allow-failed") && err.contains("ends this run");
+    assert!(is_told || err.contains("is unknown"), "{err}");
+    let (code, _, err) = words(wait(run_1));
+    assert_ne!(code, Some(0), "{err}");
+    assert!(!Path::new(&format!("/proc/{filter}")).exists());
+
+    for yard in ["yard-2", "yard-3"] {
+        fs::write(owner.home(yard).join("finish"), "go\n").unwrap();
+    }
+    for run in [run_2, run_3] {
+        let (code, _, err) = words(wait(run));
+        assert_eq!(code, Some(0), "{err}");
+    }
+    owner.nothing_is_left();
+}
+
+/// An opening until the run stops ends with the run, whether it is stopped or its supervisor
+/// dies. The old ID is refused afterwards, and a new run of the same yard has the server
+/// closed. A guide that cannot be written after the opening ends the run.
+#[test]
+fn an_opening_until_stop_ends_with_its_run() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    let paths = owner.paths();
+    let ready = |yard: &str| {
+        until("the yard is ready", Duration::from_secs(60), || {
+            owner.home(yard).join("ready").exists()
+        });
+        let id = active_run_of_yard(&paths.yards_dir.join(yard));
+        until(
+            "the filter's refusal is in the log",
+            Duration::from_secs(10),
+            || refused_in_log(&owner, &id, "shop.example", 443),
+        );
+        id
+    };
+    let replay = |old: &str| {
+        let (code, _, err) = until_stop(&owner, old, "shop.example:443", "yes\n");
+        assert_ne!(code, Some(0), "{err}");
+        assert!(
+            err.contains("yard-stopped")
+                && err.contains(&format!("No run with ID {old} is running")),
+            "{err}"
+        );
+    };
+    let before = saved_rules(&owner);
+    for crash in [false, true] {
+        let child = start_agent(&owner, "again", true);
+        let old = ready("again");
+        let (code, _, err, _) = until_stop_once_seen(&owner, &old);
+        assert_eq!(code, Some(0), "{err}");
+        until(
+            "the yard reaches the server",
+            Duration::from_secs(2),
+            || reaches_shop(&owner, "again"),
+        );
+        if crash {
+            signal(&supervisor_of(&old), "-KILL");
+        } else {
+            let (code, _, err) = end(owner.sandyard().args(["stop", "--run", &old]));
+            assert_eq!(code, Some(0), "{err}");
+        }
+        let _ = wait(child);
+        replay(&old);
+
+        // The same name again: a new run, with the server closed and nothing in its guide.
+        let child = start_agent(&owner, "again", true);
+        let new = ready("again");
+        assert_ne!(new, old);
+        assert!(!reaches_shop(&owner, "again"), "crash: {crash}");
+        assert_eq!(guide_of(&owner, &new).0, serde_json::json!([]));
+        assert!(allowed_in_log(&owner, &new).is_empty());
+        replay(&old);
+        assert!(!reaches_shop(&owner, "again"), "crash: {crash}");
+        fs::write(owner.home("again").join("finish"), "go\n").unwrap();
+        let (code, _, err) = words(wait(child));
+        assert_eq!(code, Some(0), "{err}");
+    }
+    assert_eq!(saved_rules(&owner), before, "the rules changed");
+
+    // The guide cannot be written: the owner hears that it failed, and the run ends.
+    let child = start_agent(&owner, "broken", true);
+    let id = ready("broken");
+    fs::write(
+        paths.runtime_dir.join(&id).join("yard.json"),
+        "in the way\n",
+    )
+    .unwrap();
+    let (code, out, err, _) = until_stop_once_seen(&owner, &id);
+    assert_ne!(code, Some(0), "{err}");
+    assert_eq!(out, "");
+    assert!(err.contains("sandyard: refused: allow-failed\n"), "{err}");
+    let (code, _, err) = words(wait(child));
+    assert_ne!(code, Some(0), "{err}");
+    assert_eq!(owner.end_in_log(&id).0, EndReason::SupervisorError);
+    replay(&id);
+    assert_eq!(saved_rules(&owner), before, "the rules changed");
+    owner.nothing_is_left();
+}
+
+/// Limits.md promises it: a yard does not go on without its filter.
+#[test]
+fn a_yard_ends_when_its_filter_dies() {
+    let Some(owner) = Owner::new() else { return };
+    let script = "echo ready; while [ ! -e ~/done ]; do sleep 0.05; done; echo done";
+    let start = |yard: &str| {
+        let words = ["--yard", yard, "--", "/bin/sh", "-c", script];
+        let mut run = owner.run(&words);
+        let child = run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        let mut ready = [0; 6];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        assert_eq!(&ready, b"ready\n");
+        child
+    };
+    let run_of = |yard: &str| active_run_of_yard(&owner.paths().yards_dir.join(yard));
+    let (first, second) = (start("yard-1"), start("yard-2"));
+    let run = run_of("yard-1");
+    // SAFETY: a process of this test, which its own service has just named.
+    let killed = unsafe { libc::kill(find_filter_pid(&unit(&run)), libc::SIGKILL) };
+    assert_eq!(killed, 0);
+    let first = wait(first);
+    assert_ne!(first.status.code(), Some(0));
+    assert_eq!(first.stdout, b"", "it did not come to its end");
+    assert_eq!(owner.end_in_log(&run).0, EndReason::FilterDied);
+
+    // The control: the same command with a living filter goes on and comes to its end.
+    fs::write(owner.home("yard-2").join("done"), "").unwrap();
+    let second = wait(second);
+    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(second.stdout, b"done\n");
+    owner.nothing_is_left();
 }

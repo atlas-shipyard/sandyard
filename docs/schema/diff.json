@@ -286,6 +286,23 @@
         }
       ]
     },
+    "ignored_folder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "files"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/safe_nonempty"
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "left_behind_item": {
       "type": "object",
       "additionalProperties": false,
@@ -323,6 +340,7 @@
     "head_commit",
     "reviewed",
     "files_changed",
+    "files_touched",
     "commits_total",
     "commits_more",
     "commits",
@@ -336,7 +354,13 @@
     "more_uncommitted",
     "left_behind",
     "other_branch_count",
-    "left_behind_worktrees"
+    "left_behind_worktrees",
+    "hidden_in_yard",
+    "nested_in_yard",
+    "unfinished_in_yard",
+    "ignored_in_yard",
+    "ignored_folders",
+    "left_unknown"
   ],
   "properties": {
     "schema_version": {
@@ -377,7 +401,12 @@
       "description": "Whether this report covers commits that will be marked reviewed for `sandyard land`. Written before the review record is saved to disk, so callers must also require exit code 0."
     },
     "files_changed": {
-      "$ref": "#/$defs/count"
+      "$ref": "#/$defs/count",
+      "description": "Paths that landing the tip would change, from the base to the end."
+    },
+    "files_touched": {
+      "$ref": "#/$defs/count",
+      "description": "Unique paths that the commits on the way touched. This can be more than files_changed."
     },
     "commits_total": {
       "$ref": "#/$defs/count"
@@ -419,10 +448,12 @@
       "$ref": "#/$defs/taken_back"
     },
     "uncommitted_in_yard": {
-      "$ref": "#/$defs/count"
+      "$ref": "#/$defs/count",
+      "description": "Changed and new files in the agent's copy. A submodule folder that is not empty counts as one."
     },
     "more_uncommitted": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "uncommitted_in_yard is only a lower bound."
     },
     "left_behind": {
       "type": "array",
@@ -449,9 +480,63 @@
           ]
         }
       ]
+    },
+    "hidden_in_yard": {
+      "$ref": "#/$defs/count",
+      "description": "Files whose changes Git was told not to show (assume-unchanged, skip-worktree)."
+    },
+    "nested_in_yard": {
+      "$ref": "#/$defs/count",
+      "description": "Repositories inside a folder with committed files, where Git does not show them."
+    },
+    "unfinished_in_yard": {
+      "type": "boolean",
+      "description": "The agent is in the middle of a merge, a rebase or the like."
+    },
+    "ignored_in_yard": {
+      "$ref": "#/$defs/count",
+      "description": "Files that Git ignores."
+    },
+    "ignored_folders": {
+      "type": "array",
+      "maxItems": 3,
+      "description": "The folders at the top of the copy with the most ignored files.",
+      "items": {
+        "$ref": "#/$defs/ignored_folder"
+      }
+    },
+    "left_unknown": {
+      "description": "Why Sandyard cannot tell what is not committed. The numbers about it are 0 then and mean nothing, and more_uncommitted is true.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/safe_nonempty"
+        }
+      ]
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "left_unknown": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "left_unknown"
+        ]
+      },
+      "then": {
+        "properties": {
+          "more_uncommitted": {
+            "const": true
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {
@@ -481,6 +566,9 @@
             "maxItems": 0
           },
           "files_changed": {
+            "const": 0
+          },
+          "files_touched": {
             "const": 0
           },
           "admitted_total": {

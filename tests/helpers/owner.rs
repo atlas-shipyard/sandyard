@@ -1,11 +1,12 @@
 //! The real program, the real service and whole yards, as one owner uses them.
 
 use super::failpoints::{self, Lab, names};
+#[cfg(debug_assertions)]
+use sandyard::project_settings::{Approval, run_approve_with};
 use sandyard::{log::read_run_log, types::*};
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -44,11 +45,7 @@ pub fn unit(run: &str) -> String {
 impl Owner {
     /// With the real program in the place of the test program.
     pub fn new() -> Option<Self> {
-        let lab = Lab::new()?;
-        let program = lab.base.join("bin/sandyard");
-        fs::remove_file(&program).unwrap();
-        fs::hard_link(env!("CARGO_BIN_EXE_sandyard"), program).unwrap();
-        Some(Self(lab))
+        Lab::with(|| env!("CARGO_BIN_EXE_sandyard").into()).map(Self)
     }
 
     /// The test program plays Sandyard here, and lets go of a launcher that takes nothing after so
@@ -105,13 +102,7 @@ impl Owner {
     pub fn program(&self, name: &str, text: &str) -> PathBuf {
         let path = self.base.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut src = path.as_os_str().to_owned();
-        src.push(".src");
-        let src = PathBuf::from(src);
-        fs::write(&src, text).unwrap();
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
-        super::install(&src, &path);
-        fs::remove_file(&src).unwrap();
+        super::write(&path, text, 0o755);
         path
     }
 
@@ -162,6 +153,25 @@ impl Owner {
     }
 }
 
+/// The owner approves the settings of this project, and answers the question with yes. Returns what
+/// `sandyard approve` printed. A release build has no such way to answer.
+#[cfg(debug_assertions)]
+#[track_caller]
+pub fn approve(lab: &Lab, project: &std::path::Path, action: Approval) -> String {
+    let (mut yes, mut out) = (std::io::Cursor::new(b"yes\n"), Vec::new());
+    let code = run_approve_with(
+        &lab.paths(),
+        Some(project),
+        action,
+        true,
+        &mut yes,
+        &mut out,
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code.unwrap(), 0, "{out}");
+    out
+}
+
 pub fn property(unit: &str, name: &str) -> String {
     let mut show = Command::new("/usr/bin/systemctl");
     show.args(["--user", "show", "-p", name, "--value", unit]);
@@ -193,4 +203,18 @@ pub fn wait(mut child: Child) -> Output {
         std::thread::sleep(Duration::from_millis(10));
     }
     child.wait_with_output().unwrap()
+}
+
+/// What the kernel must show as `cpu.max` of `sandyard.slice` under the usual rules. It is half of the
+/// processors, but only from Linux 6.18 on. `sort` compares the versions here, and not Sandyard.
+#[allow(dead_code)]
+pub fn shared_cpu_max() -> String {
+    let compare = "[ \"$(printf '6.18\\n%s\\n' \"$(uname -r)\" | sort -V | head -n 1)\" = 6.18 ]";
+    let new = Command::new("/bin/sh").args(["-c", compare]).status();
+    if !new.unwrap().success() {
+        return "max 100000".into();
+    }
+    // SAFETY: takes a plain number.
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    format!("{} 100000", cores * 50_000)
 }

@@ -500,7 +500,7 @@ fn github_sees_second_addresses_peers_and_deprecated_addresses() {
     let _guard = interfaces();
     if std::env::var("GITHUB_ACTIONS").ok().as_deref() != Some("true") {
         eprintln!(
-            "skipped github_sees_second_addresses_peers_and_deprecated_addresses: GITHUB_ACTIONS is not set"
+            "SKIPPED github_sees_second_addresses_peers_and_deprecated_addresses: GITHUB_ACTIONS is not set"
         );
         return;
     }
@@ -813,26 +813,33 @@ fn a_lookup_that_never_ends_is_given_up_at_the_deadline() {
 #[test]
 fn a_result_after_the_deadline_is_not_used() {
     let _guard = lookups();
+    let release = Arc::new(AtomicBool::new(false));
+    let _release = Release(Arc::clone(&release));
+    let released = Arc::clone(&release);
     let done = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&done);
-    let started = Instant::now();
     let err = resolve_and_check_host_for_tests(
         "b04-late.example",
         443,
         &[],
         Duration::from_millis(40),
         move |_, _| {
-            thread::sleep(Duration::from_millis(180));
+            // Until the answer is there, and for a program that waits for this one, not for ever.
+            let end = Instant::now() + Duration::from_secs(5);
+            while !released.load(Ordering::SeqCst) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
             flag.store(true, Ordering::SeqCst);
             Ok(vec![ip("1.1.1.1")])
         },
     )
     .unwrap_err();
-    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(!done.load(Ordering::SeqCst), "it waited for the lookup");
     assert_eq!(err.code, "lookup-timeout");
     assert!(err.message.contains("40 milliseconds"), "{}", err.message);
     assert!(err.message.contains("b04-late.example"));
     assert!(!err.message.contains("1.1.1.1"));
+    release.store(true, Ordering::SeqCst);
     wait_until(|| done.load(Ordering::SeqCst));
     wait_until_idle();
 }
@@ -1160,7 +1167,7 @@ fn a_public_address_on_this_computer_is_refused_as_its_own() {
         .find(|addr| check_address(*addr, &[], &[]).is_ok())
     else {
         eprintln!(
-            "skipped a_public_address_on_this_computer_is_refused_as_its_own: this computer has no ordinary public address"
+            "SKIPPED a_public_address_on_this_computer_is_refused_as_its_own: this computer has no ordinary public address"
         );
         return;
     };
@@ -1173,9 +1180,10 @@ fn a_public_address_on_this_computer_is_refused_as_its_own() {
     )
     .unwrap_err();
     assert!(err.message.contains(&public.to_string()), "{}", err.message);
+    // Each address of an interface is also in a network of its own, which another check refuses with
+    // other words. Those would hide that the check of own addresses is gone.
     assert!(
-        err.message.contains("points to this computer")
-            || err.message.contains("is in the network"),
+        err.message.contains("points to this computer"),
         "{}",
         err.message
     );

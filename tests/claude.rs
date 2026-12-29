@@ -26,7 +26,8 @@ use std::{
 use yard::{Yard, skipped};
 
 const SENTENCE: &str = "If a download or a connection fails, read /run/sandyard/blocked: it names \
-    each blocked server and the command with which the owner of this computer can allow it.";
+    each blocked server and the command with which the owner of this computer can allow it. \
+    Read /run/sandyard/yard.txt for this yard's current limits and access.";
 
 const VARIABLES: [(&str, &str); 7] = [
     ("DISABLE_UPDATES", "1"),
@@ -618,6 +619,53 @@ fn the_variables_of_the_preset_win() {
     }
 }
 
+/// The names of a prototype in the file with the account, which the agent can write. The first round
+/// does not clean this file and only tells what Claude Code does with them. Its control is the plain
+/// `env` beside them.
+#[test]
+fn the_names_of_a_prototype_are_taken_out() {
+    let planted = |name: &str| format!(r#"{{"env": {{"{name}": "1"}}}}"#);
+    let state = format!(
+        r#"{{"hasCompletedOnboarding": true, "theme": "dark", "numStartups": 5, "kept": 1,
+        "env": {{"PLAIN": "1"}}, "__proto__": {}, "constructor": {{"prototype": {}}},
+        "projects": {{"__proto__": {}, "/work/shop": {{"hasTrustDialogAccepted": true,
+        "__proto__": {}}}}}}}"#,
+        planted("TOP"),
+        planted("CONSTRUCTOR"),
+        planted("PROJECTS"),
+        planted("PROJECT"),
+    );
+    for cleaned in [false, true] {
+        let Some(claude) = Claude::new("pro", cleaned) else {
+            return;
+        };
+        let file = claude.yard.home.join(".claude.json");
+        fs::write(&file, &state).unwrap();
+        fs::write(
+            claude.yard.copy.join(".claude/settings.json"),
+            format!("{{{HOOK}}}"),
+        )
+        .unwrap();
+        ready(&claude.start(None).0);
+        let seen = claude.hook().unwrap();
+        let seen = |name: &str| seen.lines().any(|l| l == format!("{name}=1"));
+        let found: Vec<_> = ["TOP", "CONSTRUCTOR", "PROJECTS", "PROJECT"]
+            .into_iter()
+            .filter(|name| seen(name))
+            .collect();
+        println!("cleaned: {cleaned}, came through a prototype: {found:?}");
+        assert_eq!(seen("PLAIN"), !cleaned, "the control failed");
+        if cleaned {
+            assert!(found.is_empty(), "{found:?}");
+            let left = fs::read_to_string(&file).unwrap();
+            assert!(left.contains("kept"), "{left}");
+            for name in ["__proto__", "constructor", "prototype"] {
+                assert!(!left.contains(name), "{name}: {left}");
+            }
+        }
+    }
+}
+
 /// The settings of the preset without the place of the folder.
 fn not_pinned() -> String {
     let command = preset().command;
@@ -835,15 +883,28 @@ fn key_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-fn add_test_key(paths: &SandyardPaths, binding: &KeyBinding, key: &str) {
+/// A repository with no commit, as the project that gets the grants.
+fn new_project(dir: &Path) -> ProjectIdentity {
+    fs::create_dir_all(dir).unwrap();
+    let made = helpers::git::git_command(dir).args(["init", "-q"]).status();
+    assert!(made.unwrap().success());
+    sandyard::yards::identify_project(dir).unwrap()
+}
+
+/// `sandyard key add --project PROJECT`, with the key on its standard input.
+fn add_test_key(paths: &SandyardPaths, project: &Path, binding: &KeyBinding, key: &str) {
+    // A start that comes later finds no older store.
+    sandyard::upgrade::require(paths).unwrap();
     let mut input = std::io::Cursor::new(format!("{key}\n").into_bytes());
-    sandyard::keys::run_key_add_with(
+    sandyard::keys::run_key_add_scoped_with(
         paths,
         binding,
+        &[project.to_owned()],
         false,
         &mut input,
         &mut std::io::sink(),
         &mut std::io::sink(),
+        None,
         None,
     )
     .unwrap();
@@ -873,13 +934,13 @@ fn var_value<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
 #[test]
 fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     use sandyard::presets::apply_key_route_command;
-    use sandyard::routes::plan_routes_for_preset;
+    use sandyard::routes::plan_project_routes;
 
     let dir = key_tempdir();
     let paths = SandyardPaths::with_base(dir.path());
     ensure_private_dir(paths.yards_dir.parent().unwrap()).unwrap();
     let yard_id = YardId::new("claude-1").unwrap();
-    let project_id = "ab".repeat(32);
+    let project = new_project(&dir.path().join("project"));
     let p = preset();
     let rules = Rules {
         allowed_servers: p.default_servers.clone(),
@@ -887,12 +948,13 @@ fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     };
 
     // Without any key: nothing changes and sign-in servers stay on the list.
-    let none = plan_routes_for_preset(
+    let none = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Claude),
+        &[],
     )
     .unwrap();
     assert!(none.routes.is_empty());
@@ -907,15 +969,17 @@ fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     // platform.claude.com kept.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &anthropic_binding("anthropic", "x-api-key"),
         "sk-ant-api03-madeup-test-key-for-plan",
     );
-    let x_api = plan_routes_for_preset(
+    let x_api = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Claude),
+        &[],
     )
     .unwrap();
     let key_route = x_api.preset_key().expect("active Claude key route");
@@ -952,15 +1016,17 @@ fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     // With Authorization bound: ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN (not ANTHROPIC_API_KEY).
     add_test_key(
         &paths,
+        &project.worktree_root,
         &anthropic_binding("anthropic", "Authorization"),
         "sk-ant-api03-madeup-bearer-key",
     );
-    let bearer = plan_routes_for_preset(
+    let bearer = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Claude),
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -978,15 +1044,17 @@ fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     // Unsupported header on api.anthropic.com refuses (fail closed).
     add_test_key(
         &paths,
+        &project.worktree_root,
         &anthropic_binding("anthropic", "X-Custom-Key"),
         "sk-ant-api03-madeup-custom-key",
     );
-    let err = plan_routes_for_preset(
+    let err = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Claude),
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::InvalidRules);
@@ -995,20 +1063,23 @@ fn claude_key_route_plan_sets_variables_by_header_and_closes_direct_host() {
     // Two keys bound to api.anthropic.com:443 refuse as ambiguous.
     add_test_key(
         &paths,
+        &project.worktree_root,
         &anthropic_binding("anthropic", "x-api-key"),
         "sk-ant-api03-madeup-one",
     );
     add_test_key(
         &paths,
+        &project.worktree_root,
         &anthropic_binding("anthropic-two", "x-api-key"),
         "sk-ant-api03-madeup-two",
     );
-    let err = plan_routes_for_preset(
+    let err = plan_project_routes(
         &paths,
-        &project_id,
+        &project,
         &yard_id,
         &rules,
         Some(PresetKind::Claude),
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::InvalidRules);
@@ -1094,8 +1165,7 @@ fn prepare_calls_preset_start_check_hook() {
         fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let fake_claude = tools.join("claude");
-    fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers::write(&fake_claude, "#!/bin/sh\nexit 0\n", 0o755);
 
     // Minimal git repository for identify_project.
     for args in [
@@ -1477,6 +1547,7 @@ fn claude_code_uses_key_route_and_never_sends_sign_in_token() {
     let real_key_1 = "sk-ant-api03-MADEUP-REAL-KEY-ONE-111122223333444455556666";
     add_test_key(
         &paths,
+        &owner.base.join("project"),
         &anthropic_binding("anthropic", "x-api-key"),
         real_key_1,
     );
@@ -1700,6 +1771,7 @@ fn claude_code_uses_key_route_and_never_sends_sign_in_token() {
     let real_key_2 = "sk-ant-api03-MADEUP-REAL-KEY-TWO-7777888899990000aaaabbbb";
     add_test_key(
         &paths,
+        &owner.base.join("project"),
         &anthropic_binding("anthropic", "Authorization"),
         real_key_2,
     );

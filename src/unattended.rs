@@ -80,8 +80,6 @@ fn ask(loginctl: &str, uid: u32) -> SandyardResult<LingerStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -97,12 +95,18 @@ mod tests {
     /// Asks a script in the place of loginctl.
     fn answer(dir: &Path, script: &str) -> Option<String> {
         let program = dir.join("loginctl");
-        {
-            // No other test may start a program while this file is open for writing.
-            let _guard = crate::yards::FORK_GUARD.write().unwrap();
-            fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        }
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // Another program writes the file. While this one had it open for writing, a test beside
+        // this one could start a program, which would hold a copy, and Linux starts no file that
+        // is open for writing ("Text file busy").
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod 755 \"$0\"",
+            ])
+            .arg(&program)
+            .arg(script)
+            .status();
+        assert!(written.unwrap().success());
         warning_for(4321, ask(program.to_str().unwrap(), 4321))
     }
 

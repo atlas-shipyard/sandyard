@@ -75,8 +75,9 @@ def write(files):
 
 
 def commit(message):
-    subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "add", "-A"], check=True)
-    subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=Agent",
+    git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "--git-dir=.git"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "-c", "user.name=Agent",
                     "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", message], check=True)
 
 

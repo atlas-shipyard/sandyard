@@ -118,6 +118,9 @@
         "memory_bytes": {
           "$ref": "#/$defs/u64"
         },
+        "guaranteed_memory_bytes": {
+          "$ref": "#/$defs/u64"
+        },
         "max_processes": {
           "type": "integer",
           "minimum": 0,
@@ -237,6 +240,11 @@
         },
         "limits": {
           "$ref": "#/$defs/limits"
+        },
+        "shared_cpu_quota_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 102400
         },
         "rules_checksum": {
           "$ref": "#/$defs/other_text"
@@ -377,6 +385,9 @@
         },
         "port": {
           "$ref": "#/$defs/port"
+        },
+        "until_stop": {
+          "type": "boolean"
         }
       }
     },
@@ -409,6 +420,12 @@
         },
         "cut": {
           "$ref": "#/$defs/u64"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "exclusions-unread"
+          ]
         }
       }
     },
@@ -678,6 +695,141 @@
         "schema_version",
         "event",
         "time",
+        "live",
+        "variables",
+        "routes",
+        "ports"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "access"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "variables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/other_text"
+          }
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/other_text"
+          }
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "host_port",
+              "yard_port"
+            ],
+            "properties": {
+              "host_port": {
+                "$ref": "#/$defs/port"
+              },
+              "yard_port": {
+                "$ref": "#/$defs/port"
+              }
+            }
+          }
+        },
+        "settings": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "sync"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "unknown",
+            "reported"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "reason",
+        "detail"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "retained"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "command-exited",
+            "stopped-by-owner",
+            "time-limit-exceeded",
+            "memory-limit-exceeded",
+            "disk-reserve-low",
+            "disk-reserve-unknown",
+            "log-limit-exceeded",
+            "filter-died",
+            "wall-died",
+            "nono-died",
+            "terminal-closed",
+            "supervisor-error",
+            "command-not-started",
+            "nono-record-broken",
+            "start-refused"
+          ]
+        },
+        "detail": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
         "reason",
         "exit_code",
         "nono_audit"
@@ -715,8 +867,33 @@
         "exit_code": {
           "$ref": "#/$defs/exit_code"
         },
+        "memory_cause": {
+          "type": "string",
+          "enum": [
+            "for-other-yards",
+            "for-computer",
+            "before-memory-guard",
+            "own-limit",
+            "shared-limit",
+            "memory-guard",
+            "computer",
+            "unknown"
+          ]
+        },
         "nono_audit": {
           "$ref": "#/$defs/nono_audit"
+        }
+      },
+      "if": {
+        "required": [
+          "memory_cause"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "const": "memory-limit-exceeded"
+          }
         }
       }
     }

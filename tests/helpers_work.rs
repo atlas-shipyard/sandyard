@@ -494,7 +494,6 @@ fn mount_alias_and_descendant() {
 
 #[test]
 fn user_services() {
-    use std::os::unix::fs::PermissionsExt;
     // Isolate PATH from the other tests and exercise the real command parser
     // even on CI machines with no user manager.
     if let Some(dir) = std::env::var_os("T02_UNIT_FIXTURE") {
@@ -519,11 +518,11 @@ fn user_services() {
     }
     let dir = scratch();
     let script = dir.path().join("systemctl");
-    let src = script.with_extension("src");
-    fs::write(&src, "#!/bin/sh\ncat \"$T02_UNIT_FIXTURE/listing\"\n").unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
-    helpers::install(&src, &script);
-    fs::remove_file(&src).unwrap();
+    helpers::write(
+        &script,
+        "#!/bin/sh\ncat \"$T02_UNIT_FIXTURE/listing\"\n",
+        0o700,
+    );
     let path = std::env::join_paths(
         std::iter::once(dir.path().to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -777,5 +776,36 @@ fn search_finds_immediate_copy_after_plant() {
         args[2] = view.into();
         args[5] = homes.clone();
         assert_eq!(quick().run(&args), b"found\n");
+    }
+}
+
+/// Only the line about the wait goes, and only once. Everything else that a command says is compared.
+#[test]
+fn the_wait_for_a_place_is_the_only_line_that_goes() {
+    use queue::{WAIT_MESSAGE, without_wait};
+    let refused = "sandyard: refused: uncommitted-work\nNo.\n";
+    for (said, left) in [
+        (refused.to_owned(), refused.to_owned()),
+        (format!("{WAIT_MESSAGE}\n"), String::new()),
+        (format!("{WAIT_MESSAGE}\n{refused}"), refused.into()),
+        (
+            format!("first\n{WAIT_MESSAGE}\n\nlast"),
+            "first\n\nlast".into(),
+        ),
+        // Twice is a fault of the program.
+        (
+            format!("{WAIT_MESSAGE}\n{WAIT_MESSAGE}\n"),
+            format!("{WAIT_MESSAGE}\n"),
+        ),
+    ] {
+        assert_eq!(without_wait(said), left);
+    }
+    for other in [
+        format!("{WAIT_MESSAGE} \n"),
+        format!("\"{WAIT_MESSAGE}\"\n"),
+        format!("x{WAIT_MESSAGE}\n"),
+        WAIT_MESSAGE.to_owned(),
+    ] {
+        assert_eq!(without_wait(&other), other);
     }
 }

@@ -14,6 +14,7 @@ mod helpers;
 #[path = "wall/yard.rs"]
 mod yard;
 
+use helpers::needs::{self, Need};
 use helpers::{
     failpoints::git,
     owner::{Owner, end, wait, words},
@@ -27,7 +28,7 @@ use std::{
         fd::AsRawFd,
         unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-            net::UnixListener,
+            net::{UnixDatagram, UnixListener},
         },
     },
     path::{Path, PathBuf},
@@ -280,6 +281,9 @@ fn folders_of_secrets_the_system_sandyard_and_the_project_are_refused() {
 /// namespace of its own, made by Bubblewrap, sees the mounts.
 #[test]
 fn a_bind_mount_does_not_hide_where_a_folder_lies() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
     let pc = Computer::new();
     let (home, project) = (pc.home.clone(), pc.project.clone());
     let alias = pc.join("shared/mnt");
@@ -432,11 +436,10 @@ def read(path):
 
 def connect():
     os.chdir(one)
-    s = socket.socket(socket.AF_UNIX)
     try:
-        s.connect('sock')
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect('sock')
     finally:
-        s.close()
         os.chdir('/')
 
 # What the mount of a folder itself refuses.
@@ -446,7 +449,7 @@ def flags():
     return ' '.join(name for name, bit in names if has & bit) or 'none'
 
 def rights():
-    said = [subprocess.check_output([one + '/raised', which]) for which in ('-u', '-g')]
+    said = [subprocess.check_output([one + '/id', which]) for which in ('-u', '-g')]
     own = [os.getuid(), os.getgid()]
     return 'no-more' if [int(number) for number in said] == own else 'more'
 
@@ -606,8 +609,10 @@ fn plant_rights(folder: &Path) {
             .unwrap()
             .success()
     );
-    let program = folder.join("raised");
-    fs::copy("/usr/bin/id", &program).unwrap();
+    // Keep the name `id`: a copy under another name is refused where `id` is one file with
+    // many names.
+    let program = folder.join("id");
+    helpers::install(Path::new("/usr/bin/id"), &program);
     let mut groups = [0; 256];
     // SAFETY: the buffer has room for as many numbers as the call is told.
     let count = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
@@ -806,5 +811,147 @@ fn the_folders_are_read_and_nothing_more() {
     );
     assert!(!shown[3].starts_with("The yard can read"), "{message}");
     assert!(!err.contains(SECRET));
+    owner.nothing_is_left();
+}
+
+// ---------------------------------------------------------------------------
+// A socket of the owner in a folder of the yard
+// ---------------------------------------------------------------------------
+
+/// Tries every way to the socket files in these folders. The last one races nono: it reads the
+/// address of a connection first, and the kernel reads it again. So another process changes it all the
+/// time between nono's own port, which nobody refuses, and the socket file.
+const REACH: &str = r#"
+import ctypes, errno, mmap, os, signal, socket, struct, sys, time
+from urllib.parse import urlsplit
+libc = ctypes.CDLL(None, use_errno=True)
+
+def connect(path):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(path)
+
+def send(path):
+    one, two = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with one, two:
+        one.sendto(b'x', path)
+
+def race(path):
+    port = urlsplit(os.environ.get('HTTPS_PROXY', '')).port or 9
+    harmless = struct.pack('=H', socket.AF_INET) + struct.pack('!H', port) + bytes([127, 0, 0, 1])
+    whole = struct.pack('=H', socket.AF_UNIX) + path.encode() + bytes(1)
+    with socket.socket(socket.AF_UNIX) as s:
+        page = mmap.mmap(-1, mmap.PAGESIZE)
+        page[:len(whole)] = whole
+        other = os.fork()
+        if other == 0:
+            while True:
+                page[:8] = harmless
+                page[:8] = whole[:8]
+        address = ctypes.addressof(ctypes.c_char.from_buffer(page))
+        try:
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if libc.connect(s.fileno(), ctypes.c_void_p(address), 110) == 0:
+                    return
+            raise OSError(errno.ETIMEDOUT, '')
+        finally:
+            os.kill(other, signal.SIGKILL)
+            os.waitpid(other, 0)
+
+def all_ways(folders):
+    for number, folder in enumerate(folders):
+        for name in ('before', 'later'):
+            for way, suffix in ((connect, ''), (send, '-inbox'), (race, '')):
+                try:
+                    way(f'{folder}/{name}{suffix}')
+                    said = 'reached'
+                except OSError as e:
+                    said = errno.errorcode[e.errno]
+                print(number, name, way.__name__, said, flush=True)
+
+if sys.argv[1] == 'wait':
+    print('ready', flush=True)
+    while not os.path.exists(sys.argv[2] + '/go'):
+        time.sleep(0.02)
+all_ways(sys.argv[2:])
+"#;
+
+/// The sockets of a program of the owner in one folder.
+struct Listening(Vec<(UnixListener, UnixDatagram)>);
+
+impl Listening {
+    fn add(&mut self, folder: &Path, name: &str) {
+        let listener = UnixListener::bind(folder.join(name)).unwrap();
+        let inbox = UnixDatagram::bind(folder.join(format!("{name}-inbox"))).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        inbox.set_nonblocking(true).unwrap();
+        self.0.push((listener, inbox));
+    }
+
+    /// How many connections and messages have arrived at each since the last look.
+    fn arrived(&self) -> Vec<(usize, usize)> {
+        let count = |(listener, inbox): &(UnixListener, UnixDatagram)| {
+            let visits = std::iter::from_fn(|| listener.accept().ok()).count();
+            let letters = std::iter::from_fn(|| inbox.recv(&mut [0; 8]).ok()).count();
+            (visits, letters)
+        };
+        self.0.iter().map(count).collect()
+    }
+}
+
+/// A mount for reading only keeps nobody from connecting to a socket file, and nono's list of such
+/// files can be raced. So no program of a yard can make a socket that could still be connected,
+/// whether the file was there before the yard or came later.
+#[test]
+fn no_program_reaches_a_socket_of_the_owner_in_a_shown_folder() {
+    let Some(owner) = Owner::new() else { return };
+    let [shown, tools] = ["shown", "tools"].map(|name| owner.base.join(name));
+    let mut listening = Listening(Vec::new());
+    for folder in [&shown, &tools] {
+        fs::create_dir(folder).unwrap();
+        listening.add(folder, "before");
+    }
+    owner.rules(&format!("tool_dirs = [{tools:?}]\n"));
+
+    let mut command = owner.run(&["--read-only"]);
+    command
+        .arg(&shown)
+        .args(["--", "/usr/bin/python3", "-I", "-c"]);
+    command.args([REACH, "wait", "/var/ro/shown"]).arg(&tools);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut said = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    if line != "ready\n" {
+        let (code, _, err) = words(wait(child));
+        panic!("the command did not start: {code:?} {line:?}\n{err}");
+    }
+    for folder in [&shown, &tools] {
+        listening.add(folder, "later");
+    }
+
+    // The control: outside, the same words reach each of them in each way.
+    let mut outside = Command::new("/usr/bin/python3");
+    outside
+        .args(["-I", "-c", REACH, "now"])
+        .args([&shown, &tools]);
+    let (code, control, err) = end(&mut outside);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(control.matches(" reached\n").count(), 12, "{control}");
+    assert_eq!(listening.arrived(), [(2, 1); 4], "the control");
+
+    let wanted = control.replace("reached", "EACCES");
+    let mut second = owner.sandyard();
+    second.args(["exec", "--", "/usr/bin/python3", "-I", "-c", REACH]);
+    second.args(["now", "/var/ro/shown"]).arg(&tools);
+    let (code, out, err) = end(&mut second);
+    assert_eq!((code, out), (Some(0), wanted.clone()), "exec: {err}");
+    write(&shown.join("go"), "");
+    let mut out = String::new();
+    said.read_to_string(&mut out).unwrap();
+    let (code, _, err) = words(wait(child));
+    assert_eq!((code, out), (Some(0), wanted), "run: {err}");
+    assert_eq!(listening.arrived(), [(0, 0); 4]);
     owner.nothing_is_left();
 }

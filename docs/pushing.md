@@ -39,12 +39,12 @@ Sandyard refuses to switch pushing on unless the default branch has an active ru
 
 ## 3. Create the GitHub App
 
-You create one GitHub App once and install it only on the repositories where yards may push.
+You can create one GitHub App and grant it to selected projects, or create separate GitHub Apps for different projects (each stored under its own numeric App ID). Install each App only on the repositories where yards may push.
 
 1. Open GitHub's App settings:
-   - For the `atlas-shipyard` organization: open **Organization settings → Developer settings → GitHub Apps → New GitHub App**.
+   - For an organization of your own: open **Organization settings → Developer settings → GitHub Apps → New GitHub App**.
    - For a personal account: open **Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. Set **GitHub App name** to a unique name (for example `atlas-shipyard-sandyard-test` or `<your-handle>-sandyard-test`).
+2. Set **GitHub App name** to a unique name (for example `<your-organization>-sandyard-test` or `<your-handle>-sandyard-test`).
 3. Set **Homepage URL** to `https://github.com/atlas-shipyard/sandyard`.
 4. Scroll to **Webhook** and uncheck **Active**. Sandyard never receives webhooks.
 5. Open **Permissions → Repository permissions** and set **only** these three permissions:
@@ -61,7 +61,7 @@ You create one GitHub App once and install it only on the repositories where yar
 1. At the top of your new App's page, note the numeric **App ID**.
 2. Scroll down to **Private keys** and click **Generate a private key**. Your browser downloads a `.pem` file to your computer.
 3. In the left sidebar of the App's page, click **Install App**.
-4. Click **Install** next to your account or `atlas-shipyard`.
+4. Click **Install** next to your account or your organization.
 5. Choose **Only select repositories**, pick **only** your throwaway repository (`sandyard-push-test`), and click **Install**.
 
 ## 5. Check your workflows before enabling pushing
@@ -88,30 +88,83 @@ When `sandyard push on` sees a workflow in `.github/workflows/` that can run on 
    sandyard push on --app-id 123456 --key-file /path/to/downloaded-key.pem
    ```
 
-   Sandyard checks the repository's default-branch rulesets first (including organization rulesets) with a short-lived `administration: read` token before storing anything on disk: every active ruleset that restricts updates on the default branch must answer `current_user_can_bypass: "never"` for the App, and the App never gets `Administration: Read and write`. Only when that check passes does Sandyard store the private key outside every yard in `~/.local/share/sandyard/secrets/` (in an owner-only `0600` file inside a `0700` folder, encrypted with `systemd-creds --user` where that works without `sudo`). This was tried against the real GitHub with one private test repository; [Limits](limits.md#11-pushing-to-github-and-repository-rules) says what was tried and what was not.
-3. Only after `sandyard push on` succeeds without a refusal, delete the `.pem` file from your downloads folder so only Sandyard's secret store holds it. If `sandyard push on` refuses, nothing was stored yet — keep the `.pem` file until `sandyard push on` succeeds.
+   Sandyard checks the repository's default-branch rulesets first (including organization rulesets) with a short-lived `administration: read` token before storing anything on disk: every active ruleset that restricts updates on the default branch must answer `current_user_can_bypass: "never"` for the App, and the App never gets `Administration: Read and write`. Only when that check passes does Sandyard store the private key by its numeric App ID outside every yard in `~/.local/share/sandyard/secrets/` (in an owner-only `0600` file inside a `0700` folder, encrypted with `systemd-creds --user` where that works without `sudo`) and grant this project access to that App. If a different private key is already stored for the same App ID, Sandyard refuses without overwriting either key unless you pass `--replace-key` alongside `--app-id` and `--key-file` (which verifies the new key at GitHub first and replaces the stored key in one atomic rename while keeping existing project grants). If an older unencrypted private-file key is present after `systemd-creds --user` becomes active, passing `--key-file` with the same key upgrades it to encrypted form. This was tried against the real GitHub with one private test repository; [Limits](limits.md#11-pushing-to-github-and-repository-rules) says what was tried and what was not.
+3. Only after `sandyard push on` succeeds without a refusal, and only when no upgrade to a newer systemd is planned (see below), delete the `.pem` file from your downloads folder so only Sandyard's secret store holds it. If `sandyard push on` refuses, nothing was switched on — keep the `.pem` file until `sandyard push on` succeeds. After most refusals nothing was stored either; only a refusal that comes while the settings are written (a full disk, for example) can leave the key in the secret store already, and the same `sandyard push on --key-file FILE` command then finishes the work.
 4. To switch pushing off again for the project (or for one yard with `--yard NAME`):
 
    ```sh
    sandyard push off
    ```
 
-   `sandyard push off` turns pushing off for that project (or yard) while keeping the shared GitHub App key in `~/.local/share/sandyard/secrets/` for any other project that uses the same App. See below for what happens to a running yard.
+   `sandyard push off` turns pushing off for that project (or yard) while keeping the App's private key in `~/.local/share/sandyard/secrets/` for any other project that has a grant for that App ID. See below for what happens to a running yard and how project grants work.
+
+Before an upgrade to a newer systemd, such as from Ubuntu 24.04 to 26.04, keep the App's `.pem` file. On systemd 255 Sandyard stores the App key in a plain `0600` file. After the upgrade, as soon as one key is stored encrypted, Sandyard no longer reads such a plain file, and no command gives the stored key back. Then run `sandyard push on --app-id 123456 --key-file /path/to/downloaded-key.pem` with the same `.pem` file, which stores the key encrypted. Without the file, generate a new private key for the App at GitHub and store it with `sandyard push on --app-id 123456 --key-file /path/to/new-key.pem --replace-key`.
+
+`sandyard log` has one line for every branch or tag that the agent pushes. `allowed` means that GitHub reported the update as taken, `allowed, forced` that it was also no fast-forward, or that Sandyard could not tell (`fast-forward-unknown`), and `REFUSED` that the route refused it or cut it off. `NOT TAKEN BY GITHUB` means that GitHub answered and did not take it: its report says so, or it refused the whole request. `NOT KNOWN WHETHER GITHUB TOOK IT` means that the update went out and nothing that GitHub answered says what became of it: the connection broke, the answer could not be read, the answer was that the request timed out or was given up (HTTP 408 or 499), or the push asked for no report. Sandyard then does not guess. The line names the `git ls-remote` command that shows which commit the name has on GitHub now.
+
+When GitHub makes no token for a push, Git in the yard gets `502` with one of these codes, and `sandyard log` has the refused push with the same code and a line with the word `error` that says the same as the yard got. Both are Sandyard's own words with the status number of GitHub's answer, and never a text that GitHub sent:
+
+- `no-token-network`: GitHub gave no answer. There is no network, or GitHub cannot be reached.
+- `no-token-clock`: GitHub refused the times in the App's sign-in. The clock of this computer is wrong: set it.
+- `no-token-rate-limit`: GitHub's limit of requests is reached. Wait.
+- `no-token-app`: the App, its key at GitHub or its installation is gone or suspended, or its rights or repositories were changed. `sandyard push on` outside the yard names what is missing.
+- `no-token`: any other answer, such as an error of GitHub's own servers.
+
+A pull request that gets no token has the code `token-mint-failed` and the same sentences.
 
 ## 7. Switching pushing off and on again
 
-When `sandyard push off` has returned, no new branch, commit, or pull request of that yard reaches GitHub, except a request that had been sent completely before.
+When `sandyard push off` has returned, Sandyard sends nothing more of that yard to GitHub. What GitHub has received by then can still take effect there.
 
-Both the Git route and the pull-request route check the stored setting (for the same yard, repository, and GitHub App) before connecting or writing a request to GitHub, again after connecting (for the Git route) and after minting a token, and directly before the pull-request `POST`. For a push whose body is still arriving, the Git route holds back the last piece of the body (and the closing chunk, when chunked) and asks again before sending it; if pushing is off, it closes the incomplete connection to GitHub, logs the push as refused, and returns a plain refusal. Any cached push token is forgotten and revoked at the yard's next Git request (a pull request does not do it, nor does the end of the run) if GitHub answers; otherwise it ends by itself within the hour.
+Each permission has a number. A running yard keeps the number of its start, and `sandyard push off` and `sandyard push revoke` for that App change it. Both the Git route and the pull-request route compare the project's grant, the yard, the repository, the App, and this number before every request, and again for every piece that they send to GitHub, also when they ask for a token. Sandyard's commands cannot change the setting while such a piece is handed to the kernel, so nothing more is handed over after the command has returned. When the Git route stops a push, it closes the connection in a way that makes the kernel drop what it has not sent yet.
 
-A push token is good for one hour, and the Git route replaces it after 50 minutes, at the yard's next Git request. A token that is replaced, or that GitHub has refused, is revoked after the last request that uses it has ended, or at once when the Git route finds pushing switched off. These tokens are not revoked, and stay good at GitHub until their hour is over:
+A push on its way stops too, also when the yard sends nothing more or GitHub takes nothing more: several times a second the Git route looks at the setting. It then closes the incomplete connection to GitHub, logs the push as refused, and returns a plain refusal. A fetch in progress breaks off too. Any cached push token is forgotten and revoked then, or at the yard's next Git request (a pull request does not do it, nor does the end of the run), if GitHub answers; otherwise it ends by itself within the hour.
+
+A push token is good for one hour, and the Git route replaces it after 50 minutes, at the yard's next Git request. A token that is replaced, or that GitHub has refused, is revoked after the last request that uses it has ended, or at once when the permission is taken away as above. These tokens are not revoked, and stay good at GitHub until their hour is over:
 
 - every token that Sandyard still has when a run ends, whether by itself, by `sandyard stop` or suddenly: the push token, a replaced one that a request still uses, the token of a pull request that is being opened, and one whose revocation is under way;
-- a token that GitHub does not revoke when Sandyard asks for it. For push tokens, `sandyard log` then has a line with the time, the word `error` and how many there were, without any token. It has at most one such line a minute. Failures within that minute are counted in the line that the next Git request after it writes; if no such request comes, they are missing in the log, however long the run goes on;
+- a token that GitHub does not revoke when Sandyard asks for it. `sandyard log` then has a line with the time, the word `error` and the kind of token, without any token: a push token, a pull-request token, or a short-lived token of the rule check of a start, also when that check then refuses the start. `sandyard push on` says the same in the terminal for the tokens of its own check. For push tokens the line says how many there were, and the log has at most one such line a minute. Failures within that minute are counted in the line that the next Git request after it writes; if no such request comes, they are missing in the log, however long the run goes on;
+- a short-lived token of the rule check that Sandyard has when the check is cut off in the middle: `sandyard push on` or a start is stopped or killed, the terminal of the start is closed, or the time for the start or for the check is over. Then nobody asks GitHub to revoke it, and no line in the terminal or in the log says so;
 - a token whose answer from GitHub was lost on its way, so that Sandyard never had it.
 
-No such token was ever in the yard: only the route outside it had it, in its memory.
+No such token was ever in the yard: only Sandyard's own programs outside it had it, in their memory: the routes, and for the rule check `sandyard push on` or a helper of the start.
 
-Turning pushing back on with `sandyard push on` for the same repository and App works without a new start. A running yard started without pushing, or for another repository or App, needs a new start.
+A running yard whose permission was taken away cannot push again until a new start, also after a new `sandyard push grant` and `sandyard push on`. `sandyard push off --yard NAME` does this only to the yard `NAME`: other running yards of the same project keep their number and go on undisturbed, and `NAME` needs a new start after `sandyard push on --yard NAME`. A running yard started without pushing, or for another repository or App, needs a new start too.
+
+What `sandyard push on --yard NAME` gives belongs to that one yard. `sandyard delete`, `sandyard prune` and the end of `sandyard run --rm` take the name out of the settings before the yard goes, and a start does it once more before it makes a yard with a name that the settings still hold, so a later yard with the same name does not push until you switch pushing on for it. If Sandyard cannot change the settings at that moment, it deletes nothing, or makes no yard, and says so. `sandyard push off --yard NAME` also works for a name that the settings hold and no yard has. A yard that `sandyard push off --yard NAME` closed while pushing was on for the project stays closed under that name, also for a later yard.
+
+When another command of Sandyard is changing the push settings at that moment, the routes wait for it, up to 15 seconds. After that the request ends with `yard-busy`; try it again.
+
+## 8. Project grants
+
+Sandyard stores each GitHub App's private key and project grant list separately by numeric App ID. Pushing and pull-request requests require both an active project grant for that App ID and enabled project (and yard) push permission. Projects are identified by their Git common directory, so linked worktrees share the same grant while a separate clone needs its own grant.
+
+- To let another project on your computer reuse an already-stored GitHub App interactively without passing `--key-file` again, grant that project access outside every yard first:
+
+  ```sh
+  sandyard push grant --app-id 123456 --project /path/to/other-project
+  ```
+
+  Without a grant for that project, pressing Enter to reuse a stored App key in `sandyard push on` refuses with `grant-required` before touching the stored key.
+- To take an App away from a project outside every yard:
+
+  ```sh
+  sandyard push revoke --app-id 123456 --project /path/to/project
+  ```
+
+  Revoking an App grant removes the project's grant and its stored push settings for that App (including its yard list, so a later `sandyard push on --yard NAME` opens only that yard), and stops pushing for running yards of that project using that App. Pushing with a different App is unchanged. `sandyard push revoke --app-id ID --project FOLDER` also works when `FOLDER` has been moved or deleted, also for a linked worktree in which you gave the grant or switched pushing on; if `FOLDER` has no grant on that App, Sandyard lists the folders that do. Revoked grants are never recreated when a yard restarts. A start says so when the settings are on for a yard but its grant is missing.
+- No command removes a stored App key yet: it stays in `~/.local/share/sandyard/secrets/github-app.app.ID`, also after `sandyard push off` and `sandyard push revoke`. To remove it by hand, first run `sandyard push off` or `sandyard push revoke --app-id ID` in every project that uses the App and stop their yards, then delete that one file. A project that still has pushing on for the App refuses to start after that, until `sandyard push off` or a new `sandyard push on --app-id ID --key-file FILE`. Delete the key at GitHub too, in the settings of the App: only that makes a copy of it worthless.
+- A grant alone leaves pushing off. Use `sandyard push on --yard NAME` to enable only the named yard after a new grant.
+- The push settings of a project, `~/.local/share/sandyard/push/projects/PROJECT.json`, name their format. If they have a format or a field that this Sandyard does not know, for example because a newer one wrote them, it pushes nothing for that project and the start refuses. Use the newer Sandyard again, or run `sandyard push off` in the project to remove them and `sandyard push on` to set pushing up again.
+- If the record of an App cannot be read, it refuses only for the projects of that App; `sandyard push on --app-id ID --key-file FILE` puts it aside and writes a new one for this project, and other projects need `sandyard push grant` again. `sandyard push off` and `sandyard push revoke` also work then.
+
+## 9. Pushing in a project of your own
+
+When the test works, you can switch pushing on for a project of your own, in your personal account or in an organization of your own. Do the same steps for its repository:
+
+1. Give its default branch an active ruleset as in [section 2](#2-protect-the-default-branch-with-an-active-ruleset). Without it, `sandyard push on` refuses.
+2. Install the App on this repository too: on the App's page, open **Install App**, choose your account or organization, add the repository under **Only select repositories**, and click **Save**. Or make a new App for it, as in sections 3 and 4.
+3. Check its workflows as in [section 5](#5-check-your-workflows-before-enabling-pushing).
+4. In your clone of the project, run `sandyard push on --app-id 123456 --key-file /path/to/downloaded-key.pem`. To use the key that Sandyard has stored already, without the `.pem` file, first run `sandyard push grant --app-id 123456 --project .`, as in [section 8](#8-project-grants). Then run `sandyard push on --app-id 123456` in a terminal and press Enter when it asks for the key file.
 
 See [Commands](commands.md#sandyard-push) for the full option list and [When Sandyard refuses](refusals.md) for refusal codes.
