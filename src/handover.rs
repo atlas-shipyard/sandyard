@@ -3,19 +3,19 @@ use crate::{
     folders,
     nono::KeptNono,
     offline::{self, invalid},
-    printed::here,
+    printed::{git_here, here, without_project},
     safe_git::{self, Input, SafeGit},
-    service,
+    service, siblings,
     types::*,
-    work::Eye,
+    work::{Eye, has_more_to_do},
     yards::{self, YardLock},
 };
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -94,12 +94,16 @@ fn header(file: &mut File, branch: &str) -> SandyardResult<String> {
 }
 
 fn rewritten(base: &str) -> Refusal {
+    // This command is for the agent's copy, even with --project. A merge
+    // that is not a fast-forward can ignore --no-overwrite-ignore.
+    let merge = without_project(|| git_here(&format!("merge {base}")));
     invalid(
         "The agent's branch does not have a commit that is already in your project. The agent has \
          rewritten it, or it works on a branch that never got it.",
     )
     .with_hint(format!(
-        "Ask the agent to bring its work together with that commit:\n  git merge {base}"
+        "Ask the agent to save any ignored files it needs in its copy first. When Git makes a \
+         merge commit, it can replace ignored files even with this option. Then the agent can run\n  {merge}"
     ))
 }
 
@@ -325,6 +329,54 @@ pub(crate) fn settle<'a>(
     Ok(None)
 }
 
+/// Where the agent's history and the owner's branch have parted, if there is one such commit. Mostly it is the
+/// base. But the owner can have taken a part of the commits and gone on, or have left the base behind. The base
+/// stays what the agent's work continues, and what the yard would bring to the branch begins here.
+fn parted(repo: &Path, base: &str, owner_tip: &str, tip: &str) -> String {
+    if base == owner_tip {
+        return base.into();
+    }
+    let found = SafeGit::own(repo)
+        .args(["merge-base", "--all", owner_tip, tip])
+        .run();
+    match found {
+        Ok(found) if found.status_code == 0 => {
+            // With several of them nothing is proven, and the comparison finds that out.
+            oid(found.stdout.trim_ascii()).unwrap_or_else(|_| base.into())
+        }
+        _ => base.into(),
+    }
+}
+
+/// How many commits lead from `from` to `tip`, and those that continue none of the others. Nobody can tell these
+/// if the history ends at one of the commits.
+fn first_commits(
+    repo: &Path,
+    from: &str,
+    tip: &str,
+    cut: &siblings::Cut,
+) -> SandyardResult<(usize, Option<Vec<String>>)> {
+    let git = SafeGit::own(repo).args(["rev-list", "--parents", tip, "--not", from, "--"]);
+    let (mut all, mut parents) = (HashSet::new(), vec![]);
+    each(b'\n', git, |line| {
+        let mut words = line.split(|byte| *byte == b' ').map(raw);
+        let commit = words.next().ok_or_else(|| invalid("Missing commit."))??;
+        all.insert(commit);
+        parents.push((commit, words.collect::<SandyardResult<Vec<_>>>()?));
+        Ok(())
+    })?;
+    let name = |commit: &[u8]| -> String { commit.iter().map(|b| format!("{b:02x}")).collect() };
+    if parents.iter().any(|(commit, _)| cut.has(&name(commit))) {
+        return Ok((all.len(), None));
+    }
+    let first = parents
+        .iter()
+        .filter(|(_, parents)| !parents.iter().any(|parent| all.contains(parent)))
+        .map(|(commit, _)| name(commit))
+        .collect();
+    Ok((all.len(), Some(first)))
+}
+
 /// Whether `commit` is `of` or one of its ancestors in the receiving repository. A commit that is
 /// not there is no ancestor: the import has brought every object of the agent's history that the
 /// owner does not have.
@@ -357,6 +409,15 @@ pub(crate) struct Hint {
     pub(crate) source: String,
     pub(crate) tip: String,
     exclude: Vec<String>,
+}
+
+impl Hint {
+    /// The histories that a bundle of the agent's work leaves out. A look that goes on takes only the commits
+    /// that it was after. One that will be refused has none of those, and takes what is there.
+    fn left_out<'a>(&'a self, goes_on: bool, wanted: &[String]) -> impl Iterator<Item = &'a str> {
+        let is_left_out = move |id: &&String| !goes_on || wanted.contains(id);
+        self.exclude.iter().filter(is_left_out).map(String::as_str)
+    }
 }
 
 /// Asks the Git of the copy which history goes on from the owner's commits: the agent's branch, or
@@ -656,7 +717,13 @@ fn check_objects(repo: &Path, arrived: Arrived, bases: &[String], tip: &str) -> 
 /// Compares every new commit with the base, and returns how many there are and the size of the
 /// files that the last one adds or changes. A comparison with the commit before it would miss a
 /// sum, because the agent also chooses the parents.
-fn check_commits(repo: &Path, base: &str, tip: &str, limit: u64) -> SandyardResult<(usize, u64)> {
+fn check_commits(
+    repo: &Path,
+    base: &str,
+    tip: &str,
+    limit: u64,
+    has_pending_offer: bool,
+) -> SandyardResult<(usize, u64)> {
     // A file in the place of a submodule, or of a folder above it, deletes the owner's work in the
     // submodule when they check that commit out.
     let mut places = HashSet::new();
@@ -721,18 +788,34 @@ fn check_commits(repo: &Path, base: &str, tip: &str, limit: u64) -> SandyardResu
         // One record with the kinds and numbers, and one with the name.
         if let Some((submodule, file, id)) = change.take() {
             if submodule && commits[at] == tip {
-                return Err(
-                    invalid("The agent's work adds, deletes or changes a submodule.").with_hint(
-                        "Ask the agent to bring every submodule back to its state in your project.",
-                    ),
-                );
+                let short_base = &base[..base.len().min(12)];
+                let hint = if has_pending_offer {
+                    format!(
+                        "Check what arrived in the yard and run `sandyard sync` again if needed, \
+                         then merge your branch's commit into the yard branch or rebase the yard \
+                         work onto it; or bring every submodule in the yard back to its state at \
+                         {short_base}."
+                    )
+                } else {
+                    format!(
+                        "Bring every submodule in the yard back to its state at base commit \
+                         {short_base}."
+                    )
+                };
+                return Err(invalid(format!(
+                    "The tip adds, deletes or changes a submodule relative to base commit \
+                     {short_base}."
+                ))
+                .with_hint(hint));
             }
             if file && places.contains(record) {
                 return Err(invalid(format!(
                     "The commit {} puts a file in the place of a submodule.",
                     commits[at]
                 ))
-                .with_hint("Ask the agent to make its commits again without that step."));
+                .with_hint(
+                    "Rewrite the commits without putting a file in the place of a submodule.",
+                ));
             }
             if file {
                 open.push((at, id));
@@ -830,7 +913,6 @@ fn receive(
         }
     }
     let base = &settled.base;
-    let (mut count, mut bytes) = (0, 0);
     if let Some(arrived) = arrived {
         let mut bases = vec![];
         for id in order {
@@ -839,8 +921,14 @@ fn receive(
             }
         }
         check_objects(repo, arrived, &bases, &tip)?;
-        (count, bytes) = check_commits(repo, base, &tip, limit)?;
     }
+    // After a rewind even a tip from the owner's repository can bring changes back.
+    let has_pending_offer = base != owner_tip && !settled.offers.is_empty();
+    let (count, bytes) = if base == &tip {
+        (0, 0)
+    } else {
+        check_commits(repo, base, &tip, limit, has_pending_offer)?
+    };
     git(&["update-ref", "refs/heads/base", base])?;
     git(&["update-ref", "refs/heads/review", &tip])?;
     let summary = HandoverSummary {
@@ -857,6 +945,7 @@ fn receive(
         given: note.given.clone(),
         admitted: BTreeMap::new(),
         unpacked_bytes: bytes,
+        folder_mark: String::new(),
     };
     // The report needs every offer. Only the persisted history is capped.
     limit_given(&mut note);
@@ -916,6 +1005,8 @@ pub(crate) struct Inventory {
     pub(crate) names: Vec<Left>,
     pub(crate) extra: usize,
     worktrees: Worktrees,
+    /// Git has ended well, but not without a warning.
+    has_warned: bool,
 }
 
 /// Commits of the agent that may stay behind.
@@ -1024,7 +1115,8 @@ impl Inventory {
 
 /// The number for [`HandoverSummary::uncommitted_count`], and whether there are more.
 fn capped(files: u64) -> (usize, bool) {
-    (files.min(10_000) as usize, files > 10_000)
+    let most = crate::work::MAX_UNCOMMITTED;
+    (files.min(most) as usize, files > most)
 }
 
 fn copy_error(output: &SafeGitOutput) -> Refusal {
@@ -1049,6 +1141,37 @@ pub fn cleanup_handover(layout: &YardLayout, lock: &YardLock) -> SandyardResult<
         folders::remove_dir_no_follow(&stage)?
     }
     Ok(())
+}
+
+/// Its name in the folder with the received commits. Git passes over it.
+const FOLDER_MARK: &str = "sandyard-review";
+
+/// Gives a folder that nobody else knows yet the mark that says which `diff` has made it.
+pub(crate) fn mark_folder(stage: &Path) -> SandyardResult<String> {
+    let mark = || -> io::Result<String> {
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let mark = format!("{:032x}", u128::from_ne_bytes(bytes));
+        let mut new = File::options();
+        let new = new.write(true).create_new(true).mode(0o600);
+        let mut file = new.open(stage.join(FOLDER_MARK))?;
+        // The umask can take rights away.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(mark.as_bytes())?;
+        Ok(mark)
+    };
+    mark().map_err(invalid)
+}
+
+/// The mark of [`mark_folder`]. A folder of an older Sandyard has none.
+pub(crate) fn folder_mark(received: &File) -> Option<String> {
+    let file = folders::child(received, Path::new(FOLDER_MARK)).ok()?;
+    crate::yards::regular(&file).ok()?;
+    let mut mark = String::new();
+    let file = File::open(folders::pinned(&file)).ok()?;
+    file.take(64).read_to_string(&mut mark).ok()?;
+    let is_mark = mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit());
+    is_mark.then_some(mark)
 }
 
 /// Puts a finished folder at its final name in one step. What stood there has the other name then.
@@ -1078,7 +1201,7 @@ pub(crate) fn publish(stage: &Path, target: &Path) -> SandyardResult<()> {
 
 /// What the checked commits are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
+pub(crate) enum Purpose<'a> {
     /// `diff` shows them. They take the place of the last review.
     Review,
     /// Somebody only looks at what `diff` would show. It refuses where `diff` does.
@@ -1086,30 +1209,123 @@ pub(crate) enum Purpose {
     /// The same, also when the owner's branch has gone on without the agent, for example because
     /// another yard has landed.
     LookAnyway,
+    /// The caller owns this empty folder and removes it even on service timeout.
+    Waiting(&'a Path),
 }
 
 /// Commits that have passed every check.
 pub(crate) struct Checked {
+    look: SandyardResult<siblings::Note>,
     /// Its folder has the base as `refs/heads/base` and the last commit as `refs/heads/review`.
     pub(crate) handover: HandoverSummary,
+    /// The tip of the owner's branch that this same look verified outside the yard.
+    pub(crate) owner_tip: String,
     /// The agent's work has the present commit of the owner's branch. Without that, `diff` and
     /// `land` refuse it.
     pub(crate) up_to_date: bool,
+    /// Whether the copy's admitted-files record could be read completely. Without it, edits to
+    /// admitted ignored files cannot be distinguished from ordinary ignored files.
+    pub(crate) knows_admitted: bool,
 }
 
-/// For the offline role. Keep the same lock until publication and cleanup.
-///
-/// The note gets what the checks outside have found, see [`settle`], but only if nobody has changed it
-/// in the meantime. A sync writes the same note, so every sync of the run must have ended before this
-/// begins.
-pub(crate) fn handover_locked(
+/// A list borrows neither the review nor the unfinished folder of another command.
+pub(crate) fn waiting_locked(
     layout: &YardLayout,
     lock: &YardLock,
     limits: &YardLimits,
     binary: &KeptNono,
-) -> SandyardResult<HandoverSummary> {
+    stage: &Path,
+) -> SandyardResult<siblings::Note> {
     service::verify_active_cgroup_limits(limits)?;
-    Ok(hand_over(layout, lock, limits, binary, Purpose::Review)?.handover)
+    hand_over(layout, lock, limits, binary, Purpose::Waiting(stage))?.look
+}
+
+/// For the offline role. Keep the same lock until publication and cleanup.
+///
+/// Outcome of [`handover_outcome_locked`]: either a ready review bundle or a `branch-moved`
+/// refusal carrying the exact copy identity and facts observed under the service lock.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum HandoverOutcome {
+    Ready(HandoverSummary),
+    BranchMoved {
+        refusal: Refusal,
+        copy_name: String,
+        facts: Option<siblings::Facts>,
+        note_stamp: Option<siblings::Stamp>,
+        work: Option<siblings::Commits>,
+    },
+}
+
+struct RefusedLook {
+    copy_name: String,
+    facts: Option<siblings::Facts>,
+    note_stamp: Option<siblings::Stamp>,
+    work: Option<siblings::Commits>,
+}
+
+/// The note gets what the checks outside have found, see [`settle`], but only if nobody has changed it
+/// in the meantime. A sync writes the same note, so every sync of the run must have ended before this
+/// begins. Carries the exact copy identity, [`siblings::Facts`], note file stamp, and work commit range
+/// through a `branch-moved` refusal so the caller never compares a different copy or a note rewritten
+/// by another look under the same yard name.
+pub(crate) fn handover_outcome_locked(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+) -> SandyardResult<HandoverOutcome> {
+    service::verify_active_cgroup_limits(limits)?;
+    handover_outcome_inner(layout, lock, limits, binary)
+}
+
+#[cfg(test)]
+pub(crate) fn handover_outcome_for_test(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+) -> SandyardResult<HandoverOutcome> {
+    handover_outcome_inner(layout, lock, limits, binary)
+}
+
+fn handover_outcome_inner(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+) -> SandyardResult<HandoverOutcome> {
+    let mut refused_look = None;
+    match hand_over_with(
+        layout,
+        lock,
+        limits,
+        binary,
+        Purpose::Review,
+        Some(&mut refused_look),
+    ) {
+        Ok(checked) => Ok(HandoverOutcome::Ready(checked.handover)),
+        Err(refusal) if refusal.kind == RefusalKind::BranchMoved => {
+            let look = refused_look.unwrap_or_else(|| RefusedLook {
+                copy_name: layout
+                    .copy_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                facts: None,
+                note_stamp: None,
+                work: None,
+            });
+            Ok(HandoverOutcome::BranchMoved {
+                refusal,
+                copy_name: look.copy_name,
+                facts: look.facts,
+                note_stamp: look.note_stamp,
+                work: look.work,
+            })
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Gives the checked commits to `work`, in a folder of its own that is gone afterwards, also when
@@ -1148,6 +1364,339 @@ pub(crate) fn lend<T>(
     done
 }
 
+/// Commits and changed files made by one task, counted directly in the copy against all tips
+/// recorded before that task began. Either count is `None` whenever it cannot be established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TaskCommitCounts {
+    pub(crate) commits: Option<usize>,
+    pub(crate) files_changed: Option<usize>,
+}
+
+impl TaskCommitCounts {
+    pub(crate) const UNKNOWN: Self = Self {
+        commits: None,
+        files_changed: None,
+    };
+}
+
+/// Like [`lend`], and before discarding the temporary scratch folder also counts the commits and
+/// changed files added since `start_tips` (the copy's `HEAD`, every commit-bearing ref, the
+/// `refs/stash` reflog, and every worktree `HEAD` recorded under lock before the task started) and
+/// excluding owner commits known outside (`base`, `offers`, `given`, and the owner branch tip
+/// verified by this same look). Does not reuse the review tip selection made for `diff`.
+pub(crate) fn lend_for_task<T>(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    start_tips: Option<&crate::offline::TaskStartTips>,
+    work: impl FnOnce(&Checked, TaskCommitCounts) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    let checked = hand_over(layout, lock, limits, binary, Purpose::LookAnyway)?;
+    let counts = count_task_work(
+        layout,
+        limits,
+        binary,
+        &checked.handover.review_repo_dir,
+        &checked.handover.base_commit,
+        &checked.owner_tip,
+        start_tips,
+    );
+    let done = work(&checked, counts);
+    cleanup_handover(layout, lock)?;
+    done
+}
+
+const MAX_TASK_DIFF_BYTES: u64 = 16 << 20;
+const MAX_TASK_REV_LIST_BYTES: u64 = 32 << 20;
+
+/// Writes `bytes` into a private unnamed file inside `dir` and rewinds it for stdin.
+fn unnamed_input(dir: &Path, name: &str, bytes: &[u8]) -> SandyardResult<File> {
+    let path = dir.join(name);
+    let _ = fs::remove_file(&path);
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(invalid)?;
+    fs::remove_file(&path).map_err(invalid)?;
+    file.write_all(bytes).map_err(invalid)?;
+    file.rewind().map_err(invalid)?;
+    Ok(file)
+}
+
+fn count_task_work(
+    layout: &YardLayout,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    stage: &Path,
+    verified_base: &str,
+    verified_owner_tip: &str,
+    start_tips: Option<&crate::offline::TaskStartTips>,
+) -> TaskCommitCounts {
+    use crate::offline::{MAX_TASK_REFS_BYTES, MAX_TASK_TIPS, TaskStartTips};
+    let Some(start) = start_tips else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    if !TaskStartTips::is_hex_commit(&start.head)
+        || start.tips.is_empty()
+        || start.tips.len() > MAX_TASK_TIPS
+        || !start.tips.iter().all(|t| TaskStartTips::is_hex_commit(t))
+    {
+        return TaskCommitCounts::UNKNOWN;
+    }
+    let Ok(meta) = yards::read_copy_metadata(&layout.copy_meta_file) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    let mut owner_known = BTreeSet::new();
+    for raw in std::iter::once(verified_base)
+        .chain(std::iter::once(verified_owner_tip))
+        .chain(std::iter::once(meta.base_commit.as_str()))
+        .chain(meta.offers.iter().map(String::as_str))
+        .chain(meta.given.iter().map(String::as_str))
+    {
+        let oid = raw.trim().to_ascii_lowercase();
+        if !TaskStartTips::is_hex_commit(&oid) {
+            return TaskCommitCounts::UNKNOWN;
+        }
+        owner_known.insert(oid);
+    }
+
+    let ask = |args: &[&str], input: Option<&[u8]>, limit: u64| -> Option<Vec<u8>> {
+        let read = |r: &mut dyn Read| {
+            let mut bytes = Vec::new();
+            let mut limited = r.take(limit + 1);
+            limited.read_to_end(&mut bytes).map_err(invalid)?;
+            if bytes.len() as u64 > limit {
+                return Err(invalid("The answer of Git is too long."));
+            }
+            Ok(bytes)
+        };
+        let out = match input {
+            Some(bytes) => {
+                let file = unnamed_input(stage, "task-revs.in", bytes).ok()?;
+                in_the_copy_with_input(layout, limits, binary, stage, args, file, read).ok()?
+            }
+            None => in_the_copy(layout, limits, binary, stage, args, read).ok()?,
+        };
+        if out.status_code != 0 || !out.stderr.trim_ascii().is_empty() {
+            return None;
+        }
+        Some(out.stdout)
+    };
+
+    let Some(head_bytes) = ask(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, 100) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    let now_head = String::from_utf8_lossy(head_bytes.trim_ascii()).to_ascii_lowercase();
+    if !TaskStartTips::is_hex_commit(&now_head) {
+        return TaskCommitCounts::UNKNOWN;
+    }
+    let Some(refs_bytes) = ask(
+        &[
+            "for-each-ref",
+            "--format=%(objecttype) %(objectname)",
+            "refs/heads/",
+        ],
+        None,
+        MAX_TASK_REFS_BYTES,
+    ) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    let Ok(refs_text) = std::str::from_utf8(&refs_bytes) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    let mut current_tips = BTreeSet::new();
+    current_tips.insert(now_head);
+    for line in refs_text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some("commit"), Some(oid), None) = (parts.next(), parts.next(), parts.next()) else {
+            return TaskCommitCounts::UNKNOWN;
+        };
+        let oid = oid.to_ascii_lowercase();
+        if !TaskStartTips::is_hex_commit(&oid) {
+            return TaskCommitCounts::UNKNOWN;
+        }
+        current_tips.insert(oid);
+        if current_tips.len() > MAX_TASK_TIPS {
+            return TaskCommitCounts::UNKNOWN;
+        }
+    }
+
+    // All start tips must still exist in the copy (pruning a recorded tip fails closed).
+    // Owner commits known outside (`base`, `offers`, `given`) are excluded too, ignoring any
+    // that are not present in the copy.
+    let mut exclude = BTreeSet::new();
+    exclude.insert(start.head.clone());
+    for tip in &start.tips {
+        exclude.insert(tip.clone());
+    }
+    let extra_owner: Vec<&String> = owner_known
+        .iter()
+        .filter(|oid| !exclude.contains(*oid))
+        .collect();
+    if !extra_owner.is_empty() {
+        let mut query = String::with_capacity(extra_owner.len() * 41);
+        for oid in &extra_owner {
+            query.push_str(oid);
+            query.push('\n');
+        }
+        let Some(present_bytes) = ask(
+            &["rev-list", "--ignore-missing", "--no-walk", "--stdin"],
+            Some(query.as_bytes()),
+            MAX_TASK_REFS_BYTES,
+        ) else {
+            return TaskCommitCounts::UNKNOWN;
+        };
+        let Ok(present_text) = std::str::from_utf8(&present_bytes) else {
+            return TaskCommitCounts::UNKNOWN;
+        };
+        for line in present_text.lines() {
+            let oid = line.trim().to_ascii_lowercase();
+            if oid.is_empty() {
+                continue;
+            }
+            if !TaskStartTips::is_hex_commit(&oid) {
+                return TaskCommitCounts::UNKNOWN;
+            }
+            exclude.insert(oid);
+        }
+    }
+
+    // One Git call for all tips: counts new commits, finds every maximal tip carrying new work,
+    // and collects the excluded boundary commits on which the new commits stand.
+    let mut rev_input = String::with_capacity((current_tips.len() + exclude.len()) * 41 + 8);
+    for tip in &current_tips {
+        rev_input.push_str(tip);
+        rev_input.push('\n');
+    }
+    rev_input.push_str("--not\n");
+    for exc in &exclude {
+        rev_input.push_str(exc);
+        rev_input.push('\n');
+    }
+    let Some(rev_bytes) = ask(
+        &["rev-list", "--boundary", "--parents", "--stdin"],
+        Some(rev_input.as_bytes()),
+        MAX_TASK_REV_LIST_BYTES,
+    ) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+    let Ok(rev_text) = std::str::from_utf8(&rev_bytes) else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+
+    let mut commits = 0usize;
+    let mut active_tips = BTreeSet::new();
+    let mut non_maximal_tips = BTreeSet::new();
+    let mut boundaries = BTreeSet::new();
+    for raw in rev_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            let Some(oid) = rest.split_whitespace().next() else {
+                return TaskCommitCounts::UNKNOWN;
+            };
+            let oid = oid.to_ascii_lowercase();
+            if !TaskStartTips::is_hex_commit(&oid) {
+                return TaskCommitCounts::UNKNOWN;
+            }
+            boundaries.insert(oid);
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(oid) = parts.next() else {
+            return TaskCommitCounts::UNKNOWN;
+        };
+        let oid = oid.to_ascii_lowercase();
+        if !TaskStartTips::is_hex_commit(&oid) {
+            return TaskCommitCounts::UNKNOWN;
+        }
+        let Some(next) = commits.checked_add(1) else {
+            return TaskCommitCounts::UNKNOWN;
+        };
+        commits = next;
+        if current_tips.contains(&oid) {
+            active_tips.insert(oid);
+        }
+        for parent in parts {
+            let parent = parent.to_ascii_lowercase();
+            if !TaskStartTips::is_hex_commit(&parent) {
+                return TaskCommitCounts::UNKNOWN;
+            }
+            if current_tips.contains(&parent) {
+                non_maximal_tips.insert(parent);
+            }
+        }
+    }
+    if commits == 0 {
+        return TaskCommitCounts {
+            commits: Some(0),
+            files_changed: Some(0),
+        };
+    }
+
+    // More than one independent tip with new commits -> both `commits` and `files_changed` are None.
+    let maximal_tips: Vec<&String> = active_tips.difference(&non_maximal_tips).collect();
+    let [tip] = maximal_tips.as_slice() else {
+        return TaskCommitCounts::UNKNOWN;
+    };
+
+    // `files_changed` is the diff from the one recorded/excluded boundary commit on which the new
+    // commits stand. Zero (orphan) or more than one boundary (e.g. a merge bringing in owner files
+    // or another recorded branch) yields `files_changed: None`, never an overstated count.
+    let boundary_list: Vec<&String> = boundaries.iter().collect();
+    let [boundary] = boundary_list.as_slice() else {
+        return TaskCommitCounts {
+            commits: Some(commits),
+            files_changed: None,
+        };
+    };
+
+    if boundary == tip {
+        return TaskCommitCounts {
+            commits: Some(commits),
+            files_changed: Some(0),
+        };
+    }
+    let Some(diff_bytes) = ask(
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            boundary.as_str(),
+            tip.as_str(),
+        ],
+        None,
+        MAX_TASK_DIFF_BYTES,
+    ) else {
+        return TaskCommitCounts {
+            commits: Some(commits),
+            files_changed: None,
+        };
+    };
+    let mut files = HashSet::new();
+    for path in diff_bytes.split(|&b| b == 0) {
+        if !path.is_empty() {
+            files.insert(path);
+        }
+    }
+    TaskCommitCounts {
+        commits: Some(commits),
+        files_changed: Some(files.len()),
+    }
+}
+
 /// One command of Git in the copy, inside both walls.
 fn in_the_copy(
     layout: &YardLayout,
@@ -1180,6 +1729,38 @@ fn in_the_copy(
     )
 }
 
+/// Like [`in_the_copy`], feeding `input` on standard input (e.g. for `rev-list --stdin`).
+fn in_the_copy_with_input(
+    layout: &YardLayout,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    stage: &Path,
+    args: &[&str],
+    input: File,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
+    #[cfg(test)]
+    if binary.path() == Path::new(crate::work::tests::NO_WALLS) {
+        return crate::work::tests::without_walls_with_input(&layout.copy_dir, args, input, read);
+    }
+    offline::run_with_input(
+        OfflineYardSpec {
+            plan: OfflinePlan::Read,
+            work_dir: folders::open_checked_dir(
+                &layout.yard_dir,
+                Path::new(layout.copy_dir.file_name().unwrap()),
+            )?,
+            command: safe_git::offline_command(args),
+            limits: limits.clone(),
+            time_limit: Duration::from_secs(limits.runtime_limit_secs),
+        },
+        &*binary.for_a_wall()?,
+        stage,
+        input,
+        read,
+    )
+}
+
 /// Unless it is for a review, the commits are only in the unfinished folder, which [`lend`] removes
 /// under the same lock.
 fn hand_over(
@@ -1187,15 +1768,41 @@ fn hand_over(
     lock: &YardLock,
     limits: &YardLimits,
     binary: &KeptNono,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> SandyardResult<Checked> {
+    hand_over_with(layout, lock, limits, binary, purpose, None)
+}
+
+fn hand_over_with(
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+    purpose: Purpose,
+    mut refused_look: Option<&mut Option<RefusedLook>>,
+) -> SandyardResult<Checked> {
+    let copy_name = layout
+        .copy_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
     let for_review = purpose == Purpose::Review;
-    cleanup_handover(layout, lock)?;
-    let admitted = match crate::admit::read_admissions(layout) {
+    if !matches!(purpose, Purpose::Waiting(_)) {
+        cleanup_handover(layout, lock)?;
+    }
+    let (current_admitted, unreadable) = match crate::admit::read_admissions(layout) {
+        Ok(admitted) => (admitted, None),
+        Err(e) if for_review => return Err(e),
+        Err(e) => (BTreeMap::new(), Some(e)),
+    };
+    let knows_admitted = unreadable.is_none();
+    let admitted = match crate::admit::for_warnings(layout) {
         Ok(admitted) => admitted,
         Err(e) if for_review => return Err(e),
         Err(_) => BTreeMap::new(),
     };
+    let before = siblings::Facts::of(layout);
     let meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
     let tip = owner_tip(&meta)?;
     let order = candidates(&meta, &tip)?;
@@ -1204,12 +1811,16 @@ fn hand_over(
         .parent()
         .ok_or_else(|| invalid("Missing reviews folder."))?;
     folders::ensure_private_dir(parent)?;
-    let stage = parent.join(format!(".handover-{}", layout.yard_id));
+    let stage = match purpose {
+        Purpose::Waiting(path) => path.to_owned(),
+        _ => parent.join(format!(".handover-{}", layout.yard_id)),
+    };
     folders::ensure_private_dir(&stage)?;
     let work = || {
         let run = |args: &[&str], inventory: &mut Inventory| {
             let result = in_the_copy(layout, limits, binary, &stage, args, |reader| match args {
                 ["rev-list", "--ignore-missing", ..] => matching_history(&order, reader),
+                [_, "bundle", ..] => inventory.read("bundle", reader),
                 _ => inventory.read(args[0], reader),
             })?;
             if result.status_code != 0 {
@@ -1221,6 +1832,9 @@ fn hand_over(
                 }
                 return Err(copy_error(&result));
             }
+            // Git can leave out a branch that it cannot read, say so and end well.
+            inventory.has_warned |=
+                !args.contains(&"bundle") && !result.stderr.trim_ascii().is_empty();
             Ok(result.stdout)
         };
         let branch = format!("refs/heads/{}", meta.branch);
@@ -1230,109 +1844,242 @@ fn hand_over(
         };
         // The copy selects a history to export. Only the checks outside can establish its base.
         let mut ask = |args: &[&str]| run(args, &mut inventory);
-        let behind_is_fine = purpose == Purpose::LookAnyway;
-        let wanted = match behind_is_fine {
-            true => &order,
-            false => review_order(&meta, &tip, &order),
-        };
-        let hint = choose_in_copy(&branch, &meta, wanted, &mut ask)?;
-        let hint = hint.ok_or_else(|| match behind_is_fine {
-            true => rewritten(&meta.base_commit),
-            false => no_base(&meta, &tip),
-        })?;
-        let selected = hint.tip;
-        // Branches first, so that they do not go missing behind a long list of other places.
-        ask(&[
-            "for-each-ref",
-            &format!("--no-merged={selected}"),
-            "--format=%(objectname) %(refname)",
-            "refs/heads/",
-            "refs/stash",
-            "refs/tags/",
-        ])?;
-        ask(&["worktree", "list", "--porcelain", "-z"])?;
-        let import = if order.contains(&selected) {
-            Import::At(&selected)
-        } else {
-            // Leave out only histories that do not contain the agent's tip.
-            let mut words = vec!["bundle", "create", "-q", "--version=2", "-", &hint.source];
-            words.extend(["--not", "--ignore-missing"]);
-            words.extend(hint.exclude.iter().map(String::as_str));
-            run(&words, &mut inventory)?;
-            let file = inventory.bundle.take();
-            let file = file.ok_or_else(|| invalid("The bundle is missing."))?;
-            Import::Bundle(file, &hint.source, &selected)
-        };
-        let received = receive(&stage, &meta, &tip, &order, import, MAX_TREE);
-        let (mut summary, _, note) = received.map_err(|mut e| {
-            if e.kind == RefusalKind::GitFailed {
-                e.hint =
-                    Some("Ask the agent to check the commits in its copy and try again.".into());
+        let behind_is_fine = matches!(purpose, Purpose::LookAnyway | Purpose::Waiting(_));
+        let hint = choose_in_copy(&branch, &meta, &order, &mut ask)?;
+        let Some(hint) = hint else {
+            if !behind_is_fine && let Some(slot) = refused_look.as_deref_mut() {
+                *slot = Some(RefusedLook {
+                    copy_name: copy_name.clone(),
+                    facts: None,
+                    note_stamp: None,
+                    work: None,
+                });
             }
-            e
-        })?;
+            return Err(match behind_is_fine {
+                true => rewritten(&meta.base_commit),
+                false => no_base(&meta, &tip),
+            });
+        };
+        let wanted = review_order(&meta, &tip, &order);
+        // The owner's branch has gone on, so this ends in a refusal. But another yard has to know all the
+        // same what this one has changed.
+        let is_refused = !behind_is_fine && !hint.exclude.iter().any(|id| wanted.contains(id));
+        let selected = hint.tip.clone();
+        let take = || {
+            // Branches first, so that they do not go missing behind a long list of other places.
+            for list in [
+                &[
+                    "for-each-ref",
+                    &format!("--no-merged={selected}"),
+                    "--format=%(objectname) %(refname)",
+                    "refs/heads/",
+                    "refs/stash",
+                    "refs/tags/",
+                ][..],
+                &["worktree", "list", "--porcelain", "-z"],
+            ] {
+                run(list, &mut inventory)?;
+            }
+            let import = if order.contains(&selected) {
+                Import::At(&selected)
+            } else {
+                // Without its first word Git opens every `.gitattributes` beside a changed file, and each
+                // can be a pipe.
+                let from = format!("--attr-source={selected}");
+                let mut words = vec![&*from, "bundle", "create", "-q", "--version=2", "-"];
+                words.push(&hint.source);
+                // Leave out only histories that do not contain the agent's tip.
+                words.extend(["--not", "--ignore-missing"]);
+                words.extend(hint.left_out(!is_refused && !behind_is_fine, wanted));
+                run(&words, &mut inventory)?;
+                let file = inventory.bundle.take();
+                let file = file.ok_or_else(|| invalid("The bundle is missing."))?;
+                Import::Bundle(file, &hint.source, &selected)
+            };
+            let received = receive(&stage, &meta, &tip, &order, import, MAX_TREE);
+            let (mut summary, _, note) = received.map_err(|mut e| {
+                if e.kind == RefusalKind::GitFailed {
+                    e.hint = Some(
+                        "Ask the agent to check the commits in its copy and try again.".into(),
+                    );
+                }
+                e
+            })?;
+            let mut found = siblings::Found::new();
+            // Then a file that the agent has changed looks like any other that Git ignores.
+            if !knows_admitted {
+                found.unclear();
+            }
+            // Asked by itself, because the last entry can be on the branch, and the ones before it are not.
+            match run(
+                &["rev-parse", "-q", "--verify", "refs/stash"],
+                &mut inventory,
+            ) {
+                Ok(none) if none.is_empty() => (),
+                Ok(_) => found.elsewhere(),
+                Err(_) => found.unclear(),
+            }
+            // The same ends as in the owner's project when this look began.
+            let cut = siblings::Cut::of(&stage)?;
+            let head = &summary.head_commit;
+            let base = &parted(&stage, &summary.base_commit, &tip, head);
+            let (commit_count, first) = if base == head {
+                (0, Some(vec![]))
+            } else {
+                match first_commits(&stage, base, head, &cut) {
+                    Ok(found) => found,
+                    Err(_) => {
+                        found.unclear();
+                        (summary.commit_count, None)
+                    }
+                }
+            };
+            let names = SafeGit::own(&stage)
+                .args(["diff-tree", "-r", "-z", "--name-only", "--no-renames"])
+                .args([base, head]);
+            let named = each(0, names, |name| {
+                found.committed(name);
+                Ok(())
+            });
+            if named.is_err() {
+                found.unclear();
+            }
+            // The same look as before a deletion. If it gives no clear answer, the commits can be read all
+            // the same, and the report says that nobody knows what else is there.
+            let eye = Eye {
+                layout,
+                limits,
+                binary,
+                scratch: &stage,
+                // As long as the whole service.
+                time_limit: Duration::from_secs(limits.runtime_limit_secs),
+                also: None,
+                landed: None,
+            };
+            let uncommitted =
+                eye.uncommitted(&current_admitted, &mut |name| found.uncommitted(name));
+            match uncommitted {
+                Ok(look) => {
+                    // Git does not name what changed there.
+                    if look.hidden + look.nested > 0 {
+                        found.unclear();
+                    }
+                    if look.unfinished || has_more_to_do(&layout.copy_dir).unwrap_or(true) {
+                        found.unfinished();
+                    }
+                    (summary.uncommitted_count, summary.more_uncommitted) =
+                        capped(look.uncommitted());
+                    summary.left = look.left();
+                    // The names above still help another yard. But nobody knows what else is work.
+                    if let Some(e) = &unreadable {
+                        summary.more_uncommitted = true;
+                        summary.left.unknown = Some(crate::delete::reason(e));
+                    }
+                }
+                Err(e) => {
+                    found.unclear();
+                    summary.more_uncommitted = true;
+                    summary.left.unknown = Some(crate::delete::reason(&e));
+                }
+            }
+            summary.other_branch_count = inventory.extra;
+            summary.worktrees = std::mem::take(&mut inventory.worktrees);
+            summary.worktrees.complete(folders::open_checked_dir(
+                &layout.yard_dir,
+                Path::new(layout.copy_dir.file_name().unwrap()),
+            )?)?;
+            for left in std::mem::take(&mut inventory.names) {
+                if summary.left_behind.len() == MAX_SHOWN {
+                    summary.other_branch_count += 1;
+                    continue;
+                }
+                let mut count = vec!["rev-list", "--count", "--ignore-missing", &left.commit];
+                count.extend(["--not", &selected]);
+                // What the owner's branch was at an earlier start is no work of the agent.
+                count.extend(note.given.iter().map(|commit| &**commit));
+                if left.unless_on_branch {
+                    count.push("--branches");
+                }
+                let count = number(&run(&count, &mut inventory)?)?;
+                if count > 0 {
+                    summary.left_behind.push((left.name, count));
+                }
+            }
+            if !summary.left_behind.is_empty()
+                || summary.other_branch_count > 0
+                || summary.worktrees.line().is_some()
+            {
+                found.elsewhere();
+            }
+            if inventory.has_warned {
+                found.unclear();
+            }
+            let work = siblings::Commits {
+                from: base.clone(),
+                to: summary.head_commit.clone(),
+            };
+            // Only a review writes the note of the copy, further below. A kill between the two leaves a look
+            // that does not count.
+            let next = if for_review && !is_refused {
+                &note
+            } else {
+                &meta
+            };
+            let reviewed = if for_review && !is_refused && note.base_commit == tip {
+                Some(summary.head_commit.clone())
+            } else {
+                next.reviewed_commit.clone()
+            };
+            // Without a new note, another yard says that it does not know this one. That is no reason to keep
+            // the owner from this review.
+            let noted = found.note(
+                layout,
+                before,
+                &next.base_commit,
+                reviewed,
+                work,
+                (commit_count, first, &cut),
+            );
+            // An open delivery can postpone the refusal until finish, which may also advance
+            // the base. The caller checks the stamp and the facts for that very base again.
+            if (is_refused || note.base_commit != tip)
+                && let Some(slot) = refused_look
+                && let Ok((look, Some(stamp))) = &noted
+            {
+                *slot = Some(RefusedLook {
+                    copy_name,
+                    facts: Some(look.facts.clone()),
+                    note_stamp: Some(*stamp),
+                    work: Some(look.work.clone()),
+                });
+            }
+            Ok((summary, note, noted.map(|(look, _)| look)))
+        };
+        let taken = take();
+        if is_refused {
+            return Err(no_base(&meta, &tip));
+        }
+        let (mut summary, note, look) = taken?;
         summary.admitted = admitted;
-        // The same look as before a deletion. If it gives no clear answer, the commits can be read all
-        // the same, and the report says that nobody knows what else is there.
-        let eye = Eye {
-            layout,
-            limits,
-            binary,
-            scratch: &stage,
-            // As long as the whole service.
-            time_limit: Duration::from_secs(limits.runtime_limit_secs),
-            also: None,
-            landed: None,
-        };
-        match eye.uncommitted() {
-            Ok(look) => {
-                (summary.uncommitted_count, summary.more_uncommitted) =
-                    capped(look.changed + look.new);
-                summary.left = look.left();
-            }
-            Err(e) => {
-                summary.more_uncommitted = true;
-                summary.left.unknown = Some(crate::delete::reason(&e));
-            }
-        }
-        summary.other_branch_count = inventory.extra;
-        summary.worktrees = std::mem::take(&mut inventory.worktrees);
-        summary.worktrees.complete(folders::open_checked_dir(
-            &layout.yard_dir,
-            Path::new(layout.copy_dir.file_name().unwrap()),
-        )?)?;
-        for left in std::mem::take(&mut inventory.names) {
-            if summary.left_behind.len() == MAX_SHOWN {
-                summary.other_branch_count += 1;
-                continue;
-            }
-            let mut count = vec!["rev-list", "--count", "--ignore-missing", &left.commit];
-            count.extend(["--not", &selected]);
-            // What the owner's branch was at an earlier start is no work of the agent.
-            count.extend(note.given.iter().map(|commit| &**commit));
-            if left.unless_on_branch {
-                count.push("--branches");
-            }
-            let count = number(&run(&count, &mut inventory)?)?;
-            if count > 0 {
-                summary.left_behind.push((left.name, count));
-            }
-        }
         let up_to_date = note.base_commit == tip;
         if !behind_is_fine {
             finish(&layout.copy_meta_file, &meta, &note, &tip, for_review)?;
         }
         if for_review {
             summary.review_repo_dir = target.clone();
+            summary.folder_mark = mark_folder(&stage)?;
             publish(&stage, target)?;
         }
         Ok(Checked {
+            look,
             handover: summary,
+            owner_tip: tip,
             up_to_date,
+            knows_admitted,
         })
     };
     let result = work();
-    if !for_review && result.is_ok() {
+    if matches!(purpose, Purpose::Waiting(_)) || (!for_review && result.is_ok()) {
         return result;
     }
     // Publication is final. A failed cleanup is retried under the next lock.
@@ -1358,6 +2105,16 @@ pub fn export_and_import_bundle(
     offline::start(paths, &layout.yard_id, &meta.place.worktree)
 }
 
+/// Like [`export_and_import_bundle`], preserving the looked copy identity and facts on a
+/// `branch-moved` refusal.
+pub(crate) fn export_and_import_outcome(
+    paths: &SandyardPaths,
+    layout: &YardLayout,
+    meta: &CopyMetadata,
+) -> SandyardResult<HandoverOutcome> {
+    offline::start_outcome(paths, &layout.yard_id, &meta.place.worktree)
+}
+
 #[cfg(test)]
 #[path = "../tests/helpers_git/mod.rs"]
 pub(crate) mod fixtures;
@@ -1365,6 +2122,46 @@ pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_for_the_agent_stays_in_the_copy_and_warns_about_ignored_files() {
+        let base = "a".repeat(40);
+        let advice = crate::printed::in_project_path(Path::new("/project"), || {
+            rewritten(&base).hint.unwrap()
+        });
+        assert!(advice.contains("can replace ignored files"), "{advice}");
+        assert_eq!(
+            format!("`{}`", advice.lines().last().unwrap().trim()),
+            format!("`git merge --no-overwrite-ignore {base}`")
+        );
+    }
+
+    #[test]
+    fn generated_object_numbers_decode_every_byte() {
+        use crate::generated::{Inputs, refused};
+        use std::fmt::Write;
+
+        let mut inputs = Inputs::new();
+        for _ in 0..512 {
+            let bytes: Number = std::array::from_fn(|_| inputs.number() as u8);
+            let mut text = String::new();
+            for byte in bytes {
+                write!(text, "{byte:02x}").unwrap();
+            }
+            inputs.case(&text);
+            assert_eq!(raw(text.as_bytes()).unwrap(), bytes);
+            let mut damaged = text.into_bytes();
+            damaged[inputs.below(40)] = inputs.pick(&[0, b'g', b' ', 0xff]);
+            for bad in [&damaged[..], &damaged[1..], &[b'a'; 41]] {
+                inputs.case(bad);
+                refused(
+                    raw(bad).unwrap_err(),
+                    RefusalKind::HandoverInvalid,
+                    "Invalid commit number",
+                );
+            }
+        }
+    }
 
     /// The checks of `diff` for a bundle of `main`, or for an agent without commits of its own.
     fn receive(
@@ -2084,11 +2881,13 @@ mod tests {
                 given: vec![],
                 taken_over: vec![],
                 told: vec![],
+                finished_review: None,
                 uncommitted_excluded: vec![],
                 secret_warnings: vec![],
                 has_submodules: true,
                 has_git_lfs: false,
                 neutral_author: false,
+                last_run: None,
             };
             let dir = tempfile::tempdir_in(&p.root).unwrap();
             let file = || File::open(&dest).unwrap();
@@ -2215,7 +3014,7 @@ mod tests {
         entries.extend(entry("100644", "zz-line", &blob));
         let one_more = commit(&p.object(repo, "tree", &entries), &middle);
         assert_eq!(
-            check_commits(&repo.join(".git"), &middle, &one_more, MAX_TREE).unwrap(),
+            check_commits(&repo.join(".git"), &middle, &one_more, MAX_TREE, false).unwrap(),
             (1, 1)
         );
         point(&middle);
@@ -2257,11 +3056,13 @@ mod tests {
                 given: vec![],
                 taken_over: vec![],
                 told: vec![],
+                finished_review: None,
                 uncommitted_excluded: vec![],
                 secret_warnings: vec![],
                 has_submodules: true,
                 has_git_lfs: false,
                 neutral_author: false,
+                last_run: None,
             };
             Self { p, meta, _tmp: tmp }
         }
@@ -2488,7 +3289,9 @@ mod tests {
         refused(
             &w,
             &tip,
-            "The agent's work adds, deletes or changes a submodule.",
+            &format!(
+                "The tip adds, deletes or changes a submodule relative to base commit {base:.12}."
+            ),
         );
 
         // Each commit is below the limit, and all of them are not.
@@ -2527,7 +3330,163 @@ mod tests {
         refused(
             &w,
             &tip,
-            "The agent's work adds, deletes or changes a submodule.",
+            &format!(
+                "The tip adds, deletes or changes a submodule relative to base commit {base:.12}."
+            ),
+        );
+    }
+
+    #[test]
+    fn submodule_refusal_describes_the_difference_without_naming_an_author() {
+        // 1. Owner rewind: the owner moved a submodule, the yard started there, then the owner
+        // rewound their branch. The yard did not edit the submodule.
+        let mut w = Work::new();
+        let before_move = w.p.head(&w.p.owner);
+        let moved_entry = format!("160000,{},sub", "1".repeat(40));
+        w.owner(&["update-index", "--cacheinfo", &moved_entry]);
+        w.owner(&["commit", "-q", "-m", "move submodule"]);
+        let moved = w.p.head(&w.p.owner);
+        w.agent(&["fetch", "-q", "../owner", "main"]);
+        w.agent(&["reset", "-q", "--hard", &moved]);
+        w.owner(&["reset", "-q", "--hard", &before_move]);
+        w.meta.base_commit = before_move.clone();
+        let rewind_refusal = w.handed_over(&moved).unwrap_err();
+        assert_eq!(rewind_refusal.kind, RefusalKind::HandoverInvalid);
+        let short_before = &before_move[..12];
+        assert!(
+            rewind_refusal.message.contains(&format!(
+                "adds, deletes or changes a submodule relative to base commit {short_before}"
+            )),
+            "{rewind_refusal:?}"
+        );
+        assert!(
+            !rewind_refusal
+                .message
+                .to_ascii_lowercase()
+                .contains("agent"),
+            "{rewind_refusal:?}"
+        );
+        let rewind_hint = rewind_refusal.hint.as_deref().unwrap_or_default();
+        assert!(
+            !rewind_hint.to_ascii_lowercase().contains("agent"),
+            "{rewind_refusal:?}"
+        );
+
+        // 2. Agent change: the yard changes the submodule relative to the unchanged owner branch.
+        let w2 = Work::new();
+        let base = w2.meta.base_commit.clone();
+        let files = w2.agent(&["ls-tree", &base]) + "\n";
+        let without_sub: String = files
+            .lines()
+            .filter(|line| !line.ends_with("\tsub"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let changed = format!("{without_sub}160000 commit {}\tsub\n", "2".repeat(40));
+        let agent_tip = w2.commit(&w2.tree(&w2.p.agent, &changed), &[&base]);
+        let agent_refusal = w2.handed_over(&agent_tip).unwrap_err();
+        assert_eq!(agent_refusal.kind, RefusalKind::HandoverInvalid);
+        let short_base = &base[..12];
+        assert!(
+            agent_refusal.message.contains(&format!(
+                "adds, deletes or changes a submodule relative to base commit {short_base}"
+            )),
+            "{agent_refusal:?}"
+        );
+    }
+
+    #[test]
+    fn submodule_refusal_with_open_offer_handles_cancelled_and_cherry_picked_deliveries() {
+        // 1. Cancelled sync offer: yard changed the submodule from A, owner committed unrelated B
+        // and recorded B as an offer that never arrived in the yard (no delivery ref).
+        let mut w_cancelled = Work::new();
+        let base_a = w_cancelled.meta.base_commit.clone();
+        let files_a = w_cancelled.agent(&["ls-tree", &base_a]) + "\n";
+        let without_sub_a: String = files_a
+            .lines()
+            .filter(|line| !line.ends_with("\tsub"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let moved_tree = w_cancelled.tree(
+            &w_cancelled.p.agent,
+            &format!("{without_sub_a}160000 commit {}\tsub\n", "4".repeat(40)),
+        );
+        let yard_tip = w_cancelled.commit(&moved_tree, &[&base_a]);
+
+        w_cancelled.p.write("owner-only.txt", "b\n");
+        w_cancelled.p.commit(&w_cancelled.p.owner, "unrelated B");
+        let owner_b = w_cancelled.p.head(&w_cancelled.p.owner);
+        w_cancelled.meta.offers = vec![owner_b];
+
+        let cancelled_refusal = w_cancelled.handed_over(&yard_tip).unwrap_err();
+        assert_eq!(cancelled_refusal.kind, RefusalKind::HandoverInvalid);
+        let short_a = &base_a[..12];
+        assert!(
+            cancelled_refusal.message.contains(short_a),
+            "must name comparison base {short_a}: {cancelled_refusal:?}"
+        );
+        let cancelled_hint = cancelled_refusal.hint.as_deref().unwrap_or_default();
+        assert!(
+            !cancelled_hint.contains("the pending delivery"),
+            "{cancelled_hint}"
+        );
+        assert!(
+            cancelled_hint.contains("Check what arrived")
+                && cancelled_hint.contains("`sandyard sync`")
+                && cancelled_hint.contains("merge your branch's commit into the yard branch")
+                && cancelled_hint.contains("rebase the yard work onto it")
+                && cancelled_hint.contains(short_a),
+            "{cancelled_hint}"
+        );
+
+        // 2. Cherry-picked delivery: owner advances to B with S1 and offers B, yard cherry-picks B
+        // onto C (so D matches owner's tip on S1, while handover compares D against base A).
+        let mut w3 = Work::new();
+        let base_a = w3.meta.base_commit.clone();
+        let blob_c = w3.p.object(&w3.p.agent, "blob", b"unrelated\n");
+        let files_a = w3.agent(&["ls-tree", &base_a]) + "\n";
+        let tree_c = w3.tree(
+            &w3.p.agent,
+            &format!("{files_a}100644 blob {blob_c}\tc.txt\n"),
+        );
+        let commit_c = w3.commit(&tree_c, &[&base_a]);
+
+        let s1_entry = format!("160000,{},sub", "3".repeat(40));
+        w3.owner(&["update-index", "--cacheinfo", &s1_entry]);
+        w3.owner(&["commit", "-q", "-m", "owner moves submodule to S1"]);
+        let owner_b = w3.p.head(&w3.p.owner);
+        w3.meta.offers = vec![owner_b];
+
+        let without_sub_a: String = files_a
+            .lines()
+            .filter(|line| !line.ends_with("\tsub"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let tree_d = w3.tree(
+            &w3.p.agent,
+            &format!(
+                "{without_sub_a}100644 blob {blob_c}\tc.txt\n160000 commit {}\tsub\n",
+                "3".repeat(40)
+            ),
+        );
+        let tip_d = w3.commit(&tree_d, &[&commit_c]);
+        let cherry_refusal = w3.handed_over(&tip_d).unwrap_err();
+        assert_eq!(cherry_refusal.kind, RefusalKind::HandoverInvalid);
+        let short_a = &base_a[..12];
+        assert!(
+            cherry_refusal.message.contains(short_a),
+            "must name comparison base {short_a}: {cherry_refusal:?}"
+        );
+        assert!(
+            !cherry_refusal.message.contains("relative to your branch"),
+            "{cherry_refusal:?}"
+        );
+        let cherry_hint = cherry_refusal.hint.as_deref().unwrap_or_default();
+        assert!(
+            !cherry_hint.contains("the pending delivery")
+                && cherry_hint.contains("merge your branch's commit into the yard branch")
+                && cherry_hint.contains("rebase the yard work onto it")
+                && cherry_hint.contains(short_a),
+            "{cherry_hint}"
         );
     }
 
@@ -2650,14 +3609,14 @@ mod tests {
             }
         }
         let tip = w.commit(&format!("{base}^{{tree}}"), &[&last]);
-        let check = |limit| check_commits(&w.p.agent.join(".git"), base, &tip, limit);
+        let check = |limit| check_commits(&w.p.agent.join(".git"), base, &tip, limit, false);
         assert_eq!(check(6001).unwrap(), (11, 0));
         for limit in [6000, 3601] {
             let refusal = check(limit).unwrap_err();
             assert!(refusal.message.contains("at least 1 GiB"), "{refusal:?}");
         }
         // Here the seventh is the first that is too large, and the sixth is not.
-        assert!(check_commits(&w.p.agent.join(".git"), base, &sixth, 3601).is_ok());
+        assert!(check_commits(&w.p.agent.join(".git"), base, &sixth, 3601, false).is_ok());
 
         // More files than Sandyard asks for at once, all of them new.
         let text: String = (0..5000).map(|i| format!("{i:04}\n")).collect();
@@ -2672,7 +3631,8 @@ mod tests {
             &w.tree(&w.p.agent, &format!("{files}040000 tree {tree}\tmany\n")),
             &[base],
         );
-        let (_, bytes) = check_commits(&w.p.agent.join(".git"), base, &tip, MAX_TREE).unwrap();
+        let (_, bytes) =
+            check_commits(&w.p.agent.join(".git"), base, &tip, MAX_TREE, false).unwrap();
         assert_eq!(bytes, 20_000);
     }
 
@@ -2808,6 +3768,92 @@ mod tests {
             let second = (text == longest).then_some(LONGEST_RECORD as usize - 1);
             let whole = [vec![1], vec![second.unwrap_or(1)]].concat();
             assert_eq!(read, whole[..if wrong.is_none() { 2 } else { 1 }]);
+        }
+    }
+
+    /// What a bundle leaves out decides how large it gets, and so whether `diff` can take it.
+    #[test]
+    fn a_look_that_goes_on_leaves_out_only_what_it_was_after() {
+        let all = ["tip", "base", "offer"].map(String::from);
+        let hint = Hint {
+            source: "HEAD".into(),
+            tip: "work".into(),
+            exclude: all.to_vec(),
+        };
+        let left_out = |goes_on, wanted| hint.left_out(goes_on, wanted).collect::<Vec<_>>();
+        assert_eq!(left_out(true, &all[..1]), ["tip"]);
+        assert_eq!(left_out(true, &all[..]), all);
+        assert_eq!(left_out(false, &all[..1]), all);
+    }
+
+    /// Another yard has to know what this one has changed, and that must not make a look slower. Only the
+    /// question for the stash, the last `rev-parse`, is new. The names in the note are checked in `tests/siblings.rs`.
+    #[test]
+    fn a_look_asks_the_git_of_the_copy_as_often_as_before_there_was_a_note() {
+        use crate::{result::tests::Case, work::tests::ASKED};
+        let case = Case::new();
+        let copy = &case.layout.copy_dir;
+        fs::write(copy.join("one"), "one\n").unwrap();
+        case.git.commit(copy, "one");
+        fs::write(copy.join("two"), "two\n").unwrap();
+        let look = |purpose| {
+            ASKED.take();
+            let (limits, walls) = (YardLimits::default(), crate::work::tests::no_walls());
+            let found = super::hand_over(&case.layout, &case.lock, &limits, &walls, purpose);
+            cleanup_handover(&case.layout, &case.lock).unwrap();
+            let changed = found.map(|c| (c.handover.commit_count, c.handover.uncommitted_count));
+            (changed, ASKED.take().join(" "))
+        };
+        let all = "rev-parse rev-parse rev-list rev-list for-each-ref worktree bundle rev-parse ls-files status";
+        for purpose in [Purpose::Look, Purpose::LookAnyway, Purpose::Review] {
+            assert_eq!(look(purpose), (Ok((1, 1)), all.into()), "{purpose:?}");
+        }
+
+        case.git.write("three", "three\n");
+        case.git.commit(&case.git.owner, "three");
+        assert_eq!(look(Purpose::LookAnyway), (Ok((1, 1)), all.into()));
+        // The same refusal as ever, and no more than the look that goes on.
+        for purpose in [Purpose::Look, Purpose::Review] {
+            let expected = (Err(not_merged()), all.into());
+            assert_eq!(look(purpose), expected, "{purpose:?}");
+        }
+    }
+
+    /// The list was readable at the beginning of the look and is again at its end. If a reading in between could
+    /// hide a file, another yard with the same change would be called clear.
+    #[test]
+    fn a_list_of_admitted_files_that_is_gone_for_a_moment_hides_no_file() {
+        use crate::{admit, result::tests::Case, work::tests::AWAY};
+        for purpose in [Purpose::Look, Purpose::LookAnyway, Purpose::Review] {
+            let case = Case::new();
+            let copy = &case.layout.copy_dir;
+            fs::write(copy.join(".gitignore"), "other.env\n").unwrap();
+            case.git.commit(copy, "ignore");
+            fs::write(copy.join("other.env"), "agent\n").unwrap();
+            let list = copy.with_added_extension("admitted");
+            let mut list = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(list)
+                .unwrap();
+            write!(list, "{{\"other.env\":[\"{}\"]}}", "0".repeat(64)).unwrap();
+            assert_eq!(admit::read_admissions(&case.layout).unwrap().len(), 1);
+
+            let look = || {
+                let (limits, walls) = (YardLimits::default(), crate::work::tests::no_walls());
+                super::hand_over(&case.layout, &case.lock, &limits, &walls, purpose).unwrap();
+                cleanup_handover(&case.layout, &case.lock).unwrap();
+                let note = siblings::read_note(&case.layout).unwrap();
+                assert_eq!(note.extent, siblings::Extent::Whole, "{purpose:?}");
+                note.files.uncommitted
+            };
+            let other = std::collections::BTreeSet::from(["other.env".into()]);
+            AWAY.set(Some(case.layout.yard_dir.clone()));
+            let found = look();
+            AWAY.set(None);
+            assert_eq!(found, other, "{purpose:?}");
+            assert_eq!(look(), other, "{purpose:?}, again");
         }
     }
 

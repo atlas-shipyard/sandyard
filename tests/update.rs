@@ -49,7 +49,8 @@ fn copy(lab: &Lab) -> PathBuf {
     let yard = lab.paths().yards_dir.join("yard-1");
     let found: Vec<_> = names(&yard)
         .into_iter()
-        .filter(|name| name.starts_with("copy-") && !name.ends_with(".admitted"))
+        .filter(|name| name.starts_with("copy-"))
+        .filter(|name| !name.ends_with(".admitted") && !name.ends_with(".looked"))
         .collect();
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(found[1], format!("{}.json", found[0]));
@@ -138,6 +139,10 @@ impl Saved {
     fn bring_back(&self, owner: &Owner) {
         let yard = owner.paths().yards_dir.join("yard-1");
         fs::remove_dir_all(&yard).unwrap();
+        // As if the yard had never taken a number, so that the same numbers come in each round.
+        let above = owner.paths().yards_dir.parent().unwrap().to_owned();
+        let all = above.join(".checkpoint-number");
+        let _ = fs::remove_file(all);
         Self::duplicate(&owner.base.join("saved"), &yard);
         git(&project(owner), &["reset", "-q", "--hard", &self.0]);
     }
@@ -245,9 +250,13 @@ fn delete(owner: &Owner) -> (Option<i32>, String, String) {
 fn foretold(err: &str) -> String {
     // Nothing in the copies speaks against it, but something that is saved in the yard does.
     if let Some((code, rest)) = err.split_once("\nNothing was deleted. ") {
-        let (why, advice) = rest.split_once('\n').unwrap();
+        let (why, rest) = rest.split_once('\n').unwrap();
+        // What the copies hold can follow, in lines that begin with two spaces. Last is the advice.
+        let lines = rest.split_inclusive('\n');
+        let copies: String = lines.take_while(|line| line.starts_with("  ")).collect();
+        let advice = &rest[copies.len()..];
         return format!(
-            "{code}\n`sandyard delete` would refuse. {why}\nNothing was changed.\n{advice}"
+            "{code}\n`sandyard delete` would refuse. {why}\n{copies}Nothing was changed.\n{advice}"
         );
     }
     let first = "`sandyard delete` would refuse, because";
@@ -315,6 +324,23 @@ fn trap(owner: &Owner) -> (PathBuf, String) {
 }
 
 // ------------------------------------------------------------------ the owner's commits arrive
+
+#[test]
+fn a_restart_without_a_commit_names_what_is_left_out_now() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    fs::write(project.join("old.txt"), "outside").unwrap();
+    let (_, first) = agent(&owner, "test ! -e old.txt");
+    assert!(first.contains(r#"new "old.txt""#), "{first}");
+    let before = copy(&owner).metadata().unwrap().ino();
+    fs::rename(project.join("old.txt"), project.join("new.txt")).unwrap();
+    fs::write(project.join("file"), "outside").unwrap();
+    let (_, second) = agent(&owner, "test ! -e new.txt; ! grep -q outside file");
+    assert_eq!(copy(&owner).metadata().unwrap().ino(), before);
+    assert!(second.contains(r#"new "new.txt""#), "{second}");
+    assert!(second.contains(r#"changed "file""#), "{second}");
+    assert!(!second.contains("old.txt"), "{second}");
+}
 
 #[test]
 fn new_commits_come_into_the_copy_and_without_one_nothing_is_done() {
@@ -656,12 +682,24 @@ fn a_conflict_stops_the_start_and_the_agent_can_solve_it() {
     let err = refused(&owner, "git-conflict");
     assert!(err.contains("change the same lines:\n  file\n"), "{err}");
     let words = "--memory 512M --max-processes 128 --cpus 1.5 --time-limit 120s";
-    let way = format!("sandyard run --resolve {words} -- /bin/sh -c 'echo started'");
+    let way = format!("sandyard run --resolve --yard=yard-1 {words} -- /bin/sh -c 'echo started'");
     assert_eq!(commands(&err), [&way]);
     no_diff(&owner);
+    let args = ["--guarantee-memory", "--", "/bin/sh", "-c", "echo started"];
+    let (code, _, err) = end(&mut owner.run(&args));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(err.contains("refused: git-conflict\n"), "{err}");
+    let way = way.replace("--memory", "--guarantee-memory --memory");
+    assert_eq!(commands(&err), [&way]);
+    // Another yard sorts first by the time the owner copies the command.
+    let (code, _, err) = end(&mut owner.run(&["--yard", "a", "--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{err}");
     let said = shell(&owner, &way).unwrap();
     assert!(said.contains("started\n"), "{said}");
-    assert!(said.contains(AS_A_BRANCH), "{said}");
+    let named = AS_A_BRANCH.replace("sandyard diff", "sandyard diff --yard yard-1");
+    assert!(said.contains(&named), "{said}");
+    let (code, _, err) = end(owner.sandyard().args(["delete", "--yard", "a"]));
+    assert_eq!(code, Some(0), "{err}");
 
     // No file of the agent has changed, and neither has its branch.
     let inside = copy(&owner);
@@ -1365,11 +1403,42 @@ fn an_endless_filter_is_ended_and_the_old_copy_stays() {
     let before = content(&inside);
     commit(&lab, "file", "two\n");
     // The supervisor ends the run itself when this time is over. systemd would do it only later.
+    let logs_before: BTreeSet<_> = names(&lab.paths().logs_dir).into_iter().collect();
     plan.seconds = 20;
     let mut run = lab.start(&plan);
     let refusal = run.refused();
     assert_eq!(refusal.code, "time-limit", "{refusal}");
+    let hint = refusal.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("--time-limit") && !hint.contains("2h"),
+        "{hint}"
+    );
     run.vanishes(&[]);
+    let new_logs: Vec<_> = names(&lab.paths().logs_dir)
+        .into_iter()
+        .filter(|name| name.ends_with(".jsonl") && !logs_before.contains(name))
+        .collect();
+    assert_eq!(new_logs.len(), 1, "{new_logs:?}");
+    let log = sandyard::log::read_run_log(&lab.paths().logs_dir.join(&new_logs[0])).unwrap();
+    let end_event = log
+        .events
+        .iter()
+        .find_map(|event| match event {
+            LogEvent::End {
+                reason, nono_audit, ..
+            } => Some((*reason, nono_audit.clone())),
+            _ => None,
+        })
+        .expect("end event in slow-copy run log");
+    assert_eq!(
+        end_event,
+        (
+            EndReason::StartRefused,
+            NonoAuditStatus::Unavailable {
+                detail: "time-limit".to_owned(),
+            }
+        )
+    );
     assert_eq!((content(&copy(&lab)), run.out()), (before, String::new()));
     let left = Command::new("/usr/bin/pgrep")
         .args(["-xf", "sleep 654"])
@@ -1810,9 +1879,11 @@ fn a_rewritten_branch_is_refused_while_the_agent_has_anything() {
                 "1 further worktree, where files can be that are not committed: \".worktrees/side\"\n"
             }
             w if w.contains("~/side") => "are not committed: \"/home/yard/side\"\n",
-            w if w.contains("refs/own") => "    1 commit not landed, in \"(refs/own)\" (1)\n",
+            w if w.contains("refs/own") => {
+                "    1 commit since the saved base, in \"(refs/own)\" (1)\n"
+            }
             w if w.contains("notes") => {
-                "    1 commit not landed, in \"(refs/notes/commits)\" (1)\n"
+                "    1 commit since the saved base, in \"(refs/notes/commits)\" (1)\n"
             }
             w if w.contains("160000") => "    1 file changed and not committed\n",
             w if w.contains("rebase") => "    a merge, a rebase or the like that is not finished\n",
@@ -1906,6 +1977,39 @@ fn a_refused_review_leaves_the_base_as_it_was() {
     resolve(&owner, "git reset -q --hard HEAD~");
     assert!(sandyard(&owner, "diff").contains("Commits (2)\n"));
     assert_eq!(note(&owner).base_commit, tip);
+}
+
+/// A review after a rewind must check even the commits already in the owner's repository.
+#[test]
+fn a_submodule_after_a_rewind_is_refused_with_or_without_a_bundle() {
+    for bundle in [true, false] {
+        let Some(owner) = Owner::new() else { return };
+        let project = project(&owner);
+        let base = head(&project);
+        let entry = format!("160000,{base},part");
+        git(&project, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(&project, &["commit", "-qm", "Part"]);
+        let tip = head(&project);
+        if bundle {
+            agent(
+                &owner,
+                "echo more > more; git add more; git commit -qm More",
+            );
+        } else {
+            agent(&owner, "true");
+        }
+        assert_eq!(note(&owner).base_commit, tip);
+        git(&project, &["reset", "-q", "--hard", &base]);
+        let (code, out, err) = end(owner.sandyard().args(["diff", "--json"]));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(
+            err.contains("adds, deletes or changes a submodule"),
+            "{out}{err}"
+        );
+        assert!(note(&owner).reviewed_commit.is_none());
+        assert_eq!(head(&project), base);
+        owner.nothing_is_left();
+    }
 }
 
 /// The owner takes back commits. They are in the agent's history, so the review says it.
@@ -2201,7 +2305,7 @@ fn an_agent_that_only_stands_on_the_owners_commit_has_not_merged() {
     work(&owner, "git switch -q main");
     let (code, _, err) = end(owner.sandyard().arg("diff"));
     assert_eq!(code, Some(REFUSAL_EXIT_CODE));
-    let way = format!("git merge {tip}");
+    let way = format!("git merge --no-overwrite-ignore {tip}");
     assert_eq!(commands(&err), [&way], "{err}");
     work(
         &owner,
@@ -2225,7 +2329,7 @@ fn an_agent_that_only_stands_on_a_rewritten_branch_has_not_moved() {
         resolve(&owner, "git switch -q yours/main");
         let err = refused(&owner, "unlanded-commits");
         assert!(
-            err.contains("1 commit not landed, in \"main\" (1)"),
+            err.contains("1 commit since the saved base, in \"main\" (1)"),
             "{err}"
         );
         resolve(&owner, "git switch -q main");
@@ -2269,7 +2373,7 @@ fn the_commit_for_the_protected_files_does_not_count_as_work() {
         let made = git(&copy(&owner), &["log", "--format=%H", "--grep=Take over"]);
         assert_eq!(note(&owner).taken_over, [made.trim()]);
         rewrite(note(&owner).base_commit);
-        let line = "    1 commit not landed, in \"main\" (1)\n";
+        let line = "    1 commit since the saved base, in \"main\" (1)\n";
         if works {
             assert!(refused(&owner, "unlanded-commits").contains(line));
         }
@@ -2423,24 +2527,29 @@ fn the_owners_commits_beside_the_agent_do_not_count_as_its_work() {
 fn delete_counts_the_agents_commits_and_not_those_that_resolve_has_given() {
     let Some(owner) = Owner::new() else { return };
     let project = project(&owner);
+    let place = format!("The copy of \"{}\":\n", project.display());
     let refused = |code: &str, lines: &str| {
         let (exit, out, err) = delete(&owner);
         println!("{err}");
         assert_eq!((exit, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
         assert!(err.contains(&format!("refused: {code}\n")), "{err}");
-        let place = format!("The copy of \"{}\":\n", project.display());
         let end = "With the yard also go";
         assert!(err.contains(&format!("{place}{lines}{end}")), "{err}");
         copy(&owner);
     };
-    let deleted = || {
+    let deleted = |delivery: Option<&str>| {
         let (code, out, err) = delete(&owner);
         assert_eq!(code, Some(0), "{out}{err}");
         assert!(
             out.contains("Deleted the yard yard-1, with 1 copy"),
             "{out}"
         );
-        assert!(!out.contains("This is gone with it"), "{out}");
+        if let Some(line) = delivery {
+            let list = format!("This is gone with it:\n  {place}{line}The log stays.");
+            assert!(out.contains(&list), "{out}");
+        } else {
+            assert!(!out.contains("This is gone with it"), "{out}");
+        }
         assert_eq!(names(&owner.paths().yards_dir), [""; 0]);
     };
     let give = |text: &str| {
@@ -2461,14 +2570,25 @@ fn delete_counts_the_agents_commits_and_not_those_that_resolve_has_given() {
     let reflog = git(&copied, &["reflog", "--format=%H", "yours/main", "--"]);
     let given = note(&owner).given;
     assert_eq!(reflog.lines().collect::<Vec<_>>(), [&*given[1], &*given[0]]);
-    refused("uncommitted-work", "    1 file changed and not committed\n");
+    // Only a reflog of the owner still names the first delivery. It gets its own
+    // recovery command and never counts as a commit of the agent.
+    let first = &given[0];
+    let short = &first[..12];
+    let delivery = format!(
+        "    The commit {short} that you gave the copy is on no branch or tag of yours now. \
+         To keep it in your project, run `git branch delivered-{short} {first}`\n"
+    );
+    refused(
+        "uncommitted-work",
+        &format!("    1 file changed and not committed\n{delivery}"),
+    );
     let script = format!("{own}; git checkout -q file; own own HEAD; own yours/own yours/main");
     resolve(&owner, &script);
-    let lines = "    2 commits not landed, in \"own\" (1), \"yours/own\" (1)\n";
-    refused("unlanded-commits", lines);
+    let lines = "    2 commits since the saved base, in \"own\" (1), \"yours/own\" (1)\n";
+    refused("unlanded-commits", &format!("{lines}{delivery}"));
     without("own");
     without("yours/own");
-    deleted();
+    deleted(Some(&delivery));
 
     // The agent may delete the branch, and Git then deletes the commits.
     give("Two");
@@ -2479,10 +2599,10 @@ fn delete_counts_the_agents_commits_and_not_those_that_resolve_has_given() {
         head(&project)
     );
     resolve(&owner, &script);
-    let lines = "    1 commit not landed, in \"own\" (1)\n";
+    let lines = "    1 commit since the saved base, in \"own\" (1)\n";
     refused("unlanded-commits", lines);
     without("own");
-    deleted();
+    deleted(None);
 
     // Git ignores the folder, and does not look into another worktree from the copy.
     commit(&owner, ".gitignore", ".worktrees/\n");
@@ -2496,7 +2616,7 @@ fn delete_counts_the_agents_commits_and_not_those_that_resolve_has_given() {
     assert!(err.contains("refused: uncommitted-work\n"), "{err}");
     assert!(err.contains(lines), "{err}");
     agent(&owner, "git worktree remove -f .worktrees/side");
-    deleted();
+    deleted(None);
 }
 
 /// The commits of a landing that the owner takes back are work of the agent again: `delete` keeps
@@ -2547,7 +2667,7 @@ fn a_landing_that_the_owner_takes_back_is_work_again() {
     assert!(err.contains(news), "{err}");
     let meta = note(&owner);
     assert_eq!((&meta.base_commit, meta.given.len()), (&before, 0));
-    assert!(refuses().contains("    2 commits not landed, in \"main\" (2)\n"));
+    assert!(refuses().contains("    2 commits since the saved base, in \"main\" (2)\n"));
     // Said once.
     let (_, err) = agent(&owner, "true");
     assert!(!err.contains("had landed"), "{err}");
@@ -2562,6 +2682,37 @@ fn a_landing_that_the_owner_takes_back_is_work_again() {
     assert_eq!(out, "2\n");
     assert!(err.contains("still has 1 commit that had landed"), "{err}");
     assert_eq!(note(&owner).base_commit, head(&project));
+}
+
+#[test]
+fn a_delete_preview_reports_no_count_when_git_has_lost_the_landing() {
+    let Some(owner) = Owner::new() else { return };
+    let project = project(&owner);
+    let before = head(&project);
+    agent(
+        &owner,
+        "for n in 1 2; do echo $n > work; git add work; git commit -qm Work; done",
+    );
+    sandyard(&owner, "diff");
+    sandyard(&owner, "land");
+    let landed = head(&project);
+    git(&project, &["reset", "-q", "--hard", &before]);
+    let preview = || {
+        let (code, out, err) = end(owner.sandyard().args(["delete", "--dry-run", "--json"]));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        let answer: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(answer["error"]["code"], "unlanded-commits");
+        assert_eq!(answer["data"]["would_delete"], false);
+        let copy = &answer["data"]["copies"][0];
+        assert_eq!(copy["safe"], false);
+        copy.clone()
+    };
+    assert_eq!(preview()["look"]["commits"], 2);
+    delete_commit(&project, &landed);
+    let answer = preview();
+    assert!(answer["look"].is_null(), "{answer}");
+    assert_eq!(answer["reason"], "unreadable");
+    assert_eq!(head(&copy(&owner)), landed);
 }
 
 /// The owner's branch loses a landing, and with it a commit of the owner from before and one from after.
@@ -2639,7 +2790,7 @@ fn a_landing_that_went_with_commits_of_the_owner_comes_back_alone() {
     let (code, _, err) = delete(&owner);
     assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
     assert!(
-        err.contains("    1 commit not landed, in \"main\" (1)\n"),
+        err.contains("    1 commit since the saved base, in \"main\" (1)\n"),
         "{err}"
     );
     assert!(sandyard(&owner, "diff").contains("Commits (1)\n"));
@@ -2866,8 +3017,8 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
         assert!(out.ends_with(&format!("{other}\n")), "{out}");
         if name == "my.env" {
             let kept = "The old copy is kept, because it holds 2 entries that Git ignores (\"a.log\", \
-                        \"build/\"). To get it back, run `git switch main` and then `sandyard undo`. What \
-                        the agent's copy holds by then is kept in the same way.\n\
+                        \"build/\"). To get it back, run `git switch --no-overwrite-ignore main` and then `sandyard undo \
+                        --checkpoint 000001`. What the agent's copy holds by then is kept in the same way.\n\
                         The files that you had admitted went with the old one.";
             assert!(err.contains(kept), "{err}");
         }
@@ -2886,7 +3037,10 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
     git(&project, &["switch", "-q", "main"]);
     let err = refused(&owner, "unlanded-commits");
     let lines = commands(&err);
-    assert!(lines[0].starts_with("git switch 'it"), "{err}");
+    assert!(
+        lines[0].starts_with("git switch --no-overwrite-ignore 'it"),
+        "{err}"
+    );
     assert_eq!(lines[1..], ["sandyard run --yard NAME ..."]);
     // The option does not help here, and says the same.
     let (code, out, again) = end(&mut owner.run(&["--resolve", "--", "echo", "started"]));
@@ -2907,6 +3061,67 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
     let way = format!("{} && sandyard diff && sandyard land", commands(&err)[0]);
     shell(&owner, &way).unwrap();
     assert!(!mark.exists());
+}
+
+/// The owner works on the project of another folder with `--project`. The folder that they stand in is a
+/// repository with the same branches, and the printed commands must not change that one.
+#[test]
+fn the_way_back_leads_to_the_project_that_was_named() {
+    let Some(owner) = Owner::new() else { return };
+    commit(&owner, ".gitignore", "build\n");
+    let here = project(&owner);
+    let there = owner.base.join("the owner's other project");
+    git(&here, &["clone", "-q", ".", there.to_str().unwrap()]);
+    git(&here, &["switch", "-qc", "working"]);
+    let branch = |dir: &Path| git(dir, &["branch", "--show-current"]).trim().to_owned();
+    let branches = |dir: &Path| git(dir, &["branch", "--format=%(refname) %(objectname)"]);
+    let as_it_was = branches(&here);
+    let start = |script: &str| {
+        let words = ["--project", there.to_str().unwrap(), "--"];
+        let command = ["/bin/sh", "-c", script];
+        let found = end(&mut owner.run(&[&words[..], &command].concat()));
+        println!("{}\n", found.2);
+        owner.nothing_is_left();
+        found
+    };
+    // Types the line in here, and looks where it has led.
+    let leads_to = |line: &str, to: &str| {
+        shell(&owner, line).unwrap();
+        assert_eq!(branch(&there), to, "{line}");
+        assert_eq!(branch(&here), "working", "{line}");
+        assert_eq!(branches(&here), as_it_was, "{line}");
+    };
+
+    // An old copy that is kept.
+    assert_eq!(start("echo memo > build").0, Some(0));
+    git(&there, &["switch", "-qc", "other"]);
+    let (code, _, err) = start("true");
+    assert_eq!(code, Some(0));
+    let (_, way) = err.split_once("To get it back, run `").unwrap();
+    let way: Vec<_> = way.split('`').collect();
+    assert_eq!(way[1], " and then ");
+    leads_to(&format!("{} && {}", way[0], way[2]), "main");
+    let (code, out, _) = start("cat build");
+    assert_eq!((code, &*out), (Some(0), "memo\n"));
+
+    // A start that is refused because of the work of the agent.
+    let work = "echo w > w; git add w; git commit -qm Work";
+    assert_eq!(start(work).0, Some(0));
+    git(&there, &["switch", "-q", "other"]);
+    let (code, _, err) = start("true");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    leads_to(commands(&err)[0], "main");
+
+    // The same when that branch has another name now.
+    git(&there, &["branch", "-qD", "other"]);
+    git(&there, &["branch", "-qm", "renamed"]);
+    let (code, _, err) = start("true");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    let lines = commands(&err);
+    leads_to(lines[1], "main");
+    git(&there, &["branch", "-qm", "renamed"]);
+    leads_to(lines[0], "main");
+    assert_eq!(start("git log -1 --format=%s").1, "Work\n");
 }
 
 /// The names in the folder of the checkpoints. Without the folder there is none.
@@ -3091,10 +3306,13 @@ fn undo_after_a_run_keeps_the_commit_of_that_run() {
         &owner,
         "echo work > work; git add work; git commit -qm 'Work of this run'",
     );
-    assert!(err.contains("`sandyard undo` brings it back"), "{err}");
+    assert!(
+        err.contains("`sandyard undo --checkpoint 000001` brings it back"),
+        "{err}"
+    );
     let present = content(&copy(&owner));
     let out = sandyard(&owner, "undo");
-    let kept = "The copy that was there is kept, because it holds 1 commit not landed. To get it back, \
+    let kept = "The copy that was there is kept, because it holds 1 commit since the saved base. To get it back, \
                 run `sandyard undo --checkpoint 000002`.\n";
     assert!(out.ends_with(kept), "{out}");
     let store = owner.paths().yards_dir.join("yard-1/checkpoints");
@@ -3132,8 +3350,8 @@ fn a_checkpoint_of_the_owner_hides_no_old_copy() {
     sandyard(&owner, "checkpoint");
     let out = sandyard(&owner, "undo");
     assert!(out.starts_with("Restored checkpoint 000002 "), "{out}");
-    let way = "An old copy from the branch \"main\", with 1 commit that no branch names, is kept too. To \
-               get it back, run `sandyard undo --checkpoint 000001`.\n";
+    let way = "There is also an old copy from the branch \"main\", with 1 commit that no branch names. \
+               To get it back, run `sandyard undo --checkpoint 000001`.\n";
     assert!(out.ends_with(way), "{out}");
     work(&owner, "echo 1 > build");
     rewrite("Third");
@@ -3166,8 +3384,9 @@ fn work_that_undo_has_kept_outlives_later_old_copies() {
     );
     let present = content(&copy(&owner));
     sandyard(&owner, "undo");
-    let there = "The yard keeps an old copy from the branch \"main\", with 1 commit not landed. ";
-    let way = "To get it back, run `git switch main` and then `sandyard undo --checkpoint 000002`.";
+    let there = "The yard keeps an old copy from the branch \"main\", with 1 commit since the saved \
+                 base when it was kept. ";
+    let way = "To get it back, run `git switch --no-overwrite-ignore main` and then `sandyard undo --checkpoint 000002`.";
     for (n, branch) in ["one", "two", "three"].into_iter().enumerate() {
         work(&owner, &format!("echo {n} > build"));
         git(&project, &["switch", "-qc", branch]);
@@ -3181,8 +3400,8 @@ fn work_that_undo_has_kept_outlives_later_old_copies() {
     let list = sandyard(&owner, "prune");
     let place = owner.paths().yards_dir.join("yard-1/checkpoints/000002");
     let named = format!(
-        ": 000002, an old copy from the branch \"main\", with 1 commit not landed. This command deletes \
-         000002 for good: chmod -R u+rwX {0} && rm -rf {0} {0}.json\n",
+        ": 000002, an old copy from the branch \"main\", with 1 commit since the saved base when it was \
+         kept. This command deletes 000002 for good: chmod -R u+rwX {0} && rm -rf {0} {0}.json\n",
         place.display()
     );
     assert!(list.contains(&named), "{list}");
@@ -3262,7 +3481,7 @@ fn delete_notices_an_undo_during_its_look() {
     // Nothing happens the next time, and `delete` sees the commit.
     let (code, _, err) = self::delete(&owner);
     assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
-    assert!(err.contains("1 commit not landed"), "{err}");
+    assert!(err.contains("1 commit since the saved base"), "{err}");
 }
 
 /// Nobody can repair a broken note without a backup. The message has the way out for that too.
@@ -3275,8 +3494,9 @@ fn delete_with_force_takes_a_yard_with_a_broken_note() {
     let file = copy(&owner).with_extension("json");
     yards::write_copy_metadata(&file, &broken).unwrap();
     let err = refused(&owner, "unsafe-folder");
-    let way = "`sandyard delete --force --yard yard-1` deletes the yard with all its work.";
+    let way = "deletion with `--force` loses all the work in the yard.";
     assert!(err.contains(way), "{err}");
+    assert!(!err.contains("`sandyard delete --force"), "{err}");
     let (code, _, err) = delete(&owner);
     assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
     shell(&owner, "sandyard delete --force --yard yard-1").unwrap();
@@ -3417,8 +3637,9 @@ fn the_news_of_an_update_comes_before_an_error_of_the_same_start() {
     assert_eq!(refusal.message, "a planted error");
     let err = run.err();
     let news = "The old copy is kept, because it holds 1 entry that Git ignores (\"notes\"). \
-                `sandyard undo` brings it back, but the next start on the rewritten branch puts a new \
-                copy in its place again. What the agent's copy holds by then is kept in the same way.\n";
+                `sandyard undo --checkpoint 000001` brings it back, but the next start on the rewritten \
+                branch puts a new copy in its place again. What the agent's copy holds by then is kept \
+                in the same way.\n";
     assert!(err.contains(news), "{err}");
     assert_eq!(run.out(), "");
 }

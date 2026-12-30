@@ -11,15 +11,28 @@ use crate::{
     nono::KeptNono,
     printed::here,
     rules::validate_server_target,
+    siblings,
     types::*,
     yards::{self, YardLock},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
 };
+
+/// The three numbers from comparing this yard against other yards of the project.
+/// Never carries a yard name or a file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtherYards {
+    /// Other yards that share at least one changed file with this yard.
+    pub yards: usize,
+    /// Distinct file places shared with those yards.
+    pub files: usize,
+    /// Other yards whose work could not be checked completely.
+    pub not_known: usize,
+}
 
 /// The data of `sandyard result --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +46,12 @@ pub struct YardResult {
     pub files_changed: usize,
     /// The agent's work has the present commit of the owner's branch.
     pub up_to_date: bool,
-    /// What is in the copy and in no commit. `None` when nobody can tell, and `diff` says why.
+    /// What is in the copy and in no commit. When unknown, a successful `diff` says why.
     pub not_committed: Option<NotCommitted>,
+    /// Counts from comparing this yard against other yards of the same project. Always `None`
+    /// inside the offline service; populated by [`collect`] after the service has ended, and
+    /// `None` whenever this yard's own look is not known or the yards list could not be read.
+    pub other_yards: Option<OtherYards>,
     /// `None` when no run of the yard is recorded, or when nobody knows which one was the last.
     pub run: Option<RunFacts>,
 }
@@ -69,6 +86,18 @@ pub struct RunFacts {
     pub blocked_connections: Option<u64>,
     /// The log is not complete, so there can be more blocked connections.
     pub blocked_connections_more: bool,
+    /// The command got only a part of its input, and the run went on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_cut: bool,
+}
+
+/// Internal reply from the offline service for [`collect`], binding the reported facts to the exact
+/// copy folder and [`siblings::Facts`] observed under the service lock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LookedResult {
+    pub result: YardResult,
+    pub copy_name: String,
+    pub facts: Option<siblings::Facts>,
 }
 
 /// Only for the offline service, under its lock of the yard.
@@ -80,8 +109,35 @@ pub(crate) fn facts_locked(
     limits: &YardLimits,
     binary: &KeptNono,
 ) -> SandyardResult<YardResult> {
+    yards::check_run_copy(layout, None)?;
     let counted = with_checked_commits(layout, lock, limits, binary, true, count)?;
     facts(paths, project, layout, counted)
+}
+
+/// Only for the offline service, under its lock of the yard. Also returns the exact copy name and
+/// [`siblings::Facts`] observed under that lock so [`collect`] never pairs one run's facts with a
+/// different run's comparison.
+pub(crate) fn facts_locked_with_look(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    layout: &YardLayout,
+    lock: &YardLock,
+    limits: &YardLimits,
+    binary: &KeptNono,
+) -> SandyardResult<LookedResult> {
+    let result = facts_locked(paths, project, layout, lock, limits, binary)?;
+    let copy_name = layout
+        .copy_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let facts = siblings::Facts::of(layout).ok();
+    Ok(LookedResult {
+        result,
+        copy_name,
+        facts,
+    })
 }
 
 /// `diff` counts in the same way. The name of the branch is not needed for that.
@@ -114,6 +170,8 @@ fn facts(
                 ignored: report.left.ignored,
             }),
         },
+        // Never computed inside the offline service, so the service never learns other yards.
+        other_yards: None,
         run: last_run(paths, project, layout)?,
     })
 }
@@ -157,6 +215,7 @@ fn run_facts(run: &RunId, yard: &YardId, log: Option<&RunLog>, is_end_known: boo
         exit_code: None,
         blocked_connections: None,
         blocked_connections_more: true,
+        input_cut: false,
     };
     let Some(log) = log else { return facts };
     apply_run_log_to_facts(&mut facts, run, yard, log, is_end_known);
@@ -198,10 +257,27 @@ fn apply_run_log_to_facts(
         }
     }
     facts.blocked_connections_more = may_lack_connections(log);
+    facts.input_cut = crate::run::texts::input_was_cut(&log.events);
+}
+
+/// Notice written to the run log when the supervisor could not spawn a helper thread to drain
+/// the filter's final events.
+const MISSING_FILTER_EVENTS_NOTICE: &str = "No thread could be made at the end of the run, so \
+    the filter was stopped before its last events were read. Some of them may be missing in this \
+    log.";
+
+/// Whether `events` contains a logged notice that filter events may be missing from this log.
+pub(crate) fn has_missing_events_notice(events: &[LogEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            LogEvent::Problem { message, .. } if message == MISSING_FILTER_EVENTS_NOTICE
+        )
+    })
 }
 
 /// Whether the log of a run that has ended may lack connections: a line of it is damaged, it was full,
-/// the record of nono is not intact, or it has no last line.
+/// filter events may have been dropped, the record of nono is not intact, or it has no last line.
 pub(crate) fn may_lack_connections(log: &RunLog) -> bool {
     let is_whole = |event: &LogEvent| {
         matches!(
@@ -210,7 +286,9 @@ pub(crate) fn may_lack_connections(log: &RunLog) -> bool {
                 if *reason != EndReason::LogLimitExceeded
         )
     };
-    !log.problems.is_empty() || !log.events.iter().any(is_whole)
+    !log.problems.is_empty()
+        || has_missing_events_notice(&log.events)
+        || !log.events.iter().any(is_whole)
 }
 
 /// How many connections were blocked, each one once.
@@ -220,9 +298,10 @@ pub(crate) fn may_lack_connections(log: &RunLog) -> bool {
 /// server those of nono count only as far as there are more of them. nono's list never changes in a
 /// run: it refuses a server always by itself, or never.
 ///
-/// Requests without the sign-in of nono's proxy are none: the program asks again with it. In such an
-/// older log, when the filter has closed a connection before it knew the server, for example because
-/// too many were open, nothing says which line of nono belongs to it, and both count.
+/// Requests without the sign-in of nono's proxy are none: the program asks again with it. A connection
+/// to a route of the run that was open and ended too early is none either. In such an older log, when
+/// the filter has closed a connection before it knew the server, for example because too many were
+/// open, nothing says which line of nono belongs to it, and both count.
 pub(crate) fn blocked_connections(events: &[LogEvent]) -> u64 {
     let mut servers = BTreeMap::<(String, u16), [u64; 2]>::new();
     for event in events {
@@ -239,7 +318,7 @@ pub(crate) fn blocked_connections(events: &[LogEvent]) -> u64 {
             continue;
         };
         let is_nono = *source == EventSource::Nono;
-        if is_nono && rule == crate::nono::NO_SIGN_IN_RULE {
+        if crate::hints::is_no_refusal(*source, rule) {
             continue;
         }
         // nono writes the name as the program has spelled it.
@@ -252,16 +331,31 @@ pub(crate) fn blocked_connections(events: &[LogEvent]) -> u64 {
     all.fold(0, u64::saturating_add)
 }
 
-/// The facts about the yard, for both forms of the command.
-pub(crate) fn collect(
+/// The facts about the yard for `sandyard result --json`: never names other yards in refusals.
+pub(crate) fn collect_for_json(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<YardResult> {
+    collect_with(paths, project, yard, false).map(|(result, _)| result)
+}
+
+/// The facts about the yard, for both forms of the command.
+fn collect_with(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    list_names: bool,
+) -> SandyardResult<(YardResult, Option<siblings::Why>)> {
     let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
-    let layout = yards::find_existing_yard(paths, &project, None, yard)?;
-    let result = crate::offline::result(paths, &layout.yard_id, &project.worktree_root)
+    let layout = if list_names {
+        yards::find_existing_yard(paths, &project, None, yard)?
+    } else {
+        yards::find_existing_yard_without_names(paths, &project, None, yard)?
+    };
+    let looked = crate::offline::result(paths, &layout.yard_id, &project.worktree_root)
         .map_err(without_words_of_the_yard)?;
+    let mut result = looked.result;
     // The service has read the work of the yard, so its answer is not simply trusted.
     if result.yard != layout.yard_id
         || !is_commit(&result.base_commit)
@@ -269,7 +363,122 @@ pub(crate) fn collect(
     {
         return Err(crate::offline::invalid("The offline yard gave no result."));
     }
-    Ok(result)
+    // Computed here, outside the offline service, overwriting anything the service returned.
+    let other = compare_other_yards(
+        paths,
+        &layout,
+        &result,
+        &looked.copy_name,
+        looked.facts.as_ref(),
+    );
+    result.other_yards = other.as_ref().ok().copied();
+    Ok((result, other.err()))
+}
+
+/// Compares this yard's files against other yards of the same project using [`siblings::compare`],
+/// outside the offline service and outside every yard, returning only the three counts
+/// (`yards`, `files`, `not_known`) and never any yard or file name.
+///
+/// Bound to the exact copy folder and [`siblings::Facts`] observed under the offline service lock:
+/// returns `Err(why)` (`null` in JSON) whenever anything differs, the yard is in use, its note is
+/// missing/stale/unreadable or does not cover the reported commits, its own look was incomplete, it
+/// changed during the comparison, or the yards list could not be read.
+fn compare_other_yards(
+    paths: &SandyardPaths,
+    layout: &YardLayout,
+    result: &YardResult,
+    service_copy_name: &str,
+    service_facts: Option<&siblings::Facts>,
+) -> Result<OtherYards, siblings::Why> {
+    use siblings::Why;
+    if layout.copy_dir.file_name().and_then(|n| n.to_str()) != Some(service_copy_name) {
+        return Err(Why::ChangedDuring);
+    }
+    let Some(service_facts) = service_facts else {
+        return Err(Why::CannotBeRead);
+    };
+    if yards::is_in_use(&layout.yard_dir).map_err(|_| Why::CannotBeRead)? {
+        return Err(Why::RunsNow);
+    }
+    let meta = yards::read_copy_metadata(&layout.copy_meta_file).map_err(|_| Why::CannotBeRead)?;
+    let before_facts = siblings::Facts::of(layout).map_err(|_| Why::CannotBeRead)?;
+    if &before_facts != service_facts {
+        return Err(Why::ChangedDuring);
+    }
+    let note = siblings::read_note(layout)?;
+    // It can begin before the base of the result, or after it: see [`siblings::Note::work`].
+    if note.work.to != result.head_commit {
+        return Err(Why::ChangedDuring);
+    }
+    let from = note.work.from.clone();
+    let files = note.looked(&before_facts);
+    if let siblings::Looked::NotKnown { why, .. } = files {
+        return Err(why);
+    }
+    let comparison = siblings::compare(
+        paths,
+        &siblings::Mine {
+            layout,
+            lock: None,
+            place: &meta.place,
+            branch: &meta.branch,
+            from: &from,
+            files: &files,
+        },
+    );
+    if yards::is_in_use(&layout.yard_dir).map_err(|_| Why::CannotBeRead)? {
+        return Err(Why::ChangedDuring);
+    }
+    let after_facts = siblings::Facts::of(layout).map_err(|_| Why::CannotBeRead)?;
+    if &after_facts != service_facts {
+        return Err(Why::ChangedDuring);
+    }
+    let numbers = other_yard_numbers(&comparison)?;
+    Ok(numbers)
+}
+
+/// Counts other yards for `other_yards` (`yards`, `files`, `not_known`):
+/// - `yards` and `files` count confirmed overlaps across all copies of each yard: every shared
+///   file of a completely known copy, plus confirmed missing `landed` files of any copy
+///   (independently of whether another copy of the same yard is unknown). Merely last-seen
+///   committed/uncommitted files from an unknown copy are never counted here.
+/// - `not_known` counts distinct yards with at least one unknown copy (a yard with both a proven
+///   overlap in one copy and an unknown copy counts in both `yards` and `not_known`, matching
+///   `docs/schema/result.json`).
+pub(crate) fn other_yard_numbers(
+    comparison: &siblings::Comparison,
+) -> Result<OtherYards, siblings::Why> {
+    // Counts for a branch that is somewhere else by now are none.
+    if comparison.tip == Err(siblings::Why::ChangedDuring) {
+        return Err(siblings::Why::ChangedDuring);
+    }
+    // With more files of this yard there could be more of the others.
+    comparison.mine?;
+    let others = comparison.others.as_ref().map_err(|why| *why)?;
+    let mut proven_yards: BTreeSet<&str> = BTreeSet::new();
+    let mut proven_files: BTreeSet<&Path> = BTreeSet::new();
+    let mut unknown_yards: BTreeSet<&str> = BTreeSet::new();
+    for other in others {
+        if other.is_known.is_err() {
+            unknown_yards.insert(other.yard.as_str());
+            if !other.shared.landed.is_empty() {
+                proven_yards.insert(other.yard.as_str());
+                for path in &other.shared.landed {
+                    proven_files.insert(path.as_path());
+                }
+            }
+        } else if other.shared.all().next().is_some() {
+            proven_yards.insert(other.yard.as_str());
+            for path in other.shared.all() {
+                proven_files.insert(path.as_path());
+            }
+        }
+    }
+    Ok(OtherYards {
+        yards: proven_yards.len(),
+        files: proven_files.len(),
+        not_known: unknown_yards.len(),
+    })
 }
 
 /// As Git writes it, and as the schema says.
@@ -284,8 +493,13 @@ const LOG_UNREADABLE: &str = "The log of the last run could not be read.";
 /// is wrong with the log.
 fn without_words_of_the_yard(refusal: Refusal) -> Refusal {
     match refusal.kind {
+        RefusalKind::BranchMoved => Refusal::with_code(
+            refusal.kind,
+            refusal.code,
+            "Sandyard cannot match the agent's work to your branch. It may have been renamed or deleted.",
+        )
+        .with_hint("Start the yard again. It says how to go on."),
         RefusalKind::YardBusy
-        | RefusalKind::BranchMoved
         | RefusalKind::MissingProtection
         | RefusalKind::SetupFailed
         | RefusalKind::UnsupportedProject => refusal,
@@ -308,7 +522,8 @@ pub fn run_result_command(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
-    let text = text(&collect(paths, project, yard)?);
+    let (result, other_why) = collect_with(paths, project, yard, true)?;
+    let text = text_with_why(&result, other_why);
     match io::stdout().lock().write_all(text.as_bytes()) {
         // The reader has seen enough, for example `head`.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -321,15 +536,21 @@ pub fn run_result_command(
     }
 }
 
+#[cfg(test)]
 fn text(result: &YardResult) -> String {
+    text_with_why(result, None)
+}
+
+fn text_with_why(result: &YardResult, other_why: Option<siblings::Why>) -> String {
     let mut out = format!(
-        "Yard {}\n  commits  {}, from {} to {}\n  files    {} changed\nNot committed\n{}",
+        "Yard {}\n  commits  {}, from {} to {}\n  files    {} changed\nNot committed\n{}Other yards\n{}",
         result.yard,
         result.commits,
         result.base_commit,
         result.head_commit,
         result.files_changed,
-        not_committed_text(result.not_committed.as_ref())
+        not_committed_text(result),
+        other_yards_text(result.other_yards.as_ref(), other_why)
     );
     if !result.up_to_date {
         out += "Your branch has moved since, and the agent's work does not have your present commit \
@@ -346,8 +567,34 @@ fn text(result: &YardResult) -> String {
     )
 }
 
-fn not_committed_text(found: Option<&NotCommitted>) -> String {
+fn other_yards_text(found: Option<&OtherYards>, why: Option<siblings::Why>) -> String {
     let Some(found) = found else {
+        return match why {
+            Some(siblings::Why::ChangedDuring) => {
+                "  not known (the yard or a branch changed after the look)\n".into()
+            }
+            Some(siblings::Why::CannotBeRead) => {
+                "  not known (could not be read completely)\n".into()
+            }
+            Some(why) => format!("  not known (this yard {})\n", why.says()),
+            None => "  not known\n".into(),
+        };
+    };
+    format!(
+        "  yards      {}\n  files      {}\n  not known  {}\n  Counts committed and uncommitted \
+         files; a successful `sandyard diff` checks only the commits to land.\n",
+        found.yards, found.files, found.not_known
+    )
+}
+
+fn not_committed_text(result: &YardResult) -> String {
+    let Some(found) = &result.not_committed else {
+        if !result.up_to_date {
+            return format!(
+                "  not known. Once the agent has your present commit, `{}` can say why.\n",
+                here("sandyard diff")
+            );
+        }
         return format!("  not known, and `{}` says why\n", here("sandyard diff"));
     };
     let more = ["", "more than "][usize::from(found.files_more)];
@@ -378,9 +625,13 @@ fn run_text(run: &RunFacts) -> String {
         (Some(n), true) => format!("at least {n}"),
         (Some(n), false) => n.to_string(),
     };
+    let input = match run.input_cut {
+        true => "  input    cut off, so the command got only a part of it\n",
+        false => "",
+    };
     format!(
         "Last run {}\n  start    {}\n  end      {}\n  reason   {}\n  code     {}\n  blocked  \
-         {blocked} (connections)\n",
+         {blocked} (connections)\n{input}",
         run.id,
         time(run.started_at),
         time(run.ended_at),
@@ -395,7 +646,7 @@ pub(crate) mod tests {
     use crate::{
         handover::{fixtures::TrapProject, lend},
         log::{open_run_log, record_event},
-        work::tests::no_walls,
+        work::tests::{Trap, no_walls},
     };
     use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
 
@@ -443,7 +694,7 @@ pub(crate) mod tests {
 
     pub(crate) struct Case {
         _folder: tempfile::TempDir,
-        git: TrapProject,
+        pub(crate) git: TrapProject,
         pub(crate) paths: SandyardPaths,
         pub(crate) project: ProjectIdentity,
         pub(crate) layout: YardLayout,
@@ -548,6 +799,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// Git looks for attributes beside each file that it exports. The commits come out all the same, and
+    /// the count of the files says why there is none.
+    #[test]
+    fn a_pipe_beside_an_exported_file_holds_nobody_up() {
+        let case = Case::new();
+        let copy = &case.layout.copy_dir;
+        fs::create_dir(copy.join("a")).unwrap();
+        fs::write(copy.join("a/file"), "text\n").unwrap();
+        case.git.commit(copy, "One");
+        let traps = [".gitattributes", "a/.gitattributes"].map(|name| Trap::at(copy.join(name)));
+        let Case { layout, lock, .. } = &case;
+        let limits = YardLimits::default();
+        let (commits, unknown) = lend(layout, lock, &limits, &no_walls(), false, |checked| {
+            let unknown = checked.handover.left.unknown.clone();
+            Ok((count(checked)?.0.commits.len(), unknown))
+        })
+        .unwrap();
+        assert_eq!(traps.map(Trap::remove), [false; 2]);
+        assert_eq!(commits, 1);
+        let unknown = unknown.unwrap();
+        assert!(
+            unknown.contains("/.gitattributes\" is a pipe")
+                || unknown.contains("\".gitattributes\" is a pipe"),
+            "{unknown}"
+        );
+    }
+
     #[test]
     fn the_facts_are_those_of_the_work_and_no_word_of_the_agent_is_among_them() {
         let case = Case::new();
@@ -581,6 +859,7 @@ pub(crate) mod tests {
                 unfinished: false,
                 ignored: 0,
             }),
+            other_yards: None,
             run: Some(RunFacts {
                 id: run,
                 started_at: Some(Timestamp::from_unix_ms(1_000)),
@@ -590,6 +869,7 @@ pub(crate) mod tests {
                 exit_code: Some(7),
                 blocked_connections: Some(2),
                 blocked_connections_more: false,
+                input_cut: false,
             }),
         };
         assert_eq!(result, expected);
@@ -744,12 +1024,15 @@ pub(crate) mod tests {
         assert_eq!(said(|_| ()), "No new commits.\n");
         // Files that Git ignores are no work, also for `delete`.
         assert_eq!(said(|r| r.left.ignored = 1), "No new commits.\n");
-        let work: [fn(&mut ReviewReport); 5] = [
+        assert_eq!(
+            said(|r| r.left.unknown = Some(crate::report::Shown::new(b"closed", 20))),
+            "No new commits. Sandyard could not check what other work remains.\n"
+        );
+        let work: [fn(&mut ReviewReport); 4] = [
             |r| r.uncommitted_in_yard = 1,
             |r| r.left.hidden = 1,
             |r| r.left.nested = 1,
             |r| r.left.unfinished = true,
-            |r| r.left.unknown = Some(crate::report::Shown::new(b"closed", 20)),
         ];
         for (n, change) in work.into_iter().enumerate() {
             let said = said(change);
@@ -774,6 +1057,10 @@ pub(crate) mod tests {
         let walls = &no_walls();
         let report = lend(layout, lock, &limits, walls, false, |c| Ok(count(c)?.0));
         let result = case.result();
+        case.git.write("later", "owner");
+        case.git.commit(&case.git.owner, "later");
+        let behind = case.result();
+        let refused = case.look();
         rights(0o700);
         let (report, result) = (report.unwrap(), result.unwrap());
         assert_eq!((report.commits.len(), report.uncommitted_in_yard), (3, 0));
@@ -787,6 +1074,16 @@ pub(crate) mod tests {
         assert!(shown.contains("chmod u+rwx"), "{shown}");
         assert_eq!((result.commits, &result.not_committed), (3, &None));
         assert!(text(&result).contains("  not known, and `sandyard diff` says why\n"));
+        let behind = behind.unwrap();
+        assert_eq!(refused.unwrap_err().kind, RefusalKind::BranchMoved);
+        assert_eq!(behind.not_committed, None);
+        assert!(!behind.up_to_date);
+        let shown = text(&behind);
+        assert!(!shown.contains("`sandyard diff` says why"), "{shown}");
+        assert!(
+            shown.contains("Once the agent has your present commit, `sandyard diff` can say why"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -851,6 +1148,31 @@ pub(crate) mod tests {
         assert_eq!(case.leftovers(), [""; 0]);
         assert_eq!(lent(true).unwrap_err().message, "the caller has failed");
         assert_eq!(case.leftovers(), [""; 0]);
+    }
+
+    #[test]
+    fn result_keeps_the_log_code_even_when_it_can_mean_a_signal() {
+        let run = RunId::new("run").unwrap();
+        let yard = YardId::new("yard-1").unwrap();
+        let last = end(EndReason::CommandExited, Some(137), NonoAuditStatus::Intact);
+        let log = RunLog {
+            events: vec![start(&run, 1_000), last],
+            problems: vec![],
+        };
+        assert_eq!(
+            run_facts(&run, &yard, Some(&log), true).exit_code,
+            Some(137)
+        );
+        assert_eq!(run_facts(&run, &yard, None, false).exit_code, None);
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/schema/result.json")).unwrap();
+        let meaning = schema["properties"]["data"]["properties"]["run"]["properties"]["exit_code"]
+            ["description"]
+            .as_str()
+            .unwrap();
+        for word in ["128", "signal", "137", "null"] {
+            assert!(meaning.contains(word), "{meaning}");
+        }
     }
 
     #[test]
@@ -921,6 +1243,7 @@ pub(crate) mod tests {
             exit_code: None,
             blocked_connections: None,
             blocked_connections_more: true,
+            input_cut: false,
         };
         assert_eq!(facts(), unknown);
         assert!(run_text(&unknown).contains("  blocked  not known (connections)\n"));
@@ -950,6 +1273,7 @@ pub(crate) mod tests {
             exit_code: None,
             blocked_connections: Some(0),
             blocked_connections_more: false,
+            input_cut: false,
         };
         let stopped = run_text(&facts(EndReason::StoppedByOwner));
         assert!(
@@ -1051,6 +1375,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_stop_write_does_not_hide_a_recorded_start() {
+        let case = Case::new();
+        let ended = end(EndReason::CommandExited, Some(7), NonoAuditStatus::Intact);
+        let run = case.run("run-1", &[ended], false);
+        let yard = &case.layout.yard_dir;
+        yards::FAIL_RECORD_WRITE.set(true);
+        let e = yards::end_run(yard, &case.lock, &run).unwrap_err();
+        assert!(e.message.contains("No space left on device"), "{e:?}");
+        let facts = case.result().unwrap().run.unwrap();
+        assert_eq!(facts.id, run);
+        assert_eq!(facts.exit_code, Some(7));
+        assert_eq!(facts.ended_at, None);
+        let history = || yards::history(&fs::File::open(yard).unwrap()).unwrap();
+        assert!(history().uncertain.is_some());
+
+        case.run("run-2", &[], true);
+        assert_eq!(history().uncertain, None);
+        assert!(!yard.join(".instance.retry").exists());
+    }
+
+    #[test]
+    fn an_unmatched_start_cannot_supply_the_result_of_a_later_run() {
+        let case = Case::new();
+        let ended = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+        case.run("run-1", &[ended], false);
+        assert_eq!(case.result().unwrap().run.unwrap().exit_code, Some(0));
+        // Even the marker did not fit. The name in the lock is all that remains.
+        fs::write(case.layout.yard_dir.join(".lock"), "run-2").unwrap();
+        assert_eq!(case.result().unwrap().run, None);
+    }
+
+    #[test]
     fn a_commit_has_a_name_as_in_the_schema() {
         assert!(is_commit(&"0123456789abcdef".repeat(3)[..40]));
         for wrong in ["A", "F", "g", "/", ":", "`", "\n"] {
@@ -1088,6 +1444,17 @@ pub(crate) mod tests {
         assert_eq!(count(&more.concat()), 5);
         // The program asks again with its sign-in.
         assert_eq!(count(&[blocked(Nono, "a.example", "no-sign-in", 9)]), 0);
+        // The route was there, and its connection ended. A route that is not there is refused.
+        let model = "model.sandyard.internal";
+        let ended = blocked(Nono, model, "route-connection-ended", 2);
+        assert_eq!(count(std::slice::from_ref(&ended)), 0);
+        let missing = blocked(Nono, "other.sandyard.internal", "nono", 1);
+        assert_eq!(count(&[ended, missing]), 1);
+        // Only nono has this word.
+        assert_eq!(
+            count(&[blocked(Filter, model, "route-connection-ended", 2)]),
+            2
+        );
         // An allowed one is none.
         let mut open = blocked(Filter, "a.example", "on-list", 1);
         if let LogEvent::Connection { decision, .. } = &mut open {
@@ -1117,6 +1484,24 @@ pub(crate) mod tests {
         assert_eq!((shown.kind, &shown.code), (of_log.kind, &of_log.code));
         assert_eq!(shown.message, LOG_UNREADABLE);
         assert_eq!(shown.hint.as_deref(), Some("`sandyard log` says why."));
+    }
+
+    #[test]
+    fn a_result_refusal_does_not_name_a_renamed_branch() {
+        let case = Case::of(|git| {
+            git.must(&git.owner, &["branch", "-m", "former-topic"]);
+        });
+        assert!(case.result().unwrap().up_to_date);
+        case.git
+            .must(&case.git.owner, &["branch", "-m", "new-topic"]);
+        let raw = case.result().unwrap_err();
+        assert_eq!(raw.kind, RefusalKind::BranchMoved);
+        assert!(raw.message.contains("former-topic"));
+        let shown = without_words_of_the_yard(raw);
+        assert_eq!(shown.code, "branch-moved");
+        assert!(!shown.message.contains("former-topic"), "{shown:?}");
+        assert!(shown.message.contains("branch"));
+        assert!(shown.hint.unwrap().contains("Start the yard again"));
     }
 
     #[test]
@@ -1208,6 +1593,7 @@ pub(crate) mod tests {
                 exit_code: None,
                 blocked_connections: None,
                 blocked_connections_more: false,
+                input_cut: false,
             };
             apply_run_log_to_facts(&mut facts, &run, &yard, &log, true);
             facts
@@ -1221,5 +1607,223 @@ pub(crate) mod tests {
         let mem = make_facts(EndReason::MemoryLimitExceeded);
         assert_eq!(mem.end_reason, Some(EndReason::MemoryLimitExceeded));
         assert_eq!(mem.memory_cause, Some(MemoryCause::OwnLimit));
+    }
+
+    #[test]
+    fn compare_other_yards_rejects_stale_facts_from_another_run() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::work::tests::no_walls;
+        use std::fs;
+
+        let case = Case::new();
+        let limits = YardLimits::default();
+        // Yard B has `x` uncommitted.
+        let b_id = YardId::new("yard-b").unwrap();
+        let (stage, lock_b) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&b_id)).unwrap();
+        let b_layout = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(&case.project, &b_layout.copy_dir, &b_layout.copy_meta_file).unwrap();
+        fs::write(b_layout.copy_dir.join("x"), "b\n").unwrap();
+        lend(&b_layout, &lock_b, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_b);
+
+        let look_result = |layout: &YardLayout, lock: &YardLock| {
+            let counted = lend(layout, lock, &limits, &no_walls(), true, count).unwrap();
+            let result = facts(&case.paths, &case.project, layout, counted).unwrap();
+            let copy_name = layout
+                .copy_dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let facts = siblings::Facts::of(layout).ok();
+            LookedResult {
+                result,
+                copy_name,
+                facts,
+            }
+        };
+
+        // Run 1 of yard A leaves `x` uncommitted; record its looked state under lock.
+        fs::write(case.layout.copy_dir.join("x"), "a1\n").unwrap();
+        let run1_id = RunId::new("run-1").unwrap();
+        yards::begin_run(&case.layout.yard_dir, &case.lock, &run1_id, &case.project).unwrap();
+        yards::end_run(&case.layout.yard_dir, &case.lock, &run1_id).unwrap();
+        let run1_looked = look_result(&case.layout, &case.lock);
+        yards::tests::release(case.lock);
+
+        // Positive control: right after Run 1, Run 1's looked facts see the overlap with B.
+        let before = compare_other_yards(
+            &case.paths,
+            &case.layout,
+            &run1_looked.result,
+            &run1_looked.copy_name,
+            run1_looked.facts.as_ref(),
+        );
+        assert_eq!(
+            before,
+            Ok(OtherYards {
+                yards: 1,
+                files: 1,
+                not_known: 0,
+            })
+        );
+
+        // Now Run 2 restores `x`, edits `y` without committing (same commits & dirty count!), and
+        // writes a fresh look note.
+        let lock_a2 = yards::try_lock_yard(&case.layout.yard_dir).unwrap();
+        fs::remove_file(case.layout.copy_dir.join("x")).unwrap();
+        fs::write(case.layout.copy_dir.join("y"), "a2\n").unwrap();
+        let run2_id = RunId::new("run-2").unwrap();
+        yards::begin_run(&case.layout.yard_dir, &lock_a2, &run2_id, &case.project).unwrap();
+        yards::end_run(&case.layout.yard_dir, &lock_a2, &run2_id).unwrap();
+        let run2_looked = look_result(&case.layout, &lock_a2);
+        yards::tests::release(lock_a2);
+
+        // Positive control for Run 2 itself: zero overlaps.
+        assert_eq!(
+            compare_other_yards(
+                &case.paths,
+                &case.layout,
+                &run2_looked.result,
+                &run2_looked.copy_name,
+                run2_looked.facts.as_ref(),
+            ),
+            Ok(OtherYards {
+                yards: 0,
+                files: 0,
+                not_known: 0,
+            })
+        );
+        // Run 1's paused caller resumes now: commits still match, yet it MUST reject Run 2's state
+        // and NEVER return Run 2's zero counts!
+        assert_eq!(
+            run1_looked.result.base_commit,
+            run2_looked.result.base_commit
+        );
+        assert_eq!(
+            run1_looked.result.head_commit,
+            run2_looked.result.head_commit
+        );
+        let stale = compare_other_yards(
+            &case.paths,
+            &case.layout,
+            &run1_looked.result,
+            &run1_looked.copy_name,
+            run1_looked.facts.as_ref(),
+        );
+        assert_eq!(stale, Err(siblings::Why::ChangedDuring));
+        let plain = text_with_why(&run1_looked.result, stale.err());
+        assert!(
+            plain.contains(
+                "Other yards\n  not known (the yard or a branch changed after the look)\n"
+            ),
+            "{plain}"
+        );
+        assert!(!plain.contains("says why"), "{plain}");
+    }
+
+    #[test]
+    fn a_damaged_list_of_admitted_files_leaves_the_rest_unknown() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let case = Case::of(|git| {
+            git.write(".gitignore", "draft.env\n");
+            git.commit(&git.owner, "ignore");
+        });
+        let copy = &case.layout.copy_dir;
+        fs::write(copy.join("draft.env"), "of the agent\n").unwrap();
+        let list = copy.with_added_extension("admitted");
+        let write = |text: &str| {
+            let _ = fs::remove_file(&list);
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&list)
+                .unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        };
+        let short = || {
+            let limits = YardLimits::default();
+            let (report, _) =
+                lend(&case.layout, &case.lock, &limits, &no_walls(), false, count).unwrap();
+            crate::report::short_text(&report)
+        };
+        write(&format!("{{\"draft.env\":[\"{}\"]}}", "0".repeat(64)));
+        let (good, _) = (case.result().unwrap().not_committed, short());
+        write("{damaged");
+        let (bad, bad_short) = (case.result().unwrap().not_committed, short());
+        assert_eq!(good.map(|n| n.files), Some(1), "the control");
+        assert_eq!(bad, None);
+        assert!(bad_short.contains("could not check"), "{bad_short}");
+    }
+
+    #[test]
+    fn a_missing_events_notice_sets_lower_bound_for_both_readers_while_output_notices_stay_exact() {
+        let case = Case::new();
+        let conn = blocked(EventSource::Filter, "a.example", "not-on-list", 2);
+        let intact_end = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+        let problem = |message: &str| LogEvent::Problem {
+            time: Timestamp::from_unix_ms(5_000),
+            message: message.to_owned(),
+        };
+
+        // 1. A logged missing-events notice marks the total as a lower bound for both readers,
+        // even when the log ended cleanly with an intact nono audit.
+        case.run(
+            "run-missing",
+            &[
+                conn.clone(),
+                problem(MISSING_FILTER_EVENTS_NOTICE),
+                intact_end.clone(),
+            ],
+            true,
+        );
+        let res_run = case.result().unwrap().run.unwrap();
+        assert_eq!(res_run.blocked_connections, Some(2));
+        assert!(res_run.blocked_connections_more);
+        let listed = crate::ls::collect_yards(&case.paths).unwrap();
+        assert_eq!(listed.yards.len(), 1);
+        assert_eq!(listed.yards[0].blocked_connections, Some(2));
+        assert!(listed.yards[0].blocked_connections_more);
+
+        // Neither of them says that the input was cut off, and its own notice says only that.
+        case.run(
+            "run-input",
+            &[
+                conn.clone(),
+                problem(crate::run::texts::INPUT_CUT),
+                intact_end.clone(),
+            ],
+            true,
+        );
+        let cut = case.result().unwrap().run.unwrap();
+        assert!(cut.input_cut && !cut.blocked_connections_more, "{cut:?}");
+        assert!(run_text(&cut).contains("\n  input    cut off, "));
+        assert_eq!(serde_json::to_value(&cut).unwrap()["input_cut"], true);
+
+        // 2. Unrelated terminal-output notices keep the connection total exact for both readers.
+        for (run_name, notice) in [
+            ("run-output-1", crate::run::texts::OUTPUT_DROPPED),
+            ("run-output-2", crate::run::texts::REST_DROPPED),
+        ] {
+            case.run(
+                run_name,
+                &[conn.clone(), problem(notice), intact_end.clone()],
+                true,
+            );
+            let res_run = case.result().unwrap().run.unwrap();
+            assert_eq!(res_run.blocked_connections, Some(2), "{notice}");
+            assert!(!res_run.blocked_connections_more, "{notice}");
+            assert!(!res_run.input_cut, "{notice}");
+            assert!(!run_text(&res_run).contains("  input "), "{notice}");
+            let json = serde_json::to_value(&res_run).unwrap();
+            assert!(json.get("input_cut").is_none(), "{json}");
+            let listed = crate::ls::collect_yards(&case.paths).unwrap();
+            assert_eq!(listed.yards[0].blocked_connections, Some(2), "{notice}");
+            assert!(!listed.yards[0].blocked_connections_more, "{notice}");
+        }
     }
 }

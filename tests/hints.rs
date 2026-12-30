@@ -147,6 +147,21 @@ fn closed_ssh_to_github_is_named_as_such() {
 }
 
 #[test]
+fn shortened_server_names_give_no_command() {
+    let name = format!("{}example", "a.".repeat(60));
+    sandyard::rules::validate_server_target(&name).unwrap();
+    for rule in ["nono", "not-on-list"] {
+        let hint = hint(&name, 443, rule);
+        assert_eq!(hint.allow_command, "");
+        assert_eq!(
+            hint.reason,
+            "The server name was shortened. Check the full name before allowing it."
+        );
+        assert!(!format_owner_hint(&hint).contains("To allow"));
+    }
+}
+
+#[test]
 fn a_name_that_is_no_server_name_gives_no_command() {
     let long = format!("{}.example", "a.".repeat(60));
     for name in [
@@ -163,6 +178,7 @@ fn a_name_that_is_no_server_name_gives_no_command() {
         "a.example'",
         "a.example\"",
         "a.example\\",
+        r"a\…(1 more bytes)",
         "a.example#",
         "a.example/..",
         "a.example:22",
@@ -181,7 +197,13 @@ fn a_name_that_is_no_server_name_gives_no_command() {
         let text = format_owner_hint(&hint);
         assert_eq!(hint.allow_command, "", "{name}");
         assert!(!text.contains("To allow"), "{text}");
-        assert!(text.ends_with(". This is no name of a server that can be allowed.\n"));
+        if name == long {
+            assert!(text.ends_with(
+                ". The server name was shortened. Check the full name before allowing it.\n"
+            ));
+        } else {
+            assert!(text.ends_with(". This is no name of a server that can be allowed.\n"));
+        }
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             !text
@@ -538,4 +560,98 @@ fn a_listed_server_is_never_called_missing() {
     }
     assert_eq!(log.matches("  blocked  ").count(), 5, "{log}");
     assert!(!log.contains("allow gone.invalid\n") && !log.contains("allow metadata"));
+}
+
+#[test]
+fn the_agent_blocked_file_advises_selecting_the_yard_in_multi_yard_projects() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(dir.path());
+    let project = dir.path().join("my shop");
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(project.join(".git/objects")).unwrap();
+    fs::create_dir_all(project.join(".git/refs")).unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+
+    let identity = sandyard::yards::identify_project(&project).unwrap();
+    let mut demo_rules = None;
+    for name in ["-demo", "other"] {
+        let id = YardId::new(name).unwrap();
+        let (layout, lock) =
+            sandyard::yards::acquire_yard(&paths, &identity, None, Some(&id)).unwrap();
+        let final_layout = sandyard::yards::finalize_staging_yard(&layout).unwrap();
+        if name == "-demo" {
+            demo_rules = Some(final_layout.yard_rules_file);
+        }
+        drop(lock);
+    }
+    let demo_rules = demo_rules.unwrap();
+
+    let run_allow = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .current_dir(cwd)
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("share"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_RUNTIME_DIR", dir.path().join("run"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Give `-demo` its own server list while leaving `other` on the global list.
+    let seeded = run_allow(&project, &["allow", "--yard=-demo", "seed.example"]);
+    assert!(seeded.status.success(), "{seeded:?}");
+
+    // Bare `allow` is ambiguous, and `--yard -demo` treats `-demo` as an option.
+    let ambiguous = run_allow(&project, &["allow", "blocked.example"]);
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    let dashed_flag = run_allow(&project, &["allow", "--yard", "-demo", "blocked.example"]);
+    assert!(!dashed_flag.status.success(), "{dashed_flag:?}");
+
+    // `--global` would update the global list while leaving `-demo`'s own list without the server.
+    let global = run_allow(&project, &["allow", "--global", "wrong-list.example"]);
+    assert!(global.status.success(), "{global:?}");
+    assert!(
+        !fs::read_to_string(&demo_rules)
+            .unwrap()
+            .contains("wrong-list.example")
+    );
+
+    // `--yard=-demo` works from the project and with `--project` from another directory.
+    let from_project = run_allow(&project, &["allow", "--yard=-demo", "blocked.example"]);
+    assert!(from_project.status.success(), "{from_project:?}");
+    let from_elsewhere = run_allow(
+        &elsewhere,
+        &[
+            "allow",
+            "--project",
+            project.to_str().unwrap(),
+            "--yard=-demo",
+            "second.example",
+        ],
+    );
+    assert!(from_elsewhere.status.success(), "{from_elsewhere:?}");
+    let saved = fs::read_to_string(&demo_rules).unwrap();
+    assert!(
+        saved.contains("blocked.example") && saved.contains("second.example"),
+        "{saved}"
+    );
+
+    // The agent's blocked file advises `--yard=NAME` and `--project` without `--global`,
+    // while the owner's own formatted hint stays intact.
+    let blocked = dir.path().join("blocked");
+    let h = hint("blocked.example", 443, "nono");
+    for moment in [Moment::NextStart, Moment::AtOnce] {
+        write_agent_blocked_file_at(&blocked, std::slice::from_ref(&h), moment).unwrap();
+        let text = fs::read_to_string(&blocked).unwrap();
+        assert!(text.contains("--yard=NAME"), "{moment:?}: {text}");
+        assert!(text.contains("--project FOLDER"), "{moment:?}: {text}");
+        assert!(!text.contains("--global"), "{moment:?}: {text}");
+        assert!(text.contains("sandyard allow blocked.example"), "{text}");
+
+        let owner_hint = format_owner_hint_at(&h, moment);
+        assert!(!owner_hint.contains("--yard=NAME"), "{owner_hint}");
+        assert!(!owner_hint.contains("several yards"), "{owner_hint}");
+    }
 }

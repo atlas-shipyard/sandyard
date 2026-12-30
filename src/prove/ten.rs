@@ -40,14 +40,16 @@ use crate::budget;
 use crate::escape::escape_untrusted;
 use crate::folders;
 use crate::log::{end_with_cause_of, read_run_log};
-use crate::memory::{held_in_group, monotonic_ms};
+use crate::memory::{Free, held_in_group, monotonic_ms};
 use crate::nono_words::STARTER;
 use crate::terminal::{LateEnd, asked_to_end, end_if_asked};
-use crate::types::{LogEvent, Refusal, RefusalKind, Rules, SandyardPaths, SandyardResult};
+use crate::types::{
+    LINE_PERCENT, LogEvent, Refusal, RefusalKind, Rules, SandyardPaths, SandyardResult,
+    most_of_one_yard,
+};
 
-/// Sandyard acts at this part of the shared limit, and the greedy program stops growing at that one,
-/// in percent.
-const LINE_PERCENT: u64 = 90;
+/// Sandyard acts at [`LINE_PERCENT`] of the shared limit, and the greedy program stops growing at this part
+/// of it, in percent.
 const MOST_PERCENT: u64 = 96;
 /// At the end, a yard holds this part of what it is guaranteed, in percent.
 const QUIET_PERCENT: u64 = 75;
@@ -58,7 +60,7 @@ const EXTRA_PART: u64 = 8;
 const EXTRA_MIB: (u64, u64) = (1024, 2048);
 /// Needed on the disk above the reserve of the settings.
 const DISK: u64 = 2 << 30;
-/// No yard comes near this limit, except the greedy one, which has the shared limit as its own.
+/// No yard comes near this limit, except the greedy one, which has the most that one yard can have.
 const LIMIT_MIB: u64 = 3 * 1024;
 /// No yard works longer, whatever happens to this command.
 const TIME: &str = "10m";
@@ -158,14 +160,23 @@ impl Sizes {
         Self::of(limit / MIB, limits.part_of(limit) / MIB, all)
     }
 
-    fn room_in(&self, free: u64) -> SandyardResult<()> {
-        if free >= self.needs {
+    /// The memory limit of the greedy yard. It is above all that the yard can take beside nine others.
+    fn most_of_one(&self) -> u64 {
+        most_of_one_yard(self.limit * MIB) / MIB
+    }
+
+    /// Each of the ten starts goes by the same numbers.
+    fn room_in(&self, free: &Free) -> SandyardResult<()> {
+        let usable = free.usable / MIB;
+        if usable >= self.needs {
             return Ok(());
         }
         Err(refusal(format!(
-            "Ten yards need {} MiB of free memory here, and this computer has {free} MiB. They take \
+            "Ten yards need {} MiB of free memory here, and this computer has {usable} MiB.{} They take \
              up to {} MiB, and the rest stays free for your other programs.",
-            self.needs, self.line
+            self.needs,
+            free.not_written_yet(self.needs * MIB),
+            self.line
         ))
         .with_hint("Close programs that you do not need now, or try again later."))
     }
@@ -229,8 +240,15 @@ fn look_for_room(rules: &Rules, home: &Path, session: &Path) -> SandyardResult<S
         );
         return Err(refusal(reason).with_hint(&hint));
     }
-    let free = kib_of(&meminfo()?, "MemAvailable").unwrap_or(0) / 1024;
-    sizes.room_in(free)?;
+    // A yard whose program still waits, for example for a disk, keeps memory of all yards.
+    if budget::held_now()? > 0 {
+        let reason = "A program of an earlier yard still waits, for example for a disk or a network \
+                      folder, and keeps memory of all yards. The ten yards need the room of all \
+                      yards.";
+        let hint = "Wait until it has ended, or restart the computer.";
+        return Err(refusal(reason.into()).with_hint(hint));
+    }
+    sizes.room_in(&Free::now()?)?;
     let reserve = rules.disk_reserve_bytes.saturating_add(DISK);
     crate::reserve::check_disk_above_reserve(home, reserve).map_err(|mut e| {
         let more = DISK >> 30;
@@ -879,8 +897,8 @@ impl Place {
         sizes: &Sizes,
     ) -> SandyardResult<Running> {
         let limit = match yard {
-            GREEDY => sizes.limit,
-            _ => sizes.limit.min(LIMIT_MIB),
+            GREEDY => sizes.most_of_one(),
+            _ => sizes.most_of_one().min(LIMIT_MIB),
         };
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
         let script = serde_json::to_string(script);
@@ -975,9 +993,25 @@ mod tests {
             };
             assert_eq!(most + ITSELF_MIB + 9 * sizes.quiet, sizes.most);
             assert_eq!(mib + ITSELF_MIB, sizes.quiet);
-            sizes.room_in(needs).unwrap();
-            let refusal = sizes.room_in(needs - 1).unwrap_err();
+            // Its own limit does not stop it first.
+            assert!(sizes.most_of_one() > most + ITSELF_MIB, "{sizes:?}");
+            let free = |available: u64, unwritten: u64| Free {
+                available: available * MIB,
+                usable: (available - unwritten) * MIB,
+                needs: 512 * MIB,
+            };
+            sizes.room_in(&free(needs, 0)).unwrap();
+            let refusal = sizes.room_in(&free(needs - 1, 0)).unwrap_err();
             let words = format!("{needs} MiB of free memory here");
+            assert!(refusal.message.contains(&words), "{refusal}");
+            assert!(!refusal.message.contains("the disk"), "{refusal}");
+            // Files that the disk does not have yet do not count, as at each of the ten starts.
+            sizes.room_in(&free(needs + 300, 300)).unwrap();
+            let refusal = sizes.room_in(&free(needs + 299, 300)).unwrap_err();
+            let words = format!(
+                "this computer has {} MiB. Another 300 MiB are files that the disk still has to write",
+                needs - 1
+            );
             assert!(refusal.message.contains(&words), "{refusal}");
         }
         assert!(Sizes::of(1_599, 159, 15_900).is_err());

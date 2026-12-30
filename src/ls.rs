@@ -1,14 +1,22 @@
 //! `sandyard ls`: lists every yard on this computer, as a table or as versioned JSON.
 //!
-//! This command never starts a yard, never executes anything inside a yard, never holds up another
+//! Plain `ls` never starts a yard, never executes anything inside a yard, never holds up another
 //! command, and never runs Git in a yard's copy. Of a folder without a final name it asks for a
-//! moment, with a shared lock, whether somebody works on it. Unlanded commits are counted in the
-//! receiving repository only, with [`SafeGit::own`].
+//! moment, with a shared lock, whether somebody works on it. For the unlanded commits it reads the end of
+//! the agent's branch from the files of the copy, asks Git in the owner's project for the end of the
+//! owner's branch, and counts in the receiving repository, with [`SafeGit::own`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+pub(crate) mod waiting;
+
+/// Only the integration test executable installs this clock, pause and write fault.
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub static WAITING_STEP: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +28,7 @@ use crate::escape::{escape_already_escaped, escape_untrusted};
 use crate::folders::{
     at, child, error, open_checked_file, optional_anchor, pinned, private, refuse,
 };
+use crate::handover::folder_mark;
 use crate::publish::{PublishedPort, read_published_ports};
 use crate::safe_git::SafeGit;
 use crate::service::{manager, unit_name_for_run};
@@ -27,6 +36,7 @@ use crate::types::{
     CopyMetadata, LogEvent, PresetKind, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
     Timestamp, YardId,
 };
+use crate::update::waits_for_its_copy;
 use crate::yards::{
     Unnamed, first_start_goes_on, names, optional, read_copy_metadata, regular, resolved, unnamed,
 };
@@ -44,11 +54,18 @@ const MAX_WALK_ENTRIES: usize = 250_000;
 /// Maximum wall-clock time spent walking one yard for disk usage.
 const MAX_WALK_DURATION: Duration = Duration::from_secs(2);
 /// Maximum wall-clock time spent across all yards in one `sandyard ls` invocation.
-const MAX_TOTAL_DURATION: Duration = Duration::from_secs(15);
+pub(crate) const MAX_TOTAL_DURATION: Duration = Duration::from_secs(15);
+/// So long all of Git together may take for one question about unlanded commits.
+const GIT_TIME: Duration = Duration::from_secs(5);
+/// The most that is read of a file with the ends of branches in a copy, which belongs to the agent.
+const MAX_PACKED_REFS: u64 = 4 << 20;
 /// Check the wall-clock deadline every N entries to avoid syscall overhead per file.
 const WALK_TIME_CHECK_STRIDE: usize = 256;
 /// Maximum characters shown per untrusted cell in the plain-text table (JSON keeps full values).
 const MAX_CELL_CHARS: usize = 200;
+
+/// What the table says about a run whose waiting program is dead.
+const NOBODY_WAITS: &str = "running, but nobody waits for it";
 
 /// The kind of a yard. Ordinary yards share the host kernel inside Bubblewrap and nono.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +133,9 @@ pub struct YardEntry {
     pub state: YardState,
     pub reason: Option<String>,
     pub run: Option<RunId>,
+    /// The program that started `run` with `sandyard task` is dead, and the run goes on.
+    #[serde(default)]
+    pub nobody_waits: bool,
     pub started_at: Option<Timestamp>,
     pub memory_bytes: Option<u64>,
     pub memory_guaranteed_bytes: Option<u64>,
@@ -148,10 +168,11 @@ struct YardIdentity {
 }
 
 struct CopyRecord {
+    /// `copy-KEY`.
+    name: String,
     worktree: String,
     worktree_made_safe: bool,
     meta: CopyMetadata,
-    modified: Option<SystemTime>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -255,15 +276,39 @@ impl WalkBudget {
 /// Lists every yard, as a table or, with `json`, as data from [`crate::json`].
 pub fn run_ls_command(paths: &SandyardPaths, json: bool) -> SandyardResult<()> {
     let mut out = io::stdout().lock();
-    write_ls(paths, json, &mut out)
+    let services = query_all_services();
+    write_list(paths, json, &services, &mut out, &mut io::stderr())
 }
 
 /// Writes `sandyard ls` output to `out`, either as a table or as one JSON line via [`crate::json`].
 pub fn write_ls(paths: &SandyardPaths, json: bool, out: &mut impl Write) -> SandyardResult<()> {
-    let list = collect_yards(paths)?;
+    write_list(paths, json, &query_all_services(), out, &mut io::sink())
+}
+
+/// The same with the answer of systemd. Without one, `notes` hears why, and what to do.
+fn write_list(
+    paths: &SandyardPaths,
+    json: bool,
+    services: &SandyardResult<HashMap<String, ServiceInfo>>,
+    out: &mut impl Write,
+    notes: &mut impl Write,
+) -> SandyardResult<()> {
+    let limits = LsLimits::standard();
+    let list = collect_yards_among(paths, limits, services, &mut Instant::now)?;
     if json {
         crate::json::write_line(out, &list)
     } else {
+        if let Err(refusal) = services
+            && !list.yards.is_empty()
+        {
+            let hint = refusal.hint.as_deref().unwrap_or_default();
+            // Nobody may hear it any more.
+            let _ = writeln!(
+                notes,
+                "The list lacks what only systemd knows, such as the memory of a yard. {}\n{hint}",
+                refusal.message
+            );
+        }
         let text = format_table(&list);
         match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
             Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
@@ -293,9 +338,17 @@ fn collect_yards_with_clock(
     limits: LsLimits,
     now: &mut dyn FnMut() -> Instant,
 ) -> SandyardResult<LsOutput> {
+    collect_yards_among(paths, limits, &query_all_services(), now)
+}
+
+fn collect_yards_among(
+    paths: &SandyardPaths,
+    limits: LsLimits,
+    services: &SandyardResult<HashMap<String, ServiceInfo>>,
+    now: &mut dyn FnMut() -> Instant,
+) -> SandyardResult<LsOutput> {
     let paths = resolved(paths)?;
     let Some(yards_root) = optional_anchor(&paths.yards_dir)? else {
-        let services = query_all_services();
         let more_yards_fit = compute_more_yards_fit(&paths, services.as_ref().ok());
         return Ok(LsOutput {
             yards: Vec::new(),
@@ -303,7 +356,6 @@ fn collect_yards_with_clock(
         });
     };
     private(&yards_root).map_err(at(&paths.yards_dir))?;
-    let services = query_all_services();
     let more_yards_fit = compute_more_yards_fit(&paths, services.as_ref().ok());
     let overall_deadline = now() + limits.max_total_duration;
 
@@ -328,6 +380,7 @@ fn collect_yards_with_clock(
         let current = now();
         if first.is_some() {
             yards.extend(collect_first_start(
+                &paths,
                 &yards_root,
                 name,
                 yard_id,
@@ -345,10 +398,9 @@ fn collect_yards_with_clock(
             &paths,
             &yards_root,
             reviews_root.as_ref(),
-            &services,
+            services,
             yard_id,
             limits,
-            current,
             overall_deadline,
         ) {
             yards.push(entry);
@@ -361,7 +413,6 @@ fn collect_yards_with_clock(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_one_yard(
     paths: &SandyardPaths,
     yards_root: &File,
@@ -369,7 +420,6 @@ fn collect_one_yard(
     services: &SandyardResult<HashMap<String, ServiceInfo>>,
     yard_id: YardId,
     limits: LsLimits,
-    started_yard: Instant,
     overall_deadline: Instant,
 ) -> Option<YardEntry> {
     let yard_path = paths.yard_dir(&yard_id);
@@ -399,10 +449,8 @@ fn collect_one_yard(
         }
     };
 
-    let (copies, copy_problems) = read_copies(&yard_dir, &yard_path);
-    problems.extend(copy_problems);
-    let (worktree, worktrees, worktree_made_safe, worktrees_made_safe) =
-        summarize_worktrees(&copies);
+    let mut copies = read_copies(&yard_dir, &yard_path);
+    problems.append(&mut copies.problems);
 
     let status = match inspect_run(
         paths,
@@ -423,6 +471,11 @@ fn collect_one_yard(
         RunStatus::Running { run_id, .. } | RunStatus::Stale { run_id, .. } => Some(run_id),
         RunStatus::Stopped => None,
     };
+    let primary = crate::yards::history(&yard_dir)
+        .ok()
+        .and_then(|history| copy_of_run(&copies.records, &history, active_run));
+    let (worktree, worktrees, worktree_made_safe, worktrees_made_safe) =
+        summarize_worktrees(&copies.records, primary);
     let (blocked_connections, blocked_connections_more) = count_blocked_connections(
         paths,
         &yard_dir,
@@ -433,22 +486,34 @@ fn collect_one_yard(
     );
 
     let review_repo_dir = paths.review_repo_dir(&yard_id);
-    let (unlanded_commits, review_dir_safe) =
-        match count_unlanded_commits(reviews_root, &review_repo_dir, &yard_id, &copies) {
-            UnlandedResult::Known(count) => (Some(count), true),
-            UnlandedResult::Unknown => (None, true),
-            UnlandedResult::Unsafe(msg) => {
-                problems.push(format!("review repository: {msg}"));
-                (None, false)
-            }
-        };
+    let questions = Questions {
+        received: &review_repo_dir,
+        deadline: overall_deadline,
+        meanwhile: &|_| (),
+    };
+    let (unlanded_commits, review_dir_safe) = match count_unlanded_commits(
+        reviews_root,
+        &questions,
+        &yard_id,
+        &yard_dir,
+        &copies,
+        || read_copies(&yard_dir, &yard_path),
+    ) {
+        UnlandedResult::Known(count) => (Some(count), true),
+        UnlandedResult::Unknown => (None, true),
+        UnlandedResult::Unsafe(msg) => {
+            problems.push(format!("review repository: {msg}"));
+            (None, false)
+        }
+    };
 
     let mut disk = compute_disk_bytes_with_limits(
         &yard_dir,
         if review_dir_safe { reviews_root } else { None },
         &yard_id,
         limits,
-        started_yard,
+        // What Git has needed before is not counted.
+        Instant::now(),
         overall_deadline,
         CountMode::Blocks,
     );
@@ -538,6 +603,7 @@ fn collect_one_yard(
             }
         };
 
+    let nobody_waits = run.as_ref().is_some_and(|run| nobody_waits(paths, run));
     Some(YardEntry {
         yard: yard_id,
         project,
@@ -551,6 +617,7 @@ fn collect_one_yard(
         state,
         reason,
         run,
+        nobody_waits,
         started_at,
         memory_bytes,
         memory_guaranteed_bytes,
@@ -564,10 +631,16 @@ fn collect_one_yard(
     })
 }
 
+const INTERRUPTED_MAY_HAVE_RUN: &str = "its first start was cut off, and its command may have run";
+// A deletion that stopped after the rename leaves the same folder.
+const INTERRUPTED_BEFORE_OR_DELETE: &str =
+    "its first start was cut off before its command ran, or its deletion stopped half-way";
+
 /// A first copy under its temporary name `name`. Its start goes on or was cut off. A yard that a
 /// command deletes is not shown, and neither is a folder without a `.lock`, whose start may just
 /// begin. Its folder is never followed when it is not private.
 fn collect_first_start(
+    paths: &SandyardPaths,
     yards_root: &File,
     name: &str,
     yard_id: YardId,
@@ -584,15 +657,19 @@ fn collect_first_start(
             let reason = format!("its {}", first_start_goes_on(&dir));
             (YardState::Starting, reason)
         }
-        (Unnamed::Rest, Ok(Some(_))) => (
-            YardState::Interrupted,
-            "its first start was cut off, and its command may have run".to_owned(),
-        ),
+        (Unnamed::Rest, Ok(Some(_))) => {
+            (YardState::Interrupted, INTERRUPTED_MAY_HAVE_RUN.to_owned())
+        }
         (Unnamed::Rest, _) => (
             YardState::Interrupted,
-            "its first start was cut off before its command ran".to_owned(),
+            INTERRUPTED_BEFORE_OR_DELETE.to_owned(),
         ),
     };
+    // Nobody else can stop this one, so only here a first start already shows its run.
+    let run = (state == YardState::Starting)
+        .then(|| run_in_the_lock(&dir))
+        .flatten()
+        .filter(|run| nobody_waits(paths, run));
     if started_yard >= overall_deadline {
         return Some(unknown_timed_out_yard(yard_id));
     }
@@ -624,7 +701,8 @@ fn collect_first_start(
         agent,
         state,
         reason: Some(reason),
-        run: None,
+        nobody_waits: run.is_some(),
+        run,
         started_at: None,
         memory_bytes: None,
         memory_guaranteed_bytes: None,
@@ -636,6 +714,27 @@ fn collect_first_start(
         disk_bytes: Some(disk.bytes),
         disk_bytes_more: disk.more,
     })
+}
+
+/// The run that has written its name into the lock file of this yard.
+fn run_in_the_lock(yard_dir: &File) -> Option<RunId> {
+    let lock = optional(yard_dir, ".lock").ok()??;
+    regular(&lock).ok()?;
+    let mut name = String::new();
+    let file = File::open(pinned(&lock)).ok()?;
+    file.take(MAX_LOCK_BYTES).read_to_string(&mut name).ok()?;
+    RunId::new(name).ok()
+}
+
+/// Whether the supervisor of this run has marked that the program is dead that waited for it.
+fn nobody_waits(paths: &SandyardPaths, run: &RunId) -> bool {
+    let mark = || {
+        let dir = optional_anchor(&paths.runtime_dir).ok()??;
+        private(&dir).ok()?;
+        let mark = paths.run_alone_path(run);
+        regular(&optional(&dir, mark.file_name()?.to_str()?).ok()??).ok()
+    };
+    mark().is_some()
 }
 
 /// The `ports` value for one yard, decided in one place from its `RunStatus`.
@@ -676,6 +775,7 @@ fn broken_unsafe_yard(yard: YardId, reason: String) -> YardEntry {
         state: YardState::Broken,
         reason: Some(reason),
         run: None,
+        nobody_waits: false,
         started_at: None,
         memory_bytes: None,
         memory_guaranteed_bytes: None,
@@ -703,6 +803,7 @@ fn unknown_timed_out_yard(yard: YardId) -> YardEntry {
         state: YardState::Unknown,
         reason: Some("overall time limit reached before this yard was inspected".to_owned()),
         run: None,
+        nobody_waits: false,
         started_at: None,
         memory_bytes: None,
         memory_guaranteed_bytes: None,
@@ -770,16 +871,44 @@ fn path_for_json(path: &Path) -> (String, bool) {
     }
 }
 
-fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<String>) {
+/// The notes of the copies of one yard.
+struct Copies {
+    records: Vec<CopyRecord>,
+    problems: Vec<String>,
+    /// Each copy has a note here, and it is the right one for the copy that is there now. Otherwise nobody
+    /// can say what waits in this yard.
+    is_whole: bool,
+}
+
+impl Copies {
+    fn are_as_in(&self, other: &Self) -> bool {
+        let notes = |copies: &Self| -> Vec<_> {
+            let notes = copies.records.iter();
+            notes.map(|c| (c.name.clone(), c.meta.clone())).collect()
+        };
+        self.is_whole && other.is_whole && notes(self) == notes(other)
+    }
+}
+
+fn read_copies(yard_dir: &File, yard_path: &Path) -> Copies {
     let mut records = Vec::new();
     let mut problems = Vec::new();
     let entry_names = match names(yard_dir) {
         Ok(entry_names) => entry_names,
         Err(e) => {
             problems.push(format!("cannot list yard folder: {}", e.message));
-            return (records, problems);
+            return Copies {
+                records,
+                problems,
+                is_whole: false,
+            };
         }
     };
+    let unsettled = entry_names.iter().any(|name| waits_for_its_copy(name));
+    let folders: Vec<String> = (entry_names.iter())
+        .filter(|name| name.starts_with("copy-") && !name.contains('.'))
+        .cloned()
+        .collect();
     for name in entry_names {
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
@@ -788,14 +917,14 @@ fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<Strin
             continue;
         }
         let meta_path = yard_path.join(&name);
-        let modified = match child(yard_dir, Path::new(&name)) {
-            Ok(file) => file.metadata().ok().and_then(|m| m.modified().ok()),
+        match child(yard_dir, Path::new(&name)) {
+            Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
                 problems.push(format!("{name}: {}", error(e).message));
                 continue;
             }
-        };
+        }
         let meta = match read_copy_metadata(&meta_path) {
             Ok(meta) => meta,
             Err(_) if meta_path.symlink_metadata().is_err() => continue,
@@ -810,16 +939,54 @@ fn read_copies(yard_dir: &File, yard_path: &Path) -> (Vec<CopyRecord>, Vec<Strin
             continue;
         }
         records.push(CopyRecord {
+            name: stem.to_owned(),
             worktree,
             worktree_made_safe,
             meta,
-            modified,
         });
     }
-    (records, problems)
+    let has_note = |folder: &String| records.iter().any(|copy| copy.name == *folder);
+    let is_whole = problems.is_empty() && !unsettled && folders.iter().all(has_note);
+    Copies {
+        records,
+        problems,
+        is_whole,
+    }
 }
 
-fn summarize_worktrees(copies: &[CopyRecord]) -> (Option<String>, Vec<String>, bool, Vec<bool>) {
+/// Like `result`, follow the name written at the start. A refusal can leave the only
+/// existing copy in a different worktree, or leave an older run in the right copy's note.
+fn copy_of_run<'a>(
+    copies: &'a [CopyRecord],
+    history: &crate::yards::History,
+    active: Option<&RunId>,
+) -> Option<&'a CopyRecord> {
+    let last = history.last_run();
+    if history.may_lack_a_run || (active.is_some() && active != last) {
+        return None;
+    }
+    let Some(run) = last else {
+        // A yard from before runs were recorded.
+        return match copies {
+            [only] => Some(only),
+            _ => None,
+        };
+    };
+    let name = crate::yards::last_run_copy(history)?;
+    // A conflicting note makes the path uncertain.
+    if copies
+        .iter()
+        .any(|c| c.name != name && c.meta.last_run.as_ref() == Some(run))
+    {
+        return None;
+    }
+    copies.iter().find(|c| c.name == name)
+}
+
+fn summarize_worktrees(
+    copies: &[CopyRecord],
+    primary: Option<&CopyRecord>,
+) -> (Option<String>, Vec<String>, bool, Vec<bool>) {
     let all: BTreeSet<&str> = copies.iter().map(|c| c.worktree.as_str()).collect();
     let worktrees: Vec<String> = all.iter().map(|s| (*s).to_owned()).collect();
     let worktrees_made_safe: Vec<bool> = all
@@ -830,11 +997,6 @@ fn summarize_worktrees(copies: &[CopyRecord]) -> (Option<String>, Vec<String>, b
                 .any(|c| c.worktree == *wt && c.worktree_made_safe)
         })
         .collect();
-    let primary = copies.iter().max_by(|a, b| {
-        a.modified
-            .cmp(&b.modified)
-            .then_with(|| b.worktree.cmp(&a.worktree))
-    });
     let worktree = primary.map(|c| c.worktree.clone());
     let worktree_made_safe = primary.is_some_and(|c| c.worktree_made_safe);
     (worktree, worktrees, worktree_made_safe, worktrees_made_safe)
@@ -1028,16 +1190,6 @@ fn parse_service_info(reply: &str) -> Option<ServiceInfo> {
     })
 }
 
-fn available_memory_bytes() -> Option<u64> {
-    fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|v| v.trim().strip_suffix(" kB"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .and_then(|v| v.checked_mul(1024))
-}
-
 /// Estimates how many more yards with default limits fit right now, without holding the start
 /// lock. Returns `None` if user systemd, rules, host capacity, or a living yard's limit cannot be
 /// determined.
@@ -1048,21 +1200,49 @@ fn compute_more_yards_fit(
     let services = services?;
     let rules = crate::rules::load_rules_of_the_files(paths, None).ok()?;
     let shared = crate::budget::limits(&rules).ok()?;
-    let available = available_memory_bytes()?;
-    more_yards_fit_from(services.values(), &rules.limits, &shared, available)
+    let free = crate::memory::Free::now().ok()?;
+    let dir = crate::service::slice_dir().ok()?;
+    more_yards_fit_in(&dir, services, &rules.limits, &shared, &free)
+}
+
+fn more_yards_fit_in(
+    dir: &Path,
+    services: &HashMap<String, ServiceInfo>,
+    default_limits: &crate::types::YardLimits,
+    shared: &crate::types::SharedLimits,
+    free: &crate::memory::Free,
+) -> Option<u64> {
+    // A held group keeps its part, as a start counts it. Only those that a start counts are known.
+    let ended =
+        |s: &&ServiceInfo| matches!(&*s.active_state, "failed" | "inactive") && s.job.is_empty();
+    let counted = services
+        .values()
+        .filter(|s| s.slice == crate::budget::SLICE && !ended(s));
+    let counted: HashSet<_> = counted.map(|s| s.id.as_str()).collect();
+    // A start can create a missing slice. It cannot change a running slice's memory
+    // limit to match an edit of the rules, even if the new limit would leave room.
+    if !counted.is_empty() || dir.try_exists().ok()? {
+        crate::budget::verify_memory(dir, shared).ok()?;
+    }
+    let (held, groups) = crate::budget::held_beside(dir, &counted);
+    let used = crate::budget::yard_count(&counted) + groups;
+    let places = crate::memory::MOST_YARDS.saturating_sub(used);
+    let fit = more_yards_fit_from(services.values(), held, default_limits, shared, free)?;
+    Some(fit.min(places as u64))
 }
 
 fn more_yards_fit_from<'a>(
     services: impl IntoIterator<Item = &'a ServiceInfo>,
+    held: u64,
     default_limits: &crate::types::YardLimits,
     shared: &crate::types::SharedLimits,
-    available_bytes: u64,
+    free: &crate::memory::Free,
 ) -> Option<u64> {
     let part = shared.part_of(default_limits.memory_bytes);
     if part == 0 {
         return None;
     }
-    let mut taken: u64 = 0;
+    let mut taken = held;
     for svc in services {
         if svc.slice != crate::budget::SLICE {
             continue;
@@ -1077,7 +1257,11 @@ fn more_yards_fit_from<'a>(
         taken = taken.checked_add(guaranteed)?;
     }
     let by_slice = shared.max_memory_bytes.saturating_sub(taken) / part;
-    let by_computer = available_bytes / part;
+    // Each start looks at what those before it leave.
+    let by_computer = match free.usable.checked_sub(free.for_a_start(part)) {
+        Some(more) => 1 + more / part,
+        None => 0,
+    };
     Some(by_slice.min(by_computer))
 }
 
@@ -1120,7 +1304,7 @@ fn count_blocked_connections(
     let count = crate::result::blocked_connections(&log.events);
     let has_end = |event: &LogEvent| matches!(event, LogEvent::End { .. });
     let more = match is_running && !log.events.iter().any(has_end) {
-        true => !log.problems.is_empty(),
+        true => !log.problems.is_empty() || crate::result::has_missing_events_notice(&log.events),
         false => crate::result::may_lack_connections(&log),
     };
     (Some(count), more)
@@ -1146,21 +1330,26 @@ fn start_time_from_log(
     run_id: &RunId,
     yard_id: &YardId,
 ) -> Option<Timestamp> {
+    let (yard, time) = logged_start(paths, run_id, MAX_LOG_HEADER_BYTES)?;
+    (yard == *yard_id).then_some(time)
+}
+
+fn logged_start(paths: &SandyardPaths, run_id: &RunId, limit: u64) -> Option<(YardId, Timestamp)> {
     let name = format!("{}.jsonl", run_id.as_str());
     let checked = open_checked_file(&paths.logs_dir, Path::new(&name), true).ok()?;
+    let file = File::open(checked.fd_path()).ok()?;
     let mut bytes = Vec::new();
-    File::open(checked.fd_path())
-        .and_then(|file| file.take(MAX_LOG_HEADER_BYTES).read_to_end(&mut bytes))
+    io::BufReader::new(file.take(limit))
+        .read_until(b'\n', &mut bytes)
         .ok()?;
-    let end = bytes.iter().position(|&b| b == b'\n')?;
-    let event: LogEvent = serde_json::from_slice(&bytes[..end]).ok()?;
+    let event: LogEvent = serde_json::from_slice(bytes.strip_suffix(b"\n")?).ok()?;
     match event {
         LogEvent::Start {
             time,
             run_id: log_run,
             yard: log_yard,
             ..
-        } if log_run == *run_id && log_yard == *yard_id => Some(time),
+        } if log_run == *run_id => Some((log_yard, time)),
         _ => None,
     }
 }
@@ -1201,14 +1390,18 @@ fn validated_cgroup_dir(group: &str, unit: &str) -> Option<PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(relative))
 }
 
-/// Counts commits not yet landed in the receiving repository ONLY. Never executes Git in a yard's
-/// copy or in the owner's project. Returns `Unknown` before the first `sandyard diff` or when Git
-/// cannot read the receiving repository.
+/// Counts the commits of the agent that the owner's branch does not have, in the receiving repository
+/// ONLY, see [`Questions::count`]. Never executes Git in a yard's copy.
+///
+/// Everything that is not proven is `Unknown`: before the first `diff`, after one that failed at its end,
+/// after work that none has shown, when a landing is not sure, and when Git cannot read something.
 fn count_unlanded_commits(
     reviews_root: Option<&File>,
-    review_repo_dir: &Path,
+    git: &Questions,
     yard_id: &YardId,
-    copies: &[CopyRecord],
+    yard_dir: &File,
+    copies: &Copies,
+    read_again: impl FnOnce() -> Copies,
 ) -> UnlandedResult {
     let Some(reviews_root) = reviews_root else {
         return UnlandedResult::Unknown;
@@ -1221,68 +1414,243 @@ fn count_unlanded_commits(
     if let Err(e) = private(&review_dir) {
         return UnlandedResult::Unsafe(e.message);
     }
+    let count = || {
+        if !copies.is_whole {
+            return None;
+        }
+        let mark = folder_mark(&review_dir)?;
+        let count = git.count(&mark, yard_dir, &copies.records)?;
+        // A `diff`, a `land` or a start can have come in between, also between two notes. No mark ever comes
+        // back.
+        let now = child(reviews_root, Path::new(yard_id.as_str())).ok()?;
+        let is_same = folder_mark(&now)? == mark && copies.are_as_in(&read_again());
+        is_same.then_some(count)
+    };
+    count().map_or(UnlandedResult::Unknown, UnlandedResult::Known)
+}
 
-    let Ok(parsed) = SafeGit::own(review_repo_dir)
-        .args([
-            "rev-parse",
-            "refs/heads/base^{commit}",
-            "refs/heads/review^{commit}",
-        ])
-        .run()
-    else {
-        return UnlandedResult::Unknown;
+/// The number of one yard, with this time for all of it, and with something that happens meanwhile.
+#[cfg(test)]
+pub(crate) fn count_with(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    limit: Duration,
+    meanwhile: &dyn Fn(Moment),
+) -> Option<u64> {
+    let yard_path = paths.yard_dir(yard);
+    let yard_dir = crate::folders::anchor(&yard_path).unwrap();
+    let reviews_root = crate::folders::anchor(&paths.reviews_dir).unwrap();
+    let git = Questions {
+        received: &paths.review_repo_dir(yard),
+        deadline: Instant::now() + limit,
+        meanwhile,
     };
-    if parsed.status_code != 0 {
-        return UnlandedResult::Unknown;
+    let copies = read_copies(&yard_dir, &yard_path);
+    meanwhile(Moment::Notes);
+    let again = || read_copies(&yard_dir, &yard_path);
+    match count_unlanded_commits(Some(&reviews_root), &git, yard, &yard_dir, &copies, again) {
+        UnlandedResult::Known(count) => Some(count),
+        _ => None,
     }
-    let Ok(text) = std::str::from_utf8(&parsed.stdout) else {
-        return UnlandedResult::Unknown;
-    };
-    let mut lines = text.lines();
-    let (Some(base), Some(review), None) = (lines.next(), lines.next(), lines.next()) else {
-        return UnlandedResult::Unknown;
-    };
-    if !is_oid(base) || !is_oid(review) {
-        return UnlandedResult::Unknown;
-    }
-    if base == review || copies.iter().any(|copy| copy.meta.base_commit == review) {
-        return UnlandedResult::Known(0);
-    }
+}
 
-    let mut excluded: Vec<&str> = vec![base];
-    for copy in copies {
-        let candidate = copy.meta.base_commit.as_str();
-        if candidate != base && is_oid(candidate) && !excluded.contains(&candidate) {
-            let check = SafeGit::own(review_repo_dir)
-                .args([
-                    "rev-parse",
-                    "-q",
-                    "--verify",
-                    &format!("{candidate}^{{commit}}"),
-                ])
-                .run();
-            if check.is_ok_and(|out| out.status_code == 0) {
-                excluded.push(candidate);
+/// Between two looks at a yard, where somebody can change it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Moment {
+    /// The notes of the copies are read.
+    #[cfg(test)]
+    Notes,
+    /// The ends of the agent's branches are read, and none of the owner's.
+    Ends,
+    /// All ends are compared, and none is read again.
+    Compared,
+}
+
+/// What `ls` asks Git about one yard.
+struct Questions<'a> {
+    /// The receiving repository. It borrows the objects of the owner's project.
+    received: &'a Path,
+    /// The end of the whole listing.
+    deadline: Instant,
+    /// Only a test does something here.
+    meanwhile: &'a dyn Fn(Moment),
+}
+
+impl Questions<'_> {
+    /// How many commits of the agent the owner's branch does not have, as it is at this moment. There is a
+    /// number only when all of it is proven now, because a note can be about something that has changed:
+    ///
+    /// - The folder with this mark is from the last finished `diff` of exactly one of the copies.
+    /// - A copy counts as 0 when the owner's branch has the end of the agent's branch and everything that
+    ///   its note names as shown.
+    /// - At most one copy has more, and then its `diff` has shown exactly that end.
+    /// - No branch has moved until all of them were compared.
+    fn count(&self, mark: &str, yard_dir: &File, copies: &[CopyRecord]) -> Option<u64> {
+        // What the notes alone can say comes first, because it needs no Git.
+        let is_open =
+            |meta: &CopyMetadata| meta.landing_started.is_some() || meta.landing_unsure.is_some();
+        let shown_by = |copy: &&CopyRecord| {
+            let shown = copy.meta.finished_review.as_ref();
+            shown.is_some_and(|shown| shown.mark == mark)
+        };
+        let mut marked = copies.iter().filter(shown_by);
+        let last = marked.next()?;
+        if marked.next().is_some()
+            || last.meta.finished_review.as_ref()?.copy != last.name
+            || copies.iter().any(|copy| is_open(&copy.meta))
+        {
+            return None;
+        }
+
+        let read_ends = || -> Option<Vec<String>> {
+            let ends = copies.iter().map(|copy| end_of_copy(yard_dir, copy));
+            ends.collect()
+        };
+        let agents = read_ends()?;
+        (self.meanwhile)(Moment::Ends);
+        let (mut all, mut owners) = (0, Vec::new());
+        for (copy, end) in copies.iter().zip(&agents) {
+            let meta = &copy.meta;
+            // Each belongs into the owner's branch for which it was shown.
+            let mut waits = BTreeMap::from([(&*meta.branch, BTreeSet::from([&**end]))]);
+            if let Some(shown) = &meta.finished_review {
+                waits.entry(&shown.branch).or_default().insert(&shown.end);
+            }
+            // An older Sandyard has written only this.
+            if let Some(reviewed) = &meta.reviewed_commit {
+                let branch = meta.reviewed_branch.as_ref().unwrap_or(&meta.branch);
+                waits.entry(branch).or_default().insert(reviewed);
+            }
+            let reviewed = std::ptr::eq(copy, last)
+                && waits.len() == 1
+                && waits.values().all(|ends| ends.len() == 1);
+            for (branch, ends) in waits {
+                let there = self.end_of_owner(meta, branch)?;
+                if !reviewed {
+                    if self.missing(&ends, &there)? != 0 {
+                        return None;
+                    }
+                } else if end != &there {
+                    // Taking back a landing can leave reviewed work. Going
+                    // further back would count the owner's own commits too.
+                    let base = match &meta.landed {
+                        Some(last) if last.to == meta.base_commit => &last.from,
+                        _ => &meta.base_commit,
+                    };
+                    // A diff after a partial reset can put the review base
+                    // inside this landing. Even if the owner then squashes
+                    // those commits, we still know where the landing began.
+                    let reviewed_landing = || {
+                        meta.landed.as_ref().is_some_and(|last| {
+                            last.to == *end
+                                && self.includes(end, &meta.base_commit)
+                                && self.includes(&meta.base_commit, &last.from)
+                                && self.includes(&there, &last.from)
+                        })
+                    };
+                    // Check before walking a possibly long range after a reset.
+                    // Even if a shallow history hides the base, the owner's
+                    // branch can still prove zero by containing the end.
+                    if self.includes(&there, base) || reviewed_landing() {
+                        all = self.missing(&ends, &there)?;
+                    } else if !self.includes(&there, end) {
+                        return None;
+                    }
+                }
+                owners.push((meta, branch, there));
             }
         }
+        (self.meanwhile)(Moment::Compared);
+        let stays = |(meta, branch, there): &(&CopyMetadata, &str, String)| {
+            self.end_of_owner(meta, branch).as_ref() == Some(there)
+        };
+        let is_same = read_ends()? == agents && owners.iter().all(stays);
+        (is_same && Instant::now() < self.deadline).then_some(all)
     }
 
-    let mut args = vec!["rev-list", "--count", review, "--not"];
-    args.extend(excluded);
-    args.push("--");
-    let Ok(counted) = SafeGit::own(review_repo_dir).args(args).run() else {
-        return UnlandedResult::Unknown;
+    fn end_of_owner(&self, meta: &CopyMetadata, branch: &str) -> Option<String> {
+        let name = format!("refs/heads/{branch}^{{commit}}");
+        let args = ["rev-parse", "-q", "--verify", &name];
+        self.answer(SafeGit::owner(&meta.place).args(args))
+            .filter(|end| is_oid(end))
+    }
+
+    fn includes(&self, tip: &str, commit: &str) -> bool {
+        let args = ["merge-base", "--is-ancestor", commit, tip];
+        tip == commit
+            || is_oid(commit)
+                && self
+                    .answer(SafeGit::own(self.received).args(args))
+                    .is_some()
+    }
+
+    /// How many commits these ends have that this commit does not have.
+    fn missing(&self, ends: &BTreeSet<&str>, there: &str) -> Option<u64> {
+        if ends.iter().all(|end| *end == there) {
+            return Some(0);
+        }
+        if !ends.iter().all(|end| is_oid(end)) {
+            return None;
+        }
+        let count = SafeGit::own(self.received)
+            .args(["rev-list", "--count"])
+            .args(ends)
+            .args(["--not", there, "--"]);
+        self.answer(count)?.parse().ok()
+    }
+
+    fn answer(&self, git: SafeGit) -> Option<String> {
+        let answer = self.reply(git)?;
+        let text = String::from_utf8(answer.stdout).ok()?;
+        (answer.status_code == 0).then(|| text.trim().to_owned())
+    }
+
+    fn reply(&self, git: SafeGit) -> Option<crate::types::SafeGitOutput> {
+        // Git runs several times for one question, so each of them gets the same end and not the same time.
+        // The time limit still ends each of them when `ls` itself stands still, for example after Ctrl-Z.
+        let end = self.deadline.min(Instant::now() + GIT_TIME);
+        let in_time = || match Instant::now() < end {
+            true => Ok(()),
+            false => Err(Refusal::new(RefusalKind::GitFailed, "Git took too long.")),
+        };
+        git.time_limit(GIT_TIME).check(&in_time).run().ok()
+    }
+}
+
+/// Where the branch of this copy ends, if the agent works on that branch. Everything here belongs to the
+/// agent, so no Git runs on it. Whatever does not look as usual is not known.
+fn end_of_copy(yard_dir: &File, copy: &CopyRecord) -> Option<String> {
+    let folder = child(yard_dir, Path::new(&copy.name)).ok()?;
+    let git = child(&folder, Path::new(".git")).ok()?;
+    let read = |name: &str, limit: u64| -> io::Result<String> {
+        let file = child(&git, Path::new(name))?;
+        // A pipe would hold `ls` up.
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut text = String::new();
+        let file = File::open(pinned(&file))?;
+        match file.take(limit + 1).read_to_string(&mut text)? as u64 > limit {
+            true => Err(ErrorKind::InvalidData.into()),
+            false => Ok(text),
+        }
     };
-    if counted.status_code != 0 {
-        return UnlandedResult::Unknown;
+    let branch = format!("refs/heads/{}", copy.meta.branch);
+    // Git takes away only these spaces, and others can belong to the name of another branch.
+    if read("HEAD", 4096).ok()?.trim_ascii_end() != format!("ref: {branch}") {
+        return None;
     }
-    match std::str::from_utf8(counted.stdout.trim_ascii())
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        Some(count) => UnlandedResult::Known(count),
-        None => UnlandedResult::Unknown,
-    }
+    let end = match read(&branch, 4096) {
+        Ok(end) => end.trim_ascii_end().to_owned(),
+        // Git has put it together with the others.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let all = read("packed-refs", MAX_PACKED_REFS).ok()?;
+            let mut lines = all.lines().filter_map(|line| line.split_once(' '));
+            lines.find(|(_, name)| *name == branch)?.0.to_owned()
+        }
+        Err(_) => return None,
+    };
+    is_oid(&end).then_some(end)
 }
 
 fn is_oid(text: &str) -> bool {
@@ -1410,7 +1778,10 @@ pub fn format_table(output: &LsOutput) -> String {
     if output.yards.is_empty() {
         return "No yards. A yard is made by the first `sandyard run` in a Git project, for example `sandyard run claude` or `sandyard run -- COMMAND`.\n".to_owned();
     }
-    let show_reason = output.yards.iter().any(|entry| entry.reason.is_some());
+    let show_reason = output
+        .yards
+        .iter()
+        .any(|entry| entry.reason.is_some() || entry.nobody_waits);
     // Without the column every yard with a run has no open port, so a list that is not known
     // brings it in as well.
     let show_ports = output.yards.iter().any(|entry| match &entry.ports {
@@ -1453,7 +1824,9 @@ pub fn format_table(output: &LsOutput) -> String {
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(output.yards.len());
     for entry in &output.yards {
         let disk_cell = match entry.disk_bytes {
-            Some(bytes) if entry.disk_bytes_more => format!(">{}", format_bytes(bytes)),
+            Some(bytes) if entry.disk_bytes_more => {
+                format!(">={}", format_bytes_lower_bound(bytes))
+            }
             Some(bytes) => format_bytes(bytes),
             None => "-".to_owned(),
         };
@@ -1496,12 +1869,13 @@ pub fn format_table(output: &LsOutput) -> String {
             row.push(format_worktrees_cell(entry));
         }
         if show_reason {
-            row.push(
-                entry
-                    .reason
-                    .as_deref()
-                    .map_or_else(|| "-".to_owned(), shown_reason),
-            );
+            let reason = entry.reason.as_deref().map(shown_reason);
+            let alone = entry.nobody_waits.then(|| NOBODY_WAITS.to_owned());
+            let all: Vec<_> = alone.into_iter().chain(reason).collect();
+            row.push(match all.is_empty() {
+                true => "-".to_owned(),
+                false => all.join("; "),
+            });
         }
         rows.push(row);
     }
@@ -1525,6 +1899,8 @@ pub fn format_table(output: &LsOutput) -> String {
             .filter(|entry| entry.state == YardState::Starting)
             .count();
         out.push_str(&format_fit_line(fit, starting));
+    } else {
+        out.push_str("Sandyard cannot estimate how many more yards fit.\n");
     }
     out
 }
@@ -1723,6 +2099,29 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a byte count rounded down to one decimal place in binary units (`B`, `KiB`, `MiB`,
+/// `GiB`) so a partial total never prints higher than `bytes`.
+pub fn format_bytes_lower_bound(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        floor_one_decimal(bytes, KIB, "KiB")
+    } else if bytes < GIB {
+        floor_one_decimal(bytes, MIB, "MiB")
+    } else {
+        floor_one_decimal(bytes, GIB, "GiB")
+    }
+}
+
+/// One decimal rounded down so the printed value never exceeds `bytes`.
+fn floor_one_decimal(bytes: u64, unit: u64, name: &str) -> String {
+    let tenths = (u128::from(bytes) * 10) / u128::from(unit);
+    format!("{}.{} {name}", tenths / 10, tenths % 10)
+}
+
 /// One decimal, and the next unit when that rounding would print 1024.0 of this one.
 fn one_decimal(bytes: u64, unit: u64, name: &str, next: u64, next_name: &str) -> String {
     let shown = format!("{:.1}", bytes as f64 / unit as f64);
@@ -1751,6 +2150,103 @@ mod tests {
         jsonschema::validator_for(&schema).unwrap()
     }
 
+    #[test]
+    fn generated_yard_paths_survive_json_and_fit_the_table() {
+        use crate::generated::{Inputs, checked_json, plain};
+
+        let mut inputs = Inputs::new();
+        let validator = schema_validator();
+        for _ in 0..192 {
+            let mut output = golden_fixture();
+            let entry = &mut output.yards[0];
+            let path = format!("/project/{}", inputs.text());
+            entry.project = Some(path.clone());
+            entry.started_at = Some(inputs.time());
+            entry.disk_bytes = Some(inputs.number());
+            inputs.case((&path, entry.started_at, entry.disk_bytes));
+            let wire = to_line(&output).unwrap();
+            let data = checked_json(&validator, &wire);
+            assert_eq!(data["yards"][0]["project"], path);
+            assert_eq!(serde_json::from_value::<LsOutput>(data).unwrap(), output);
+            let table = format_table(&output);
+            for line in table.split('\n') {
+                plain(line);
+            }
+            assert_eq!(table.lines().count(), output.yards.len() + 2);
+            assert!(table.lines().nth(1).unwrap().contains(&escape_cell(&path)));
+
+            let mut arbitrary = vec![b'/', 0xff];
+            arbitrary.extend(inputs.bytes());
+            inputs.case(&arbitrary);
+            let (safe, already) = path_for_json(Path::new(OsStr::from_bytes(&arbitrary)));
+            assert!(already);
+            assert!(safe.starts_with(r"/\xff"));
+            let entry = &mut output.yards[0];
+            entry.project = Some(safe.clone());
+            entry.project_made_safe = already;
+            let table = format_table(&output);
+            let row = table.lines().nth(1).unwrap();
+            plain(row);
+            assert!(row.contains(&escape_already_escaped(&safe, 200)));
+
+            let width = inputs.pick(&[5, 199, 200, 201, 240]);
+            let mut raw = vec![b'/', 0xff];
+            raw.resize(width - 3, b'x');
+            inputs.case((r"/\xff", "x", width - 5));
+            let (escaped, already) = path_for_json(Path::new(OsStr::from_bytes(&raw)));
+            assert!(already);
+            assert_eq!(escaped, format!(r"/\xff{}", "x".repeat(width - 5)));
+            let entry = &mut output.yards[0];
+            entry.project = Some(escaped);
+            entry.project_made_safe = already;
+            let mut expected = format!(r"/\xff{}", "x".repeat(width.min(200) - 5));
+            if width > 200 {
+                expected += &format!("\\…({} more bytes)", width - 200);
+            }
+            let table = format_table(&output);
+            assert!(
+                table.lines().nth(1).unwrap().contains(&expected),
+                "{table:?}"
+            );
+
+            let first = format!("/{}", "x".repeat(182 + inputs.below(17)));
+            let rest = 1 + inputs.below(5);
+            inputs.case((first.len(), rest));
+            let entry = &mut output.yards[0];
+            entry.worktrees = vec![first.clone()];
+            entry.worktrees.resize(rest + 1, "/other".into());
+            assert_eq!(
+                format_worktrees_cell(entry),
+                format!("{first}, … (+{rest} more)")
+            );
+        }
+    }
+
+    #[test]
+    fn generated_table_cells_align_by_columns() {
+        let mut inputs = crate::generated::Inputs::new();
+        for _ in 0..512 {
+            let mut pieces = Vec::new();
+            for _ in 0..inputs.below(64) {
+                pieces.push(inputs.pick(&[
+                    ("a", 1_usize),
+                    ("é", 1),
+                    ("e\u{301}", 1),
+                    ("界", 2),
+                    ("🦀", 2),
+                    ("한", 2),
+                ]));
+            }
+            inputs.compare("columns", &pieces, |parts| {
+                let name: String = parts.iter().map(|&(letters, _)| letters).collect();
+                let columns: usize = parts.iter().map(|&(_, width)| width).sum();
+                let mut row = String::new();
+                write_row(&mut row, &[name.clone(), "end".into()], &[128, 3]);
+                (row, format!("{name}{}end\n", " ".repeat(130 - columns)))
+            });
+        }
+    }
+
     fn golden_fixture() -> LsOutput {
         LsOutput {
             yards: vec![
@@ -1767,6 +2263,7 @@ mod tests {
                     state: YardState::Running,
                     reason: None,
                     run: Some(RunId::new("run-1").unwrap()),
+                    nobody_waits: false,
                     started_at: Some(Timestamp::parse_rfc3339("2026-12-15T01:02:03.456Z").unwrap()),
                     memory_bytes: Some(20 * 1024 * 1024),
                     memory_guaranteed_bytes: Some(768 * 1024 * 1024),
@@ -1794,6 +2291,7 @@ mod tests {
                     state: YardState::Stopped,
                     reason: None,
                     run: None,
+                    nobody_waits: false,
                     started_at: None,
                     memory_bytes: None,
                     memory_guaranteed_bytes: None,
@@ -1821,6 +2319,7 @@ mod tests {
                             .into(),
                     ),
                     run: Some(RunId::new("run-9").unwrap()),
+                    nobody_waits: false,
                     started_at: Some(Timestamp::parse_rfc3339("2026-12-15T00:10:00.000Z").unwrap()),
                     memory_bytes: Some(8 * 1024 * 1024),
                     memory_guaranteed_bytes: None,
@@ -1845,6 +2344,7 @@ mod tests {
                     state: YardState::Broken,
                     reason: Some("expected private directory (0700)".into()),
                     run: None,
+                    nobody_waits: false,
                     started_at: None,
                     memory_bytes: None,
                     memory_guaranteed_bytes: None,
@@ -1871,6 +2371,7 @@ mod tests {
                         "overall time limit reached before this yard was inspected".into(),
                     ),
                     run: None,
+                    nobody_waits: false,
                     started_at: None,
                     memory_bytes: None,
                     memory_guaranteed_bytes: None,
@@ -1902,22 +2403,22 @@ mod tests {
 
         let expected = concat!(
             r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
-            r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":524288,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":20971520,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"#,
+            r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":524288,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":20971520,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"nobody_waits":false,"#,
             r#""ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/alpha","reason":null,"run":"run-1","started_at":"2026-12-15T01:02:03.456Z","#,
             r#""state":"running","unlanded_commits":2,"worktree":"/projects/alpha","#,
             r#""worktrees":["/projects/alpha"],"yard":"yard-1"},"#,
-            r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":4096,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":4096,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
             r#""ports":[],"project":"/projects/beta","reason":null,"run":null,"started_at":null,"#,
             r#""state":"stopped","unlanded_commits":null,"worktree":"/projects/beta-wt","#,
             r#""worktrees":["/projects/beta","/projects/beta-wt"],"yard":"claude-1"},"#,
-            r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":8192,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":8388608,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":8192,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":8388608,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
             r#""ports":null,"project":"/projects/gamma","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
             r#""run":"run-9","started_at":"2026-12-15T00:10:00.000Z","state":"stale","unlanded_commits":0,"#,
             r#""worktree":"/projects/gamma","worktrees":["/projects/gamma"],"yard":"stale-1"},"#,
-            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
             r#""ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
             r#""state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"broken-1"},"#,
-            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+            r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
             r#""ports":null,"project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
             r#""state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"unknown-1"}]}"#,
             "\n"
@@ -1940,6 +2441,7 @@ mod tests {
             reason: None,
             run: matches!(state, YardState::Running | YardState::Stale)
                 .then(|| RunId::new("run-1").unwrap()),
+            nobody_waits: false,
             started_at: None,
             memory_bytes: None,
             memory_guaranteed_bytes: None,
@@ -2340,10 +2842,16 @@ mod tests {
             );
         }
 
-        // worktree / worktrees mismatch in both directions fails.
+        // A first start in a second worktree may stop before it has a copy.
         let mut wt_null_with_list = base.clone();
         wt_null_with_list["yards"][0]["worktree"] = Value::Null;
-        assert!(!validator.is_valid(&wt_null_with_list));
+        assert!(validator.is_valid(&wt_null_with_list));
+
+        // With several worktrees, `ls` may not know which one the last run used.
+        assert_eq!(base["yards"][1]["worktrees"].as_array().unwrap().len(), 2);
+        let mut wt_null_with_two = base.clone();
+        wt_null_with_two["yards"][1]["worktree"] = Value::Null;
+        assert!(validator.is_valid(&wt_null_with_two));
 
         let mut wt_set_with_empty = base.clone();
         wt_set_with_empty["yards"][3]["worktree"] = json!("/projects/ghost");
@@ -2406,11 +2914,13 @@ mod tests {
                 given: Vec::new(),
                 taken_over: Vec::new(),
                 told: Vec::new(),
+                finished_review: None,
                 uncommitted_excluded: Vec::new(),
                 secret_warnings: Vec::new(),
                 has_submodules: false,
                 has_git_lfs: false,
                 neutral_author: false,
+                last_run: None,
             };
             write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
         }
@@ -2463,7 +2973,7 @@ mod tests {
         assert!(table.contains("2026-12-15T01:02:03.456Z"));
         assert!(table.contains("20.0 MiB"));
         assert!(table.contains("512.0 KiB"));
-        assert!(table.contains(">8.0 KiB"));
+        assert!(table.contains(">=8.0 KiB"));
         assert!(table.contains("claude-1"));
         assert!(table.contains("stopped"));
         assert!(table.contains("stale-1"));
@@ -2610,6 +3120,7 @@ mod tests {
                     state: YardState::Stopped,
                     reason: None,
                     run: None,
+                    nobody_waits: false,
                     started_at: None,
                     memory_bytes: None,
                     memory_guaranteed_bytes: None,
@@ -2634,6 +3145,7 @@ mod tests {
                     state: YardState::Stopped,
                     reason: None,
                     run: None,
+                    nobody_waits: false,
                     started_at: None,
                     memory_bytes: None,
                     memory_guaranteed_bytes: None,
@@ -2847,8 +3359,8 @@ mod tests {
 
             let table = format_table(&list);
             assert!(
-                table.contains('>'),
-                "{label} must show '>' prefix in table:\n{table}"
+                table.contains(">="),
+                "{label} must show '>=' prefix in table:\n{table}"
             );
         }
     }
@@ -2915,6 +3427,34 @@ mod tests {
             locked_entry.disk_bytes_more,
             "unreadable subdirectory must set disk_bytes_more=true"
         );
+    }
+
+    #[test]
+    fn a_list_without_an_answer_of_systemd_says_why() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        ensure_private_dir(&paths.yards_dir).unwrap();
+        let silent = Err(refuse("User systemd is unavailable.").with_hint("Set the folder."));
+        let known = Ok(HashMap::new());
+        let list = |json, services: &_| {
+            let (mut out, mut notes) = (Vec::new(), Vec::new());
+            write_list(&paths, json, services, &mut out, &mut notes).unwrap();
+            let [out, notes] = [out, notes].map(|text| String::from_utf8(text).unwrap());
+            (out, notes)
+        };
+        // Without a yard nothing is missing in the list.
+        assert_eq!(list(false, &silent).1, "");
+        write_valid_yard(&paths, "one", "/projects/one", Some("/projects/one"), "");
+        let (table, notes) = list(false, &silent);
+        assert_eq!(
+            notes,
+            "The list lacks what only systemd knows, such as the memory of a yard. User systemd is \
+             unavailable.\nSet the folder.\n"
+        );
+        // The list itself is the same, and so is what a program reads.
+        assert!(table.contains("one"), "{table}");
+        assert_eq!(list(false, &known).1, "");
+        assert_eq!(list(true, &silent).1, "");
     }
 
     #[test]
@@ -3157,11 +3697,13 @@ ActiveEnterTimestamp=@1797296523\n";
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
+            finished_review: None,
             uncommitted_excluded: Vec::new(),
             secret_warnings: Vec::new(),
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         };
         write_copy_metadata(&yard_dir.join("copy-wt1.json"), &meta).unwrap();
 
@@ -3304,6 +3846,45 @@ ActiveEnterTimestamp=@1797296523\n";
         assert_eq!(format_bytes(1024 * 1024 * 1024 - 1), "1.0 GiB");
     }
 
+    #[test]
+    fn partial_disk_totals_round_down_inclusively_and_keep_raw_json_bytes() {
+        let gib_plus_64_mib = (1_u64 << 30) + (64_u64 << 20);
+        assert_eq!(format_bytes(gib_plus_64_mib), "1.1 GiB");
+        assert_eq!(format_bytes_lower_bound(gib_plus_64_mib), "1.0 GiB");
+        assert_eq!(format_bytes_lower_bound(8192), "8.0 KiB");
+        assert_eq!(format_bytes_lower_bound(1024 * 1024 - 1), "1023.9 KiB");
+        assert_eq!(format_bytes_lower_bound(0), "0 B");
+
+        let mut partial = ports_entry("partial-1", YardState::Stopped, Some(vec![]));
+        partial.disk_bytes = Some(gib_plus_64_mib);
+        partial.disk_bytes_more = true;
+        let mut exact = ports_entry("exact-1", YardState::Stopped, Some(vec![]));
+        exact.disk_bytes = Some(gib_plus_64_mib);
+        exact.disk_bytes_more = false;
+        let mut equal = ports_entry("equal-1", YardState::Stopped, Some(vec![]));
+        equal.disk_bytes = Some(8192);
+        equal.disk_bytes_more = true;
+        let output = LsOutput {
+            yards: vec![partial, exact, equal],
+            more_yards_fit: None,
+        };
+
+        let table = format_table(&output);
+        let row = |name: &str| table.lines().find(|line| line.starts_with(name)).unwrap();
+        assert!(row("partial-1").contains(">=1.0 GiB"), "{table}");
+        assert!(!row("partial-1").contains("1.1 GiB"), "{table}");
+        assert!(row("exact-1").contains("1.1 GiB"), "{table}");
+        assert!(!row("exact-1").contains(">="), "{table}");
+        assert!(row("equal-1").contains(">=8.0 KiB"), "{table}");
+
+        let line = to_line(&output).unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["yards"][0]["disk_bytes"], json!(gib_plus_64_mib));
+        assert_eq!(value["yards"][0]["disk_bytes_more"], json!(true));
+        assert_eq!(value["yards"][1]["disk_bytes"], json!(gib_plus_64_mib));
+        assert_eq!(value["yards"][1]["disk_bytes_more"], json!(false));
+    }
+
     const UNSEEN_SIGNS: [char; 6] = [
         '\u{200d}', // joins
         '\u{2800}', // Braille blank
@@ -3422,11 +4003,13 @@ ActiveEnterTimestamp=@1797296523\n";
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
+            finished_review: None,
             uncommitted_excluded: Vec::new(),
             secret_warnings: Vec::new(),
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         };
         write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
 
@@ -3508,6 +4091,114 @@ ActiveEnterTimestamp=@1797296523\n";
     }
 
     #[test]
+    fn a_changed_memory_limit_gives_no_estimate_until_the_slice_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(crate::budget::SLICE);
+        let shared = crate::types::SharedLimits {
+            slice_name: crate::budget::SLICE.into(),
+            max_memory_bytes: 8 << 30,
+            cpu_quota_percent: None,
+        };
+        let defaults = crate::types::YardLimits {
+            memory_bytes: 3 << 30,
+            ..Default::default()
+        };
+        let free = crate::memory::Free {
+            available: 12 << 30,
+            usable: 12 << 30,
+            needs: 1 << 30,
+        };
+        let service = parse_service_info(
+            "Id=sandyard-r1.service\nSlice=sandyard.slice\nLoadState=loaded\n\
+             ActiveState=active\nMainPID=7\nMemoryLow=1073741824\nMemoryMax=1073741824\n",
+        )
+        .unwrap();
+        let services = HashMap::from([(service.id.clone(), service)]);
+        let fit = |active| more_yards_fit_in(&dir, active, &defaults, &shared, &free);
+        let empty = HashMap::new();
+        assert_eq!(fit(&empty), Some(10));
+        assert_eq!(fit(&services), None);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("memory.swap.max"), "0\n").unwrap();
+        fs::write(dir.join("memory.max"), "1073741824\n").unwrap();
+        assert_eq!(fit(&services), None);
+        assert_eq!(fit(&empty), None);
+        fs::write(dir.join("memory.max"), "8589934592\n").unwrap();
+        assert_eq!(fit(&services), Some(9));
+        fs::remove_file(dir.join("memory.max")).unwrap();
+        assert_eq!(fit(&services), None);
+    }
+
+    #[test]
+    fn the_table_says_when_the_number_of_further_yards_is_unknown() {
+        let mut output = golden_fixture();
+        output.more_yards_fit = None;
+        let table = format_table(&output);
+        assert_eq!(
+            table.lines().last(),
+            Some("Sandyard cannot estimate how many more yards fit.")
+        );
+    }
+
+    #[test]
+    fn the_estimate_counts_free_places_in_the_watch() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(crate::budget::SLICE);
+        let shared = crate::types::SharedLimits {
+            slice_name: crate::budget::SLICE.into(),
+            max_memory_bytes: 64 << 30,
+            cpu_quota_percent: None,
+        };
+        let defaults = crate::types::YardLimits {
+            memory_bytes: 3 << 30,
+            ..Default::default()
+        };
+        let free = crate::memory::Free {
+            available: 96 << 30,
+            usable: 96 << 30,
+            needs: 1 << 30,
+        };
+        let fit = |active: &HashMap<String, ServiceInfo>| {
+            more_yards_fit_in(&dir, active, &defaults, &shared, &free)
+        };
+        let mut services = HashMap::new();
+        assert_eq!(fit(&services), Some(64));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("memory.max"), shared.max_memory_bytes.to_string()).unwrap();
+        fs::write(dir.join("memory.swap.max"), "0\n").unwrap();
+        let service = |name: &str| {
+            parse_service_info(&format!(
+                "Id=sandyard-{name}.service\nSlice=sandyard.slice\nLoadState=loaded\n\
+                 ActiveState=active\nMainPID=7\nMemoryLow=805306368\nMemoryMax=3221225472\n"
+            ))
+            .unwrap()
+        };
+        for i in 0..63 {
+            let yard = service(&i.to_string());
+            services.insert(yard.id.clone(), yard);
+        }
+        let probe = service("probe:1-2");
+        services.insert(probe.id.clone(), probe);
+        assert_eq!(fit(&services), Some(1));
+        let next = service("next");
+        let held = dir.join(&next.id);
+        fs::create_dir(&held).unwrap();
+        fs::write(held.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(held.join("memory.max"), "3221225472\n").unwrap();
+        assert_eq!(fit(&services), Some(0));
+        services.remove("sandyard-0.service");
+        services.insert(next.id.clone(), next);
+        assert_eq!(fit(&services), Some(1));
+        for i in 63..65 {
+            let mut pending = service(&i.to_string());
+            pending.active_state = "inactive".into();
+            pending.job = "7".into();
+            services.insert(pending.id.clone(), pending);
+            assert_eq!(fit(&services), Some(0));
+        }
+    }
+
+    #[test]
     fn more_yards_fit_counts_guaranteed_parts_and_available_memory() {
         let mib = 1024 * 1024u64;
         let shared = crate::types::SharedLimits {
@@ -3515,7 +4206,10 @@ ActiveEnterTimestamp=@1797296523\n";
             max_memory_bytes: 7680 * mib,
             cpu_quota_percent: Some(400),
         };
-        let defaults = crate::types::YardLimits::default();
+        let defaults = crate::types::YardLimits {
+            memory_bytes: 6144 * mib,
+            ..Default::default()
+        };
         let svc =
             |id: &str, slice: &str, active: &str, low: Option<u64>, max: Option<u64>| ServiceInfo {
                 id: id.into(),
@@ -3530,9 +4224,15 @@ ActiveEnterTimestamp=@1797296523\n";
                 memory_limit_bytes: max,
             };
 
+        // Linux sees 15 GiB.
+        let free = |available: u64| crate::memory::Free {
+            available: available * mib,
+            usable: available * mib,
+            needs: 960 * mib,
+        };
         // 0 living yards -> 10 fit on 7680 MiB slice with 12 GiB available.
         assert_eq!(
-            more_yards_fit_from([], &defaults, &shared, 12 * 1024 * mib),
+            more_yards_fit_from([], 0, &defaults, &shared, &free(12 * 1024)),
             Some(10)
         );
         // 10 yards each with 768 MiB guaranteed -> 0 fit.
@@ -3548,7 +4248,7 @@ ActiveEnterTimestamp=@1797296523\n";
             })
             .collect();
         assert_eq!(
-            more_yards_fit_from(&ten, &defaults, &shared, 10 * 1024 * mib),
+            more_yards_fit_from(&ten, 0, &defaults, &shared, &free(10 * 1024)),
             Some(0)
         );
         // After 2 have ended (8 living, 2 failed with no job) -> 2 fit.
@@ -3556,12 +4256,25 @@ ActiveEnterTimestamp=@1797296523\n";
         eight[8].active_state = "failed".into();
         eight[9].active_state = "inactive".into();
         assert_eq!(
-            more_yards_fit_from(&eight, &defaults, &shared, 10 * 1024 * mib),
+            more_yards_fit_from(&eight, 0, &defaults, &shared, &free(10 * 1024)),
             Some(2)
         );
-        // Available host memory limits the count when smaller than slice room.
+        // A yard of which a program still waits, for example for a disk, keeps its part.
         assert_eq!(
-            more_yards_fit_from(&eight[..2], &defaults, &shared, 1600 * mib),
+            more_yards_fit_from(&eight, 768 * mib, &defaults, &shared, &free(10 * 1024)),
+            Some(1)
+        );
+        // Available host memory limits the count when smaller than slice room.
+        // The last one still leaves to the computer what the watch wants for it, here 960 MiB.
+        for (available, fit) in [(959, 0), (960, 1), (1727, 1), (1728, 2), (7872, 10)] {
+            assert_eq!(
+                more_yards_fit_from([], 0, &defaults, &shared, &free(available)),
+                Some(fit),
+                "{available}"
+            );
+        }
+        assert_eq!(
+            more_yards_fit_from(&eight[..2], 0, &defaults, &shared, &free(1800)),
             Some(2)
         );
         // Probe units and services outside sandyard.slice take no room.
@@ -3576,7 +4289,7 @@ ActiveEnterTimestamp=@1797296523\n";
             svc("sandyard-stale.service", "app.slice", "active", None, None),
         ];
         assert_eq!(
-            more_yards_fit_from(&probe_and_other, &defaults, &shared, 10 * 1024 * mib),
+            more_yards_fit_from(&probe_and_other, 0, &defaults, &shared, &free(10 * 1024)),
             Some(10)
         );
         // A living non-probe unit in sandyard.slice with no limit makes fit unknown (None).
@@ -3588,7 +4301,7 @@ ActiveEnterTimestamp=@1797296523\n";
             None,
         )];
         assert_eq!(
-            more_yards_fit_from(&unbounded, &defaults, &shared, 10 * 1024 * mib),
+            more_yards_fit_from(&unbounded, 0, &defaults, &shared, &free(10 * 1024)),
             None
         );
 
@@ -3604,6 +4317,93 @@ ActiveEnterTimestamp=@1797296523\n";
             format_fit_line(0, 2),
             "0 more yards fit (estimate, with default limits; 2 yards are starting).\n"
         );
+    }
+
+    /// The run names its copy even before it updates that copy's note. The times of the notes
+    /// say nothing. Here the note of the other copy is always the newer one.
+    #[test]
+    fn ls_names_the_worktree_of_the_run_and_not_of_the_newest_note() {
+        let dir = scratch_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project = crate::types::ProjectIdentity {
+            project_id: "p1".into(),
+            grant_id: String::new(),
+            project_name: "p".into(),
+            git_common_dir: dir.path().join("p/.git"),
+            worktree_root: dir.path().join("p"),
+            worktree_id: "w1".into(),
+            invoked_in_subdir: None,
+        };
+        let (stage, lock) = crate::yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let file = |copy: &str| layout.yard_dir.join(format!("{copy}.json"));
+        for (copy, worktree) in [("copy-w1", "/w/one"), ("copy-w2", "/w/two")] {
+            let note: CopyMetadata = serde_json::from_value(json!({
+                "branch": "main",
+                "base_commit": "1111111111111111111111111111111111111111",
+                "place": {"worktree": worktree, "git_dir": "/p/.git", "common_dir": "/p/.git"},
+                "reviewed_commit": null, "reviewed_base": null, "reviewed_branch": null,
+                "uncommitted_excluded": [], "secret_warnings": [],
+                "has_submodules": false, "has_git_lfs": false, "neutral_author": false,
+            }))
+            .unwrap();
+            write_copy_metadata(&file(copy), &note).unwrap();
+        }
+        let validator = schema_validator();
+        let listed = || {
+            let list = collect_yards(&paths).unwrap();
+            let wire: Value = serde_json::from_str(&to_line(&list).unwrap()).unwrap();
+            assert!(validator.is_valid(&wire), "{wire}");
+            let entry = &list.yards[0];
+            (entry.worktree.clone(), entry.worktrees.clone())
+        };
+        let both = vec!["/w/one".to_owned(), "/w/two".to_owned()];
+        assert_eq!(listed(), (None, both.clone()), "no note names a run");
+        for (n, copy, worktree) in [
+            (1, "copy-w1", "/w/one"),
+            (2, "copy-w2", "/w/two"),
+            (3, "copy-w1", "/w/one"),
+        ] {
+            let run = RunId::new(format!("run-{n}")).unwrap();
+            let from = crate::types::ProjectIdentity {
+                worktree_id: copy.strip_prefix("copy-").unwrap().into(),
+                worktree_root: worktree.into(),
+                ..project.clone()
+            };
+            crate::yards::begin_run(&layout.yard_dir, &lock, &run, &from).unwrap();
+            let used = (Some(worktree.to_owned()), both.clone());
+            assert_eq!(listed(), used, "before noting run {n}");
+            crate::yards::note_copy(&layout.yard_dir, &lock, copy).unwrap();
+            let older = SystemTime::now() - Duration::from_secs(60);
+            let note = File::options().write(true).open(file(copy)).unwrap();
+            note.set_modified(older).unwrap();
+            assert_eq!(listed(), used, "run {n}");
+            crate::yards::end_run(&layout.yard_dir, &lock, &run).unwrap();
+            assert_eq!(listed(), used, "run {n} has ended");
+        }
+        let mut other = crate::yards::read_copy_metadata(&file("copy-w2")).unwrap();
+        other.last_run = Some(RunId::new("run-3").unwrap());
+        write_copy_metadata(&file("copy-w2"), &other).unwrap();
+        assert_eq!(listed(), (None, both.clone()), "two notes name the run");
+        other.last_run = Some(RunId::new("run-2").unwrap());
+        write_copy_metadata(&file("copy-w2"), &other).unwrap();
+        let one = (Some("/w/one".to_owned()), both.clone());
+        assert_eq!(listed(), one, "the control");
+        // In 0.5 the record stopped naming the copy once the note was written.
+        // Even a note naming this run cannot settle that ambiguity for `result`.
+        let file = layout.yard_dir.join(crate::yards::RECORD);
+        let saved = fs::read(&file).unwrap();
+        let mut older: Value = serde_json::from_slice(&saved).unwrap();
+        older["pending_copy"] = Value::Null;
+        fs::write(&file, serde_json::to_vec(&older).unwrap()).unwrap();
+        assert_eq!(listed(), (None, both.clone()), "an older record");
+        fs::write(&file, saved).unwrap();
+        assert_eq!(listed(), one, "the record is back");
+        // The lock changed after the last stop, so a later run may have left no record.
+        fs::write(layout.yard_dir.join(".lock"), "later").unwrap();
+        let folder = File::open(&layout.yard_dir).unwrap();
+        assert!(crate::yards::history(&folder).unwrap().may_lack_a_run);
+        assert_eq!(listed(), (None, both), "a run may lack");
     }
 
     #[test]
@@ -3887,6 +4687,7 @@ ActiveEnterTimestamp=@1797296523\n";
                 state: YardState::Running,
                 reason: None,
                 run: Some(RunId::new(format!("20261223T150000-123-deadbe{i:02}")).unwrap()),
+                nobody_waits: false,
                 started_at: Some(Timestamp::from_unix_ms(1_766_502_000_000)),
                 memory_bytes: Some(120 * 1024 * 1024),
                 memory_guaranteed_bytes: Some(256 * 1024 * 1024),
@@ -3937,6 +4738,7 @@ ActiveEnterTimestamp=@1797296523\n";
             state: YardState::Running,
             reason: None,
             run: Some(RunId::new(format!("run-{name}")).unwrap()),
+            nobody_waits: false,
             started_at: Some(Timestamp::from_unix_ms(1_766_502_000_000)),
             memory_bytes: Some(16 * 1024 * 1024),
             memory_guaranteed_bytes: Some(256 * 1024 * 1024),

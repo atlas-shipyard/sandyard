@@ -45,13 +45,13 @@ pub(crate) fn refused(e: Refusal) -> SandyardResult<i32> {
 }
 
 pub fn check(paths: &SandyardPaths) -> SandyardResult<i32> {
-    let report = match crate::check::collect(paths) {
+    let (report, sockets) = match crate::check::collect_with_sockets(paths) {
         Ok(r) => r,
         Err(e) => return refused(e),
     };
     let logs = crate::check::log_folder(paths);
     emit(
-        check_data(&report),
+        check_data(&report, sockets),
         logs.map(|()| crate::cli::check_status(&report)),
     )
 }
@@ -82,7 +82,7 @@ pub fn prove(
     emit_or(out, data, Ok(status), ("failed-proof", NOT_PROVEN))
 }
 
-pub(crate) fn check_data(report: &CheckReport) -> Value {
+pub(crate) fn check_data(report: &CheckReport, sockets: crate::socket_wall::SocketWall) -> Value {
     let mut checks = Vec::new();
     for probe in &report.probes {
         let (detail, advice) = crate::check::explanation(probe);
@@ -91,7 +91,16 @@ pub(crate) fn check_data(report: &CheckReport) -> Value {
             "detail": detail, "advice": advice
         }));
     }
-    json!({"checks":checks})
+    let (summary, reason, help) = crate::socket_wall::describe_for_check(sockets);
+    json!({
+        "checks": checks,
+        "socket_files": {
+            "allowed": sockets.is_own_only(),
+            "summary": summary,
+            "reason": reason,
+            "help": help,
+        }
+    })
 }
 
 pub fn keys(paths: &SandyardPaths) -> SandyardResult<i32> {
@@ -105,6 +114,18 @@ pub(crate) fn key_data(paths: &SandyardPaths) -> SandyardResult<Value> {
     let listing = crate::keys::listing(paths)?;
     let keys = listing.rows;
     Ok(json!({"keys":keys,"unretired_legacy":listing.unretired_legacy}))
+}
+
+pub fn models(paths: &SandyardPaths) -> SandyardResult<i32> {
+    match model_data(paths) {
+        Ok(data) => emit(data, Ok(0)),
+        Err(e) => refused(e),
+    }
+}
+
+pub(crate) fn model_data(paths: &SandyardPaths) -> SandyardResult<Value> {
+    let listing = crate::model::listing(paths)?;
+    Ok(json!({"servers": listing.servers}))
 }
 
 pub fn summary(
@@ -156,7 +177,7 @@ pub fn result(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<i32> {
-    match crate::result::collect(paths, project, yard) {
+    match crate::result::collect_for_json(paths, project, yard) {
         Ok(facts) => emit(json!(facts), Ok(0)),
         Err(e) => refused(e),
     }
@@ -189,7 +210,7 @@ pub fn prune_removal(
         false => json!({
             "code": "not-all-removed",
             "message": "Not every chosen yard was removed by this command.",
-            "hint": "Each entry of `chosen` says what became of its yard. Nothing goes on by itself: a new `sandyard prune` lists the yards again with new tokens.",
+            "hint": "Each entry of `chosen` says what became of its yard. For a yard removed only in part, `left` says what remains and `next` says how to finish removing it.",
         }),
     };
     crate::json::write_line(
@@ -207,7 +228,9 @@ pub fn preview(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
+    instance: Option<&str>,
 ) -> SandyardResult<i32> {
-    let (facts, result) = crate::delete::preview(paths, project, yard);
+    let _json = crate::printed::for_json();
+    let (facts, result) = crate::delete::preview(paths, project, yard, instance);
     emit(json!(facts), result.map(|()| 0))
 }

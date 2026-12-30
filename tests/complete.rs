@@ -158,7 +158,8 @@ fn no_temporary_files(owner: &Lab) {
     for yard in owner.yards() {
         let there = names(&paths.yards_dir.join(yard)).into_iter();
         // An unfinished copy has a second dot in its name, or a kind of its own.
-        let known = |name: &str| ["json", "admitted"].iter().any(|kind| name.ends_with(kind));
+        let kinds = [".json", ".admitted", ".looked"];
+        let known = |name: &str| kinds.iter().any(|kind| name.ends_with(kind));
         let half = |name: &String| name.starts_with("copy-") && name.contains('.') && !known(name);
         left.extend(there.filter(|name| is_rest(name) || half(name)));
     }
@@ -339,9 +340,11 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
     if has_admin {
         let empty = owner.base.join("empty");
         fs::create_dir(&empty).unwrap();
+        let debian12 = owner.program("os", "ID=debian\nVERSION_ID=12\n");
+        let debian12_front = exchanged(&debian12, "/etc/os-release");
         for (file, target, missing, reason) in [
             (
-                &owner.program("os", "ID=debian\nVERSION_ID=12\n"),
+                &debian12,
                 "/etc/os-release",
                 "system",
                 "Unsupported system debian 12 (x86_64).",
@@ -361,6 +364,37 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
             ),
         ] {
             refuses_behind(&exchanged(file, target), missing, reason);
+        }
+        // PC parity check: on an unsupported x86-64 OS (Debian 12), `check`, `check --json`,
+        // `run --dry-run`, and `run claude` keep the exact answers of the base.
+        {
+            let mut chk = owner.sandyard();
+            chk.arg("check");
+            let (code, out, err) = end(&mut behind(&debian12_front, &chk));
+            assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+            assert!(out.starts_with("system: failed\n"), "{out}");
+            assert!(
+                out.contains("Unsupported system debian 12 (x86_64)."),
+                "{out}"
+            );
+            assert!(out.contains("disk-reserve: "), "{out}");
+
+            let mut chkj = owner.sandyard();
+            chkj.args(["check", "--json"]);
+            let (code, out, err) = end(&mut behind(&debian12_front, &chkj));
+            assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["error"]["code"], "failed-check", "{out}");
+            assert_eq!(
+                parsed["data"]["checks"].as_array().unwrap().len(),
+                ProbeKind::ALL_REQUIRED.len(),
+                "{out}"
+            );
+
+            let dry = owner.run(&["--dry-run", "--", "/bin/true"]);
+            let (code, out, err) = end(&mut behind(&debian12_front, &dry));
+            assert_eq!(code, Some(0), "{out}{err}");
+            assert!(out.starts_with("Preview of "), "{out}");
         }
         // Only the shared limit. The kernel has its file as long as another yard runs. Both checks
         // start a service below this limit, so both say it.
@@ -540,9 +574,14 @@ fn a_command_that_ends_takes_git_in_the_yard_along() {
     child.wait().unwrap();
     nothing_runs(&owner);
     let starter = |child: &Child| {
-        let file = format!("/proc/{0}/task/{0}/children", child.id());
-        let children = fs::read_to_string(file).unwrap();
-        let pid = children.split_whitespace().next().unwrap().to_owned();
+        // `diff` starts it in a thread of its own, and each thread has its own children.
+        let tasks = format!("/proc/{}/task", child.id());
+        let of_a_thread =
+            |task| fs::read_to_string(format!("{tasks}/{task}/children")).unwrap_or_default();
+        let all: String = names(Path::new(&tasks)).iter().map(of_a_thread).collect();
+        let [pid] = all.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{all:?}")
+        };
         let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
         assert_eq!(name, "systemd-run\n");
         pid.parse::<i32>().unwrap()
@@ -668,7 +707,11 @@ fn every_run_ends_with_a_short_report() {
         said.contains("Commits (2)\n") && said.contains(" Plain\n"),
         "{said}"
     );
-    assert_eq!(note(&owner, "yard-1"), before);
+    // Only the name of the run is new.
+    let mut after = note(&owner, "yard-1");
+    assert_ne!(after.last_run, before.last_run);
+    after.last_run.clone_from(&before.last_run);
+    assert_eq!(after, before);
     sandyard(&owner, &["land"]);
     assert!(project.join("package.json").exists() && !project.join("a").exists());
     let (_, err) = works(&mut owner.script("true"));
@@ -746,7 +789,15 @@ fn a_command_in_a_message_can_be_copied_as_it_stands() {
             .find(begin)
             .unwrap_or_else(|| panic!("{begin}: {text}"));
         let line = text[at..].split(['`', '\n']).next().unwrap().to_owned();
-        assert!(line.ends_with(&place), "{line}");
+        if begin == "sandyard delete --force" {
+            let prefix = format!("{begin}{place} --instance ");
+            let id = line
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(id.len(), 32, "{line}");
+        } else {
+            assert!(line.ends_with(&place), "{line}");
+        }
         let sandyard = owner.base.join("bin/sandyard");
         let line = line.replacen("sandyard", sandyard.to_str().unwrap(), 1);
         println!("$ {line}");
@@ -794,7 +845,7 @@ fn a_command_in_a_message_can_be_copied_as_it_stands() {
         "unlanded-commits",
     );
     assert!(
-        reason.contains("`sandyard delete --force --yard yard-2`"),
+        reason.contains(&format!("`sandyard delete --force{place} --instance ")),
         "{reason}"
     );
     here(&mut copied(&said, "sandyard land "));
@@ -1363,6 +1414,8 @@ fn while_a_run_goes_on_no_other_command_touches_its_yard() {
         let words = [flags, &["--yard", "yard-1", "--", "/bin/sh", "-c", ECHO]].concat();
         let mut run = Talk::new(&mut owner.run(&words));
         run.says("ready");
+        let active = owner.runs().pop().unwrap();
+        let stop = format!("`sandyard stop --run {active}`");
         for words in [
             &["diff"][..],
             &["land"],
@@ -1377,15 +1430,6 @@ fn while_a_run_goes_on_no_other_command_touches_its_yard() {
             // `run` with no name makes another yard, see below.
             let command = command.args([word, "--yard", "yard-1"]).args(rest);
             let reason = refuses(command.stdin(Stdio::null()), "yard-busy");
-            // A preview by name finds the project itself, so what it prints names that project.
-            let stop = match rest.contains(&"--dry-run") {
-                true => {
-                    let project = project(&owner);
-                    let project = project.display();
-                    format!("`sandyard stop --project {project} --yard yard-1`")
-                }
-                false => "`sandyard stop --yard yard-1`".to_owned(),
-            };
             for part in ["The yard yard-1 is running. Nothing was changed.", &stop] {
                 assert!(reason.contains(part), "{words:?}: {reason}");
             }
@@ -1529,7 +1573,7 @@ fn a_run_first_notes_a_landing_that_was_interrupted() {
         );
         git(&project, &["merge", "-q", "--ff-only", commit]);
     };
-    let already = "An earlier `sandyard land` has already landed 1 commit on your branch \"main\".";
+    let already = "Your branch \"main\" already contains the reviewed commit.";
 
     let commit = work("two");
     // The control: a commit that was only shown has not landed.
@@ -1898,5 +1942,53 @@ fn git_fetches_over_https_from_a_listed_server() {
         !other.is_empty() && other.iter().all(|rule| rule == "nono"),
         "{other:?}"
     );
+    owner.nothing_is_left();
+}
+
+/// Some programs start Git with a cleaned environment: Hugo passes the proxy and the home on, but no
+/// variable of Git. The yard's `.gitconfig` reaches Git there too. A `.gitconfig` that the owner put
+/// into the yard stays, and the variable alone helps Git there.
+#[test]
+fn git_fetches_over_https_also_with_a_cleaned_environment() {
+    if !outside() {
+        return;
+    }
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("allowed_servers = [\"shop.example\"]\n");
+    let ask = "git -c http.sslVerify=false ls-remote https://shop.example/shop.git main | cut -f2";
+    let cleaned = format!(
+        "env -i HOME=\"$HOME\" PATH=\"$PATH\" HTTPS_PROXY=\"$HTTPS_PROXY\" /bin/sh -c '{ask}'"
+    );
+    let config = owner.home("yard-1").join(".gitconfig");
+    let branch = "refs/heads/main\n";
+
+    // The control: only the cleaned environment has lost the variable.
+    let script = format!(
+        "echo \"$GIT_HTTP_PROXY_AUTHMETHOD\"; {}; {cleaned}",
+        cleaned.replace(ask, "echo \"[$GIT_HTTP_PROXY_AUTHMETHOD]\"")
+    );
+    let (out, err) = works(&mut owner.script(&script));
+    assert_eq!(out, format!("basic\n[]\n{branch}"), "{err}");
+    assert_eq!(refusals(&owner, "shop.example", 443), [""; 0], "{err}");
+    let written = fs::read_to_string(&config).unwrap();
+    assert!(written.starts_with("# Written by Sandyard at each start: "));
+
+    // Another one of Sandyard, as an older version wrote it for pushing, is written anew.
+    let old = "# Written by Sandyard at each start: Git reaches GitHub only through the Git route.\n\
+        [url \"http://git.sandyard.internal/Owner/Repo\"]\n\tinsteadOf = https://github.com/Owner/Repo\n";
+    fs::write(&config, old).unwrap();
+    let (out, err) = works(&mut owner.script(&cleaned));
+    assert_eq!(out, branch, "{err}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), written);
+
+    // The owner's own one stays, letter for letter.
+    let own = "[user]\n\tname = Owner\n";
+    fs::write(&config, own).unwrap();
+    // Not asserted, because a later nono may repair it: here the cleaned environment does not help.
+    let (out, err) = works(&mut owner.script(&cleaned));
+    println!("the owner's own .gitconfig, cleaned environment: {out:?}\n{err}");
+    let (out, err) = works(&mut owner.script(&format!("git config --global user.name; {ask}")));
+    assert_eq!(out, format!("Owner\n{branch}"), "{err}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), own);
     owner.nothing_is_left();
 }

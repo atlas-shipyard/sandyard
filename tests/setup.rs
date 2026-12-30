@@ -173,7 +173,7 @@ fn missing_nono() {
         let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         for part in [
             "Install Sandyard again, or get nono-v0.83.0",
-            "nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz",
+            sandyard::nono::NONO_ARCHIVE_NAME,
             sandyard::nono::NONO_BINARY_SHA256,
             "/usr/lib/sandyard",
             "in the same folder as sandyard",
@@ -443,7 +443,9 @@ exec /mnt/real "$@"
         "{error}"
     );
     assert!(
-        error.contains(&format!("Process {pid} of user")) && error.contains("sandyard stop"),
+        error.contains(&format!("Process {pid} of user"))
+            && error.contains("Wait for a check to finish.")
+            && error.contains("For a running yard, use `sandyard stop --run NAME`"),
         "{error}"
     );
     assert_eq!(label().trim(), "sandyard (enforce)");
@@ -494,7 +496,8 @@ fn active_profile() {
     for remove in [false, true] {
         let e = refused(remove);
         assert!(
-            e.contains(&format!("Process {pid} of user {owner}")) && e.contains("sandyard stop"),
+            e.contains(&format!("Process {pid} of user {owner}"))
+                && e.contains("sandyard stop --run NAME"),
             "{e}"
         );
         assert!(!e.contains(&format!("PID {pid}.")), "{e}");
@@ -807,4 +810,93 @@ fn setup_and_remove() {
     assert!(!lib.exists() && !Path::new(RULE).exists());
     restricted(false);
     assert!(matches!(probe_in(lib).status,ProbeStatus::Fail{reason,..} if reason.contains("root")));
+}
+
+#[test]
+fn nono_advice_names_the_archive_and_checksum_for_each_architecture() {
+    let x86 = sandyard::setup::nono_advice_for("x86_64").unwrap();
+    assert!(
+        x86.contains("nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz"),
+        "{x86}"
+    );
+    assert!(
+        x86.contains(sandyard::nono::NONO_X86_64_BINARY_SHA256),
+        "{x86}"
+    );
+    assert!(x86.contains("/usr/lib/sandyard"), "{x86}");
+
+    let arm = sandyard::setup::nono_advice_for("aarch64").unwrap();
+    assert!(
+        arm.contains("nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz"),
+        "{arm}"
+    );
+    assert!(
+        arm.contains(sandyard::nono::NONO_AARCH64_BINARY_SHA256),
+        "{arm}"
+    );
+    assert!(!arm.contains("x86_64"), "{arm}");
+    assert!(arm.contains("/usr/lib/sandyard"), "{arm}");
+
+    assert!(sandyard::setup::nono_advice_for("riscv64").is_none());
+}
+
+#[test]
+fn setup_system_check_preserves_precise_reason_and_hint() {
+    fs::create_dir_all("target/tmp").unwrap();
+    let dir = tempfile::tempdir_in("target/tmp").unwrap();
+    let pc = sandyard::check::SystemFacts {
+        arch: "x86_64",
+        pointer_bits: 64,
+        page_size: 4096,
+        arm64_supported: false,
+    };
+
+    // Missing os-release keeps the exact read error and restore hint.
+    let missing = dir.path().join("missing-os-release");
+    let err = sandyard::setup::check_setup_system(&missing, pc).unwrap_err();
+    assert_eq!(err.kind, sandyard::types::RefusalKind::UnsupportedSystem);
+    assert!(err.message.contains("Cannot read os-release"), "{err}");
+    assert!(
+        err.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("Restore /etc/os-release"),
+        "{err}"
+    );
+
+    // Unsupported system keeps its exact description and hint.
+    let os = dir.path().join("os-release");
+    fs::write(&os, "ID=debian\nVERSION_ID=12\n").unwrap();
+    let err = sandyard::setup::check_setup_system(&os, pc).unwrap_err();
+    assert_eq!(err.kind, sandyard::types::RefusalKind::UnsupportedSystem);
+    assert_eq!(err.message, "Unsupported system debian 12 (x86_64).");
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(sandyard::check::system_hint(false))
+    );
+
+    // Supported non-Ubuntu PC reports false (nothing to do); Ubuntu reports true.
+    fs::write(&os, "ID=debian\nVERSION_ID=\"13\"\n").unwrap();
+    assert!(!sandyard::setup::check_setup_system(&os, pc).unwrap());
+    fs::write(&os, "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"\n").unwrap();
+    assert!(sandyard::setup::check_setup_system(&os, pc).unwrap());
+
+    // Arm64 Ubuntu 24.04 refuses with switch off and needs setup with switch on.
+    let arm_off = sandyard::check::SystemFacts {
+        arch: "aarch64",
+        pointer_bits: 64,
+        page_size: 4096,
+        arm64_supported: false,
+    };
+    let arm_on = sandyard::check::SystemFacts {
+        arm64_supported: true,
+        ..arm_off
+    };
+    let err = sandyard::setup::check_setup_system(&os, arm_off).unwrap_err();
+    assert!(
+        err.message
+            .contains("Arm64 Linux is not supported in this build."),
+        "{err}"
+    );
+    assert!(sandyard::setup::check_setup_system(&os, arm_on).unwrap());
 }

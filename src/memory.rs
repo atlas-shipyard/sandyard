@@ -21,7 +21,7 @@
 //! supervisors stand still.
 
 use crate::service::Guarding;
-use crate::types::{MemoryCause, Refusal, RefusalKind, SandyardResult};
+use crate::types::{MemoryCause, MemoryHeld, Refusal, RefusalKind, SandyardResult, line_of};
 use std::{
     ffi::{CStr, CString},
     fs::{self, File},
@@ -45,9 +45,8 @@ use std::{
 
 const MIB: u64 = 1 << 20;
 const LOOK: Duration = Duration::from_millis(100);
-/// Somebody acts above this share of the limit of all yards, in percent.
-const LINE_PERCENT: u64 = 90;
-/// And when the computer has less than this available.
+/// Somebody acts above [`line_of`] the limit of all yards, and when the computer has less than this
+/// available.
 const COMPUTER_NEEDS: u64 = 512 * MIB;
 /// It is stuck when it has less than this part of its memory, without the files that are not written yet,
 /// while all programs of the user waited for so much of the last second, in percent, and both for so
@@ -65,6 +64,12 @@ const GROWTH_MS: u64 = 2_000;
 const NAMES: u64 = 128 * MIB;
 /// The chosen yard acts at once. After this time everybody else does it too.
 const OTHERS_MS: u64 = 500;
+/// A slow supervisor that knows the guard can need two looks 1.9 seconds apart after
+/// naming a yard. Give it time before those that know no guard let the order expire.
+const NO_GUARD_MS: u64 = 5_000;
+/// After a pause another supervisor may have to see the order for the first time and
+/// wait for the chosen yard. Allow two more looks for the supervisors to wake up apart.
+const GUARD_GRACE_MS: u64 = OTHERS_MS + 200;
 /// The kernel has just ended a yard at the shared limit. For so long its memory may still come back.
 const KERNEL_MS: u64 = 500;
 /// A program can hang in the kernel, so that even a kill does not end it.
@@ -76,7 +81,7 @@ const PAUSE_MS: u64 = 500;
 /// So often memory must still be short after a yard has ended, and so often the computer must lack
 /// memory before anybody acts.
 const MORE_LOOKS: u8 = 2;
-const MOST_YARDS: usize = 64;
+pub(crate) const MOST_YARDS: usize = 64;
 /// The guard looks at an average of ten seconds.
 const AVERAGE_MS: f64 = 10_000.0;
 /// The kernel works out that average only every two seconds.
@@ -123,7 +128,8 @@ enum State {
     /// The second look found it above its part too, and memory still short. It ends, and nothing
     /// takes that back.
     Taken = 2,
-    /// It was within its part again, or it had gone, or memory was no longer short.
+    /// It was within its part again, it had gone, memory was no longer short, or the
+    /// order for the guard expired.
     Void = 3,
     /// It was taken, and another supervisor has killed the group. If the yard still lives after
     /// [`HANGS_MS`], it hangs, and everybody can read here that a new order would not help.
@@ -298,14 +304,18 @@ impl Orders {
             .is_ok()
     }
 
-    /// Says to everybody that the yard of this taken order got its kill.
-    fn killed(&self, order: Order) {
+    /// Says to everybody that the yard of this taken order got its kill. Only the kill that was
+    /// written marks it, so a watcher that stops before the kill leaves the order to the others.
+    fn killed(&self, order: Order) -> bool {
         let word = |state| Order { state, ..order }.word();
-        // Otherwise somebody else killed it too and was faster.
-        self.change(order.number, word(State::Taken), word(State::Killed));
+        // The target can have seen a later order while the write was in progress. A
+        // successful kill still counts, but only for this exact order in the ring.
+        self.change(order.number, word(State::Taken), word(State::Killed))
+            || self.change(order.number, word(State::Void), word(State::Killed))
     }
 
     /// The cause of the latest taken (or killed) order for this yard, if any.
+    #[cfg(test)]
     fn taken_cause(&self, yard: u32) -> Option<MemoryCause> {
         self.taken_cause_after(0, yard)
     }
@@ -314,12 +324,31 @@ impl Orders {
     /// earlier group with the same number. A later group cannot have it soon: Linux gives the numbers in
     /// rising order and begins again only after two billion groups (`idr_alloc_cyclic` in
     /// `fs/kernfs/dir.c`, read for 6.8, 6.12, 6.17 and 7.0).
+    #[cfg(test)]
     fn taken_cause_after(&self, before: u64, yard: u32) -> Option<MemoryCause> {
         let ends = |order: &Order| matches!(order.state, State::Taken | State::Killed);
         self.all()
             .filter(|order| order.yard == yard && order.number > before && ends(order))
             .max_by_key(|order| order.number)
             .map(Order::cause)
+    }
+
+    /// The cause of the latest order after `before` that a supervisor carried out on this yard, or
+    /// else of the latest one that was taken. `true`: carried out. Whoever ends a group marks its
+    /// order first, and a yard that outlives a taken order makes it void.
+    fn ended_after(&self, before: u64, yard: u32) -> Option<(MemoryCause, bool)> {
+        let ends = |order: &Order| matches!(order.state, State::Taken | State::Killed);
+        self.all()
+            .filter(|order| order.yard == yard && order.number > before && ends(order))
+            .max_by_key(|order| (order.state == State::Killed, order.number))
+            .map(|order| (order.cause(), order.state == State::Killed))
+    }
+
+    /// The yard of this taken order is still there, and nobody has ended it. Then the order
+    /// explains no later end.
+    fn outlived(&self, order: Order) {
+        let word = |state| Order { state, ..order }.word();
+        self.change(order.number, word(State::Taken), word(State::Void));
     }
 
     /// Also when it was killed after that.
@@ -365,8 +394,14 @@ fn open_orders(path: &Path) -> io::Result<File> {
 /// Makes the file with the orders. The caller holds the lock of all starts. `watched` says that
 /// yards run or end that have the file already: a second one would let two yards end for one
 /// shortage. Without them it is made anew, so no order is older than the yards that read it.
-pub(crate) fn prepare(watched: bool) -> SandyardResult<()> {
-    prepare_at(&orders_file()?, watched)
+pub(crate) fn prepare(watched: bool, ended: bool) -> SandyardResult<()> {
+    prepare_with(&orders_file()?, watched, ended)
+}
+
+/// `ended`: a yard has ended whose cleanup may still come, also one of another home. Its order can be
+/// the only note of why it ended, so a file that is there stays.
+fn prepare_with(path: &Path, watched: bool, ended: bool) -> SandyardResult<()> {
+    prepare_at(path, watched || (ended && open_orders(path).is_ok()))
 }
 
 fn prepare_at(path: &Path, watched: bool) -> SandyardResult<()> {
@@ -405,36 +440,56 @@ fn prepare_at(path: &Path, watched: bool) -> SandyardResult<()> {
     })
 }
 
-/// Why the yards agreed to end the yard with this group, if they did.
-pub(crate) fn order_cause(group: &Path) -> SandyardResult<Option<MemoryCause>> {
-    let file = match open_orders(&orders_file()?) {
+type Ended = SandyardResult<Option<(MemoryCause, bool)>>;
+
+/// Why the yards agreed to end the yard with this group, if they did, and whether a supervisor
+/// carried it out. `look` is its `RUN.look`: an order from before the yard is for another one.
+pub(crate) fn order_cause(group: &Path, look: &Path) -> Ended {
+    order_cause_at(group, look, &orders_file()?)
+}
+
+fn order_cause_at(group: &Path, look: &Path, orders: &Path) -> Ended {
+    let file = match open_orders(orders) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file.map_err(failed(ORDERS))?,
     };
     let yard = fs::metadata(group).map_err(failed("look at the group of the yard"))?;
+    let yard = yard.ino() as u32;
     let orders = Orders::map(&file).map_err(failed(ORDERS))?;
-    Ok(orders.taken_cause(yard.ino() as u32))
+    // A yard of an earlier version has no such line.
+    let before = yard_in_look(look).filter(|(of, _)| *of == yard);
+    Ok(orders.ended_after(before.map_or(0, |(_, before)| before), yard))
 }
 
-/// The same after the group has gone, for a yard whose cleanup was cut off. `look` is its `RUN.look`.
-pub(crate) fn order_cause_of_gone(look: &Path, orders: &Path) -> Option<MemoryCause> {
+/// The yard of a `RUN.look` and the number of the last order from before it.
+fn yard_in_look(look: &Path) -> Option<(u32, u64)> {
     let (text, len) = read_look_file(look)?;
     // A yard of an earlier version has only the first line. Without its end, a line can miss digits.
     let text = std::str::from_utf8(&text[..len]).ok()?;
     let (yard, before) = text.strip_suffix('\n')?.lines().nth(1)?.split_once(' ')?;
-    let orders = Orders::map(&open_orders(orders).ok()?).ok()?;
-    orders.taken_cause_after(before.parse().ok()?, yard.parse().ok()?)
+    Some((yard.parse().ok()?, before.parse().ok()?))
 }
 
-/// A look file, and an order after it that was taken for its yard.
+/// The same after the group has gone, for a yard whose cleanup was cut off. `look` is its `RUN.look`.
+pub(crate) fn order_cause_of_gone(look: &Path, orders: &Path) -> Option<(MemoryCause, bool)> {
+    let (yard, before) = yard_in_look(look)?;
+    let orders = Orders::map(&open_orders(orders).ok()?).ok()?;
+    orders.ended_after(before, yard)
+}
+
+/// A look file, and an order after it that was taken for its yard, and perhaps carried out.
 #[cfg(test)]
-pub(crate) fn taken_order_for_a_test(look: &Path, orders: &Path) {
+pub(crate) fn taken_order_for_a_test(look: &Path, orders: &Path, carried_out: bool) {
     prepare_at(orders, false).unwrap();
     let orders = Orders::map(&open_orders(orders).unwrap()).unwrap();
     let counters = parse_look(b"0 0 0 0\n").unwrap();
     create_look_file(look, counters, 7, 0).unwrap();
     assert!(orders.name(orders.last().1, 7, Why::Computer));
-    orders.settle(orders.last().0.unwrap(), State::Taken);
+    let taken = orders.last().0.unwrap();
+    orders.settle(taken, State::Taken);
+    if carried_out {
+        assert!(orders.killed(taken));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,6 +1114,8 @@ enum Step {
     /// Before the second look at a named yard.
     Second,
     Taken,
+    /// The kill is not written yet, and the order is not marked.
+    Kill,
 }
 
 /// Says whether to go on with this look. The product always does.
@@ -1107,8 +1164,10 @@ fn at_step(_: &Path) -> At {
 #[derive(Clone, Copy)]
 struct Known {
     number: u64,
-    /// When this watcher saw it first.
+    /// When this watcher first saw the order.
     since: u64,
+    /// The first pause that would leave less than GUARD_GRACE_MS before expiry.
+    resumed: Option<u64>,
     /// It was there after a pause of this watcher or at its first look, so it can be from another
     /// shortage.
     of_unknown_age: bool,
@@ -1140,6 +1199,8 @@ enum Duty {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Memory {
     Enough,
+    /// The yards have room and only the computer looks short, for the first time.
+    OneLow,
     /// It is short by the numbers of this look, but this watcher has not looked for long enough to
     /// choose a yard. An order of somebody who has still holds.
     Unsure,
@@ -1186,7 +1247,11 @@ struct Watch {
     stuck_since: Option<u64>,
     limit: u64,
     own: u32,
+    /// What the own yard held at the last look that read all yards.
+    own_held: Option<u64>,
     orders: Orders,
+    /// The last order from before this watch, as in the second line of the look file.
+    before: u64,
     groups: Box<[Option<Group>; MOST_YARDS]>,
     known: Option<Known>,
     /// The last order that ended a yard, and when this watcher saw it first.
@@ -1274,7 +1339,9 @@ impl Watch {
             stuck_since: None,
             limit: limit.ok_or(io::ErrorKind::InvalidData)?,
             own,
+            own_held: None,
             orders,
+            before,
             groups: Box::new([const { None }; _]),
             known: None,
             last_end: None,
@@ -1287,7 +1354,8 @@ impl Watch {
                 .collect(),
             began: None,
             last_look: None,
-            calm: 0,
+            // An order from before this yard is of an earlier shortage. The file can be kept long.
+            calm: before,
             yards_waited: Waited::default(),
             yards_lately: 0.0,
             more_looks: 0,
@@ -1302,8 +1370,8 @@ impl Watch {
         })
     }
 
-    /// What the guard has answered takes the place of what was assumed. What was seen meanwhile stays,
-    /// as a slow answer must not begin the time anew.
+    /// If the last average was already above the new line, the guard can have counted
+    /// some of this time. Keep the earlier start so the watch does not act too late.
     fn learn(&mut self, guards: &[Guarding]) {
         let mut known = std::mem::take(&mut self.guarded);
         let learned = guards.iter().filter_map(|guard| {
@@ -1311,10 +1379,23 @@ impl Watch {
                 return Guarded::open(guard).ok();
             };
             let mut same = known.swap_remove(place);
+            if guard.line > same.line && same.waits <= guard.line {
+                // The next look dates the crossing and counts pages from that same moment.
+                same.since = None;
+                same.searched_before = None;
+            }
             (same.line, same.acts_ms) = (guard.line, guard.acts_ms);
             Some(same)
         });
         self.guarded = learned.collect();
+    }
+
+    /// What the own yard held at the last look, beside the limit of all yards together.
+    fn own_held(&self) -> Option<MemoryHeld> {
+        self.own_held.map(|held_bytes| MemoryHeld {
+            held_bytes,
+            shared_bytes: self.limit,
+        })
     }
 
     /// Returns the cause if this yard has to end.
@@ -1329,6 +1410,16 @@ impl Watch {
             // not leave the end to the guard of the system.
             if last.is_none_or(|order| !order.why.is_for_the_guard()) {
                 self.known = None;
+            } else if self.guarded.is_empty()
+                && let Some(known) = &mut self.known
+                && last.is_some_and(|order| {
+                    order.state == State::Named && order.number == known.number
+                })
+                && now - known.since > NO_GUARD_MS - GUARD_GRACE_MS
+            {
+                // The whole computer may have paused, or just this watcher. Give the others
+                // time to confirm the order once, even if every look here is slow.
+                known.resumed.get_or_insert(now);
             }
         }
         self.look_at_the_guard(now);
@@ -1341,12 +1432,26 @@ impl Watch {
             self.last_look = Some(now);
         }
         let memory = memory.ok();
+        let own = yards.iter().find(|yard| yard.id == self.own);
+        self.own_held = memory.and(own).map(|yard| yard.held);
         self.needy = needy(&yards);
         let duty = last.map_or(Duty::Over, |order| {
             if self.known.is_none_or(|known| known.number != order.number) {
+                // This supervisor is still here. It can have slept through an entire order
+                // for its yard, including the last chance to void it in see_it_end.
+                for old in self.orders.all() {
+                    if old.yard == self.own
+                        && old.state == State::Taken
+                        && old.number > self.before
+                        && old.number < order.number
+                    {
+                        self.orders.outlived(old);
+                    }
+                }
                 self.known = Some(Known {
                     number: order.number,
                     since: now,
+                    resumed: None,
                     of_unknown_age: paused,
                     ends_since: None,
                     for_another: false,
@@ -1391,6 +1496,9 @@ impl Watch {
             {
                 guarded.searched_before = guarded.searched(slice, &mut self.text);
             }
+        }
+        if !self.guarded.is_empty() && self.pressure.is_none() {
+            self.pressure = open_and_read(&self.slice, c"memory.pressure", &mut self.text).ok();
         }
         if !self.guarded.is_empty()
             && let Some(slice) = &self.pressure
@@ -1456,14 +1564,11 @@ impl Watch {
             });
         }
         let computer = read(&self.computer, &mut self.text)?;
-        let available = entry_kib(computer, b"MemAvailable").ok_or_else(wrong)?;
-        // Nobody can use the memory of a file before the disk has its data, and a slow one takes long.
-        // Pages on their way to the swap are in the same numbers, but were never available.
-        let kib = |key: &[u8]| entry_kib(computer, key).unwrap_or(0);
-        let unwritten = kib(b"Dirty").saturating_add(kib(b"Writeback"));
-        let files = kib(b"Active(file)").saturating_add(kib(b"Inactive(file)"));
-        let usable = available.saturating_sub(unwritten.min(files));
-        let needs = (kib(b"MemTotal") / STUCK_PART).clamp(*STUCK_NEEDS.start(), *STUCK_NEEDS.end());
+        let Free {
+            available,
+            usable,
+            needs,
+        } = Free::of(computer).ok_or_else(wrong)?;
         let session_waits = self.session_waits(now);
         let waits = self.guarded.iter().any(|guarded| guarded.since.is_some());
         if all < self.limit / 2 && usable > 4 * COMPUTER_NEEDS && !waits {
@@ -1486,7 +1591,7 @@ impl Watch {
         // yards have read. No group shows those, and the kernel takes them back when it needs room.
         let held = self.yards(now, yards)?;
         let recent = self.kernel_acted.is_some_and(|acted| acted.is_recent(now));
-        let above = held > self.limit / 100 * LINE_PERCENT;
+        let above = held > line_of(self.limit);
         Ok(match above || self.computer_low == MORE_LOOKS {
             true if !recent && above => Memory::Short(Why::Yards),
             true if !recent => Memory::Short(Why::Computer),
@@ -1494,7 +1599,8 @@ impl Watch {
                 Some(since) => Memory::Stuck(!recent && now - since >= STUCK_MS),
                 None => Memory::Enough,
             },
-            _ => Memory::Unsure,
+            false => Memory::OneLow,
+            true => Memory::Unsure,
         })
     }
 
@@ -1523,6 +1629,10 @@ impl Watch {
         // Whoever comes later begins with nothing.
         let everybody_known = self.began.is_some();
         self.slice.each(|slice, name, id| {
+            // A probe of `check` or the holder of a start is no yard, as in `budget::occupied`.
+            if name.to_bytes().starts_with(crate::budget::PROBE.as_bytes()) {
+                return;
+            }
             if let Some(group) = groups.iter_mut().flatten().find(|group| group.id == id) {
                 group.seen = true;
                 return;
@@ -1583,7 +1693,7 @@ impl Watch {
         let short = match memory {
             Memory::Short(why) => Some(why),
             Memory::Stuck(true) => Some(Why::Computer),
-            Memory::Stuck(false) | Memory::Unsure | Memory::Enough => None,
+            Memory::Stuck(false) | Memory::OneLow | Memory::Unsure | Memory::Enough => None,
         };
         let near = self.guard_is_near(now);
         if short.is_none() && near != Some(Near::Now) {
@@ -1660,13 +1770,15 @@ impl Watch {
         Some(found)
     }
 
-    /// The one place that says what an order means.
+    /// How this watcher acts on an order. For guard orders, [`Watch::look`] records a
+    /// pause of this watcher and [`Watch::carry_out`] checks expiry on the second look.
     ///
     /// | Order | The supervisor of the yard | Every other one |
     /// | --- | --- | --- |
-    /// | named | looks again at once | looks again after [`OTHERS_MS`] |
-    /// | named, of unknown age | makes it void at once | makes it void after [`OTHERS_MS`] |
-    /// | the same, for the guard | looks again at once | looks again after [`OTHERS_MS`] |
+    /// | named for the yards or computer | looks again at once | looks again after [`OTHERS_MS`] |
+    /// | the same, of unknown age | makes it void at once | makes it void after [`OTHERS_MS`] |
+    /// | named for a guard this watcher knows, even of unknown age | looks again at once | looks again after [`OTHERS_MS`] |
+    /// | named for a guard this watcher does not know | makes it void after [`NO_GUARD_MS`], allowing [`GUARD_GRACE_MS`] from the first pause near or past expiry | the same |
     /// | taken | ends the yard | sees that it ends |
     /// | taken, seen late | sees that it ends | the same |
     /// | killed | sees that it ends | the same |
@@ -1698,7 +1810,12 @@ impl Watch {
         if duty == Duty::SecondLook {
             (self.at)(Step::Second);
             let must_end = self.must_end(order, now, memory);
-            if must_end.is_none() {
+            // The only supervisor that knew the guard may have left or learned there is none.
+            let expired = order.why.is_for_the_guard()
+                && self.guarded.is_empty()
+                && now - known.since >= NO_GUARD_MS
+                && known.resumed.is_none_or(|at| now - at >= GUARD_GRACE_MS);
+            if must_end.is_none() && !expired {
                 // The next one who looks may know it.
                 return Duty::Wait;
             }
@@ -1764,10 +1881,11 @@ impl Watch {
             }
         } else {
             match memory? {
-                // Only an order for the computer can come from a stuck one.
-                Memory::Stuck(_) if order.why == Why::Yards => return Some(false),
+                // A first low reading of the computer cannot confirm an order for the
+                // yards when they have given memory back. A lasting shortage gets a new order.
+                Memory::Stuck(_) | Memory::OneLow if order.why == Why::Yards => return Some(false),
                 Memory::Enough => return Some(false),
-                Memory::Stuck(_) | Memory::Unsure | Memory::Short(_) => (),
+                Memory::Stuck(_) | Memory::OneLow | Memory::Unsure | Memory::Short(_) => (),
             }
         }
         let known = self.known?;
@@ -1796,8 +1914,9 @@ impl Watch {
     }
 
     /// The yard ends itself. When it does not, and memory is still short, this ends its group from
-    /// outside. Twice does no harm. After [`HANGS_MS`] the order is over, and never ends the yard
-    /// any more. If the yard still lives then, a new order can name it, but not after a kill.
+    /// outside, or its own supervisor ends it as for [`Duty::End`]. Twice does no harm. After
+    /// [`HANGS_MS`] the order is over, and never ends the yard any more. If the yard still lives
+    /// then, a new order can name it, but not after a kill.
     fn see_it_end(&mut self, order: Order, look: u64, memory: Option<Memory>) -> Duty {
         let yard = order.yard;
         // Not the time of this look: this process may have stood still since then.
@@ -1815,23 +1934,39 @@ impl Watch {
             (known.killed, known.ends_since) = (true, None);
         }
         let mut ends_since = *known.ends_since.get_or_insert(now);
-        if lives
+        let must_end = lives
             && now - ends_since < HANGS_MS
             && (known.for_another || now - ends_since >= OTHERS_MS)
             && !known.of_unknown_age
             && !known.killed
-            && self.must_end(order, look, memory) == Some(true)
+            && self.must_end(order, look, memory) == Some(true);
+        if must_end && yard == self.own {
+            // Its own supervisor ends the yard itself, as for an order that it sees in time, and
+            // never through the kill of the group.
+            self.known = Some(known);
+            return Duty::End;
+        }
+        if must_end {
+            (self.at)(Step::Kill);
+        }
+        // Whoever writes the kill is in another group, see above.
+        if must_end
             && let Ok(Some((group, _))) = self.group(yard)
             && let Some(kill) = &group.kill
             && kill.write_at(b"1", 0).is_ok()
         {
-            self.orders.killed(order);
+            let _ = self.orders.killed(order);
             ends_since = (self.clock)();
             (known.killed, known.ends_since) = (true, Some(ends_since));
         }
         self.known = Some(known);
         if lives && now.saturating_sub(ends_since) < HANGS_MS {
             return Duty::Wait;
+        }
+        // Its own yard has outlived it, and nobody has ended it. Its supervisor would not be here
+        // after it ended the yard itself.
+        if lives && order.yard == self.own && !known.killed {
+            self.orders.outlived(order);
         }
         Duty::Over
     }
@@ -1849,6 +1984,58 @@ const NOBODY: Yard = Yard {
 
 fn entry_kib(text: &[u8], key: &[u8]) -> Option<u64> {
     entry(text, key)?.checked_mul(1024)
+}
+
+/// The memory of the computer that nobody has. The watch and every start go by the same numbers: a yard
+/// that begins below the line of the watch could end another one, or itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Free {
+    /// `MemAvailable`, with the file cache that the kernel can take back.
+    pub(crate) available: u64,
+    /// The same without the files that the disk does not have yet.
+    pub(crate) usable: u64,
+    /// With less than this usable, the watch ends a yard as soon as the programs of the user wait.
+    pub(crate) needs: u64,
+}
+
+impl Free {
+    pub(crate) fn now() -> SandyardResult<Self> {
+        let text = fs::read("/proc/meminfo").map_err(failed("read the memory of this computer"))?;
+        Self::of(&text)
+            .ok_or_else(|| problem("Cannot determine the available memory of this computer."))
+    }
+
+    /// From the text of `/proc/meminfo`.
+    pub(crate) fn of(text: &[u8]) -> Option<Self> {
+        let available = entry_kib(text, b"MemAvailable")?;
+        // Nobody can use the memory of a file before the disk has its data, and a slow one takes long.
+        // Pages on their way to the swap are in the same numbers, but were never available.
+        let kib = |key: &[u8]| entry_kib(text, key).unwrap_or(0);
+        let unwritten = kib(b"Dirty").saturating_add(kib(b"Writeback"));
+        let files = kib(b"Active(file)").saturating_add(kib(b"Inactive(file)"));
+        Some(Self {
+            available,
+            usable: available.saturating_sub(unwritten.min(files)),
+            needs: (kib(b"MemTotal") / STUCK_PART).clamp(*STUCK_NEEDS.start(), *STUCK_NEEDS.end()),
+        })
+    }
+
+    /// A sentence for a refusal that says how much is usable. The owner's own tools show more when the
+    /// disk is slow, so it says why, if that is the reason.
+    pub(crate) fn not_written_yet(&self, needs: u64) -> String {
+        if self.usable >= needs || self.available < needs {
+            return String::new();
+        }
+        format!(
+            " Another {} MiB are files that the disk still has to write, and they do not count yet.",
+            (self.available - self.usable).div_ceil(MIB)
+        )
+    }
+
+    /// What must be usable for a yard with this guaranteed part.
+    pub(crate) fn for_a_start(&self, part: u64) -> u64 {
+        part.max(self.needs)
+    }
 }
 
 fn is_gone(e: &io::Error) -> bool {
@@ -1883,7 +2070,7 @@ pub(crate) fn start(
     own: &Path,
     look_path: &Path,
     settings: &Path,
-    on_end: Box<dyn FnOnce(MemoryCause) + Send>,
+    on_end: Box<dyn FnOnce(MemoryCause, Option<MemoryHeld>) + Send>,
 ) -> SandyardResult<MemoryWatch> {
     let slice = own
         .parent()
@@ -1900,6 +2087,9 @@ pub(crate) fn start(
         clock,
     )
     .map_err(failed("watch the memory of all yards"))?;
+    if let Some(words) = missing_numbers(slice, Path::new("/proc/meminfo")) {
+        write_to_journal(&format!("<12>sandyard: {words}"));
+    }
     watch.at = at_step(settings);
     let (slice, settings) = (slice.to_owned(), settings.to_owned());
     let ask = move || match planned_guard(&settings, &slice) {
@@ -1926,6 +2116,49 @@ fn planned_guard(settings: &Path, slice: &Path) -> Option<Guarding> {
 #[cfg(not(debug_assertions))]
 fn planned_guard(_: &Path, _: &Path) -> Option<Guarding> {
     None
+}
+
+/// The numbers that this Linux does not tell, although the watch goes by them. It works without each of
+/// them, because no answer ends no yard, and so nobody would hear that a part of it is blind. `computer` is
+/// `/proc/meminfo`.
+pub(crate) fn missing_numbers(slice: &Path, computer: &Path) -> Option<String> {
+    let mut text: Box<Text> = Box::new([0; _]);
+    let mut missing = Vec::new();
+    let session = crate::service::assumed_guard(slice);
+    let session = session.as_ref().map(|guard| &*guard.group);
+    for group in [Some(slice), session].into_iter().flatten() {
+        let name = group.file_name().unwrap_or_default().to_string_lossy();
+        let pressure = File::open(group.join("memory.pressure"));
+        if pressure
+            .and_then(|file| waiting(&file, "full ", &mut text))
+            .is_err()
+        {
+            missing.push(format!("memory.pressure of {name}"));
+        }
+        let stat = File::open(group.join("memory.stat"));
+        let searched = stat.and_then(|file| Ok(entry(read(&file, &mut text)?, b"pgscan")));
+        if !matches!(searched, Ok(Some(_))) {
+            missing.push(format!("pgscan in memory.stat of {name}"));
+        }
+    }
+    let computer = fs::read(computer).unwrap_or_default();
+    for key in [
+        "MemTotal",
+        "Dirty",
+        "Writeback",
+        "Active(file)",
+        "Inactive(file)",
+    ] {
+        if entry_kib(&computer, key.as_bytes()).is_none() {
+            missing.push(format!("{key} in /proc/meminfo"));
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "The memory watch can act too late or end another yard. Linux omits {}.",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Asks beside the watch, so that a start does not wait for the answer. When nobody can say what the
@@ -1968,7 +2201,7 @@ fn write_to_journal(line: &str) {
 fn spawn(
     mut watch: Watch,
     guard: Option<mpsc::Receiver<Vec<Guarding>>>,
-    on_end: Box<dyn FnOnce(MemoryCause) + Send>,
+    on_end: Box<dyn FnOnce(MemoryCause, Option<MemoryHeld>) + Send>,
 ) -> SandyardResult<MemoryWatch> {
     let (stop, rx) = mpsc::channel();
     let worker = thread::Builder::new()
@@ -1981,7 +2214,7 @@ fn spawn(
                 if (watch.at)(Step::Look)
                     && let Some(cause) = watch.look()
                 {
-                    on_end(cause);
+                    on_end(cause, watch.own_held());
                     break;
                 }
             }
@@ -1993,10 +2226,15 @@ fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
     const WALL: u64 = 7680;
     const PART: u64 = 768;
+
+    // Each watcher opens files for every yard. One four-yard simulation can run
+    // beside one larger one, leaving room for the smaller tests in this process.
+    static FOUR_YARDS: Mutex<()> = Mutex::new(());
+    static MANY_YARDS: Mutex<()> = Mutex::new(());
 
     /// Ordinary files that look like the slice, and a clock that only the test moves. Nothing here
     /// uses much memory, and nothing is ended.
@@ -2005,6 +2243,7 @@ mod tests {
         clock: Arc<AtomicU64>,
         /// Files of ended yards, in MiB. Only the slice counts them.
         left: AtomicU64,
+        _files: Option<MutexGuard<'static, ()>>,
     }
 
     /// Without cutting the file to nothing first. After that ext4 writes to the disk at once.
@@ -2031,6 +2270,7 @@ mod tests {
                 dir,
                 clock: Arc::new(AtomicU64::new(10_000)),
                 left: AtomicU64::new(0),
+                _files: None,
             };
             slice.write("slice/memory.max", &(WALL * MIB).to_string());
             slice.kernel_acted(0);
@@ -2045,7 +2285,12 @@ mod tests {
         }
 
         fn and(self, parts: usize, held: u64) -> Self {
-            let slice = self;
+            let mut slice = self;
+            slice._files = match parts {
+                0..=3 => None,
+                4 => Some(FOUR_YARDS.lock().unwrap_or_else(|e| e.into_inner())),
+                _ => Some(MANY_YARDS.lock().unwrap_or_else(|e| e.into_inner())),
+            };
             for i in 0..parts {
                 slice.yard(i, &(PART * MIB).to_string(), held);
             }
@@ -2274,6 +2519,50 @@ mod tests {
         assert!(matches!(chosen(&hangs, true), Some(1 | 2)));
     }
 
+    /// A probe of `check` has the guaranteed part of a yard, so that `check` can see that systemd sets
+    /// it. It is no yard, and it is never chosen.
+    #[test]
+    fn a_probe_with_a_part_is_never_chosen() {
+        let names = [
+            ("sandyard-probe:1-2.service", false),
+            ("sandyard-x.service", true),
+        ];
+        for (name, chosen) in names {
+            let slice = Slice::with(2, 200);
+            slice.yard(2, &(PART * MIB).to_string(), 6800);
+            let unit = slice.path(&format!("slice/{name}"));
+            fs::rename(slice.unit(2), &unit).unwrap();
+            let id = fs::metadata(&unit).unwrap().ino() as u32;
+            let mut all = [slice.watch(0), slice.watch(1)];
+            slice.looks(&mut all, 40);
+            let orders = slice.orders();
+            assert_eq!(
+                orders.iter().any(|(yard, _)| *yard == id),
+                chosen,
+                "{name}: {orders:?}"
+            );
+            assert_eq!(orders.is_empty(), !chosen, "{name}: {orders:?}");
+        }
+    }
+
+    /// A kept file can hold a last step of an earlier shortage, also one of an earlier run. It does
+    /// not hold back the last step of a yard that begins now.
+    #[test]
+    fn an_old_last_step_does_not_hold_back_the_next_one() {
+        let slice = Slice::with(2, 500);
+        let orders = Orders::map(&open_orders(&slice.path("orders")).unwrap()).unwrap();
+        let last_step = || {
+            assert!(orders.name(orders.last().1, slice.id(1), Why::LastStep));
+            orders.settle(orders.last().0.unwrap(), State::Taken);
+        };
+        last_step();
+        let watch = slice.watch(0);
+        assert!(!watch.had_last_step());
+        // The control: one that comes after its start.
+        last_step();
+        assert!(watch.had_last_step());
+    }
+
     /// Together ten parts are more than the line. Nobody ends for that.
     #[test]
     fn ten_yards_within_their_parts_are_left_alone() {
@@ -2286,6 +2575,35 @@ mod tests {
         slice.holds(6, 900, 0, 0);
         assert_eq!(slice.looks(&mut all, 2), [slice.id(6)]);
         assert_eq!(slice.orders(), [(slice.id(6), State::Taken)]);
+    }
+
+    #[test]
+    fn only_the_next_page_is_above_ninety_percent() {
+        let slice = Slice::with(3, 2304);
+        let mut own = [slice.watch(1)];
+        assert!(slice.looks(&mut own, 30).is_empty());
+        assert_eq!(slice.orders(), []);
+        let more = 2304 * MIB + 4096;
+        put(&slice.unit(1).join("memory.current"), &more.to_string());
+        slice.sum();
+        assert_eq!(slice.looks(&mut own, 2), [slice.id(1)]);
+    }
+
+    /// Its own limit is just below the line, so it ends there, and the reason speaks of its own limit.
+    #[test]
+    fn a_yard_that_is_alone_never_reaches_the_line() {
+        let most = crate::types::most_of_one_yard(WALL * MIB) / MIB;
+        assert_eq!(most, 6911);
+        let slice = Slice::with(1, 100);
+        let mut all = [slice.watch(0)];
+        for held in (100..most).step_by(100).chain([most; 30]) {
+            slice.holds(0, held, 0, 0);
+            assert!(slice.looks(&mut all, 1).is_empty(), "{held}");
+        }
+        assert_eq!(slice.orders(), []);
+        // The control: a yard that could have all of the shared limit ends for others that are not there.
+        slice.holds(0, 6913, 0, 0);
+        assert_eq!(slice.looks(&mut all, 2), [slice.id(0)]);
     }
 
     #[test]
@@ -2497,6 +2815,23 @@ mod tests {
         assert_eq!(slice.orders()[1..], [(slice.id(2), State::Named)]);
     }
 
+    /// The watch that ends its own yard knows what that yard held, for the words of the end.
+    #[test]
+    fn the_watch_that_ends_its_yard_knows_what_it_held() {
+        let slice = Slice::with(4, 2200);
+        slice.holds(1, 2700, 0, 0);
+        slice.holds(2, 2600, 0, 0);
+        let mut all: Vec<_> = [0, 1, 3].map(|i| slice.watch(i)).into();
+        slice.looks(&mut all[..], 20);
+        slice.looks(&mut all[1..2], 1);
+        assert_eq!(slice.looks(&mut all[1..2], 1), [slice.id(1)]);
+        let held = all[1].own_held().unwrap();
+        assert_eq!(held.held_bytes, 2700 * MIB);
+        assert_eq!(held.shared_bytes, WALL * MIB);
+        // The control: another watch knows what its own yard held.
+        assert_eq!(all[0].own_held().unwrap().held_bytes, 2200 * MIB);
+    }
+
     /// Its supervisor took the order late, so it gets its time from then on.
     #[test]
     fn others_leave_a_yard_the_time_to_end_itself() {
@@ -2521,6 +2856,39 @@ mod tests {
         }
         assert!(slice.clock.load(SeqCst) - killed >= HANGS_MS);
         assert!(!slice.killed(1));
+    }
+
+    /// The supervisor of a yard that sees its order late ends the yard itself, and never writes
+    /// the kill of its group. The control: another supervisor writes it in the same moment.
+    #[test]
+    fn a_supervisor_that_sees_its_order_late_does_not_kill_its_own_group() {
+        let slice = Slice::with(3, 2400);
+        slice.holds(1, 2500, 0, 0);
+        let mut all = [slice.watch(0), slice.watch(2)];
+        slice.looks(&mut all, 25);
+        let named = all[0].orders.last().0.unwrap();
+        assert_eq!(named.state, State::Named);
+        all[0].orders.settle(named, State::Taken).unwrap();
+        let taken = all[0].orders.last().0.unwrap();
+        assert_eq!(taken.state, State::Taken);
+        let (own, other) = (slice.watch(1), slice.watch(2));
+        for (mut watch, duty, killed) in [(own, Duty::End, false), (other, Duty::Wait, true)] {
+            let now = (watch.clock)();
+            // It saw the order first two seconds ago, and the yard ending half a second ago.
+            watch.known = Some(Known {
+                number: taken.number,
+                since: now - HANGS_MS,
+                resumed: None,
+                of_unknown_age: false,
+                ends_since: Some(now - OTHERS_MS),
+                for_another: false,
+                killed: false,
+            });
+            let short = Some(Memory::Short(Why::Yards));
+            assert_eq!(watch.see_it_end(taken, now, short), duty);
+            assert_eq!(slice.killed(1), killed);
+        }
+        assert_eq!(slice.orders(), [(slice.id(1), State::Killed)]);
     }
 
     /// systemd takes the group of the programs away, and the service lives on for a moment.
@@ -2595,6 +2963,8 @@ mod tests {
                 // It has a new order when memory is still short.
                 assert_eq!(slice.looks(&mut all, 5), [slice.id(1)]);
                 assert_eq!(slice.orders().len(), 2);
+                // It has outlived the first order, which explains no later end.
+                assert_eq!(slice.orders()[0], (slice.id(1), State::Void));
             }
         }
     }
@@ -2850,6 +3220,35 @@ mod tests {
             fs::write(slice.unit(1).join("main/memory.stat"), stat).unwrap();
             let mut all = [slice.watch(0), slice.watch(1)];
             assert_eq!(slice.looks(&mut all, 23), [slice.id(1)]);
+        }
+    }
+
+    #[test]
+    fn one_low_reading_does_not_confirm_an_order_for_the_other_yards() {
+        for recovers in [true, false] {
+            let slice = Slice::with(3, 2400);
+            slice.holds(1, 2500, 0, 0);
+            let mut own = [slice.watch(1)];
+            assert!(slice.looks(&mut own, 21).is_empty());
+            assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+
+            // The chosen yard still holds more than its part, but the slice has room again.
+            slice.holds(2, 100, 0, 0);
+            slice.computer(511);
+            assert!(slice.looks(&mut own, 1).is_empty());
+            assert_eq!(slice.orders(), [(slice.id(1), State::Void)]);
+            if recovers {
+                slice.computer(512);
+                assert!(slice.looks(&mut own, 10).is_empty());
+                assert_eq!(slice.orders().len(), 1);
+            } else {
+                // A lasting shortage gets its own order for the computer.
+                assert_eq!(slice.looks(&mut own, 5), [slice.id(1)]);
+                assert_eq!(
+                    own[0].orders.taken_cause(slice.id(1)),
+                    Some(MemoryCause::ForComputer)
+                );
+            }
         }
     }
 
@@ -3117,8 +3516,7 @@ mod tests {
         }
 
         fn is_short(&self) -> bool {
-            // The line is not a whole number of MiB.
-            self.sum() >= 6912 || self.computer < 512
+            self.sum() > 6912 || self.computer < 512
         }
 
         /// What happens between two looks.
@@ -3360,6 +3758,8 @@ mod tests {
         // One after the other: every watcher of a story has files of every yard open, and the other
         // tests in this process need some too.
         for number in STORIES {
+            // A story starts with few yards and can grow to seven.
+            let _files = MANY_YARDS.lock().unwrap_or_else(|e| e.into_inner());
             let mut story = Story::new(number);
             (0..200).for_each(|_| story.look());
             let void = |(_, state): &&(u32, State)| *state == State::Void;
@@ -3481,6 +3881,61 @@ mod tests {
             }
             ends
         }
+    }
+
+    #[test]
+    fn a_number_that_linux_does_not_tell_is_named() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let root = tempfile::tempdir_in(target).unwrap();
+        let session = root.path().join("user@1000.service");
+        let slice = session.join("sandyard.slice");
+        fs::create_dir_all(&slice).unwrap();
+        let computer = root.path().join("meminfo");
+        let all = "MemTotal: 9 kB\nMemAvailable: 9 kB\nActive(file): 0 kB\nInactive(file): 0 kB\n\
+                   Dirty: 0 kB\nWriteback: 0 kB\n";
+        let waits = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+                     full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        let whole = [
+            (slice.join("memory.pressure"), waits),
+            (slice.join("memory.stat"), "file 1\npgscan 0\n"),
+            (session.join("memory.pressure"), waits),
+            (session.join("memory.stat"), "file 1\npgscan 0\n"),
+            (computer.clone(), all),
+        ];
+        for (file, text) in &whole {
+            fs::write(file, text).unwrap();
+        }
+        // The control: everything is there, also when it is zero.
+        assert_eq!(missing_numbers(&slice, &computer), None);
+        for (place, text, named) in [
+            (0, "", "memory.pressure of sandyard.slice"),
+            // A word that only begins like it is another number.
+            (
+                1,
+                "pgscan_kswapd 5\n",
+                "pgscan in memory.stat of sandyard.slice",
+            ),
+            (2, "", "memory.pressure of user@1000.service"),
+            (3, "file 1\n", "pgscan in memory.stat of user@1000.service"),
+            (
+                4,
+                "MemTotal: 9 kB\nMemAvailable: 9 kB\nActive(file): 0 kB\nInactive(file): 0 kB\n",
+                "Dirty in /proc/meminfo, Writeback in /proc/meminfo",
+            ),
+        ] {
+            let (file, before) = &whole[place];
+            fs::write(file, text).unwrap();
+            let words = missing_numbers(&slice, &computer).unwrap();
+            assert_eq!(
+                words,
+                format!(
+                    "The memory watch can act too late or end another yard. Linux omits {named}."
+                )
+            );
+            fs::write(file, before).unwrap();
+        }
+        fs::remove_file(&whole[0].0).unwrap();
+        assert!(missing_numbers(&slice, &computer).is_some());
     }
 
     #[test]
@@ -3834,6 +4289,35 @@ mod tests {
     }
 
     #[test]
+    fn the_file_stays_while_an_ended_yard_may_still_read_it() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let path = dir.path().join("orders");
+        prepare_with(&path, false, true).unwrap();
+        let ino = || fs::metadata(&path).unwrap().ino();
+        let first = ino();
+        let old = Orders::map(&open_orders(&path).unwrap()).unwrap();
+        assert!(old.name(old.last().1, 7, Why::Yards));
+        old.settle(old.last().0.unwrap(), State::Taken);
+        prepare_with(&path, false, true).unwrap();
+        assert_eq!(ino(), first);
+        let kept = Orders::map(&open_orders(&path).unwrap()).unwrap();
+        assert_eq!(kept.taken_cause(7), Some(MemoryCause::ForOtherYards));
+        // A file that is not the one Sandyard made is made anew.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        prepare_with(&path, false, true).unwrap();
+        assert_ne!(ino(), first);
+        let new = Orders::map(&open_orders(&path).unwrap()).unwrap();
+        assert_eq!(new.last().0, None);
+        // The control: without such a yard the order goes.
+        assert!(new.name(new.last().1, 7, Why::Yards));
+        prepare_with(&path, false, false).unwrap();
+        let new = Orders::map(&open_orders(&path).unwrap()).unwrap();
+        assert_eq!(new.last().0, None);
+    }
+
+    #[test]
     fn the_file_is_new_for_the_first_yard_and_never_beside_running_ones() {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         let dir = tempfile::tempdir_in(target).unwrap();
@@ -3906,7 +4390,7 @@ mod tests {
             }
             true
         });
-        let guard = spawn(watch, None, Box::new(|_| ())).unwrap();
+        let guard = spawn(watch, None, Box::new(|_, _| ())).unwrap();
         // Start after the first look so thread startup does not skew the cadence. The total lower
         // bound proves the loop waits on `LOOK`; checking the shortest of 8 gaps (< 400 ms) stays
         // steady under heavy host load while catching a loop that looks twice a second (500 ms).
@@ -4193,6 +4677,41 @@ mod tests {
         }
     }
 
+    /// A new supervisor starts every 200 ms while the average is already high.
+    /// Distinguish a late decision from an average that takes too long to fall.
+    #[test]
+    fn short_guard_deadlines_during_successive_starts() {
+        for acts_ms in [500, 1_500, 4_000, 8_000] {
+            let slice = Slice::with(4, 700);
+            let mut waiting = Waiting::new(&slice, 90.0, 90.0);
+            waiting.guard.acts_ms = acts_ms;
+            waiting.average = [90.0; 2];
+            let mut all = Vec::new();
+            let mut ends = Vec::new();
+            for tick in 0..100 {
+                if tick < 8 && tick % 2 == 0 {
+                    let mut next = slice.watch(all.len());
+                    next.learn(std::slice::from_ref(&waiting.guard));
+                    all.push(next);
+                }
+                for (id, cause, _) in waiting.looks(&mut all, 1) {
+                    let elapsed = slice.clock.load(SeqCst) - waiting.since.unwrap();
+                    ends.push((id, cause, elapsed, waiting.guard_acted));
+                }
+            }
+            // The first watcher needs a second of history. The target began 200 ms later.
+            let cause = MemoryCause::BeforeMemoryGuard;
+            assert_eq!(
+                ends,
+                [(slice.id(1), cause, 1_200, acts_ms == 500)],
+                "{acts_ms}"
+            );
+            assert_eq!(slice.orders(), [(slice.id(1), State::Taken)]);
+            assert_eq!(waiting.gone, [1]);
+            assert_eq!(waiting.guard_acted, acts_ms < 8_000, "{acts_ms}");
+        }
+    }
+
     #[test]
     fn no_yard_ends_when_other_programs_wait_or_no_guard_is_there() {
         let slice = Slice::with(4, 700);
@@ -4200,6 +4719,7 @@ mod tests {
         let mut all = waiting.watches();
         assert_eq!(waiting.looks(&mut all, 400), []);
         assert!(waiting.guard_acted, "the test makes the guard act");
+        drop(all);
 
         let mut waiting = Waiting::new(&slice, 95.0, 95.0);
         let mut all: Vec<_> = (0..4).map(|i| slice.watch(i)).collect();
@@ -4332,15 +4852,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_higher_pressure_line_counts_only_time_above_that_line() {
+        let slice = Slice::with(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        let mut watch = waiting.watches().remove(1);
+        waiting.average = [55.0; 2];
+        waiting.write();
+        let start = slice.clock.load(SeqCst);
+        watch.look_at_the_guard(start);
+        assert_eq!(watch.guarded[0].since, Some(start));
+        slice.wait(12_000);
+        let now = slice.clock.load(SeqCst);
+        waiting.total = [12_000_000; 2];
+        waiting.write();
+        watch.look_at_the_guard(now);
+        assert_eq!(watch.guarded[0].since, Some(start));
+
+        // Just as the answer comes, the average rises above the new line too.
+        let higher = Guarding {
+            line: 60.0,
+            ..waiting.guard.clone()
+        };
+        waiting.average = [65.0; 2];
+        waiting.searched[0] += 100;
+        waiting.write();
+        watch.learn(std::slice::from_ref(&higher));
+        watch.look_at_the_guard(now);
+        assert_eq!(watch.guarded[0].since, Some(now));
+        assert_eq!(watch.guarded[0].near(now, 1, 100.0), Near::NotYet);
+        let pages = watch.guarded[0].searched_before.unwrap();
+        assert_eq!(pages.0, waiting.searched.iter().take(3).sum::<u64>());
+
+        // The same answer leaves the clock and the start of the page count alone.
+        slice.wait(100);
+        waiting.searched[0] += 100;
+        waiting.write();
+        watch.learn(&[higher]);
+        watch.look_at_the_guard(now + 100);
+        assert_eq!(watch.guarded[0].since, Some(now));
+        assert_eq!(watch.guarded[0].searched_before, Some(pages));
+    }
+
+    /// All supervisors start with the assumed 50% line. By the time the guard answers,
+    /// its own clock has already been running for six seconds.
+    #[test]
+    fn a_late_answer_above_the_assumed_line_keeps_time_the_guard_has_counted() {
+        let slice = Slice::below("user@7.service").and(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        waiting.guard.line = 60.0;
+        waiting.guard.acts_ms = 30_000;
+        let mut all: Vec<_> = (0..4).map(|i| slice.watch(i)).collect();
+        assert_eq!(waiting.looks(&mut all, 160), []);
+        assert_eq!(slice.clock.load(SeqCst) - waiting.since.unwrap(), 6_000);
+        for watch in &mut all {
+            assert_eq!(watch.guarded[0].line, LINE);
+            assert!(watch.guarded[0].waits > waiting.guard.line);
+            watch.learn(std::slice::from_ref(&waiting.guard));
+        }
+        // Keep looking past the deadline. The average needs time to fall after the end.
+        let ends = waiting.looks(&mut all, 300);
+        assert!(!waiting.guard_acted, "{ends:?}");
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].0, slice.id(1));
+        assert_eq!(ends[0].1, MemoryCause::BeforeMemoryGuard);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Taken)]);
+    }
+
     /// Nobody can say what the guard does, or not yet.
     #[test]
     fn without_an_answer_of_the_guard_the_strictest_settings_count_from_the_first_look() {
-        let slice = Slice::below("user@7.service").and(4, 700);
-        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
-        let mut all: Vec<_> = (0..4).map(|i| slice.watch(i)).collect();
-        let ends = waiting.looks(&mut all, 300);
-        assert_eq!(ends.len(), 1, "{ends:?}");
-        assert!(!waiting.guard_acted);
+        {
+            let slice = Slice::below("user@7.service").and(4, 700);
+            let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+            let mut all: Vec<_> = (0..4).map(|i| slice.watch(i)).collect();
+            let ends = waiting.looks(&mut all, 300);
+            assert_eq!(ends.len(), 1, "{ends:?}");
+            assert!(!waiting.guard_acted);
+        }
 
         // The answer comes while they wait: that there is none, a longer time, or the same.
         for (answer, after) in [
@@ -4394,6 +4983,36 @@ mod tests {
             }
             assert_eq!(noted.load(SeqCst), u64::from(answers == 4));
         }
+    }
+
+    #[test]
+    fn a_failed_first_pressure_read_does_not_leave_an_order_open() {
+        let slice = Slice::with(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        waiting.average = [90.0; 2];
+        let file = slice.path("slice/memory.pressure");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let mut all = waiting.watches();
+        assert!(all.iter().all(|watch| watch.pressure.is_none()));
+        fs::remove_dir(&file).unwrap();
+        waiting.write();
+
+        // Only the new watcher looks until it names a yard. Then it goes away.
+        let mut other = waiting.watches();
+        for _ in 0..200 {
+            assert_eq!(waiting.looks(&mut other[..1], 1), []);
+            if !slice.orders().is_empty() {
+                break;
+            }
+        }
+        drop(other);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        waiting.now = [0.0; 2];
+        waiting.average = [0.0; 2];
+        assert_eq!(waiting.looks(&mut all, 12), []);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Void)]);
+        assert!(waiting.gone.is_empty());
     }
 
     #[test]
@@ -4656,6 +5275,51 @@ mod tests {
         assert_eq!(who, [slice.id(1), slice.id(2)], "{ends:?}");
     }
 
+    #[test]
+    fn the_watch_can_choose_a_yard_with_every_place_taken_and_a_probe_beside_it() {
+        for n in [63, 64] {
+            let slice = Slice::with(n, 50);
+            slice.write("slice/memory.max", &(64_u64 << 30).to_string());
+            slice.holds(0, 1400, 0, 0);
+            slice.yard(n, &(PART * MIB).to_string(), 2200);
+            fs::rename(slice.unit(n), slice.path("slice/sandyard-probe:7.service")).unwrap();
+            slice.computer(400);
+            let mut own = [slice.watch(0)];
+            assert_eq!(slice.looks(&mut own, 40), [slice.id(0)], "{n}");
+            assert_eq!(slice.orders(), [(slice.id(0), State::Taken)]);
+        }
+    }
+
+    #[test]
+    fn overlapping_large_fixtures_leave_half_the_file_limit_free() {
+        let mut peak = 0;
+        for (yards, watchers) in [(10, 5), (7, 7)] {
+            let large = Slice::with(yards, 700);
+            let mut all: Vec<_> = (0..watchers).map(|i| large.watch(i)).collect();
+            large.looks(&mut all, 1);
+            let four = Slice::with(4, 700);
+            let mut waiting = Waiting::new(&four, 0.0, 0.0);
+            let mut others = waiting.watches();
+            waiting.looks(&mut others, 1);
+
+            // Both sets of files are open now. Count only these fixtures, even in a
+            // parallel test run, and check that neither can overlap a second of its size.
+            let open = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+                .filter(|path| {
+                    path.starts_with(large.dir.path()) || path.starts_with(four.dir.path())
+                })
+                .count();
+            assert!(open >= 4 * (yards * watchers + 4 * 4), "{open}");
+            peak = peak.max(open);
+            assert!(FOUR_YARDS.try_lock().is_err());
+            assert!(MANY_YARDS.try_lock().is_err());
+        }
+        println!("Peak open files of the two simulations: {peak}");
+        assert!(peak < 512, "{peak}");
+    }
+
     /// Not when memory is short already: the first read of a file asks for memory too.
     #[test]
     fn all_files_are_open_long_before_memory_is_short() {
@@ -4751,6 +5415,259 @@ mod tests {
             all[0].orders.taken_cause(slice.id(1)),
             Some(MemoryCause::BeforeMemoryGuard)
         );
+        assert!(!waiting.guard_acted);
+    }
+
+    /// Only the fourth supervisor knows the guard. Just after it names yard 1, pressure
+    /// subsides and the computer runs short of memory while yard 0 holds more than its part.
+    fn open_guard_order(slice: &Slice, leaves: bool) -> (Waiting<'_>, Vec<Watch>) {
+        let mut waiting = Waiting::new(slice, 100.0, 100.0);
+        waiting.average = [90.0; 2];
+        let mut all = waiting.watches();
+        for watch in &mut all[..3] {
+            watch.learn(&[]);
+        }
+        for _ in 0..120 {
+            assert_eq!(waiting.looks(&mut all, 1), []);
+            if !slice.orders().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        assert_eq!(all[0].orders.last().0.unwrap().why, Why::Guard);
+        if leaves {
+            drop(all.pop().unwrap());
+            slice.has_ended(3);
+        }
+        waiting.now = [0.0; 2];
+        waiting.average = [0.0; 2];
+        slice.holds(0, 1400, 0, 0);
+        slice.computer(400);
+        (waiting, all)
+    }
+
+    #[test]
+    fn a_supervisor_that_knows_the_guard_can_still_check_the_guard_order() {
+        for leaves in [false, true] {
+            let slice = Slice::with(4, 700);
+            let (mut waiting, mut all) = open_guard_order(&slice, leaves);
+            let mut ends = waiting.looks(&mut all, 40);
+            assert!(!slice.killed(1));
+            if leaves {
+                assert_eq!(ends, []);
+                assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+                // A new yard gets an answer and can check the old order again.
+                fs::rename(slice.unit(3), slice.path("ended-3")).unwrap();
+                slice.yard(3, &(PART * MIB).to_string(), 700);
+                let mut next = slice.watch(3);
+                next.learn(std::slice::from_ref(&waiting.guard));
+                all.push(next);
+                ends.extend(waiting.looks(&mut all, 20));
+            }
+            assert_eq!(ends.len(), 1, "{leaves}: {ends:?}");
+            let expected = (slice.id(0), MemoryCause::ForComputer);
+            assert_eq!((ends[0].0, ends[0].1), expected);
+            assert_eq!(
+                slice.orders(),
+                [(slice.id(1), State::Void), (slice.id(0), State::Taken)]
+            );
+        }
+    }
+
+    fn nobody_knows_the_guard(leaves: bool) {
+        let slice = Slice::with(4, 700);
+        let (mut waiting, mut all) = open_guard_order(&slice, leaves);
+        if !leaves {
+            all[3].learn(&[]);
+        }
+        // Everybody first sees the order on the next look, then waits five seconds.
+        assert_eq!(waiting.looks(&mut all, 50), []);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        assert_eq!(waiting.looks(&mut all, 1), []);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Void)]);
+        // Two more looks before a new order, then yard 0 confirms it for itself.
+        assert_eq!(waiting.looks(&mut all, 2), []);
+        assert_eq!(
+            slice.orders(),
+            [(slice.id(1), State::Void), (slice.id(0), State::Named)]
+        );
+        assert_eq!(
+            waiting.looks(&mut all, 1),
+            [(slice.id(0), MemoryCause::ForComputer, 0)]
+        );
+        assert_eq!(
+            slice.orders(),
+            [(slice.id(1), State::Void), (slice.id(0), State::Taken)]
+        );
+        assert!(!slice.killed(1));
+    }
+
+    #[test]
+    fn the_guard_order_expires_when_the_last_informed_supervisor_leaves() {
+        nobody_knows_the_guard(true);
+    }
+
+    #[test]
+    fn the_guard_order_expires_when_the_last_supervisor_learns_there_is_no_guard() {
+        nobody_knows_the_guard(false);
+    }
+
+    #[test]
+    fn a_supervisor_that_knows_the_guard_does_not_expire_a_guard_order() {
+        let slice = Slice::with(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        waiting.average = [90.0; 2];
+        waiting.guard.acts_ms = 30_000;
+        let mut all = waiting.watches();
+        assert_eq!(waiting.looks(&mut all, 2), []);
+        // Another supervisor has seen the pressure for longer and names yard 1.
+        let orders = &all[0].orders;
+        assert!(orders.name(orders.last().1, slice.id(1), Why::Guard));
+        assert_eq!(waiting.looks(&mut all, 52), []);
+        let now = slice.clock.load(SeqCst);
+        assert_eq!(all[1].guard_is_near(now), Some(Near::NotYet));
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        // Only a reading that shows the pressure has gone makes it void.
+        waiting.average = [0.0; 2];
+        assert_eq!(waiting.looks(&mut all, 1), []);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Void)]);
+        assert!(!slice.killed(1));
+    }
+
+    #[test]
+    fn a_supervisor_without_a_guard_does_not_expire_an_order_for_the_computer() {
+        let slice = Slice::with(2, 700);
+        let mut watch = slice.watch(0);
+        watch.learn(&[]);
+        slice.holds(1, 1400, 0, 0);
+        slice.computer(400);
+        assert_eq!(watch.look(), None);
+        let orders = &watch.orders;
+        assert!(orders.name(orders.last().1, slice.id(1), Why::Computer));
+        // Each second look takes too long to decide, but the watcher never pauses.
+        let clock = Arc::clone(&slice.clock);
+        watch.at = Box::new(move |step| {
+            if step == Step::Second {
+                clock.fetch_add(300, SeqCst);
+            }
+            true
+        });
+        assert!(slice.looks(std::slice::from_mut(&mut watch), 20).is_empty());
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        slice.computer(4000);
+        assert_eq!(watch.look(), None);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Void)]);
+        assert!(!slice.killed(1));
+    }
+
+    #[test]
+    fn a_slow_supervisor_has_time_to_confirm_its_guard_order() {
+        let slice = Slice::with(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        waiting.average = [90.0; 2];
+        waiting.searches = [0, 900, 0, 0];
+        // Only yard 1 knows the guard. It needs two looks 1.9 seconds apart after naming yard 2.
+        waiting.stands_still = |n| !n.is_multiple_of(19);
+        let mut all = waiting.watches();
+        for i in [0, 2, 3] {
+            all[i].learn(&[]);
+        }
+        assert_eq!(waiting.looks(&mut all, 400), []);
+        assert_eq!(slice.orders(), [(slice.id(2), State::Killed)]);
+        assert_eq!(waiting.gone, [2]);
+        assert!(!waiting.guard_acted);
+    }
+
+    #[test]
+    fn a_guard_order_taken_during_the_last_look_stays_taken() {
+        for taken in [false, true] {
+            let slice = Slice::with(2, 700);
+            let mut watch = slice.watch(0);
+            watch.learn(&[]);
+            let orders = Orders::map(&open_orders(&slice.path("orders")).unwrap()).unwrap();
+            assert!(orders.name(orders.last().1, slice.id(1), Why::LastStep));
+            assert_eq!(watch.look(), None);
+            slice.wait(4_999);
+            assert_eq!(watch.look(), None);
+            // This watcher has just resumed. Even past five seconds the order stays
+            // open for the others' half second plus two more looks.
+            slice.wait(500);
+            assert_eq!(watch.look(), None);
+            assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+            slice.wait(199);
+            assert_eq!(watch.look(), None);
+            assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+            if taken {
+                // Another supervisor takes it after we read Named and before we try to void it.
+                watch.at = Box::new(move |step| {
+                    if step == Step::Second {
+                        let order = orders.last().0.unwrap();
+                        assert_eq!(orders.settle(order, State::Taken), Some(State::Taken));
+                    }
+                    true
+                });
+            }
+            slice.wait(1);
+            assert_eq!(watch.look(), None);
+            let expected = if taken { State::Taken } else { State::Void };
+            assert_eq!(slice.orders(), [(slice.id(1), expected)]);
+            assert!(!slice.killed(1));
+        }
+    }
+
+    #[test]
+    fn slow_looks_cannot_keep_a_dead_guard_order_open() {
+        let slice = Slice::with(2, 700);
+        let mut watch = slice.watch(0);
+        watch.learn(&[]);
+        for why in [Why::Guard, Why::LastStep] {
+            let orders = &watch.orders;
+            assert!(orders.name(orders.last().1, slice.id(1), why));
+            assert_eq!(watch.look(), None);
+            // Each look comes after a pause. Only the one at 4,800 ms needs extra
+            // time, until 5,500 ms. At 5,400 ms a second pause must not renew it.
+            for _ in 1..=9 {
+                slice.wait(600);
+                assert_eq!(watch.look(), None);
+                assert_eq!(watch.orders.last().0.unwrap().state, State::Named);
+            }
+            slice.wait(600);
+            assert_eq!(watch.look(), None);
+            assert_eq!(watch.orders.last().0.unwrap().state, State::Void);
+            assert!(!slice.killed(1));
+        }
+    }
+
+    /// Two quiet yards finish normally while a third supervisor waits the half second
+    /// for the chosen yard to act. Neither exit should restart its wait.
+    #[test]
+    fn two_normal_exits_during_the_half_second_leave_the_order_on_time() {
+        let slice = Slice::with(4, 700);
+        let mut waiting = Waiting::new(&slice, 100.0, 100.0);
+        waiting.average = [90.0; 2];
+        let mut all = waiting.watches();
+        all[1].learn(&[]);
+        for _ in 0..120 {
+            assert_eq!(waiting.looks(&mut all, 1), []);
+            if !slice.orders().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+        // The issuer first sees the order on the next look.
+        assert_eq!(waiting.looks(&mut all, 1), []);
+        for i in [3, 2] {
+            drop(all.pop().unwrap());
+            slice.has_ended(i);
+            assert_eq!(waiting.looks(&mut all, 2), []);
+            assert_eq!(slice.orders(), [(slice.id(1), State::Named)]);
+            assert!(!slice.killed(1));
+        }
+        assert_eq!(waiting.looks(&mut all, 1), []);
+        assert!(slice.killed(1));
+        assert_eq!(waiting.looks(&mut all, 150), []);
+        assert_eq!(slice.orders(), [(slice.id(1), State::Killed)]);
+        assert_eq!(waiting.gone, [1]);
         assert!(!waiting.guard_acted);
     }
 
@@ -4889,9 +5806,9 @@ mod tests {
         order(0, State::Void);
         assert_eq!(cause(), None);
         let taken = order(0, State::Taken);
-        assert_eq!(cause(), Some(MemoryCause::ForComputer));
-        orders.killed(taken);
-        assert_eq!(cause(), Some(MemoryCause::ForComputer));
+        assert_eq!(cause(), Some((MemoryCause::ForComputer, false)));
+        assert!(orders.killed(taken));
+        assert_eq!(cause(), Some((MemoryCause::ForComputer, true)));
         // The kernel's counters are written into the first line only.
         let text = fs::read_to_string(&look).unwrap();
         assert_eq!(text[LOOK_BYTES..], format!("{} 0\n", slice.id(0)));
@@ -4909,6 +5826,173 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_order_cannot_explain_a_later_end() {
+        for killed in [false, true] {
+            let slice = Slice::with(2, 500);
+            let file = slice.path("orders");
+            let orders = Orders::map(&open_orders(&file).unwrap()).unwrap();
+            // An earlier run with the same group number keeps its own evidence.
+            let earlier = with_look(&slice, "earlier.look");
+            assert!(orders.name(orders.last().1, slice.id(0), Why::Yards));
+            let old = orders.last().0.unwrap();
+            assert_eq!(orders.settle(old, State::Taken), Some(State::Taken));
+            let look = with_look(&slice, "run-1.look");
+            let mut own = slice.watch(0);
+            assert!(orders.name(orders.last().1, slice.id(0), Why::Computer));
+            let first = orders.last().0.unwrap();
+            assert_eq!(orders.settle(first, State::Taken), Some(State::Taken));
+            assert_eq!(own.look(), None);
+            assert_eq!(
+                order_cause_of_gone(&look, &file),
+                Some((MemoryCause::ForComputer, false))
+            );
+            if killed {
+                assert!(orders.killed(first));
+            }
+            // The target sleeps through the end of the first order and the start of another.
+            slice.wait(HANGS_MS + OTHERS_MS);
+            assert!(orders.name(orders.last().1, slice.id(1), Why::Yards));
+            assert_eq!(own.look(), None);
+            let expected = killed.then_some((MemoryCause::ForComputer, true));
+            assert_eq!(order_cause_of_gone(&look, &file), expected);
+            let cause = order_cause_at(&slice.unit(0), &look, &file).unwrap();
+            assert_eq!(cause, expected);
+            assert_eq!(orders.last().0.unwrap().state, State::Named);
+            if !killed {
+                assert_eq!(
+                    order_cause_of_gone(&earlier, &file),
+                    Some((MemoryCause::ForOtherYards, false))
+                );
+                // A kill in progress reports success after the target saw the newer order.
+                assert!(orders.killed(first));
+                assert_eq!(
+                    order_cause_of_gone(&look, &file),
+                    Some((MemoryCause::ForComputer, true))
+                );
+            }
+        }
+    }
+
+    /// The cleanup asks for the order that ended the yard. One that was carried out comes first,
+    /// also before a later one that was only taken. An order from before the yard explains nothing.
+    #[test]
+    fn order_cause_names_first_an_order_that_was_carried_out() {
+        let slice = Slice::with(2, 500);
+        let look = with_look(&slice, "run-1.look");
+        let file = slice.path("orders");
+        let orders = Orders::map(&open_orders(&file).unwrap()).unwrap();
+        let cause = |look: &Path| order_cause_at(&slice.unit(0), look, &file).unwrap();
+        let order = |why, carried_out| {
+            assert!(orders.name(orders.last().1, slice.id(0), why));
+            let order = orders.last().0.unwrap();
+            assert_eq!(orders.settle(order, State::Taken), Some(State::Taken));
+            if carried_out {
+                assert!(orders.killed(order));
+            }
+        };
+        let computer = Some((MemoryCause::ForComputer, true));
+        assert_eq!(cause(&look), None);
+        order(Why::Yards, false);
+        assert_eq!(cause(&look), Some((MemoryCause::ForOtherYards, false)));
+        order(Why::Computer, true);
+        assert_eq!(cause(&look), computer);
+        order(Why::Guard, false);
+        assert_eq!(cause(&look), computer);
+        // A new run of the same group, with the orders of the last run before it.
+        let again = with_look(&slice, "run-2.look");
+        assert_eq!(cause(&again), None);
+        // A look file of an earlier version, or of another group, says nothing about the time.
+        let text = fs::read_to_string(&look).unwrap();
+        fs::write(&again, &text[..LOOK_BYTES]).unwrap();
+        assert_eq!(cause(&again), computer);
+        fs::write(
+            &again,
+            format!("{}{} 99\n", &text[..LOOK_BYTES], slice.id(1)),
+        )
+        .unwrap();
+        assert_eq!(cause(&again), computer);
+        // Without the file of orders nobody ended it.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(cause(&look), None);
+    }
+
+    /// Only a kill that was written marks the order. One that cannot be written leaves it taken,
+    /// and the order explains no later end.
+    #[test]
+    fn the_order_is_marked_only_when_the_kill_is_written() {
+        for full in [false, true] {
+            let slice = Slice::with(3, 2400);
+            slice.holds(1, 2500, 0, 0);
+            let kill = slice.unit(1).join("main/cgroup.kill");
+            if full {
+                fs::remove_file(&kill).unwrap();
+                std::os::unix::fs::symlink("/dev/full", &kill).unwrap();
+            }
+            let mut all = [slice.watch(0), slice.watch(2)];
+            let file = slice.path("orders");
+            let marks = Arc::new(std::sync::Mutex::new(Vec::new()));
+            for watch in &mut all {
+                let (marks, file) = (Arc::clone(&marks), file.clone());
+                watch.at = Box::new(move |step| {
+                    if step == Step::Kill {
+                        let orders = Orders::map(&open_orders(&file).unwrap()).unwrap();
+                        let last = orders.last().0.map(|order| order.state);
+                        marks.lock().unwrap().push(last);
+                    }
+                    true
+                });
+            }
+            slice.looks(&mut all, 30);
+            let state = if full { State::Taken } else { State::Killed };
+            assert_eq!(slice.orders(), [(slice.id(1), state)]);
+            let marks = marks.lock().unwrap();
+            assert!(!marks.is_empty() && marks.iter().all(|m| *m == Some(State::Taken)));
+            let orders = Orders::map(&open_orders(&file).unwrap()).unwrap();
+            let carried_out = orders.ended_after(0, slice.id(1)).map(|(_, out)| out);
+            assert_eq!(carried_out, Some(!full));
+        }
+    }
+
+    /// A watcher can end at any moment, also right before it writes the kill. Then the yard is
+    /// still there, and another watcher ends it.
+    #[test]
+    fn a_watcher_that_ends_before_the_kill_leaves_it_to_the_others() {
+        let slice = Slice::with(3, 2400);
+        slice.holds(1, 2500, 0, 0);
+        let mut all = [slice.watch(0), slice.watch(2)];
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for watch in &mut all {
+            let stopped = Arc::clone(&stopped);
+            watch.at = Box::new(move |step| {
+                if step == Step::Kill && !stopped.swap(true, SeqCst) {
+                    panic!("this watcher ends right before the kill");
+                }
+                true
+            });
+        }
+        let mut ended = None;
+        for _ in 0..60 {
+            slice.wait(100);
+            for (i, watch) in all.iter_mut().enumerate() {
+                if ended == Some(i) {
+                    continue;
+                }
+                let look = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch.look()));
+                if look.is_err() {
+                    assert!(!slice.killed(1));
+                    ended = Some(i);
+                }
+            }
+            if slice.killed(1) {
+                break;
+            }
+        }
+        assert!(ended.is_some(), "nobody came to the kill");
+        assert!(slice.killed(1), "nobody ended it: {:?}", slice.orders());
+        assert_eq!(slice.orders(), [(slice.id(1), State::Killed)]);
+    }
+
+    #[test]
     fn an_order_for_an_earlier_group_with_the_same_number_is_not_for_this_one() {
         let slice = Slice::with(2, 500);
         let file = slice.path("orders");
@@ -4916,6 +6000,7 @@ mod tests {
         let taken = || {
             assert!(orders.name(orders.last().1, slice.id(0), Why::Computer));
             orders.settle(orders.last().0.unwrap(), State::Taken);
+            assert!(orders.killed(orders.last().0.unwrap()));
         };
         let earlier = with_look(&slice, "run-1.look");
         // So many that the last number has two digits.
@@ -4923,13 +6008,13 @@ mod tests {
         let look = with_look(&slice, "run-2.look");
         assert_eq!(
             order_cause_of_gone(&earlier, &file),
-            Some(MemoryCause::ForComputer)
+            Some((MemoryCause::ForComputer, true))
         );
         assert_eq!(order_cause_of_gone(&look, &file), None);
         taken();
         assert_eq!(
             order_cause_of_gone(&look, &file),
-            Some(MemoryCause::ForComputer)
+            Some((MemoryCause::ForComputer, true))
         );
     }
 

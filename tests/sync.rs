@@ -5,9 +5,11 @@
 mod helpers;
 
 use helpers::{
+    failpoints::git,
     git::git_command,
     kept::{LETTER, kept},
-    owner::{Owner, end},
+    needs::own_sockets,
+    owner::{LET_END, Owner, WAIT, branch, end},
     terminal::{Guard, Place as Folders, until},
 };
 use sandyard::{frames::*, printed::Place, starter::*, sync::*, terminal::*, types::*, yards::*};
@@ -20,12 +22,16 @@ use std::{
         fd::{AsRawFd, BorrowedFd},
         unix::{
             fs::{PermissionsExt, symlink},
-            net::UnixStream,
+            net::{UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -971,7 +977,7 @@ try:
     os.stat(path)
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(5)
-    os.chdir(os.path.dirname(path))
+    os.chdir(os.path.dirname(path) or ".")
     s.connect(os.path.basename(path))
     s.sendall(bytes.fromhex(request))
     got = s.recv(64)
@@ -1156,6 +1162,52 @@ fn a_sync_does_not_clean_up_behind_a_link() {
 }
 
 /// Only the request decides who is heard. The delivery itself is in `tests/live_sync.rs`.
+/// The owner names a project and stands in another repository. The Git commands of a refused delivery work
+/// on the project that was named, also when the refusal comes from the service of the yard.
+#[test]
+fn the_git_commands_of_a_refused_delivery_are_about_the_named_project() {
+    let Some(owner) = Owner::new() else { return };
+    let there = owner.second_project();
+    let there_word = there.to_str().unwrap();
+    let mut agent = owner.run(&["--project", there_word, "--", "/bin/sh", "-c", WAIT]);
+    let mut agent = Guard(agent.stdout(Stdio::piped()).spawn().unwrap());
+    let mut ready = String::new();
+    let mut out = BufReader::new(agent.0.stdout.take().unwrap());
+    out.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "ready\n");
+    let sync = || end(owner.sandyard().args(["sync", "--project", there_word]));
+    let refused = |why: &str| {
+        let (code, _, err) = sync();
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+        assert!(err.contains(why), "{err}");
+        err
+    };
+
+    git(&there, &["switch", "-q", "--detach"]);
+    let err = refused("not on a branch");
+    owner.types(&err, "the branch of the yard with ", "main");
+    assert_eq!(branch(&there), "main");
+
+    git(&there, &["switch", "-qc", "other"]);
+    owner.types(&refused("branch-moved"), "Switch back with ", "");
+    assert_eq!(branch(&there), "main");
+
+    let mut rename = git_command(&there);
+    let strange: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"x\xff");
+    let rename = rename.args(["branch", "-m"]).arg(strange).status();
+    assert!(rename.unwrap().success());
+    owner.types(&refused("is not UTF-8"), "Rename the branch with ", "main");
+    let (code, _, err) = sync();
+    assert_eq!(code, Some(0), "{err}");
+
+    let mut last = owner.sandyard();
+    last.args(["exec", "--project", there_word, "--"]);
+    let (code, _, err) = end(last.args(LET_END).stdin(Stdio::null()));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(agent.end().code(), Some(0));
+    owner.nothing_is_left();
+}
+
 #[test]
 fn in_a_real_run_only_the_owner_outside_reaches_the_supervisor() {
     let Some(owner) = Owner::new() else { return };
@@ -1175,8 +1227,7 @@ fn in_a_real_run_only_the_owner_outside_reaches_the_supervisor() {
         assert!(out.status.success(), "{out:?}");
     }
     let sync = || end(owner.sandyard().arg("sync"));
-    let wait = "echo ready; while [ ! -e done ]; do sleep 0.05; done";
-    let mut agent = Guard(owner.script(wait).stdout(Stdio::piped()).spawn().unwrap());
+    let mut agent = Guard(owner.script(WAIT).stdout(Stdio::piped()).spawn().unwrap());
     let mut ready = String::new();
     let mut out = BufReader::new(agent.0.stdout.take().unwrap());
     out.read_line(&mut ready).unwrap();
@@ -1201,18 +1252,66 @@ fn in_a_real_run_only_the_owner_outside_reaches_the_supervisor() {
         "{outside}"
     );
     assert_eq!(ask(&socket, &request, "other"), "answer 0");
-    // The yard does not see the socket. For a file that it sees, the kernel refuses it the call.
-    for (path, answer) in [(&*socket, "ENOENT"), (Path::new("ask.py"), "EACCES")] {
+    // Plant an owner-created socket inside the yard's home so that even on systems where
+    // SocketWall::OwnOnly allows pathname lookups (Arch with a tried kernel), a missing socket
+    // rule turns the test red.
+    let yard_home = owner.home("yard-1");
+    let home_dir = File::open(&yard_home).unwrap();
+    let pinned_outside = PathBuf::from(format!(
+        "/proc/self/fd/{}/outside.sock",
+        home_dir.as_raw_fd()
+    ));
+    let outside_listener = UnixListener::bind(&pinned_outside).unwrap();
+    outside_listener.set_nonblocking(true).unwrap();
+    let stop_outside = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_outside);
+    let acceptor = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match outside_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"ok");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let host_outside = yard_home.join("outside.sock");
+    assert_eq!(ask(&host_outside, &request, "own"), "answer 2 6f");
+
+    // The yard does not see the supervisor socket. On systems with SocketWall::Blocked, even a
+    // regular file it sees fails with EACCES before S_ISSOCK; on Arch (SocketWall::OwnOnly), the
+    // regular file returns ECONNREFUSED, while a real visible outside socket still fails with
+    // EACCES under Landlock RESOLVE_UNIX.
+    let regular_file_answer = if own_sockets() {
+        "ECONNREFUSED"
+    } else {
+        "EACCES"
+    };
+    for (path, answer) in [
+        (&*socket, "ENOENT"),
+        (Path::new("ask.py"), regular_file_answer),
+        (Path::new("/home/yard/outside.sock"), "EACCES"),
+    ] {
         let mut inside = owner.sandyard();
         inside.args(["exec", "--", "/usr/bin/python3", "ask.py"]);
         inside.arg(path).args([&hex(&request), "own"]);
         let (code, out, err) = end(inside.stdin(Stdio::null()));
         assert_eq!((code, out.trim()), (Some(0), answer), "{err}");
     }
+    stop_outside.store(true, Ordering::Relaxed);
+    acceptor.join().unwrap();
+    std::fs::remove_file(&host_outside).unwrap();
 
     let (code, _, err) = end(owner
         .sandyard()
-        .args(["exec", "--", "/usr/bin/touch", "done"])
+        .args(["exec", "--"])
+        .args(LET_END)
         .stdin(Stdio::null()));
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(agent.end().code(), Some(0));

@@ -1326,24 +1326,30 @@ true";
 
 /// What the kernel answers to a call with this first argument, by the list of the helper.
 fn verdict(processor: u32, call: u32, first: u32) -> u32 {
-    let (mut at, mut value) = (0, 0);
+    use sandyard::calls;
+    let (mut at, mut value) = (0usize, 0u32);
     loop {
         let line = program::REFUSED_CALLS[at];
         at += 1;
         let jump = match u32::from(line.code) {
-            program::LOAD => {
-                value = [call, processor, 0, 0, first][line.k as usize / 4];
+            calls::LOAD => {
+                value = match line.k {
+                    0 => call,
+                    4 => processor,
+                    16 => first,
+                    other => panic!("unexpected seccomp_data offset {other}"),
+                };
                 continue;
             }
-            program::AND => {
+            calls::AND => {
                 value &= line.k;
                 continue;
             }
-            program::RETURN => return line.k,
-            program::EQUAL => value == line.k,
-            program::AT_LEAST => value >= line.k,
-            program::ABOVE => value > line.k,
-            other => panic!("{other}"),
+            calls::RETURN => return line.k,
+            calls::EQUAL => value == line.k,
+            calls::AT_LEAST => value >= line.k,
+            calls::ABOVE => value > line.k,
+            other => panic!("unexpected BPF opcode {other:#x}"),
         };
         at += usize::from(if jump { line.jt } else { line.jf });
     }
@@ -1351,56 +1357,87 @@ fn verdict(processor: u32, call: u32, first: u32) -> u32 {
 
 #[test]
 fn exactly_the_keyrings_new_mounts_and_unneeded_sockets_are_refused() {
-    let refused = program::NO_KEYRING;
-    let keys = [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl].map(|n| n as u32);
-    // `io_uring_setup` has the same number everywhere.
-    let keys = [&keys[..], &[425]].concat();
-    // The numbers of 32-bit programs, from <asm/unistd_32.h>. `socketcall` hides the family.
-    let keys_32 = [102, 286, 287, 288, 425];
-    // `open_tree`, `fsopen`, `fspick` and `open_tree_attr`, the same in <asm/unistd_64.h>,
-    // <asm/unistd_x32.h> and <asm/unistd_32.h>.
+    use sandyard::calls;
+
+    assert_eq!(program::REFUSED_CALLS.len(), calls::WALL_FILTER.len());
+    for (a, b) in program::REFUSED_CALLS.iter().zip(calls::WALL_FILTER.iter()) {
+        assert_eq!((a.code, a.jt, a.jf, a.k), (b.code, b.jt, b.jf, b.k));
+    }
+
+    let current = calls::CURRENT;
+    let refused = calls::NO_KEYRING;
+    let keys = [
+        current.native.add_key,
+        current.native.request_key,
+        current.native.keyctl,
+        current.new_ring,
+    ];
+    let mut keys_32 = vec![
+        current.compat.add_key,
+        current.compat.request_key,
+        current.compat.keyctl,
+        current.new_ring,
+    ];
+    if let Some(socketcall) = current.compat.socketcall {
+        keys_32.push(socketcall);
+    }
+    // `open_tree`, `fsopen`, `fspick` and `open_tree_attr`, the same across all supported ABIs.
     let mounts = [428, 430, 433, 467];
-    assert_eq!(program::NEW_MOUNTS, mounts);
-    let sockets = [libc::SYS_socket, libc::SYS_socketpair].map(|n| n as u32);
-    let sockets_32 = [359, 360];
+    assert_eq!(calls::NEW_MOUNTS, mounts);
+    let sockets = [current.native.socket, current.native.socketpair];
+    let sockets_32 = [current.compat.socket, current.compat.socketpair];
     let neighbours = [424, 426, 427, 429, 431, 432, 434, 442, 466, 468];
     let vsock = libc::AF_VSOCK as u32;
     for call in neighbours {
-        for processor in [program::X86_64, program::I386] {
+        for processor in [current.native.arch, current.compat.arch] {
             assert_eq!(verdict(processor, call, vsock), libc::SECCOMP_RET_ALLOW);
         }
     }
+    let other_native = if current.native.arch == calls::X86_64 {
+        calls::AARCH64
+    } else {
+        calls::X86_64
+    };
+    let other_compat = if current.compat.arch == calls::I386 {
+        calls::ARM
+    } else {
+        calls::I386
+    };
     // More calls than any kernel has, and the end of the numbers.
     for call in (0..5000).chain(u32::MAX - 5000..=u32::MAX) {
-        let plain = call & !program::X32;
+        let plain = match current.native.mask_bit {
+            Some(bit) => call & !bit,
+            None => call,
+        };
         for (family, no_family) in [
-            (vsock, program::NO_FAMILY),
+            (vsock, calls::NO_FAMILY),
             (libc::AF_INET as u32, libc::SECCOMP_RET_ALLOW),
         ] {
             let answer = |keys: bool, mount: bool, socket: bool| match (keys, mount, socket) {
                 (true, ..) => refused,
-                (_, true, _) => program::NOT_PERMITTED,
+                (_, true, _) => calls::NOT_PERMITTED,
                 (.., true) => no_family,
                 _ => libc::SECCOMP_RET_ALLOW,
             };
-            let x86_64 = answer(
+            let native = answer(
                 keys.contains(&plain),
                 mounts.contains(&plain),
                 sockets.contains(&plain),
             );
-            assert_eq!(verdict(program::X86_64, call, family), x86_64);
-            let x32 = call | program::X32;
-            assert_eq!(verdict(program::X86_64, x32, family), x86_64);
+            assert_eq!(verdict(current.native.arch, call, family), native);
+            if let Some(bit) = current.native.mask_bit {
+                assert_eq!(verdict(current.native.arch, call | bit, family), native);
+            }
             assert_eq!(
-                verdict(program::I386, call, family),
+                verdict(current.compat.arch, call, family),
                 answer(
                     keys_32.contains(&call),
                     mounts.contains(&call),
                     sockets_32.contains(&call)
                 )
             );
-            // ARM with 64 bits, and nothing at all.
-            for other in [0xC000_00B7, 0] {
+            // The other supported processor (64-bit and 32-bit), and nothing at all.
+            for other in [other_native, other_compat, 0] {
                 assert_eq!(verdict(other, call, family), refused);
             }
         }
@@ -1409,13 +1446,21 @@ fn exactly_the_keyrings_new_mounts_and_unneeded_sockets_are_refused() {
     for family in (0..5000).chain(u32::MAX - 5000..=u32::MAX) {
         let wanted = match family {
             1 | 2 | 10 => libc::SECCOMP_RET_ALLOW,
-            _ => program::NO_FAMILY,
+            _ => calls::NO_FAMILY,
         };
         for call in sockets {
-            assert_eq!(verdict(program::X86_64, call, family), wanted, "{family}");
+            assert_eq!(
+                verdict(current.native.arch, call, family),
+                wanted,
+                "{family}"
+            );
         }
         for call in sockets_32 {
-            assert_eq!(verdict(program::I386, call, family), wanted, "{family}");
+            assert_eq!(
+                verdict(current.compat.arch, call, family),
+                wanted,
+                "{family}"
+            );
         }
     }
 }
@@ -1493,23 +1538,45 @@ update -38
 add -38
 ";
 
-/// The four kinds of system calls, each with the option that builds `keys.c` for it. The second of
-/// the two for 32 bits runs only where the first one does, because it would crash elsewhere.
-const WAYS: [(&str, &str); 4] = [
-    ("plain", "-m64"),
-    ("x32", "-DX32"),
-    ("32-bit", "-m32"),
-    ("int80", "-DINT80"),
+/// The kinds of system calls of this processor, each with the compiler and option that builds
+/// `keys.c` for it. On x86-64, the second of the two for 32 bits runs only where the first one
+/// does, because it would crash elsewhere.
+#[cfg(target_arch = "x86_64")]
+const WAYS: [(&str, &str, &str); 4] = [
+    ("plain", "cc", "-m64"),
+    ("x32", "cc", "-DX32"),
+    ("32-bit", "cc", "-m32"),
+    ("int80", "cc", "-DINT80"),
 ];
 
-fn build(dir: &Path, (name, option): (&str, &str)) -> PathBuf {
+#[cfg(target_arch = "aarch64")]
+const WAYS: [(&str, &str, &str); 2] = [
+    ("plain", "cc", ""),
+    ("32-bit", "arm-linux-gnueabihf-gcc", "-marm"),
+];
+
+fn build(dir: &Path, (name, compiler, option): (&str, &str, &str)) -> PathBuf {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/doorway/keys.c");
     let program = dir.join(name);
     let options = "-O1 -nostdlib -static -ffreestanding -fno-stack-protector -o";
-    let mut cc = Command::new("cc");
-    cc.arg(option).args(options.split(' '));
-    servers::checked(cc.args([&program, &source]));
-    program
+    let mut cc = if compiler == "cc" {
+        Command::new("cc")
+    } else {
+        Command::new(compiler)
+    };
+    if !option.is_empty() {
+        cc.arg(option);
+    }
+    cc.args(options.split(' ')).args([&program, &source]);
+    match cc.output() {
+        Ok(out) if out.status.success() => program,
+        Ok(out) => panic!(
+            "{name} ({compiler}): {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) => panic!("missing or unusable compiler `{compiler}` for {name}: {e}"),
+    }
 }
 
 /// The program `keys.c` in all ways that this kernel can run. Each is tried here without the list
@@ -1517,13 +1584,17 @@ fn build(dir: &Path, (name, option): (&str, &str)) -> PathBuf {
 fn key_programs(dir: &Path, planted: &Planted) -> Vec<&'static str> {
     let mut programs = Vec::new();
     for way in WAYS {
-        let (name, program) = (way.0, build(dir, way));
+        let name = way.0;
+        let program = build(dir, way);
         let mut command = Command::new(&program);
         command.args(planted.words());
         let out = match command.output() {
             Ok(out) => String::from_utf8(out.stdout).unwrap(),
             // A kernel without 32-bit programs. It has no calls of them either.
-            Err(e) if name == "32-bit" && e.raw_os_error() == Some(libc::ENOEXEC) => break,
+            Err(e) if name == "32-bit" && e.raw_os_error() == Some(libc::ENOEXEC) => {
+                println!("NOT TESTED: 32-bit ({name}): kernel returned ENOEXEC");
+                break;
+            }
             Err(e) => panic!("{name}: {e}"),
         };
         programs.push(name);
@@ -1540,7 +1611,10 @@ fn key_programs(dir: &Path, planted: &Planted) -> Vec<&'static str> {
         assert_eq!(planted.content(), "planted", "{name}");
     }
     println!("{programs:?}");
+    #[cfg(target_arch = "x86_64")]
     assert!(programs.len() == 4 || !servers::on_github());
+    #[cfg(target_arch = "aarch64")]
+    assert!(!programs.is_empty());
     programs
 }
 
@@ -1674,7 +1748,8 @@ fn the_list_alone_refuses_every_unneeded_socket() {
     let mut ways = 0;
     let ring = if rings_are_allowed() { 0 } else { -1 };
     for way in WAYS {
-        let (name, program) = (way.0, build(dir.path(), way));
+        let name = way.0;
+        let program = build(dir.path(), way);
         for (family, kind, needed) in [
             (libc::AF_UNIX, libc::SOCK_STREAM, true),
             (libc::AF_INET, libc::SOCK_STREAM, true),
@@ -1690,6 +1765,8 @@ fn the_list_alone_refuses_every_unneeded_socket() {
                 Ok(out) => String::from_utf8(out.stdout).unwrap(),
                 // See `key_programs`.
                 Err(e) if name == "32-bit" && e.raw_os_error() == Some(libc::ENOEXEC) => {
+                    println!("NOT TESTED: 32-bit ({name}): kernel returned ENOEXEC");
+                    #[cfg(target_arch = "x86_64")]
                     assert!(!servers::on_github());
                     return;
                 }
@@ -1697,31 +1774,45 @@ fn the_list_alone_refuses_every_unneeded_socket() {
             };
             set_list(&mut command, program::REFUSED_CALLS.to_vec());
             let said = String::from_utf8(command.output().unwrap().stdout).unwrap();
-            let last = match name {
-                "plain" | "x32" => "upper half",
-                _ => "socketcall",
+            let extra = match name {
+                "plain" | "x32" => Some("upper half"),
+                _ if cfg!(target_arch = "x86_64") => Some("socketcall"),
+                _ => None,
             };
             // Most kernels do not know the numbers of x32. All others make each of these sockets,
             // and a pair only of the first kind.
-            let unknown = format!("socket -38\npair -38\n{last} -38\nring -38\n");
+            let unknown = match extra {
+                Some(label) => format!("socket -38\npair -38\n{label} -38\nring -38\n"),
+                None => "socket -38\npair -38\nring -38\n".to_owned(),
+            };
             if name != "x32" || control != unknown {
                 let pair = if family == libc::AF_UNIX { 0 } else { -95 };
-                let made = format!("socket 0\npair {pair}\n{last} 0\nring {ring}\n");
+                let made = match extra {
+                    Some(label) => format!("socket 0\npair {pair}\n{label} 0\nring {ring}\n"),
+                    None => format!("socket 0\npair {pair}\nring {ring}\n"),
+                };
                 assert_eq!(control, made, "the control: {name}, family {family}");
             }
             let hidden = |text: &str| text.replace("socketcall 0", "socketcall -38");
             let wanted = if needed {
                 hidden(&control).replace(&format!("ring {ring}"), "ring -38")
-            } else if last == "socketcall" {
-                "socket -97\npair -97\nsocketcall -38\nring -38\n".to_owned()
             } else {
-                format!("socket -97\npair -97\n{last} -97\nring -38\n")
+                match extra {
+                    Some("socketcall") => {
+                        "socket -97\npair -97\nsocketcall -38\nring -38\n".to_owned()
+                    }
+                    Some(label) => format!("socket -97\npair -97\n{label} -97\nring -38\n"),
+                    None => "socket -97\npair -97\nring -38\n".to_owned(),
+                }
             };
             assert_eq!(said, wanted, "{name}, family {family}");
         }
         ways += 1;
     }
+    #[cfg(target_arch = "x86_64")]
     assert_eq!(ways, WAYS.len());
+    #[cfg(target_arch = "aarch64")]
+    assert!(ways >= 1);
 }
 
 /// Makes one socket of each kind, and connects none. Then it makes a ring of `io_uring`, which could
@@ -1872,17 +1963,17 @@ fn a_kernel_that_refuses_the_list_stops_the_start() {
     };
     // `prctl` with PR_SET_SECCOMP, and nothing else, is not permitted.
     let lines = [
-        line(program::LOAD, 0, 0, 0),
-        line(program::EQUAL, libc::SYS_prctl as u32, 0, 3),
-        line(program::LOAD, 16, 0, 0),
-        line(program::EQUAL, libc::PR_SET_SECCOMP as u32, 0, 1),
+        line(sandyard::calls::LOAD, 0, 0, 0),
+        line(sandyard::calls::EQUAL, libc::SYS_prctl as u32, 0, 3),
+        line(sandyard::calls::LOAD, 16, 0, 0),
+        line(sandyard::calls::EQUAL, libc::PR_SET_SECCOMP as u32, 0, 1),
         line(
-            program::RETURN,
+            sandyard::calls::RETURN,
             libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
             0,
             0,
         ),
-        line(program::RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
+        line(sandyard::calls::RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
     ];
     let mut command = Command::new(helper());
     set_list(&mut command, lines.to_vec());

@@ -67,12 +67,15 @@ use crate::routes::{
     plan_told_routes, route_link, spawn_route_process,
 };
 use crate::rules::{
-    DENIALS_LOCK_WAIT, DenialScope, DenialSets, ExcludedServer, ExclusionsHold, FileStamp,
-    RULES_STAMPS, checksum_effective_rules, hold_exclusions, load_rules_of_a_start,
-    reload_effective_rules, rules_stamps, validate_listed_server, validate_server_target,
+    DENIALS_LOCK_WAIT, DenialScope, DenialSets, ExclusionsHold, FileStamp, RULES_STAMPS,
+    checksum_effective_rules, hold_exclusions, load_rules_of_a_start, reload_effective_rules,
+    rules_stamps, validate_listed_server, validate_server_target,
 };
 use crate::run::check_variables;
-use crate::run::texts::{MORE_TIME, OUTPUT_DROPPED, REST_DROPPED};
+use crate::run::texts::{
+    INPUT_CUT, MORE_TIME, OUTPUT_DROPPED, REST_DROPPED, allowed_during_start, closed_during_start,
+    more_allowed_during_start,
+};
 
 use crate::presets::codex::{is_release, open_release, release_to_show};
 use crate::run::throwaway::note_left;
@@ -80,29 +83,34 @@ use crate::service::{
     forget_yard_service, read_start_spec, service_result, stop_yard_service, unit_name_for_run,
     unit_of_supervisor, verify_membership,
 };
+use crate::socket_wall::{OWN_SOCKETS, SocketWall};
 use crate::starter::{
     CommandStart, ImportOutcome, StartLink, StarterEvent, StarterLink, build_plan_env_with,
     plan_env_names_with,
 };
 use crate::terminal::{
-    AcceptedRunRequest, ExecRelay, RunSocketRequest, SessionEvent, TerminalSession, YardEnd,
-    create_supervisor_io, wait, watch, write_port_opened, write_refusal_best_effort,
+    AcceptedRunRequest, Caller, EndedBy, ExecRelay, ReadyState, RunSocketRequest, SessionEvent,
+    TerminalSession, YardEnd, create_supervisor_io, has_reader, wait, wait_in_time, watch,
+    write_port_opened, write_refusal_best_effort,
 };
 use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
     AgentStatus, AllowedServer, BlockedHint, CheckedDir, CheckedFile, CheckedHandle, ClosedReason,
     ConnectionDecision, DeliveryStatus, EndReason, EventSource, FilterSpec,
-    INSIDE_BLOCKED_HINT_FILE, LogEvent, MemoryCause, MountAccess, MountPlan, NonoAuditStatus,
-    ProjectIdentity, ProjectRules, PublishSpec, Refusal, RefusalKind, RunEnd, RunId, RunMode,
-    RunOutcome, RunOverrides, SandyardPaths, SandyardResult, SupervisorMessage, SupervisorRoleArgs,
-    SupervisorStartSpec, Timestamp, VerifiedMount, WallInputs, YardId,
+    INSIDE_BLOCKED_HINT_FILE, LogEvent, MemoryCause, MemoryHeld, MountAccess, MountPlan,
+    NonoAuditStatus, OfflinePlan, OfflineYardSpec, ProjectIdentity, ProjectRules, PublishSpec,
+    Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, RunOverrides, SandyardPaths,
+    SandyardResult, SupervisorMessage, SupervisorRoleArgs, SupervisorStartSpec, Timestamp,
+    VerifiedMount, WallInputs, YardId,
 };
 use crate::update::{NOT_NEEDED, update_copy};
 use crate::wall::{
     INSIDE_CA_BUNDLE, build_mount_plan_showing, detect_ca_bundle, open_root_dir,
     prepare_placeholders_with_git_route, protected_paths_for_run, read_only_places,
 };
-use crate::yards::{self, YardLock, finalize_staging_yard, find_yard_to_look_at, identify_project};
+use crate::yards::{
+    self, YardLock, check_same_folder, check_same_yard, find_open_yard_to_look_at, identify_project,
+};
 
 /// What a run answers over `RUN.ctl` to an `allow` that it does not take at once. `sandyard allow`
 /// tells the owner the reason; nothing else reads these words.
@@ -122,6 +130,9 @@ pub const NO_BLOCK_SEEN: &str = "no-block-seen";
 /// `allow --until-stop` for a server that the Git route of this run alone reaches while pushing
 /// is on.
 pub const CLOSED_FOR_PUSHING: &str = "closed-for-pushing";
+/// `allow` or `allow --until-stop` for a preset's own cloud or sign-in server that stays closed
+/// because this run uses a model server.
+pub const CLOSED_FOR_MODEL: &str = "closed-for-model";
 /// `allow --until-stop` for a server that the owner denied for every yard.
 pub const DENIED_GLOBALLY: &str = "denied-globally";
 /// `allow --until-stop` for a server that the owner denied for this project.
@@ -183,6 +194,9 @@ fn start_command_time() -> Duration {
 }
 /// How often nono's record is read. A flood fills it within a few seconds.
 const RECORD_TIME: Duration = Duration::from_millis(100);
+/// How long the first start waits for the folder of all yards before the command goes on under the
+/// temporary name.
+const FINAL_NAME_TIME: Duration = Duration::from_secs(2);
 /// When the rules on disk could not be read, the next look at them comes this much later.
 const RULES_RETRY_TIME: Duration = Duration::from_millis(100);
 /// How long the last look at the rules waits for a command that holds the exclusions, when a rule has
@@ -193,6 +207,8 @@ const LAST_LOOK_WAIT: Duration = Duration::from_secs(2);
 const LAST_LOOK_PAUSE: Duration = Duration::from_millis(20);
 /// How long `allow` may hold up a running yard while another command changes the exclusions.
 const ALLOW_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// How many servers that were allowed during the start get a line of their own.
+const START_NEWS: usize = 20;
 /// How long the killed processes of a yard may take to vanish. Usually it is a moment.
 const VANISH_TIME: Duration = Duration::from_secs(5);
 /// The end of a starter that nothing else explains. It says nothing about nono, because the time of
@@ -211,6 +227,10 @@ const LOOKUP_MS: u64 = 5_000;
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// The supervisor has the rules that the launcher has read, and no other command sees the run.
+    Unseen,
+    /// `RUN.ctl` is bound and `.lock` names this run, before the rules on disk are read again.
+    Published,
     /// The launcher is there and has given its lock away.
     Lock,
     /// An update has a second copy. These four come only when the owner has new commits.
@@ -425,6 +445,10 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
     }
     printed::set(spec.place.clone());
     let mut session = create_supervisor_io(&spec.socket_path, spec.mode, spec.has_tty)?;
+    session.set_run_id(spec.run_id.clone());
+    if spec.mode == RunMode::WaitedFor {
+        session.watch_caller(caller(&bell, &spec)?);
+    }
     let base = spec.layout.staging_dir.as_ref();
     let base = base.unwrap_or(&spec.layout.yard_dir);
     // Nothing is done in the yard without its lock. It is held until this process ends.
@@ -453,8 +477,135 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
         listeners: PublishedListeners::default(),
         start_failure: EndReason::StartRefused,
         pending: false,
+        left_behind: false,
+        model_turned_off: false,
+        list_of_launcher: Vec::new(),
+        allowed_meanwhile: Vec::new(),
+        cut_inputs: Vec::new(),
     };
     supervisor.run()
+}
+
+/// The two things that the program can say which waits for this run. The mark for a dead one lies beside
+/// the socket of the run, in memory, so that no disk holds it up.
+fn caller(bell: &Bell, spec: &SupervisorStartSpec) -> SandyardResult<Caller> {
+    let ring = bell.ring.try_clone().map_err(failed("copy a pipe"))?;
+    let mark = spec.paths.run_alone_path(&spec.run_id);
+    Ok(Caller {
+        stop: Box::new(move || {
+            let _ = (&ring).write(&[STOP]);
+        }),
+        gone: Box::new(move || {
+            // The time limit ends the run also without it.
+            let _ = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(mark);
+        }),
+    })
+}
+
+/// `HEAD`, every commit-bearing ref of the copy (branches, tags, stashes, remote refs,
+/// `refs/sandyard`, etc.), the reflog of `refs/stash`, and the `HEAD` of every worktree of the
+/// copy, recorded while nothing runs in it. The copy is the agent's, so its Git is asked behind
+/// the same walls as for an update.
+fn start_tips_of_the_copy(
+    spec: &SupervisorStartSpec,
+    nono: &CheckedFile,
+    scratch: &Path,
+) -> SandyardResult<crate::offline::TaskStartTips> {
+    use crate::offline::{
+        ALL_REFS_FORMAT, MAX_TASK_REFS_BYTES, TaskStartTips, parse_all_ref_tips,
+        parse_worktree_heads,
+    };
+    let copy = &spec.layout.copy_dir;
+    let parts = copy.parent().zip(copy.file_name());
+    let (parent, name) = parts.ok_or_else(|| internal("The copy has no name."))?;
+    let ask = |args: &[&str], limit: u64| {
+        crate::offline::run(
+            OfflineYardSpec {
+                plan: OfflinePlan::Read,
+                work_dir: open_checked_dir(parent, name.as_ref())?,
+                command: crate::safe_git::offline_command(args),
+                limits: spec.effective_rules.rules.limits.clone(),
+                time_limit: START_TIME,
+            },
+            nono,
+            scratch,
+            |reader| crate::offline::bounded(reader, limit),
+        )
+    };
+    let head_answer = ask(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], 100)?;
+    let head = String::from_utf8_lossy(head_answer.stdout.trim_ascii()).to_ascii_lowercase();
+    if head_answer.status_code != 0
+        || !head_answer.stderr.trim_ascii().is_empty()
+        || !TaskStartTips::is_hex_commit(&head)
+    {
+        return Err(internal("Git did not name the commit of the copy."));
+    }
+    let format = format!("--format={ALL_REFS_FORMAT}");
+    let refs_answer = ask(&["for-each-ref", &format], MAX_TASK_REFS_BYTES)?;
+    if refs_answer.status_code != 0 || !refs_answer.stderr.trim_ascii().is_empty() {
+        return Err(internal("Git did not list the refs of the copy."));
+    }
+    let (oids, has_stash) = parse_all_ref_tips(&refs_answer.stdout)
+        .ok_or_else(|| internal("Git gave invalid ref commits."))?;
+    let mut payload = head;
+    for oid in oids {
+        payload.push('\n');
+        payload.push_str(&oid);
+    }
+    if has_stash {
+        let stash_answer = ask(
+            &[
+                "log",
+                "--no-mailmap",
+                "--no-show-signature",
+                "-g",
+                "--format=%H",
+                "refs/stash",
+            ],
+            MAX_TASK_REFS_BYTES,
+        )?;
+        if stash_answer.status_code != 0 || !stash_answer.stderr.trim_ascii().is_empty() {
+            return Err(internal("Git did not list the stash reflog of the copy."));
+        }
+        let stash_text = std::str::from_utf8(&stash_answer.stdout)
+            .map_err(|_| internal("Git gave non-UTF-8 stash reflog commits."))?;
+        for line in stash_text.lines() {
+            let oid = line.trim();
+            if !oid.is_empty() {
+                payload.push('\n');
+                payload.push_str(oid);
+            }
+        }
+    }
+    let wt_answer = ask(
+        &["worktree", "list", "--porcelain", "-z"],
+        MAX_TASK_REFS_BYTES,
+    )?;
+    if wt_answer.status_code != 0 || !wt_answer.stderr.trim_ascii().is_empty() {
+        return Err(internal("Git did not list the worktrees of the copy."));
+    }
+    let wt_oids = parse_worktree_heads(&wt_answer.stdout)
+        .ok_or_else(|| internal("Git gave invalid worktree commits."))?;
+    for oid in wt_oids {
+        payload.push('\n');
+        payload.push_str(&oid);
+    }
+    TaskStartTips::parse(&payload)
+        .ok_or_else(|| internal("Git gave invalid or too many copy ref commits."))
+}
+
+/// Reads [`crate::siblings::Facts`] using the yard's current folder (its staging directory on a
+/// first start before `finalize`, or `yard_dir` once finalized).
+fn facts_of_active_layout(
+    layout: &crate::types::YardLayout,
+) -> SandyardResult<crate::siblings::Facts> {
+    let mut active = layout.clone();
+    active.yard_dir = yard_root(layout).to_path_buf();
+    crate::siblings::Facts::of(&active)
 }
 
 /// The time of the run is the time that the owner gave, counted from the start of this process,
@@ -723,6 +874,12 @@ impl RouteStatus {
     }
 }
 
+/// The moment until the end of the wall can be waited for, so that the owner hears why the yard
+/// stopped. A signal to this thread, such as the end of a child of another one, does not cut it off.
+fn wait_for_the_wall(wall: &mut [libc::pollfd]) {
+    let _ = wait_in_time(wall, STARTER_WALL_GRACE);
+}
+
 fn invalid_guide() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid guide input")
 }
@@ -764,6 +921,7 @@ impl LiveGuide {
         plan: &MountPlan,
         routes: &RoutePlan,
         ports: &[crate::publish::PublishedPort],
+        sockets: SocketWall,
     ) -> io::Result<Self> {
         let rules = &spec.effective_rules.rules;
         let inventory = Inventory {
@@ -795,6 +953,13 @@ impl LiveGuide {
             last_sync_time: None,
             push: false,
             pull_requests: false,
+            model: routes
+                .routes
+                .iter()
+                .any(|route| matches!(route.kind, RouteKind::Model(_))),
+            socket_files: sockets.is_own_only(),
+            sockets_blocked_by_agent: sockets
+                == SocketWall::Blocked(crate::socket_wall::WhyBlocked::Agent),
             limits: rules.limits.clone(),
             disk_reserve_bytes: rules.disk_reserve_bytes,
         };
@@ -814,6 +979,7 @@ impl LiveGuide {
             RouteKind::Key { key, .. } => key.clone(),
             RouteKind::Git { .. } => "push".to_owned(),
             RouteKind::Pulls(_) => "pulls".to_owned(),
+            RouteKind::Model(_) => "model".to_owned(),
             #[cfg(any(test, debug_assertions))]
             RouteKind::Text { .. } => route.name.clone(),
         });
@@ -887,6 +1053,8 @@ impl LiveGuide {
 
 // One writer per private run directory. Stage both outside the bind before
 // changing either name. A reader between renames can detect the generation gap.
+// No wait for the disk: without XDG_RUNTIME_DIR the folder is on it, and this runs in the loop
+// that answers the yard. A guide that a crash loses belongs to a run that ended with it.
 fn publish_guide(dir: &Path, files: crate::guidance::GuideFiles) -> io::Result<()> {
     publish_with(dir, files, |file, body| file.write_all(body))
 }
@@ -900,7 +1068,6 @@ fn publish_with(
     for (name, body) in &pair {
         let mut file = File::create_new(dir.join(name))?;
         write(&mut file, body.as_bytes())?;
-        file.sync_all()?;
     }
     for (name, _) in pair {
         fs::rename(dir.join(name), dir.join(SHOWN).join(name))?;
@@ -913,6 +1080,8 @@ fn guide_error(_: io::Error) -> Refusal {
 }
 
 struct Supervisor<'a> {
+    /// A program of the yard was still there after the last wait for it. See [`wait_until_alone`].
+    left_behind: bool,
     guide: Option<LiveGuide>,
     start_failure: EndReason,
     pending: bool,
@@ -941,6 +1110,15 @@ struct Supervisor<'a> {
     delivery: Option<Delivery>,
     /// The starter had ended or had sent something wrong before the time of the run was over.
     starter_was_first: bool,
+    /// `sandyard model off` has switched the model server off for the rest of this run.
+    model_turned_off: bool,
+    /// What the launcher read as the list, until the start is told.
+    list_of_launcher: Vec<AllowedServer>,
+    /// The servers that were allowed while this live run started, each with the reason when it stayed
+    /// closed.
+    allowed_meanwhile: Vec<(AllowedServer, Option<String>)>,
+    /// See [`ExecRelay::into_input`]. Each stays open until nothing in the yard can read from it.
+    cut_inputs: Vec<File>,
 }
 
 struct ActiveExec {
@@ -950,26 +1128,32 @@ struct ActiveExec {
 
 /// Drives the relay of each `exec` and `shell` with what `files` says from `slices`. When the
 /// launcher of one has gone before its command ended, the starter kills the process group of that
-/// command, and nothing else: no other `exec` and not the program of the run. The answer says for
-/// each of these whether it was a shell, for its line in the log.
+/// command, and nothing else: no other `exec` and not the program of the run. The order needs a
+/// moment to get there, so the input of the command goes to `cut_inputs` and stays open. The answer
+/// says for each of these whether it was a shell, for its line in the log.
 fn drive_execs(
     execs: &mut HashMap<u32, ActiveExec>,
     starter: &mut StarterLink,
     files: &[libc::pollfd],
     slices: Vec<(u32, usize)>,
+    cut_inputs: &mut Vec<File>,
 ) -> Vec<bool> {
     let mut left = Vec::new();
     for (channel, start) in slices {
         let Some(exec) = execs.get_mut(&channel) else {
             continue;
         };
-        if exec.relay.drive(&files[start..start + 4]) {
-            execs.remove(&channel);
-        } else if exec.relay.owner_left() {
+        let finished = exec.relay.drive(&files[start..start + 4]);
+        if !finished && !exec.relay.owner_left() {
+            continue;
+        }
+        if !finished {
             // The starter kills the group of the command. Its late exit frame is then absorbed.
             starter.close_channel(channel);
-            left.extend(execs.remove(&channel).map(|exec| exec.shell));
+            left.push(exec.shell);
         }
+        let exec = execs.remove(&channel);
+        cut_inputs.extend(exec.and_then(|exec| exec.relay.into_input()));
     }
     left
 }
@@ -981,6 +1165,8 @@ struct Yard {
     filter: FilterHandle,
     /// The route process, in a run with routes. It ends with the yard.
     routes: Option<RouteHandle>,
+    /// The process of the model route, in a run with a model server. It ends with the yard too.
+    model: Option<RouteHandle>,
     events: Events,
     record: NonoRecord,
     /// The folder of `record` once more, see [`nono_has_finished`].
@@ -988,6 +1174,8 @@ struct Yard {
     nono: CheckedFile,
     start: CommandStart,
     starter: StarterLink,
+    /// The socket-file wall this start decided and confirmed.
+    sockets: SocketWall,
     /// The process of nono. It can end long before `wall` does, see [`Supervisor::cause`].
     nono_process: OwnedFd,
     execs: HashMap<u32, ActiveExec>,
@@ -1001,6 +1189,7 @@ impl Supervisor<'_> {
     fn run(mut self) -> SandyardResult<RunOutcome> {
         let started = self.start();
         let mut status = None;
+        let mut task_signal = None;
         let outcome = match started {
             Ok(mut yard) => {
                 let ended = self.keep(&mut yard).and_then(|()| self.watch(&mut yard));
@@ -1011,19 +1200,31 @@ impl Supervisor<'_> {
                         ((reason, None), problem)
                     }
                 };
+                let command_exited = reason == EndReason::CommandExited;
                 status = yard.starter.agent_status();
                 let mut end = self.end(yard, reason, exit_code, problem);
-                if let Some(AgentStatus::Signaled(signal)) = status
-                    && end.reason == EndReason::CommandExited
-                {
-                    end.signal = Some(signal);
+                if command_exited {
+                    match status {
+                        Some(AgentStatus::Signaled(signal)) => {
+                            end.signal = Some(signal);
+                            // Keep `exit_code = Some(128 + signal)` on `RunEnd` so ordinary `run`
+                            // messages and exit status match pre-K3; `sandyard task` checks
+                            // `end.signal` first and reports `exit_code: null`.
+                            task_signal = Some(signal);
+                        }
+                        Some(AgentStatus::Exited(code)) => {
+                            end.exit_code = Some(code);
+                            end.signal = None;
+                        }
+                        _ => {}
+                    }
                 }
                 RunOutcome::Finished(end)
             }
             Err(refusal) => {
                 // Whatever had been started was dropped with the error. An order to stop reaches
                 // the parts as well, and then one of them may have failed before it was seen here.
-                wait_until_alone(&[]);
+                self.left_behind = !wait_until_alone(&[]);
                 let refusal = self.first_reason(refusal);
                 let closed = self.listeners.close_unused();
                 if !closed.is_empty() {
@@ -1048,6 +1249,7 @@ impl Supervisor<'_> {
                     RunOutcome::Finished(RunEnd {
                         reason: self.start_failure,
                         memory_cause: None,
+                        memory_held: None,
                         exit_code: None,
                         signal: None,
                         nono_audit: NonoAuditStatus::Unavailable {
@@ -1067,16 +1269,21 @@ impl Supervisor<'_> {
             RunOutcome::Refused(refusal) => SupervisorMessage::Refused { refusal },
         };
         // Clear the run name in `.lock` before closing `RUN.ctl` so a concurrent `deny` or `allow`
-        // that receives `SocketGone` immediately sees the run has already ended.
-        let emptied = self.name_run("");
-        // Include the final lock stamp, also on refusal or detach. If the supervisor
-        // dies here, the start still has no matching stop.
-        if emptied.is_ok() {
-            let _ = yards::end_run(yard_root(&self.spec.layout), &self.lock, &self.spec.run_id);
-        }
-        if self.spec.access.rm && emptied.is_ok() {
-            // Without it the yard stays, so nobody has to hear about an error.
-            let _ = note_left(&self.spec.paths, &self.spec.run_id, status, &self.lock);
+        // that receives `SocketGone` immediately sees the run has already ended. A program that is
+        // still there keeps the name, so that whoever takes the yard sees it, and the end is not
+        // recorded, as after a crash. Then `deny` and `allow` look once more a moment later, when
+        // this process has gone.
+        let emptied = self.let_go_of_the_yard(status);
+        if let Ok(ended_ok) = &emptied
+            && self.spec.mode == RunMode::WaitedFor
+        {
+            if *ended_ok {
+                let root = yard_root(&self.spec.layout);
+                let _ = yards::write_task_stop(root, &self.lock, &self.spec.run_id, task_signal);
+            }
+            if let Ok(facts) = facts_of_active_layout(&self.spec.layout) {
+                let _ = self.session.send_stop_facts(&facts);
+            }
         }
         let _ = (self.after)(Step::ClosingControl);
         self.control = None;
@@ -1131,6 +1338,7 @@ impl Supervisor<'_> {
                     self.bell.memory_cause(),
                     Some(&self.spec.effective_rules.rules.limits),
                     crate::run::texts::advice_limit(&self.spec.effective_rules.rules),
+                    self.bell.held.get().copied(),
                 )
                 .into(),
             ),
@@ -1168,7 +1376,7 @@ impl Supervisor<'_> {
         first.unwrap_or(refusal)
     }
 
-    /// An unattended run goes on without its launcher.
+    /// The other kinds of runs go on without their launcher.
     fn terminal_closed(&self) -> SandyardResult<bool> {
         Ok(self.spec.mode == RunMode::Interactive && self.session.client_disconnected()?)
     }
@@ -1191,12 +1399,15 @@ impl Supervisor<'_> {
             &rules.limits,
             &crate::budget::limits(rules)?,
         )?;
+        self.list_of_launcher = rules.allowed_servers.clone();
+        self.done(Step::Unseen)?;
         // Bind `RUN.ctl` and publish `run_id` into `.lock` before re-reading the rules on disk, so
         // any `sandyard deny` that writes the rules file first and then notifies running yards
         // either lands in the rules file read here or reaches `RUN.ctl`.
         self.control = Some(ControlListener::bind(&self.spec.paths, &self.spec.run_id)?);
         self.publish_run()?;
-        let taken_off = self.refresh_network_rules()?;
+        self.done(Step::Published)?;
+        let refreshed = self.refresh_network_rules()?;
         // There is no log yet that could say why the disk refuses the start.
         self.done(Step::Lock)?;
         self.interrupted()?.map_or(Ok(()), Err)?;
@@ -1204,18 +1415,20 @@ impl Supervisor<'_> {
         self.journal.file = Some(open_run_log(&self.spec.paths, &self.spec.run_id)?);
         self.journal.servers = self.spec.effective_rules.rules.allowed_servers.clone();
         self.journal.add(start_event(&self.spec))?;
-        // The record of the run says what the owner's exclusions took off the list at the start,
-        // as it says later what `deny` took off while the yard ran.
-        for entry in taken_off {
+        // The record of the run says what the owner's exclusions or a concurrent `deny` took off
+        // the list at the start, as it says later what `deny` took off while the yard ran.
+        for server in refreshed.taken_off {
             self.journal.add(LogEvent::ServerDenied {
                 time: Timestamp::now(),
-                host: entry.server.host,
-                port: entry.server.port,
+                host: server.host,
+                port: server.port,
                 cut: 0,
                 reason: None,
             })?;
         }
-        let startup = crate::publish::bind_startup(&self.spec.access.publish)?;
+        self.allow_during_start(refreshed.added)?;
+        let startup =
+            crate::publish::bind_startup_for(&self.spec.paths, &self.spec.access.publish)?;
         self.listeners = startup.listeners;
         for event in startup.events {
             self.journal.add(event)?;
@@ -1228,7 +1441,7 @@ impl Supervisor<'_> {
         // A line in the middle would break the screen of an interactive run. Its launcher shows
         // the same at the end.
         let errors = match self.spec.mode {
-            RunMode::Unattended => Some(never_waiting(&files.2)?),
+            RunMode::Unattended | RunMode::WaitedFor => Some(never_waiting(&files.2)?),
             RunMode::Interactive => None,
         };
         let shown = File::from(files.2.try_clone().map_err(error)?);
@@ -1258,14 +1471,28 @@ impl Supervisor<'_> {
 
         let nono = nono_result?;
         let pixi = pixi_result?;
+        if self.spec.mode == RunMode::WaitedFor {
+            let tips =
+                self.interruptible(|| start_tips_of_the_copy(&self.spec, &nono, &self.run_dir));
+            self.interrupted()?.map_or(Ok(()), Err)?;
+            // Without it, the program that waits says that the commits are not known.
+            if let Ok(tips) = tips {
+                let _ = self.session.send_start_commit(&tips.encode());
+            }
+            if let Ok(facts) = facts_of_active_layout(&self.spec.layout) {
+                let _ = self.session.send_start_facts(&facts);
+            }
+        }
         self.handle_pending_control(None)?;
         self.sync_denied_from_disk(None, false)?;
-        let plan = self.plan(&nono, &pixi)?;
+        let (plan, sockets) =
+            self.plan(&nono, &pixi, &programs_dir()?, crate::socket_wall::decide)?;
         let guide = LiveGuide::new(
             &self.spec,
             &plan,
             &self.routes,
             &self.listeners.published_ports(),
+            sockets,
         )
         .map_err(|e| {
             self.start_failure = EndReason::SupervisorError;
@@ -1276,7 +1503,7 @@ impl Supervisor<'_> {
         self.guide = Some(guide);
         self.prepared(Step::Folders)?;
 
-        let mut link = StartLink::for_plan(&plan)?;
+        let mut link = StartLink::for_plan(&plan)?.expecting(sockets);
         let (filters_end, helpers_end) = create_handoff_socketpair()?;
         // Both must start in this thread, which lives as long as the run: the kernel ends them
         // with the thread that has started them.
@@ -1287,7 +1514,7 @@ impl Supervisor<'_> {
         let (events, writer) = io::pipe().map_err(failed("make a pipe"))?;
         // The route process starts first, in this thread as well, so that the filter never has a
         // route without somebody behind it. Both write their events into the same pipe.
-        let (mut routes, filter_routes) = self.start_routes(&writer)?;
+        let ([mut routes, mut model], filter_routes) = self.start_routes(&writer)?;
         let spec = self.filter_spec(wall.pid());
         let mut filter =
             spawn_filter_with_routes(&spec, filter_routes, filters_end, writer.into())?;
@@ -1341,9 +1568,9 @@ impl Supervisor<'_> {
             return Err(internal(reason));
         };
         let mut events = Events::new(events);
-        self.handle_pending_control(Some((&mut filter, &mut events, None)))?;
+        self.handle_pending_control(Some((&mut filter, &mut events, None, Some(&mut model))))?;
         self.sync_denied_from_disk(Some(&mut filter), false)?;
-        self.refresh_guide(&mut routes)
+        self.refresh_guide(&mut routes, Some(&mut model))
             .inspect_err(|_| self.start_failure = EndReason::SupervisorError)?;
         // Nothing in the yard could write before this. From here on the watch over the disk does not
         // need this thread to end the yard. It has seen the wall, or its letter is seen here.
@@ -1358,6 +1585,11 @@ impl Supervisor<'_> {
         });
         if started.is_err() && never_ran {
             self.unmark_entered();
+        } else if started.is_err()
+            && self.spec.mode == RunMode::WaitedFor
+            && self.interrupted().ok().flatten().is_none()
+        {
+            self.start_failure = EndReason::SupervisorError;
         }
         let (start, starter) = started?;
         self.journal.errors = errors;
@@ -1365,12 +1597,14 @@ impl Supervisor<'_> {
             wall,
             filter,
             routes,
+            model,
             events,
             record,
             state,
             nono,
             start,
             starter,
+            sockets,
             nono_process,
             execs: HashMap::new(),
             listeners: std::mem::take(&mut self.listeners),
@@ -1395,9 +1629,16 @@ impl Supervisor<'_> {
         let _ = anchor(yard).and_then(|yard| yards::unmark_entered(&yard));
     }
 
-    /// Gives a first copy its final name.
-    fn finalize(&mut self) -> SandyardResult<()> {
-        self.spec.layout = finalize_staging_yard(&self.spec.layout)?;
+    /// Gives a first copy its final name. The command may already run, so a folder of all yards that
+    /// another command of Sandyard holds longer than `time` does not end it: the yard keeps its
+    /// temporary name and its mark, [`Self::watch`] tries again, and after the end the cleanup gives
+    /// the name.
+    fn finalize(&mut self, time: Duration) -> SandyardResult<()> {
+        match yards::finalize_staging_yard_within(&self.spec.layout, time) {
+            Ok(layout) => self.spec.layout = layout,
+            Err(busy) if busy.kind == RefusalKind::YardBusy => return Ok(()),
+            Err(e) => return Err(e),
+        }
         self.unmark_entered();
         Ok(())
     }
@@ -1414,13 +1655,42 @@ impl Supervisor<'_> {
         self.name_run(self.spec.run_id.as_str())
     }
 
-    /// Writes the name of this run into the lock file of the yard, where `sandyard stop` finds
-    /// it, or nothing at the end.
+    fn clear_run(&self) -> SandyardResult<()> {
+        match self.left_behind {
+            true => Err(internal("A program of the yard is still there.")),
+            // A refusal before binding the socket did not publish a run.
+            false if self.control.is_none() => Ok(()),
+            false => self.name_run(""),
+        }
+    }
+
+    /// The end of the run in the lock and the record of the yard, when nothing of it is left.
+    fn let_go_of_the_yard(&self, status: Option<AgentStatus>) -> SandyardResult<bool> {
+        let emptied = self.clear_run();
+        // Include the final lock stamp, also on refusal or detach. If the supervisor
+        // dies here, the start still has no matching stop.
+        let ended_ok = self.control.is_some()
+            && emptied.is_ok()
+            && yards::end_run(yard_root(&self.spec.layout), &self.lock, &self.spec.run_id).is_ok();
+        if self.spec.access.rm && emptied.is_ok() {
+            // Without it the yard stays, so nobody has to hear about an error.
+            let _ = note_left(&self.spec.paths, &self.spec.run_id, status, &self.lock);
+        }
+        emptied.map(|()| ended_ok)
+    }
+
     fn name_run(&self, name: &str) -> SandyardResult<()> {
-        let mut file = File::options();
-        file.write(true).truncate(true);
-        file.open(pinned(&self.lock.as_fd()))
-            .and_then(|mut file| file.write_all(name.as_bytes()))
+        if name.is_empty() {
+            yards::mark_missing_run(yard_root(&self.spec.layout), &self.lock, &self.spec.run_id)?;
+        }
+        // Do not lose an earlier unrecorded name if writing the new one fails.
+        File::options()
+            .write(true)
+            .open(pinned(&self.lock.as_fd()))
+            .and_then(|mut file| {
+                file.write_all(name.as_bytes())?;
+                file.set_len(name.len() as u64)
+            })
             .map_err(failed("write down the run"))
     }
 
@@ -1442,7 +1712,13 @@ impl Supervisor<'_> {
         let end = self.end_yard(wall)?;
         let settings = &self.spec.paths.config_file;
         let look = self.spec.paths.run_look_path(&self.spec.run_id);
-        let end = Box::new(move |cause| end(memory_letter(cause)));
+        let held = Arc::clone(&self.bell.held);
+        let end = Box::new(move |cause, was: Option<MemoryHeld>| {
+            if let Some(was) = was {
+                let _ = held.set(was);
+            }
+            end(memory_letter(cause));
+        });
         crate::memory::start(&unit_of_supervisor()?, &look, settings, end)
     }
 
@@ -1469,10 +1745,15 @@ impl Supervisor<'_> {
     /// For the thread of the terminal. It closes the door itself.
     fn at_terminal_end(&self, wall: Arc<OnceLock<WallKiller>>) -> SandyardResult<YardEnd> {
         let ring = self.bell.ring.try_clone().map_err(failed("copy a pipe"))?;
-        Ok(YardEnd(Box::new(move || {
+        let mode = self.spec.mode;
+        Ok(YardEnd(Box::new(move |by| {
+            let letter = match (by, mode) {
+                (EndedBy::BrokenInput, _) | (_, RunMode::WaitedFor) => STOP,
+                (EndedBy::Launcher, RunMode::Interactive | RunMode::Unattended) => TERMINAL,
+            };
             // A yard that an order to stop has ended already keeps that reason.
             if !wall.get().is_some_and(WallKiller::has_ended) {
-                let _ = (&ring).write(&[TERMINAL]);
+                let _ = (&ring).write(&[letter]);
             }
             if let Some(wall) = wall.get() {
                 wall.kill();
@@ -1519,8 +1800,16 @@ impl Supervisor<'_> {
     }
 
     /// Opens and checks every folder, and puts the outer wall, nono, the starter and the command
-    /// together. From here on only the open folders count, whatever happens to the paths.
-    fn plan(&mut self, nono: &CheckedFile, pixi: &CheckedFile) -> SandyardResult<MountPlan> {
+    /// together. From here on only the open folders count, whatever happens to the paths. `programs`
+    /// has the empty root. `decide` chooses the wall for sockets, and the second answer is what the
+    /// starter has to confirm.
+    fn plan(
+        &mut self,
+        nono: &CheckedFile,
+        pixi: &CheckedFile,
+        programs: &Path,
+        decide: impl FnOnce(Option<crate::types::PresetKind>, &File) -> SocketWall,
+    ) -> SandyardResult<(MountPlan, SocketWall)> {
         let SupervisorStartSpec {
             layout,
             effective_rules,
@@ -1588,6 +1877,8 @@ impl Supervisor<'_> {
             if let Some(release) = &release {
                 tool_dirs.push(open_release(&owner, release)?);
             }
+            // The wall mounts outer folders first. Keep the owner's search order in the rules.
+            tool_dirs.sort_by(|a, b| a.path().cmp(b.path()));
             (
                 tool_dirs,
                 read_only.iter().map(open).collect::<SandyardResult<_>>()?,
@@ -1609,6 +1900,9 @@ impl Supervisor<'_> {
         let profile = self.run_dir.join(PROFILE);
         let shown_places = read_only_places(read_only);
         let route_names = routes.names();
+        // The only question about sockets in this start. The profile, the starter and the check of
+        // the starter's answer all get this one decision.
+        let sockets = decide(preset.map(|p| p.kind), &anchor(&self.run_dir)?);
         write_profile_with_routes(
             &profile,
             &listed,
@@ -1616,6 +1910,7 @@ impl Supervisor<'_> {
             check,
             &route_names,
             &shown_places,
+            sockets,
         )?;
         // The yard shows the folder and not the file, because the file is replaced again and
         // again. The starter has its place in the same folder, which needs a name for it.
@@ -1649,7 +1944,18 @@ impl Supervisor<'_> {
         ));
 
         let mut agent_command = self.spec.command.clone();
-        if let (Some(preset), Some(key), Some(placeholder)) =
+        if let (Some(preset), Some(model), Some(placeholder)) =
+            (preset, routes.model_route(), routes.model_placeholder())
+            && let Some(model_id) = model.selected_model.as_deref()
+        {
+            crate::presets::pin_model_route_command(
+                preset.kind,
+                &mut agent_command,
+                &model.url,
+                model_id,
+                placeholder,
+            )?;
+        } else if let (Some(preset), Some(key), Some(placeholder)) =
             (preset, routes.preset_key(), routes.preset_key_placeholder())
         {
             crate::presets::pin_key_route_command(
@@ -1668,12 +1974,15 @@ impl Supervisor<'_> {
         for name in names {
             command.extend(["--expected-env".into(), name.into()]);
         }
+        if sockets.is_own_only() {
+            command.push(OWN_SOCKETS.into());
+        }
         command.push("--".into());
         command.extend(agent_command.into_iter().map(Into::into));
         let mut inner_command = vec![place.into()];
         inner_command.extend(build_nono_args(INSIDE_PROFILE.as_ref(), false, &command));
         let inputs = WallInputs {
-            root: open_root_dir(&programs_dir()?.join("root"))?,
+            root: open_root_dir(&programs.join("root"))?,
             yard_home: home,
             copy_dir: copy,
             ca_bundle: detect_ca_bundle()?,
@@ -1692,38 +2001,61 @@ impl Supervisor<'_> {
             )?,
             inner_command,
         };
-        build_mount_plan_showing(inputs, shown_dirs).inspect(|_| {
+        let plan = build_mount_plan_showing(inputs, shown_dirs).inspect(|_| {
             // A blocked server is hinted as listed only when the yard may reach it directly.
             self.journal.servers = routes.without_bound(&self.journal.servers);
             self.journal.bound = routes.bound_servers.clone();
+            self.journal.model_closed = self
+                .spec
+                .access
+                .routes
+                .model
+                .as_ref()
+                .map(|m| m.closed_servers.clone())
+                .unwrap_or_default();
             self.routes = routes;
-        })
+        })?;
+        Ok((plan, sockets))
     }
 
     /// Starts the route process of a run with routes, and gives the filter its end of the link.
-    /// A run without routes has neither, and the filter refuses every route name.
+    /// A run without routes has neither, and the filter refuses every route name. The model route
+    /// has a process and a link of its own, so that the process that reads what a yard wrote to a
+    /// model never is the one that puts keys in.
     fn start_routes(
         &self,
         events: &io::PipeWriter,
-    ) -> SandyardResult<(Option<RouteHandle>, FilterRoutes)> {
+    ) -> SandyardResult<([Option<RouteHandle>; 2], FilterRoutes)> {
         let mut filter_routes = FilterRoutes {
             names: self.routes.names(),
             bound_servers: self.routes.bound_servers.clone(),
             link: None,
+            model_link: None,
         };
-        if self.routes.routes.is_empty() {
-            return Ok((None, filter_routes));
-        }
-        let (filters_end, routes_end) = route_link()?;
-        let spec = RouteSpec {
-            run_id: self.spec.run_id.clone(),
-            routes: self.routes.routes.clone(),
+        let (model, others): (Vec<_>, Vec<_>) = (self.routes.routes.iter().cloned())
+            .partition(|route| matches!(route.kind, RouteKind::Model(_)));
+        let start = |routes: Vec<_>| -> SandyardResult<(Option<RouteHandle>, Option<OwnedFd>)> {
+            if routes.is_empty() {
+                return Ok((None, None));
+            }
+            let (filters_end, routes_end) = route_link()?;
+            let spec = RouteSpec {
+                run_id: self.spec.run_id.clone(),
+                routes,
+            };
+            let writer = events.try_clone().map_err(failed("copy a pipe"))?;
+            let program = Path::new("/proc/self/exe");
+            let handle = spawn_route_process(program, &spec, routes_end, writer.into())?;
+            Ok((Some(handle), Some(filters_end)))
         };
-        let writer = events.try_clone().map_err(failed("copy a pipe"))?;
-        let program = Path::new("/proc/self/exe");
-        let handle = spawn_route_process(program, &spec, routes_end, writer.into())?;
-        filter_routes.link = Some(filters_end);
-        Ok((Some(handle), filter_routes))
+        let (routes, link) = start(others)?;
+        let (model, model_link) = if self.model_turned_off {
+            (None, None)
+        } else {
+            start(model)?
+        };
+        (filter_routes.link, filter_routes.model_link) = (link, model_link);
+        Ok(([routes, model], filter_routes))
     }
 
     fn filter_spec(&self, helper_pid: u32) -> FilterSpec {
@@ -1746,35 +2078,64 @@ impl Supervisor<'_> {
         self.done(Step::Started)?;
         match &yard.start {
             CommandStart::Running => {
-                self.finalize()?;
-                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events, None)))?;
+                self.finalize(FINAL_NAME_TIME)?;
+                self.handle_pending_control(Some((
+                    &mut yard.filter,
+                    &mut yard.events,
+                    None,
+                    Some(&mut yard.model),
+                )))?;
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
                 self.done(Step::Kept)?;
-                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events, None)))?;
+                self.handle_pending_control(Some((
+                    &mut yard.filter,
+                    &mut yard.events,
+                    None,
+                    Some(&mut yard.model),
+                )))?;
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
                 let _ = self.session.enable_requests();
                 // Only now can we promise the ports. The command may already have filled its
                 // output pipe, so send the lines with Ready instead of writing into that pipe.
-                let mut notice = String::new();
                 let newline = if self.spec.has_tty { "\r\n" } else { "\n" };
+                let news = self.news_of_the_start();
+                let mut notice: String = news
+                    .iter()
+                    .map(|line| format!("sandyard: {line}{newline}"))
+                    .collect();
                 for port in yard.listeners.published_ports() {
                     let line = crate::publish::published_line(&port, &self.spec.layout.yard_id);
                     notice.push_str(&format!("sandyard: {line}{newline}"));
                 }
+                let state = ReadyState {
+                    model_turned_off: self.model_turned_off,
+                    sockets: yard.sockets,
+                    servers: self.changed_list(),
+                };
                 // If the launcher is gone, the loop finds out.
-                let _ = self.session.send_ready(&notice);
+                let _ = self.session.send_ready(&notice, &state);
             }
             CommandStart::FailedAfterStarted(error) => {
-                self.finalize()?;
-                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events, None)))?;
+                self.finalize(FINAL_NAME_TIME)?;
+                self.handle_pending_control(Some((
+                    &mut yard.filter,
+                    &mut yard.events,
+                    None,
+                    Some(&mut yard.model),
+                )))?;
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
                 let mut wall_pfd = [watch(Some(&yard.wall.poll_fd()), libc::POLLIN)];
-                let _ = wait(&mut wall_pfd, Some(STARTER_WALL_GRACE), None);
+                wait_for_the_wall(&mut wall_pfd);
                 return Err(error.clone());
             }
             CommandStart::NotStarted { .. } => {
                 self.unmark_entered();
-                self.handle_pending_control(Some((&mut yard.filter, &mut yard.events, None)))?;
+                self.handle_pending_control(Some((
+                    &mut yard.filter,
+                    &mut yard.events,
+                    None,
+                    Some(&mut yard.model),
+                )))?;
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
             }
         }
@@ -1785,7 +2146,11 @@ impl Supervisor<'_> {
     // The running yard
     // -----------------------------------------------------------------------
 
-    fn refresh_guide(&mut self, routes: &mut Option<RouteHandle>) -> SandyardResult<()> {
+    fn refresh_guide(
+        &mut self,
+        routes: &mut Option<RouteHandle>,
+        model: Option<&mut Option<RouteHandle>>,
+    ) -> SandyardResult<()> {
         let guide = self
             .guide
             .as_mut()
@@ -1794,14 +2159,24 @@ impl Supervisor<'_> {
             guide.inventory.next_start_pending = self.pending;
             guide.dirty = true;
         }
-        guide
-            .refresh(
+        if let Some(model) = model {
+            let model_alive =
+                !self.model_turned_off && model.as_mut().is_some_and(|handle| !handle.has_ended());
+            if guide.inventory.model != model_alive {
+                guide.inventory.model = model_alive;
+                guide.dirty = true;
+            }
+        }
+        // The project can get a second yard while this one runs, and the agent reads the guide then.
+        crate::printed::always_naming(&self.spec.layout.yard_id, || {
+            guide.refresh(
                 &self.run_dir,
                 &self.journal.servers,
                 &self.journal.until_stop_servers,
                 routes.as_mut().is_some_and(RouteHandle::has_ended),
             )
-            .map_err(guide_error)
+        })
+        .map_err(guide_error)
     }
 
     fn active_rules_file(&self) -> PathBuf {
@@ -1870,29 +2245,131 @@ impl Supervisor<'_> {
         .map(Some)
     }
 
-    /// Reloads `allowed_servers` and `own_addresses` from disk after `RUN.ctl` is bound, keeping
-    /// the cgroup limits already set on this service. Returns the listed servers that the owner's
-    /// exclusions took off the list. It is a part of the start, so it refuses when a server that
-    /// the preset needs was denied in the meantime.
-    fn refresh_network_rules(&mut self) -> SandyardResult<Vec<ExcludedServer>> {
+    /// The preset whose own servers the rules on disk add. As in the launcher, a run with a model
+    /// server has none: they stay closed, so a `deny` of one does not refuse the start, and they
+    /// are no change that waits for the next start.
+    fn rules_preset(&self) -> Option<&crate::types::PresetSpec> {
+        let has_model = self.spec.access.model_server.is_some();
+        self.spec.preset.as_ref().filter(|_| !has_model)
+    }
+
+    /// Re-reads the rules on disk after `RUN.ctl` is bound, keeping the cgroup limits already set
+    /// on this service. Only narrows `allowed_servers` so a concurrent `allow` cannot open a server
+    /// in a yard without `--live` or bypass `allow_live` in a `--live` yard, which then gets the new
+    /// ones through [`Self::allow_during_start`]. It is a part of the start, so it refuses when a
+    /// server that the preset needs was denied in the meantime.
+    fn refresh_network_rules(&mut self) -> SandyardResult<RefreshedRules> {
         self.disk_stamps = self.current_disk_stamps();
         if !self.has_disk_rules() {
-            return Ok(Vec::new());
+            return Ok(RefreshedRules::default());
         }
         let (refreshed, taken_off) = load_rules_of_a_start(
             &self.spec.paths,
             Some(&self.active_rules_file()),
-            self.spec.preset.as_ref(),
+            self.rules_preset(),
             &self.settings_rules(),
             &self.limit_overrides(),
             &self.spec.project,
             &self.spec.access.skip_keys,
         )?;
-        self.spec.effective_rules.rules.allowed_servers = refreshed.rules.allowed_servers;
+        let before = &self.spec.effective_rules.rules.allowed_servers;
+        let mut added = refreshed.rules.allowed_servers.clone();
+        added.retain(|s| !before.contains(s));
+        if !self.spec.live {
+            self.pending = !added.is_empty();
+            added.clear();
+        }
+        let mut denied: Vec<AllowedServer> = taken_off.into_iter().map(|e| e.server).collect();
+        for server in before {
+            if !refreshed.rules.allowed_servers.contains(server) && !denied.contains(server) {
+                denied.push(server.clone());
+            }
+        }
+        self.spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .retain(|s| refreshed.rules.allowed_servers.contains(s));
         self.spec.effective_rules.rules.own_addresses = refreshed.rules.own_addresses;
         self.spec.effective_rules.checksum_sha256 =
             checksum_effective_rules(&self.spec.effective_rules.rules)?;
-        Ok(taken_off)
+        Ok(RefreshedRules {
+            taken_off: denied,
+            added,
+        })
+    }
+
+    /// Opens the servers that an `allow` wrote after the launcher had read the rules, in a `--live`
+    /// yard. That `allow` found no run to ask, so nobody else would. [`Self::allow_live`] decides as
+    /// for every `allow` and reads the disk again, so a `deny` since then counts. As before, rules
+    /// that cannot be read refuse the start. A lock that another command holds only leaves the servers
+    /// closed, and it is waited for once.
+    fn allow_during_start(&mut self, added: Vec<AllowedServer>) -> SandyardResult<()> {
+        let mut busy = None;
+        for server in added {
+            let closed = match &busy {
+                Some(_) => busy.clone(),
+                None => match self.allow_live(&server, None) {
+                    Ok(()) => None,
+                    Err(e) if e.kind == RefusalKind::YardBusy => {
+                        busy = Some(e.message);
+                        busy.clone()
+                    }
+                    Err(e)
+                        if [CLOSED_FOR_MODEL, ONLY_A_ROUTE, NOT_LIVE, NOT_ON_THIS_LIST]
+                            .contains(&&*e.code) =>
+                    {
+                        Some(e.message)
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            self.allowed_meanwhile.push((server, closed));
+        }
+        Ok(())
+    }
+
+    /// The servers that the yard reaches directly, when the launcher would show another list.
+    fn changed_list(&mut self) -> Option<Vec<AllowedServer>> {
+        let routes = &self.spec.access.routes;
+        let shown = routes.without_bound(&std::mem::take(&mut self.list_of_launcher));
+        let now = routes.without_bound(&self.spec.effective_rules.rules.allowed_servers);
+        (now != shown).then_some(now)
+    }
+
+    /// What the owner reads about the servers of [`Self::allow_during_start`] once the command runs.
+    /// The list decides as it is now, so nothing is said of a server that a `deny` has closed again.
+    fn news_of_the_start(&mut self) -> Vec<String> {
+        let open = &self.spec.effective_rules.rules.allowed_servers;
+        let meanwhile = std::mem::take(&mut self.allowed_meanwhile);
+        let mut news = meanwhile.iter().filter_map(|(server, closed)| {
+            if open.contains(server) {
+                return Some(allowed_during_start(server));
+            }
+            closed.as_ref().map(|why| closed_during_start(server, why))
+        });
+        let mut lines: Vec<String> = news.by_ref().take(START_NEWS).collect();
+        let more = news.count();
+        if more > 0 {
+            lines.push(more_allowed_during_start(more));
+        }
+        lines
+    }
+
+    #[cfg(test)]
+    fn load_start_rules_from_disk(&mut self) -> SandyardResult<()> {
+        let (loaded, _) = load_rules_of_a_start(
+            &self.spec.paths,
+            Some(&self.active_rules_file()),
+            self.rules_preset(),
+            &self.settings_rules(),
+            &self.limit_overrides(),
+            &self.spec.project,
+            &self.spec.access.skip_keys,
+        )?;
+        self.spec.effective_rules = loaded;
+        self.refresh_network_rules()?;
+        Ok(())
     }
 
     /// Re-reads the rules files on disk when their stamps changed and removes any server that was
@@ -1958,7 +2435,7 @@ impl Supervisor<'_> {
         if stamps == self.disk_stamps {
             return Ok(false);
         }
-        let read = self.reload_disk_rules(self.spec.preset.as_ref(), wait);
+        let read = self.reload_disk_rules(self.rules_preset(), wait);
         self.rules_unread = read.is_err().then(Instant::now);
         let refreshed = match read {
             Ok(rules) => rules,
@@ -2080,7 +2557,7 @@ impl Supervisor<'_> {
                 ControlRequest::AllowUntilStop { run, server } => {
                     let running = live
                         .as_mut()
-                        .and_then(|(f, _, routes)| Some((&mut **f, routes.as_deref_mut()?)));
+                        .and_then(|(f, _, routes, _)| Some((&mut **f, routes.as_deref_mut()?)));
                     match self.allow_until_stop(&run, &server, running) {
                         Ok(()) => client.reply(&ControlResponse::Ok { cut: 0 }),
                         Err(refusal) if refusal.code == ALLOW_FAILED => {
@@ -2093,18 +2570,51 @@ impl Supervisor<'_> {
                     }
                 }
                 ControlRequest::Allow { server } => {
-                    let reply =
-                        match self.allow_live(&server, live.as_mut().map(|(f, _, _)| &mut **f)) {
-                            Ok(()) => ControlResponse::Ok { cut: 0 },
-                            Err(refusal) if refusal.code == ALLOW_FAILED => {
-                                client.reply(&ControlResponse::Refused {
-                                    refusal: refusal.clone(),
-                                });
-                                return Err(refusal);
-                            }
-                            Err(refusal) => ControlResponse::Refused { refusal },
-                        };
+                    let reply = match self
+                        .allow_live(&server, live.as_mut().map(|(f, _, _, _)| &mut **f))
+                    {
+                        Ok(()) => ControlResponse::Ok { cut: 0 },
+                        Err(refusal) if refusal.code == ALLOW_FAILED => {
+                            client.reply(&ControlResponse::Refused {
+                                refusal: refusal.clone(),
+                            });
+                            return Err(refusal);
+                        }
+                        Err(refusal) => ControlResponse::Refused { refusal },
+                    };
                     client.reply(&reply);
+                }
+                ControlRequest::ModelOff => {
+                    let has_model = self.spec.access.model_server.is_some()
+                        || self
+                            .routes
+                            .routes
+                            .iter()
+                            .any(|route| matches!(route.kind, RouteKind::Model(_)));
+                    if !has_model {
+                        client.reply(&ControlResponse::Refused {
+                            refusal: Refusal::new(
+                                RefusalKind::InvalidCommand,
+                                "This run has no model server.",
+                            ),
+                        });
+                        continue;
+                    }
+                    // The owner hears that it is off only when the log has the line.
+                    if let Err(e) = self.turn_model_off(live.as_mut()) {
+                        let message = format!(
+                            "The model server is switched off, but the log of this run could not take it, so the run ends: {}",
+                            e.message
+                        );
+                        client.reply(&ControlResponse::Refused {
+                            refusal: Refusal {
+                                message,
+                                ..e.clone()
+                            },
+                        });
+                        return Err(e);
+                    }
+                    client.reply(&ControlResponse::Ok { cut: 0 });
                 }
                 ControlRequest::Deny { server } => {
                     let server = match validate_server_target(&server.to_string()) {
@@ -2125,7 +2635,7 @@ impl Supervisor<'_> {
                         .remove(&server)
                         .filter(|(at, _)| at.elapsed() <= Duration::from_secs(3))
                         .map_or(0, |(_, cut)| cut);
-                    let live_cut = if let Some((filter, _, _)) = live.as_mut() {
+                    let live_cut = if let Some((filter, _, _, _)) = live.as_mut() {
                         let cut = filter.deny_server(&server)?;
                         self.spec
                             .effective_rules
@@ -2149,7 +2659,7 @@ impl Supervisor<'_> {
                     let logged = if was_allowed && self.journal.file.is_some() {
                         self.journal.add(LogEvent::ServerDenied {
                             time: Timestamp::now(),
-                            host: server.host,
+                            host: server.host.clone(),
                             port: server.port,
                             cut,
                             reason: None,
@@ -2157,9 +2667,22 @@ impl Supervisor<'_> {
                     } else {
                         Ok(())
                     };
+                    // The owner hears "Denied" only when the log has the line.
+                    if let Err(e) = logged {
+                        let message = format!(
+                            "{server} is closed, but the log of this run could not take it, so the run ends: {}",
+                            e.message
+                        );
+                        client.reply(&ControlResponse::Refused {
+                            refusal: Refusal {
+                                message,
+                                ..e.clone()
+                            },
+                        });
+                        return Err(e);
+                    }
                     client.reply(&ControlResponse::Ok { cut });
-                    logged?;
-                    if let Some((filter, events, _)) = live.as_mut() {
+                    if let Some((filter, events, _, _)) = live.as_mut() {
                         // Sync any other disk-denied servers before draining filter events so a
                         // post-deny `not-on-list` block is never written ahead of `ServerDenied`.
                         self.sync_denied_from_disk(Some(*filter), true)?;
@@ -2168,6 +2691,45 @@ impl Supervisor<'_> {
                 }
             }
         }
+    }
+
+    /// `model off` from the owner over `RUN.ctl`: ends the route to the model server, tells the
+    /// agent's guide, and writes one line into the log, however often the owner asks. Before the
+    /// command runs there is no route yet, and none is started then.
+    fn turn_model_off(&mut self, live: Option<&mut Live<'_>>) -> SandyardResult<()> {
+        let first = !std::mem::replace(&mut self.model_turned_off, true);
+        let (mut events, mut told) = (None, false);
+        if let Some((filter, pipe, routes, model)) = live {
+            events = Some((filter, pipe));
+            if let Some(model) = model.as_deref_mut() {
+                // Dropping `RouteHandle` ends its whole process group with SIGKILL,
+                // cutting open answers at once and closing `model_link`.
+                drop(model.take());
+            }
+            if let Some(routes) = routes.as_deref_mut() {
+                let _ = self.refresh_guide(routes, model.as_deref_mut());
+                told = true;
+            }
+        }
+        if !told && let Some(guide) = &mut self.guide {
+            guide.inventory.model = false;
+            guide.dirty = true;
+        }
+        if !first {
+            return Ok(());
+        }
+        // What the ended route has still said about its requests stands before the line.
+        if let Some((filter, events)) = events {
+            // The filter reads the rules by itself, so a refusal can wait here whose `deny` waits
+            // behind this request. The log names that one first.
+            self.sync_denied_from_disk(Some(&mut **filter), true)?;
+            events.read_if_ready(&mut self.journal)?;
+        }
+        let server = self.spec.access.model_server.clone();
+        self.journal.add(LogEvent::ModelOff {
+            time: Timestamp::now(),
+            server: server.unwrap_or_default(),
+        })
     }
 
     /// `allow --until-stop` from the owner over `RUN.ctl`. `running` is the filter and the
@@ -2238,7 +2800,7 @@ impl Supervisor<'_> {
         };
         let recorded = (self.journal.opened_until_stop(&server, true))
             .and_then(|()| self.journal.add(event))
-            .and_then(|()| self.refresh_guide(routes));
+            .and_then(|()| self.refresh_guide(routes, None));
         if let Err(e) = recorded {
             // Closed before the owner hears of it and before anything else of the end.
             filter.close_now(&server).map_err(ends_the_run)?;
@@ -2320,6 +2882,19 @@ impl Supervisor<'_> {
                 format!(
                     "This run pushes through its Git route, so {server} stays closed for direct connections."
                 ),
+            );
+        }
+        if self
+            .spec
+            .access
+            .routes
+            .model
+            .as_ref()
+            .is_some_and(|m| m.closed_servers.contains(&server))
+        {
+            return closed(
+                CLOSED_FOR_MODEL,
+                format!("This run uses a model server, so {server} stays closed."),
             );
         }
         let one = std::slice::from_ref(&server);
@@ -2412,6 +2987,20 @@ impl Supervisor<'_> {
     ) -> SandyardResult<()> {
         // A route name is never on a list, also not live.
         let server = validate_listed_server(&server.to_string())?;
+        if self
+            .spec
+            .access
+            .routes
+            .model
+            .as_ref()
+            .is_some_and(|m| m.closed_servers.contains(&server))
+        {
+            return Err(Refusal::with_code(
+                RefusalKind::InvalidCommand,
+                CLOSED_FOR_MODEL,
+                format!("This run uses a model server, so {server} stays closed."),
+            ));
+        }
         let direct = self
             .spec
             .access
@@ -2484,6 +3073,7 @@ impl Supervisor<'_> {
             &mut yard.filter,
             &mut yard.events,
             Some(&mut yard.routes),
+            Some(&mut yard.model),
         )))?;
         self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
         let mut next = Instant::now();
@@ -2572,7 +3162,13 @@ impl Supervisor<'_> {
                 return Ok(cause);
             }
 
-            for shell in drive_execs(&mut yard.execs, &mut yard.starter, &files, exec_slices) {
+            for shell in drive_execs(
+                &mut yard.execs,
+                &mut yard.starter,
+                &files,
+                exec_slices,
+                &mut self.cut_inputs,
+            ) {
                 self.journal.add(LogEvent::Exec {
                     time: Timestamp::now(),
                     shell,
@@ -2595,6 +3191,7 @@ impl Supervisor<'_> {
                     &mut yard.filter,
                     &mut yard.events,
                     Some(&mut yard.routes),
+                    Some(&mut yard.model),
                 )))?;
             }
             if events || Instant::now() >= next {
@@ -2606,8 +3203,18 @@ impl Supervisor<'_> {
                 yard.events.read_if_ready(&mut self.journal)?;
             }
             if Instant::now() >= next {
-                self.refresh_guide(&mut yard.routes)?;
-                if self.session.has_let_go()? {
+                self.cut_inputs.retain(has_reader);
+                if self.spec.layout.staging_dir.is_some()
+                    && matches!(yard.start, CommandStart::Running)
+                {
+                    self.finalize(Duration::ZERO)?;
+                }
+                self.refresh_guide(&mut yard.routes, Some(&mut yard.model))?;
+                let lost = self.session.lost()?;
+                if lost.input {
+                    self.journal.note_dropped(INPUT_CUT)?;
+                }
+                if lost.output {
                     self.journal.note_dropped(OUTPUT_DROPPED)?;
                 }
                 self.journal.tell_waiting()?;
@@ -2729,8 +3336,9 @@ impl Supervisor<'_> {
                 let _ = yard.starter.open_port_with_hook(port, fd, Some(hook));
             }
             RunSocketRequest::Publish { spec } => {
+                let published = yard.listeners.publish_for(&self.spec.paths, spec, &stream);
                 let fd: OwnedFd = stream.into();
-                match yard.listeners.publish(spec) {
+                match published {
                     Ok((published, event)) => {
                         if let Err(log_err) = self.journal.add(event) {
                             let undo = PublishSpec {
@@ -2890,7 +3498,7 @@ impl Supervisor<'_> {
             || !yard.starter.is_usable()
         {
             let mut wall_pfd = [watch(Some(&yard.wall.poll_fd()), libc::POLLIN)];
-            let _ = wait(&mut wall_pfd, Some(STARTER_WALL_GRACE), None);
+            wait_for_the_wall(&mut wall_pfd);
             if let Some(cause) = self.cause(yard)? {
                 return Ok(Some(cause));
             }
@@ -3082,12 +3690,12 @@ impl Supervisor<'_> {
         let ended = Instant::now();
         let first = reason;
         let closed = yard.listeners.close_all(&mut yard.starter);
-        // A command that still runs ends with the yard, without a code. One that has exited keeps
-        // its connection until nothing in the yard can write to its output any more.
-        let exited: Vec<ExecRelay> = (yard.execs.drain())
+        // A command that still runs ends with the yard, without a code, and hears no end of its input
+        // before. One that has exited keeps its connection until nothing in the yard can write to its
+        // output any more.
+        let (exited, running): (Vec<_>, Vec<_>) = (yard.execs.drain())
             .map(|(_, exec)| exec.relay)
-            .filter(ExecRelay::has_exited)
-            .collect();
+            .partition(ExecRelay::has_exited);
         let delivery = self.delivery.take();
         if let Some(delivery) = &delivery {
             delivery.cancel();
@@ -3096,6 +3704,8 @@ impl Supervisor<'_> {
         // full, and what wrote it full goes on until the yard is stopped.
         let door = self.session.close_door();
         let stopped = (self.after)(Step::StopWall).and_then(|()| yard.wall.stop());
+        let inputs = running.into_iter().filter_map(ExecRelay::into_input);
+        self.cut_inputs.extend(inputs);
         // Then nobody else can come, and the last who came is known.
         let _ = door.recv_timeout(DOOR_TIME);
         self.turn_away();
@@ -3128,10 +3738,11 @@ impl Supervisor<'_> {
                 reason = reason_of(&e);
             }
         }
-        // The filter and the route process stay until the filter is stopped below.
+        // The filter and the route processes stay until the filter is stopped below.
         let route = yard.routes.as_ref().map(RouteHandle::pid);
-        wait_until_alone(
-            &[Some(yard.filter.pid()), route]
+        let model = yard.model.as_ref().map(RouteHandle::pid);
+        self.left_behind = !wait_until_alone(
+            &[Some(yard.filter.pid()), route, model]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>(),
@@ -3145,10 +3756,17 @@ impl Supervisor<'_> {
         let nono_audit = last_look.unwrap_or_else(|| yard.record.verify(&yard.nono, &self.run_dir));
         // The output of the yard ends only when nobody can write to it any more.
         self.journal.errors = None;
-        if self.spec.mode == RunMode::Unattended {
+        if self.spec.mode.goes_on_alone() {
             // Before the last line, because nothing can follow that one.
             let rest = self.session.finish_output(ended);
-            let dropped = rest.and_then(|()| self.session.has_let_go());
+            let lost = self.session.lost();
+            // The command can have ended right after the end of its input.
+            if lost.as_ref().is_ok_and(|lost| lost.input)
+                && let Err(e) = self.journal.note_dropped(INPUT_CUT)
+            {
+                reason = reason_of(&e);
+            }
+            let dropped = rest.and_then(|()| lost.map(|lost| lost.output));
             self.journal.note_rest(dropped, &mut reason);
         }
         let first_memory_cause = (first == EndReason::MemoryLimitExceeded)
@@ -3172,9 +3790,12 @@ impl Supervisor<'_> {
             exit_code,
             nono_audit: nono_audit.clone(),
         });
+        // Only for the words of the end. The log keeps the cause alone.
+        let memory_held = memory_cause.and(self.bell.held.get().copied());
         RunEnd {
             reason,
             memory_cause,
+            memory_held,
             exit_code,
             signal: None,
             nono_audit,
@@ -3348,10 +3969,11 @@ fn reason_of(error: &Refusal) -> EndReason {
 /// Waits until the service holds nobody but this process and the parts named in `parts`: the
 /// filter and the route process. A killed yard needs a moment for that, and its output only ends
 /// with its last process.
-fn wait_until_alone(parts: &[u32]) {
+/// Returns whether nothing else was left in the end. Nobody knows is a yes, as before.
+fn wait_until_alone(parts: &[u32]) -> bool {
     let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let Some(group) = own.lines().find_map(|line| line.strip_prefix("0::/")) else {
-        return;
+        return true;
     };
     // Our own main subgroup holds every workload process. The unit itself is empty.
     let list = Path::new("/sys/fs/cgroup").join(group).join("cgroup.procs");
@@ -3363,10 +3985,11 @@ fn wait_until_alone(parts: &[u32]) {
     while Instant::now() < end {
         let found = fs::read_to_string(&list).unwrap_or_default();
         if found.lines().all(|pid| known.iter().any(|k| k == pid)) {
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(2));
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3567,10 +4190,11 @@ fn start_event_on(release: &str, spec: &SupervisorStartSpec) -> LogEvent {
     }
 }
 
-/// The filter and the events of a yard, and its routes once the command runs.
+/// The filter and the events of a yard, and its route and model processes once the command runs.
 type Live<'a> = (
     &'a mut FilterHandle,
     &'a mut Events,
+    Option<&'a mut Option<RouteHandle>>,
     Option<&'a mut Option<RouteHandle>>,
 );
 
@@ -3580,6 +4204,17 @@ fn not_ready() -> Refusal {
         NOT_READY,
         "The command of this run is not running with its filter yet, so `allow --until-stop` cannot open a server yet.",
     )
+}
+
+/// What the rules on disk say at the start, against those that the launcher has read.
+#[derive(Debug, Default)]
+struct RefreshedRules {
+    /// Every listed server that the owner's exclusions or a concurrent `deny` took off the list,
+    /// without duplicates.
+    taken_off: Vec<AllowedServer>,
+    /// The servers that a concurrent `allow` wrote. Always empty without `--live`, where they wait
+    /// for the next start.
+    added: Vec<AllowedServer>,
 }
 
 /// A server that `allow --until-stop` may open, with the shared locks of the exclusions and of
@@ -3658,6 +4293,9 @@ struct Journal {
     until_stop_servers: Vec<AllowedServer>,
     /// The servers that this run never reaches directly, because a route serves them.
     bound: Vec<AllowedServer>,
+    /// The preset's own cloud and sign-in servers that stay closed because this run uses a model
+    /// server.
+    model_closed: Vec<AllowedServer>,
     hints: Vec<BlockedHint>,
     /// What nono has refused since the last look at its record. When both refuse the same server, the
     /// owner needs only the reason of the filter. That one may be read a moment later, so these wait
@@ -3787,22 +4425,33 @@ impl Journal {
         }
     }
 
-    /// nono's list does not have a server that only a route reaches, so in an ordinary yard nono
-    /// refuses it, and the filter never gets to say why. `allow` would change nothing about it.
+    /// nono's list does not have a server that only a route reaches (or that a model-server run
+    /// keeps closed), so in an ordinary yard nono refuses it and the filter never gets to say why.
+    /// For preset servers closed by a model-server run, rewrite both nono's refusal and the
+    /// filter's generic `key-route-only` rule to `closed-for-model` so hints, logs, and the
+    /// summary state the true reason.
     fn name_the_route(&self, event: &mut LogEvent) {
         if let LogEvent::Connection {
-            source: EventSource::Nono,
+            source,
             decision: ConnectionDecision::Blocked,
             host,
             port,
             rule,
             ..
         } = event
-            && rule == NONO_RULE
             && let Ok(named) = validate_server_target(&format!("{host}:{port}"))
-            && self.bound.contains(&named)
         {
-            *rule = KEY_ROUTE_ONLY.to_owned();
+            if self.model_closed.contains(&named)
+                && ((*source == EventSource::Nono && rule == NONO_RULE)
+                    || (*source == EventSource::Filter && rule == KEY_ROUTE_ONLY))
+            {
+                *rule = CLOSED_FOR_MODEL.to_owned();
+            } else if *source == EventSource::Nono
+                && rule == NONO_RULE
+                && self.bound.contains(&named)
+            {
+                *rule = KEY_ROUTE_ONLY.to_owned();
+            }
         }
     }
 
@@ -4038,6 +4687,8 @@ struct Bell {
     ring: PipeWriter,
     first: Option<EndReason>,
     memory_cause: Option<MemoryCause>,
+    /// What this yard held when its watch ended it, if it knew.
+    held: Arc<OnceLock<MemoryHeld>>,
 }
 
 impl Bell {
@@ -4065,6 +4716,7 @@ impl Bell {
             ring,
             first: None,
             memory_cause: None,
+            held: Arc::default(),
         })
     }
 
@@ -4175,6 +4827,17 @@ pub fn stop_running_yard(
     yard: Option<&YardId>,
     run_id: Option<&RunId>,
 ) -> SandyardResult<()> {
+    stop_running_yard_with(paths, project, yard, run_id, running, stop)
+}
+
+fn stop_running_yard_with(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    run_id: Option<&RunId>,
+    running: impl Fn(&Path) -> SandyardResult<Option<RunId>>,
+    stop_run: impl Fn(&RunId) -> SandyardResult<()>,
+) -> SandyardResult<()> {
     let not_running =
         |reason| Refusal::with_code(RefusalKind::InternalError, "not-running", reason);
     if let Some(run_id) = run_id {
@@ -4191,31 +4854,56 @@ pub fn stop_running_yard(
                 )),
             );
         }
-        return stop(run_id);
+        return stop_run(run_id);
     }
     let project = identify_project(project.unwrap_or(Path::new(".")))?;
-    let layout = match find_yard_to_look_at(paths, &project, yard) {
+    let (layout, folder) = match find_open_yard_to_look_at(paths, &project, yard) {
         // The service of a first start has the yard already, before it has its name.
         Err(refusal) if refusal.kind == RefusalKind::YardBusy => {
             let first = yards::find_first_starts(paths, &project, yard)?;
-            if let [(one, _), _, ..] = &first[..] {
+            if let [(one, _, _), _, ..] = &first[..] {
                 return Err(refusal.with_hint(format!(
                     "Choose one with `--yard`, for example `{}`.",
                     here_for("sandyard stop", one)
                 )));
             }
-            let run = first.first().map(|(_, dir)| running(dir)).transpose()?;
-            return match run.flatten() {
-                Some(run_id) => stop(&run_id),
-                None => Err(refusal.with_hint(
-                    "Run the same command again in a moment, or press Ctrl-C where that start goes on.",
-                )),
-            };
+            if let Some((first_yard, draft, first_folder)) = first.first() {
+                let published = draft.with_file_name(first_yard.as_str());
+                for dir in [draft, &published] {
+                    let Some(opened) = crate::folders::optional_anchor(dir)? else {
+                        continue;
+                    };
+                    if yards::optional(&opened, ".lock")?.is_none() {
+                        continue;
+                    }
+                    // Publication can move the lock even while we read it. Check the
+                    // name we actually used before trusting either the run or an error.
+                    let found = running(dir);
+                    if let Err(error) = check_same_folder(dir, first_yard, first_folder) {
+                        if crate::folders::optional_anchor(dir)?.is_none() {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    if let Some(run_id) = found? {
+                        return stop_run(&run_id);
+                    }
+                    break;
+                }
+            }
+            return Err(refusal.with_hint(
+                "Run the same command again in a moment, or press Ctrl-C where that start goes on.",
+            ));
         }
         found => found?,
     };
     match running(&layout.yard_dir)? {
-        Some(run_id) => stop(&run_id),
+        Some(run_id) => {
+            // A new yard can have the same name. From here on the run belongs to this yard alone.
+            check_same_yard(paths, &layout.yard_id, &folder)?;
+            drop(folder);
+            stop_run(&run_id)
+        }
         None => {
             let reason = format!(
                 "The yard {} is not running. There is nothing to stop.",
@@ -4303,9 +4991,123 @@ pub(crate) fn running(yard_dir: &Path) -> SandyardResult<Option<RunId>> {
 mod tests {
     use super::*;
     use crate::routes::plan_project_routes;
+    use crate::socket_wall::WhyBlocked;
     use crate::terminal::open_attach_session;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn stop_follows_a_first_start_published_while_reading_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join(".git/objects")).unwrap();
+        fs::create_dir_all(project.join(".git/refs")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let id = identify_project(&project).unwrap();
+        let (stage, _lock) = yards::acquire_yard(&paths, &id, None, None).unwrap();
+        let run = RunId::new("first-run").unwrap();
+        let stopped = std::cell::Cell::new(false);
+        stop_running_yard_with(
+            &paths,
+            Some(&project),
+            Some(&stage.yard_id),
+            None,
+            |dir| {
+                if Some(dir) == stage.staging_dir.as_deref() {
+                    yards::finalize_staging_yard(&stage).unwrap();
+                    return running(dir);
+                }
+                assert_eq!(dir, stage.yard_dir);
+                assert!(dir.join(".lock").is_file());
+                Ok(Some(run.clone()))
+            },
+            |found| {
+                assert_eq!(found, &run);
+                assert!(!stopped.replace(true));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(stopped.get());
+    }
+
+    #[test]
+    fn stop_cannot_follow_a_reused_yard_name() {
+        let _guard = yards::FORK_GUARD.write().unwrap();
+        for named in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = SandyardPaths::with_base(root.path());
+            let project_a = root.path().join("project-a");
+            let project_b = root.path().join("project-b");
+            for project in [&project_a, &project_b] {
+                fs::create_dir_all(project.join(".git/objects")).unwrap();
+                fs::create_dir_all(project.join(".git/refs")).unwrap();
+                fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            let id_a = identify_project(&project_a).unwrap();
+            let id_b = identify_project(&project_b).unwrap();
+            let demo = YardId::new("demo").unwrap();
+            let (stage_a, lock_a) = yards::acquire_yard(&paths, &id_a, None, Some(&demo)).unwrap();
+            let layout = yards::finalize_staging_yard(&stage_a).unwrap();
+            yards::tests::release(lock_a);
+
+            let run_a = RunId::new("run-a").unwrap();
+            let run_b = RunId::new("run-b").unwrap();
+            let yard = named.then_some(&layout.yard_id);
+
+            // Positive control: unchanged folder stops run_a.
+            let stopped_a = std::cell::RefCell::new(Vec::new());
+            stop_running_yard_with(
+                &paths,
+                Some(&project_a),
+                yard,
+                None,
+                |dir| {
+                    assert_eq!(dir, layout.yard_dir);
+                    Ok(Some(run_a.clone()))
+                },
+                |run| {
+                    stopped_a.borrow_mut().push(run.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(*stopped_a.borrow(), vec![run_a]);
+
+            // Replacement case: swap project A's yard out for project B's yard of the same name
+            // during lookup and verify stop refuses without stopping run_b.
+            let stopped_b = std::cell::RefCell::new(Vec::new());
+            let refusal = stop_running_yard_with(
+                &paths,
+                Some(&project_a),
+                yard,
+                None,
+                |dir| {
+                    assert_eq!(dir, layout.yard_dir);
+                    fs::rename(dir, root.path().join("old-a")).unwrap();
+                    let (stage_b, lock_b) =
+                        yards::acquire_yard(&paths, &id_b, None, Some(&demo)).unwrap();
+                    let _ = yards::finalize_staging_yard(&stage_b).unwrap();
+                    yards::tests::release(lock_b);
+                    Ok(Some(run_b.clone()))
+                },
+                |run| {
+                    stopped_b.borrow_mut().push(run.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(stopped_b.borrow().is_empty(), "project B was stopped");
+            assert_eq!(refusal.kind, RefusalKind::InvalidCommand, "{refusal}");
+            assert!(
+                refusal
+                    .message
+                    .contains("was deleted while this command ran"),
+                "{refusal}"
+            );
+        }
+    }
 
     /// A token of the rule check that GitHub did not revoke is in the log of the run, also when the
     /// check then refuses the start, and the start still ends with the refusal of the check.
@@ -4581,6 +5383,82 @@ mod tests {
         assert_eq!(fs::read_to_string(&json).unwrap(), r#"{"generation":2}"#);
     }
 
+    /// The wait for the end of the wall lasts its whole moment, also when signals come. They cut
+    /// off one plain wait, the control.
+    #[test]
+    fn a_signal_does_not_cut_off_the_wait_for_the_wall() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn nothing(_: libc::c_int) {}
+        let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler does nothing, and the other tests with this signal have the same one.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGUSR2, handler) },
+            libc::SIG_ERR
+        );
+        let interrupted = |plain: bool| {
+            let (reader, _writer) = io::pipe().unwrap();
+            let waiting = thread::spawn(move || {
+                let mut files = [watch(Some(&reader.as_fd()), libc::POLLIN)];
+                let begin = Instant::now();
+                if plain {
+                    wait(&mut files, Some(STARTER_WALL_GRACE), None).unwrap();
+                } else {
+                    wait_for_the_wall(&mut files);
+                }
+                begin.elapsed()
+            });
+            while !waiting.is_finished() {
+                thread::sleep(Duration::from_millis(20));
+                // SAFETY: the thread is not joined yet, so its handle is valid.
+                let sent = unsafe { libc::pthread_kill(waiting.as_pthread_t(), libc::SIGUSR2) };
+                assert!(sent == 0 || waiting.is_finished());
+            }
+            waiting.join().unwrap()
+        };
+        assert!(interrupted(true) < STARTER_WALL_GRACE);
+        assert!(interrupted(false) >= STARTER_WALL_GRACE);
+    }
+
+    /// The guide is written in the loop that answers the yard, so it never waits for the disk.
+    /// The file is swapped for a pipe, where a wait for the disk fails with EINVAL.
+    #[test]
+    fn the_guide_is_written_without_a_wait_for_the_disk() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join(SHOWN)).unwrap();
+        let mut pipes = Vec::new();
+        let files = crate::guidance::GuideFiles {
+            text: "Generation 1".into(),
+            json: r#"{"generation":1}"#.into(),
+        };
+        publish_with(dir, files, |file, bytes| {
+            file.write_all(bytes)?;
+            let (reader, writer) = io::pipe()?;
+            // The control: the pipe refuses the wait that a file on a disk would make.
+            assert_eq!(
+                File::from(OwnedFd::from(writer.try_clone()?))
+                    .sync_all()
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EINVAL)
+            );
+            *file = File::from(OwnedFd::from(writer));
+            pipes.push(reader);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pipes.len(), 2);
+        let shown = dir.join(SHOWN);
+        assert_eq!(
+            fs::read_to_string(shown.join("yard.txt")).unwrap(),
+            "Generation 1"
+        );
+        assert_eq!(
+            fs::read_to_string(shown.join("yard.json")).unwrap(),
+            r#"{"generation":1}"#
+        );
+    }
+
     #[test]
     fn guide_only_shows_public_fields_and_verified_tool_paths() {
         use crate::types::{MountStep, PresetKind};
@@ -4640,7 +5518,14 @@ mod tests {
             let preset = crate::presets::get_preset(kind).unwrap();
             spec.command = preset.command.clone();
             spec.preset = Some(preset);
-            let guide = LiveGuide::new(spec, &mounts, &routes, &[]).unwrap();
+            let guide = LiveGuide::new(
+                spec,
+                &mounts,
+                &routes,
+                &[],
+                SocketWall::Blocked(WhyBlocked::NotTried),
+            )
+            .unwrap();
             let files = guide.inventory.render(1).unwrap();
             let mut j: serde_json::Value = serde_json::from_str(&files.json).unwrap();
             assert_eq!(j["tool_folders"], serde_json::json!([tool]));
@@ -4653,25 +5538,82 @@ mod tests {
                 j["read_only_folders"],
                 serde_json::json!(["/var/ro/readable"])
             );
-            let instruction = spec
-                .command
-                .iter()
-                .find(|v| v.contains("/run/sandyard/yard.txt"))
-                .unwrap();
+            let yard_txt = "/run/sandyard/yard.txt";
+            let instruction = if kind == PresetKind::Omp {
+                let in_cmd = spec.command.iter().any(|v| v.contains(yard_txt));
+                assert!(!in_cmd);
+                let hint = Path::new(".omp/agent/APPEND_SYSTEM.md");
+                let paths = &spec.preset.as_ref().unwrap().protected_paths;
+                let entry = paths.iter().find(|p| p.relative_path == hint).unwrap();
+                match crate::presets::setting(entry) {
+                    Some(crate::presets::Setting::Locked(text)) => text,
+                    _ => panic!("OMP hint must be locked in .omp/agent/APPEND_SYSTEM.md"),
+                }
+            } else {
+                let found = spec.command.iter().find(|v| v.contains(yard_txt));
+                found.unwrap().as_str()
+            };
+            assert!(instruction.contains(yard_txt));
             assert!(instruction.contains("/run/sandyard/blocked"));
-            for body in [&files.text, &j.to_string(), instruction] {
+            for body in [files.text.as_str(), &j.to_string(), instruction] {
                 assert!(!leaks(body));
                 for marker in forbidden {
                     assert!(leaks(&format!("{body}{marker}")));
                 }
             }
         }
-        assert!(LiveGuide::new(spec, &MountPlan::new(vec![], vec![]), &routes, &[]).is_err());
+        assert!(
+            LiveGuide::new(
+                spec,
+                &MountPlan::new(vec![], vec![]),
+                &routes,
+                &[],
+                SocketWall::Blocked(WhyBlocked::NotTried),
+            )
+            .is_err()
+        );
         spec.env.push(("bad-name".into(), String::new()));
-        assert!(LiveGuide::new(spec, &mounts, &routes, &[]).is_err());
+        assert!(
+            LiveGuide::new(
+                spec,
+                &mounts,
+                &routes,
+                &[],
+                SocketWall::Blocked(WhyBlocked::NotTried),
+            )
+            .is_err()
+        );
         assert!(Route::from_name("bad/name").is_none());
         assert!(ReadOnlyFolder::from_place(Path::new("/var/ro/..")).is_none());
         assert!(crate::guidance::SyncedRef::new("refs/sandyard/yours/../hidden").is_none());
+    }
+
+    /// The yard was the only one of its project at the start. Another yard can come while it runs,
+    /// and then a command without the name would be refused, or mean another yard.
+    #[test]
+    fn the_guide_names_its_yard_also_when_the_project_had_only_this_one() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(&dir, RunMode::Unattended, &mut after);
+        let plan = MountPlan::new(vec![], vec![]);
+        let wall = SocketWall::Blocked(WhyBlocked::NotTried);
+        let guide = LiveGuide::new(&s.spec, &plan, &RoutePlan::default(), &[], wall).unwrap();
+        s.guide = Some(guide);
+        let shown = s.run_dir.join(SHOWN);
+        fs::create_dir_all(&shown).unwrap();
+        s.refresh_guide(&mut None, None).unwrap();
+        let guide = fs::read_to_string(shown.join("yard.json")).unwrap();
+        let guide: serde_json::Value = serde_json::from_str(&guide).unwrap();
+        let command = guide["pixi"].as_str().unwrap().split('`').nth(1).unwrap();
+        let yard = &s.spec.layout.yard_id;
+        assert!(command.contains(yard.as_str()), "{command}");
+        assert_eq!(
+            command,
+            crate::printed::here_for("sandyard allow conda.anaconda.org", yard)
+        );
+        // The other messages of this run stay as they were.
+        assert_eq!(crate::printed::here("sandyard diff"), "sandyard diff");
     }
 
     #[test]
@@ -4741,7 +5683,16 @@ mod tests {
             .push(("PUBLIC_NAME".into(), "private-value".into()));
         spec.read_only.push(dir.join("private-source/manual"));
         let mounts = MountPlan::new(vec![], vec![]);
-        let guide = std::cell::RefCell::new(LiveGuide::new(spec, &mounts, &plan, &[]).unwrap());
+        let guide = std::cell::RefCell::new(
+            LiveGuide::new(
+                spec,
+                &mounts,
+                &plan,
+                &[],
+                SocketWall::Blocked(WhyBlocked::NotTried),
+            )
+            .unwrap(),
+        );
         let shown = dir.join(SHOWN);
         fs::create_dir(&shown).unwrap();
         // A step waits for a reading of the stores that began after its change, not for a time:
@@ -4860,7 +5811,16 @@ mod tests {
         binding("api.example.com");
         let rules = &spec.effective_rules.rules;
         let plan = plan_project_routes(paths, &spec.project, yard, rules, None, &[]).unwrap();
-        guide.replace(LiveGuide::new(spec, &mounts, &plan, &[]).unwrap());
+        guide.replace(
+            LiveGuide::new(
+                spec,
+                &mounts,
+                &plan,
+                &[],
+                SocketWall::Blocked(WhyBlocked::NotTried),
+            )
+            .unwrap(),
+        );
         // Another reader from here on.
         seen.set(None);
         check(true, true, false);
@@ -4953,7 +5913,14 @@ mod tests {
         let shown = dir.join(SHOWN);
         fs::create_dir(&shown).unwrap();
         let mounts = MountPlan::new(vec![], vec![]);
-        let mut guide = LiveGuide::new(&s.spec, &mounts, &RoutePlan::default(), &[]).unwrap();
+        let mut guide = LiveGuide::new(
+            &s.spec,
+            &mounts,
+            &RoutePlan::default(),
+            &[],
+            SocketWall::Blocked(WhyBlocked::NotTried),
+        )
+        .unwrap();
         let (send, updates) = mpsc::sync_channel(1);
         guide.status = Some(RouteStatus {
             updates,
@@ -5053,6 +6020,7 @@ mod tests {
                 ring,
                 first: None,
                 memory_cause: None,
+                held: Arc::default(),
             },
             session,
             control: None,
@@ -5072,8 +6040,94 @@ mod tests {
             listeners: PublishedListeners::default(),
             start_failure: EndReason::StartRefused,
             pending: false,
+            left_behind: false,
+            model_turned_off: false,
+            list_of_launcher: Vec::new(),
+            allowed_meanwhile: Vec::new(),
+            cut_inputs: Vec::new(),
         };
         (supervisor, launcher.join().unwrap().unwrap())
+    }
+
+    /// The command of a first start runs while another command of Sandyard holds the folder of all
+    /// yards, as a `deny --global` over many yards can for longer than the wait. The run goes on
+    /// under the temporary name, and the yard gets its name once the folder is free.
+    #[test]
+    fn a_first_start_goes_on_while_the_folder_of_all_yards_is_held() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Interactive, &mut after);
+        let stage = s.spec.layout.staging_dir.clone().unwrap();
+        let named = s.spec.layout.yard_dir.clone();
+        s.mark_entered().unwrap();
+        let held = File::open(&s.spec.paths.yards_dir).unwrap();
+        held.lock().unwrap();
+        let began = Instant::now();
+        s.finalize(Duration::from_millis(200)).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(200));
+        assert_eq!(s.spec.layout.staging_dir.as_ref(), Some(&stage));
+        assert!(stage.join(yards::ENTERED).exists());
+        assert!(!named.exists());
+
+        held.unlock().unwrap();
+        s.finalize(Duration::ZERO).unwrap();
+        assert_eq!(s.spec.layout.staging_dir, None);
+        assert!(named.join(".lock").exists());
+        assert!(!named.join(yards::ENTERED).exists());
+        assert!(!stage.exists());
+    }
+
+    /// The watch of a running first start gives it its name once the folder of all yards is free,
+    /// and not while another command holds it. This test has no guide, so the first look at the
+    /// guide ends the watch, right after the try.
+    #[test]
+    fn the_watch_names_a_first_start_once_the_folder_of_all_yards_is_free() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        fs::write(dir.path().join("nono"), "").unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let stage = s.spec.layout.staging_dir.clone().unwrap();
+        let named = s.spec.layout.yard_dir.clone();
+        s.mark_entered().unwrap();
+        let held = File::open(&s.spec.paths.yards_dir).unwrap();
+        held.lock().unwrap();
+        s.finalize(Duration::ZERO).unwrap();
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let filter = FilterHandle::stand_in(idle_process(), ours.try_clone().unwrap());
+        let (mut yard, _nono) = stand_in_yard(dir.path(), filter, ours);
+        let no_guide = guide_error(invalid_guide()).message;
+
+        assert_eq!(s.watch(&mut yard).unwrap_err().message, no_guide);
+        assert_eq!(s.spec.layout.staging_dir.as_ref(), Some(&stage));
+        assert!(stage.join(yards::ENTERED).exists() && !named.exists());
+
+        held.unlock().unwrap();
+        assert_eq!(s.watch(&mut yard).unwrap_err().message, no_guide);
+        assert_eq!(s.spec.layout.staging_dir, None);
+        assert!(named.join(".lock").exists() && !stage.exists());
+        assert!(!named.join(yards::ENTERED).exists());
+    }
+
+    /// A program that is still there after the run keeps the name of the run in the lock, so that
+    /// whoever takes the yard sees it, and the end of the run is not recorded.
+    #[test]
+    fn a_program_left_behind_keeps_the_name_of_the_run() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        s.control = Some(ControlListener::bind(&s.spec.paths, &s.spec.run_id).unwrap());
+        let lock = s.spec.layout.staging_dir.clone().unwrap().join(".lock");
+        s.name_run("run").unwrap();
+        s.left_behind = true;
+        assert!(s.let_go_of_the_yard(None).is_err());
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "run");
+        // The control: without a program the lock is empty again.
+        s.left_behind = false;
+        s.let_go_of_the_yard(None).unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "");
     }
 
     /// A start refuses when a server that its preset needs is denied. A yard that runs goes on
@@ -5106,7 +6160,7 @@ mod tests {
         write(&paths.config_file, &list(&["cut.example", "keep.example"]));
         // The first exclusion makes the folder that is locked below.
         deny("other.example");
-        s.refresh_network_rules().unwrap();
+        s.load_start_rules_from_disk().unwrap();
         let (api, web) = ("api.anthropic.com", "platform.claude.com");
         assert_eq!(hosts(&s), [api, "cut.example", "keep.example", web]);
 
@@ -5165,7 +6219,7 @@ mod tests {
         write("allowed_servers = [\"cut.example\"]\n");
         // The first exclusion makes the folder that is locked below.
         crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
-        s.refresh_network_rules().unwrap();
+        s.load_start_rules_from_disk().unwrap();
         let held = File::open(paths.yards_dir.with_file_name("denials")).unwrap();
         held.lock().unwrap();
         write("allowed_servers = []\n");
@@ -5206,6 +6260,42 @@ mod tests {
                 "{events:?}"
             );
         }
+    }
+
+    /// `model off` waits in front of a `deny`, and the refusal that this `deny` has caused waits in
+    /// the pipe of the filter. The log must name the cause first.
+    #[test]
+    fn model_off_logs_a_denial_before_the_refusal_that_it_caused() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+        take_a_server_off(&mut s).unlock().unwrap();
+        s.journal.servers = s.spec.effective_rules.rules.allowed_servers.clone();
+        let (mut filter, got) = stand_in_filter(usize::MAX, Duration::ZERO);
+        let (pipe, mut from_filter) = io::pipe().unwrap();
+        let mut events = Events::new(pipe);
+        let refused = refused_event(EventSource::Filter, "cut.example", 443, "not-on-list");
+        let line = serde_json::to_string(&refused).unwrap() + "\n";
+        from_filter.write_all(line.as_bytes()).unwrap();
+        s.turn_model_off(Some(&mut (&mut filter, &mut events, None, None)))
+            .unwrap();
+        drop(filter);
+        assert_eq!(got.join().unwrap(), ["deny cut.example"]);
+        let log = s.journal.file.as_ref().unwrap().path.clone();
+        let text = fs::read_to_string(&log).unwrap();
+        let events: Vec<LogEvent> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            matches!(&events[..], [
+                LogEvent::ServerDenied { host: denied, .. },
+                LogEvent::Connection { host: refused, .. },
+                LogEvent::ModelOff { .. },
+            ] if denied == "cut.example" && refused == "cut.example"),
+            "{events:?}"
+        );
     }
 
     /// The same through the whole end: the exclusions are held at the look right after the stop of the
@@ -5318,7 +6408,7 @@ mod tests {
         s.spec.preset = Some(crate::presets::get_preset(crate::types::PresetKind::Claude).unwrap());
         ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
         write(&paths.config_file, "allowed_servers = []\n");
-        s.refresh_network_rules().unwrap();
+        s.load_start_rules_from_disk().unwrap();
         let (api, web) = ("api.anthropic.com", "platform.claude.com");
         assert_eq!(hosts(&s), [api, web]);
 
@@ -5362,7 +6452,7 @@ mod tests {
         write(&paths.config_file, &list(&["keep.example"]));
         // The first exclusion makes the folder that is locked below.
         crate::control::run_deny_command(&paths, "other.example", true, None, None).unwrap();
-        s.refresh_network_rules().unwrap();
+        s.load_start_rules_from_disk().unwrap();
         for host in ["a.example", "b.example"] {
             let server = AllowedServer {
                 host: host.to_owned(),
@@ -5534,14 +6624,17 @@ mod tests {
         assert_eq!(s.interrupted().unwrap().unwrap().code, "time-limit");
     }
 
-    /// Opens the door for requests, and returns when the thread at the door knows it.
+    /// Opens the door for requests and says `Ready`, as [`Supervisor::keep`] does. Returns when the
+    /// thread at the door knows both.
     ///
-    /// `enable_requests` only leaves an order. A request that comes in together with it is refused.
-    /// The thread takes its orders one after the other, and it answers this second one.
+    /// Each of the two only leaves an order. A request that comes in together with it is refused.
+    /// The thread takes its orders one after the other, and it answers the last one: with a refusal,
+    /// because a hook comes too late after `Ready`.
     fn open_for_requests(session: &mut TerminalSession) {
         session.enable_requests().unwrap();
+        session.send_message(&SupervisorMessage::Ready).unwrap();
         let tap = crate::attach::ReplayBuffer::with_default_capacity();
-        session.set_replay_tap(Box::new(tap)).unwrap();
+        session.set_replay_tap(Box::new(tap)).unwrap_err();
     }
 
     /// Waits until one of the files has something, for at most `limit` in all. [`wait`] also
@@ -5767,7 +6860,8 @@ mod tests {
             let mut ends: Vec<Box<dyn FnOnce() + Send>> = vec![];
             for letter in letters {
                 if letter == TERMINAL {
-                    ends.push(s.at_terminal_end(Arc::clone(&to_kill)).unwrap().0);
+                    let end = s.at_terminal_end(Arc::clone(&to_kill)).unwrap().0;
+                    ends.push(Box::new(move || end(EndedBy::Launcher)));
                 } else {
                     let end = s.end_yard(Arc::clone(&to_kill)).unwrap();
                     ends.push(Box::new(move || end(letter)));
@@ -5892,13 +6986,211 @@ mod tests {
         // The plan only passes nono and pixi on, so any file will do.
         let nono = own_program().unwrap();
         s.bell.ring.write_all(&[STOP]).unwrap();
-        let e = s.plan(&nono, &nono).unwrap_err();
+        let today = |_: Option<crate::types::PresetKind>, _: &File| {
+            SocketWall::Blocked(WhyBlocked::NotTried)
+        };
+        let e = s.plan(&nono, &nono, dir.path(), today).unwrap_err();
         assert!(e.message.contains("Startup interrupted."), "{e}");
         assert!(tmp.join("pending").exists());
         // The control: without the order, the same call goes on, at least until it is empty.
         assert_eq!(s.bell.heard(), Some(EndReason::StoppedByOwner));
-        let _ = s.plan(&nono, &nono);
+        let _ = s.plan(&nono, &nono, dir.path(), today);
         assert!(tmp.exists() && !tmp.join("pending").exists());
+    }
+
+    /// One decision reaches the profile, the starter and the one who waits for the starter.
+    #[test]
+    fn a_plan_gives_its_one_decision_about_sockets_to_everybody() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for (wall, mode, agent) in [
+            (SocketWall::Blocked(WhyBlocked::NotTried), "pathname", None),
+            (SocketWall::OwnOnly, "off", None),
+            (
+                SocketWall::Blocked(WhyBlocked::Agent),
+                "pathname",
+                Some(crate::types::PresetKind::Omp),
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) =
+                waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+            s.spec.effective_rules.rules.disk_reserve_bytes = 1;
+            s.spec.preset = agent.map(|kind| crate::presets::get_preset(kind).unwrap());
+            let git = s.spec.layout.copy_dir.join(".git");
+            for folder in [&s.spec.layout.yard_home, &s.spec.layout.copy_dir, &git] {
+                ensure_private_dir(folder).unwrap();
+            }
+            let root = dir.path().join("root");
+            for name in "dev etc home proc root run tmp usr var work".split(' ') {
+                fs::create_dir_all(root.join(name)).unwrap();
+            }
+            for name in ["bin", "lib", "lib64", "sbin"] {
+                std::os::unix::fs::symlink(Path::new("usr").join(name), root.join(name)).unwrap();
+            }
+            let nono = own_program().unwrap();
+            let mut asked = Vec::new();
+            let plan = s.plan(&nono, &nono, dir.path(), |agent, _| {
+                asked.push(agent);
+                wall
+            });
+            let (plan, confirmed) = plan.unwrap();
+            assert_eq!(asked, [agent]);
+            assert_eq!(confirmed, wall);
+            let profile = fs::read(s.run_dir.join(PROFILE)).unwrap();
+            let profile: serde_json::Value = serde_json::from_slice(&profile).unwrap();
+            assert_eq!(profile["linux"]["af_unix_mediation"], mode);
+            let words = plan.bwrap_args();
+            let end = words.iter().rposition(|word| word == "--").unwrap();
+            let told = words[..end].iter().filter(|word| *word == OWN_SOCKETS);
+            assert_eq!(told.count(), usize::from(wall.is_own_only()), "{words:?}");
+        }
+    }
+
+    /// `yard.txt` and `yard.json` keep the confirmed socket-file decision across every refresh.
+    #[test]
+    fn guide_keeps_confirmed_socket_wall_across_refreshes() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for wall in [
+            SocketWall::OwnOnly,
+            SocketWall::Blocked(WhyBlocked::NotTried),
+            SocketWall::Blocked(WhyBlocked::Agent),
+        ] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+            let shown = dir.path().join(SHOWN);
+            fs::create_dir(&shown).unwrap();
+            let mounts = MountPlan::new(vec![], vec![]);
+            let mut guide =
+                LiveGuide::new(&s.spec, &mounts, &RoutePlan::default(), &[], wall).unwrap();
+            let initial = vec![AllowedServer {
+                host: "one.example".into(),
+                port: 443,
+            }];
+            let refreshed = vec![
+                AllowedServer {
+                    host: "one.example".into(),
+                    port: 443,
+                },
+                AllowedServer {
+                    host: "two.example".into(),
+                    port: 443,
+                },
+            ];
+            for (expected_gen, servers) in [(1u64, &initial), (2u64, &refreshed)] {
+                guide.refresh(dir.path(), servers, &[], false).unwrap();
+                let txt = fs::read_to_string(shown.join("yard.txt")).unwrap();
+                let raw = fs::read_to_string(shown.join("yard.json")).unwrap();
+                let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(json["generation"], expected_gen);
+                assert_eq!(json["socket_files"], wall.is_own_only());
+                let workarounds = json["workarounds"].as_str().unwrap();
+                let restrictions = json["restrictions"].as_str().unwrap();
+                if wall.is_own_only() {
+                    assert!(txt.contains("Socket files work in yards here"), "{txt}");
+                    assert!(!txt.contains("They are blocked here"), "{txt}");
+                    assert!(!txt.contains("node --import tsx"), "{txt}");
+                    assert!(
+                        !workarounds.contains("BLACK_NUM_WORKERS=1"),
+                        "{workarounds}"
+                    );
+                } else {
+                    assert!(txt.contains("They are blocked here"), "{txt}");
+                    assert!(!txt.contains("Socket files work in yards here"), "{txt}");
+                    assert!(txt.contains("node --import tsx"), "{txt}");
+                    assert!(workarounds.contains("BLACK_NUM_WORKERS=1"), "{workarounds}");
+                    let by_agent = wall == SocketWall::Blocked(WhyBlocked::Agent);
+                    assert_eq!(txt.contains("OMP"), by_agent, "{txt}");
+                    assert_eq!(workarounds.contains("OMP"), by_agent, "{workarounds}");
+                    assert_eq!(restrictions.contains("OMP"), by_agent, "{restrictions}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_control_bind_leaves_the_previous_stop_alone() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let yard = yard_root(&s.spec.layout);
+        let folder = File::open(yard).unwrap();
+        let old = RunId::new("old").unwrap();
+        yards::begin_run(yard, &s.lock, &old, &s.spec.project).unwrap();
+        yards::end_run(yard, &s.lock, &old).unwrap();
+        let before = yards::history(&folder).unwrap();
+        assert_eq!(before.uncertain, None);
+
+        let bind = || ControlListener::bind(&s.spec.paths, &s.spec.run_id);
+        let listener = bind().unwrap();
+        let e = bind().err().unwrap();
+        assert!(e.message.contains("Address already in use"), "{e:?}");
+        thread::sleep(Duration::from_millis(50));
+        s.clear_run().unwrap();
+        assert_eq!(yards::history(&folder).unwrap(), before);
+
+        s.control = Some(listener);
+        s.publish_run().unwrap();
+        s.clear_run().unwrap();
+        assert_eq!(fs::read(yard.join(".lock")).unwrap(), b"");
+    }
+
+    #[test]
+    fn the_marker_of_a_missing_start_can_only_go_beside_its_own_lock() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let mut after = |_| Ok(());
+        let (s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let yard = yard_root(&s.spec.layout);
+        s.name_run(s.spec.run_id.as_str()).unwrap();
+        let moved = dir.path().join("moved");
+        fs::rename(yard, &moved).unwrap();
+        ensure_private_dir(yard).unwrap();
+        fs::write(yard.join(".lock"), "").unwrap();
+        let e = s.name_run("").unwrap_err();
+        assert_eq!(e.message, "wrong lock descriptor");
+        assert!(!yard.join(yards::RECORD_NEW).exists());
+        assert_eq!(fs::read_to_string(moved.join(".lock")).unwrap(), "run");
+    }
+
+    #[test]
+    fn two_missing_writes_do_not_bring_back_the_earlier_run() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let mut after = |_| Ok(());
+        let (s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let yard = yard_root(&s.spec.layout);
+        let folder = File::open(yard).unwrap();
+        let old = RunId::new("old").unwrap();
+        yards::begin_run(yard, &s.lock, &old, &s.spec.project).unwrap();
+        let history = || yards::history(&folder).unwrap();
+        assert_eq!(history().last_run(), Some(&old));
+        assert!(!history().may_lack_a_run);
+
+        // The old stop was lost. The next start cannot even create the marker.
+        fs::set_permissions(yard, fs::Permissions::from_mode(0o500)).unwrap();
+        s.publish_run().unwrap();
+        assert!(!yard.join(yards::RECORD_NEW).exists());
+        assert!(history().may_lack_a_run);
+        let e = s.name_run("").unwrap_err();
+        assert!(e.message.contains("expected private directory"), "{e}");
+        assert_eq!(fs::read_to_string(yard.join(".lock")).unwrap(), "run");
+
+        // If a marker fits again at the end, the lock can be emptied.
+        fs::set_permissions(yard, fs::Permissions::from_mode(0o700)).unwrap();
+        s.name_run("").unwrap();
+        assert!(yard.join(yards::RECORD_NEW).exists());
+        let _ = yards::end_run(yard, &s.lock, &s.spec.run_id);
+        assert!(history().may_lack_a_run);
+        assert_eq!(history().last_run(), Some(&old));
+
+        s.publish_run().unwrap();
+        s.name_run("").unwrap();
+        yards::end_run(yard, &s.lock, &s.spec.run_id).unwrap();
+        assert_eq!(history().uncertain, None);
+        assert!(!history().may_lack_a_run);
     }
 
     #[test]
@@ -6324,6 +7616,67 @@ mod tests {
         let file = read(&ordinary);
         assert!(file.contains("To allow it from the next start: sandyard allow shop.example\n"));
         assert!(!file.contains("--live"), "{file}");
+    }
+
+    /// `model off` through `RUN.ctl` has one line in the log, however often the owner asks. A run
+    /// without a model server refuses it and writes nothing, and a log that cannot take the line
+    /// ends the run, and the owner hears why.
+    #[test]
+    fn model_off_has_one_line_in_the_log() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for (model, full) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) =
+                waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+            keep_a_log(&mut s, dir.path());
+            s.spec.access.model_server = model.then(|| "home".to_owned());
+            s.control = Some(ControlListener::bind(&s.spec.paths, &s.spec.run_id).unwrap());
+            let log = s.journal.file.as_ref().unwrap().path.clone();
+            if full {
+                s.journal.file.as_mut().unwrap().bytes_written = u64::MAX / 2;
+            }
+            let mut goes_on = Ok(());
+            for time in 0..2 {
+                let (paths, run) = (s.spec.paths.clone(), s.spec.run_id.clone());
+                let client = thread::spawn(move || {
+                    let request = ControlRequest::ModelOff;
+                    crate::control::send_control_request(&paths, &run, &request).unwrap()
+                });
+                let end = Instant::now() + Duration::from_secs(10);
+                while !client.is_finished() {
+                    assert!(Instant::now() < end, "no answer to model off");
+                    goes_on = goes_on.and(s.handle_pending_control(None));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                match client.join().unwrap() {
+                    ControlResponse::Ok { cut } => assert!(model && !full && cut == 0),
+                    ControlResponse::Refused { refusal } if full => {
+                        let said = &refusal.message;
+                        assert!(
+                            said.starts_with("The model server is switched off, but"),
+                            "{said}"
+                        );
+                    }
+                    ControlResponse::Refused { refusal } => {
+                        assert!(!model, "{time}: {refusal}");
+                        assert_eq!(refusal.message, "This run has no model server.");
+                    }
+                }
+                assert_eq!(s.model_turned_off, model);
+                if full {
+                    break;
+                }
+            }
+            assert_eq!(goes_on.is_err(), full, "{goes_on:?}");
+            let text = fs::read_to_string(&log).unwrap();
+            let events: Vec<LogEvent> = (text.lines())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let named = |event: &LogEvent| matches!(event, LogEvent::ModelOff { server, .. } if server == "home");
+            assert_eq!(events.len(), usize::from(model && !full), "{events:?}");
+            assert!(events.iter().all(named), "{events:?}");
+        }
     }
 
     /// `allow` through `RUN.ctl` in a `--live` run, without a yard. A name opens only when the
@@ -6781,12 +8134,14 @@ mod tests {
         let yard = Yard {
             filter,
             routes: None,
+            model: None,
             events: Events::new(io::pipe().unwrap().0),
             record: NonoRecord::new(folder().into()),
             state: folder(),
             nono: open_checked_file(dir, Path::new("nono"), true).unwrap(),
             start: CommandStart::Running,
             starter: StarterLink::new(starter).unwrap(),
+            sockets: SocketWall::Blocked(WhyBlocked::NotTried),
             nono_process: nono.poll_fd().try_clone_to_owned().unwrap(),
             execs: HashMap::new(),
             listeners: PublishedListeners::default(),
@@ -6850,6 +8205,52 @@ mod tests {
             let text = (reason == died).then(|| text.to_owned());
             assert_eq!(told, (reason, text), "{at:?}");
         }
+    }
+
+    /// The log can wait for the disk, and a yard that must end is stopped first. So what this look has
+    /// to log is written at once only when nothing ends the yard.
+    #[test]
+    fn the_look_for_the_cause_writes_nothing_before_the_stop() {
+        use crate::frames::{Frame, FrameLink};
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        fs::write(dir.path().join("nono"), "").unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        s.journal = journal(dir.path());
+        let log = s.journal.file.as_ref().unwrap().path.clone();
+        let codes = || {
+            let text = fs::read_to_string(&log).unwrap();
+            let events = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            let code = |event| match event {
+                LogEvent::Exec { exit_code, .. } => exit_code,
+                _ => None,
+            };
+            events.filter_map(code).collect::<Vec<i32>>()
+        };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let filter = FilterHandle::stand_in(idle_process(), ours.try_clone().unwrap());
+        let (mut yard, _nono) = stand_in_yard(dir.path(), filter, ours);
+        let mut theirs = FrameLink::new(theirs).unwrap();
+        // A second command of the owner in this yard ends with this code.
+        let mut ends_with = |yard: &mut Yard, code| {
+            let null = || OwnedFd::from(File::open("/dev/null").unwrap());
+            let files = (null(), null(), null());
+            let channel = yard.starter.open_exec(&["true".into()], files).unwrap();
+            theirs.enqueue(Frame::Opened { channel }).unwrap();
+            theirs.enqueue(Frame::Exit { channel, code }).unwrap();
+            theirs.flush().unwrap();
+        };
+        ends_with(&mut yard, 3);
+        assert_eq!(s.cause(&mut yard).unwrap(), None);
+        assert_eq!(codes(), [3]);
+        ends_with(&mut yard, 4);
+        s.bell.ring.write_all(&[STOP]).unwrap();
+        let stopped = Some((EndReason::StoppedByOwner, None));
+        assert_eq!(s.cause(&mut yard).unwrap(), stopped);
+        assert_eq!(codes(), [3], "written before the stop");
+        s.journal.release().unwrap();
+        assert_eq!(codes(), [3, 4]);
     }
 
     /// The owner ends a `sync` with Ctrl-C while an `exec` runs, and the command of that ends in the
@@ -7006,7 +8407,9 @@ mod tests {
 
     /// An `exec` with and one without a terminal lose their launcher, as by Ctrl-C or a closed
     /// window. The starter is told to end exactly these two. A third `exec`, whose launcher is
-    /// still there, is the control: it goes on, and the starter hears nothing about it.
+    /// still there, is the control: it goes on, and the starter hears nothing about it. The first
+    /// has no end of its input before the starter could kill it, and only the control gets one, when
+    /// its launcher sends it. An input that nobody can read any more is closed.
     #[test]
     fn a_command_whose_exec_has_gone_ends_and_no_other() {
         use crate::frames::{Frame, FrameLink};
@@ -7015,6 +8418,7 @@ mod tests {
         let mut inside = FrameLink::new(theirs).unwrap();
         let mut execs = HashMap::new();
         let mut launchers = Vec::new();
+        let mut inputs = HashMap::new();
         for has_tty in [false, true, false] {
             let (launcher, supervisor_end) = UnixStream::pair().unwrap();
             let (relay, stdio) = ExecRelay::new(supervisor_end, has_tty, &[]).unwrap();
@@ -7031,9 +8435,11 @@ mod tests {
         // Both ends are in this process, so each frame is there once it has been sent.
         inside.read_available().unwrap();
         while let Some(frame) = inside.next_frame().unwrap() {
-            let Frame::OpenExec { channel, .. } = frame else {
+            let Frame::OpenExec { channel, stdio, .. } = frame else {
                 panic!("{frame:?}");
             };
+            let [stdin, _, _] = stdio;
+            inputs.insert(channel, stdin);
             inside.enqueue(Frame::Opened { channel }).unwrap();
         }
         inside.flush().unwrap();
@@ -7045,24 +8451,47 @@ mod tests {
             };
             execs.get_mut(&channel).unwrap().relay.mark_opened();
         }
-        let (kept, _still_there) = launchers.pop().unwrap();
+        let (kept, still_there) = launchers.pop().unwrap();
+        let piped = launchers[0].0;
         let mut gone: Vec<u32> = launchers.iter().map(|(channel, _)| *channel).collect();
         gone.sort();
         drop(launchers);
 
         let mut cut = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while execs.len() > 1 && Instant::now() < deadline {
+        let mut cut_inputs = Vec::new();
+        let mut turn = |execs: &mut HashMap<u32, ActiveExec>, cut_inputs: &mut Vec<File>| {
             let mut files = Vec::new();
             let slices = (execs.iter())
                 .map(|(&channel, exec)| (channel, exec.relay.push_poll_fds(&mut files)))
                 .collect();
             wait(&mut files, Some(Duration::from_millis(100)), None).unwrap();
-            cut.extend(drive_execs(&mut execs, &mut starter, &files, slices));
+            drive_execs(execs, &mut starter, &files, slices, cut_inputs)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while execs.len() > 1 && Instant::now() < deadline {
+            cut.extend(turn(&mut execs, &mut cut_inputs));
         }
         cut.sort();
         assert_eq!(cut, [false, true], "which of them were shells");
         assert_eq!(execs.keys().copied().collect::<Vec<_>>(), [kept]);
+
+        // The starter has not read the order yet. A test beside this one that is just starting a
+        // program can hold a copy of the writer, so the list counts too.
+        let ended = |channel: u32, limit| input_ends(&inputs[&channel], limit);
+        assert_eq!(cut_inputs.len(), 1, "only the one without a terminal");
+        assert!(!ended(piped, Duration::ZERO));
+        assert!(!ended(kept, Duration::ZERO));
+        crate::terminal::send_input_end(&still_there);
+        assert!(turn(&mut execs, &mut cut_inputs).is_empty());
+        assert!(ended(kept, Duration::from_secs(10)), "a real end");
+        assert_eq!((execs.len(), cut_inputs.len()), (1, 1));
+        cut_inputs.retain(has_reader);
+        assert_eq!(cut_inputs.len(), 1, "somebody can still read");
+        inputs.remove(&piped);
+        while !cut_inputs.is_empty() && Instant::now() < deadline + Duration::from_secs(5) {
+            cut_inputs.retain(has_reader);
+        }
+        assert!(cut_inputs.is_empty());
 
         let mut closed = Vec::new();
         inside.read_available().unwrap();
@@ -7074,6 +8503,59 @@ mod tests {
         }
         closed.sort();
         assert_eq!(closed, gone, "the control {kept} goes on");
+    }
+
+    /// Whether a command that reads from here finds the end of its input within `limit`.
+    fn input_ends(stdin: &OwnedFd, limit: Duration) -> bool {
+        let mut files = [watch(Some(stdin), libc::POLLIN)];
+        wait_in_time(&mut files, limit).unwrap();
+        files[0].revents & libc::POLLHUP != 0
+    }
+
+    /// A yard ends while an `exec` still runs and has got only a part of its input. The command hears
+    /// no end of it, neither before the wall is stopped nor before the supervisor goes.
+    #[test]
+    fn a_yard_that_ends_gives_its_commands_no_end_of_input() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        fs::write(dir.path().join("nono"), "").unwrap();
+        let input: std::cell::RefCell<Option<OwnedFd>> = Default::default();
+        let looks = std::cell::RefCell::new(Vec::new());
+        let mut after = |step| {
+            if matches!(step, Step::StopWall | Step::WallStopped)
+                && let Some(stdin) = &*input.borrow()
+            {
+                looks
+                    .borrow_mut()
+                    .push((step, input_ends(stdin, Duration::ZERO)));
+            }
+            Ok(())
+        };
+        let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+        let (filter, _got) = stand_in_filter(usize::MAX, Duration::ZERO);
+        // Its place is only taken, so its end needs no wait.
+        // SAFETY: a plain call with the number of a child that nobody has waited for yet.
+        assert_eq!(unsafe { libc::kill(filter.pid() as i32, libc::SIGKILL) }, 0);
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (mut yard, _nono) = stand_in_yard(dir.path(), filter, ours);
+        let (_client, supervisor_end) = UnixStream::pair().unwrap();
+        let (relay, (stdin, stdout, stderr)) = ExecRelay::new(supervisor_end, false, &[]).unwrap();
+        input.replace(Some(stdin.try_clone().unwrap()));
+        let channel = (yard.starter)
+            .open_exec(&["cat".into()], (stdin, stdout, stderr))
+            .unwrap();
+        let shell = false;
+        yard.execs.insert(channel, ActiveExec { relay, shell });
+        s.end(yard, EndReason::StoppedByOwner, None, None);
+        assert_eq!(s.cut_inputs.len(), 1);
+        assert_eq!(
+            *looks.borrow(),
+            [(Step::StopWall, false), (Step::WallStopped, false)]
+        );
+        // The control: this is how an end looks.
+        s.cut_inputs.clear();
+        let stdin = input.take().unwrap();
+        assert!(input_ends(&stdin, Duration::from_secs(10)));
     }
 
     /// A killed yard leaves a half line, and a broken line can come at any time.
@@ -7646,7 +9128,7 @@ mod tests {
         // The first exclusion of the project makes its file.
         crate::control::run_deny_command(&paths, "other.example", false, Some(&project), None)
             .unwrap();
-        s.refresh_network_rules().unwrap();
+        s.load_start_rules_from_disk().unwrap();
         let (named, unnamed) = (server("named.example"), server("unnamed.example"));
         s.journal.opened_until_stop(&named, true).unwrap();
         s.journal.opened_until_stop(&unnamed, true).unwrap();
@@ -7692,6 +9174,71 @@ mod tests {
         };
         assert_eq!(deny(&unnamed), 0, "counted a second time");
         assert_eq!(deny(&named), 1);
+    }
+
+    /// `deny` says "Denied" only when the log of the run has its line. A log that cannot take it
+    /// gets the owner a refusal that says so, and the run ends.
+    #[test]
+    fn deny_answers_ok_only_with_its_line_in_the_log() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Interactive, &mut after);
+        let server = |host: &str| AllowedServer {
+            host: host.to_owned(),
+            port: 443,
+        };
+        let allowed = &mut s.spec.effective_rules.rules.allowed_servers;
+        allowed.extend([server("kept.example"), server("lost.example")]);
+        s.journal.file = Some(open_run_log(&s.spec.paths, &s.spec.run_id).unwrap());
+        s.control = Some(ControlListener::bind(&s.spec.paths, &s.spec.run_id).unwrap());
+        let deny = |s: &mut Supervisor, host: &str| {
+            let (paths, own) = (s.spec.paths.clone(), s.spec.run_id.clone());
+            let request = ControlRequest::Deny {
+                server: server(host),
+            };
+            let client = thread::spawn(move || {
+                crate::control::send_control_request(&paths, &own, &request).unwrap()
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut handled = Ok(());
+            while !client.is_finished() {
+                assert!(Instant::now() < end, "no answer to deny");
+                if let Err(e) = s.handle_pending_control(None) {
+                    handled = Err(e);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            (client.join().unwrap(), handled)
+        };
+        let log = s.journal.file.as_ref().unwrap().path.clone();
+        let denied = |host: &str| {
+            let text = fs::read_to_string(&log).unwrap();
+            text.lines()
+                .any(|line| line.contains("server_denied") && line.contains(host))
+        };
+
+        // With a log that takes it: `Ok`, and the line is there.
+        let (answer, handled) = deny(&mut s, "kept.example");
+        assert_eq!(answer, ControlResponse::Ok { cut: 0 });
+        handled.unwrap();
+        assert!(denied("kept.example"));
+
+        // A full log: no `Ok`, and the run ends.
+        s.journal.file.as_mut().unwrap().bytes_written = crate::types::DEFAULT_LOG_MAX_BYTES;
+        let (answer, handled) = deny(&mut s, "lost.example");
+        let ControlResponse::Refused { refusal } = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(refusal.kind, RefusalKind::LogLimitExceeded, "{refusal:?}");
+        assert!(
+            refusal.message.contains("lost.example:443 is closed"),
+            "{refusal:?}"
+        );
+        assert_eq!(handled.unwrap_err().kind, RefusalKind::LogLimitExceeded);
+        assert!(!denied("lost.example"));
+        let allowed = &s.spec.effective_rules.rules.allowed_servers;
+        assert!(!allowed.contains(&server("lost.example")));
     }
 
     /// A stand-in for the filter that answers `Ok` to the first `answers` commands and then
@@ -8173,5 +9720,283 @@ mod tests {
             until_stop_after_a_block(&mut s, "free.example").code,
             MAY_OPEN
         );
+    }
+
+    /// A run with a model server closes the preset's own servers, as the launcher has told the owner.
+    /// They are no pending change. The control: the same preset without a model server lists them.
+    #[test]
+    fn a_model_run_has_no_pending_change_for_the_servers_of_its_preset() {
+        model_run_reads_its_rules(false);
+    }
+
+    #[test]
+    fn a_model_run_starts_although_a_server_of_its_preset_is_denied() {
+        model_run_reads_its_rules(true);
+    }
+
+    fn model_run_reads_its_rules(denied: bool) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for model in [false, true] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) =
+                waiting_supervisor(dir.path(), RunMode::Interactive, &mut after);
+            let paths = s.spec.paths.clone();
+            let project = s.spec.project.worktree_root.clone();
+            s.spec.preset =
+                Some(crate::presets::get_preset(crate::types::PresetKind::Claude).unwrap());
+            s.spec.access.model_server = model.then(|| "local".to_owned());
+            // Without a file nothing is read again.
+            ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+            fs::write(&paths.config_file, "allowed_servers = [\"keep.example\"]\n").unwrap();
+            fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(s.has_disk_rules());
+            // What the launcher reads for this run, as in `run::launch_plan`.
+            let preset = s.spec.preset.clone().filter(|_| !model);
+            let (told, _) = load_rules_of_a_start(
+                &paths,
+                Some(&s.active_rules_file()),
+                preset.as_ref(),
+                &s.settings_rules(),
+                &s.limit_overrides(),
+                &s.spec.project,
+                &s.spec.access.skip_keys,
+            )
+            .unwrap();
+            s.spec.effective_rules = told;
+            let api = validate_server_target("api.anthropic.com").unwrap();
+            let listed = |s: &Supervisor| {
+                let servers = &s.spec.effective_rules.rules.allowed_servers;
+                servers.contains(&api)
+            };
+            assert_eq!(listed(&s), !model);
+            if denied {
+                crate::control::run_deny_command(
+                    &paths,
+                    "api.anthropic.com",
+                    false,
+                    Some(&project),
+                    None,
+                )
+                .unwrap();
+            }
+            let read = s.refresh_network_rules();
+            assert_eq!(read.is_err(), denied && !model, "model {model}: {read:?}");
+            assert!(
+                !s.pending,
+                "model {model}: a change waits for the next start"
+            );
+            assert_eq!(listed(&s), !model);
+        }
+    }
+
+    #[test]
+    fn refresh_network_rules_only_narrows_and_reports_removed_servers() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for live in [false, true] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) = if live {
+                live_supervisor(dir.path(), &mut after)
+            } else {
+                waiting_supervisor(dir.path(), RunMode::Interactive, &mut after)
+            };
+            let paths = s.spec.paths.clone();
+            let write = |text: &str| {
+                let new = paths.config_file.with_extension("new");
+                fs::write(&new, text).unwrap();
+                fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::rename(&new, &paths.config_file).unwrap();
+            };
+            let hosts = |s: &Supervisor| -> Vec<String> {
+                s.spec
+                    .effective_rules
+                    .rules
+                    .allowed_servers
+                    .iter()
+                    .map(|server| server.host.clone())
+                    .collect()
+            };
+            ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+            write("allowed_servers = [\"cut.example\", \"keep.example\"]\n");
+            s.load_start_rules_from_disk().unwrap();
+            assert_eq!(hosts(&s), ["cut.example", "keep.example"]);
+            assert!(!s.pending);
+
+            // Simulate a concurrent `deny` removing `cut.example` and a concurrent `allow`
+            // adding `new.example` between `publish_run()` and `refresh_network_rules()`.
+            write("allowed_servers = [\"keep.example\", \"new.example\"]\n");
+            let refreshed = s.refresh_network_rules().unwrap();
+            let named = |servers: Vec<AllowedServer>| -> Vec<String> {
+                servers.into_iter().map(|server| server.host).collect()
+            };
+            assert_eq!(named(refreshed.taken_off), ["cut.example"]);
+            let added = named(refreshed.added);
+            assert_eq!(added, if live { &["new.example"][..] } else { &[] });
+            assert_eq!(hosts(&s), ["keep.example"]);
+            assert_eq!(s.pending, !live);
+        }
+    }
+
+    /// A server that `allow` wrote while a live run started opens as after every `allow`: with its
+    /// line in the log, once, and only while the lists still hold it and nothing in the run keeps
+    /// it closed.
+    #[test]
+    fn a_live_start_opens_what_was_allowed_since_the_launcher_read_the_rules() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for meanwhile in ["nothing", "a deny", "a key"] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+            let paths = s.spec.paths.clone();
+            ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+            write_private(&paths.config_file, "allowed_servers = [\"keep.example\"]\n");
+            s.load_start_rules_from_disk().unwrap();
+            s.list_of_launcher = s.spec.effective_rules.rules.allowed_servers.clone();
+            let both = "allowed_servers = [\"keep.example\", \"new.example\"]\n";
+            write_private(&paths.config_file, both);
+            let new = server("new.example");
+            assert_eq!(
+                s.refresh_network_rules().unwrap().added,
+                std::slice::from_ref(&new)
+            );
+            match meanwhile {
+                "a deny" => {
+                    crate::control::run_deny_command(&paths, "new.example", true, None, None)
+                        .unwrap();
+                }
+                "a key" => s.spec.access.routes.keys.push(crate::types::ToldKey {
+                    key: "sample".to_owned(),
+                    host: "new.example".to_owned(),
+                    port: 443,
+                    header: "x-api-key".to_owned(),
+                }),
+                _ => (),
+            }
+            s.allow_during_start(vec![new.clone()]).unwrap();
+            let news = s.news_of_the_start().concat();
+            let open = meanwhile == "nothing";
+            let listed = &s.spec.effective_rules.rules.allowed_servers;
+            assert_eq!(listed.contains(&new), open, "{meanwhile}");
+            assert!(listed.contains(&server("keep.example")), "{meanwhile}");
+            assert_eq!(news.contains("is open in this run"), open, "{news}");
+            // The launcher shows this list, so both say the same.
+            let list = open.then(|| vec![server("keep.example"), new.clone()]);
+            assert_eq!(s.changed_list(), list, "{meanwhile}");
+            assert_eq!(news.contains("stays closed"), !open, "{news}");
+            // The answer of an `allow` that is still on its way: open, and no second line.
+            assert_eq!(s.allow_live(&new, None).is_ok(), open, "{meanwhile}");
+            let log = fs::read_to_string(&s.journal.file.as_ref().unwrap().path).unwrap();
+            let lines = log.matches("server_allowed").count();
+            assert_eq!(lines, usize::from(open), "{meanwhile}: {log}");
+        }
+    }
+
+    /// Every line would carry the whole damaged rules, and nobody reads the pipe of the command yet.
+    #[test]
+    fn rules_damaged_during_a_live_start_refuse_it_once() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for (text, code) in [
+            (
+                format!("allowed_servers = [\"{}\"]\n", "x".repeat(600_000)),
+                "invalid-rules",
+            ),
+            ("allowed_servers = []\n".to_owned(), ""),
+        ] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+            let file = s.spec.paths.config_file.clone();
+            ensure_private_dir(file.parent().unwrap()).unwrap();
+            write_private(&file, &text);
+            let added = ["a.example", "b.example", "c.example"].map(server).to_vec();
+            let result = s.allow_during_start(added);
+            assert_eq!(result.is_err(), !code.is_empty());
+            if let Err(e) = result {
+                assert_eq!(e.code, code);
+                assert!(s.news_of_the_start().is_empty());
+            } else {
+                // The control: rules that can be read and no longer hold them.
+                assert_eq!(s.news_of_the_start().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_start_waits_once_for_rules_that_another_command_changes() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+        let paths = s.spec.paths.clone();
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        let names: Vec<String> = (0..10).map(|n| format!("s{n}.example")).collect();
+        write_private(
+            &paths.config_file,
+            &format!("allowed_servers = {names:?}\n"),
+        );
+        let added: Vec<_> = names.iter().map(|name| server(name)).collect();
+        let denials = paths.yards_dir.with_file_name("denials");
+        ensure_private_dir(&denials).unwrap();
+        let held = File::open(&denials).unwrap();
+        held.lock().unwrap();
+        let begin = Instant::now();
+        s.allow_during_start(added).unwrap();
+        let waited = begin.elapsed();
+        assert!(
+            waited >= ALLOW_LOCK_WAIT,
+            "the lock was not held: {waited:?}"
+        );
+        assert!(waited < ALLOW_LOCK_WAIT * 5, "{waited:?}");
+        drop(held);
+        let news = s.news_of_the_start();
+        assert_eq!(news.len(), 10);
+        assert!(
+            news.iter().all(|line| line.contains("does not open it")),
+            "{news:?}"
+        );
+    }
+
+    /// The lines agree with the list as it is when the command runs, and there are never many.
+    #[test]
+    fn the_news_of_a_live_start_is_short_and_from_its_end() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+        let paths = s.spec.paths.clone();
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        let names: Vec<String> = (0..START_NEWS + 11)
+            .map(|n| format!("s{n}.example"))
+            .collect();
+        write_private(
+            &paths.config_file,
+            &format!("allowed_servers = {names:?}\n"),
+        );
+        s.list_of_launcher = vec![server("gone.example")];
+        s.allow_during_start(names.iter().map(|name| server(name)).collect())
+            .unwrap();
+        assert!(
+            s.spec
+                .effective_rules
+                .rules
+                .allowed_servers
+                .contains(&server("s0.example"))
+        );
+        crate::control::run_deny_command(&paths, "s0.example", true, None, None).unwrap();
+        s.sync_denied_from_disk(None, true).unwrap();
+        let list = s.changed_list().unwrap();
+        assert_eq!(list.len(), START_NEWS + 10);
+        assert!(!list.contains(&server("s0.example")) && !list.contains(&server("gone.example")));
+        let news = s.news_of_the_start();
+        assert_eq!(news.len(), START_NEWS + 1);
+        assert!(
+            news[0].starts_with("s1.example:443 was allowed"),
+            "{news:?}"
+        );
+        assert!(!news.concat().contains("s0.example"), "{news:?}");
+        let last = "10 more servers were allowed while this run started.";
+        assert!(news[START_NEWS].starts_with(last), "{news:?}");
+        assert!(s.news_of_the_start().is_empty());
     }
 }

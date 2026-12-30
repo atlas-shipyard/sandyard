@@ -1,4 +1,5 @@
-//! Oh My Pi 19.6.1. The yard blocks the named socket of the worker daemon.
+//! Oh My Pi 19.6.1. A yard with OMP has no named sockets on any system, so its worker daemon never
+//! starts, see [`super::may_use_own_sockets`].
 use super::{
     PresetStartCheck,
     Setting::{self, Locked, ResetOnStart},
@@ -66,11 +67,28 @@ disabledProviders: [
 "#;
 
 const MODELS: &str = ".omp/agent/models.yml";
+
+/// Relative path in the yard home to the native addon that OMP 19.6.1 loads for `arch`.
+pub const fn native_addon_for_arch(arch: &str) -> Option<&'static str> {
+    match arch.as_bytes() {
+        b"x86_64" => Some(".local/bin/pi_natives.linux-x64.node"),
+        b"aarch64" => Some(".local/bin/pi_natives.linux-arm64.node"),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub const NATIVE_ADDON_REL_PATH: &str = ".local/bin/pi_natives.linux-x64.node";
+#[cfg(target_arch = "aarch64")]
+pub const NATIVE_ADDON_REL_PATH: &str = ".local/bin/pi_natives.linux-arm64.node";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("OMP native addon lock path is defined only for x86_64 and aarch64");
+
 pub(super) const FILES: &[(&str, Setting)] = &[
     (".env", Locked("")),
     (".omp/.env", Locked("")),
     (".omp/agent/.env", Locked("")),
-    (".local/bin/pi_natives.linux-x64.node", Locked("")),
+    (NATIVE_ADDON_REL_PATH, Locked("")),
     (".omp/marketplaces.json", Locked("{}")),
     (".omp/plugins/installed_plugins.json", Locked("{}")),
     (".omp/agent/PERSONALITY.md", Locked("")),
@@ -81,6 +99,7 @@ pub(super) const FILES: &[(&str, Setting)] = &[
     (".omp/agent/WATCHDOG.md", Locked("")),
     (".omp/agent/skills.json", Locked("{}")),
     (".omp/agent/skills.lock.json", Locked("{}")),
+    (".omp/agent/APPEND_SYSTEM.md", Locked(HINT)),
     (".omp/agent/cache/task-agents.bin", ResetOnStart("")),
     (MODELS, Locked("{}")),
     (".omp/agent/config.yml", Locked(CONFIG)),
@@ -115,7 +134,6 @@ pub fn preset() -> SandyardResult<PresetSpec> {
         "keybindings.yml",
         "SYSTEM.md",
         "SYSTEM_TEMPLATE.md",
-        "APPEND_SYSTEM.md",
         "TITLE_SYSTEM.md",
         "RULES.md",
         "AGENTS.md",
@@ -191,8 +209,10 @@ pub fn preset() -> SandyardResult<PresetSpec> {
             "--no-spotlight",
             "--config",
             "/home/yard/.omp/agent/config.yml",
+            // OMP tries a file name before literal text. Without this option it
+            // prefers the project's .omp/APPEND_SYSTEM.md to the locked file.
             "--append-system-prompt",
-            HINT,
+            "/home/yard/.omp/agent/APPEND_SYSTEM.md",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -387,5 +407,51 @@ mod tests {
         let mut flags = Vec::new();
         select_model(&mut flags, &["-p".into(), "hello".into()]);
         assert_eq!(flags, ["--model", "openai/gpt-5.4"]);
+    }
+
+    #[test]
+    fn native_addon_path_comes_from_processor() {
+        assert_eq!(
+            native_addon_for_arch("x86_64"),
+            Some(".local/bin/pi_natives.linux-x64.node")
+        );
+        assert_eq!(
+            native_addon_for_arch("aarch64"),
+            Some(".local/bin/pi_natives.linux-arm64.node")
+        );
+        assert_eq!(native_addon_for_arch("riscv64"), None);
+        assert_eq!(
+            native_addon_for_arch(std::env::consts::ARCH),
+            Some(NATIVE_ADDON_REL_PATH)
+        );
+        let paths = preset().unwrap().protected_paths;
+        assert!(paths.iter().any(|p| {
+            p.root == ProtectedRoot::YardHome
+                && p.kind == ProtectedEntryKind::File
+                && p.relative_path == Path::new(NATIVE_ADDON_REL_PATH)
+        }));
+    }
+
+    #[test]
+    fn the_prompt_option_names_the_locked_hint_file() {
+        let p = preset().unwrap();
+        let prompts: Vec<_> = p
+            .command
+            .windows(2)
+            .filter(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(prompts, ["/home/yard/.omp/agent/APPEND_SYSTEM.md"]);
+        assert!(!p.command.iter().any(|arg| arg.contains(HINT)));
+        let path = ProtectedPath {
+            root: ProtectedRoot::YardHome,
+            kind: ProtectedEntryKind::File,
+            relative_path: Path::new(".omp/agent/APPEND_SYSTEM.md").to_path_buf(),
+        };
+        assert!(p.protected_paths.contains(&path));
+        match crate::presets::setting(&path) {
+            Some(Setting::Locked(text)) => assert_eq!(text, HINT),
+            _ => panic!("expected locked APPEND_SYSTEM.md containing HINT"),
+        }
     }
 }

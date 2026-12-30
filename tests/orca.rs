@@ -33,7 +33,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     os::{
         linux::net::SocketAddrExt,
         unix::{
@@ -292,6 +292,7 @@ fn summary_for(repo: &Path, base: &str) -> HandoverSummary {
         given: Vec::new(),
         admitted: BTreeMap::new(),
         unpacked_bytes: 0,
+        folder_mark: String::new(),
     }
 }
 
@@ -959,11 +960,13 @@ fn diff_json_fails_closed_on_broken_output_and_dev_null() {
         given: Vec::new(),
         taken_over: Vec::new(),
         told: Vec::new(),
+        finished_review: None,
         uncommitted_excluded: Vec::new(),
         secret_warnings: Vec::new(),
         has_submodules: false,
         has_git_lfs: false,
         neutral_author: false,
+        last_run: None,
     };
     write_copy_metadata(&meta_path, &meta).unwrap();
     let yard = YardId::new("yard-1").unwrap();
@@ -1261,6 +1264,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 state: YardState::Running,
                 reason: None,
                 run: Some(RunId::new("run-1").unwrap()),
+                nobody_waits: false,
                 started_at: Some(Timestamp::from_unix_ms(1_765_760_400_000)),
                 memory_bytes: Some(16_777_216),
                 memory_guaranteed_bytes: Some(805_306_368),
@@ -1288,6 +1292,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 state: YardState::Stopped,
                 reason: None,
                 run: None,
+                nobody_waits: false,
                 started_at: None,
                 memory_bytes: None,
                 memory_guaranteed_bytes: None,
@@ -1312,6 +1317,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 state: YardState::Stale,
                 reason: Some("stale service".to_owned()),
                 run: Some(RunId::new("run-9").unwrap()),
+                nobody_waits: false,
                 started_at: Some(Timestamp::from_unix_ms(1_765_760_400_000)),
                 memory_bytes: Some(4_194_304),
                 memory_guaranteed_bytes: None,
@@ -1336,6 +1342,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 state: YardState::Broken,
                 reason: Some("expected private directory (0700)".to_owned()),
                 run: None,
+                nobody_waits: false,
                 started_at: None,
                 memory_bytes: None,
                 memory_guaranteed_bytes: None,
@@ -1360,6 +1367,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 state: YardState::Unknown,
                 reason: Some("overall time limit reached".to_owned()),
                 run: None,
+                nobody_waits: false,
                 started_at: None,
                 memory_bytes: None,
                 memory_guaranteed_bytes: None,
@@ -1377,11 +1385,11 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
     let ls_wire = to_line(&full_ls).unwrap();
     let expected_ls_golden = concat!(
         r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
-        r#"{"agent":"claude","blocked_connections":2,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/one","reason":null,"run":"run-1","started_at":"2025-12-15T01:00:00.000Z","state":"running","unlanded_commits":1,"worktree":"/projects/one-wt","worktrees":["/projects/one-wt"],"yard":"claude-1"},"#,
-        r#"{"agent":"codex","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":[],"project":"/projects/two","reason":null,"run":null,"started_at":null,"state":"stopped","unlanded_commits":null,"worktree":"/projects/two","worktrees":["/projects/two"],"yard":"codex-1"},"#,
-        r#"{"agent":"grok","blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":"/projects/three","reason":"stale service","run":"run-9","started_at":"2025-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"worktree":"/projects/three","worktrees":["/projects/three"],"yard":"grok-1"},"#,
-        r#"{"agent":"omp","blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"omp-1"},"#,
-        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"ports":null,"project":null,"reason":"overall time limit reached","run":null,"started_at":null,"state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"yard-5"}"#,
+        r#"{"agent":"claude","blocked_connections":2,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"nobody_waits":false,"ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/one","reason":null,"run":"run-1","started_at":"2025-12-15T01:00:00.000Z","state":"running","unlanded_commits":1,"worktree":"/projects/one-wt","worktrees":["/projects/one-wt"],"yard":"claude-1"},"#,
+        r#"{"agent":"codex","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"ports":[],"project":"/projects/two","reason":null,"run":null,"started_at":null,"state":"stopped","unlanded_commits":null,"worktree":"/projects/two","worktrees":["/projects/two"],"yard":"codex-1"},"#,
+        r#"{"agent":"grok","blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"ports":null,"project":"/projects/three","reason":"stale service","run":"run-9","started_at":"2025-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"worktree":"/projects/three","worktrees":["/projects/three"],"yard":"grok-1"},"#,
+        r#"{"agent":"omp","blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"omp-1"},"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"ports":null,"project":null,"reason":"overall time limit reached","run":null,"started_at":null,"state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"yard-5"}"#,
         r#"]}"#,
     );
     assert_eq!(ls_wire.trim_end_matches('\n'), expected_ls_golden);
@@ -1456,11 +1464,13 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
+            finished_review: None,
             uncommitted_excluded: Vec::new(),
             secret_warnings: Vec::new(),
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         },
     )
     .unwrap();
@@ -1603,6 +1613,10 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         },
         LogEvent::Attached { time: ts(14) },
         LogEvent::Detached { time: ts(15) },
+        LogEvent::ModelOff {
+            time: ts(15),
+            server: "home".to_owned(),
+        },
     ];
     for event in events {
         record_event(&mut writer, event).unwrap();
@@ -1628,7 +1642,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         end(sandyard_in(&base).args(["log", "--follow", "--json", "--run", "run-f90-all"]));
     assert_eq!((code, log_err.as_str()), (Some(0), ""));
     let log_lines: Vec<&str> = log_out.lines().collect();
-    assert_eq!(log_lines.len(), 18, "{log_out}");
+    assert_eq!(log_lines.len(), 19, "{log_out}");
 
     let mut seen_events = BTreeSet::new();
     let mut parsed_log_vals = Vec::new();
@@ -1653,6 +1667,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         "exec",
         "attached",
         "detached",
+        "model_off",
         "end",
     ]
     .into_iter()
@@ -1660,12 +1675,12 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
     .collect();
     assert_eq!(seen_events, expected_events);
 
-    // Pin ALL 18 log lines as literal golden wire strings (every event kind, every EventSource,
+    // Pin ALL 19 log lines as literal golden wire strings (every event kind, every EventSource,
     // both ConnectionDecision values, and the live `notice` wire layout) so that renaming ANY field
     // or enum in code and schema together without bumping schema_version fails immediately.
     let mut log_golden_mismatches = Vec::new();
     let expected_hostile_host = r#"evil\\x1b[2J\\u{202e}\\\",\\\"decision\\\":\\\"allowed\\\",\\\"schema_version\\\":99,\\\"injected\\\":1.aaaaaaaaaaaaaaaa\\…(492 more bytes)"#;
-    let expected_log_lines: [Option<&str>; 18] = [
+    let expected_log_lines: [Option<&str>; 19] = [
         Some(
             r#"{"schema_version":1,"allowed_servers":[{"host":"api.example","port":443}],"event":"start","limits":{"cpu_quota_percent":150,"max_processes":256,"memory_bytes":3221225472,"runtime_limit_secs":43200,"tmpfs_size_bytes":134217728},"preset":"claude","rules_checksum":"abc123","run_id":"run-f90-all","time":"2025-12-15T01:00:00.000Z","version":"0.2.0","yard":"yard-1"}"#,
         ),
@@ -1708,6 +1723,9 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         ),
         Some(r#"{"schema_version":1,"event":"attached","time":"2025-12-15T01:00:14.000Z"}"#),
         Some(r#"{"schema_version":1,"event":"detached","time":"2025-12-15T01:00:15.000Z"}"#),
+        Some(
+            r#"{"schema_version":1,"event":"model_off","server":"home","time":"2025-12-15T01:00:15.000Z"}"#,
+        ),
         None, // `notice` has live Timestamp::now(); checked by exact prefix + timestamp + suffix below.
         Some(
             r#"{"schema_version":1,"event":"end","exit_code":0,"nono_audit":{"state":"intact"},"reason":"command-exited","time":"2025-12-15T01:00:16.000Z"}"#,
@@ -1723,8 +1741,8 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                     "log_lines[2]:\n  actual:   {actual}\n  expected: {expected_hostile_line}"
                 ));
             }
-        } else if idx == 16 {
-            let prefix = r#"{"schema_version":1,"event":"notice","message":"Not believed: Line 17 is damaged. It is ignored.","time":""#;
+        } else if idx == 17 {
+            let prefix = r#"{"schema_version":1,"event":"notice","message":"Not believed: Line 18 is damaged. It is ignored.","time":""#;
             let suffix = r#""}"#;
             let ts_str = actual
                 .strip_prefix(prefix)
@@ -1737,7 +1755,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             });
             if !ts_valid {
                 log_golden_mismatches.push(format!(
-                    "log_lines[16] (notice):\n  actual:   {actual}\n  expected: {prefix}<YYYY-MM-DDTHH:MM:SS.mmmZ>{suffix}"
+                    "log_lines[17] (notice):\n  actual:   {actual}\n  expected: {prefix}<YYYY-MM-DDTHH:MM:SS.mmmZ>{suffix}"
                 ));
             }
         } else if let Some(expected) = expected_log_lines[idx]
@@ -1777,7 +1795,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
     );
     assert_object_schema_rejects_every_field_drift(
         &log_schema,
-        &parsed_log_vals[17],
+        &parsed_log_vals[18],
         &["nono_audit"],
         "log end.nono_audit",
     );
@@ -1947,7 +1965,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         log_golden_mismatches.join("\n")
     );
     assert!(
-        !log_schema.is_valid(&mutate_at(&parsed_log_vals[17], &["reason"], |v| *v =
+        !log_schema.is_valid(&mutate_at(&parsed_log_vals[18], &["reason"], |v| *v =
             json!("exited-differently"),))
     );
     assert!(
@@ -2365,7 +2383,7 @@ while not os.path.exists(".finish") and time.time() < deadline:
         "interrupted-land diff --json failed: {recovered_err}"
     );
     assert!(
-        recovered_err.contains("An earlier `sandyard land` has already landed"),
+        recovered_err.contains("Your branch \"feature-orca\" already contains the reviewed commit"),
         "expected already-landed notice on stderr, got: {recovered_err:?}"
     );
     let recovered: DiffOutput =
@@ -2487,7 +2505,8 @@ impl FakeListener {
     }
 
     fn start_tcp_loopback(reply: &'static [u8]) -> (Self, u16) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Not a number that nono's proxy can get in the yard: it would answer there in its place.
+        let listener = helpers::servers::bind_non_ephemeral_loopback_excluding(&[]);
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let hits = Arc::new(AtomicUsize::new(0));
@@ -3170,11 +3189,23 @@ print(json.dumps(result))
     }
 
     // Socket isolation: exact single errno for each probe.
+    // Where a yard may use sockets of its own, the kernel answers that these are not there.
+    let (no_file, no_name) = if helpers::needs::own_sockets() {
+        (libc::ENOENT, libc::ECONNREFUSED)
+    } else {
+        (libc::EACCES, libc::EACCES)
+    };
+    let bind = json!({ "ok": false, "errno": libc::EACCES });
+    let bind = if no_file == libc::ENOENT {
+        json!({ "ok": true })
+    } else {
+        bind
+    };
+    assert_eq!(inside["unix_tmp_bind"], bind);
     for (key, expected_errno) in [
-        ("unix_runtime", libc::EACCES),
-        ("unix_tmp", libc::EACCES),
-        ("unix_tmp_bind", libc::EACCES),
-        ("unix_abstract", libc::EACCES),
+        ("unix_runtime", no_file),
+        ("unix_tmp", no_file),
+        ("unix_abstract", no_name),
         ("tcp_direct", libc::ECONNREFUSED),
     ] {
         assert_eq!(

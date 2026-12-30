@@ -263,6 +263,18 @@ def with_runtime() -> dict[str, str]:
     return {**os.environ, "XDG_RUNTIME_DIR": str(RUNTIME)}
 
 
+def check_user_bus(when: str) -> None:
+    """Ask the manager through the same bus as a start. systemctl alone can use its private socket."""
+    try:
+        answer = quiet("/usr/bin/busctl", "--user", "--", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                       "org.freedesktop.systemd1.Manager", "Version", env={"XDG_RUNTIME_DIR": str(RUNTIME)},
+                       stdin=subprocess.DEVNULL, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Problem(f"{when}: could not check the user bus with busctl: {error}") from error
+    check(answer.returncode == 0, f"{when}: missing prerequisite, no working user bus for systemd: {answer.stderr.strip()}")
+    say(f"{when}: the systemd user manager answered on the user bus")
+
+
 def session_environment() -> dict[str, str]:
     """What the programs of the GNOME session have, from the user's systemd."""
     said = must("systemctl", "--user", "show-environment", env=with_runtime())
@@ -392,7 +404,9 @@ class Login:
         kinds = ("wayland", "x11") if self.desktop else ("tty",)
         states = ("active", "online")
         until("the login", 60, lambda: any(s["Type"] in kinds and s["State"] in states for s in logins()))
-        until("the user's systemd", 30, lambda: manager() == "active" and (RUNTIME / "bus").exists())
+        until("the user's systemd", 30, lambda: manager() == "active")
+        until("missing prerequisite, the user bus socket", 30, lambda: (RUNTIME / "bus").exists())
+        check_user_bus("at login")
         if self.desktop:
             ask = ("systemctl", "--user", "is-active", "--quiet", "graphical-session.target")
             until("the GNOME session", 90, lambda: quiet(*ask, env=with_runtime()).returncode == 0
@@ -840,6 +854,14 @@ def installed_binary_info(current: Path) -> dict[str, str]:
     }
 
 
+def the_same_installation(state: dict[str, object]) -> dict[str, str]:
+    """The installed Sandyard that the launcher starts now, when it is the one from before the restart."""
+    now = installed_binary_info(SANDYARD.resolve().parent)
+    before = {key: state.get(key) for key in now}
+    check(now == before, f"another Sandyard is installed than before the restart: {before} -> {now}")
+    return now
+
+
 def build_session_result(
     state: dict[str, object],
     *,
@@ -871,6 +893,13 @@ def build_session_result(
 def before_restart(archive: Path) -> None:
     check(not PLACE.exists(), f"{PLACE} is left from another run")
     check(not lingers(), "lingering is on already")
+    # Keep the original package evidence even if this image starts with nobody logged in.
+    package = answer_of("dpkg-query", "--show", "--showformat=${Status}", "dbus-user-session")
+    say(f"before installation: dbus-user-session {package or 'not reported by dpkg-query'}")
+    if manager() == "active":
+        check_user_bus("before installation")
+    else:
+        say("before installation: no active user manager, checking the bus at login")
     PLACE.mkdir(parents=True, mode=0o700)
     without_kvm()
     say("installing the archive")
@@ -982,6 +1011,7 @@ def after_restart(out: Path | None = None) -> None:
     check(boot() != state["boot"], "this is the same boot as before")
     without_kvm()
     say(f"another boot: {state['boot']} -> {boot()}")
+    the_same_installation(state)
     if not Login.desktop:
         check(not sessions(), f"somebody is logged in: {sessions()}")
         until("lingering starts the user's systemd without a login", 60, lambda: manager() == "active")
@@ -1041,10 +1071,15 @@ def after_restart(out: Path | None = None) -> None:
     the_setting_is(on=False)
     login.log_out()
     until("the user's systemd ends", 60, lambda: manager() == "inactive")
+    write_session_result(state, out)
+
+
+def write_session_result(state: dict[str, object], out: Path | None) -> None:
+    """The file of a success, for the build that is installed now, when it is still the one from before."""
     kind = "desktop" if Login.desktop else "server"
     dest = out if out is not None else ROOT / "target" / f"debian-session-{kind}.json"
     result = build_session_result(
-        state,
+        the_same_installation(state),
         os_release=read(Path("/etc/os-release")),
         kernel=os.uname().release,
         desktop=Login.desktop,

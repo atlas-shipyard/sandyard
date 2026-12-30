@@ -307,6 +307,7 @@ fn starter() -> i32 {
         command:
             cli::Command::InternalStarter {
                 expected_env,
+                own_sockets,
                 command,
             },
     }) = cli::parse_args(env::args_os())
@@ -315,6 +316,7 @@ fn starter() -> i32 {
     };
     let args = StarterRoleArgs {
         expected_env,
+        own_sockets,
         command,
     };
     let mark = Path::new("/home/yard/.tmp/starter-fail");

@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::attach::{self, DetachKeys};
@@ -20,24 +20,27 @@ use crate::folders::{ensure_private_dir, refuse};
 use crate::land::{already_landed, finish_locked};
 use crate::log::{finish_run_log_with_cause, read_run_log};
 use crate::presets::{
-    PresetStartCheck, StartCheckHook, apply_key_route_command, check_preset_start,
-    find_agent_program, get_preset, has_sign_in, passed_over,
+    PresetStartCheck, StartCheckHook, apply_key_route_command, apply_model_route_command,
+    check_preset_start, find_agent_program, get_preset, has_sign_in, passed_over,
 };
 use crate::printed;
 use crate::project_settings::{self, ApprovedSettings, SETTINGS_FILE_NAME, launch_inputs};
 use crate::publish::check_startup_ports;
 use crate::push::apps::NoPushGrant;
 use crate::report::after_a_run;
-use crate::routes::{PresetKeyRoute, RouteKind, RoutePlan, SkippedKey, plan_routes_of_start};
+use crate::routes::{
+    PresetKeyRoute, PresetModelRoute, RouteKind, RoutePlan, SkippedKey, plan_routes_of_start,
+};
 use crate::rules::{ExcludedServer, load_rules_of_a_start};
 use crate::service::{
     clean_dead_runs, forget_yard_service, run_cleanup_role, service_is_active, service_result,
-    start_yard_service, stop_yard_service, write_start_spec,
+    start_yard_service, start_yard_service_with, stop_yard_service, write_start_spec,
 };
 use crate::starter::{self, plan_env_names_with};
 use crate::terminal::{
-    ChannelOutcome, connect_launcher_channel_detachable, end_if_asked, handoff_yard_lock,
-    hold_interrupts, yard_has_stopped,
+    AfterBrokenInput, ChannelOutcome, Heard, ReadyState, StopLine,
+    connect_launcher_channel_detachable, end_if_asked, handoff_yard_lock, hold_interrupts,
+    wait_for_outcome, yard_has_stopped,
 };
 use crate::tools::{Owner, validate_tool_dirs};
 use crate::types::{
@@ -79,8 +82,15 @@ fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
     }
 }
 
+/// A program waits for the run, and only its report counts. What is said to an owner names the project,
+/// the yard and its servers, and none of that may reach such a program.
+static NOBODY_READS: AtomicBool = AtomicBool::new(false);
+
 /// Says something to the owner, who may be gone.
 fn tell(text: &str) {
+    if NOBODY_READS.load(Ordering::Relaxed) {
+        return;
+    }
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
@@ -94,15 +104,162 @@ fn warn(message: &str) {
 /// same, except when the yard ended before confirming the start (then the message says that the
 /// command may have run).
 pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<RunOutcome> {
+    run_command_on_system(
+        paths,
+        request,
+        Path::new("/etc/os-release"),
+        crate::check::SystemFacts::current(),
+    )
+}
+
+/// Runs [`run_command`] after the early non-`x86_64` system check, before any yard, sign-in or
+/// probe is touched.
+pub fn run_command_on_system(
+    paths: &SandyardPaths,
+    request: RunRequest,
+    os_release: &Path,
+    facts: crate::check::SystemFacts<'_>,
+) -> SandyardResult<RunOutcome> {
+    crate::check::require_early_system_support_with(os_release, facts)?;
+    start_run(paths, request, None)
+}
+
+/// What a program knows that waits for a run, see [`wait_for_run`].
+pub(crate) struct Waiting<'a> {
+    /// As soon as the run has a name. A run that is refused before that has none.
+    pub(crate) run: Option<RunId>,
+    /// The yard chosen for this task, as soon as it is acquired.
+    pub(crate) yard: Option<YardId>,
+    /// The project chosen for this task, as soon as it is identified.
+    pub(crate) project: Option<ProjectIdentity>,
+    /// `HEAD` and all local branch tips of the copy before the command began. `None` when unknown.
+    pub(crate) start_tips: Option<crate::offline::TaskStartTips>,
+    /// The copy's verified state recorded under the yard lock before the command began.
+    pub(crate) start_facts: Option<crate::siblings::Facts>,
+    /// The copy's verified state recorded under the yard lock at the end of the run.
+    pub(crate) stop_facts: Option<crate::siblings::Facts>,
+    /// True when `RunOutcome::Finished` was reconstructed from the public log after losing the
+    /// supervisor's live reply, rather than received directly from the supervisor.
+    pub(crate) outcome_from_log: bool,
+    /// The input could not be read before this program heard of the end. Then no end counts as a good one.
+    pub(crate) input_failed: bool,
+    /// Gets what the command prints, raw, with this run's ID and true for its errors.
+    output: &'a mut dyn FnMut(&RunId, bool, &[u8]),
+    /// Held until the report is written and flushed, so that a late signal does not end this
+    /// program before delivery completes.
+    line: Option<StopLine>,
+}
+
+impl<'a> Waiting<'a> {
+    pub(crate) fn new(output: &'a mut dyn FnMut(&RunId, bool, &[u8])) -> Self {
+        Self {
+            run: None,
+            yard: None,
+            project: None,
+            start_tips: None,
+            start_facts: None,
+            stop_facts: None,
+            outcome_from_log: false,
+            input_failed: false,
+            output,
+            line: None,
+        }
+    }
+
+    /// Takes ownership of the active [`StopLine`] so the caller can keep signal protection in place
+    /// after dropping `Waiting` (and its output closure) until the report is written and flushed.
+    pub(crate) fn take_line(&mut self) -> Option<StopLine> {
+        self.line.take()
+    }
+
+    /// Until this is called, a signal ends this program, as it ends `sandyard run`. From then on it is
+    /// an order for the supervisor. That begins before any file of the run is written, so no signal
+    /// leaves one behind.
+    fn listen(&mut self) -> SandyardResult<()> {
+        self.line = Some(StopLine::open()?);
+        Ok(())
+    }
+
+    /// Only after [`Self::listen`].
+    fn start_and_wait(
+        &mut self,
+        start: &SupervisorStartSpec,
+        service: &ServiceSpec,
+        lock: YardLock,
+    ) -> SandyardResult<RunOutcome> {
+        let no_line = || Refusal::new(RefusalKind::InternalError, "Nobody listens for a stop.");
+        let line = self.line.as_mut().ok_or_else(no_line)?;
+        // Only from the request on can a service have started, also when nobody answers. Before it, the
+        // checks of the shared limit can still refuse the start.
+        start_yard_service_with(service, || self.run = Some(start.run_id.clone()))?;
+        let channel = line.hand_over(&service.socket_path, lock)?;
+        let run_id = start.run_id.clone();
+        let outcome = wait_for_outcome(channel, &mut |heard| match heard {
+            Heard::StartCommit(commit) => {
+                self.start_tips = crate::offline::TaskStartTips::parse(commit);
+            }
+            Heard::StartFacts(facts) => self.start_facts = Some(*facts),
+            Heard::StopFacts(facts) => self.stop_facts = Some(*facts),
+            Heard::InputFailed => self.input_failed = true,
+            Heard::Started => (),
+            Heard::Output { is_error, bytes } => (self.output)(&run_id, is_error, bytes),
+        })?;
+        self.input_failed |= line.input_lost();
+        // The order to stop still has its own pipe. Wait for the end even if the output was cut.
+        if let RunOutcome::Finished(end) = &outcome
+            && end.reason == EndReason::SupervisorError
+            && end.log_path.is_none()
+        {
+            let log = start.paths.run_log_path(&start.run_id);
+            let goes_on =
+                || service_result(&start.run_id).is_err_and(|e| e.kind == RefusalKind::YardRunning);
+            while goes_on()
+                && search_log(&log, Viewer::First, Duration::ZERO, || false)
+                    .end
+                    .is_none()
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+/// [`run_command`] for a program that waits: nothing is shown, the run has no terminal, and it stops
+/// when this program is asked to end.
+pub(crate) fn wait_for_run(
+    paths: &SandyardPaths,
+    request: RunRequest,
+    waiting: &mut Waiting,
+) -> SandyardResult<RunOutcome> {
+    NOBODY_READS.store(true, Ordering::Relaxed);
+    crate::check::require_early_system_support_with(
+        Path::new("/etc/os-release"),
+        crate::check::SystemFacts::current(),
+    )?;
+    start_run(paths, request, Some(waiting))
+}
+
+fn start_run(
+    paths: &SandyardPaths,
+    request: RunRequest,
+    mut waiting: Option<&mut Waiting>,
+) -> SandyardResult<RunOutcome> {
     let _guard = crate::upgrade::before(paths, crate::upgrade::Operation::Launch)?;
     let asked = Asked::read(paths, request)?;
     clean_up(paths);
     let (request, project) = (&asked.request, &asked.project);
+    if let Some(waiting) = &mut waiting {
+        waiting.project = Some(project.clone());
+    }
     let (yard, rm) = (request.yard.as_ref(), request.options.rm);
     let (layout, lock) = match rm {
         true => acquire_fresh_yard(paths, project, request.preset)?,
         false => acquire_yard(paths, project, request.preset, yard)?,
     };
+    if let Some(waiting) = &mut waiting {
+        waiting.yard = Some(layout.yard_id.clone());
+    }
     if layout.staging_dir.is_some() && yard.is_none() && !rm {
         let in_use = yards_in_use(paths, project, request.preset).unwrap_or_default();
         let not_ready = yards_not_ready(paths, project, request.preset, &layout.yard_id);
@@ -119,13 +276,13 @@ pub fn run_command(paths: &SandyardPaths, request: RunRequest) -> SandyardResult
     printed::set_agent(request.preset);
     let kept = layout.clone();
     let explained = |refusal| with_next_step(with_old_copies(refusal, &kept));
-    let ready = prepare(paths, asked, layout, &lock);
+    let ready = prepare(paths, asked, layout, &lock, waiting.is_some());
     let ready = ready.and_then(|ready| {
         let throwaway = rm.then(|| Throwaway::begin(&ready.start, &lock));
         Ok((ready, throwaway.transpose()?))
     });
     match ready {
-        Ok((ready, throwaway)) => match launch(ready, lock, throwaway) {
+        Ok((ready, throwaway)) => match launch(ready, lock, throwaway, waiting) {
             Ok(RunOutcome::Refused(refusal)) => Ok(RunOutcome::Refused(explained(refusal))),
             outcome => outcome.map_err(explained),
         },
@@ -159,6 +316,22 @@ fn with_old_copies(refusal: Refusal, layout: &YardLayout) -> Refusal {
 /// The yard is chosen as a start would choose it now, see [`crate::yards::preview_yard`]. The
 /// refusals are those of a real start with the same inputs.
 pub fn plan_launch(paths: &SandyardPaths, request: RunRequest) -> SandyardResult<LaunchPlan> {
+    plan_launch_on_system(
+        paths,
+        request,
+        Path::new("/etc/os-release"),
+        crate::check::SystemFacts::current(),
+    )
+}
+
+/// Runs [`plan_launch`] with explicit `os-release` and host facts.
+pub fn plan_launch_on_system(
+    paths: &SandyardPaths,
+    request: RunRequest,
+    os_release: &Path,
+    facts: crate::check::SystemFacts<'_>,
+) -> SandyardResult<LaunchPlan> {
+    crate::check::require_early_system_support_with(os_release, facts)?;
     let _guard = crate::upgrade::inspect(paths)?;
     let asked = Asked::read(paths, request)?;
     let request = &asked.request;
@@ -181,8 +354,9 @@ pub fn plan_launch(paths: &SandyardPaths, request: RunRequest) -> SandyardResult
     // time does not take the yard for busy.
     let mut plan = resolve(paths, &asked, &layout, rules, || drop(preview))?;
     plan.recovery_pending = recovery_pending;
+    plan.sockets = crate::socket_wall::preview_on(plan.preset, os_release, facts.arch);
     // A start checks these last: the service the shared bounds, then the supervisor the ports.
-    check_startup_ports(&plan.ports)?;
+    check_startup_ports(paths, &plan.ports)?;
     // Last, as a start does after the yard, the rules and the ports: the branch and the commit.
     let place = crate::safe_git::record_place(&asked.project)?;
     crate::copy::branch_and_commit(&place)?;
@@ -207,12 +381,17 @@ pub struct LaunchPlan {
     pub preset: Option<PresetKind>,
     /// Only the filter checks names, see `--live`.
     pub live: bool,
+    /// The socket-file wall that `preview_on` expects for this system and kernel. Only a real
+    /// start confirms this.
+    pub sockets: crate::socket_wall::SocketWall,
     /// The servers that the yard reaches directly, after exclusions and key routes.
     pub allowed_servers: Vec<AllowedServer>,
     /// What the owner's exclusions took off the list.
     pub excluded: Vec<ExcludedServer>,
     /// `(key name, server)` of each key route.
     pub key_routes: Vec<(String, AllowedServer)>,
+    /// The active `--model-server` route metadata, if this invocation names one.
+    pub model_route: Option<PresetModelRoute>,
     /// `sandyard push on` gives this run a route for pushing.
     pub push: bool,
     /// The run has the route for pull requests.
@@ -261,6 +440,9 @@ impl LaunchPlan {
             .map(|(key, skipped)| texts::key_skipped(key, skipped))
             .collect();
         all.extend(self.memory_notice.iter().chain(&self.cpu_notices).cloned());
+        if self.push {
+            all.extend(crate::push::github::branch_name_warning(&self.yard_id));
+        }
         if let Some(no_grant) = &self.push_without_grant {
             all.push(texts::push_without_grant(
                 no_grant.app_id,
@@ -284,6 +466,7 @@ impl std::fmt::Debug for LaunchPlan {
             .field("allowed_servers", &self.allowed_servers)
             .field("excluded", &self.excluded)
             .field("key_routes", &self.key_routes)
+            .field("model_route", &self.model_route)
             .field("push", &self.push)
             .field("pulls", &self.pulls)
             .field("push_without_grant", &self.push_without_grant)
@@ -321,15 +504,23 @@ fn resolve(
         ..
     } = asked;
     let options = &request.options;
+    // With `--model-server`, all own cloud and sign-in servers of the preset stay closed: do not
+    // seed them from `preset.default_servers` or treat prior denials on them as blocking.
+    let rules_preset = options
+        .model_server
+        .is_none()
+        .then_some(preset.as_ref())
+        .flatten();
     let (mut effective_rules, excluded) = load_rules_of_a_start(
         paths,
         rules,
-        preset.as_ref(),
+        rules_preset,
         &settings.rules,
         &request.overrides,
         project,
         &options.skip_key,
     )?;
+    effective_rules.preset = preset.as_ref().map(|p| p.kind);
     rules_read();
     let shared = crate::budget::limits(&effective_rules.rules)?;
     let cpu = effective_rules.rules.limits.cpu_quota_percent;
@@ -340,8 +531,8 @@ fn resolve(
         .collect();
     let limits = &mut effective_rules.rules.limits;
     let mut memory_notice = None;
-    if limits.memory_bytes > shared.max_memory_bytes {
-        if options.guarantee_memory {
+    if options.guarantee_memory {
+        if limits.memory_bytes > shared.max_memory_bytes {
             return Err(Refusal::new(
                 RefusalKind::SharedLimitExceeded,
                 format!(
@@ -352,11 +543,16 @@ fn resolve(
             )
             .with_hint("Give it less memory with --memory, or leave out --guarantee-memory."));
         }
-        memory_notice = Some(texts::memory_capped(
-            limits.memory_bytes,
-            shared.max_memory_bytes,
-        ));
-        limits.memory_bytes = shared.max_memory_bytes;
+    } else {
+        let most = crate::types::most_of_one_yard(shared.max_memory_bytes);
+        if limits.memory_bytes > most {
+            memory_notice = Some(texts::memory_capped(
+                limits.memory_bytes,
+                shared.max_memory_bytes,
+                most,
+            ));
+            limits.memory_bytes = most;
+        }
     }
     limits.guaranteed_memory_bytes = Some(if options.guarantee_memory {
         limits.memory_bytes
@@ -375,6 +571,8 @@ fn resolve(
         preset.as_ref().map(|p| p.kind),
         &options.skip_key,
         is_new,
+        options.model_server.as_deref(),
+        options.model.as_deref(),
     )?;
     let push_without_grant = match routes.pushing_target {
         Some(_) => None,
@@ -392,7 +590,11 @@ fn resolve(
     let mut command = Vec::new();
     if let Some(preset) = preset {
         command.extend_from_slice(&preset.command);
-        if let Some(key) = routes.preset_key() {
+        if let Some(model) = routes.model_route() {
+            if let Some(model_id) = model.selected_model.as_deref() {
+                apply_model_route_command(preset.kind, &mut command, &model.url, model_id)?;
+            }
+        } else if let Some(key) = routes.preset_key() {
             apply_key_route_command(preset.kind, &mut command, key)?;
             if preset.kind == crate::types::PresetKind::Omp {
                 crate::presets::omp::select_model(&mut command, &request.command);
@@ -431,10 +633,12 @@ fn resolve(
         settings_digest: settings.digest.clone(),
         preset: preset.as_ref().map(|p| p.kind),
         live: request.live,
+        sockets: crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried),
         allowed_servers,
         excluded_notice: crate::rules::start_notice(&excluded, &key_routes),
         excluded,
         key_routes,
+        model_route: routes.model_route().cloned(),
         push: routes.pushing_target.is_some(),
         pulls,
         push_without_grant,
@@ -513,6 +717,16 @@ fn with_next_step(refusal: Refusal) -> Refusal {
 
 /// Puts away what runs have left that ended without their launcher. Nothing here stops a start.
 pub(crate) fn clean_up(paths: &SandyardPaths) {
+    clean_up_quietly(paths);
+    // It tells of each such run once, so it waits for a command whose owner reads that.
+    if !NOBODY_READS.load(Ordering::Relaxed) {
+        throwaway::tell_of_lost_runs(paths);
+    }
+}
+
+/// The same without the one reminder of a yard that stayed, for `result`: a tool can read its output
+/// and throw away what it says beside.
+pub(crate) fn clean_up_quietly(paths: &SandyardPaths) {
     match clean_dead_runs(paths) {
         Ok(sweep) => {
             for run in sweep.cleaned {
@@ -528,7 +742,6 @@ pub(crate) fn clean_up(paths: &SandyardPaths) {
         Err(e) => warn(&e.message),
     }
     delete_unfinished_yards(paths);
-    throwaway::tell_of_lost_runs(paths);
 }
 
 fn delete_unfinished_yards(paths: &SandyardPaths) {
@@ -538,7 +751,7 @@ fn delete_unfinished_yards(paths: &SandyardPaths) {
 }
 
 /// A run that was killed early has no log, and one that ended by itself has its last line.
-fn add_last_line(
+pub(crate) fn add_last_line(
     paths: &SandyardPaths,
     run: &RunId,
     reason: Option<(EndReason, Option<MemoryCause>)>,
@@ -600,6 +813,7 @@ struct Ready {
     detach_keys: DetachKeys,
     has_sign_in: bool,
     preset_key: Option<PresetKeyRoute>,
+    model_route: Option<PresetModelRoute>,
     /// All active key routes `(key_name, target_server)` for the start message.
     key_routes: Vec<(String, AllowedServer)>,
     /// Whether the GitHub push route (`sandyard push on`) is active for this run.
@@ -611,8 +825,20 @@ struct Ready {
     variables: Vec<String>,
     /// About another program of the same name, see [`passed_over`].
     other_program: Option<String>,
-    /// What the owner's exclusions took off the list, as the start says it in one line.
-    excluded_notice: Option<String>,
+    /// What the owner's exclusions took off the list.
+    excluded: Vec<ExcludedServer>,
+}
+
+/// A different yard could be free by the time the owner copies the retry.
+pub(crate) fn resolve_in(mut command: String, asked: Option<&YardId>, chosen: &YardId) -> String {
+    if asked.is_none()
+        && let Some(prefix) = ["sandyard run --resolve ", "sandyard task --resolve "]
+            .into_iter()
+            .find(|&prefix| command.starts_with(prefix))
+    {
+        command.insert_str(prefix.len(), &format!("--yard={chosen} "));
+    }
+    command
 }
 
 /// Everything that can refuse the start before there is a service. The strict check comes last,
@@ -622,6 +848,7 @@ fn prepare(
     asked: Asked,
     layout: YardLayout,
     lock: &YardLock,
+    is_waited_for: bool,
 ) -> SandyardResult<Ready> {
     // If an earlier `land` ended before its note, the note comes before anything else looks at the
     // copy. A new yard has no copy, and neither has another worktree in an old one.
@@ -644,9 +871,10 @@ fn prepare(
     let LaunchPlan {
         allowed_servers,
         key_routes,
+        model_route,
         push: push_route,
         variables,
-        excluded_notice,
+        excluded,
         effective_rules,
         routes,
         given,
@@ -675,8 +903,11 @@ fn prepare(
         io::stderr().is_terminal(),
     ];
     // An agent can be answered only when its input and its output are the terminal.
-    let has_tty = terminals.iter().all(|t| *t);
-    let mode = detect_run_mode(request.unattended_flag, terminals.contains(&true));
+    let has_tty = !is_waited_for && terminals.iter().all(|t| *t);
+    let mode = match is_waited_for {
+        true => RunMode::WaitedFor,
+        false => detect_run_mode(request.unattended_flag, terminals.contains(&true)),
+    };
     let signed_in = check_preset_start_and_sign_in(
         paths,
         preset.as_ref(),
@@ -694,6 +925,11 @@ fn prepare(
     let preset_key = routes.preset_key().cloned();
     require_all_protections(paths, Some(&effective_rules.rules))?;
     let run_id = new_run_id(paths)?;
+    let resolve_command = resolve_in(
+        request.resolve_command,
+        request.yard.as_ref(),
+        &layout.yard_id,
+    );
     let start = SupervisorStartSpec {
         access: crate::types::StartAccess {
             skip_keys: request.options.skip_key.clone(),
@@ -702,6 +938,8 @@ fn prepare(
             rm: request.options.rm,
             settings_digest: settings.digest,
             project_servers: settings.rules.servers,
+            model_server: request.options.model_server.clone(),
+            model: request.options.model.clone(),
         },
         socket_path: paths.run_socket_path(&run_id),
         run_id,
@@ -714,7 +952,7 @@ fn prepare(
         mode,
         has_tty,
         resolve: request.resolve,
-        resolve_command: request.resolve_command.clone(),
+        resolve_command,
         place: printed::place(),
         live: request.live,
         read_only,
@@ -726,7 +964,8 @@ fn prepare(
         detach_keys,
         has_sign_in: signed_in,
         preset_key,
-        excluded_notice,
+        model_route,
+        excluded,
         key_routes,
         push_route,
         allowed_servers,
@@ -762,9 +1001,15 @@ fn check_preset_start_and_sign_in(
     if preset.kind != crate::types::PresetKind::Omp
         && !signed_in
         && routes.preset_key().is_none()
+        && routes.model_route().is_none()
         && !has_tty
     {
-        return Err(texts::no_sign_in(preset, &layout.yard_id, is_explicit_yard));
+        return Err(texts::no_sign_in(
+            preset,
+            &layout.yard_id,
+            is_explicit_yard,
+            &routes.skipped,
+        ));
     }
     Ok(signed_in)
 }
@@ -789,6 +1034,22 @@ struct RefusedNames {
     exact: &'static [&'static str],
     prefixes: &'static [&'static str],
 }
+
+impl RefusedNames {
+    fn includes(&self, upper: &str) -> bool {
+        self.exact.contains(&upper) || self.prefixes.iter().any(|prefix| upper.starts_with(prefix))
+    }
+}
+
+// Sandyard reserves the whole prefix. Only some of these names are in nono's list.
+const ONE_PASSWORD: RefusedNames = RefusedNames {
+    why: "names starting with OP_ belong to 1Password",
+    exact: &[],
+    prefixes: &["OP_"],
+};
+// A preview can give this advice without repeating anything the owner typed.
+const ONE_PASSWORD_HINT: &str =
+    "Leave out all OP_ variables. Your 1Password sign-in must never go into a yard.";
 
 const REFUSED_NAMES: &[RefusedNames] = &[
     RefusedNames {
@@ -1045,6 +1306,46 @@ const REFUSED_NAMES: &[RefusedNames] = &[
     },
 ];
 
+/// The names that nono drops from the environment of every yard, also when its profile lets them
+/// through: `is_dangerous_env_var` in `exec_strategy/env_sanitization.rs` of nono 0.83.0. A yard
+/// started with one of them would lack it, and the starter would refuse the start with a list of
+/// names that differ. So `-e` refuses them first. Most are refused by [`REFUSED_NAMES`] too, with
+/// their own reason. Read for the program with [`NONO_DROPS_READ_FOR`].
+const NONO_DROPS: RefusedNames = RefusedNames {
+    why: "nono, which starts every yard, drops it from the environment of the yard, so the agent \
+          would never get it",
+    exact: &[
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PROMPT_COMMAND",
+        "IFS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "GEM_PATH",
+        "GEM_HOME",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "GOFLAGS",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_CONNECT_TOKEN",
+        "OP_CONNECT_HOST",
+    ],
+    prefixes: &["LD_", "DYLD_", "BASH_FUNC_", "OP_SESSION_"],
+};
+/// The checksum of the nono program whose list [`NONO_DROPS`] is.
+#[cfg(test)]
+const NONO_DROPS_READ_FOR: &str =
+    "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3";
+
 /// Words in a name that say it holds a secret. [`name_words`] cuts a name, so that `API_KEY`,
 /// `apiKey`, `SSHKey` and `MY_KEYS` all show the word.
 const SECRET_WORDS: &[&str] = &[
@@ -1240,6 +1541,16 @@ pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
             "Use a plain name: up to 128 letters, digits and `_`, not starting with a digit.",
         );
     }
+    let upper = name.to_ascii_uppercase();
+    if ONE_PASSWORD.includes(&upper) {
+        // Keep the explanation for the names that nono itself drops.
+        let why = if NONO_DROPS.includes(&upper) {
+            NONO_DROPS.why
+        } else {
+            ONE_PASSWORD.why
+        };
+        return refuse(why, ONE_PASSWORD_HINT);
+    }
     if value.len() > MAX_VALUE {
         return refuse(
             "its value is longer than 4096 bytes",
@@ -1252,7 +1563,6 @@ pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
             "Give a value without a line break or other control character.",
         );
     }
-    let upper = name.to_ascii_uppercase();
     if starter::own_names()
         .iter()
         .any(|own| own.to_ascii_uppercase() == upper)
@@ -1287,10 +1597,8 @@ pub fn refuse_variable(name: &str, value: &str) -> SandyardResult<()> {
             "Leave certificate names out. Sandyard sets the certificates of the yard.",
         );
     }
-    for kind in REFUSED_NAMES {
-        let hit = kind.exact.contains(&upper.as_str())
-            || kind.prefixes.iter().any(|prefix| upper.starts_with(prefix));
-        if hit {
+    for kind in REFUSED_NAMES.iter().chain([&NONO_DROPS]) {
+        if kind.includes(&upper) {
             return refuse(kind.why, "Leave that name out.");
         }
     }
@@ -1340,7 +1648,14 @@ pub fn given_variables(typed: &[String]) -> SandyardResult<Vec<(String, String)>
             };
             let message = format!("{name} Nothing is copied from your environment into a yard.");
             let refusal = Refusal::new(RefusalKind::InvalidCommand, message);
-            return Err(refusal.with_hint("Give the value: `-e NAME=VALUE`."));
+            let hint = if argument.len() <= MAX_NAME
+                && ONE_PASSWORD.includes(&argument.to_ascii_uppercase())
+            {
+                ONE_PASSWORD_HINT
+            } else {
+                "Give the value: `-e NAME=VALUE`."
+            };
+            return Err(refusal.with_hint(hint));
         };
         given.push((name.to_owned(), value.to_owned()));
     }
@@ -1462,7 +1777,9 @@ fn launch(
     ready: Ready,
     lock: YardLock,
     throwaway: Option<Throwaway>,
+    mut waiting: Option<&mut Waiting>,
 ) -> SandyardResult<RunOutcome> {
+    let is_waited_for = waiting.is_some();
     let start = &ready.start;
     let goes_on = || throwaway.iter().for_each(Throwaway::goes_on);
     let taken_over = || {
@@ -1481,16 +1798,34 @@ fn launch(
         supervisor_spec_path: start.paths.run_spec_path(&start.run_id),
         socket_path: start.socket_path.clone(),
     };
+    let mut input_failed = false;
     let run = || {
+        if let Some(waiting) = waiting.as_deref_mut() {
+            waiting.listen()?;
+        }
         ensure_private_dir(&start.paths.runtime_dir)?;
         write_start_spec(start, &service.supervisor_spec_path)?;
+        if let Some(waiting) = waiting.as_deref_mut() {
+            let outcome = waiting.start_and_wait(start, &service, lock);
+            return outcome.map(ChannelOutcome::Outcome);
+        }
         start_yard_service(&service)?;
         let channel = handoff_yard_lock(&service.socket_path, lock)?;
-        connect_launcher_channel_detachable(channel, &ready.detach_keys, || {
-            tell(&start_message(&ready))
-        })
+        connect_launcher_channel_detachable(
+            channel,
+            &ready.detach_keys,
+            |state| tell(&start_message(&ready, &state)),
+            |e| {
+                input_failed = true;
+                Ok(AfterBrokenInput {
+                    words: texts::input_failed(e),
+                    tell_supervisor: true,
+                })
+            },
+        )
     };
-    let mut outcome = match run() {
+    let connected = run();
+    let mut outcome = match connected {
         Ok(ChannelOutcome::Detached) => {
             tell(&attach::detached_message(&start.run_id));
             goes_on();
@@ -1504,6 +1839,7 @@ fn launch(
             return Ok(RunOutcome::Finished(RunEnd {
                 reason: EndReason::TerminalClosed,
                 memory_cause: None,
+                memory_held: None,
                 exit_code: Some(0),
                 signal: None,
                 nono_audit: NonoAuditStatus::Unavailable {
@@ -1528,6 +1864,7 @@ fn launch(
         && was_taken_over(
             &start.paths.run_log_path(&start.run_id),
             &start.run_id,
+            start.mode,
             end.reason == EndReason::SupervisorError,
         )
     {
@@ -1553,6 +1890,9 @@ fn launch(
         }
         if let Some(end) = found.end {
             outcome = Ok(RunOutcome::Finished(end));
+            if let Some(waiting) = waiting.as_deref_mut() {
+                waiting.outcome_from_log = true;
+            }
         }
     }
     let (mut outcome, service) = settle(start, outcome);
@@ -1566,6 +1906,9 @@ fn launch(
     {
         outcome = Ok(RunOutcome::Finished(end));
         dropped.get_or_insert(Dropped::NotTold);
+        if let Some(waiting) = waiting {
+            waiting.outcome_from_log = true;
+        }
     }
     if let Ok(RunOutcome::Finished(end)) = &mut outcome {
         if let Some(dropped) = dropped {
@@ -1586,12 +1929,14 @@ fn launch(
             end.reason,
             EndReason::StartRefused | EndReason::CommandNotStarted | EndReason::TerminalClosed
         );
-        if !nothing_to_show && dropped != Some(Dropped::During) {
+        if !nothing_to_show && !is_waited_for && dropped != Some(Dropped::During) {
             short_report(&start.paths, &start.project, &start.layout.yard_id);
         }
-        if is_cut {
+        if (is_cut && !is_waited_for) || input_failed {
             // Without a code of its own, the launcher ends with 1. A script that saw a 0 would take
-            // the shortened output for the whole one. The message and the log have the true code.
+            // the shortened output for the whole one, or work on a part of the input for the whole
+            // work. The message and the log have the true code.
+            // A program that waits for a run asks how it ended, and its output is no part of that.
             end.exit_code = None;
         }
     }
@@ -1614,6 +1959,7 @@ fn taken_over_run_outcome(start: &SupervisorStartSpec) -> RunOutcome {
     RunOutcome::Finished(RunEnd {
         reason: EndReason::TerminalClosed,
         memory_cause: None,
+        memory_held: None,
         exit_code: Some(attach::TAKEN_OVER_EXIT_CODE),
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -1625,37 +1971,36 @@ fn taken_over_run_outcome(start: &SupervisorStartSpec) -> RunOutcome {
 }
 
 /// Second line of defence if the first launcher ever misses the `TakenOver` frame: check whether
-/// the supervisor already logged `Attached` while the run is still active, so `settle` never stops
-/// a yard that another terminal has taken over.
-fn was_taken_over(log: &Path, run: &RunId, wait_briefly: bool) -> bool {
+/// the supervisor logged `Attached`, so `settle` never stops another terminal's yard and the
+/// first launcher never claims that terminal's output was complete.
+fn was_taken_over(log: &Path, run: &RunId, mode: RunMode, lost_connection: bool) -> bool {
     let deadline = Instant::now()
-        + if wait_briefly {
+        + if lost_connection {
             Duration::from_secs(2)
         } else {
             Duration::ZERO
         };
     loop {
         let running = service_result(run).is_err_and(|e| e.kind == RefusalKind::YardRunning);
-        if !running {
-            return false;
-        }
         let events = read_run_log(log).map_or(Vec::new(), |entry| entry.events);
         let ended = events.iter().any(|e| matches!(e, LogEvent::End { .. }));
-        if ended {
-            return false;
-        }
-        if events
+        let attached = events
             .iter()
-            .any(|e| matches!(e, LogEvent::Attached { .. }))
-        {
-            return true;
-        }
+            .any(|e| matches!(e, LogEvent::Attached { .. }));
         let dropped = events.iter().any(|e| {
             matches!(
                 e,
                 LogEvent::Problem { message, .. } if message == texts::OUTPUT_DROPPED
             )
         });
+        if !running || ended {
+            // An unattended launcher can wake up to EOF after the new viewer got the end.
+            // When the supervisor had already let it go, keep the dropped-output report.
+            return mode == RunMode::Unattended && lost_connection && attached && !dropped;
+        }
+        if attached {
+            return true;
+        }
         if dropped || Instant::now() >= deadline {
             return false;
         }
@@ -1688,20 +2033,27 @@ pub(crate) fn short_report(
     tell(&format!("\n{text}"));
 }
 
-fn start_message(ready: &Ready) -> String {
+/// The list of servers is the one of the supervisor when it has changed since this command read it.
+fn start_message(ready: &Ready, state: &ReadyState) -> String {
     let start = &ready.start;
     let layout = &start.layout;
     // The supervisor has made the copy, and has given a new yard its final name by now.
     let name = layout.copy_meta_file.file_name().unwrap_or_default();
-    let copy = read_copy_metadata(&layout.yard_dir.join(name));
-    // Without a readable list, the message names such a file with the others that are not committed.
+    let copy = read_copy_metadata(&layout.yard_dir.join(name)).ok();
+    // Without a readable list, the start message omits the admitted list and leaves any file from
+    // the copy metadata's excluded list among the uncommitted files.
     let admitted = crate::admit::read_admissions(layout).unwrap_or_default();
-    let mut text = texts::start(&texts::Start {
+    let allowed_servers = state.servers.as_ref().unwrap_or(&ready.allowed_servers);
+    // An `allow` during the start can have cleared an exclusion, and then the list has the server.
+    let mut excluded = ready.excluded.clone();
+    excluded.retain(|entry| !allowed_servers.contains(&entry.server));
+    let excluded_notice = crate::rules::start_notice(&excluded, &ready.key_routes);
+    let details = texts::Start {
         run: &start.run_id,
         yard: &layout.yard_id,
         is_first: layout.staging_dir.is_some(),
         project: &start.project,
-        copy: copy.ok().as_ref(),
+        copy: copy.as_ref(),
         admitted: admitted.into_keys().collect(),
         preset: start
             .preset
@@ -1710,15 +2062,19 @@ fn start_message(ready: &Ready) -> String {
         other_program: ready.other_program.as_deref(),
         has_sign_in: ready.has_sign_in,
         preset_key: ready.preset_key.as_ref(),
+        model_route: ready.model_route.as_ref(),
+        model_turned_off: state.model_turned_off,
         key_routes: &ready.key_routes,
         push_route: ready.push_route,
-        allowed_servers: &ready.allowed_servers,
+        allowed_servers,
         rules: &start.effective_rules.rules,
         variables: &ready.variables,
         mode: start.mode,
         live: start.live,
-        excluded_notice: ready.excluded_notice.as_deref(),
-    });
+        sockets: state.sockets,
+        excluded_notice: excluded_notice.as_deref(),
+    };
+    let mut text = texts::start(&details, start.access.rm);
     // Right below the first line, so that the owner sees what the yard can read.
     let after_first = text.find('\n').map_or(text.len(), |end| end + 1);
     text.insert_str(after_first, &read_only_lines(&start.read_only));
@@ -1754,10 +2110,10 @@ fn read_only_lines(folders: &[PathBuf]) -> String {
 // The end
 // ---------------------------------------------------------------------------
 
-/// Whether an unattended run ended the connection without a last message. Then its supervisor was
+/// Whether a run that goes on alone ended the connection without a last message. Then its supervisor was
 /// killed, or it has let go of this launcher, because nobody took the output.
 fn was_cut_off(start: &SupervisorStartSpec, outcome: &SandyardResult<RunOutcome>) -> bool {
-    start.mode == RunMode::Unattended
+    start.mode.goes_on_alone()
         && matches!(
             outcome,
             Ok(RunOutcome::Finished(end))
@@ -1868,6 +2224,7 @@ pub(crate) fn search_log(
             } => Some(RunEnd {
                 reason,
                 memory_cause,
+                memory_held: None,
                 exit_code,
                 signal: None,
                 nono_audit,
@@ -1941,7 +2298,7 @@ fn settle(
     mut outcome: SandyardResult<RunOutcome>,
 ) -> (SandyardResult<RunOutcome>, Service) {
     let (run, paths) = (&start.run_id, &start.paths);
-    let unattended = start.mode == RunMode::Unattended;
+    let unattended = start.mode.goes_on_alone();
     // Only this launcher has lost its terminal. The run goes on without it.
     if unattended
         && let Ok(RunOutcome::Finished(end)) = &outcome
@@ -2659,6 +3016,51 @@ mod tests {
         }
     }
 
+    /// Every name that nono drops is refused before anything starts, and the 1Password names of
+    /// nono with the reason that nono drops them. The control: a name beside them passes.
+    #[test]
+    fn every_name_that_nono_drops_is_refused_first() {
+        for name in NONO_DROPS.exact {
+            let refused = refuse_variable(name, "1").unwrap_err();
+            assert!(refused.message.contains(name), "{}", refused.message);
+        }
+        for prefix in NONO_DROPS.prefixes {
+            let name = format!("{prefix}X");
+            assert!(refuse_variable(&name, "1").is_err(), "{name}");
+        }
+        for name in ["OP_CONNECT_HOST", "OP_SESSION_my", "op_session_x"] {
+            let refused = refuse_variable(name, "x.example").unwrap_err();
+            assert_eq!(
+                refused.message,
+                format!(
+                    "The variable {name} cannot be given with -e: nono, which starts every yard, \
+                     drops it from the environment of the yard, so the agent would never get it."
+                )
+            );
+        }
+        for name in ["OP_", "OP_A", "OP_VAULT", "op_vault", "oP_A", "OP_PROXY"] {
+            let refused = refuse_variable(name, "marker-private").unwrap_err();
+            assert!(refused.message.contains("1Password"), "{refused}");
+            assert!(!refused.to_string().contains("marker-private"));
+            assert_eq!(refused.hint.as_deref(), Some(ONE_PASSWORD_HINT));
+        }
+        for name in ["OPX_A", "OPTIONS", "SESSION_ID"] {
+            refuse_variable(name, "x").unwrap();
+        }
+    }
+
+    /// The list of [`NONO_DROPS`] was read in the source of one nono. Another one can drop more:
+    /// read `is_dangerous_env_var` of that version again, and then change the checksum here.
+    #[test]
+    fn the_names_that_nono_drops_were_read_for_the_pinned_nono() {
+        assert_eq!(
+            crate::nono::NONO_BINARY_SHA256,
+            NONO_DROPS_READ_FOR,
+            "nono {} is pinned: read its list of dropped variables again",
+            crate::nono::NONO_REQUIRED_VERSION
+        );
+    }
+
     #[test]
     fn given_variables_keep_their_order_and_refuse_a_name_twice() {
         let typed = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
@@ -2730,6 +3132,7 @@ mod tests {
             let known = Ok(RunOutcome::Finished(RunEnd {
                 reason,
                 memory_cause,
+                memory_held: None,
                 exit_code: None,
                 signal: None,
                 nono_audit: nono_audit.clone(),
@@ -2739,6 +3142,46 @@ mod tests {
             let end = end_that_was_not_told(&paths.run_log_path(&run_id), &known);
             let cause = end.map(|end| end.memory_cause);
             assert_eq!(cause, counts.then_some(written), "{memory_cause:?}");
+        }
+    }
+
+    #[test]
+    fn an_unattended_launcher_that_missed_takeover_cannot_claim_the_final_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let time = Timestamp::now();
+        // The launcher woke up to EOF after the service had already gone away.
+        for attached in [false, true] {
+            let run = new_run_id(&paths).unwrap();
+            let mut log = open_run_log(&paths, &run).unwrap();
+            let start = LogEvent::Start {
+                time,
+                run_id: run.clone(),
+                yard: YardId::new("yard-1").unwrap(),
+                preset: None,
+                version: "1".into(),
+                allowed_servers: Vec::new(),
+                limits: Default::default(),
+                shared_cpu_quota_percent: None,
+                rules_checksum: "0".into(),
+            };
+            record_event(&mut log, start).unwrap();
+            if attached {
+                record_event(&mut log, LogEvent::Attached { time }).unwrap();
+            }
+            let end = LogEvent::End {
+                time,
+                reason: EndReason::CommandExited,
+                memory_cause: None,
+                exit_code: Some(0),
+                nono_audit: NonoAuditStatus::Intact,
+            };
+            record_event(&mut log, end).unwrap();
+            assert_eq!(
+                was_taken_over(&log.path, &run, RunMode::Unattended, true),
+                attached
+            );
+            assert!(!was_taken_over(&log.path, &run, RunMode::WaitedFor, true));
         }
     }
 

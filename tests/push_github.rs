@@ -902,15 +902,18 @@ else:
         RefusalKind::UnsafeFolder
     );
 
-    // Root-owned directory (`/usr`) is refused (`unexpected owner`).
-    if fs::metadata("/usr").unwrap().uid() != fs::metadata(tmp.path()).unwrap().uid() {
+    // Even root cannot own the data folder. Name the owner who can change its permissions.
+    let owner = fs::metadata("/usr").unwrap().uid();
+    if owner != fs::metadata(tmp.path()).unwrap().uid() {
         let root_paths = SandyardPaths {
             yards_dir: PathBuf::from("/usr/yards"),
             ..SandyardPaths::with_base(tmp.path())
         };
+        let refusal = list_secrets(&root_paths).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::UnsafeFolder);
         assert_eq!(
-            list_secrets(&root_paths).unwrap_err().kind,
-            RefusalKind::UnsafeFolder
+            refusal.message,
+            format!("the owner {owner} can change the permissions of the folder \"/usr\"")
         );
     }
 }
@@ -3576,6 +3579,50 @@ fn a_stop_at_each_write_of_the_move_and_of_moving_the_key_finishes_on_the_next_r
 }
 
 #[test]
+fn switching_apps_keeps_the_old_yards_until_the_new_settings_are_written() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "switch");
+    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let project = identify_project(&dir).unwrap();
+    create_yard_folder(&owner.paths, &project, "one");
+    create_yard_folder(&owner.paths, &project, "two");
+    let key = owner.base.join("key.pem");
+    write_private_file(&key, &generate_throwaway_rsa_pem(false));
+    owner.push_on(100, Some(&key), false, &dir, None).unwrap();
+    let old = owner.number(&project, "two");
+    let args = [
+        "push",
+        "on",
+        "--app-id",
+        "200",
+        "--key-file",
+        key.to_str().unwrap(),
+        "--project",
+        dir.to_str().unwrap(),
+        "--yard",
+        "one",
+    ];
+    let stopped = owner.cli(&args, Some(2));
+    assert_eq!(stopped.status.code(), Some(99), "{stopped:?}");
+    assert_eq!(owner.route(&project, "two", Some(old)).unwrap().app_id, 100);
+    assert_eq!(owner.target(&project, "one").unwrap().unwrap().app_id, 100);
+
+    let done = owner.cli(&args, None);
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(owner.target(&project, "one").unwrap().unwrap().app_id, 200);
+    assert_eq!(owner.target(&project, "two").unwrap(), None);
+    let note = String::from_utf8(done.stderr).unwrap();
+    assert!(
+        note.contains("GitHub App 100") && note.contains("off for all other yards"),
+        "{note}"
+    );
+    let again = owner
+        .push_on(200, Some(&key), false, &dir, Some("one"))
+        .unwrap();
+    assert!(!again.contains("off for all other yards"), "{again}");
+}
+
+#[test]
 fn interrupted_push_on_never_revives_stale_yards() {
     let tmp = target_tempdir();
     for migrated in [true, false] {
@@ -3813,7 +3860,12 @@ fn another_project_cannot_reuse_a_stored_app_by_pressing_enter() {
         assert_eq!(fs::read(&settings).ok(), before);
         assert_eq!(owner.target(&project, "one").unwrap(), None);
 
-        owner.change(100, dir, GrantChange::Grant);
+        let said = owner.change(100, dir, GrantChange::Grant);
+        let next = format!(
+            "`sandyard push on --app-id 100 --project {}`",
+            shell_like(dir)
+        );
+        assert!(said.contains(&next), "{said}");
         owner.push_on(100, None, false, dir, None).unwrap();
         assert!(owner.target(&project, "one").unwrap().is_some());
         assert!(!owner.server.take_requests().is_empty());
@@ -3995,6 +4047,207 @@ fn unreadable_keys_require_explicit_replacement() {
     }
 }
 
+/// The plain key of Sandyard 0.2, in a store that now encrypts: `push on` with Enter stores it
+/// encrypted under the App's own name, and then no plain copy is left. Stopped after the new key
+/// was written, before or after the record, the next `push on` with Enter removes the old file.
+#[test]
+fn enter_leaves_no_plain_copy_of_a_key_of_0_2() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "old-plain");
+    let old = old_store(&owner, OldKey::PrivateFile);
+    move_app_store_with(&owner.paths, &mut std::io::sink()).unwrap();
+    let old_file = owner.data("secrets/github-app.private-key");
+    let record = owner.data("push/apps/100.json");
+    let plain = fs::read(&old_file).unwrap();
+    assert!(plain.starts_with(b"sandyard-secret-v1:raw\n"));
+    let moved = fs::read(&record).unwrap();
+    // The store is pinned by one key that is stored encrypted.
+    store_scoped_with_creds_bin(
+        &owner.paths,
+        SecretScope::ApiKey,
+        "model",
+        b"made-up-api-key-of-the-test",
+        &owner.mock,
+    )
+    .unwrap();
+    let new_file = owner.data("secrets/github-app.app.100");
+    let encrypted_and_same = || {
+        let written = fs::read(&new_file).unwrap();
+        assert!(written.starts_with(b"sandyard-secret-v1:systemd-creds\n"));
+        let key = load_app_key(&owner.paths, 100, &owner.mock).unwrap();
+        assert_eq!(key.as_bytes(), old.pem.as_slice());
+    };
+    // The control: before, the plain file is there and nothing else.
+    assert!(!new_file.exists());
+
+    owner.push_on(100, None, false, &old.a_dir, None).unwrap();
+    encrypted_and_same();
+    assert!(!old_file.exists(), "a plain copy is left");
+    let rec = load_scoped_app_record(&owner.paths, 100).unwrap().unwrap();
+    assert!(!rec.key_from_0_2);
+
+    // Stopped after the new key and the record were written.
+    write_private_file(&old_file, &plain);
+    owner.push_on(100, None, false, &old.a_dir, None).unwrap();
+    encrypted_and_same();
+    assert!(!old_file.exists(), "after a stop behind the record");
+
+    // Stopped after the new key, before the record.
+    write_private_file(&old_file, &plain);
+    write_private_file(&record, &moved);
+    assert!(
+        load_scoped_app_record(&owner.paths, 100)
+            .unwrap()
+            .unwrap()
+            .key_from_0_2
+    );
+    owner.push_on(100, None, false, &old.a_dir, None).unwrap();
+    encrypted_and_same();
+    assert!(!old_file.exists(), "after a stop before the record");
+    owner.route(&old.a, "a-one", None).unwrap();
+}
+
+/// A key of the App that was stored without encryption, as on Ubuntu 24.04, stops pushing once
+/// another key is stored encrypted after an upgrade to systemd 256. `push on` with Enter stores the
+/// same key again, encrypted, so the owner needs no new key, and nothing prints it.
+#[test]
+fn a_plain_app_key_in_a_store_that_now_encrypts_is_stored_again_without_a_new_key() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "upgraded");
+    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let a = identify_project(&dir).unwrap();
+    create_yard_folder(&owner.paths, &a, "one");
+    let key = owner.base.join("k.pem");
+    let pem = generate_throwaway_rsa_pem(false);
+    write_private_file(&key, &pem);
+    // Before the upgrade: this computer cannot encrypt.
+    let none = Path::new("/nonexistent/systemd-creds");
+    run_push_on_with(
+        &owner.paths,
+        Some("100"),
+        Some(&key),
+        false,
+        Some(&dir),
+        None,
+        none,
+        &owner.endpoint,
+        false,
+        &mut Cursor::new(b""),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let stored = owner.data("secrets/github-app.app.100");
+    assert!(
+        fs::read(&stored)
+            .unwrap()
+            .starts_with(b"sandyard-secret-v1:raw\n")
+    );
+    owner.route(&a, "one", None).unwrap();
+    // As the guide says, the owner deletes the file of the key.
+    fs::remove_file(&key).unwrap();
+
+    // After the upgrade, one key is stored encrypted, and the store is pinned to it.
+    store_scoped_with_creds_bin(
+        &owner.paths,
+        SecretScope::ApiKey,
+        "model",
+        b"made-up-api-key-of-the-test",
+        &owner.mock,
+    )
+    .unwrap();
+    // The control: the plain key is given to no yard any more.
+    assert_eq!(
+        owner.route(&a, "one", None).unwrap_err(),
+        "app-credentials-missing"
+    );
+    let err = load_app_key(&owner.paths, 100, &owner.mock).unwrap_err();
+    assert!(err.message.contains("unencrypted"), "{err:?}");
+
+    let said = owner.push_on(100, None, false, &dir, None).unwrap();
+    let written = fs::read(&stored).unwrap();
+    assert!(
+        written.starts_with(b"sandyard-secret-v1:systemd-creds\n"),
+        "{}",
+        String::from_utf8_lossy(&written[..40.min(written.len())])
+    );
+    assert_eq!(
+        load_app_key(&owner.paths, 100, &owner.mock)
+            .unwrap()
+            .as_bytes(),
+        pem.as_slice()
+    );
+    owner.route(&a, "one", None).unwrap();
+    // No line of the key is printed.
+    for line in String::from_utf8(pem).unwrap().lines() {
+        if line.len() > 16 {
+            assert!(!said.contains(line), "{said}");
+        }
+    }
+}
+
+/// A key of the App stored without encryption in a store that nothing has pinned yet: `push on`
+/// with Enter stores it encrypted once this computer can encrypt, and leaves it as it is while it
+/// cannot.
+#[test]
+fn enter_encrypts_a_plain_app_key_once_this_computer_can() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "unpinned");
+    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let key = owner.base.join("k.pem");
+    let pem = generate_throwaway_rsa_pem(false);
+    write_private_file(&key, &pem);
+    let none = Path::new("/nonexistent/systemd-creds");
+    let push_on = |creds: &Path, key_file: Option<&Path>| {
+        run_push_on_with(
+            &owner.paths,
+            Some("100"),
+            key_file,
+            false,
+            Some(&dir),
+            None,
+            creds,
+            &owner.endpoint,
+            key_file.is_none(),
+            &mut Cursor::new(b"\n"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    };
+    push_on(none, Some(&key)).unwrap();
+    fs::remove_file(&key).unwrap();
+    let stored = owner.data("secrets/github-app.app.100");
+    let plain = fs::read(&stored).unwrap();
+    assert!(plain.starts_with(b"sandyard-secret-v1:raw\n"));
+
+    // This computer cannot encrypt: Enter works, and the file stays the same.
+    push_on(none, None).unwrap();
+    assert_eq!(fs::read(&stored).unwrap(), plain);
+
+    // Now it can.
+    push_on(&owner.mock, None).unwrap();
+    let written = fs::read(&stored).unwrap();
+    assert!(
+        written.starts_with(b"sandyard-secret-v1:systemd-creds\n"),
+        "{}",
+        String::from_utf8_lossy(&written[..40.min(written.len())])
+    );
+    assert_eq!(
+        load_app_key(&owner.paths, 100, &owner.mock)
+            .unwrap()
+            .as_bytes(),
+        pem.as_slice()
+    );
+    // An encrypted key stays the one file that it is.
+    let ino = || {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&stored).unwrap().ino()
+    };
+    let before = ino();
+    push_on(&owner.mock, None).unwrap();
+    assert_eq!(ino(), before);
+}
+
 #[test]
 fn rotation_last_revoke_and_a_leftover_key_that_blocks_nothing() {
     let tmp = target_tempdir();
@@ -4072,6 +4325,55 @@ fn rotation_last_revoke_and_a_leftover_key_that_blocks_nothing() {
 }
 
 #[test]
+fn replacing_the_app_key_keeps_the_selected_project_and_yard() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "replacement");
+    let dir = init_named_git_project(
+        &owner.base,
+        "our project",
+        "https://github.com/atlas-shipyard/a.git",
+    );
+    let project = identify_project(&dir).unwrap();
+    create_yard_folder(&owner.paths, &project, "-one");
+    create_yard_folder(&owner.paths, &project, "two");
+    let key = owner.base.join("new key.pem");
+    write_private_file(&key, &generate_throwaway_rsa_pem(false));
+    owner
+        .push_on(100, Some(&key), false, &dir, Some("-one"))
+        .unwrap();
+    let number = owner.number(&project, "-one");
+    write_private_file(&key, &generate_throwaway_rsa_pem(true));
+    let err = owner
+        .push_on(100, Some(&key), false, &dir, Some("-one"))
+        .unwrap_err();
+    assert!(err.message.contains("different private key"), "{err:?}");
+    let hint = err.hint.unwrap();
+    assert!(hint.contains(&format!("sandyard push on --app-id 100 --key-file '{}' --replace-key --project '{}' --yard=-one`", key.display(), dir.display())), "{hint}");
+    let out = owner.cli(
+        &[
+            "push",
+            "on",
+            "--app-id",
+            "100",
+            "--key-file",
+            key.to_str().unwrap(),
+            "--replace-key",
+            "--project",
+            dir.to_str().unwrap(),
+            "--yard=-one",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(owner.number(&project, "-one"), number);
+    assert_eq!(owner.target(&project, "two").unwrap(), None);
+}
+
+#[test]
 fn revoking_the_old_app_names_the_app_that_still_serves_the_project() {
     let tmp = target_tempdir();
     let owner = Owner::new(tmp.path(), "two-apps");
@@ -4091,10 +4393,7 @@ fn revoking_the_old_app_names_the_app_that_still_serves_the_project() {
         said.contains("Pushing with GitHub App 200 is unchanged"),
         "{said}"
     );
-    assert!(
-        !said.contains("Running yards of this project stop pushing"),
-        "{said}"
-    );
+    assert!(!said.contains("stop pushing"), "{said}");
 
     let said = owner.change(200, &dir, GrantChange::Revoke);
     assert_eq!(
@@ -4340,14 +4639,19 @@ fn a_deleted_yard_takes_its_name_out_of_the_push_settings() {
     let refused = delete("one");
     assert_eq!(refused.status.code(), Some(REFUSAL_EXIT_CODE));
     let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(said.starts_with("sandyard: refused: yard-busy\n"), "{said}");
     assert!(
         said.contains("the settings of pushing") && said.contains("Nothing was deleted."),
         "{said}"
     );
-    assert!(
-        said.contains("sandyard push off --project") && said.contains("--yard one` and then"),
-        "{said}"
+    // By the time the owner tries again, the same name may belong to another yard.
+    let project = sandyard::escape::shell_name(dir.as_os_str().as_encoded_bytes());
+    let hint = format!(
+        "Run `sandyard push off --project {project} --yard one`. Before deleting anything, \
+         run `sandyard ls` to inspect your yards, choose the yard again, and run \
+         `sandyard delete --dry-run --yard=NAME` for a fresh preview.\n"
     );
+    assert!(said.ends_with(&hint), "{said}");
     assert!(owner.paths.yard_dir(&YardId::new("one").unwrap()).exists());
     assert_eq!(named_yards(&owner, &a), ["one", "two"]);
     drop(store);
@@ -4461,6 +4765,81 @@ fn a_yard_of_a_project_that_was_moved_away_loses_its_number_too() {
     );
     // The other yard is as it was.
     assert_eq!(owner.number(&a, "two"), old);
+}
+
+#[test]
+fn push_on_refuses_a_yard_that_cannot_name_a_branch() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "branch-name");
+    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let project = identify_project(&dir).unwrap();
+    let key = owner.base.join("key.pem");
+    write_private_file(&key, &generate_throwaway_rsa_pem(false));
+    for yard in ["build.lock", "v1..v2"] {
+        create_yard_folder(&owner.paths, &project, yard);
+        let err = owner
+            .push_on(100, Some(&key), false, &dir, Some(yard))
+            .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::InvalidCommand);
+        assert!(
+            err.message.contains(&format!("agent/{yard}/"))
+                && err.message.contains("no valid Git branch"),
+            "{err}"
+        );
+        assert!(owner.target(&project, yard).unwrap().is_none());
+        assert!(!owner.data("secrets/github-app.app.100").exists());
+    }
+    create_yard_folder(&owner.paths, &project, "v1.2");
+    owner
+        .push_on(100, Some(&key), false, &dir, Some("v1.2"))
+        .unwrap();
+    assert_eq!(owner.target(&project, "v1.2").unwrap().unwrap().app_id, 100);
+}
+
+#[test]
+fn a_project_wide_push_plan_warns_when_no_branch_can_use_the_yard_name() {
+    let tmp = target_tempdir();
+    let owner = Owner::new(tmp.path(), "branch-plan");
+    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let key = owner.base.join("key.pem");
+    write_private_file(&key, &generate_throwaway_rsa_pem(false));
+    let preview = |yard, push: &str, warn| {
+        let out = owner.cli(
+            &[
+                "run",
+                "--dry-run",
+                "--project",
+                dir.to_str().unwrap(),
+                "--yard",
+                yard,
+                "--",
+                "true",
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.contains(&format!("new yard {yard}")) && said.contains(&format!("Push: {push}\n")),
+            "{said}"
+        );
+        assert_eq!(said.contains("no valid Git branch"), warn, "{said}");
+        if warn {
+            assert!(
+                said.contains(&format!("agent/{yard}/")) && said.contains("pull requests"),
+                "{said}"
+            );
+        }
+    };
+    preview("build.lock", "off", false);
+    owner.push_on(100, Some(&key), false, &dir, None).unwrap();
+    preview("v1.2", "on", false);
+    preview("build.lock", "on", true);
+    preview("v1..v2", "on", true);
 }
 
 /// A preview writes nothing, so the name of a yard that was deleted by hand is still in the
@@ -4719,7 +5098,11 @@ fn a_token_of_the_rule_check_that_github_does_not_revoke_is_reported() {
 fn a_grant_removes_settings_that_a_stopped_revoke_left() {
     let tmp = target_tempdir();
     let owner = Owner::new(tmp.path(), "grant-settings");
-    let dir = init_named_git_project(&owner.base, "a", "https://github.com/atlas-shipyard/a.git");
+    let dir = init_named_git_project(
+        &owner.base,
+        "a's shop",
+        "https://github.com/atlas-shipyard/a.git",
+    );
     let a = identify_project(&dir).unwrap();
     let key = owner.base.join("k.pem");
     write_private_file(&key, &generate_throwaway_rsa_pem(false));
@@ -4741,6 +5124,9 @@ fn a_grant_removes_settings_that_a_stopped_revoke_left() {
     );
     assert_eq!(owner.target(&a, "one").unwrap(), None);
     let said = owner.change(100, &dir, GrantChange::Grant);
+    let folder = sandyard::escape::shell_name(dir.as_os_str().as_encoded_bytes());
+    let next = format!("`sandyard push on --app-id 100 --yard NAME --project {folder}`");
+    assert!(said.contains(&next), "{said}");
     assert!(
         said.contains("does not switch pushing on") && said.contains("three, two"),
         "{said}"

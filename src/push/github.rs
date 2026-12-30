@@ -54,6 +54,7 @@ use crate::yards::{
 
 pub(crate) use crate::push::apps::{
     ActivePushError, Permission, is_pushing_enabled_anywhere, is_pushing_enabled_for_project,
+    load_app_key_to_store_again,
 };
 pub use crate::push::apps::{
     AppGrant, ProjectPushConfig, PushTarget, StoredAppInfo, StoredScopedApp, change_app_grant,
@@ -640,6 +641,17 @@ struct PushOnCall<'a> {
     stderr: &'a mut dyn Write,
 }
 
+/// Yard names are more permissive than the branch names allowed by the Git route.
+pub(super) fn fits_branch_name(yard: &str) -> bool {
+    crate::push::guard::is_safe_ref(&format!("refs/heads/agent/{yard}/x"))
+}
+
+pub(crate) fn branch_name_warning(yard: &YardId) -> Option<String> {
+    (!fits_branch_name(yard.as_str())).then(|| {
+        format!("Yard {yard} cannot push or open pull requests because no valid Git branch can start with `agent/{yard}/`. Use a different yard name for pushing.")
+    })
+}
+
 fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
     make_process_non_dumpable()?;
     if c.replace_key && (c.app_id.is_none() || c.key_file.is_none()) {
@@ -651,7 +663,13 @@ fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
     note_leftovers(c.paths, c.stderr);
     let project_identity = identify_project_to_use(c.paths, &resolve_project_dir(c.project)?)?;
     let yard_folder = match c.yard {
-        Some(yard) => Some(hold_existing_yard(c.paths, &project_identity, yard)?),
+        Some(yard) => {
+            let folder = hold_existing_yard(c.paths, &project_identity, yard)?;
+            if let Some(message) = branch_name_warning(yard) {
+                return Err(Refusal::new(RefusalKind::InvalidCommand, message));
+            }
+            Some(folder)
+        }
         None => None,
     };
     let (owner, repo) = discover_project_github_repo(&record_place(&project_identity)?)?;
@@ -681,14 +699,17 @@ fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
             c.stderr,
         )?,
     };
-    if let Some(ref kf) = provided_key_file {
+    if !c.replace_key
+        && let Some(ref kf) = provided_key_file
+    {
         check_provided_key_before_github(
             c.paths,
             resolved_app_id,
             kf,
             &key_pem,
-            c.replace_key,
             c.creds_bin,
+            &project_identity,
+            c.yard,
         )?;
     }
 
@@ -2274,8 +2295,15 @@ pub fn check_project_workflows(worktree_root: &Path) -> SandyardResult<Vec<Strin
             .map_err(at(&entry_path))?;
 
         if let Some(reason) = workflow_runs_on_agent_branches(&content) {
+            let advice = if Some(reason) == agent_trigger_reason("push") {
+                "Exclude `agent/**` from pushes with `branches-ignore: ['agent/**']` or `branches: [main]`, or require approval for access to repository secrets."
+            } else if reason.contains("`pull_request`") {
+                "Branch filters on pull requests select the base branch. Keep repository secrets out of these jobs or require approval for access."
+            } else {
+                "Check whether jobs can run on `agent/**` and require approval for access to repository secrets."
+            };
             warnings.push(format!(
-                "workflow `.github/workflows/{}` {reason}; exclude `agent/**` (for example `branches-ignore: ['agent/**']` or `branches: [main]`) or gate repository secrets behind an approval environment.",
+                "workflow `.github/workflows/{}` {reason}. {advice}",
                 escape_control_chars(&file_name, false)
             ));
         }
@@ -3109,7 +3137,9 @@ fn prompt_private_key(
                 project,
                 explicit_project_arg,
             )),
-            KeyReuseState::CanReuse => Ok((load_app_key(paths, app_id, creds_bin)?, None)),
+            KeyReuseState::CanReuse => {
+                Ok((load_app_key_to_store_again(paths, app_id, creds_bin)?, None))
+            }
             KeyReuseState::NotStored => Err(Refusal::new(
                 RefusalKind::InvalidCommand,
                 "No private key file was given.",
@@ -4174,6 +4204,34 @@ mod tests {
             let said = parse_github_remote_url(address).unwrap_err().to_string();
             assert!(said.contains(shown), "{said}");
             assert!(!said.contains("one") && !said.contains("TWO"), "{said}");
+        }
+    }
+
+    #[test]
+    fn only_push_warnings_suggest_branch_filters() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".github/workflows");
+        fs::create_dir_all(&dir).unwrap();
+        let warning = |yaml: &str| {
+            fs::write(dir.join("ci.yml"), yaml).unwrap();
+            let mut warnings = check_project_workflows(project.path()).unwrap();
+            assert_eq!(warnings.len(), 1, "{yaml}");
+            warnings.pop().unwrap()
+        };
+        let push = warning("on: push\n");
+        assert!(push.contains("branches-ignore: ['agent/**']"), "{push}");
+        assert!(push.contains("branches: [main]"), "{push}");
+        for yaml in [
+            "on: pull_request\n",
+            "on:\n  pull_request:\n    branches: [main]\n",
+            "on:\n  pull_request:\n    branches-ignore: ['agent/**']\n",
+            "on: [push, pull_request]\n",
+        ] {
+            let text = warning(yaml);
+            assert!(!text.contains("branches-ignore:"), "{text}");
+            assert!(!text.contains("branches: [main]"), "{text}");
+            assert!(text.contains("base branch"), "{text}");
+            assert!(text.contains("approval"), "{text}");
         }
     }
 

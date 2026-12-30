@@ -52,12 +52,15 @@ use crate::{
     land::{self, Gone},
     nono::{KeptNono, locate_nono},
     offline,
-    printed::{here, in_project},
+    printed::{git_here, here, in_project},
     safe_git::{Input, SafeGit, offline_command},
     supervisor::{Step, finish_cleanup},
     types::*,
     wall::{PROJECT_SETTINGS, project_settings_file, protected_paths_for_run},
-    work::{Eye, Look, MAX_PLACES, REMOVE_WORKTREES, count, unfinished, work_lines},
+    work::{
+        Eye, Look, MAX_PLACES, Part, REMOVE_WORKTREES, count, delivery_advice, unfinished,
+        work_lines,
+    },
     yards::{self, write_copy_metadata},
 };
 
@@ -102,8 +105,8 @@ struct Update<'a> {
 }
 
 /// The caller holds the lock of the yard, and nothing runs in it. `scratch` belongs to this run.
-/// `tell` hears what has happened to the copy as soon as it has happened. Without a new commit there
-/// is nothing to say.
+/// `tell` hears what has happened to the copy as soon as it has happened. Even without a new
+/// commit an old copy can have reached its last start.
 pub fn update_copy(
     spec: &SupervisorStartSpec,
     scratch: &Path,
@@ -121,18 +124,31 @@ pub fn update_copy(
         };
         if !NAMES.into_iter().any(waits) || finish_exchange(layout).is_ok() {
             remove_unfinished(layout);
-            checkpoint::drop_oldest_kept(layout);
+            return true;
         }
+        false
     };
-    clean();
+    let ready = clean();
     let old = land::read_note(&layout.copy_meta_file)?;
     let (branch, head) = branch_and_commit(&old.place)?;
     checkpoint::tell_of_work(layout, &|kept| way_back(&old.place, &branch, kept), tell);
+    // Even when no commit needs to come in, the start message names today's uncommitted files.
+    let refresh = |mut note: CopyMetadata, missing: Vec<String>| {
+        if note.uncommitted_excluded != missing {
+            note.uncommitted_excluded = missing;
+            write_copy_metadata(&layout.copy_meta_file, &note)?;
+        }
+        Ok(())
+    };
     if branch == old.branch && head == old.base_commit && old.offers.is_empty() {
         if spec.resolve {
             tell(NOT_NEEDED);
         }
-        return Ok(());
+        let missing = crate::copy::left_out(&old.place)?;
+        if ready {
+            checkpoint::rotate_on_start(layout, &|kept| way_back(&old.place, &branch, kept), tell);
+        }
+        return refresh(old, missing);
     }
     let now = inspect_owner_repo(&spec.project)?;
     let mut update = Update {
@@ -151,13 +167,19 @@ pub fn update_copy(
             if spec.resolve {
                 (update.tell)(NOT_NEEDED);
             }
-            Ok(())
+            refresh(update.old, update.now.uncommitted_excluded)
         }
         Ok(false) => update.run(),
         Err(e) => Err(e),
     };
     // A failed cleanup is tried again at the next start.
-    finish_cleanup(clean);
+    if finish_cleanup(clean) && result.is_ok() {
+        checkpoint::rotate_on_start(
+            layout,
+            &|kept| way_back(&update.now.place, &branch, kept),
+            update.tell,
+        );
+    }
     result
 }
 
@@ -175,6 +197,13 @@ fn next_to(layout: &YardLayout, end: &str) -> PathBuf {
 /// before 0.5.
 const NAMES: [&str; 2] = [SWAP, ".new"];
 const SWAP: &str = ".swap";
+
+/// Whether this name in the folder of a yard is a note that waits until its copy is in place. Until it has
+/// its own place, the note of the copy can be about an older one.
+pub(crate) fn waits_for_its_copy(name: &str) -> bool {
+    let end = name.rsplit_once('.').map(|(_, end)| end);
+    name.starts_with("copy-") && matches!(end, Some(MERGED | FRESH))
+}
 
 /// Removes what no exchange needs any more. The caller has called [`finish_exchange`].
 pub(crate) fn remove_unfinished(layout: &YardLayout) {
@@ -215,7 +244,11 @@ fn is_waiting(path: &Path) -> SandyardResult<bool> {
     match found {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(at(path)(error(e))),
+        Err(e) => Err(Refusal::new(
+            RefusalKind::UnsafeFolder,
+            format!("Could not check {path:?}: {e}."),
+        )
+        .with_hint("Restore access to the disk or yard folder and run the command again.")),
     }
 }
 
@@ -249,6 +282,13 @@ pub(crate) fn finish_exchange(layout: &YardLayout) -> SandyardResult<()> {
         }
     }
     checkpoint::finish_dropping(layout);
+    // An undo may also have prepared the admissions that go with the restored copy.
+    let admitted = waiting(layout, &layout.copy_dir, "admitted")?;
+    if is_waiting(&admitted)? {
+        fs::rename(&admitted, next_to(layout, ".admitted"))
+            .map_err(error)
+            .map_err(at(&admitted))?;
+    }
     for (names, end) in NAMES.into_iter().flat_map(|n| [(n, MERGED), (n, FRESH)]) {
         let meta = waiting_as(names, layout, &layout.copy_dir, end)?;
         if !is_waiting(&meta)? {
@@ -288,6 +328,7 @@ pub(crate) fn leaves(
     let is_place = |path: &Path| places.iter().any(|place| path.starts_with(place));
     let list = "ls-files -z --others --ignored --exclude-standard --directory";
     let list: Vec<_> = list.split(' ').collect();
+    offline::nothing_keeps_git_waiting(&eye.open()?, Part::Files, &offline::until(eye.time_limit))?;
     let answer = eye.answer(&list, |reader| offline::bounded(reader, MAX_LIST))?;
     if answer.status_code != 0 {
         return Err(Refusal::new(
@@ -688,6 +729,10 @@ impl Update<'_> {
             self.protected.push(PROJECT_SETTINGS.into());
         }
         let (layout, new) = (&self.spec.layout, &self.duplicate());
+        // The script opens files of the agent in the duplicate, which has the same ones. Here the refusal
+        // names the place in the copy.
+        let copy = self.open(&layout.copy_dir)?;
+        offline::nothing_keeps_git_waiting(&copy, Part::Files, &offline::until(TIME))?;
         let branch = format!("refs/heads/{}", self.now.branch);
         let file = next_to(layout, &format!("{SWAP}-bundle"));
         let base = &self.old.base_commit;
@@ -714,7 +759,9 @@ impl Update<'_> {
             .create(new)
             .map_err(error)
             .map_err(at(new))?;
-        let plan = OfflinePlan::Duplicate(self.open(&layout.copy_dir)?);
+        let source = File::from(copy.as_fd().try_clone_to_owned().map_err(error)?);
+        let locks = crate::starter::import_locks(&source);
+        let plan = OfflinePlan::Duplicate(copy);
         let copied = self.offline(plan, new, vec![], |reader| {
             offline::bounded(reader, MAX_LIST)
         })?;
@@ -764,6 +811,8 @@ impl Update<'_> {
         ]
         .map(Into::into)
         .into();
+        command.push(locks.len().to_string().into());
+        command.extend(locks.into_iter().map(PathBuf::into_os_string));
         command.extend(offline_command(&[
             "-c",
             "maintenance.auto=false",
@@ -1025,7 +1074,12 @@ impl Update<'_> {
                 )));
             }
         }
-        let mut words = vec!["log", "--no-show-signature", "--format=%H %s"];
+        let mut words = vec![
+            "log",
+            "--no-show-signature",
+            "--no-mailmap",
+            "--format=%H %s",
+        ];
         words.extend(&back);
         // The old copy does not know the owner's present commit.
         words.extend(["--not", &self.now.head_commit, "--"]);
@@ -1126,6 +1180,12 @@ impl Update<'_> {
         if self.bring_back(lost.as_ref())? {
             return Ok(());
         }
+        // A fresh copy drops the current admissions. Their bytes can still be in the yard's
+        // home, so save the checksums for warnings before the exchange can be interrupted.
+        if !admitted.is_empty() {
+            let state = crate::folders::anchor(&layout.yard_dir)?;
+            crate::admit::remember(&state, layout, &admitted)?;
+        }
         let holds = Holds::new(look.unnamed, &gone.ignored, &gone.empty);
         let new = next_copy(layout);
         let meta = next_to(layout, &format!("{SWAP}-next.json"));
@@ -1133,6 +1193,8 @@ impl Update<'_> {
         // This is about the owner's project, and not about the copy.
         made.landing_started = self.old.landing_started.clone();
         made.landing_unsure = self.old.landing_unsure.clone();
+        // `ls` looks whether that has landed on its own branch.
+        made.finished_review = self.next_note().finished_review;
         (self.after)(Step::Duplicated)?;
         let mut news = format!(
             "{} The agent had no work of its own, so it has a new copy now.",
@@ -1140,9 +1202,9 @@ impl Update<'_> {
         );
         if !holds.is_nothing() {
             let note = waiting(layout, &new, KEPT)?;
-            let (_, others) = checkpoint::prepare_keeping(layout, &note, holds.clone(), false)
+            let (kept, _) = checkpoint::prepare_keeping(layout, &note, holds.clone(), false)
                 .map_err(|e| self.not_kept(e))?;
-            news += &self.keeps(&holds, &others);
+            news += &self.keeps(&kept);
         }
         if !admitted.is_empty() {
             let end = if holds.is_nothing() { " " } else { "\n" };
@@ -1151,6 +1213,9 @@ impl Update<'_> {
                 here("sandyard admit"),
                 names(admitted.keys().map(|name| name.as_bytes()), false)
             );
+        }
+        for line in delivery_advice(&look.deliveries) {
+            news += &format!("\n{line}.");
         }
         if self.spec.resolve {
             news += &format!("\n{NOT_NEEDED}");
@@ -1161,6 +1226,9 @@ impl Update<'_> {
         {
             // The owner hears it once, so the new copy knows nothing of that landing. This is at the
             // end, because it ends with a command.
+            // The old copy still records the original commits. A rewrite that
+            // kept their tree needs no recovery command for that copy.
+            Some(_) if !holds.is_nothing() && checkpoint::tree_arrived(&self.old) => {}
             Some((lost, way)) => {
                 news += &format!(
                     "\nThe new copy does not have {}.\nThis command in your project gives you a \
@@ -1256,9 +1324,10 @@ impl Update<'_> {
         Ok(true)
     }
 
-    /// What the owner hears about an old copy that is kept, and about the one that goes next.
-    fn keeps(&self, holds: &Holds, others: &[Kept]) -> String {
-        let undo = here("sandyard undo");
+    /// What the owner hears as soon as the old copy has changed places with the new one.
+    fn keeps(&self, kept: &Kept) -> String {
+        let holds = &kept.holds;
+        let undo = kept.undo();
         let mut text = format!(" The old copy is kept, because it holds {}. ", holds.text());
         text += &match self.now.branch == self.old.branch {
             true => format!(
@@ -1271,15 +1340,13 @@ impl Update<'_> {
                     false => String::new(),
                 };
                 format!(
-                    "{first}To get it back, run `git switch {}` and then `{undo}`.",
-                    to_branch(&self.now.place, &self.old.branch, &self.old.base_commit)
+                    "{first}To get it back, run `{}` and then `{undo}`.",
+                    switch_to(&self.now.place, &self.old.branch, &self.old.base_commit)
                 )
             }
         };
         text += " What the agent's copy holds by then is kept in the same way.";
-        text + &checkpoint::about_others(holds, others, &|kept| {
-            way_back(&self.now.place, &self.now.branch, kept)
-        })
+        text
     }
 
     /// Without its note nobody could find the old copy again.
@@ -1414,9 +1481,12 @@ impl Update<'_> {
             let more = if !has_branch(&self.now.place, old) {
                 format!(
                     "\nIf you have only renamed that branch, give it its old name back instead:\n  \
-                     git branch -m {} {}",
-                    shell_word(now),
-                    shell_word(old)
+                     {}",
+                    git_here(&format!(
+                        "branch -m {} {}",
+                        shell_word(now),
+                        shell_word(old)
+                    ))
                 )
             } else if land::is_in_another_worktree(&self.now.place, old) {
                 format!("\n{}", land::IN_ANOTHER_WORKTREE)
@@ -1425,10 +1495,10 @@ impl Update<'_> {
             };
             format!(
                 "To land that work, go back to its branch, and run `{}` and `{}` there:\n  \
-                 git switch {}{more}\n{}",
+                 {}{more}\n{}",
                 here("sandyard diff"),
                 here("sandyard land"),
-                to_branch(&self.now.place, &self.old.branch, &self.old.base_commit),
+                switch_to(&self.now.place, &self.old.branch, &self.old.base_commit),
                 new_yard()
             )
         };
@@ -1586,12 +1656,12 @@ fn has_branch(place: &RecordedPlace, branch: &str) -> bool {
     there.is_ok_and(|there| there.status_code == 0)
 }
 
-/// What `git switch` needs to go back to the branch of an old copy, also when that branch is gone.
-fn to_branch(place: &RecordedPlace, old: &str, base: &str) -> String {
-    match has_branch(place, old) {
-        true => shell_word(old),
-        false => format!("-c {} {base}", shell_word(old)),
-    }
+/// The command that goes back to the branch of an old copy, also when that branch is gone.
+fn switch_to(place: &RecordedPlace, old: &str, base: &str) -> String {
+    git_here(&match has_branch(place, old) {
+        true => format!("switch {}", shell_word(old)),
+        false => format!("switch -c {} {base}", shell_word(old)),
+    })
 }
 
 /// How an old copy comes back while the owner is on the branch `present`. Goes on after "To get it back, ".
@@ -1599,8 +1669,8 @@ fn way_back(place: &RecordedPlace, present: &str, kept: &Kept) -> String {
     match kept.branch == present {
         true => format!("run `{}`", kept.undo()),
         false => format!(
-            "run `git switch {}` and then `{}`",
-            to_branch(place, &kept.branch, &kept.base),
+            "run `{}` and then `{}`",
+            switch_to(place, &kept.branch, &kept.base),
             kept.undo()
         ),
     }
@@ -1625,12 +1695,16 @@ fn names<'a>(files: impl Iterator<Item = &'a [u8]>, more: bool) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::folders::ensure_private_dir;
+    use crate::ls::Moment;
+    use crate::work::tests::Trap;
     use crate::yards::{self, YardLock};
     use std::{
         cell::Cell,
-        os::unix::fs::PermissionsExt,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
         panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         process::Command,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        time::Instant,
     };
 
     thread_local! {
@@ -1703,6 +1777,59 @@ pub(crate) mod tests {
             stdout: read(&mut &output.stdout[..])?,
             stderr: output.stderr,
         })
+    }
+
+    #[test]
+    fn generated_update_names_keep_one_line_each() {
+        let mut inputs = crate::generated::Inputs::new();
+        for i in 0..256 {
+            let mut file = format!("file-{i}\n").into_bytes();
+            file.extend(inputs.bytes());
+            inputs.case(&file);
+            let line = names(std::iter::once(file.as_slice()), false);
+            assert!(line.starts_with(&format!("\n  file-{i}\\n")));
+            crate::generated::plain(&line[1..]);
+            assert_eq!(line[3..], escape_untrusted(&file, 300));
+        }
+        for count in 0..=MAX_SHOWN + 4 {
+            let mut files = vec![Vec::new()];
+            let mut widths = Vec::new();
+            for i in 0..count {
+                let width = inputs.pick(&[20, 299, 300, 301, 320]);
+                let mut name = format!("file-{i}\n").into_bytes();
+                name.push(0xff);
+                name.resize(width - 4, b'x');
+                files.push(name);
+                widths.push(width);
+            }
+            for more in [true, false] {
+                inputs.case((&widths, more));
+                let text = names(files.iter().map(Vec::as_slice), more);
+                let mut lines = text.split('\n');
+                assert_eq!(lines.next(), Some(""));
+                for (i, &width) in widths.iter().take(MAX_SHOWN).enumerate() {
+                    inputs.case((i, width, more));
+                    let line = lines.next().unwrap();
+                    crate::generated::plain(line);
+                    let mut expected = format!(r"file-{i}\n\xff");
+                    expected.push_str(&"x".repeat(width.min(300) - expected.len()));
+                    if width > 300 {
+                        expected += &format!("\\…({} more bytes)", width - 300);
+                    }
+                    assert_eq!(line[2..], expected);
+                }
+                inputs.case((count, more));
+                if more {
+                    assert_eq!(lines.next(), Some("  and more"));
+                } else if count > MAX_SHOWN {
+                    assert_eq!(
+                        lines.next().unwrap(),
+                        format!("  and {} more", count - MAX_SHOWN)
+                    );
+                }
+                assert_eq!(lines.next(), None);
+            }
+        }
     }
 
     pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
@@ -1980,8 +2107,12 @@ pub(crate) mod tests {
                 let kept = format!("The old copy is kept, because it holds {holds}. ");
                 assert!(news.contains(&kept), "{news}");
                 let way = match change {
-                    Change::Branch(_) => "run `git switch main` and then `sandyard undo`.",
-                    Change::Rewrite(_) => "`sandyard undo` brings it back, but the next start on",
+                    Change::Branch(_) => {
+                        "run `git switch --no-overwrite-ignore main` and then `sandyard undo --checkpoint 000001`."
+                    }
+                    Change::Rewrite(_) => {
+                        "`sandyard undo --checkpoint 000001` brings it back, but the next start on"
+                    }
                 };
                 assert!(news.contains(way), "{news}");
                 let present = " What the agent's copy holds by then is kept in the same way.";
@@ -2031,7 +2162,7 @@ pub(crate) mod tests {
         let news = case.start();
         let next = "Sandyard keeps at most 2 old copies that hold no work, so the next one takes the place of the one \
                     from the branch \"main\", with 1 entry that Git ignores (\"build/\"). To get that \
-                    one back first, run `git switch main` and then `sandyard undo --checkpoint 000003`.";
+                    one back first, run `git switch --no-overwrite-ignore main` and then `sandyard undo --checkpoint 000003`.";
         assert!(news.ends_with(next), "{news}");
         fs::create_dir_all(case.copy().join("ideas")).unwrap();
         case.change(Change::Rewrite("Again"));
@@ -2042,7 +2173,7 @@ pub(crate) mod tests {
         assert!(
             news.ends_with(
                 "from the branch \"b\", with 1 empty folder (\"plans/later\"). To get that one back \
-                 first, run `git switch b` and then `sandyard undo --checkpoint 000004`."
+                 first, run `git switch --no-overwrite-ignore b` and then `sandyard undo --checkpoint 000004`."
             ),
             "{news}"
         );
@@ -2058,6 +2189,70 @@ pub(crate) mod tests {
         case.change(Change::Branch("d"));
         case.start();
         assert_eq!(Case::names(&store), left);
+    }
+
+    /// The owner may stand in another repository, so each command for Git names the project too.
+    #[test]
+    fn the_way_back_names_the_project_when_the_owner_has() {
+        let case = Case::new();
+        let named = Path::new("/the owner's project");
+        let word = crate::escape::shell_name(named.as_os_str().as_encoded_bytes());
+        assert_ne!(word, named.to_str().unwrap());
+        let git_there = |words: &str| format!("`git -C {word} {words}`");
+        crate::printed::in_project_path(named, || {
+            case.leave(What::Ignored);
+            case.change(Change::Branch("b"));
+            let news = case.start();
+            let way = format!(
+                "To get it back, run {} and then `sandyard undo",
+                git_there("switch --no-overwrite-ignore main")
+            );
+            assert!(news.contains(&way), "{news}");
+
+            case.leave(What::Empty);
+            case.change(Change::Branch("c"));
+            let news = case.start();
+            let way = format!(
+                "To get that one back first, run {} and then `sandyard undo",
+                git_there("switch --no-overwrite-ignore main")
+            );
+            assert!(news.contains(&way), "{news}");
+
+            fs::write(case.copy().join("new"), "work").unwrap();
+            case.change(Change::Branch("d"));
+            // The lines for the shell, except for those of Sandyard and with the marks of the others.
+            let commands = || {
+                let hint = case.start_until(None).1.unwrap().hint.unwrap();
+                let lines = hint.lines().filter_map(|line| line.strip_prefix("  "));
+                let lines = lines.filter(|line| !line.starts_with("sandyard "));
+                lines.map(|line| format!("`{line}`")).collect::<Vec<_>>()
+            };
+            assert_eq!(commands(), [git_there("switch --no-overwrite-ignore c")]);
+            let base = case.meta().base_commit;
+            git(&case.owner, &["branch", "-qD", "c"]);
+            let gone = [
+                format!("switch --no-overwrite-ignore -c c {base}"),
+                "branch -m d c".to_owned(),
+            ];
+            assert_eq!(commands(), gone.map(|words| git_there(&words)));
+        });
+    }
+
+    #[test]
+    fn delivered_history_of_admissions_survives_recovery_after_the_swap() {
+        let case = Case::new();
+        let sum = hex(&Sha256::digest("beta"));
+        fs::write(case.copy().join("sample.txt"), "beta").unwrap();
+        case.write_admitted(&format!("{{\"sample.txt\":[\"{sum}\"]}}"));
+        case.change(Change::Branch("next"));
+        let (news, refusal) = case.start_until(Some((End::Kill, Step::Exchanged)));
+        assert!(refusal.is_some() && news.contains("admitted"), "{news}");
+        let layout = &case.spec.layout;
+        finish_exchange(layout).unwrap();
+        finish_exchange(layout).unwrap();
+        assert!(read_admissions(layout).unwrap().is_empty());
+        let old = crate::admit::for_warnings(layout).unwrap();
+        assert_eq!(old.get("sample.txt"), Some(&vec![sum]));
     }
 
     /// A start ends at each step, once with an error and once as after a kill. The old copy is whole at
@@ -2217,8 +2412,18 @@ pub(crate) mod tests {
             assert!(mark.exists(), "{end} is gone: {result:?}");
             let refusal = result.unwrap_err();
             assert!(
-                refusal.message.contains("Input/output error"),
+                refusal.message.contains(&format!("{mark:?}"))
+                    && refusal.message.contains("Input/output error"),
                 "{refusal:?}"
+            );
+            let hint = refusal.hint.as_deref().expect("next step after disk error");
+            assert!(
+                hint.contains("Restore access") && hint.contains("run the command again"),
+                "{hint}"
+            );
+            assert!(
+                !hint.contains("delete") && !hint.contains("discard"),
+                "{hint}"
             );
             case.start();
             assert_eq!(case.meta().branch, "other");
@@ -2489,9 +2694,9 @@ pub(crate) mod tests {
             is_refused(land::is_landed(&note).unwrap_err());
             let hint = is_refused(land::finish_locked(layout, &case.lock).unwrap_err());
             let way = format!(
-                "for example from a backup. If you have none, `sandyard delete --force --yard {}` deletes \
-                 the yard with all its work.",
-                layout.yard_id
+                "for example from a backup. If you have no backup, deletion with `--force` loses \
+                 all the work in the yard. {}",
+                crate::printed::CHOOSE_AGAIN
             );
             assert!(hint.unwrap().ends_with(&way), "{name}");
             is_refused(case.start_until(None).1.unwrap());
@@ -2500,35 +2705,92 @@ pub(crate) mod tests {
         }
     }
 
+    impl Case {
+        /// What the offline service leaves for `diff`: a new folder with the agent's commits. Like the real
+        /// one, it finds the owner's commits in the project.
+        fn receive(&self) -> HandoverSummary {
+            let repo = &self.spec.layout.review_repo_dir;
+            if repo.exists() {
+                fs::remove_dir_all(repo).unwrap();
+            }
+            ensure_private_dir(repo).unwrap();
+            git(repo, &["init", "-q", "--bare", "--template="]);
+            let objects = format!("{}\n", self.owner.join(".git/objects").display());
+            fs::create_dir_all(repo.join("objects/info")).unwrap();
+            fs::write(repo.join("objects/info/alternates"), objects).unwrap();
+            let copy = self.copy().to_str().unwrap();
+            git(repo, &["fetch", "-q", copy, "HEAD:refs/heads/review"]);
+            let base = self.meta().base_commit;
+            git(repo, &["update-ref", "refs/heads/base", &base]);
+            HandoverSummary {
+                review_repo_dir: repo.clone(),
+                base_commit: base,
+                head_commit: git(repo, &["rev-parse", "review"]),
+                commit_count: 1,
+                uncommitted_count: 0,
+                more_uncommitted: false,
+                left_behind: vec![],
+                other_branch_count: 0,
+                worktrees: Default::default(),
+                left: Default::default(),
+                given: vec![],
+                admitted: Default::default(),
+                unpacked_bytes: 4,
+                folder_mark: crate::handover::mark_folder(repo).unwrap(),
+            }
+        }
+
+        /// A `diff` that writes to `out`.
+        fn diff_to(&self, out: &mut impl io::Write) -> SandyardResult<ReviewReport> {
+            let note = &self.spec.layout.copy_meta_file;
+            crate::report::show_and_record(note, &self.receive(), out)
+        }
+
+        fn diff(&self) {
+            self.diff_to(&mut Vec::new()).unwrap();
+        }
+
+        /// The same number as `ls`, from plain Git: what the agent has and the owner's branch does not.
+        fn plain(&self) -> Option<u64> {
+            let count = ["rev-list", "--count", "HEAD", "--not", &self.head()];
+            Some(git(self.copy(), &count).parse().unwrap())
+        }
+
+        /// The agent takes its last commit back, and nothing in its copy knows it any more.
+        fn agent_drops_its_commit(&self) {
+            git(self.copy(), &["reset", "-q", "--hard", "HEAD~"]);
+            fs::remove_file(self.copy().join(".git/ORIG_HEAD")).unwrap();
+            git(self.copy(), &["reflog", "expire", "--expire=now", "--all"]);
+            git(self.copy(), &["prune", "--expire=now"]);
+            assert!(!self.look().has_work());
+        }
+    }
+
     fn unlanded(case: &Case) -> Option<u64> {
         crate::ls::collect_yards(&case.spec.paths).unwrap().yards[0].unlanded_commits
     }
 
-    /// The receiving repository still holds the last diff. Its tip landed on main only.
+    /// The receiving repository still holds the last diff. Its tip landed on main only, and the agent has a
+    /// new copy without work on another branch.
     fn landed_on_main() -> Case {
         let case = Case::new();
-        let base = case.head();
         git(&case.owner, &["branch", "other"]);
         let tip = make(case.copy(), "work", "new\n");
-        let repo = &case.spec.layout.review_repo_dir;
-        ensure_private_dir(repo).unwrap();
-        git(repo, &["init", "-q", "--bare", "--template="]);
-        git(
-            repo,
-            &["fetch", "-q", case.copy().to_str().unwrap(), "main:review"],
-        );
-        git(repo, &["update-ref", "refs/heads/base", &base]);
-        assert_eq!(unlanded(&case), Some(1));
+        assert_eq!(unlanded(&case), None);
+        case.diff();
+        assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
         assert_eq!(case.land(), tip);
-        assert_eq!(unlanded(&case), Some(0));
+        assert_eq!((unlanded(&case), case.plain()), (Some(0), Some(0)));
 
         git(&case.owner, &["switch", "-q", "other"]);
         case.start();
         assert_eq!(case.look().commits, 0);
+        assert_eq!((unlanded(&case), case.plain()), (Some(0), Some(0)));
         case
     }
 
-    fn offer_again(case: &Case) -> HandoverSummary {
+    /// The agent has the commit on the other branch too, the very same one.
+    fn offer_again(case: &Case) {
         let repo = &case.spec.layout.review_repo_dir;
         git(
             case.copy(),
@@ -2536,53 +2798,78 @@ pub(crate) mod tests {
         );
         git(case.copy(), &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
         assert_eq!(case.look().commits, 1);
-        HandoverSummary {
-            review_repo_dir: repo.clone(),
-            base_commit: case.head(),
-            head_commit: git(case.copy(), &["rev-parse", "HEAD"]),
-            commit_count: 1,
-            uncommitted_count: 0,
-            more_uncommitted: false,
-            left_behind: vec![],
-            other_branch_count: 0,
-            worktrees: Default::default(),
-            left: Default::default(),
-            given: vec![],
-            admitted: Default::default(),
-            unpacked_bytes: 4,
-        }
     }
 
     #[test]
-    fn ls_keeps_the_count_when_a_merge_invalidates_the_review() {
+    fn ls_does_not_count_after_a_merge_that_no_diff_has_shown() {
         let case = landed_on_main();
-        let offer = offer_again(&case);
-        crate::report::show_and_record(&case.spec.layout.copy_meta_file, &offer, &mut Vec::new())
-            .unwrap();
-        assert_eq!(unlanded(&case), Some(1));
+        let landed = case.meta().finished_review.unwrap();
+        offer_again(&case);
+        case.diff();
+        let again = case.meta().finished_review.unwrap();
+        assert_eq!(again.end, landed.end);
+        assert_eq!(again.branch, "other");
+        assert_ne!(again.mark, landed.mark);
+        assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
         make(&case.owner, "owner", "new\n");
         assert_eq!(case.start_until(None).1, None);
         assert_eq!(case.meta().reviewed_commit, None);
+        // One of them is the merge, which no `diff` has shown yet.
         assert_eq!(case.look().commits, 2);
-        assert_eq!(unlanded(&case), Some(1));
+        assert_eq!((unlanded(&case), case.plain()), (None, Some(2)));
     }
 
+    /// Takes everything, and breaks only at the flush after the last line.
+    struct BrokenFlush(bool);
+
+    impl io::Write for BrokenFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 |= String::from_utf8_lossy(bytes).contains("End of the commits");
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self.0 {
+                true => Err(io::ErrorKind::BrokenPipe.into()),
+                false => Ok(()),
+            }
+        }
+    }
+
+    /// The folder and the note have the same commits then as after the `diff` before. Only the mark says
+    /// that they do not belong together.
     #[test]
-    fn ls_keeps_the_count_when_diff_cannot_write_the_review() {
+    fn ls_does_not_count_after_a_diff_that_could_not_write_the_review() {
+        let failed = |case: &Case| {
+            let before = case.meta();
+            let mut out = BrokenFlush(false);
+            let error = case.diff_to(&mut out).unwrap_err();
+            assert_eq!(error.kind, RefusalKind::OutputFailed);
+            assert!(out.0, "it failed before its last line");
+            before
+        };
         let case = landed_on_main();
-        let before = case.meta();
-        let offer = offer_again(&case);
-        let mut full = &mut [][..];
-        let error =
-            crate::report::show_and_record(&case.spec.layout.copy_meta_file, &offer, &mut full)
-                .unwrap_err();
-        assert_eq!(error.kind, RefusalKind::OutputFailed);
+        offer_again(&case);
+        let before = failed(&case);
         assert_eq!(case.meta(), before);
+        assert_eq!(unlanded(&case), None);
+
+        let case = Case::new();
+        make(case.copy(), "work", "new\n");
+        case.diff();
         assert_eq!(unlanded(&case), Some(1));
+        let before = failed(&case).finished_review.unwrap();
+        assert_eq!(case.meta().finished_review.as_ref(), Some(&before));
+        let repo = &case.spec.layout.review_repo_dir;
+        let refs = git(repo, &["rev-parse", "base", "review"]);
+        assert_eq!(refs, format!("{}\n{}", case.head(), before.end));
+        assert_eq!(unlanded(&case), None);
+        case.diff();
+        assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
     }
 
     #[test]
-    fn ls_keeps_the_count_for_an_unconfirmed_landing() {
+    fn ls_does_not_count_while_a_landing_is_not_sure() {
         let case = landed_on_main();
         for (on_disk, unsure) in [(false, true), (false, false), (true, true)] {
             case.change_note(|note| {
@@ -2590,19 +2877,335 @@ pub(crate) mod tests {
                 landing.on_disk = on_disk;
                 note.landing_unsure = unsure.then(|| landing.to.clone());
             });
-            assert_eq!(unlanded(&case), Some(1), "{on_disk} {unsure}");
+            let expected = (!unsure).then_some(0);
+            assert_eq!(unlanded(&case), expected, "{on_disk} {unsure}");
         }
     }
 
+    /// Only a `diff` brings a new number.
     #[test]
-    fn ls_keeps_the_count_when_new_work_precedes_the_next_diff() {
+    fn ls_does_not_count_after_work_that_no_diff_has_shown() {
         let case = landed_on_main();
         let before = case.meta();
         let new = make(case.copy(), "other", "work\n");
         assert_ne!(new, before.landed.as_ref().unwrap().to);
         assert_eq!(case.look().commits, 1);
         assert_eq!(case.meta(), before);
+        assert_eq!((unlanded(&case), case.plain()), (None, Some(1)));
+        case.diff();
+        assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
+    }
+
+    /// The agent has no work of its own then, and nobody has landed what the last `diff` has shown.
+    #[test]
+    fn ls_does_not_count_when_a_new_copy_comes_after_a_review_that_waits() {
+        for (change, is_old) in [
+            (Change::Branch("other"), false),
+            (Change::Rewrite("Again"), false),
+            (Change::Branch("other"), true),
+        ] {
+            let case = Case::new();
+            let shown = make(case.copy(), "work", "new\n");
+            case.diff();
+            assert_eq!(unlanded(&case), Some(1));
+            if is_old {
+                // What 0.5 has written.
+                case.change_note(|note| note.finished_review = None);
+            }
+            case.agent_drops_its_commit();
+            case.change(change);
+            let news = case.start();
+            assert!(news.contains("so it has a new copy now."), "{news}");
+            assert_eq!(case.plain(), Some(0));
+            assert_eq!(unlanded(&case), None, "{news}");
+            // With this, it is also an obstacle for the next `diff` of another worktree.
+            let waits = case.meta().finished_review.unwrap();
+            assert_eq!((&*waits.branch, waits.end), ("main", shown));
+        }
+    }
+
+    /// Two landings, and the owner takes both away. They wait for `land` again, both.
+    #[test]
+    fn ls_counts_landings_that_went_back() {
+        let case = Case::new();
+        let base = case.head();
+        for name in ["a1", "a2"] {
+            make(case.copy(), name, "1\n");
+            case.diff();
+            assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
+            case.land();
+            assert_eq!(unlanded(&case), Some(0));
+        }
+        case.go_back(&base, None);
+        assert_eq!(case.start_until(None).1, None);
+        assert_eq!((unlanded(&case), case.plain()), (Some(2), Some(2)));
+
+        // With another commit of the owner there, they come back as new ones that no `diff` has shown.
+        case.diff();
+        case.land();
+        case.go_back(&base, Some("owner"));
+        assert_eq!(case.start_until(None).1, None);
+        assert_eq!((unlanded(&case), case.plain()), (None, Some(2)));
+        case.diff();
+        assert_eq!((unlanded(&case), case.plain()), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn ls_counts_the_whole_landing_after_a_partial_reset_a_review_and_a_squash() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "one", "1\n");
+        let second = make(case.copy(), "two", "2\n");
+        make(case.copy(), "three", "3\n");
+        let tip = case.land();
+        case.go_back(&second, None);
+
+        // A fresh diff shows only the third commit and moves the review base.
+        let layout = &case.spec.layout;
+        let crate::handover::HandoverOutcome::Ready(summary) =
+            crate::handover::handover_outcome_for_test(
+                layout,
+                &case.lock,
+                &case.spec.effective_rules.rules.limits,
+                &crate::work::tests::no_walls(),
+            )
+            .unwrap()
+        else {
+            panic!("the owner is still on the path to the agent's tip");
+        };
+        crate::report::show_and_record(&layout.copy_meta_file, &summary, &mut Vec::new()).unwrap();
+        assert_eq!(case.meta().base_commit, second);
+        assert_eq!(case.meta().landed.unwrap().to, tip);
         assert_eq!(unlanded(&case), Some(1));
+
+        git(&case.owner, &["reset", "-q", "--soft", &base]);
+        git(&case.owner, &["commit", "-qm", "squash"]);
+        assert_eq!(
+            git(&case.owner, &["rev-list", "--count", &tip, "--not", "HEAD"]),
+            "3"
+        );
+        assert_eq!(unlanded(&case), Some(3));
+        case.go_back(&format!("{base}~"), None);
+        assert_eq!(unlanded(&case), None);
+    }
+
+    /// The new copy is there and its note is not, for example because the supervisor was killed.
+    #[test]
+    fn ls_does_not_count_while_the_note_of_the_copy_waits() {
+        for new in [None, Some("owner")] {
+            let case = Case::new();
+            let base = case.head();
+            make(case.copy(), "a1", "1\n");
+            case.diff();
+            case.land();
+            case.go_back(&base, new);
+            // Nobody has told Sandyard about it, and `ls` sees it all the same.
+            assert_eq!(unlanded(&case), Some(1));
+            let killed = case.start_until(Some((End::Kill, Step::Exchanged)));
+            assert!(killed.1.is_some());
+            assert_eq!((unlanded(&case), case.plain()), (None, Some(1)));
+
+            // A start that fails here removes the note that waits. So the copy has only the old one, and the
+            // number is right with either.
+            let layout = &case.spec.layout;
+            let waits = waiting(layout, &layout.copy_dir, MERGED).unwrap();
+            let aside = layout.yard_dir.join("aside");
+            fs::rename(&waits, &aside).unwrap();
+            // With new numbers, no `diff` has shown them.
+            let expected = new.is_none().then_some(1);
+            assert_eq!(unlanded(&case), expected);
+
+            fs::rename(&aside, &waits).unwrap();
+            finish_exchange(layout).unwrap();
+            assert_eq!((unlanded(&case), case.plain()), (expected, Some(1)));
+        }
+    }
+
+    /// The owner has put another commit in the place of the landing, and the agent has an open file. So
+    /// `--resolve` leaves its commits as they are.
+    #[test]
+    fn ls_counts_a_landing_that_is_gone_after_resolve() {
+        let mut case = Case::new();
+        let base = case.head();
+        make(case.copy(), "work", "new\n");
+        case.diff();
+        case.land();
+        fs::write(case.copy().join("open"), "work\n").unwrap();
+        case.go_back(&base, Some("owner"));
+        case.spec.resolve = true;
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None);
+        assert!(news.contains("nothing is merged"), "{news}");
+        assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
+    }
+
+    /// The owner takes the landing back, `sync` brings that to the copy, and the agent merges it there. So the
+    /// next start has nothing to do. Its old commits wait again, and the merge with them.
+    #[test]
+    fn ls_does_not_count_after_the_agent_has_merged_what_sync_brought() {
+        let case = Case::new();
+        let base = case.head();
+        make(case.copy(), "work", "new\n");
+        case.diff();
+        case.land();
+        assert_eq!((unlanded(&case), case.plain()), (Some(0), Some(0)));
+        case.go_back(&base, Some("owner"));
+        let now = case.head();
+        // What `sync` leaves behind.
+        let owner = case.owner.to_str().unwrap();
+        let brought = "main:refs/heads/yours/main";
+        git(case.copy(), &["fetch", "-q", owner, brought]);
+        case.change_note(|note| {
+            note.offers.push(now.clone());
+            note.invalidate_review();
+        });
+        git(case.copy(), &["merge", "-q", "--no-edit", "yours/main"]);
+        assert_eq!((unlanded(&case), case.plain()), (None, Some(2)));
+        let before = case.meta();
+        assert_eq!(case.start_until(None), (String::new(), None));
+        assert_eq!(case.meta(), before);
+        assert_eq!((unlanded(&case), case.plain()), (None, Some(2)));
+        case.diff();
+        assert_eq!((unlanded(&case), case.plain()), (Some(2), Some(2)));
+    }
+
+    /// Two notes are read one after the other, and a `diff` or a `land` can come in between.
+    #[test]
+    fn ls_does_not_count_when_a_note_changes_meanwhile() {
+        let case = Case::new();
+        make(case.copy(), "work", "new\n");
+        case.diff();
+        let (paths, yard) = (&case.spec.paths, &case.spec.layout.yard_id);
+        let count = |meanwhile: &dyn Fn()| {
+            crate::ls::count_with(paths, yard, crate::ls::MAX_TOTAL_DURATION, &|now| {
+                if now == Moment::Notes {
+                    meanwhile();
+                }
+            })
+        };
+        assert_eq!(count(&|| ()), Some(1));
+        let land = || {
+            case.land();
+        };
+        assert_eq!(count(&land), None);
+        assert_eq!(count(&|| ()), Some(0));
+    }
+
+    /// The two branches are read one after the other. Both can move in between, and then the two ends that
+    /// `ls` has read were never there together.
+    #[test]
+    fn ls_does_not_count_when_a_branch_moves_meanwhile() {
+        for moment in [Moment::Ends, Moment::Compared] {
+            let case = Case::new();
+            let base = case.head();
+            let shown = make(case.copy(), "work", "new\n");
+            case.diff();
+            case.land();
+            let (paths, yard) = (&case.spec.paths, &case.spec.layout.yard_id);
+            let count = |change: &dyn Fn()| {
+                crate::ls::count_with(paths, yard, crate::ls::MAX_TOTAL_DURATION, &|now| {
+                    if now == moment {
+                        change();
+                    }
+                })
+            };
+            // The control: nothing moves.
+            assert_eq!((count(&|| ()), case.plain()), (Some(0), Some(0)));
+
+            // The agent makes a commit, and only then the owner gets the landing back.
+            case.go_back(&base, None);
+            assert_eq!(count(&|| ()), Some(1));
+            let both = || {
+                make(case.copy(), "more", "new\n");
+                git(&case.owner, &["merge", "-q", "--ff-only", &shown]);
+            };
+            assert_eq!(count(&both), None, "{moment:?}");
+            assert_eq!((unlanded(&case), case.plain()), (None, Some(1)));
+
+            // Only the owner's branch moves.
+            git(case.copy(), &["reset", "-q", "--hard", &shown]);
+            assert_eq!(count(&|| ()), Some(0));
+            let expected = match moment {
+                // Before it was read.
+                Moment::Ends => Some(1),
+                _ => None,
+            };
+            assert_eq!(count(&|| case.go_back(&base, None)), expected);
+            assert_eq!((unlanded(&case), case.plain()), (Some(1), Some(1)));
+        }
+    }
+
+    /// Each Git that reads the owner's settings gets them only after a while. All of them together have one
+    /// end, and it is the earlier one of the question and of the whole listing.
+    #[test]
+    fn ls_gives_all_of_git_one_end() {
+        const SLOW: Duration = Duration::from_millis(2400);
+        let case = Case::new();
+        make(case.copy(), "work", "new\n");
+        case.diff();
+        case.land();
+        let (paths, yard) = (&case.spec.paths, &case.spec.layout.yard_id);
+        let count = |limit| crate::ls::count_with(paths, yard, limit, &|_| ());
+        let all = crate::ls::MAX_TOTAL_DURATION;
+        assert_eq!(count(all), Some(0));
+
+        let pipe = case.owner.with_file_name("settings");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a live string that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let config = case.owner.join(".git/config");
+        let honest = fs::read_to_string(&config).unwrap();
+        let slow = format!("{honest}[include]\n\tpath = {}\n", pipe.display());
+        fs::write(&config, slow).unwrap();
+        let over = AtomicBool::new(false);
+        let (question, listing) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(SeqCst) {
+                    let mut open = fs::File::options();
+                    // It opens only while a Git waits for the settings, and closing it gives them.
+                    if let Ok(settings) =
+                        open.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe)
+                    {
+                        std::thread::sleep(SLOW);
+                        drop(settings);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let timed = |limit| {
+                let start = Instant::now();
+                (count(limit), start.elapsed())
+            };
+            let times = (timed(all), timed(Duration::from_secs(1)));
+            over.store(true, SeqCst);
+            times
+        });
+        println!("{question:?} {listing:?}");
+        assert_eq!((question.0, listing.0), (None, None));
+        let secs = Duration::from_secs;
+        assert!(
+            question.1 >= secs(5) && question.1 < secs(7),
+            "{question:?}"
+        );
+        assert!(listing.1 >= secs(1) && listing.1 < secs(3), "{listing:?}");
+
+        fs::write(&config, honest).unwrap();
+        assert_eq!(count(all), Some(0));
+    }
+
+    /// `undo` brings back a note that does not know what has landed since then. The branches do.
+    #[test]
+    fn ls_counts_after_undo_what_the_branches_have() {
+        let case = Case::new();
+        make(case.copy(), "work", "new\n");
+        case.diff();
+        let saved = case.meta();
+        case.land();
+        let note = checkpoint::restored_note(saved.clone(), case.meta());
+        assert_eq!(note.base_commit, saved.base_commit);
+        assert_eq!(note.finished_review, saved.finished_review);
+        case.change_note(|now| *now = note);
+        assert_eq!((unlanded(&case), case.plain()), (Some(0), Some(0)));
     }
 
     /// The control: only the landing is gone. That is the way of before, with the same numbers.
@@ -3102,7 +3705,10 @@ pub(crate) mod tests {
         let rename = "branch -m new main\n";
         case.change(Change::Branch("other"));
         let said = hint(&case);
-        assert!(said.contains("switch main\n"), "{said}");
+        assert!(
+            said.contains("switch --no-overwrite-ignore main\n"),
+            "{said}"
+        );
         assert!(
             !said.contains("worktree") && !said.contains(rename),
             "{said}"
@@ -3289,6 +3895,98 @@ pub(crate) mod tests {
         case.stays_away();
         let kept = case.store().join("000001/mine.log");
         assert_eq!(fs::read_to_string(kept).unwrap(), "agent\n");
+    }
+
+    /// A start opens these in the new copy or before it, and Git would wait at each.
+    #[test]
+    fn a_pipe_among_the_files_is_named_before_git_opens_it() {
+        for change in [None, Some(CHANGES[0]), Some(CHANGES[1])] {
+            for place in [".gitignore", ".gitattributes", ".mailmap", "new/.gitignore"] {
+                let case = Case::new();
+                case.leave(What::Ignored);
+                match change {
+                    Some(change) => case.change(change),
+                    None => drop(make(&case.owner, "late", "new\n")),
+                }
+                let before = case.meta();
+                let trap = Trap::at(case.copy().join(place));
+                let (news, refusal) = case.start_until(None);
+                let e = refusal.unwrap_or_else(|| panic!("{place} {change:?}: {news}"));
+                assert!(!trap.remove(), "{place} {change:?}: {e:?}");
+                let said = format!("{} {}", e.message, e.hint.unwrap_or_default());
+                let words = format!("\"{place}\" is a pipe and no file");
+                assert!(said.contains(&words), "{change:?}: {said}");
+                if change.is_none() {
+                    // The place in the copy, and not in a new one that is gone by now.
+                    let way = shell_name(case.copy().join(place).as_os_str().as_bytes());
+                    assert!(
+                        said.contains(&format!("Look at {way} in the agent's copy")),
+                        "{said}"
+                    );
+                    assert!(!said.contains("rm -- "), "{said}");
+                }
+                assert_eq!(case.meta().base_commit, before.base_commit);
+                case.is_tidy();
+                if place != ".gitignore" {
+                    case.start();
+                }
+            }
+        }
+    }
+
+    /// The look for pipes is over by then, so this one is hidden from it. The names of the commits come out
+    /// without the file that can give other names to their authors.
+    #[test]
+    fn a_list_of_taken_back_commits_needs_no_mailmap() {
+        let mut case = Case::new();
+        let copy = case.copy().to_owned();
+        // The agent has two commits of the owner, neither after the other, and the owner has none of them.
+        git(&copy, &["switch", "-qc", "side"]);
+        let one = make(&copy, "one", "1\n");
+        git(&copy, &["switch", "-q", "main"]);
+        let two = make(&copy, "two", "2\n");
+        git(&copy, &["merge", "-q", "--no-edit", "side"]);
+        case.change_note(|note| {
+            note.base_commit = two.clone();
+            note.given = vec![one.clone()];
+        });
+        make(&case.owner, "new", "new\n");
+        case.spec.resolve = true;
+
+        let scratch = case.owner.with_file_name("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        // The new copy moves to the place of the old one, so the trap has a name of its own.
+        let trap = Trap::at(case.owner.with_file_name("trap"));
+        let mailmap = next_to(&case.spec.layout, SWAP).join(".mailmap");
+        let place = case.owner.with_file_name("trap");
+        let mut after = |step| {
+            if step == Step::Merged {
+                fs::hard_link(&place, &mailmap).unwrap();
+            }
+            Ok(())
+        };
+        let mut news = String::new();
+        update_copy(&case.spec, &scratch, &mut after, &mut |text| news += text).unwrap();
+        assert!(copy.join(".mailmap").symlink_metadata().is_ok());
+        assert!(news.contains("which you have taken back:"), "{news}");
+        assert!(news.contains(&one) && news.contains(&two), "{news}");
+        assert!(!trap.remove(), "{news}");
+    }
+
+    /// The walk over the files ends at a folder that is too deep. Git would go on to the pipe behind it.
+    #[test]
+    fn a_pipe_behind_a_folder_that_is_too_deep_holds_nobody_up() {
+        let _alone = crate::work::tests::one_deep_test();
+        let case = Case::new();
+        fs::create_dir_all(case.copy().join("a/".repeat(crate::work::MAX_DEPTH + 2))).unwrap();
+        let trap = Trap::at(case.copy().join("z/.gitignore"));
+        let e = case.try_look().unwrap_err();
+        assert!(!trap.remove(), "{e:?}");
+        let words = ["The folders are too deep.", "is a pipe and no file"];
+        assert!(words.iter().any(|w| e.message.contains(w)), "{e:?}");
+        // The control: without the deep folder the same look goes through.
+        fs::remove_dir_all(case.copy().join("a")).unwrap();
+        case.try_look().unwrap();
     }
 
     /// The agent has left its branch, or taken the commits out of it. Then it has decided.

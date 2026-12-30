@@ -1,0 +1,1 @@
+{"schema_version":1,"data":{"servers":[{"address":"127.0.0.1:8443","certificate_expired":false,"certificate_expires_at":"2027-01-01T00:00:00Z","certificate_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","has_key":false,"models":["qwen2.5-coder"],"name":"local","place":"this-computer","program":"llama-server","state":"ready"}]},"error":null}

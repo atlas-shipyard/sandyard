@@ -235,7 +235,7 @@ fn whole_try(plan: &str, seconds: u32) {
     println!("{:?}\n{err}\n{out}", begin.elapsed());
     assert_eq!(code, Some(0), "{err}{out}");
     let first = out.lines().next().unwrap();
-    assert!(first.starts_with("29 held, 0 not held, "), "{first}");
+    assert!(first.starts_with("30 held, 0 not held, "), "{first}");
     assert!(
         first.contains(" Ten yards at once: 4 of 4 held. "),
         "{first}"
@@ -383,6 +383,68 @@ fn a_yard_of_the_user_goes_first() {
     work.ends(&owner);
 }
 
+/// Returns true when `/proc/swaps` lists at least one active swap area below its header line.
+fn has_swap_in(proc_swaps: &str) -> bool {
+    proc_swaps
+        .lines()
+        .skip(1)
+        .any(|line| !line.trim().is_empty())
+}
+
+fn has_swap() -> bool {
+    fs::read_to_string("/proc/swaps")
+        .ok()
+        .is_some_and(|text| has_swap_in(&text))
+}
+
+fn is_swap_reason(why: &str) -> bool {
+    let Some(rest) = why.strip_prefix("Linux moved ") else {
+        return false;
+    };
+    let Some((mib, tail)) =
+        rest.split_once(" MiB of memory to the swap meanwhile, so the ten were ended at once.")
+    else {
+        return false;
+    };
+    tail.is_empty() && mib.parse::<u64>().is_ok_and(|n| n > 64)
+}
+
+fn outside_memory_reason_ok(why: &str, has_swap: bool) -> bool {
+    why.contains("Other programs needed memory") || (has_swap && is_swap_reason(why))
+}
+
+#[test]
+fn swap_reason_is_accepted_only_with_active_swap() {
+    let header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+    assert!(!has_swap_in(""));
+    assert!(!has_swap_in(header));
+    assert!(!has_swap_in(&format!("{header}\n   \n")));
+    assert!(has_swap_in(&format!(
+        "{header}/swap.img                               file\t\t2097148\t\t0\t\t-2\n"
+    )));
+
+    let short = "Other programs needed memory: only 620 MiB were left, and this leaves them at least 1024. So the ten were ended at once.";
+    let swap = "Linux moved 68 MiB of memory to the swap meanwhile, so the ten were ended at once.";
+    assert!(outside_memory_reason_ok(short, false));
+    assert!(outside_memory_reason_ok(short, true));
+    assert!(!outside_memory_reason_ok(swap, false));
+    assert!(outside_memory_reason_ok(swap, true));
+
+    // Nothing else is accepted, even with swap active.
+    for other in [
+        "Linux moved 0 MiB of memory to the swap meanwhile, so the ten were ended at once.",
+        "Linux moved 64 MiB of memory to the swap meanwhile, so the ten were ended at once.",
+        "Linux moved 68 MiB of memory to the swap meanwhile, so the ten were ended at once. extra",
+        "Another yard has started meanwhile (y1), so the ten were ended at once, to leave it alone.",
+        "Nobody could see how much memory the yards held, because their group was not found. So the ten were ended at once.",
+        "The yard t7 was stopped by somebody else.",
+        "",
+    ] {
+        assert!(!outside_memory_reason_ok(other, true), "{other}");
+        assert!(!outside_memory_reason_ok(other, false), "{other}");
+    }
+}
+
 /// Other programs need the memory, before it starts and while the ten work.
 #[test]
 fn memory_that_is_held_outside_comes_first() {
@@ -411,7 +473,7 @@ fn memory_that_is_held_outside_comes_first() {
     assert_eq!(words(&answers)[0], "invalid");
     assert_eq!(words(&answers)[1], "not tested");
     let why = &answers[0].1;
-    assert!(why.contains("Other programs needed memory"), "{why}");
+    assert!(outside_memory_reason_ok(why, has_swap()), "{why}");
     nothing_is_left(&owner);
 }
 

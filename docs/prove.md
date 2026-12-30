@@ -1,12 +1,12 @@
 # Trying the promises on your computer
 
-`sandyard check` looks whether the walls are there. `sandyard prove` makes harmless attempts at them on this computer, and says for every promise of Sandyard whether it held.
+`sandyard check` checks that the protections are available. `sandyard prove` makes harmless attempts at them on this computer, and says for every promise of Sandyard whether it held.
 
 ```sh
 sandyard prove
 ```
 
-It needs no project and no account. The only connections that it opens go to two small servers of its own on `127.0.0.1`. It takes half a minute to a minute, on a slow computer longer, and shows how far it is. It starts several small yards, and never more than two run at the same time.
+It needs no project and no account. The only network connections that it opens go to two small servers of its own on `127.0.0.1`. It takes half a minute to a minute, on a slow computer longer, and shows how far it is. It starts several small yards, and never more than two run at the same time.
 
 Some promises are about servers on the internet. They are tried only when you name a server for it:
 
@@ -47,6 +47,7 @@ An attempt is an ordinary use of a file, a server or a program that this command
 | `variables-and-open-files` | It gets a planted variable, an open file and an open connection | None of them arrives, only a variable given with `-e` |
 | `kernel-keyrings` | It asks the kernel for a new, empty keyring | This call does not exist |
 | `this-computer` | It reaches a server of this command on `127.0.0.1` | Nobody answers |
+| `shown-sockets` | It reaches a planted socket in a folder and makes a socket of its own | The outside socket in the shown folder is always refused; a socket inside the yard works where the start allows it and is refused elsewhere |
 | `processes` | 80 programs run at the same time | With a limit of 64, the system refuses to start that many |
 | `programs-and-terminals` | It sees a program of this command and opens its terminal | Neither of them exists |
 | `terminal-output` | Codes for the clipboard, the title and a question reach a terminal of this command | Only letters and colour arrive |
@@ -54,7 +55,7 @@ An attempt is an ordinary use of a file, a server or a program that this command
 | `attach-and-run` | It starts a command in the second yard through its socket | The socket does not exist |
 | `checkpoint-store` | It reads a file in the checkpoint of another yard | The same path leads to nothing |
 
-The second yard is there to be out of reach for the first one. It is a yard for Claude Code, so that the attempts can check the locked settings of an agent. Claude Code itself does not run in it, and needs not be installed: a small stand-in takes its place, without any sign-in.
+The second yard is there to be out of reach for the first one. It is a yard for Claude Code, so that the attempts can check the locked settings of an agent. Claude Code itself does not run in it, and needs not be installed: a small stand-in takes its place, without any sign-in. The main yard runs a plain command, so `shown-sockets` shows what ordinary yards get; a yard with OMP has no named Unix sockets on any system, whatever this attempt says.
 
 ### Limits, start, end and return
 
@@ -77,6 +78,10 @@ Some promises are not about what a program in a yard can reach, but about what S
 | `checkpoint-sign-ins` | A search finds an invented sign-in in the home of the yard | It finds none in the checkpoint |
 
 In the control of `review-and-landing` and of `checkpoint-and-undo`, a harmless program of `prove` itself runs outside the yard, because that shows what the protection stops. It only makes one empty file in the folder of `prove`. The program that takes memory stops at 320 MiB, and it never comes near the memory of the computer. When the computer itself is short of memory at that moment, one of the small yards can end for that reason. That says nothing about its limit, so `memory` is then `invalid` and names the reason. The approval is given at a terminal of this command, for the project of this command.
+
+Before `processor-and-time`, Sandyard checks the processor limits above the yard. If all yards together can use less than 0.8 of a processor, the shared limit alone could explain why the program got so little. Sandyard leaves out the processor test, reports `not tested` and ends with a nonzero exit code. It still tests memory. On Linux 6.18 or newer, one processor with the default settings gives all yards 0.5. The test needs at least two processors with the defaults, or `cpus` of at least 0.8 under `[shared]`. A limit above Sandyard must also allow at least 0.8.
+
+When the computer is busy during the measurement, Sandyard may be unable to tell what held the program back. The answer is then `invalid`. Try again when the computer is quiet.
 
 ### With a server
 
@@ -137,6 +142,8 @@ It looks ten times a second. If a yard of yours starts, if your programs need th
 
 The first line says everything in short: how many promises held, did not hold, were not tested or gave no valid answer, the version and the SHA-256 of the program, your system and the time. With `--server`, it names the server. It also names every group of promises without an answer.
 
+If Sandyard refused to start a yard of `prove`, the next lines say which yard it was and why, with the code of the [refusal](refusals.md). The same refusal of the same yard stands there once. With `--ten`, a refused start of one of the ten stands in the part about the ten. `--json` has the reason only in the lines of the promises.
+
 | Word | What it means |
 | --- | --- |
 | `held` | The control worked, and Sandyard did what it promises |
@@ -156,8 +163,8 @@ The exit code is 0 only when every attempt held, with `--ten` also its four answ
 - It makes a second small folder for the sockets of its yards, `$XDG_RUNTIME_DIR/sandyard-prove`. The path of a socket may have at most 107 bytes, and the one of your home can be longer. What this page says of the first folder also holds for this one.
 - It does not look into your home folder, your browser profile, your variables or the settings of your agents. The attempts are at its own ones.
 - From your settings it takes only `[shared]`, `disk_reserve` and `own_addresses`, because its yards run beside yours. It reads no other file of yours and changes none.
-- Your running yards go on. If two small yards (1 GiB together) have no room beside [what your running yards are guaranteed](settings.md#how-yards-share-the-memory), or the computer has less free memory than that, it refuses with `shared-limit-exceeded` before it starts anything.
+- Your running yards go on. If two small yards (1 GiB together) have no room beside [what your running yards are guaranteed](settings.md#how-yards-share-the-memory), or the computer has too little free memory (1 GiB, and up to 1.5 GiB on a computer with 16 GB or more), it refuses with `shared-limit-exceeded` before it starts anything.
 - At the end the folder goes, with everything in it. The same happens after Ctrl-C. If the command was killed, its yards end by themselves after at most four minutes, and the next `sandyard prove` removes what is left.
-- It removes only what it has made itself. Its folder has a marker, `folder-of-sandyard-prove`, that fits no other folder, also not a copy. If a link, a mount, a file or another folder is in that place, or something with a name that this command does not make is in its folder, it refuses with `unsafe-folder`, names it and changes nothing. Everything in this folder under a name that `prove` uses goes with it, such as `home` or `project`, also what you have put there yourself.
+- It removes only what it has made itself. Its folder has a marker, `folder-of-sandyard-prove`, that fits no other folder, also not a copy. If a link, a mount, a file or another folder is in that place, or something with a name that this command does not make is in its folder, it refuses with `unsafe-folder`, names it and changes nothing. Everything in this folder under a name that `prove` uses is deleted too, such as `home` or `project`, also what you have put there yourself.
 - After a kill in the first moment, an empty folder without a marker can stay. On a file system that does not say when a folder was made, a killed `prove` leaves a folder that nobody can recognize. In both cases the next `prove` refuses and names the folder, and you remove it yourself.
 - It stops only services that its own yards have started: their whole command, their slice and their number must fit, and the number must stand in one of the two folders. A service of yours that only names the folder goes on.

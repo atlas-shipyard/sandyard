@@ -284,8 +284,8 @@ fn admission() {
     fs::write(&record, b"{").unwrap();
     cli(
         ".env",
-        "Only then delete the record, ask the agent to rename or delete these files in its copy, and admit \
-         yours again.",
+        "Only if the copy still exists and the file is still untracked, ask the agent to move \
+         its file aside. Then you can admit yours again.",
     );
     fs::remove_file(&record).unwrap();
     assert_eq!(

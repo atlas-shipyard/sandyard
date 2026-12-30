@@ -1,0 +1,14 @@
+{"model":"qwen3-coder","input":[
+{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be short."}],"id":"m1"},
+{"type":"message","role":"user","content":[{"type":"input_text","text":"Pear \u00fc"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==","detail":"high"}]},
+{"type":"reasoning","id":"r1","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}],"encrypted_content":null},
+{"type":"function_call","id":"f1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"c1","status":"completed"},
+{"type":"function_call_output","id":"o1","call_id":"c1","output":"a.txt"},
+{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"b"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB","detail":"high"},{"type":"input_image","image_url":"data:image/webp;base64,UklGRiQAAABXRUJQ","detail":"high"}]},
+{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A pear.","annotations":[],"logprobs":[]}],"status":"completed"}],
+"tools":[{"type":"function","name":"exec_command","description":"Runs","strict":false,"parameters":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},
+{"type":"namespace","name":"goals","description":"Goals","tools":[{"type":"function","name":"view_image","description":"Shows","strict":false,"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]},
+{"type":"function","name":"view_image","description":"Shows","strict":false,"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"low","summary":"auto"},"store":false,"stream":true,
+"include":["reasoning.encrypted_content"],"prompt_cache_key":"k","text":{"format":{"type":"json_schema","name":"codex_output_schema","strict":true,"schema":{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":36}},"required":["title"],"additionalProperties":false}}},
+"client_metadata":{"root_turn_id":"a","parent_turn_id":"a","session_id":"a","thread_id":"a","turn_id":"a","x-codex-installation-id":"a","x-codex-turn-metadata":"{}","x-codex-window-id":"a","x-codex-parent-thread-id":"a","x-openai-subagent":"a"}}

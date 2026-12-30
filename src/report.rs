@@ -2,8 +2,10 @@
 use crate::{
     escape::escape_untrusted,
     nono::KeptNono,
-    printed::here,
+    printed::{git_here, here, here_for},
+    result::OtherYards,
     safe_git::{Input, SafeGit},
+    siblings::{self, Comparison, Files, Looked, Mine, Why},
     types::{RiskCategory::*, *},
     work::REMOVE_WORKTREES,
 };
@@ -11,15 +13,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::{self, Write as _},
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write},
     os::{
         fd::AsFd,
-        unix::{ffi::OsStrExt, fs::FileTypeExt},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::FileTypeExt,
+        },
     },
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// The attributes come from the empty tree, because a commit can bring some that hide its content.
@@ -122,6 +128,86 @@ fn label(kind: RiskCategory) -> &'static str {
     }
 }
 
+const OMP_PYTHON: &str = ".venv/bin/python";
+const OMP_FOLDERS: [&str; 2] = [".venv", ".venv/bin"];
+const OMP_LINK: &str = "OMP can start a program through this link";
+
+/// Project-relative files that a preset can use on its own at startup. These are exact
+/// paths, unlike the broader rules below. Both `diff` and `land` use this list, also for a link
+/// in the place of a folder in such a path.
+const AGENT_START_FILES: &[(&str, RiskCategory, &str)] = &[
+    (
+        "AGENTS.md",
+        AgentSetting,
+        "Agents can read this as instructions",
+    ),
+    (
+        "CLAUDE.md",
+        AgentSetting,
+        "Claude can read this as instructions",
+    ),
+    (
+        "CLAUDE.local.md",
+        AgentSetting,
+        "Claude can read this as instructions",
+    ),
+    (OMP_PYTHON, Executable, "OMP can start this program"),
+];
+
+/// Always name a link above the program, even when it points outside the project.
+/// Also name changes behind links already present in the reviewed tree.
+pub(crate) fn agent_start_risk(
+    path: &[u8],
+    link: bool,
+    through_omp: &BTreeSet<Vec<u8>>,
+) -> Option<(RiskCategory, &'static str)> {
+    if link && OMP_FOLDERS.iter().any(|dir| dir.as_bytes() == path) {
+        return Some((Executable, OMP_LINK));
+    }
+    AGENT_START_FILES
+        .iter()
+        .find(|(name, _, _)| name.as_bytes() == path)
+        .map(|&(_, category, detail)| (category, detail))
+        .or_else(|| {
+            let detail = if link {
+                OMP_LINK
+            } else {
+                "OMP can start this program through .venv/bin/python"
+            };
+            through_omp.contains(path).then_some((Executable, detail))
+        })
+}
+
+/// Look only in the checked receiving repository. In the usual case no link on
+/// the way to Python needs resolving, so leave the rest of the tree unread.
+pub(crate) fn linked_omp_files(repo: &Path, tip: &str) -> SandyardResult<BTreeSet<Vec<u8>>> {
+    let list = SafeGit::own(repo)
+        .args(["ls-tree", "-z", "--full-tree", tip, "--"])
+        .args(OMP_FOLDERS)
+        .args([OMP_PYTHON])
+        .read()?;
+    let mut paths = BTreeSet::new();
+    for entry in list
+        .split(|&b| b == 0)
+        .filter(|e| e.starts_with(b"120000 "))
+    {
+        let path = entry
+            .splitn(2, |&b| b == b'\t')
+            .nth(1)
+            .ok_or_else(|| failed("Malformed Git tree"))?;
+        if path != OMP_PYTHON.as_bytes() && !OMP_FOLDERS.iter().any(|dir| dir.as_bytes() == path) {
+            continue;
+        }
+        let tree = Tree::read(repo, tip, &mut BTreeMap::new())?;
+        let parts = OMP_PYTHON.as_bytes().rsplit(|&b| b == b'/').collect();
+        tree.walk(Vec::new(), parts, &mut 0, |path| {
+            paths.insert(path.to_vec());
+        });
+        break;
+    }
+    Ok(paths)
+}
+
 // A rule stands for the last parts of a path, or of a folder in it, and a `*` for any letters at one
 // end. The number is the danger: 0 runs or steers by itself, 1 does not, 2 is a manifest. Any other
 // file in a folder of the table has 1, but 0 in a folder of an agent, which loads rules, commands and
@@ -204,14 +290,28 @@ const MAIN_FILES: [&str; 12] = [
     "mcp.json",
 ];
 
-fn matches(rule: &str, path: &[String]) -> bool {
+/// The rules of [`RULES`], each split once into its parts from the end.
+type SplitRules = Vec<(RiskCategory, u8, Vec<Vec<&'static str>>)>;
+
+fn split_rules() -> &'static SplitRules {
+    static SPLIT: OnceLock<SplitRules> = OnceLock::new();
+    SPLIT.get_or_init(|| {
+        let split = |rules: &'static str| rules.split(' ').map(|r| r.rsplit('/').collect());
+        let rules = RULES
+            .iter()
+            .map(|&(category, danger, rules)| (category, danger, split(rules).collect()));
+        rules.collect()
+    })
+}
+
+fn matches(rule: &[&str], path: &[String]) -> bool {
     let part =
-        |(rule, name): (&str, &String)| match (rule.strip_prefix('*'), rule.strip_suffix('*')) {
+        |(&rule, name): (&&str, &String)| match (rule.strip_prefix('*'), rule.strip_suffix('*')) {
             (Some(end), _) => name.ends_with(end),
             (_, Some(start)) => name.starts_with(start),
             _ => name == rule,
         };
-    rule.split('/').count() <= path.len() && rule.rsplit('/').zip(path.iter().rev()).all(part)
+    rule.len() <= path.len() && rule.iter().zip(path.iter().rev()).all(part)
 }
 
 fn failed(e: impl fmt::Display) -> Refusal {
@@ -270,13 +370,21 @@ struct AdmittedHistory {
 #[derive(Default)]
 struct Changes {
     files: BTreeMap<Shown, FileHistory>,
+    through_omp: BTreeSet<Vec<u8>>,
     /// The paths of the links that each commit adds or changes.
     links: BTreeMap<usize, BTreeSet<Vec<u8>>>,
     risks: BTreeMap<(RiskCategory, Shown), History>,
     admitted: BTreeMap<Shown, AdmittedHistory>,
-    /// Unique blob OIDs of non-path-matched added/changed files, when admitted hashes exist.
-    admitted_candidates: BTreeMap<String, Vec<(Shown, usize)>>,
+    /// Admitted files that a merge takes from one of its parents, which can be an old commit of the
+    /// owner. They count only when no commit adds or changes them.
+    admitted_merged: BTreeMap<Shown, AdmittedHistory>,
+    /// Unique blob OIDs of non-path-matched added/changed files, when admitted hashes exist, with the
+    /// whole name when only a merge takes the file from a parent.
+    admitted_candidates: BTreeMap<String, Vec<Candidate>>,
 }
+
+/// A path, its commit, and its whole name when only a merge takes the file from a parent.
+type Candidate = (Shown, usize, Option<Vec<u8>>);
 
 impl Changes {
     fn flag(
@@ -324,21 +432,30 @@ impl Changes {
         let changed_here = file.parents == parents.max(1);
         file.changed |= changed_here;
 
-        if changed_here && new != b"000000" && (!admitted_by_path.is_empty() || has_admitted_hashes)
-        {
+        if new != b"000000" && (!admitted_by_path.is_empty() || has_admitted_hashes) {
             if std::str::from_utf8(raw).is_ok_and(|name| admitted_by_path.contains(name)) {
-                let entry = self.admitted.entry(path.clone()).or_default();
+                let admitted = match changed_here {
+                    true => &mut self.admitted,
+                    false => &mut self.admitted_merged,
+                };
+                let entry = admitted.entry(path.clone()).or_default();
                 entry.commits.insert(commit);
                 entry.by_path = true;
             } else if has_admitted_hashes && new != b"160000" && new_oid != EMPTY_FILE.as_bytes() {
                 self.admitted_candidates
                     .entry(id(new_oid)?)
                     .or_default()
-                    .push((path.clone(), commit));
+                    .push((path.clone(), commit, (!changed_here).then(|| raw.to_vec())));
             }
         }
 
         let removed = (status == b"D").then_some("removed");
+        if new != b"000000"
+            && let Some((category, detail)) =
+                agent_start_risk(raw, new == b"120000", &self.through_omp)
+        {
+            self.flag(category, &path, Some(commit), 0, [detail]);
+        }
         let mode = match (old, new) {
             (b"100755", b"100755") => Some("executable, changed"),
             (_, b"100755") => Some("became executable"),
@@ -356,11 +473,12 @@ impl Changes {
             .split(|&b| b == b'/')
             .map(|part| String::from_utf8_lossy(part).to_ascii_lowercase())
             .collect();
-        for &(category, danger, rules) in RULES {
+        for (category, danger, rules) in split_rules() {
+            let (category, danger) = (*category, *danger);
             let mut length = 0;
             for (n, part) in raw.split(|&b| b == b'/').enumerate() {
                 length += part.len() + usize::from(n > 0);
-                if !rules.split(' ').any(|rule| matches(rule, &parts[..=n])) {
+                if !rules.iter().any(|rule| matches(rule, &parts[..=n])) {
                     continue;
                 }
                 let itself = n + 1 == parts.len();
@@ -388,11 +506,29 @@ impl Changes {
     fn match_admitted_contents(
         &mut self,
         repo: &Path,
+        base: &str,
         admitted_hashes: &HashMap<String, BTreeSet<Shown>>,
     ) -> SandyardResult<()> {
-        let candidates = std::mem::take(&mut self.admitted_candidates);
+        let mut candidates = std::mem::take(&mut self.admitted_candidates);
         if candidates.is_empty() || admitted_hashes.is_empty() {
             return Ok(());
+        }
+        // A merge with the base takes the owner's own files, which the owner has already.
+        let merged: BTreeSet<&[u8]> = (candidates.values().flatten())
+            .filter_map(|(_, _, raw)| raw.as_deref())
+            .collect();
+        if !merged.is_empty() {
+            let in_base = blobs_in_base(repo, base, &merged.into_iter().collect::<Vec<_>>())?;
+            for (oid, occurrences) in &mut candidates {
+                occurrences.retain(|(_, _, raw)| {
+                    raw.as_ref()
+                        .is_none_or(|raw| !in_base.contains(&(raw.clone(), oid.clone())))
+                });
+            }
+            candidates.retain(|_, occurrences| !occurrences.is_empty());
+            if candidates.is_empty() {
+                return Ok(());
+            }
         }
         let oids: Vec<&String> = candidates.keys().collect();
         let size_input: Vec<u8> = oids
@@ -493,8 +629,12 @@ impl Changes {
             })?;
         for (oid, names) in matched {
             if let Some(occurrences) = candidates.get(oid) {
-                for (path, commit) in occurrences {
-                    let entry = self.admitted.entry(path.clone()).or_default();
+                for (path, commit, merged) in occurrences {
+                    let admitted = match merged {
+                        None => &mut self.admitted,
+                        Some(_) => &mut self.admitted_merged,
+                    };
+                    let entry = admitted.entry(path.clone()).or_default();
                     entry.commits.insert(*commit);
                     entry.same_as.extend(names.iter().cloned());
                 }
@@ -631,14 +771,24 @@ impl Tree {
                 .is_some_and(|(file, _)| file.starts_with(&start))
     }
 
-    /// Walks from a link part by part, as the system does. Behind a part that the commit does not
-    /// have, the words alone count: the part can appear later, and `cache/../..` still goes up. They
-    /// also count in `.git`, which is in no commit, but in every checkout.
     fn end(&self, link: &[u8], steps: &mut usize) -> (End, bool) {
+        let mut parts = link.rsplitn(2, |&b| b == b'/');
+        let name = parts.next().unwrap_or_default();
+        let parent = parts.next().unwrap_or_default();
+        self.walk(parent.to_vec(), vec![name], steps, |_| {})
+    }
+
+    /// Walks part by part, naming each link and the final file. Behind a part that the commit
+    /// does not have, the words alone count: the part can appear later, and `cache/../..` still
+    /// goes up. They also count in `.git`, which is in no commit, but in every checkout.
+    fn walk<'a>(
+        &'a self,
+        mut at: Vec<u8>,
+        mut rest: Vec<&'a [u8]>,
+        steps: &mut usize,
+        mut visit: impl FnMut(&[u8]),
+    ) -> (End, bool) {
         let up = |at: &mut Vec<u8>| at.truncate(at.iter().rposition(|&b| b == b'/').unwrap_or(0));
-        let mut at = link.to_vec();
-        up(&mut at);
-        let mut rest = vec![link.rsplit(|&b| b == b'/').next().unwrap_or_default()];
         let (mut links, mut missing, mut git) = (0, false, false);
         let there = |at: &[u8]| at == b".git" || at.starts_with(b".git/") || self.is_folder(at);
         while let Some(part) = rest.pop() {
@@ -662,6 +812,7 @@ impl Tree {
             at.extend(part);
             match self.0.get(&at) {
                 Some(Some(target)) => {
+                    visit(&at);
                     links += 1;
                     // Each part of a target is work, also when the walk ends before it.
                     *steps += target.len();
@@ -679,6 +830,7 @@ impl Tree {
                     up(&mut at);
                     rest.extend(target.rsplit(|&b| b == b'/'));
                 }
+                Some(None) if rest.is_empty() => visit(&at),
                 Some(None) => (),
                 None => missing = missing || !there(&at),
             }
@@ -807,21 +959,73 @@ fn admitted_in_base(
     Ok(in_base)
 }
 
+/// Returns the names and blob OIDs that `base` has for the given names.
+fn blobs_in_base(
+    repo: &Path,
+    base: &str,
+    names: &[&[u8]],
+) -> SandyardResult<HashSet<(Vec<u8>, String)>> {
+    let mut in_base = HashSet::new();
+    let mut start = 0;
+    while start < names.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < names.len() && (end == start || bytes + names[end].len() < 512 << 10) {
+            bytes += names[end].len() + 1;
+            end += 1;
+        }
+        SafeGit::own(repo)
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                base,
+                "--",
+            ])
+            .args(names[start..end].iter().map(|name| OsStr::from_bytes(name)))
+            .stream(|r| {
+                let mut reader = BufReader::new(r);
+                while let Some(entry) = record(&mut reader, false)? {
+                    let tab = entry
+                        .iter()
+                        .position(|&b| b == b'\t')
+                        .ok_or_else(|| failed("Malformed Git tree"))?;
+                    let Some(oid) = entry[..tab].rsplit(|&b| b == b' ').next() else {
+                        continue;
+                    };
+                    in_base.insert((entry[tab + 1..].to_vec(), id(oid)?));
+                }
+                Ok(())
+            })?;
+        start = end;
+    }
+    Ok(in_base)
+}
+
 /// Inspect every parent, including the empty tree for an unrelated root.
 pub fn build_review_report(
     handover: &HandoverSummary,
     branch: &str,
 ) -> SandyardResult<ReviewReport> {
+    // Without the yard's current record, err on the side of warning by name.
+    build_with_current(handover, branch, &handover.admitted)
+}
+
+fn build_with_current(
+    handover: &HandoverSummary,
+    branch: &str,
+    current: &BTreeMap<String, Vec<String>>,
+) -> SandyardResult<ReviewReport> {
     let repo = &handover.review_repo_dir;
     let [base, head] = [&handover.base_commit, &handover.head_commit];
     let range = format!("{}..{}", id(base.as_bytes())?, id(head.as_bytes())?);
-    let in_base = if base != head && !handover.admitted.is_empty() {
-        admitted_in_base(repo, base, &handover.admitted)?
+    let in_base = if base != head && !current.is_empty() {
+        admitted_in_base(repo, base, current)?
     } else {
         HashSet::new()
     };
-    let admitted_by_path: HashSet<&str> = handover
-        .admitted
+    let admitted_by_path: HashSet<&str> = current
         .keys()
         .map(String::as_str)
         .filter(|name| !in_base.contains(*name))
@@ -841,6 +1045,9 @@ pub fn build_review_report(
     }
     let has_admitted_hashes = !admitted_hashes.is_empty();
     let mut changes = Changes::default();
+    if base != head {
+        changes.through_omp = linked_omp_files(repo, head)?;
+    }
     let mut commits: Vec<CommitSummary> = vec![];
     let mut parents = 0;
     read_log(repo, "%H %P", &[&range], |row, next| {
@@ -876,7 +1083,16 @@ pub fn build_review_report(
         .with_hint(format!("Run `{}` again.", here("sandyard diff"))));
     }
     if !commits.is_empty() {
-        changes.match_admitted_contents(repo, &admitted_hashes)?;
+        changes.match_admitted_contents(repo, base, &admitted_hashes)?;
+        for (path, history) in std::mem::take(&mut changes.admitted_merged) {
+            let entry = changes.admitted.entry(path).or_default();
+            // The same file that a merge keeps counts once, and another one that it brings too.
+            if entry.commits.is_empty() || !history.same_as.is_subset(&entry.same_as) {
+                entry.commits.extend(history.commits);
+                entry.same_as.extend(history.same_as);
+                entry.by_path |= history.by_path;
+            }
+        }
         changes.follow(repo, handover, &commits)?;
     }
     let Changes {
@@ -918,7 +1134,15 @@ pub fn build_review_report(
         };
         if first { history.danger } else { 3 }
     };
-    let main = |category: RiskCategory, path: &Shown| {
+    let main = |category: RiskCategory, path: &Shown, history: &History| {
+        // Startup programs and links are the only executables that can run on their own.
+        if (category == Executable && history.danger == 0)
+            || AGENT_START_FILES
+                .iter()
+                .any(|(name, _, _)| *name == path.as_str())
+        {
+            return true;
+        }
         category == RiskCategory::AgentSetting
             && MAIN_FILES.contains(
                 &path
@@ -931,7 +1155,11 @@ pub fn build_review_report(
             )
     };
     risks.sort_by_key(|((category, path), history)| {
-        (*category, order(path, history), !main(*category, path))
+        (
+            *category,
+            order(path, history),
+            !main(*category, path, history),
+        )
     });
     let risks = (risks.into_iter())
         .map(|((category, path), mut history)| {
@@ -1002,8 +1230,13 @@ fn taken_back(
             found.deleted.push(commit.clone());
         }
     }
-    // Each commit with its author and time, and each version of a file that one of them brings: the
-    // path, the number of the content, and the commit.
+    // Empty files match only under the same name, also when excluding what
+    // the owner still has or what another warning has already covered.
+    let version = |number: String, path: &[u8]| {
+        let name = (number == EMPTY_FILE).then(|| path.to_vec());
+        (number, name)
+    };
+    // Each commit with its author and time, and each version of a file that one of them brings.
     let versions = |tips: &[String]| {
         let (mut all, mut files) = (vec![], vec![]);
         let mut words = vec!["--ignore-missing"];
@@ -1017,7 +1250,7 @@ fn taken_back(
                 };
                 if !matches!(new, b"000000" | b"160000") {
                     let at = all.len() - 1;
-                    files.push((Shown::new(next, usize::MAX), id(number)?, at));
+                    files.push((Shown::new(next, usize::MAX), version(id(number)?, next), at));
                 }
                 return Ok(());
             }
@@ -1044,7 +1277,7 @@ fn taken_back(
     let covered = new_files.iter().filter(|(_, _, at)| is_same(&&new[*at].0));
     let covered: HashSet<_> = covered.map(|(_, number, _)| number).collect();
     // The newest commits come first, so the oldest one with this version stays.
-    let mut from: HashMap<_, _> = old_files.iter().map(|(p, n, at)| (n, (p, at))).collect();
+    let mut from: HashMap<_, _> = old_files.iter().map(|(_, n, at)| (n, *at)).collect();
     from.retain(|number, _| !covered.contains(number));
     if from.is_empty() {
         return Ok(found);
@@ -1055,19 +1288,19 @@ fn taken_back(
         .stream(|r| {
             let mut tree = BufReader::new(r);
             while let Some(entry) = record(&mut tree, false)? {
-                let number = entry.split(|&b| matches!(b, b' ' | b'\t')).nth(2);
-                from.remove(&id(number.unwrap_or_default())?);
+                let mut fields = entry.splitn(4, |&b| matches!(b, b' ' | b'\t'));
+                let number = id(fields.nth(2).unwrap_or_default())?;
+                let path = fields.next().ok_or_else(|| failed("Malformed Git tree"))?;
+                from.remove(&version(number, path));
             }
             Ok(())
         })?;
     let mut seen = BTreeSet::new();
     for (path, number, _) in &new_files {
-        // All empty files are the same version, so only one with the same name counts.
-        if let Some((old_path, at)) = from.get(number)
-            && (number != EMPTY_FILE || path == *old_path)
+        if let Some(at) = from.get(number)
             && seen.insert(path.clone())
         {
-            found.files.push((path.clone(), old[**at].0.clone()));
+            found.files.push((path.clone(), old[*at].0.clone()));
         }
     }
     Ok(found)
@@ -1173,6 +1406,90 @@ pub struct DiffIgnoredFolder {
     pub files: u64,
 }
 
+/// Maximum file names listed per yard or branch section in sibling comparison output.
+const SIBLING_MAX_NAMES: usize = 20;
+
+/// Stable kebab-case reason why a branch or other yard could not be compared completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffOtherWhy {
+    RunsNow,
+    NeverLookedAt,
+    ChangedSince,
+    LandedSince,
+    LandingOpen,
+    CommitGone,
+    PartlyOnBranch,
+    #[serde(rename = "partly-on-this-branch")]
+    PartlyHere,
+    HistoryCut,
+    ChangedDuring,
+    CutShort,
+    WorkElsewhere,
+    Unfinished,
+    CannotBeRead,
+    LandingGone,
+    EarlierLanding,
+}
+
+impl From<Why> for DiffOtherWhy {
+    fn from(why: Why) -> Self {
+        match why {
+            Why::RunsNow => Self::RunsNow,
+            Why::NeverLookedAt => Self::NeverLookedAt,
+            Why::ChangedSince => Self::ChangedSince,
+            Why::LandedSince => Self::LandedSince,
+            Why::LandingOpen => Self::LandingOpen,
+            Why::CommitGone => Self::CommitGone,
+            Why::PartlyOnBranch => Self::PartlyOnBranch,
+            Why::PartlyHere => Self::PartlyHere,
+            Why::HistoryCut => Self::HistoryCut,
+            Why::ChangedDuring => Self::ChangedDuring,
+            Why::CutShort => Self::CutShort,
+            Why::WorkElsewhere => Self::WorkElsewhere,
+            Why::Unfinished => Self::Unfinished,
+            Why::CannotBeRead => Self::CannotBeRead,
+            Why::LandingGone => Self::LandingGone,
+            Why::EarlierLanding => Self::EarlierLanding,
+        }
+    }
+}
+
+/// One other yard (or copy of a linked worktree) in [`DiffOtherYards`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffOtherYard {
+    pub yard: YardId,
+    pub worktree: Option<String>,
+    pub committed: Vec<String>,
+    pub committed_total: usize,
+    pub committed_more: usize,
+    pub uncommitted: Vec<String>,
+    pub uncommitted_total: usize,
+    pub uncommitted_more: usize,
+    pub landed: Vec<String>,
+    pub landed_total: usize,
+    pub landed_more: usize,
+    pub unknown: Option<DiffOtherWhy>,
+}
+
+/// Additive sibling comparison section in `sandyard diff --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffOtherYards {
+    /// True only when [`siblings::Comparison::no_other`] returns `Some(NoOther)`.
+    pub no_other: bool,
+    pub mine_unknown: Option<DiffOtherWhy>,
+    pub numbers: Option<OtherYards>,
+    pub on_branch: Option<Vec<String>>,
+    pub on_branch_total: Option<usize>,
+    pub on_branch_more: Option<usize>,
+    pub on_branch_unknown: Option<DiffOtherWhy>,
+    pub others: Option<Vec<DiffOtherYard>>,
+    pub others_unknown: Option<DiffOtherWhy>,
+    pub by_programs: Option<Vec<String>>,
+    pub by_programs_total: Option<usize>,
+    pub by_programs_more: Option<usize>,
+}
+
 /// Complete report payload emitted by `sandyard diff --json` (wrapped with `schema_version` by
 /// [`crate::json`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1208,6 +1525,10 @@ pub struct DiffOutput {
     pub ignored_folders: Vec<DiffIgnoredFolder>,
     /// Why Sandyard cannot tell what is not committed. Then the numbers say nothing.
     pub left_unknown: Option<String>,
+    /// Sibling comparison for the reviewed commits. Omitted when no commits are reviewed or when
+    /// rendered without a comparison context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_yards: Option<DiffOtherYards>,
 }
 
 struct RiskGroupView<'a> {
@@ -1273,6 +1594,111 @@ fn diff_commit(commit: &CommitSummary) -> DiffCommit {
     }
 }
 
+fn capped_paths_json(paths: &BTreeSet<PathBuf>) -> (Vec<String>, usize, usize) {
+    let total = paths.len();
+    let shown: Vec<String> = paths
+        .iter()
+        .take(SIBLING_MAX_NAMES)
+        .map(|p| {
+            Shown::new(p.as_os_str().as_bytes(), usize::MAX)
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    let more = total.saturating_sub(shown.len());
+    (shown, total, more)
+}
+
+fn diff_other_yards(
+    comparison: &Comparison,
+    mine_unknown: Option<Why>,
+    has_mine_files: bool,
+) -> DiffOtherYards {
+    let no_other = comparison.no_other().is_some();
+    let mine_unknown_json = mine_unknown.map(Into::into);
+    if mine_unknown.is_some() && !has_mine_files {
+        return DiffOtherYards {
+            no_other: false,
+            mine_unknown: mine_unknown_json,
+            numbers: None,
+            on_branch: None,
+            on_branch_total: None,
+            on_branch_more: None,
+            on_branch_unknown: None,
+            others: None,
+            others_unknown: None,
+            by_programs: None,
+            by_programs_total: None,
+            by_programs_more: None,
+        };
+    }
+    let numbers = if mine_unknown.is_some() {
+        None
+    } else {
+        crate::result::other_yard_numbers(comparison).ok()
+    };
+    let (on_branch, on_branch_total, on_branch_more, on_branch_unknown) =
+        match &comparison.on_branch {
+            Ok(paths) => {
+                let (shown, total, more) = capped_paths_json(paths);
+                (Some(shown), Some(total), Some(more), None)
+            }
+            Err(why) => (None, None, None, Some((*why).into())),
+        };
+    let (others, others_unknown) = match &comparison.others {
+        Ok(list) => {
+            let items = list
+                .iter()
+                .map(|other| {
+                    let worktree = (!other.worktree.as_os_str().is_empty()).then(|| {
+                        Shown::new(other.worktree.as_os_str().as_bytes(), usize::MAX)
+                            .as_str()
+                            .to_owned()
+                    });
+                    let (committed, committed_total, committed_more) =
+                        capped_paths_json(&other.shared.committed);
+                    let (uncommitted, uncommitted_total, uncommitted_more) =
+                        capped_paths_json(&other.shared.uncommitted);
+                    let (landed, landed_total, landed_more) =
+                        capped_paths_json(&other.shared.landed);
+                    DiffOtherYard {
+                        yard: other.yard.clone(),
+                        worktree,
+                        committed,
+                        committed_total,
+                        committed_more,
+                        uncommitted,
+                        uncommitted_total,
+                        uncommitted_more,
+                        landed,
+                        landed_total,
+                        landed_more,
+                        unknown: other.is_known.err().map(Into::into),
+                    }
+                })
+                .collect();
+            (Some(items), None)
+        }
+        Err(why) => (None, Some((*why).into())),
+    };
+    let (by_programs, by_programs_total, by_programs_more) =
+        capped_paths_json(&comparison.by_programs);
+    DiffOtherYards {
+        no_other,
+        mine_unknown: mine_unknown_json,
+        numbers,
+        on_branch,
+        on_branch_total,
+        on_branch_more,
+        on_branch_unknown,
+        others,
+        others_unknown,
+        by_programs: Some(by_programs),
+        by_programs_total: Some(by_programs_total),
+        by_programs_more: Some(by_programs_more),
+    }
+}
+
 /// Builds the versioned JSON payload from the same [`ReviewReport`] that [`format_review_report`]
 /// renders, so text and JSON always report the same commits, risks, counts, and warnings.
 /// Untrusted strings from inside the yard preserve exact spaces via [`Shown::as_str`] while
@@ -1281,6 +1707,15 @@ pub fn diff_output_from_report(
     yard: &YardId,
     place: &RecordedPlace,
     report: &ReviewReport,
+) -> DiffOutput {
+    diff_output_from_report_with_comparison(yard, place, report, None)
+}
+
+pub(crate) fn diff_output_from_report_with_comparison(
+    yard: &YardId,
+    place: &RecordedPlace,
+    report: &ReviewReport,
+    comparison: Option<(&Comparison, Option<Why>, bool)>,
 ) -> DiffOutput {
     let (commits_slice, commits_more) = capped(&report.commits);
     let (admitted_slice, admitted_more) = capped(&report.admitted);
@@ -1331,7 +1766,11 @@ pub fn diff_output_from_report(
             })
             .collect(),
         taken_back: DiffTakenBack {
-            is_any: report.taken_back.is_any,
+            // A landing silences the general warning. Specific matches still count.
+            is_any: report.taken_back.is_any
+                || !report.taken_back.commits.is_empty()
+                || !report.taken_back.files.is_empty()
+                || !report.taken_back.deleted.is_empty(),
             commits_total: report.taken_back.commits.len(),
             commits_more: tb_commits_more,
             commits: tb_commits_slice.iter().map(diff_commit).collect(),
@@ -1372,6 +1811,9 @@ pub fn diff_output_from_report(
             })
             .collect(),
         left_unknown: (report.left.unknown.as_ref()).map(|why| why.as_str().to_owned()),
+        other_yards: comparison
+            .filter(|_| !report.commits.is_empty())
+            .map(|(c, mine_unknown, has_mine)| diff_other_yards(c, mine_unknown, has_mine)),
     }
 }
 
@@ -1383,7 +1825,17 @@ pub fn write_diff_json(
     report: &ReviewReport,
     out: &mut impl Write,
 ) -> SandyardResult<()> {
-    let payload = diff_output_from_report(yard, place, report);
+    write_diff_json_with_comparison(yard, place, report, None, out)
+}
+
+pub(crate) fn write_diff_json_with_comparison(
+    yard: &YardId,
+    place: &RecordedPlace,
+    report: &ReviewReport,
+    comparison: Option<(&Comparison, Option<Why>, bool)>,
+    out: &mut impl Write,
+) -> SandyardResult<()> {
+    let payload = diff_output_from_report_with_comparison(yard, place, report, comparison);
     let line = crate::json::to_line(&payload)?;
     show(out, &line)
 }
@@ -1564,6 +2016,11 @@ fn stays_behind(report: &ReviewReport) -> String {
     for line in report.left.lines() {
         out += &format!("Left in the yard: {line}\n");
     }
+    other_places(report, out, true)
+}
+
+/// Worktrees and other branches are known even if Git could not check the files.
+fn other_places(report: &ReviewReport, mut out: String, suggest_diff: bool) -> String {
     if let Some(worktrees) = &report.worktrees {
         out += &format!("Left in the yard: {worktrees}\n  {REMOVE_WORKTREES}\n");
     }
@@ -1577,6 +2034,9 @@ fn stays_behind(report: &ReviewReport) -> String {
     if report.other_branch_count > 0 {
         out += &format!("  and {} more\n", report.other_branch_count);
     }
+    if !suggest_diff {
+        return out;
+    }
     out + &format!(
         "  To see and land it, ask the agent to commit it and to bring everything together on its branch \"{}\", and run `{}` again.\n",
         report.branch,
@@ -1589,52 +2049,683 @@ fn border(words: &'static str, report: &ReviewReport) -> String {
     format!("==== {words} {} ====\n", report.head_commit)
 }
 
+fn shown_path(path: &Path) -> String {
+    format!(
+        "\"{}\"",
+        Shown::new(path.as_os_str().as_bytes(), usize::MAX)
+    )
+}
+
+fn why_rank(why: Why) -> u8 {
+    match why {
+        Why::RunsNow => 0,
+        Why::NeverLookedAt => 1,
+        Why::ChangedSince => 2,
+        Why::LandedSince => 3,
+        Why::LandingOpen => 4,
+        Why::CommitGone => 5,
+        Why::PartlyOnBranch => 6,
+        Why::PartlyHere => 15,
+        Why::HistoryCut => 7,
+        Why::ChangedDuring => 8,
+        Why::CutShort => 9,
+        Why::WorkElsewhere => 10,
+        Why::Unfinished => 11,
+        Why::CannotBeRead => 12,
+        Why::LandingGone => 13,
+        Why::EarlierLanding => 14,
+    }
+}
+
+/// The same words as [`Why::says`] or [`Why::says_many`], but one reason is about the branch that is compared, and
+/// here it has its name.
+fn says(why: Why, plural: bool, comparison: &Comparison) -> String {
+    let have = if plural { "have" } else { "has" };
+    match why {
+        Why::PartlyHere => format!(
+            "{have} commits of which your branch {} has only some",
+            crate::checkpoint::quoted(&comparison.branch)
+        ),
+        _ if plural => why.says_many().into(),
+        _ => why.says().into(),
+    }
+}
+
+fn group_helps(why: Why) -> String {
+    let placeholder = YardId::new("NAME").expect("static placeholder yard id");
+    let diff = here_for("sandyard diff", &placeholder);
+    match why {
+        Why::RunsNow => format!("When each has stopped, `{diff}` looks at it."),
+        Why::NeverLookedAt | Why::ChangedSince | Why::LandedSince | Why::CommitGone => {
+            format!("`{diff}` looks at each now.")
+        }
+        Why::PartlyOnBranch => format!(
+            "`{diff}` looks at each now. If that refuses because your branch has moved, the agent has \
+             to merge your branch first: start it again with `--resolve`."
+        ),
+        Why::PartlyHere => format!(
+            "Their own branches in your project need these commits too: merge them there if they are \
+             missing. Then `{diff}` looks at each."
+        ),
+        Why::HistoryCut => format!(
+            "Fetch the full history with `{}`. Then `{diff}` looks at each again.",
+            git_here("fetch --unshallow")
+        ),
+        Why::LandingOpen => format!(
+            "`{}` finishes each, then `{diff}` looks at it.",
+            here_for("sandyard land", &placeholder)
+        ),
+        Why::ChangedDuring => "Try again in a moment.".into(),
+        Why::CutShort => format!(
+            "If Git should ignore some of their files, such as a build folder, name them in \
+             `.gitignore`. Then `{diff}` looks again."
+        ),
+        Why::WorkElsewhere => format!(
+            "`{diff}` says where. Ask each agent to bring that work together on its branch, or to \
+             remove it."
+        ),
+        Why::Unfinished => {
+            format!("Ask each agent to finish or to abort it. Then `{diff}` looks again.")
+        }
+        Why::CannotBeRead => format!("`{diff}` looks again, or says what is in the way."),
+        Why::LandingGone | Why::EarlierLanding => why.helps(&placeholder),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WorktreeKey {
+    Same,
+    Other(PathBuf),
+    Unknown,
+}
+
+impl WorktreeKey {
+    fn of(worktree: &Path, own_place: &RecordedPlace) -> Self {
+        if worktree.as_os_str().is_empty() {
+            Self::Unknown
+        } else if worktree == own_place.worktree {
+            Self::Same
+        } else {
+            Self::Other(worktree.to_path_buf())
+        }
+    }
+}
+
+fn help_unknown_folder(why: Why, yard: &YardId, plural: bool) -> String {
+    let diff = crate::printed::without_project(|| here_for("sandyard diff", yard));
+    let land = crate::printed::without_project(|| here_for("sandyard land", yard));
+    let subject = if plural { "each" } else { "it" };
+    let agent = if plural { "each agent" } else { "its agent" };
+    let files = if plural { "their files" } else { "its files" };
+    match why {
+        Why::RunsNow => format!(
+            "When {subject} has stopped, run `{diff}` from the project folder of that yard."
+        ),
+        Why::NeverLookedAt | Why::ChangedSince | Why::LandedSince | Why::CommitGone => {
+            format!("Run `{diff}` from the project folder of that yard.")
+        }
+        Why::PartlyOnBranch => format!(
+            "Run `{diff}` from the project folder of that yard. If that refuses because your branch \
+             has moved, {agent} has to merge your branch first: start it again with `--resolve`."
+        ),
+        Why::PartlyHere => format!(
+            "Merge these commits into the branch of that yard too, if they are missing there. Then run \
+             `{diff}` from its project folder."
+        ),
+        Why::HistoryCut => format!(
+            "Fetch the full history with `{}`. Then run `{diff}` from the project \
+             folder of that yard.",
+            git_here("fetch --unshallow")
+        ),
+        Why::LandingOpen => {
+            format!("Run `{land}` and then `{diff}` from the project folder of that yard.")
+        }
+        Why::ChangedDuring => "Try again in a moment.".into(),
+        Why::CutShort => format!(
+            "If Git should ignore some of {files}, such as a build folder, name them in \
+             `.gitignore`. Then run `{diff}` from the project folder of that yard."
+        ),
+        Why::WorkElsewhere => format!(
+            "Run `{diff}` from the project folder of that yard to see where. Ask {agent} to bring \
+             that work together on its branch, or to remove it."
+        ),
+        Why::Unfinished => format!(
+            "Ask {agent} to finish or to abort it. Then run `{diff}` from the project folder of \
+             that yard."
+        ),
+        Why::CannotBeRead => format!(
+            "Run `{diff}` from the project folder of that yard to look again, or to see what is \
+             in the way."
+        ),
+        Why::LandingGone | Why::EarlierLanding => why.helps(yard),
+    }
+}
+
+fn landing_preview(other: &siblings::Other, own_place: &RecordedPlace) -> String {
+    let preview = || {
+        let mut command = here_for("sandyard delete --dry-run", &other.yard);
+        if let Some(id) = &other.instance {
+            command += &format!(" --instance {id}");
+        }
+        command
+    };
+    if other.worktree.as_os_str().is_empty() {
+        let command = crate::printed::without_project(preview);
+        format!("Preview from the project folder of that yard with `{command}`.")
+    } else {
+        // A preview inspects every copy of this yard. The project where
+        // we are comparing still works if the linked worktree has gone.
+        let folder = match other.worktree.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => &own_place.worktree,
+            _ => &other.worktree,
+        };
+        let command = crate::printed::in_project_path(folder, preview);
+        format!("Preview what the yard holds with `{command}`.")
+    }
+}
+
+fn help_one(why: Why, yard: &YardId, worktree: &Path, own_place: &RecordedPlace) -> String {
+    match WorktreeKey::of(worktree, own_place) {
+        WorktreeKey::Same => why.helps(yard),
+        WorktreeKey::Other(wt) => crate::printed::in_project_path(&wt, || why.helps(yard)),
+        WorktreeKey::Unknown => help_unknown_folder(why, yard, false),
+    }
+}
+
+fn help_group(why: Why, key: &WorktreeKey) -> String {
+    let placeholder = YardId::new("NAME").expect("static placeholder yard id");
+    match key {
+        WorktreeKey::Same => group_helps(why),
+        WorktreeKey::Other(wt) => crate::printed::in_project_path(wt, || group_helps(why)),
+        WorktreeKey::Unknown => help_unknown_folder(why, &placeholder, true),
+    }
+}
+
+fn format_shared_tag(committed: bool, uncommitted: bool, landed: bool) -> String {
+    match (committed, uncommitted, landed) {
+        (true, false, false) => String::new(),
+        (false, true, false) => " (uncommitted)".into(),
+        (false, false, true) => " (landed, missing from this branch)".into(),
+        _ => {
+            let mut kinds = Vec::new();
+            if committed {
+                kinds.push("committed");
+            }
+            if uncommitted {
+                kinds.push("uncommitted");
+            }
+            if landed {
+                kinds.push("landed, missing from this branch");
+            }
+            format!(" ({})", kinds.join(", "))
+        }
+    }
+}
+
+type SharedPlaces<'a> = BTreeMap<&'a Path, (bool, bool, bool)>;
+
+fn format_file_rows(
+    out: &mut String,
+    indent: &str,
+    places: SharedPlaces<'_>,
+    by_programs: &BTreeSet<PathBuf>,
+) {
+    let mut regular = Vec::new();
+    let mut generated = Vec::new();
+    for (path, flags) in places {
+        if by_programs.contains(path) {
+            generated.push((path, flags));
+        } else {
+            regular.push((path, flags));
+        }
+    }
+    for &(path, (c, u, l)) in regular.iter().take(SIBLING_MAX_NAMES) {
+        *out += &format!(
+            "{indent}{}{}\n",
+            shown_path(path),
+            format_shared_tag(c, u, l)
+        );
+    }
+    if regular.len() > SIBLING_MAX_NAMES {
+        *out += &format!("{indent}and {} more\n", regular.len() - SIBLING_MAX_NAMES);
+    }
+    if !generated.is_empty() {
+        let mut names: Vec<String> = generated
+            .iter()
+            .take(SIBLING_MAX_NAMES)
+            .map(|&(p, (c, u, l))| format!("{}{}", shown_path(p), format_shared_tag(c, u, l)))
+            .collect();
+        if generated.len() > SIBLING_MAX_NAMES {
+            names.push(format!("and {} more", generated.len() - SIBLING_MAX_NAMES));
+        }
+        *out += &format!(
+            "{indent}Lock or generated ({}): {}\n",
+            generated.len(),
+            names.join(", ")
+        );
+    }
+}
+
+/// Formats a [`siblings::Comparison`] for `sandyard land`, stating that the check ran before
+/// landing (or that the 5-second budget expired while the landing went on).
+pub(crate) fn format_land_comparison(
+    comparison: Option<&Comparison>,
+    own_place: &RecordedPlace,
+) -> String {
+    let Some(comparison) = comparison else {
+        return "Before landing, other yards were not checked in time.\n".to_owned();
+    };
+    if let Some(no_other) = comparison.no_other() {
+        let text = no_other.to_string();
+        let mut chars = text.chars();
+        let lowered = match chars.next() {
+            Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
+            None => text,
+        };
+        return format!("Before landing, {lowered}.\n");
+    }
+    format!(
+        "Before landing:\n{}",
+        format_comparison(comparison, own_place, comparison.mine.err(), true)
+    )
+}
+
+/// Formats a [`siblings::Comparison`] for `sandyard diff` (and as the body of
+/// [`format_land_comparison`]).
+///
+/// The all-clear sentence is emitted exclusively from [`siblings::NoOther`] via
+/// [`Comparison::no_other`]. Files changed on the owner's branch and proven overlapping work of
+/// other yards are kept apart from last-seen files of unknown yards; lock and generated files stand
+/// on a line of their own while staying in the counts; multiple unknown yards with the same reason
+/// and worktree are grouped onto one line (never capping yard names, only files per yard); every
+/// suggested command carries that yard's project folder; and every untrusted name passes through
+/// [`Shown`] inside quotes.
+pub(crate) fn format_comparison(
+    comparison: &Comparison,
+    own_place: &RecordedPlace,
+    mine_unknown: Option<Why>,
+    has_mine_files: bool,
+) -> String {
+    if let Some(no_other) = comparison.no_other() {
+        return format!("{no_other}.\n");
+    }
+    if let Some(why) = mine_unknown
+        && !has_mine_files
+    {
+        return format!("Other yards: not known (this yard {}).\n", why.says());
+    }
+    let mut out = String::new();
+    match &comparison.on_branch {
+        Ok(files) if !files.is_empty() => {
+            let label = if mine_unknown.is_some() {
+                format!("at least {}", count(files.len(), "file"))
+            } else {
+                count(files.len(), "file")
+            };
+            out += &format!("Changed on your branch since this yard began ({label}):\n");
+            let mut regular = Vec::new();
+            let mut generated = Vec::new();
+            for path in files {
+                if comparison.by_programs.contains(path) {
+                    generated.push(path);
+                } else {
+                    regular.push(path);
+                }
+            }
+            for path in regular.iter().take(SIBLING_MAX_NAMES) {
+                out += &format!("  {}\n", shown_path(path));
+            }
+            if regular.len() > SIBLING_MAX_NAMES {
+                out += &format!("  and {} more\n", regular.len() - SIBLING_MAX_NAMES);
+            }
+            if !generated.is_empty() {
+                let mut names: Vec<String> = generated
+                    .iter()
+                    .take(SIBLING_MAX_NAMES)
+                    .map(|p| shown_path(p))
+                    .collect();
+                if generated.len() > SIBLING_MAX_NAMES {
+                    names.push(format!("and {} more", generated.len() - SIBLING_MAX_NAMES));
+                }
+                out += &format!(
+                    "  Lock or generated ({}): {}\n",
+                    generated.len(),
+                    names.join(", ")
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(Why::ChangedDuring) => {
+            out += "Changed on your branch since this yard began: not known (your branch changed \
+                    during the look). Try again in a moment.\n";
+        }
+        Err(_) => {
+            out += "Changed on your branch since this yard began: not known (your branch could not \
+                    be read).\n";
+        }
+    }
+
+    match &comparison.others {
+        Err(_) => {
+            out += "Other yards: not known (the list of yards could not be read).\n";
+        }
+        Ok(others) => {
+            // Copies of one yard are grouped so every yard stands at most once: a proven overlap
+            // in any copy (any shared file of a known copy, or confirmed missing `landed` files of
+            // any copy) is shown under `Other yards also changed these files`, with any unknown
+            // copy noted right beside it (keeping merely last-seen files separate). Purely unknown
+            // yards stand under `Other yards not known`.
+            struct YardGroup<'a> {
+                proven: Vec<(&'a Path, SharedPlaces<'a>)>,
+                unknown: Vec<(&'a Path, Why, SharedPlaces<'a>)>,
+                preview: Option<&'a siblings::Other>,
+            }
+            let on_branch_set = comparison.on_branch.as_ref().ok();
+            let mut by_yard: BTreeMap<&str, (&YardId, YardGroup<'_>)> = BTreeMap::new();
+            for other in others {
+                let (_, group) = by_yard.entry(other.yard.as_str()).or_insert_with(|| {
+                    (
+                        &other.yard,
+                        YardGroup {
+                            proven: Vec::new(),
+                            unknown: Vec::new(),
+                            preview: None,
+                        },
+                    )
+                });
+                match other.is_known {
+                    Ok(()) => {
+                        let mut places: SharedPlaces<'_> = BTreeMap::new();
+                        for path in &other.shared.committed {
+                            places.entry(path.as_path()).or_default().0 = true;
+                        }
+                        for path in &other.shared.uncommitted {
+                            places.entry(path.as_path()).or_default().1 = true;
+                        }
+                        for path in &other.shared.landed {
+                            places.entry(path.as_path()).or_default().2 = true;
+                        }
+                        if !places.is_empty() {
+                            group.proven.push((other.worktree.as_path(), places));
+                        }
+                    }
+                    Err(why) => {
+                        if matches!(why, Why::LandingGone | Why::EarlierLanding)
+                            && group
+                                .preview
+                                .is_none_or(|copy| copy.worktree.as_os_str().is_empty())
+                        {
+                            group.preview = Some(other);
+                        }
+                        let mut landed_places: SharedPlaces<'_> = BTreeMap::new();
+                        for path in &other.shared.landed {
+                            landed_places.entry(path.as_path()).or_default().2 = true;
+                        }
+                        if !landed_places.is_empty() {
+                            group.proven.push((other.worktree.as_path(), landed_places));
+                        }
+                        let mut seen_places: SharedPlaces<'_> = BTreeMap::new();
+                        for path in &other.shared.committed {
+                            if !on_branch_set.is_some_and(|branch| branch.contains(path)) {
+                                seen_places.entry(path.as_path()).or_default().0 = true;
+                            }
+                        }
+                        for path in &other.shared.uncommitted {
+                            if !on_branch_set.is_some_and(|branch| branch.contains(path)) {
+                                seen_places.entry(path.as_path()).or_default().1 = true;
+                            }
+                        }
+                        group
+                            .unknown
+                            .push((other.worktree.as_path(), why, seen_places));
+                    }
+                }
+            }
+
+            if by_yard.values().any(|(_, g)| !g.proven.is_empty()) {
+                out += "Other yards also changed these files (not on your branch):\n";
+                for &(yard, ref group) in by_yard.values() {
+                    if group.proven.is_empty() {
+                        continue;
+                    }
+                    let header_wt = if group.proven.len() == 1 {
+                        let (wt, places) = &group.proven[0];
+                        let diff_wt = !wt.as_os_str().is_empty() && *wt != own_place.worktree;
+                        out += &format!("  Yard {yard}");
+                        if diff_wt {
+                            out += &format!(" (worktree {})", shown_path(wt));
+                        }
+                        out += ":\n";
+                        format_file_rows(&mut out, "    ", places.clone(), &comparison.by_programs);
+                        diff_wt.then_some(*wt)
+                    } else {
+                        out += &format!("  Yard {yard}:\n");
+                        for (wt, places) in &group.proven {
+                            if !wt.as_os_str().is_empty() && *wt != own_place.worktree {
+                                out += &format!("    Worktree {}:\n", shown_path(wt));
+                                format_file_rows(
+                                    &mut out,
+                                    "      ",
+                                    places.clone(),
+                                    &comparison.by_programs,
+                                );
+                            } else {
+                                format_file_rows(
+                                    &mut out,
+                                    "    ",
+                                    places.clone(),
+                                    &comparison.by_programs,
+                                );
+                            }
+                        }
+                        None
+                    };
+                    for (wt, why, seen) in &group.unknown {
+                        let helps = help_one(*why, yard, wt, own_place);
+                        out += "    Not known";
+                        if !wt.as_os_str().is_empty()
+                            && header_wt != Some(*wt)
+                            && (*wt != own_place.worktree || header_wt.is_some())
+                        {
+                            out += &format!(" (worktree {})", shown_path(wt));
+                        }
+                        out += &format!(": {}. {helps}\n", says(*why, false, comparison));
+                        if !seen.is_empty() {
+                            out += "      Files seen at the last look:\n";
+                            format_file_rows(
+                                &mut out,
+                                "        ",
+                                seen.clone(),
+                                &comparison.by_programs,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Purely unknown yards without last-seen files (and with one unknown copy) are grouped
+            // by (reason, worktree); purely unknown yards with last-seen files or multiple unknown
+            // copies stand once on their own lines with those details below.
+            let mut grouped_unknown: BTreeMap<(u8, WorktreeKey), (Why, BTreeMap<String, YardId>)> =
+                BTreeMap::new();
+            let mut detailed_unknown: Vec<(&YardId, &YardGroup<'_>)> = Vec::new();
+            for &(yard, ref group) in by_yard.values() {
+                if !group.proven.is_empty() || group.unknown.is_empty() {
+                    continue;
+                }
+                if group.unknown.len() == 1 && group.unknown[0].2.is_empty() {
+                    let (wt, why, _) = &group.unknown[0];
+                    let wt_key = WorktreeKey::of(wt, own_place);
+                    grouped_unknown
+                        .entry((why_rank(*why), wt_key))
+                        .or_insert_with(|| (*why, BTreeMap::new()))
+                        .1
+                        .entry(yard.as_str().to_owned())
+                        .or_insert_with(|| (*yard).clone());
+                } else {
+                    detailed_unknown.push((yard, group));
+                }
+            }
+            if !grouped_unknown.is_empty() || !detailed_unknown.is_empty() {
+                out += "Other yards not known:\n";
+                for (yard, group) in detailed_unknown {
+                    if group.unknown.len() == 1 {
+                        let (wt, why, seen) = &group.unknown[0];
+                        let helps = help_one(*why, yard, wt, own_place);
+                        out += &format!("  {yard}");
+                        if !wt.as_os_str().is_empty() && *wt != own_place.worktree {
+                            out += &format!(" (worktree {})", shown_path(wt));
+                        }
+                        out += &format!(": {}. {helps}\n", says(*why, false, comparison));
+                        if !seen.is_empty() {
+                            out += "    Files seen at the last look:\n";
+                            format_file_rows(
+                                &mut out,
+                                "      ",
+                                seen.clone(),
+                                &comparison.by_programs,
+                            );
+                        }
+                    } else {
+                        out += &format!("  {yard}:\n");
+                        for (wt, why, seen) in &group.unknown {
+                            let helps = help_one(*why, yard, wt, own_place);
+                            out += "    Not known";
+                            if !wt.as_os_str().is_empty() && *wt != own_place.worktree {
+                                out += &format!(" (worktree {})", shown_path(wt));
+                            }
+                            out += &format!(": {}. {helps}\n", says(*why, false, comparison));
+                            if !seen.is_empty() {
+                                out += "      Files seen at the last look:\n";
+                                format_file_rows(
+                                    &mut out,
+                                    "        ",
+                                    seen.clone(),
+                                    &comparison.by_programs,
+                                );
+                            }
+                        }
+                    }
+                }
+                for ((_, wt_key), (why, yards)) in grouped_unknown {
+                    if yards.len() == 1 {
+                        let yard = yards.values().next().expect("non-empty map");
+                        let helps = match &wt_key {
+                            WorktreeKey::Same => why.helps(yard),
+                            WorktreeKey::Other(wt) => {
+                                crate::printed::in_project_path(wt, || why.helps(yard))
+                            }
+                            WorktreeKey::Unknown => help_unknown_folder(why, yard, false),
+                        };
+                        out += &format!("  {yard}: {}. {helps}\n", says(why, false, comparison));
+                    } else {
+                        let names: Vec<&str> = yards.keys().map(String::as_str).collect();
+                        let helps = help_group(why, &wt_key);
+                        out += &format!(
+                            "  {}: {}. {helps}\n",
+                            names.join(", "),
+                            says(why, true, comparison)
+                        );
+                    }
+                }
+            }
+            // Each yard needs its own instance, even when several share one explanation.
+            for other in by_yard.values().filter_map(|(_, group)| group.preview) {
+                out += &format!("{}\n", landing_preview(other, own_place));
+            }
+        }
+    }
+
+    if let Some(why) = mine_unknown {
+        out += &format!(
+            "This yard {}, so counts here are lower bounds and more files may overlap.\n",
+            why.says()
+        );
+    } else if out.is_empty() {
+        out += "Other yards: not known (this yard changed during the look). Try again in a \
+                moment.\n";
+    }
+    out
+}
+
+/// Stands above the border, where nothing of the agent begins a line. A copy of it in the agent's
+/// work comes out below the border, behind a sign of Git, and with its own backslashes doubled.
+const SHOWN_TWICE: &str = "Every backslash in the patch below is shown twice: read `\\\\` as one `\\`. \
+                           A single `\\` begins an escape, such as `\\x1b` for a control character.\n";
+
 /// Write bounded pieces even when a binary blob has no line breaks.
 pub fn write_diff(repo: &Path, report: &ReviewReport, out: &mut impl Write) -> SandyardResult<()> {
-    let top = border("The report ends here. Below are the commits up to", report);
-    show(out, &(format_review_report(report) + "\n" + &top))?;
-    SafeGit::own(repo)
-        .args(LOG.split(' '))
-        .args(["-p", "--no-ext-diff", "--no-textconv", "--text"])
-        .args([
-            &format!("{}..{}", report.base_commit, report.head_commit),
-            "--",
-        ])
-        .stream(|r| {
-            let mut reader = BufReader::new(r);
-            let mut line = Vec::new();
-            loop {
-                let mut piece = (&mut reader).take(65536);
-                let n = piece.read_until(b'\n', &mut line).map_err(failed)?;
-                let end = line.pop_if(|b| *b == b'\n').is_some();
-                // A letter can continue in the next piece.
-                let last = line.utf8_chunks().last().map_or(0, |c| c.invalid().len());
-                let keep = if n == 0 || end { 0 } else { last };
-                let rest = line.split_off(line.len() - keep);
-                for (i, part) in line.split(|&b| b == b'\t').enumerate() {
-                    if i > 0 {
-                        out.write_all(b"\t").map_err(broken)?;
-                    }
-                    // The quote stays as it is, but a backslash still becomes `\\`:
-                    // otherwise a real invisible character shown as `\u{202e}` could
-                    // not be told from the same letters typed in the file.
-                    for (j, piece) in part.split(|&b| b == b'"').enumerate() {
-                        if j > 0 {
-                            out.write_all(b"\"").map_err(broken)?;
-                        }
-                        let piece = Shown::new(piece, usize::MAX);
-                        out.write_all(piece.0.as_bytes()).map_err(broken)?;
-                    }
-                }
-                if end {
-                    out.write_all(b"\n").map_err(broken)?;
-                }
-                if n == 0 {
-                    return Ok(());
-                }
-                line = rest;
+    write_diff_with_comparison(repo, report, None, out)
+}
+
+fn write_diff_with_comparison(
+    repo: &Path,
+    report: &ReviewReport,
+    sibling_text: Option<&str>,
+    out: &mut impl Write,
+) -> SandyardResult<()> {
+    let range = format!("{}..{}", report.base_commit, report.head_commit);
+    let patch = || {
+        SafeGit::own(repo)
+            .args(LOG.split(' '))
+            .args(["-p", "--no-ext-diff", "--no-textconv", "--text"])
+            .args([&range, "--"])
+    };
+    // At the start of a line it is Git's own, in `\ No newline at end of file`. Everything of the work
+    // stands behind another sign.
+    let has_backslash = patch().stream(|r| {
+        let mut before = b'\n';
+        for byte in BufReader::new(r).bytes() {
+            let byte = byte.map_err(failed)?;
+            if byte == b'\\' && before != b'\n' {
+                return Ok(true);
             }
-        })?;
+            before = byte;
+        }
+        Ok(false)
+    })?;
+    let note = if has_backslash { SHOWN_TWICE } else { "" };
+    let top = border("The report ends here. Below are the commits up to", report);
+    let extra = sibling_text.unwrap_or("");
+    show(
+        out,
+        &(format_review_report(report) + extra + "\n" + note + &top),
+    )?;
+    patch().stream(|r| {
+        let mut reader = BufReader::new(r);
+        let mut line = Vec::new();
+        loop {
+            let mut piece = (&mut reader).take(65536);
+            let n = piece.read_until(b'\n', &mut line).map_err(failed)?;
+            let end = line.pop_if(|b| *b == b'\n').is_some();
+            // A letter can continue in the next piece.
+            let last = line.utf8_chunks().last().map_or(0, |c| c.invalid().len());
+            let keep = if n == 0 || end { 0 } else { last };
+            let rest = line.split_off(line.len() - keep);
+            for (i, part) in line.split(|&b| b == b'\t').enumerate() {
+                if i > 0 {
+                    out.write_all(b"\t").map_err(broken)?;
+                }
+                // The quote stays as it is, but a backslash still becomes `\\`:
+                // otherwise a real invisible character shown as `\u{202e}` could
+                // not be told from the same letters typed in the file.
+                for (j, piece) in part.split(|&b| b == b'"').enumerate() {
+                    if j > 0 {
+                        out.write_all(b"\"").map_err(broken)?;
+                    }
+                    let piece = Shown::new(piece, usize::MAX);
+                    out.write_all(piece.0.as_bytes()).map_err(broken)?;
+                }
+            }
+            if end {
+                out.write_all(b"\n").map_err(broken)?;
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            line = rest;
+        }
+    })?;
     show(out, &border("End of the commits up to", report))
 }
 
@@ -1665,23 +2756,41 @@ pub fn run_diff_command(
     yard: Option<&YardId>,
     json: bool,
 ) -> SandyardResult<ReviewReport> {
-    diff_with(
+    diff_with_outcome(
         paths,
         project,
         yard,
         json,
         screen()?,
-        crate::handover::export_and_import_bundle,
+        crate::handover::export_and_import_outcome,
     )
 }
 
+#[cfg(test)]
 fn diff_with(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
     json: bool,
-    mut out: impl Write,
+    out: impl Write,
     export: impl FnOnce(&SandyardPaths, &YardLayout, &CopyMetadata) -> SandyardResult<HandoverSummary>,
+) -> SandyardResult<ReviewReport> {
+    diff_with_outcome(paths, project, yard, json, out, |p, l, m| {
+        export(p, l, m).map(crate::handover::HandoverOutcome::Ready)
+    })
+}
+
+fn diff_with_outcome(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    json: bool,
+    mut out: impl Write,
+    export: impl FnOnce(
+        &SandyardPaths,
+        &YardLayout,
+        &CopyMetadata,
+    ) -> SandyardResult<crate::handover::HandoverOutcome>,
 ) -> SandyardResult<ReviewReport> {
     use crate::yards;
     let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
@@ -1698,7 +2807,30 @@ fn diff_with(
         crate::land::finish_interrupted(paths, &project, &layout.yard_id)?;
     }
     let mut before = yards::read_copy_metadata(&layout.copy_meta_file)?;
-    let handover = export(paths, &layout, &before)?;
+    let handover = match export(paths, &layout, &before)? {
+        crate::handover::HandoverOutcome::Ready(handover) => handover,
+        crate::handover::HandoverOutcome::BranchMoved {
+            mut refusal,
+            copy_name,
+            facts,
+            note_stamp,
+            work,
+        } => {
+            if let Some(warning) = branch_moved_comparison(
+                paths,
+                &project,
+                &layout.yard_id,
+                &copy_name,
+                facts.as_ref(),
+                note_stamp,
+                work.as_ref(),
+            ) {
+                refusal.message =
+                    format!("{}\n{}", refusal.message, warning.trim_end_matches('\n'));
+            }
+            return Err(refusal);
+        }
+    };
     if before.base_commit != handover.base_commit {
         // The agent has merged the owner's branch as it is now, and the handover has noted that.
         before.base_commit = handover.base_commit.clone();
@@ -1711,12 +2843,16 @@ fn diff_with(
     // The service released its lock before returning. Pin the same yard again
     // and reject any intervening replacement of the copy or received history.
     // The handover may only have closed offers, never added one.
-    let (locked, _lock) = yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
-    let current_admitted = crate::admit::read_admissions(&locked)?;
+    let (locked, lock) = yards::lock_existing_yard(paths, &project, None, Some(&layout.yard_id))?;
+    let (current, all) = crate::admit::warning_records(&locked)?;
     let now = yards::read_copy_metadata(&locked.copy_meta_file)?;
+    // Another `diff` can have shown the same commits from another copy of the yard meanwhile. The folder is
+    // its folder then.
+    let folder = crate::folders::anchor(&locked.review_repo_dir)?;
     if locked.review_repo_dir != handover.review_repo_dir
+        || crate::handover::folder_mark(&folder).as_ref() != Some(&handover.folder_mark)
         || !same_note(before, &now)
-        || current_admitted != handover.admitted
+        || all != handover.admitted
         || SafeGit::own(&locked.review_repo_dir)
             .args(["rev-parse", "refs/heads/base", "refs/heads/review"])
             .read()?
@@ -1730,15 +2866,212 @@ fn diff_with(
             ),
         ));
     }
+    let reviewed = reviewed_files_looked(
+        &handover.review_repo_dir,
+        &handover.base_commit,
+        &handover.head_commit,
+    );
+    let no_own_files = matches!(
+        &reviewed,
+        Looked::Known(f) if f.committed.is_empty() && f.uncommitted.is_empty()
+    );
+    if no_own_files {
+        return if json {
+            show_json_and_record_with_comparison(
+                &locked.yard_id,
+                &locked.copy_meta_file,
+                &handover,
+                &current,
+                None,
+                &mut out,
+            )
+        } else {
+            show_and_record_with_comparison(
+                &locked.copy_meta_file,
+                &handover,
+                &current,
+                None,
+                &mut out,
+            )
+        };
+    }
+    let (mine_unknown, has_mine_files) = match &reviewed {
+        Looked::Known(_) => (None, true),
+        Looked::NotKnown { why, seen } => (
+            Some(*why),
+            !seen.committed.is_empty() || !seen.uncommitted.is_empty(),
+        ),
+    };
+    let comparison = siblings::compare(
+        paths,
+        &Mine {
+            layout: &locked,
+            lock: Some(&lock),
+            place: &now.place,
+            branch: &now.branch,
+            from: &handover.base_commit,
+            files: &reviewed,
+        },
+    );
+    let mine_unknown = mine_unknown.or(comparison.mine.err());
     if json {
-        show_json_and_record(&locked.yard_id, &locked.copy_meta_file, &handover, &mut out)
+        show_json_and_record_with_comparison(
+            &locked.yard_id,
+            &locked.copy_meta_file,
+            &handover,
+            &current,
+            Some((&comparison, mine_unknown, has_mine_files)),
+            &mut out,
+        )
     } else {
-        show_and_record(&locked.copy_meta_file, &handover, &mut out)
+        let mut sibling_text =
+            format_comparison(&comparison, &now.place, mine_unknown, has_mine_files);
+        let has_extra_work = handover.uncommitted_count > 0
+            || handover.more_uncommitted
+            || !handover.left_behind.is_empty()
+            || handover.other_branch_count > 0
+            || handover.left.unfinished
+            || handover.left.unknown.is_some();
+        if has_extra_work {
+            sibling_text += "Only the committed files shown here were compared with other yards.\n";
+        }
+        show_and_record_with_comparison(
+            &locked.copy_meta_file,
+            &handover,
+            &current,
+            Some(sibling_text.as_str()),
+            &mut out,
+        )
     }
 }
 
-fn review(handover: &HandoverSummary, meta: &CopyMetadata) -> SandyardResult<ReviewReport> {
-    let mut report = build_review_report(handover, &meta.branch)?;
+/// Exact files of the reviewed commit range (`base..head`) from the verified receiving repo.
+fn reviewed_files_looked(repo: &Path, base: &str, head: &str) -> Looked {
+    if base == head {
+        return Looked::Known(Files {
+            committed: BTreeSet::new(),
+            uncommitted: BTreeSet::new(),
+        });
+    }
+    let mut committed = BTreeSet::new();
+    let ok = landing_files(repo, base, head, |name| {
+        let name = name.strip_suffix(b"/").unwrap_or(name);
+        committed.insert(PathBuf::from(OsString::from_vec(name.to_vec())));
+    });
+    match ok {
+        Ok(_) => Looked::Known(Files {
+            committed,
+            uncommitted: BTreeSet::new(),
+        }),
+        Err(_) => Looked::NotKnown {
+            why: Why::CannotBeRead,
+            seen: Files {
+                committed: BTreeSet::new(),
+                uncommitted: BTreeSet::new(),
+            },
+        },
+    }
+}
+
+/// When `sandyard diff` refuses because the owner's branch moved, `hand_over` has still written
+/// this yard's note under its lock. Verify that the yard is still the exact copy, [`Facts`], note
+/// file stamp, and commit range from that refused look before comparing; if anything changed, the
+/// lock is busy, or the note could not be verified, report "not known" and never compare a
+/// different copy or a rewritten note found under the same name. Returns `None` when the yard is
+/// known to have no changed files of its own.
+fn branch_moved_comparison(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    yard: &YardId,
+    service_copy_name: &str,
+    service_facts: Option<&siblings::Facts>,
+    service_stamp: Option<siblings::Stamp>,
+    service_work: Option<&siblings::Commits>,
+) -> Option<String> {
+    let (Some(service_facts), Some(service_stamp), Some(service_work)) =
+        (service_facts, service_stamp, service_work)
+    else {
+        return Some(
+            "Other yards: not known (this yard could not be read completely).\n".to_owned(),
+        );
+    };
+    let (locked, lock) = match crate::yards::lock_existing_yard(paths, project, None, Some(yard)) {
+        Ok(pair) => pair,
+        Err(refusal) if refusal.kind == RefusalKind::YardBusy => {
+            return Some("Other yards: not known (this yard runs or is in use now).\n".to_owned());
+        }
+        Err(_) => {
+            return Some(
+                "Other yards: not known (this yard could not be read completely).\n".to_owned(),
+            );
+        }
+    };
+    if locked.copy_dir.file_name().and_then(|n| n.to_str()) != Some(service_copy_name) {
+        return Some("Other yards: not known (the yard changed after the look).\n".to_owned());
+    }
+    let Ok(meta) = crate::yards::read_copy_metadata(&locked.copy_meta_file) else {
+        return Some(
+            "Other yards: not known (this yard could not be read completely).\n".to_owned(),
+        );
+    };
+    let Ok(facts) = siblings::Facts::of(&locked) else {
+        return Some(
+            "Other yards: not known (this yard could not be read completely).\n".to_owned(),
+        );
+    };
+    if &facts != service_facts {
+        return Some("Other yards: not known (the yard changed after the look).\n".to_owned());
+    }
+    let Ok((note, stamp)) = siblings::read_note_with_stamp(&locked) else {
+        return Some(
+            "Other yards: not known (this yard could not be read completely).\n".to_owned(),
+        );
+    };
+    if stamp != service_stamp || &note.facts != service_facts || &note.work != service_work {
+        return Some("Other yards: not known (the yard changed after the look).\n".to_owned());
+    }
+    let files = note.looked(&facts);
+    // Without a commit since its base the yard has no work of its own. If the owner has rewritten that base, it
+    // is still in the look, because the copy has it and the branch does not.
+    let has_no_commits = service_work.to == meta.base_commit;
+    if matches!(&files, Looked::Known(f)
+        if (f.committed.is_empty() || has_no_commits) && f.uncommitted.is_empty())
+    {
+        return None;
+    }
+    let (mine_unknown, has_mine_files) = match &files {
+        Looked::Known(_) => (None, true),
+        Looked::NotKnown { why, seen } => (
+            Some(*why),
+            !seen.committed.is_empty() || !seen.uncommitted.is_empty(),
+        ),
+    };
+    let comparison = siblings::compare(
+        paths,
+        &Mine {
+            layout: &locked,
+            lock: Some(&lock),
+            place: &meta.place,
+            branch: &meta.branch,
+            from: &service_work.from,
+            files: &files,
+        },
+    );
+    let mine_unknown = mine_unknown.or(comparison.mine.err());
+    Some(format_comparison(
+        &comparison,
+        &meta.place,
+        mine_unknown,
+        has_mine_files,
+    ))
+}
+
+fn review(
+    handover: &HandoverSummary,
+    meta: &CopyMetadata,
+    current: &BTreeMap<String, Vec<String>>,
+) -> SandyardResult<ReviewReport> {
+    let mut report = build_with_current(handover, &meta.branch, current)?;
     // A sentence that never ends is not read any more.
     report.taken_back.is_any &= !handover.given.iter().all(|old| meta.told.contains(old));
     Ok(report)
@@ -1768,12 +3101,13 @@ pub(crate) fn after_a_run_locked(
     binary: &KeptNono,
 ) -> SandyardResult<String> {
     use crate::handover::with_checked_commits;
-    let admitted_error = crate::admit::read_admissions(layout).err();
+    let records = crate::admit::warning_records(layout).map(|(current, _)| current);
     let report = with_checked_commits(layout, lock, limits, binary, false, |checked| {
         let meta = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
-        review(&checked.handover, &meta)
+        let current = records.as_ref().unwrap_or(&checked.handover.admitted);
+        review(&checked.handover, &meta, current)
     })?;
-    let warning = admitted_error.map_or_else(String::new, |refusal| {
+    let warning = records.err().map_or_else(String::new, |refusal| {
         let mut text = format!("{}\n", refusal.message);
         if let Some(hint) = refusal.hint {
             text += &format!("{hint}\n");
@@ -1792,6 +3126,10 @@ pub(crate) fn short_text(report: &ReviewReport) -> String {
             format_review_report(report),
             here("sandyard land")
         );
+    }
+    if report.left.unknown.is_some() {
+        let text = "No new commits. Sandyard could not check what other work remains.\n";
+        return other_places(report, text.into(), false);
     }
     let all_is_there = report.uncommitted_in_yard == 0
         && report.left_behind.is_empty()
@@ -1856,9 +3194,24 @@ fn note_review(meta: &mut CopyMetadata, copy: YardId, base: &str, tip: &str) {
     });
 }
 
+/// What `ls` needs to know that a `diff` has shown the commits of this copy.
+fn finished_review(
+    meta_file: &Path,
+    meta: &CopyMetadata,
+    handover: &HandoverSummary,
+) -> Option<FinishedReview> {
+    Some(FinishedReview {
+        copy: meta_file.file_stem()?.to_str()?.into(),
+        branch: meta.branch.clone(),
+        end: handover.head_commit.clone(),
+        mark: handover.folder_mark.clone(),
+    })
+}
+
 fn record_review(
     meta_file: &Path,
     handover: &HandoverSummary,
+    current: &BTreeMap<String, Vec<String>>,
     emit: impl FnOnce(&CopyMetadata, &ReviewReport) -> SandyardResult<()>,
 ) -> SandyardResult<ReviewReport> {
     let copy = yard_of(meta_file)?;
@@ -1871,13 +3224,14 @@ fn record_review(
             "Review base changed.",
         ));
     }
-    let report = review(handover, &meta)?;
+    let report = review(handover, &meta, current)?;
     emit(&meta, &report)?;
     if !report.commits.is_empty() {
         note_review(&mut meta, copy, &report.base_commit, &report.head_commit);
         meta.places_left_behind = report.left_behind.len() + report.other_branch_count;
-        crate::yards::write_copy_metadata(meta_file, &meta)?;
     }
+    meta.finished_review = finished_review(meta_file, &meta, handover);
+    crate::yards::write_copy_metadata(meta_file, &meta)?;
     Ok(report)
 }
 
@@ -1888,12 +3242,22 @@ pub fn show_and_record(
     handover: &HandoverSummary,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
-    record_review(meta_file, handover, |_, report| {
+    show_and_record_with_comparison(meta_file, handover, &handover.admitted, None, out)
+}
+
+fn show_and_record_with_comparison(
+    meta_file: &Path,
+    handover: &HandoverSummary,
+    current: &BTreeMap<String, Vec<String>>,
+    sibling_text: Option<&str>,
+    out: &mut impl Write,
+) -> SandyardResult<ReviewReport> {
+    record_review(meta_file, handover, current, |_, report| {
         if report.commits.is_empty() {
             let text = String::from("No new commits\n") + &stays_behind(report);
             show(out, &text)
         } else {
-            write_diff(&handover.review_repo_dir, report, out)
+            write_diff_with_comparison(&handover.review_repo_dir, report, sibling_text, out)
         }
     })
 }
@@ -1906,8 +3270,19 @@ pub fn show_json_and_record(
     handover: &HandoverSummary,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
-    record_review(meta_file, handover, |meta, report| {
-        write_diff_json(yard, &meta.place, report, out)
+    show_json_and_record_with_comparison(yard, meta_file, handover, &handover.admitted, None, out)
+}
+
+fn show_json_and_record_with_comparison(
+    yard: &YardId,
+    meta_file: &Path,
+    handover: &HandoverSummary,
+    current: &BTreeMap<String, Vec<String>>,
+    comparison: Option<(&Comparison, Option<Why>, bool)>,
+    out: &mut impl Write,
+) -> SandyardResult<ReviewReport> {
+    record_review(meta_file, handover, current, |meta, report| {
+        write_diff_json_with_comparison(yard, &meta.place, report, comparison, out)
     })
 }
 
@@ -1919,6 +3294,86 @@ mod tests {
     use std::path::PathBuf;
 
     const DIFF_SCHEMA: &str = include_str!("../docs/schema/diff.json");
+
+    /// The way of matching before the rules were split once, which split each rule for each path.
+    fn matches_before(rule: &str, path: &[String]) -> bool {
+        let part = |(rule, name): (&str, &String)| match (
+            rule.strip_prefix('*'),
+            rule.strip_suffix('*'),
+        ) {
+            (Some(end), _) => name.ends_with(end),
+            (_, Some(start)) => name.starts_with(start),
+            _ => name == rule,
+        };
+        rule.split('/').count() <= path.len() && rule.rsplit('/').zip(path.iter().rev()).all(part)
+    }
+
+    #[test]
+    fn rules_split_once_match_the_same_names() {
+        let words: Vec<&str> = RULES
+            .iter()
+            .flat_map(|&(_, _, rules)| rules.split(' '))
+            .collect();
+        let mut parts: BTreeSet<String> = ["", "a", "src", "x.json", "readme.md", "*"]
+            .map(String::from)
+            .into();
+        let mut names: Vec<Vec<String>> = vec![];
+        for word in &words {
+            for star in ["", "x", "pre-", ".js", "-msg"] {
+                let name: Vec<String> = word
+                    .replace('*', star)
+                    .split('/')
+                    .map(String::from)
+                    .collect();
+                parts.extend(name.iter().cloned());
+                names.push(name);
+            }
+        }
+        let parts: Vec<String> = parts.into_iter().collect();
+        for (n, part) in parts.iter().enumerate() {
+            let other = parts[(n * 7 + 3) % parts.len()].clone();
+            for name in [
+                vec![part.clone()],
+                vec!["a".into(), part.clone()],
+                vec![part.clone(), "a".into()],
+                vec![other.clone(), part.clone()],
+                vec![".github".into(), other, part.clone()],
+            ] {
+                names.push(name);
+            }
+        }
+        let deeper = names[..words.len() * 5].iter().map(|name| {
+            let mut longer = vec!["deep".to_owned()];
+            longer.extend(name.iter().cloned());
+            longer
+        });
+        let deeper: Vec<_> = deeper.collect();
+        names.extend(deeper);
+        assert!(names.len() > 4_000, "{}", names.len());
+        let split = split_rules();
+        assert_eq!(split.len(), RULES.len());
+        let (mut compared, mut matched) = (0, 0);
+        for (&(category, danger, rules), (split_category, split_danger, split)) in
+            RULES.iter().zip(split)
+        {
+            assert_eq!((category, danger), (*split_category, *split_danger));
+            let rules: Vec<&str> = rules.split(' ').collect();
+            assert_eq!(rules.len(), split.len());
+            for (rule, rule_parts) in rules.iter().zip(split) {
+                for name in &names {
+                    for end in 1..=name.len() {
+                        let path = &name[..end];
+                        let before = matches_before(rule, path);
+                        assert_eq!(matches(rule_parts, path), before, "{rule} {path:?}");
+                        compared += 1;
+                        matched += usize::from(before);
+                    }
+                }
+            }
+        }
+        // Each rule matches at least the names made of its own words.
+        assert!(matched >= words.len(), "{matched} of {compared}");
+    }
 
     #[test]
     fn a_sync_between_handover_and_the_second_lock_stops_review() {
@@ -1947,7 +3402,8 @@ mod tests {
             ],
         );
         p.must(repo, &["update-ref", "refs/heads/base", &base]);
-        let run = |add: bool| {
+        let mark = crate::handover::mark_folder(repo).unwrap();
+        let run = |add: bool, other_folder: bool| {
             diff_with(
                 &paths,
                 Some(&p.owner),
@@ -1962,6 +3418,11 @@ mod tests {
                         now.offers.clear();
                     }
                     yards::write_copy_metadata(&locked.copy_meta_file, &now)?;
+                    if other_folder {
+                        // A `diff` of another copy, which has the very same commits.
+                        std::fs::remove_file(repo.join("sandyard-review")).unwrap();
+                        crate::handover::mark_folder(repo).unwrap();
+                    }
                     Ok(HandoverSummary {
                         review_repo_dir: repo.clone(),
                         base_commit: base.clone(),
@@ -1976,22 +3437,29 @@ mod tests {
                         given: vec![],
                         admitted: Default::default(),
                         unpacked_bytes: 0,
+                        folder_mark: mark.clone(),
                     })
                 },
             )
         };
-        assert_eq!(run(true).unwrap_err().kind, RefusalKind::BranchMoved);
+        assert_eq!(run(true, false).unwrap_err().kind, RefusalKind::BranchMoved);
         assert!(
             yards::read_copy_metadata(&layout.copy_meta_file)
                 .unwrap()
                 .review
                 .is_none()
         );
-        run(false).unwrap();
-        assert!(review_matches(
-            &yards::read_copy_metadata(&layout.copy_meta_file).unwrap(),
-            &tip
-        ));
+        run(false, false).unwrap();
+        let shown = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        assert!(review_matches(&shown, &tip));
+        assert_eq!(shown.finished_review.as_ref().unwrap().mark, mark);
+
+        // It neither counts with that folder nor puts its own mark there.
+        assert_eq!(run(false, true).unwrap_err().kind, RefusalKind::BranchMoved);
+        let there = std::fs::read_to_string(repo.join("sandyard-review")).unwrap();
+        assert!(there.len() == 32 && there != mark, "{there}");
+        let now = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        assert_eq!(now, shown);
     }
 
     #[test]
@@ -2021,6 +3489,7 @@ mod tests {
             ],
         );
         p.must(repo, &["update-ref", "refs/heads/base", &base]);
+        let mark = crate::handover::mark_folder(repo).unwrap();
         // One older entry that is not an offer, then the two offers, then fillers: 51 in
         // all. Limiting with the old offers drops `closed`; limiting with the new ones,
         // after this diff closes it, drops `open` instead.
@@ -2064,6 +3533,7 @@ mod tests {
                     given,
                     admitted: Default::default(),
                     unpacked_bytes: 0,
+                    folder_mark: mark.clone(),
                 })
             },
         )
@@ -2109,6 +3579,109 @@ mod tests {
     fn validator() -> jsonschema::Validator {
         let schema: Value = serde_json::from_str(DIFF_SCHEMA).unwrap();
         jsonschema::validator_for(&schema).unwrap()
+    }
+
+    #[test]
+    fn generated_raw_changes_preserve_names_and_flag_executables() {
+        use crate::generated::{Inputs, refused};
+
+        let mut inputs = Inputs::new();
+        for i in 0..256 {
+            let mut path = b"src/".to_vec();
+            path.extend(inputs.bytes().into_iter().filter(|&b| b != 0));
+            path.push(b'x');
+            let mode = if i % 2 == 0 { "100755" } else { "100644" };
+            let header = format!("100644 {mode} {} {} M", inputs.oid(), inputs.oid());
+            inputs.case((&header, &path));
+            let wire = [header.as_bytes(), &[0], &path, &[0]].concat();
+            let mut input = wire.as_slice();
+            let head = record(&mut input, false).unwrap().unwrap();
+            let name = record(&mut input, false).unwrap().unwrap();
+            assert_eq!(name, path);
+            assert_eq!(record(&mut input, false).unwrap(), None);
+
+            let mut changes = Changes::default();
+            changes
+                .inspect(1, 1, &head, &name, &HashSet::new(), false)
+                .unwrap();
+            let shown = Shown::new(&path, usize::MAX);
+            assert!(changes.files[&shown].changed);
+            assert_eq!(changes.risks.contains_key(&(Executable, shown)), i % 2 == 0);
+            inputs.case(("100644", &path));
+            let err = changes
+                .inspect(1, 1, b"100644", &name, &HashSet::new(), false)
+                .unwrap_err();
+            refused(err, RefusalKind::GitFailed, "Malformed raw Git change");
+            inputs.case(&path);
+            let err = record(&mut path.as_slice(), false).unwrap_err();
+            refused(err, RefusalKind::GitFailed, "Incomplete Git record");
+        }
+        let cap = 1 << 20;
+        for len in [0, cap - 1, cap, cap + 1] {
+            let mut bytes = vec![b'x'; len];
+            bytes.extend_from_slice(b"\0next\0");
+            for shorten in [false, true] {
+                inputs.case(("x", len, shorten));
+                let mut reader = bytes.as_slice();
+                let result = record(&mut reader, shorten);
+                if !shorten && len >= cap {
+                    refused(
+                        result.unwrap_err(),
+                        RefusalKind::GitFailed,
+                        "record too large",
+                    );
+                } else {
+                    let value = result.unwrap().unwrap();
+                    assert_eq!(value.len(), len.min(cap));
+                    assert!(value.iter().all(|&b| b == b'x'));
+                    assert_eq!(reader, b"next\0");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_diff_json_keeps_subjects_and_paths_separate() {
+        use crate::generated::{Inputs, checked_json, plain};
+
+        let mut inputs = Inputs::new();
+        let schema = validator();
+        let yard = YardId::new("yard-1").unwrap();
+        let mut report = complete_report();
+        for _ in 0..128 {
+            let title = format!("commit  {}\n", inputs.text());
+            let mut file = b"dir/a  b/".to_vec();
+            file.extend(inputs.bytes());
+            inputs.case((&title, &file));
+            report.commits[0].subject = Shown::new(title.as_bytes(), 200);
+            report.admitted[0].path = Shown::new(&file, usize::MAX);
+            let mut wire = Vec::new();
+            write_diff_json(&yard, &sample_place(), &report, &mut wire).unwrap();
+            let data = checked_json(&schema, std::str::from_utf8(&wire).unwrap());
+            assert!(
+                data["commits"][0]["subject"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("commit  ")
+            );
+            assert!(
+                data["admitted"][0]["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("dir/a  b/")
+            );
+            assert_eq!(
+                data["commits"][0]["subject"],
+                report.commits[0].subject.as_str()
+            );
+            assert_eq!(
+                data["admitted"][0]["path"],
+                report.admitted[0].path.as_str()
+            );
+            for line in format_review_report(&report).split('\n') {
+                plain(line);
+            }
+        }
     }
 
     fn sample_place() -> RecordedPlace {
@@ -2355,6 +3928,22 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_file_check_still_names_known_work() {
+        let mut report = complete_report();
+        report.commits.clear();
+        let text = short_text(&report);
+        assert!(
+            text.starts_with("No new commits. Sandyard could not check"),
+            "{text}"
+        );
+        assert!(text.contains("1 further worktree"), "{text}");
+        let name = &report.left_behind[0].0;
+        assert!(text.contains(&format!("\"{name}\" (2 commits)")), "{text}");
+        assert!(text.contains("and 3 more"), "{text}");
+        assert!(!text.contains("sandyard diff"), "{text}");
+    }
+
+    #[test]
     fn run_summary_shows_quotes_in_titles_and_keeps_controls_visible() {
         let mut report = complete_report();
         let title = Shown::new(b"Say \"hello\" \\\" \x1b[31m\n\xe2\x80\xae", 200);
@@ -2451,5 +4040,1360 @@ mod tests {
         let forged = Shown::new("bin/x \\…(1 more spaces)y.sh".as_bytes(), usize::MAX);
         assert_eq!(forged.to_string(), r"bin/x \\…(1 more spaces)y.sh");
         assert_ne!(forged.to_string(), shown[0]);
+    }
+
+    #[test]
+    fn comparison_formatting_and_diff_json_cover_no_other_grouping_cap_generated_and_escapes() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::result::tests::Case;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+        let limits = YardLimits::default();
+        let add_yard = |name: &str| {
+            let id = YardId::new(name).unwrap();
+            let (stage, lock) =
+                yards::acquire_yard(&case.paths, &case.project, None, Some(&id)).unwrap();
+            let layout = yards::finalize_staging_yard(&stage).unwrap();
+            create_initial_copy(&case.project, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+            yards::tests::release(lock);
+            layout
+        };
+        let look = |layout: &YardLayout| {
+            let lock = yards::try_lock_yard(&layout.yard_dir).unwrap();
+            lend(layout, &lock, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+            yards::tests::release(lock);
+        };
+        let compare_files = |names: &[&str]| {
+            let committed = names.iter().map(PathBuf::from).collect();
+            let files = Looked::Known(Files {
+                committed,
+                uncommitted: BTreeSet::new(),
+            });
+            siblings::compare(
+                &case.paths,
+                &Mine {
+                    layout: &case.layout,
+                    lock: Some(&case.lock),
+                    place: &meta.place,
+                    branch: "main",
+                    from: &meta.base_commit,
+                    files: &files,
+                },
+            )
+        };
+
+        // As before each comparison of `diff`: the yard that asks has a look too, for when the owner goes on.
+        lend(&case.layout, &case.lock, &limits, &no_walls(), true, |_| {
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. All clear: only NoOther produces "No other yard changed these files."
+        let y2 = add_yard("yard-2");
+        look(&y2);
+        let clear = compare_files(&["only-mine.txt"]);
+        assert_eq!(
+            format_comparison(&clear, &meta.place, None, true),
+            "No other yard changed these files.\n"
+        );
+        assert_eq!(
+            format_land_comparison(Some(&clear), &meta.place),
+            "Before landing, no other yard changed these files.\n"
+        );
+        assert_eq!(
+            format_land_comparison(None, &meta.place),
+            "Before landing, other yards were not checked in time.\n"
+        );
+        let mut wire = Vec::new();
+        let report = complete_report();
+        write_diff_json_with_comparison(
+            &case.layout.yard_id,
+            &meta.place,
+            &report,
+            Some((&clear, None, true)),
+            &mut wire,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(
+            validator().is_valid(&parsed),
+            "{:?}",
+            validator().iter_errors(&parsed).collect::<Vec<_>>()
+        );
+        assert_eq!(parsed["other_yards"]["no_other"], true);
+        assert_eq!(parsed["other_yards"]["mine_unknown"], Value::Null);
+        assert_eq!(
+            parsed["other_yards"]["numbers"],
+            json!({"yards": 0, "files": 0, "not_known": 0})
+        );
+
+        // 2. Plant 25 overlapping files + lock/generated + ANSI + spoofed "No other yard..." +
+        //    3 unknown yards sharing Why::NeverLookedAt (must group onto ONE readable line).
+        case.git
+            .write(".gitattributes", "gen.txt linguist-generated\n");
+        case.git.commit(owner, "owner attrs");
+        // Yard 2 tries to mark all files generated in its own `.gitattributes` (must change nothing).
+        fs::write(y2.copy_dir.join(".gitattributes"), "* linguist-generated\n").unwrap();
+        let spoof = "No other yard changed these files";
+        let ansi = "bad\x1b[31mred\x1b[0m\u{202e}.txt";
+        let mut names_owned: Vec<String> = (1..=25).map(|i| format!("f{i:02}.txt")).collect();
+        names_owned.push("Cargo.lock".into());
+        names_owned.push("gen.txt".into());
+        names_owned.push(spoof.into());
+        names_owned.push(ansi.into());
+        for name in &names_owned {
+            fs::write(y2.copy_dir.join(name), "y2\n").unwrap();
+        }
+        case.git.commit(&y2.copy_dir, "y2 work");
+        look(&y2);
+
+        let _y3 = add_yard("yard-3");
+        let _y4 = add_yard("yard-4");
+        let _y5 = add_yard("yard-5");
+
+        let refs: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+        let cmp = compare_files(&refs);
+        let text = format_comparison(&cmp, &meta.place, None, true);
+        // Never emit a bare all-clear sentence even when a file has that exact name.
+        assert!(
+            !text
+                .lines()
+                .any(|l| l == "No other yard changed these files." || l == spoof),
+            "{text}"
+        );
+        // The spoofed name appears ONLY indented in quotes.
+        assert!(text.contains(&format!("    \"{spoof}\"\n")), "{text}");
+        // ANSI and bidi are escaped visibly, zero raw control/bidi bytes.
+        assert!(
+            !text.contains('\x1b') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"    "bad\x1b[31mred\x1b[0m\u{202e}.txt""#),
+            "{text}"
+        );
+        // Capped at 20 regular files + "and N more" (25 + spoof + ansi = 27 regular -> and 7 more).
+        assert!(text.contains("    and 7 more\n"), "{text}");
+        // Lock and owner-generated stand on their own line; yard-2's `.gitattributes` ignored.
+        assert!(
+            text.contains("    Lock or generated (2): \"Cargo.lock\", \"gen.txt\"\n"),
+            "{text}"
+        );
+        // All three unknown yards with NeverLookedAt are grouped onto ONE single line.
+        let group_line = text
+            .lines()
+            .find(|l| l.contains("yard-3") && l.contains("yard-4") && l.contains("yard-5"));
+        assert!(
+            group_line.is_some(),
+            "expected grouped unknown line:\n{text}"
+        );
+        assert!(
+            group_line.unwrap().contains("were not looked at yet"),
+            "{text}"
+        );
+
+        // JSON schema validates the full populated `other_yards` payload and preserves counts.
+        let mut wire = Vec::new();
+        write_diff_json_with_comparison(
+            &case.layout.yard_id,
+            &meta.place,
+            &report,
+            Some((&cmp, None, true)),
+            &mut wire,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(
+            validator().is_valid(&parsed),
+            "{:?}",
+            validator().iter_errors(&parsed).collect::<Vec<_>>()
+        );
+        assert_eq!(parsed["other_yards"]["no_other"], false);
+        assert_eq!(
+            parsed["other_yards"]["numbers"],
+            json!({"yards": 1, "files": 29, "not_known": 3})
+        );
+        assert_eq!(
+            parsed["other_yards"]["by_programs"],
+            json!(["Cargo.lock", "gen.txt"])
+        );
+    }
+
+    #[test]
+    fn refused_diff_binds_comparison_to_service_look_and_never_uses_a_replacement_copy() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::result::tests::Case;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let limits = YardLimits::default();
+        // Yard A and Yard B (`case.layout`, `yard-1`) both change `x`.
+        let a_id = YardId::new("yard-a").unwrap();
+        let (stage, lock_a) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&a_id)).unwrap();
+        let a_layout = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(&case.project, &a_layout.copy_dir, &a_layout.copy_meta_file).unwrap();
+        fs::write(a_layout.copy_dir.join("x"), "a\n").unwrap();
+        case.git.commit(&a_layout.copy_dir, "a work");
+        lend(&a_layout, &lock_a, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_a);
+
+        fs::write(case.layout.copy_dir.join("x"), "b\n").unwrap();
+        case.git.commit(&case.layout.copy_dir, "b work");
+        lend(&case.layout, &case.lock, &limits, &no_walls(), true, |_| {
+            Ok(())
+        })
+        .unwrap();
+        let service_facts = siblings::Facts::of(&case.layout).unwrap();
+        let (service_note, service_stamp) = siblings::read_note_with_stamp(&case.layout).unwrap();
+        let service_work = service_note.work;
+        let service_copy_name = case
+            .layout
+            .copy_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let b_id = case.layout.yard_id.clone();
+
+        // While the lock is held (busy), refusal MUST still emit "not known", never drop it.
+        let busy = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &b_id,
+            &service_copy_name,
+            Some(&service_facts),
+            Some(service_stamp),
+            Some(&service_work),
+        )
+        .expect("busy refusal must still emit not known");
+        assert_eq!(
+            busy,
+            "Other yards: not known (this yard runs or is in use now).\n"
+        );
+        assert!(!busy.contains("No other yard changed these files."));
+
+        yards::tests::release(case.lock);
+        // Positive control: with matching service_facts/stamp/work, sees Yard A overlapping on `x`.
+        let matched = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &b_id,
+            &service_copy_name,
+            Some(&service_facts),
+            Some(service_stamp),
+            Some(&service_work),
+        )
+        .expect("refusal with own files must emit comparison");
+        assert!(matched.contains("Yard yard-a:"), "{matched}");
+        assert!(matched.contains("\"x\""), "{matched}");
+
+        // Now delete B and recreate B under the same name with only `z` and a fresh note.
+        fs::remove_dir_all(&case.layout.yard_dir).unwrap();
+        let (stage, lock_b2) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&b_id)).unwrap();
+        let b2 = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(&case.project, &b2.copy_dir, &b2.copy_meta_file).unwrap();
+        fs::write(b2.copy_dir.join("z"), "only z\n").unwrap();
+        case.git.commit(&b2.copy_dir, "b2 work");
+        lend(&b2, &lock_b2, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_b2);
+
+        // Stale refused diff MUST NOT read B2 or say "No other yard changed these files."!
+        let stale = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &b_id,
+            &service_copy_name,
+            Some(&service_facts),
+            Some(service_stamp),
+            Some(&service_work),
+        )
+        .expect("stale refusal must emit not known");
+        assert_eq!(
+            stale,
+            "Other yards: not known (the yard changed after the look).\n"
+        );
+        assert!(!stale.contains("No other yard changed these files."));
+
+        // Missing service_facts also emits "not known" rather than dropping the comparison.
+        let none = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &b_id,
+            &service_copy_name,
+            None,
+            None,
+            None,
+        )
+        .expect("missing facts must emit not known");
+        assert_eq!(
+            none,
+            "Other yards: not known (this yard could not be read completely).\n"
+        );
+
+        // MUST 2: a yard known to have NO files of its own gets no sentence at all on branch-moved.
+        let empty_id = YardId::new("yard-empty").unwrap();
+        let (stage, lock_e) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&empty_id)).unwrap();
+        let empty_layout = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(
+            &case.project,
+            &empty_layout.copy_dir,
+            &empty_layout.copy_meta_file,
+        )
+        .unwrap();
+        lend(&empty_layout, &lock_e, &limits, &no_walls(), true, |_| {
+            Ok(())
+        })
+        .unwrap();
+        let empty_facts = siblings::Facts::of(&empty_layout).unwrap();
+        let (empty_note, empty_stamp) = siblings::read_note_with_stamp(&empty_layout).unwrap();
+        let empty_copy_name = empty_layout
+            .copy_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        yards::tests::release(lock_e);
+        assert_eq!(
+            branch_moved_comparison(
+                &case.paths,
+                &case.project,
+                &empty_id,
+                &empty_copy_name,
+                Some(&empty_facts),
+                Some(empty_stamp),
+                Some(&empty_note.work),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn partial_and_unavailable_local_lists_mark_lower_bounds_and_never_emit_zero() {
+        use crate::result::tests::Case;
+        use crate::yards;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+        // Owner independently changes `f0000` and `f2000`.
+        case.git.write("f0000", "owner\n");
+        case.git.write("f2000", "owner\n");
+        case.git.commit(owner, "owner changes");
+
+        // 1. Cut-short local list (contains only `f0000`, missing `f2000`):
+        let partial = Looked::NotKnown {
+            why: Why::CutShort,
+            seen: Files {
+                committed: BTreeSet::from([PathBuf::from("f0000")]),
+                uncommitted: BTreeSet::new(),
+            },
+        };
+        let cmp = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &meta.place,
+                branch: "main",
+                from: &meta.base_commit,
+                files: &partial,
+            },
+        );
+        let text = format_comparison(&cmp, &meta.place, Some(Why::CutShort), true);
+        assert!(
+            text.contains("Changed on your branch since this yard began (at least 1 file):\n"),
+            "cut-short branch count must be a lower bound:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "This yard has changed more than Sandyard notes, so counts here are lower bounds \
+                 and more files may overlap.\n"
+            ),
+            "cut-short reason must stay even when matches exist:\n{text}"
+        );
+        let mut wire = Vec::new();
+        let report = complete_report();
+        write_diff_json_with_comparison(
+            &case.layout.yard_id,
+            &meta.place,
+            &report,
+            Some((&cmp, Some(Why::CutShort), true)),
+            &mut wire,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(
+            validator().is_valid(&parsed),
+            "{:?}",
+            validator().iter_errors(&parsed).collect::<Vec<_>>()
+        );
+        assert_eq!(parsed["other_yards"]["mine_unknown"], "cut-short");
+        assert_eq!(parsed["other_yards"]["numbers"], Value::Null);
+
+        // 2. Unavailable local list (e.g. Git listing failed transiently -> empty seen):
+        let unavailable = Looked::NotKnown {
+            why: Why::CannotBeRead,
+            seen: Files {
+                committed: BTreeSet::new(),
+                uncommitted: BTreeSet::new(),
+            },
+        };
+        let cmp_unavail = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &meta.place,
+                branch: "main",
+                from: &meta.base_commit,
+                files: &unavailable,
+            },
+        );
+        let unavail_text =
+            format_comparison(&cmp_unavail, &meta.place, Some(Why::CannotBeRead), false);
+        assert_eq!(
+            unavail_text,
+            "Other yards: not known (this yard could not be read completely).\n"
+        );
+        let mut wire2 = Vec::new();
+        write_diff_json_with_comparison(
+            &case.layout.yard_id,
+            &meta.place,
+            &report,
+            Some((&cmp_unavail, Some(Why::CannotBeRead), false)),
+            &mut wire2,
+        )
+        .unwrap();
+        let parsed2: Value = serde_json::from_slice(&wire2).unwrap();
+        assert!(
+            validator().is_valid(&parsed2),
+            "{:?}",
+            validator().iter_errors(&parsed2).collect::<Vec<_>>()
+        );
+        assert_eq!(parsed2["other_yards"]["no_other"], false);
+        assert_eq!(parsed2["other_yards"]["mine_unknown"], "cannot-be-read");
+        assert_eq!(parsed2["other_yards"]["numbers"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["on_branch"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["on_branch_total"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["on_branch_more"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["others"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["by_programs"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["by_programs_total"], Value::Null);
+        assert_eq!(parsed2["other_yards"]["by_programs_more"], Value::Null);
+    }
+
+    #[test]
+    fn unknown_yard_commands_carry_linked_worktree_no_yard_cap_and_missing_from_branch_label() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::printed;
+        use crate::result::tests::Case;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+        let limits = YardLimits::default();
+
+        // Create a linked worktree `/side`.
+        let side_wt = owner.parent().unwrap().join("side-wt");
+        case.git.must(
+            owner,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                side_wt.to_str().unwrap(),
+            ],
+        );
+        let side_project = yards::identify_project(&side_wt).unwrap();
+
+        // Plant 25 unknown yards in `main` (NO 20-yard cap!), 2 unknown yards in `side`, and 1
+        // running/known-overlap yard in `side` + 1 yard whose landing on `main` was later reset.
+        let add_in = |project: &ProjectIdentity, name: &str| {
+            let id = YardId::new(name).unwrap();
+            let (stage, lock) = yards::acquire_yard(&case.paths, project, None, Some(&id)).unwrap();
+            let layout = yards::finalize_staging_yard(&stage).unwrap();
+            create_initial_copy(project, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+            yards::tests::release(lock);
+            layout
+        };
+        for i in 1..=25 {
+            let _ = add_in(&case.project, &format!("main-unk-{i:02}"));
+        }
+        let _s1 = add_in(&side_project, "side-unk-1");
+        let _s2 = add_in(&side_project, "side-unk-2");
+        let solo = add_in(&side_project, "side-solo");
+        let solo_lock = yards::try_lock_yard(&solo.yard_dir).unwrap();
+
+        // Point 7: land a commit on `main`, then reset `main` back while commit still exists!
+        let landed_yard = add_in(&case.project, "yard-reset");
+        let base = case.git.head(owner);
+        case.git.write("reset_file.txt", "landed\n");
+        case.git.commit(owner, "landed then reset");
+        let landed_tip = case.git.head(owner);
+        case.git.must(owner, &["reset", "-q", "--hard", &base]);
+        // Keep the commit alive in git (as reflog/another ref does) while missing from `main`.
+        case.git
+            .must(owner, &["update-ref", "refs/keep/landed", &landed_tip]);
+        let mut landed_meta = yards::read_copy_metadata(&landed_yard.copy_meta_file).unwrap();
+        landed_meta.base_commit = landed_tip.clone();
+        landed_meta.landed = Some(Landed {
+            from: base.clone(),
+            to: landed_tip.clone(),
+            first: true,
+            on_disk: true,
+        });
+        yards::write_copy_metadata(&landed_yard.copy_meta_file, &landed_meta).unwrap();
+        let landed_facts = siblings::Facts::of(&landed_yard).unwrap();
+        let landed_note: siblings::Note = serde_json::from_value(json!({
+            "version": 3,
+            "facts": landed_facts,
+            "work": {"from": landed_tip, "to": landed_tip},
+            "first_commits": [],
+            "files": {"committed": [], "uncommitted": []},
+            "extent": "whole",
+            "reviewed": null,
+            "landings": [{"from": base, "to": landed_tip}],
+            "has_all_landings": true,
+        }))
+        .unwrap();
+        siblings::write_note(&landed_yard, &landed_note).unwrap();
+
+        // Point 3 unprovable case: yard had `work = base..A2` touching `unprovable.txt`, then
+        // changed since its last look without retiring `unprovable.txt`.
+        let stale_yard = add_in(&case.project, "yard-stale");
+        fs::write(stale_yard.copy_dir.join("unprovable.txt"), "v1\n").unwrap();
+        case.git.commit(&stale_yard.copy_dir, "stale work");
+        let lock_s = yards::try_lock_yard(&stale_yard.yard_dir).unwrap();
+        lend(&stale_yard, &lock_s, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        let r = RunId::new("run-after").unwrap();
+        yards::begin_run(&stale_yard.yard_dir, &lock_s, &r, &case.project).unwrap();
+        yards::end_run(&stale_yard.yard_dir, &lock_s, &r).unwrap();
+        yards::tests::release(lock_s);
+
+        let files = Looked::Known(Files {
+            committed: BTreeSet::from([
+                PathBuf::from("reset_file.txt"),
+                PathBuf::from("unprovable.txt"),
+            ]),
+            uncommitted: BTreeSet::new(),
+        });
+        let cmp = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &meta.place,
+                branch: "main",
+                from: &base,
+                files: &files,
+            },
+        );
+        // Caller asked with `--project /main`.
+        let text =
+            printed::in_project_path(owner, || format_comparison(&cmp, &meta.place, None, true));
+
+        // Point 7: says "landed, missing from this branch", NEVER "landed on another branch".
+        assert!(
+            text.contains("\"reset_file.txt\" (landed, missing from this branch)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("landed on another branch"), "{text}");
+
+        // Point 3 unprovable: `unprovable.txt` stands under `Other yards not known:` / `Files seen at the last look:`,
+        // NOT under proven `Other yards also changed these files (not on your branch):`!
+        let (proven_part, unknown_part) = text.split_once("Other yards not known:\n").unwrap();
+        assert!(!proven_part.contains("unprovable.txt"), "{text}");
+        assert!(
+            unknown_part.contains("Files seen at the last look:\n      \"unprovable.txt\"\n"),
+            "{text}"
+        );
+
+        // Point 8: ALL 25 main unknown yards appear (no 20-yard cap!) with `--project /main`.
+        let main_line = unknown_part
+            .lines()
+            .find(|l| l.contains("main-unk-01") && l.contains("main-unk-25"))
+            .expect("all 25 main unknown yards must appear without a 20-yard cap");
+        assert!(!main_line.contains("more"), "{main_line}");
+        assert!(
+            main_line.contains(&format!("--project {}", owner.display())),
+            "{main_line}"
+        );
+
+        // Point 8: linked worktree `/side` unknown group AND solo yard carry `--project /side`, NOT `/main`!
+        let side_group = unknown_part
+            .lines()
+            .find(|l| l.contains("side-unk-1") && l.contains("side-unk-2"))
+            .expect("side unknown group missing");
+        assert!(
+            side_group.contains(&format!("--project {}", side_wt.display())),
+            "{side_group}"
+        );
+        assert!(
+            !side_group.contains(&format!("--project {}", owner.display())),
+            "{side_group}"
+        );
+        let side_solo = unknown_part
+            .lines()
+            .find(|l| l.contains("side-solo"))
+            .expect("side-solo missing");
+        assert!(
+            side_solo.contains(&format!(
+                "sandyard diff --project {} --yard side-solo",
+                side_wt.display()
+            )),
+            "{side_solo}"
+        );
+        yards::tests::release(solo_lock);
+    }
+
+    #[test]
+    fn refused_diff_compares_after_an_unmerged_delivery() {
+        use crate::handover::{HandoverOutcome, handover_outcome_for_test};
+        use crate::result::tests::Case;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+
+        for (work, merged) in [(true, false), (true, true), (false, false)] {
+            let case = Case::new();
+            let copy = &case.layout.copy_dir;
+            let owner = &case.git.owner;
+            let file = &case.layout.copy_meta_file;
+            let mut meta = yards::read_copy_metadata(file).unwrap();
+            if work {
+                std::fs::write(copy.join("x"), "agent").unwrap();
+                case.git.commit(copy, "work");
+            }
+            if merged {
+                let id = YardId::new("other").unwrap();
+                let (stage, lock) =
+                    yards::acquire_yard(&case.paths, &case.project, None, Some(&id)).unwrap();
+                let other = yards::finalize_staging_yard(&stage).unwrap();
+                crate::copy::create_initial_copy(
+                    &case.project,
+                    &other.copy_dir,
+                    &other.copy_meta_file,
+                )
+                .unwrap();
+                std::fs::write(other.copy_dir.join("x"), "other").unwrap();
+                case.git.commit(&other.copy_dir, "other work");
+                crate::handover::lend(
+                    &other,
+                    &lock,
+                    &YardLimits::default(),
+                    &no_walls(),
+                    true,
+                    |_| Ok(()),
+                )
+                .unwrap();
+                yards::tests::release(lock);
+                case.git.write("one", "one");
+                case.git.commit(owner, "first");
+                meta.offers.push(case.git.head(owner));
+                case.git
+                    .must(copy, &["fetch", "-q", owner.to_str().unwrap(), "main"]);
+                case.git
+                    .must(copy, &["merge", "-q", "-m", "both", "FETCH_HEAD"]);
+            }
+            case.git.write("two", "two");
+            case.git.commit(owner, "pending");
+            let pending = case.git.head(owner);
+            let base = meta.offers.last().unwrap_or(&meta.base_commit).clone();
+            meta.offers.push(pending.clone());
+            case.git.must(
+                copy,
+                &[
+                    "fetch",
+                    "-q",
+                    owner.to_str().unwrap(),
+                    "main:refs/sandyard/yours/main",
+                ],
+            );
+            yards::write_copy_metadata(file, &meta).unwrap();
+            let outcome = handover_outcome_for_test(
+                &case.layout,
+                &case.lock,
+                &YardLimits::default(),
+                &no_walls(),
+            )
+            .unwrap();
+            let HandoverOutcome::BranchMoved {
+                refusal,
+                copy_name,
+                facts,
+                note_stamp,
+                work: range,
+            } = outcome
+            else {
+                panic!("expected a refusal, got {outcome:?}");
+            };
+            assert_eq!(refusal.kind, RefusalKind::BranchMoved);
+            let after = yards::read_copy_metadata(file).unwrap();
+            assert_eq!(after.base_commit, base);
+            assert_eq!(after.offers, [pending]);
+            assert_eq!(after.reviewed_commit, None);
+            yards::tests::release(case.lock);
+            let comparison = branch_moved_comparison(
+                &case.paths,
+                &case.project,
+                &case.layout.yard_id,
+                &copy_name,
+                facts.as_ref(),
+                note_stamp,
+                range.as_ref(),
+            );
+            if merged {
+                let text = comparison.unwrap();
+                assert!(
+                    text.contains("Yard other:") && text.contains("\"x\""),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(
+                    comparison.as_deref(),
+                    work.then_some("No other yard changed these files.\n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn branch_moved_comparison_rejects_note_rewritten_with_another_range() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::{HandoverOutcome, handover_outcome_for_test, lend};
+        use crate::result::tests::Case;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let limits = YardLimits::default();
+
+        // From S, Yard A (`case.layout`) commits X (changing `x`), then T (changing `y`).
+        fs::write(case.layout.copy_dir.join("x"), "a-x\n").unwrap();
+        case.git.commit(&case.layout.copy_dir, "commit X");
+        let commit_x = case.git.head(&case.layout.copy_dir);
+        fs::write(case.layout.copy_dir.join("y"), "a-y\n").unwrap();
+        case.git.commit(&case.layout.copy_dir, "commit T");
+
+        // Yard B commits `x` alone and has a current note.
+        let b_id = YardId::new("yard-b").unwrap();
+        let (stage, lock_b) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&b_id)).unwrap();
+        let b_layout = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(&case.project, &b_layout.copy_dir, &b_layout.copy_meta_file).unwrap();
+        fs::write(b_layout.copy_dir.join("x"), "b-x\n").unwrap();
+        case.git.commit(&b_layout.copy_dir, "b work");
+        lend(&b_layout, &lock_b, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_b);
+
+        // Owner is at Z off S changing only `z`.
+        case.git.write("z", "owner-z\n");
+        case.git.commit(owner, "commit Z");
+        let commit_z = case.git.head(owner);
+
+        // Service refuses `diff A` (branch-moved) and writes A's note for S..T (covering `x` and `y`).
+        let outcome = handover_outcome_for_test(&case.layout, &case.lock, &limits, &no_walls())
+            .expect("branch-moved outcome");
+        let HandoverOutcome::BranchMoved {
+            copy_name,
+            facts,
+            note_stamp,
+            work,
+            ..
+        } = outcome
+        else {
+            panic!("expected BranchMoved, got {outcome:?}");
+        };
+        assert!(facts.is_some() && note_stamp.is_some() && work.is_some());
+        yards::tests::release(case.lock);
+
+        // Positive control: before any substitution, comparison sees Yard B overlapping on `x`.
+        let matched = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &case.layout.yard_id,
+            &copy_name,
+            facts.as_ref(),
+            note_stamp,
+            work.as_ref(),
+        )
+        .expect("refused diff with own files must emit comparison");
+        assert!(matched.contains("Yard yard-b:"), "{matched}");
+        assert!(matched.contains("\"x\""), "{matched}");
+
+        // Temporarily put owner's branch at X (same commit from shared upstream) and run `result A`
+        // (`LookAnyway`), which rewrites A's note to X..T (only `y`) while leaving `copy_name` and
+        // `Facts` unchanged at S! Then restore owner's branch to Z.
+        case.git.must(
+            owner,
+            &[
+                "fetch",
+                "-q",
+                case.layout.copy_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        case.git.must(owner, &["reset", "-q", "--hard", &commit_x]);
+        let lock_a2 = yards::try_lock_yard(&case.layout.yard_dir).unwrap();
+        lend(&case.layout, &lock_a2, &limits, &no_walls(), true, |_| {
+            Ok(())
+        })
+        .unwrap();
+        yards::tests::release(lock_a2);
+        case.git.must(owner, &["reset", "-q", "--hard", &commit_z]);
+
+        // Prove copy_name and Facts are still identical (the old check alone would have passed!).
+        assert_eq!(
+            siblings::Facts::of(&case.layout).unwrap(),
+            facts.clone().unwrap()
+        );
+
+        // Resumed refused diff MUST reject the substituted note and say "not known", NEVER all-clear!
+        let substituted = branch_moved_comparison(
+            &case.paths,
+            &case.project,
+            &case.layout.yard_id,
+            &copy_name,
+            facts.as_ref(),
+            note_stamp,
+            work.as_ref(),
+        )
+        .expect("substituted note must emit not known");
+        assert_eq!(
+            substituted,
+            "Other yards: not known (the yard changed after the look).\n"
+        );
+        assert!(!substituted.contains("No other yard changed these files."));
+    }
+
+    #[test]
+    fn grouped_yard_keeps_proven_overlap_when_another_copy_is_unknown() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::result::other_yard_numbers;
+        use crate::result::tests::Case;
+        use crate::types::{Landed, RunId};
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let base_s = case.git.head(owner);
+        let limits = YardLimits::default();
+
+        // Create linked worktree `/side` on branch `side`.
+        let side_wt = owner.parent().unwrap().join("side-wt");
+        case.git.must(
+            owner,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                side_wt.to_str().unwrap(),
+            ],
+        );
+        let side_project = yards::identify_project_to_use(&case.paths, &side_wt).unwrap();
+
+        // Yard A works first in `/side` on `z`, and looks.
+        let a_id = YardId::new("yard-a").unwrap();
+        let (stage_a, lock_a) =
+            yards::acquire_yard(&case.paths, &side_project, None, Some(&a_id)).unwrap();
+        let a_side = yards::finalize_staging_yard(&stage_a).unwrap();
+        create_initial_copy(&side_project, &a_side.copy_dir, &a_side.copy_meta_file).unwrap();
+        fs::write(a_side.copy_dir.join("z"), "a-side\n").unwrap();
+        case.git.commit(&a_side.copy_dir, "a side work");
+        lend(&a_side, &lock_a, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_a);
+
+        // Yard A then runs and works in `/main` on `x` (advancing run history, so `/side` is now stale!).
+        let (a_main, lock_a_main) =
+            yards::lock_existing_yard(&case.paths, &case.project, None, Some(&a_id)).unwrap();
+        create_initial_copy(&case.project, &a_main.copy_dir, &a_main.copy_meta_file).unwrap();
+        let run2 = RunId::new("run-main").unwrap();
+        yards::begin_run(&a_main.yard_dir, &lock_a_main, &run2, &case.project).unwrap();
+        yards::end_run(&a_main.yard_dir, &lock_a_main, &run2).unwrap();
+        fs::write(a_main.copy_dir.join("x"), "a-main\n").unwrap();
+        case.git.commit(&a_main.copy_dir, "a main work");
+        let a_tip = case.git.head(&a_main.copy_dir);
+        let mut a_meta = yards::read_copy_metadata(&a_main.copy_meta_file).unwrap();
+        a_meta.reviewed_commit = Some(a_tip.clone());
+        yards::write_copy_metadata(&a_main.copy_meta_file, &a_meta).unwrap();
+        lend(
+            &a_main,
+            &lock_a_main,
+            &limits,
+            &no_walls(),
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        // Review and land A's `/main` commit onto `main`, keep `a_tip` on a spare branch, and
+        // roll `main` back to S.
+        case.git.must(
+            owner,
+            &["fetch", "-q", a_main.copy_dir.to_str().unwrap(), "HEAD"],
+        );
+        case.git.must(owner, &["branch", "keep-landed", &a_tip]);
+        let before_land = siblings::snapshot_for_land(&a_main);
+        assert!(
+            before_land.is_some(),
+            "snapshot_for_land must capture reviewed note"
+        );
+        a_meta.base_commit = a_tip.clone();
+        a_meta.reviewed_commit = None;
+        a_meta.landed = Some(Landed {
+            from: base_s.clone(),
+            to: a_tip.clone(),
+            first: true,
+            on_disk: true,
+        });
+        yards::write_copy_metadata(&a_main.copy_meta_file, &a_meta).unwrap();
+        siblings::renew_after_land(&a_main, before_land, &a_tip);
+        yards::tests::release(lock_a_main);
+
+        // Yard B (`case.layout`, `yard-1`) commits `x` on `main` (which is back at S). It has a look too.
+        lend(&case.layout, &case.lock, &limits, &no_walls(), true, |_| {
+            Ok(())
+        })
+        .unwrap();
+        let b_meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+        let cmp = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &b_meta.place,
+                branch: "main",
+                from: &base_s,
+                files: &Looked::Known(Files {
+                    committed: BTreeSet::from([PathBuf::from("x")]),
+                    uncommitted: BTreeSet::new(),
+                }),
+            },
+        );
+
+        // Positive control: both `diff` and `land` MUST show Yard A's proven missing landing `"x"`
+        // under `Other yards also changed these files`, with `/side`'s "Not known" right beside it,
+        // and NEVER duplicate Yard A under `Other yards not known:`!
+        let diff_text = format_comparison(&cmp, &b_meta.place, None, true);
+        assert!(
+            diff_text.contains("Other yards also changed these files (not on your branch):\n"),
+            "{diff_text}"
+        );
+        assert!(
+            diff_text.contains("  Yard yard-a:\n    \"x\" (landed, missing from this branch)\n"),
+            "{diff_text}"
+        );
+        assert!(
+            diff_text.contains(&format!(
+                "    Not known (worktree \"{}\"): was used after the last look.",
+                side_wt.display()
+            )),
+            "{diff_text}"
+        );
+        assert!(
+            !diff_text.contains("Other yards not known:\n"),
+            "yard-a must stand once with Not known beside its proven overlap:\n{diff_text}"
+        );
+
+        let land_text = format_land_comparison(Some(&cmp), &b_meta.place);
+        assert!(land_text.contains("Before landing:\n"), "{land_text}");
+        assert!(land_text.contains("\"x\""), "{land_text}");
+        assert!(land_text.contains("Not known (worktree"), "{land_text}");
+
+        // Both `result --json` and `diff --json` numbers MUST count Yard A's proven overlap!
+        let nums = other_yard_numbers(&cmp).unwrap();
+        assert_eq!(
+            nums,
+            OtherYards {
+                yards: 1,
+                files: 1,
+                not_known: 1,
+            },
+            "proven overlap in one copy must not be hidden by another unknown copy"
+        );
+        let diff_json = diff_other_yards(&cmp, None, true);
+        assert_eq!(diff_json.numbers, Some(nums));
+
+        // Also verify Claude's non-landed two-worktree case: `yard-two` has `/side` unknown and
+        // `/main` known with a plain committed file `f1`. Both `diff` and `land` must show `"f1"`!
+        let two_id = YardId::new("yard-two").unwrap();
+        let (stage_t, lock_t) =
+            yards::acquire_yard(&case.paths, &side_project, None, Some(&two_id)).unwrap();
+        let t_side = yards::finalize_staging_yard(&stage_t).unwrap();
+        create_initial_copy(&side_project, &t_side.copy_dir, &t_side.copy_meta_file).unwrap();
+        fs::write(t_side.copy_dir.join("z2"), "t-side\n").unwrap();
+        case.git.commit(&t_side.copy_dir, "t side work");
+        lend(&t_side, &lock_t, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_t);
+
+        let (t_main, lock_t_main) =
+            yards::lock_existing_yard(&case.paths, &case.project, None, Some(&two_id)).unwrap();
+        create_initial_copy(&case.project, &t_main.copy_dir, &t_main.copy_meta_file).unwrap();
+        let run_t = RunId::new("run-two-main").unwrap();
+        yards::begin_run(&t_main.yard_dir, &lock_t_main, &run_t, &case.project).unwrap();
+        yards::end_run(&t_main.yard_dir, &lock_t_main, &run_t).unwrap();
+        fs::write(t_main.copy_dir.join("f1"), "t-main\n").unwrap();
+        case.git.commit(&t_main.copy_dir, "t main work");
+        lend(
+            &t_main,
+            &lock_t_main,
+            &limits,
+            &no_walls(),
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        yards::tests::release(lock_t_main);
+
+        let cmp_two = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &b_meta.place,
+                branch: "main",
+                from: &base_s,
+                files: &Looked::Known(Files {
+                    committed: BTreeSet::from([PathBuf::from("f1")]),
+                    uncommitted: BTreeSet::new(),
+                }),
+            },
+        );
+        let diff_two = format_comparison(&cmp_two, &b_meta.place, None, true);
+        assert!(
+            diff_two.contains("  Yard yard-two:\n    \"f1\"\n"),
+            "known copy's committed overlap f1 must be shown:\n{diff_two}"
+        );
+        assert!(
+            diff_two.contains(&format!(
+                "    Not known (worktree \"{}\"): was used after the last look.",
+                side_wt.display()
+            )),
+            "{diff_two}"
+        );
+        let land_two = format_land_comparison(Some(&cmp_two), &b_meta.place);
+        assert!(land_two.contains("\"f1\""), "{land_two}");
+        assert_eq!(
+            other_yard_numbers(&cmp_two).unwrap(),
+            OtherYards {
+                yards: 1,
+                files: 1,
+                not_known: 2, // yard-a (side stale, no overlap on f1) + yard-two (side stale + proven f1)
+            }
+        );
+
+        // Control: a separate stale yard with ONLY last-seen `y` (no proven overlap) MUST still
+        // stay out of `yards` and `files` while incrementing `not_known`, and a last-seen file
+        // that is already on the branch need not be repeated under `Files seen at the last look:`.
+        let stale_id = YardId::new("yard-stale").unwrap();
+        let (stage_s, lock_s) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&stale_id)).unwrap();
+        let s_layout = yards::finalize_staging_yard(&stage_s).unwrap();
+        create_initial_copy(&case.project, &s_layout.copy_dir, &s_layout.copy_meta_file).unwrap();
+        fs::write(s_layout.copy_dir.join("y"), "s\n").unwrap();
+        fs::write(s_layout.copy_dir.join("on_main"), "s\n").unwrap();
+        case.git.commit(&s_layout.copy_dir, "s work");
+        lend(&s_layout, &lock_s, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        let run_s = RunId::new("run-after").unwrap();
+        yards::begin_run(&s_layout.yard_dir, &lock_s, &run_s, &case.project).unwrap();
+        yards::end_run(&s_layout.yard_dir, &lock_s, &run_s).unwrap();
+        yards::tests::release(lock_s);
+
+        case.git.write("on_main", "owner\n");
+        case.git.commit(owner, "owner on_main");
+
+        let cmp2 = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &b_meta.place,
+                branch: "main",
+                from: &base_s,
+                files: &Looked::Known(Files {
+                    committed: BTreeSet::from([
+                        PathBuf::from("x"),
+                        PathBuf::from("y"),
+                        PathBuf::from("on_main"),
+                    ]),
+                    uncommitted: BTreeSet::new(),
+                }),
+            },
+        );
+        assert_eq!(
+            other_yard_numbers(&cmp2).unwrap(),
+            OtherYards {
+                yards: 1,
+                files: 1,
+                not_known: 3, // yard-a, yard-two, yard-stale
+            },
+            "merely last-seen files of yard-stale must stay separate from confirmed overlaps"
+        );
+        let text2 = format_comparison(&cmp2, &b_meta.place, None, true);
+        let (_, unknown_part2) = text2.split_once("Other yards not known:\n").unwrap();
+        assert!(
+            unknown_part2.contains("Files seen at the last look:\n      \"y\"\n"),
+            "{text2}"
+        );
+        assert!(
+            !unknown_part2.contains("\"on_main\""),
+            "last-seen file already on the branch should not be repeated under Files seen at the last look:\n{text2}"
+        );
+    }
+
+    #[test]
+    fn interrupted_landing_reports_landing_open_not_landed_since() {
+        use crate::copy::create_initial_copy;
+        use crate::handover::lend;
+        use crate::result::tests::Case;
+        use crate::types::Landed;
+        use crate::work::tests::no_walls;
+        use crate::yards;
+        use std::fs;
+
+        let case = Case::new();
+        let limits = YardLimits::default();
+        let base = case.git.head(&case.git.owner);
+        let b_meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+
+        let a_id = YardId::new("yard-a").unwrap();
+        let (stage_a, lock_a) =
+            yards::acquire_yard(&case.paths, &case.project, None, Some(&a_id)).unwrap();
+        let a_layout = yards::finalize_staging_yard(&stage_a).unwrap();
+        create_initial_copy(&case.project, &a_layout.copy_dir, &a_layout.copy_meta_file).unwrap();
+        fs::write(a_layout.copy_dir.join("x"), "a\n").unwrap();
+        case.git.commit(&a_layout.copy_dir, "a work");
+        lend(&a_layout, &lock_a, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+        yards::tests::release(lock_a);
+
+        let compare_b = || {
+            siblings::compare(
+                &case.paths,
+                &Mine {
+                    layout: &case.layout,
+                    lock: Some(&case.lock),
+                    place: &b_meta.place,
+                    branch: "main",
+                    from: &base,
+                    files: &Looked::Known(Files {
+                        committed: BTreeSet::from([PathBuf::from("z")]),
+                        uncommitted: BTreeSet::new(),
+                    }),
+                },
+            )
+        };
+
+        // 1. Interrupted before fetch/merge (`landing_started` set, branch never moved).
+        let orig_meta = yards::read_copy_metadata(&a_layout.copy_meta_file).unwrap();
+        let mut started_meta = orig_meta.clone();
+        started_meta.landing_started = Some("1".repeat(40));
+        yards::write_copy_metadata(&a_layout.copy_meta_file, &started_meta).unwrap();
+
+        let cmp_started = compare_b();
+        let text_started = format_comparison(&cmp_started, &b_meta.place, None, true);
+        assert!(
+            text_started.contains("has a landing that has begun and may not have ended."),
+            "{text_started}"
+        );
+        assert!(
+            !text_started.contains("has landed since the last look"),
+            "{text_started}"
+        );
+        let json_started = diff_other_yards(&cmp_started, None, true);
+        assert_eq!(
+            json_started.others.as_ref().unwrap()[0].unknown,
+            Some(DiffOtherWhy::LandingOpen)
+        );
+        assert_eq!(
+            serde_json::to_value(DiffOtherWhy::LandingOpen).unwrap(),
+            serde_json::json!("landing-open")
+        );
+
+        // 2. Open `landing_unsure` mark also reports `LandingOpen`.
+        let mut unsure_meta = orig_meta.clone();
+        unsure_meta.landing_unsure = Some("1".repeat(40));
+        yards::write_copy_metadata(&a_layout.copy_meta_file, &unsure_meta).unwrap();
+        let cmp_unsure = compare_b();
+        assert_eq!(
+            cmp_unsure.others.as_ref().unwrap()[0].is_known,
+            Err(Why::LandingOpen)
+        );
+
+        // 3. Only `base_commit` changed (no confirmed landing): `ChangedSince`, NOT `LandedSince`!
+        let mut base_only = orig_meta.clone();
+        base_only.base_commit = "2".repeat(40);
+        yards::write_copy_metadata(&a_layout.copy_meta_file, &base_only).unwrap();
+        let cmp_base = compare_b();
+        assert_eq!(
+            cmp_base.others.as_ref().unwrap()[0].is_known,
+            Err(Why::ChangedSince)
+        );
+        let text_base = format_comparison(&cmp_base, &b_meta.place, None, true);
+        assert!(
+            !text_base.contains("has landed since the last look"),
+            "{text_base}"
+        );
+
+        // 4. Positive control: confirmed landing (`meta.landed` set, no open mark) -> `LandedSince`.
+        let mut confirmed = orig_meta;
+        confirmed.landed = Some(Landed {
+            from: base.clone(),
+            to: "3".repeat(40),
+            first: true,
+            on_disk: true,
+        });
+        yards::write_copy_metadata(&a_layout.copy_meta_file, &confirmed).unwrap();
+        let cmp_landed = compare_b();
+        assert_eq!(
+            cmp_landed.others.as_ref().unwrap()[0].is_known,
+            Err(Why::LandedSince)
+        );
+        let text_landed = format_comparison(&cmp_landed, &b_meta.place, None, true);
+        assert!(
+            text_landed.contains("has landed since the last look."),
+            "{text_landed}"
+        );
+    }
+
+    #[test]
+    fn unknown_worktree_omits_project_path_and_names_that_yards_folder() {
+        use crate::printed;
+        use crate::result::tests::Case;
+        use crate::siblings::{Other, Shared};
+        use crate::yards;
+
+        let case = Case::new();
+        let owner = &case.git.owner;
+        let meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+
+        let make_other = |name: &str, worktree: PathBuf, why: Why| Other {
+            yard: YardId::new(name).unwrap(),
+            instance: None,
+            worktree,
+            shared: Shared::default(),
+            is_known: Err(why),
+        };
+
+        // 1. Solo unknown-worktree yard (first start, `worktree` empty) while caller passes `--project /main`.
+        let mut cmp = siblings::compare(
+            &case.paths,
+            &Mine {
+                layout: &case.layout,
+                lock: Some(&case.lock),
+                place: &meta.place,
+                branch: "main",
+                from: &meta.base_commit,
+                files: &Looked::Known(Files {
+                    committed: BTreeSet::from([PathBuf::from("x")]),
+                    uncommitted: BTreeSet::new(),
+                }),
+            },
+        );
+        cmp.on_branch = Ok(BTreeSet::new());
+        cmp.others = Ok(vec![
+            make_other("yard-first", PathBuf::new(), Why::RunsNow),
+            make_other("yard-main", meta.place.worktree.clone(), Why::RunsNow),
+        ]);
+        cmp.by_programs = BTreeSet::new();
+        let solo_text =
+            printed::in_project_path(owner, || format_comparison(&cmp, &meta.place, None, true));
+        let first_line = solo_text
+            .lines()
+            .find(|l| l.contains("yard-first:"))
+            .expect("yard-first line missing");
+        assert!(
+            first_line.contains(
+                "When it has stopped, run `sandyard diff --yard yard-first` from the project folder of that yard."
+            ),
+            "{first_line}"
+        );
+        assert!(
+            !first_line.contains("--project") && !first_line.contains(&owner.display().to_string()),
+            "unknown worktree must never inherit caller's --project:\n{first_line}"
+        );
+        // Positive control: `/main` running yard stays separate and carries `--project /main`.
+        let main_line = solo_text
+            .lines()
+            .find(|l| l.contains("yard-main:"))
+            .expect("yard-main line missing");
+        assert!(
+            main_line.contains(&format!("--project {}", owner.display())),
+            "{main_line}"
+        );
+
+        // 2. Grouped unknown-worktree yards (two yards in first start) omit `--project` too.
+        cmp.others = Ok(vec![
+            make_other("yard-first-1", PathBuf::new(), Why::RunsNow),
+            make_other("yard-first-2", PathBuf::new(), Why::RunsNow),
+        ]);
+        let group_text =
+            printed::in_project_path(owner, || format_comparison(&cmp, &meta.place, None, true));
+        let group_line = group_text
+            .lines()
+            .find(|l| l.contains("yard-first-1, yard-first-2:"))
+            .expect("grouped unknown-worktree line missing");
+        assert!(
+            group_line.contains(
+                "When each has stopped, run `sandyard diff --yard NAME` from the project folder of that yard."
+            ),
+            "{group_line}"
+        );
+        assert!(
+            !group_line.contains("--project") && !group_line.contains(&owner.display().to_string()),
+            "{group_line}"
+        );
+    }
+
+    #[test]
+    fn history_cut_hints_name_the_project_when_set() {
+        use crate::printed;
+
+        let yard = YardId::new("yard-a").unwrap();
+        let plain = [
+            printed::without_project(|| Why::HistoryCut.helps(&yard)),
+            printed::without_project(|| group_helps(Why::HistoryCut)),
+            printed::without_project(|| help_unknown_folder(Why::HistoryCut, &yard, false)),
+        ];
+        for text in &plain {
+            assert!(text.contains("`git fetch --unshallow`"), "{text}");
+        }
+        let other = Path::new("/tmp/a b");
+        let named = [
+            printed::in_project_path(other, || Why::HistoryCut.helps(&yard)),
+            printed::in_project_path(other, || group_helps(Why::HistoryCut)),
+            printed::in_project_path(other, || help_unknown_folder(Why::HistoryCut, &yard, false)),
+        ];
+        for text in &named {
+            assert!(
+                text.contains("`git -C '/tmp/a b' fetch --unshallow`"),
+                "{text}"
+            );
+        }
     }
 }

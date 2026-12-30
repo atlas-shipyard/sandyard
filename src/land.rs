@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use crate::escape::{escape_untrusted, shell_name, shell_word};
 use crate::folders::{self, DiskWaiter, anchor, child, pinned};
 use crate::handover::MAX_GIVEN;
-use crate::printed::{here, here_for, in_that_folder};
+use crate::printed::{CHOOSE_AGAIN, git_here, here, in_that_folder};
 use crate::report::{EMPTY_FILE, review_is_of, review_matches};
-use crate::safe_git::{Input, READ_FILE_MODE, REPAIR, SafeGit, failed};
+use crate::safe_git::{Input, READ_FILE_MODE, REPAIR, SafeGit, failed, moved_before};
 use crate::types::{
     CopyMetadata, LandResult, Landed, ProjectIdentity, RecordedPlace, Refusal, RefusalKind,
     SandyardPaths, SandyardResult, YardId, YardLayout,
@@ -110,7 +110,26 @@ pub fn run_land_command(
             meta,
         };
         let disks = Disks::of([&landing.meta.place])?;
+        let land_snapshot = crate::siblings::snapshot_for_land(&landing.layout);
         let (files, result) = landing.compare()?;
+        let sibling_warning = if files.is_empty() {
+            String::new()
+        } else {
+            let reviewed = reviewed_files_from_changes(&files);
+            let comparison = crate::siblings::compare_within(
+                paths,
+                &crate::siblings::Mine {
+                    layout: &landing.layout,
+                    lock: Some(&lock),
+                    place: &landing.meta.place,
+                    branch: &landing.meta.branch,
+                    from: &landing.meta.base_commit,
+                    files: &reviewed,
+                },
+                std::time::Duration::from_secs(5),
+            );
+            crate::report::format_land_comparison(comparison.as_ref(), &landing.meta.place)
+        };
         if landing.meta.landing_unsure.is_some() {
             // Git has not fetched what it had already.
             let Landing { layout, meta, tip } = &landing;
@@ -119,17 +138,54 @@ pub fn run_land_command(
         // After a loss of power a branch could otherwise name objects that are empty files.
         disks.wait(&mut { late })?;
         landing.note(Some(landing.tip.clone()))?;
-        Ok((result, Some((landing, files, disks, lock))))
+        Ok((
+            result,
+            Some((landing, files, disks, lock, sibling_warning, land_snapshot)),
+        ))
     };
     let (result, todo) = prepare().map_err(nothing_changed)?;
-    if let Some((landing, files, disks, _lock)) = todo {
+    if let Some((landing, files, disks, _lock, sibling_warning, land_snapshot)) = todo {
         landing.merge(&files)?;
         // From here on the commits are on the branch, whatever happens.
         disks.wait(&mut { late }).map_err(not_on_the_disk)?;
         write_note(&landing.layout, &landing.meta, &landing.tip)?;
-        say(&format!("Landed {}", describe(&result)));
+        crate::siblings::renew_after_land(&landing.layout, land_snapshot, &landing.tip);
+        say(&format!(
+            "Landed {}{sibling_warning}{}",
+            describe(&result),
+            startup_notice(&files)
+        ));
     }
     Ok(result)
+}
+
+fn startup_notice(files: &[Changed]) -> String {
+    let mut text = String::new();
+    for file in files {
+        if let Some(detail) = file.startup {
+            if text.is_empty() {
+                text += "Files an agent can use at startup\n";
+            }
+            text += &format!("  {} ({detail})\n", quoted(&file.name));
+        }
+    }
+    text
+}
+
+/// Builds the exact file set of the reviewed commit from [`Landing::changes`], never from the
+/// copy's newer commits or uncommitted work.
+fn reviewed_files_from_changes(files: &[Changed]) -> crate::siblings::Looked {
+    let committed = files
+        .iter()
+        .map(|f| {
+            let name = f.name.strip_suffix(b"/").unwrap_or(&f.name);
+            PathBuf::from(OsString::from_vec(name.to_vec()))
+        })
+        .collect();
+    crate::siblings::Looked::Known(crate::siblings::Files {
+        committed,
+        uncommitted: BTreeSet::new(),
+    })
 }
 
 /// An earlier `land` has put these commits on the branch, and nobody knows whether the disk has them. So
@@ -140,7 +196,68 @@ fn make_sure(layout: &YardLayout, late: &mut dyn FnMut()) -> SandyardResult<Opti
     let Some(unsure) = meta.landing_unsure.clone() else {
         return Ok(None);
     };
-    if !maybe_only_in_memory(&meta) {
+    // A branch or tag can already have the commit, even after an empty
+    // review. In that case finish the ordinary disk recovery below.
+    let may_have_landed = maybe_only_in_memory(&meta);
+    // After a fetch alone the agent may have dropped the commit. An empty
+    // review then leaves no merge to retry. Never retire a mark for an earlier
+    // landing or for a merge that could have touched the owner's files.
+    if !may_have_landed
+        && meta.landing_started.is_none()
+        && meta.reviewed_commit.is_none()
+        && meta
+            .landed
+            .as_ref()
+            .is_none_or(|last| last.on_disk && last.to != unsure)
+        && meta
+            .finished_review
+            .as_ref()
+            .is_some_and(|review| review.branch == meta.branch && review.end == meta.base_commit)
+    {
+        let disks = Disks::of([&meta.place])?;
+        let check = || {
+            let answer = SafeGit::owner(&meta.place)
+                .args([
+                    "rev-list",
+                    "--max-count=1",
+                    &unsure,
+                    "--not",
+                    "--branches",
+                    "--tags",
+                    "--",
+                ])
+                .run()?;
+            if !disks.all.is_empty()
+                && answer.status_code == 0
+                && answer.stderr.is_empty()
+                && answer.stdout == format!("{unsure}\n").as_bytes()
+                && crate::siblings::Cut::of(&meta.place.common_dir)? == Default::default()
+            {
+                return Ok(());
+            }
+            Err(Refusal::with_code(
+                RefusalKind::GitFailed,
+                "interrupted-landing",
+                "Sandyard cannot confirm that the fetched commit is on no branch or tag. Keep the yard.",
+            )
+            .with_hint(format!(
+                "Check that Git can read the full history of your project. If Git has pruned commit \
+                 {unsure}, restore it from a backup into your project. Then run `{}` again.",
+                here("sandyard land")
+            )))
+        };
+        check()?;
+        write_again(layout, &meta.place, &unsure, Some(&meta.base_commit))?;
+        disks.wait(late)?;
+        check()?;
+        meta.landing_unsure = None;
+        yards::write_copy_metadata(&layout.copy_meta_file, &meta)?;
+        return Err(Refusal::new(
+            RefusalKind::UnreviewedCommit,
+            "The earlier landing stopped before the merge. Nothing was left to land at the last review.",
+        ));
+    }
+    if !may_have_landed {
         // It has not come that far, or the owner has taken it back. The objects can be there all the
         // same, and `land` goes on from there.
         return Ok(None);
@@ -164,8 +281,23 @@ fn make_sure(layout: &YardLayout, late: &mut dyn FnMut()) -> SandyardResult<Opti
     if is_landed(&meta)? {
         let tip = meta.reviewed_commit.clone().unwrap_or_default();
         let there = result(&meta, &tip)?;
+        let mut text = already_landed(&there);
+        if meta.landing_started.as_ref() == Some(&tip) {
+            // Only the two reviewed commits can answer this. A fresh comparison
+            // would describe other yards after the landing.
+            let landing = Landing {
+                layout: layout.clone(),
+                meta: meta.clone(),
+                tip: tip.clone(),
+            };
+            text += "The comparison from before this landing is unavailable.\n";
+            match landing.changes() {
+                Ok(files) => text += &startup_notice(&files),
+                Err(_) => text += "Sandyard could not check the startup files of this landing.\n",
+            }
+        }
         write_note(layout, &meta, &tip)?;
-        say(&already_landed(&there));
+        say(&text);
         return Ok(Some(there));
     }
     yards::write_copy_metadata(&layout.copy_meta_file, &meta)?;
@@ -387,12 +519,26 @@ pub(crate) fn way_back(place: &RecordedPlace) -> String {
         ),
         // Git still has what belongs to this worktree alone: its HEAD, what is staged, its own refs. `repair`
         // keeps all of it. `add -f` would throw it away, and with it commits that are on no branch.
-        None => format!(
-            "{gone} If it is on a disk that is not mounted, mount that disk and do nothing else. If you have \
-             moved it, move it back first: `{above}mv -T FOLDER {old}`. If you have deleted it, bring it back \
-             first: `mkdir -p {old} && git -C {main} worktree repair`. Git still has its commits and what was \
-             staged, and `git restore .` in that folder writes the files again."
-        ),
+        None => {
+            // From the project, `repair` writes only to the place that Git has written down. After a move
+            // that is another one, so the folder itself first says where it belongs.
+            let (first, from) = match now == place.worktree.join(".git") {
+                true => (String::new(), &main),
+                false => (
+                    format!(
+                        "printf 'gitdir: %s\\n' {} > {old}/.git && ",
+                        word(&place.git_dir)
+                    ),
+                    &old,
+                ),
+            };
+            format!(
+                "{gone} If it is on a disk that is not mounted, mount that disk and do nothing else. If you \
+                 have moved it, move it back first: `{above}mv -T FOLDER {old}`. If you have deleted it, \
+                 bring it back first: `mkdir -p {old} && {first}git -C {from} worktree repair`. Git still has \
+                 its commits and what was staged, and `git restore .` in that folder writes the files again."
+            )
+        }
     }
 }
 
@@ -618,15 +764,10 @@ pub(crate) fn put_back(note: &Path) -> String {
 /// The same for the note of a copy. Without it no command can work on the yard any more.
 fn put_copy_note_back(note: &Path) -> impl Fn(Refusal) -> Refusal {
     move |e| {
-        let yard = note.parent().and_then(Path::file_name);
-        let yard = yard.and_then(|name| YardId::new(name.to_str()?).ok());
-        let or = yard.map_or(String::new(), |yard| {
-            format!(
-                " If you have none, `{}` deletes the yard with all its work.",
-                here_for("sandyard delete --force", &yard)
-            )
-        });
-        e.with_hint(put_back(note) + &or)
+        e.with_hint(format!(
+            "{} If you have no backup, deletion with `--force` loses all the work in the yard. {CHOOSE_AGAIN}",
+            put_back(note)
+        ))
     }
 }
 
@@ -651,6 +792,63 @@ fn count_commits(meta: &CopyMetadata, args: &[&str]) -> SandyardResult<Option<u6
     let number = std::str::from_utf8(&answer.stdout).unwrap_or_default();
     let number = number.trim().parse().ok();
     Ok(number.filter(|_| answer.status_code == 0))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DELIVERY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Deliveries that no branch or tag of the owner is known to hold. A true value means
+/// that Git still has the commit, so the owner can make a branch at it.
+pub(crate) fn unkept<'a>(
+    meta: &CopyMetadata,
+    commits: impl Iterator<Item = &'a str>,
+) -> BTreeMap<&'a str, bool> {
+    let mut missing: BTreeMap<_, _> = commits.map(|id| (id, false)).collect();
+    if missing.is_empty() || !missing.keys().all(|id| is_commit_number(id)) {
+        return missing;
+    }
+    // One walk lists the union of all the histories outside the owner's branches and
+    // tags. Never use --ignore-missing here: an absent object would seem safe.
+    #[cfg(test)]
+    DELIVERY_QUERIES.set(DELIVERY_QUERIES.get() + 1);
+    let answer = SafeGit::owner(&meta.place)
+        .args(["rev-list"])
+        .args(missing.keys())
+        .args(["--not", "--branches", "--tags", "--"])
+        .read();
+    if missing
+        .keys()
+        .all(|id| !id.bytes().any(|c| c.is_ascii_uppercase()))
+        && let Ok(bytes) = &answer
+        && let Ok(lines) = std::str::from_utf8(bytes)
+        && lines.lines().all(is_commit_number)
+    {
+        for line in lines.lines() {
+            if let Some(present) = missing.get_mut(line) {
+                *present = true;
+            }
+        }
+        missing.retain(|_, present| *present);
+    } else {
+        // For example, a single object may have expired. Keep the other answers
+        // independent and never suggest a branch for an unreadable object.
+        missing.retain(|id, present| {
+            #[cfg(test)]
+            DELIVERY_QUERIES.set(DELIVERY_QUERIES.get() + 1);
+            let refs = [*id, "--not", "--branches", "--tags"];
+            match count_commits(meta, &refs) {
+                Ok(Some(0)) => false,
+                Ok(Some(_)) => {
+                    *present = true;
+                    true
+                }
+                _ => true,
+            }
+        });
+    }
+    missing
 }
 
 /// Whether landed commits are in danger. Neither remote branches nor stashes count, because a
@@ -865,8 +1063,21 @@ fn result(meta: &CopyMetadata, tip: &str) -> SandyardResult<LandResult> {
 
 /// What the owner reads after [`finish_locked`] has found a landing.
 pub fn already_landed(there: &LandResult) -> String {
-    let text = describe(there);
-    format!("An earlier `sandyard land` has already landed {text}")
+    // Only the branch says so. The owner can have brought them there with Git, and `land` never ran. Then the
+    // branch can also have more than the review.
+    let commits = match there.commit_count {
+        0 | 1 => "commit".into(),
+        n => format!("{n} commits"),
+    };
+    format!(
+        "Your branch {} already contains the reviewed {commits}.\n  after {}\n  up to {}\nIf the \
+         agent has worked since then, run `{}` again.\n{}",
+        quoted(there.branch.as_bytes()),
+        there.previous_commit,
+        there.landed_commit,
+        here("sandyard diff"),
+        left_behind(there)
+    )
 }
 
 fn describe(r: &LandResult) -> String {
@@ -886,17 +1097,23 @@ fn describe(r: &LandResult) -> String {
             list(names.map(quoted))
         );
     }
-    if r.places_left_behind > 0 {
-        text += &format!(
-            "Left in the yard: commits in {}, such as a branch, a tag or a stash. To land them too, \
-             ask the agent to merge them into its branch {}, and run `{}` and `{}` again.\n",
-            count(r.places_left_behind, "other place", "other places"),
-            quoted(r.branch.as_bytes()),
-            here("sandyard diff"),
-            here("sandyard land")
-        );
-    }
+    text += &left_behind(r);
     text
+}
+
+fn left_behind(r: &LandResult) -> String {
+    if r.places_left_behind == 0 {
+        return String::new();
+    }
+    format!(
+        "The last review left out commits in {}, such as a branch, a tag or a stash. \
+         Check with `{diff}` again. If they are still separate, ask the agent to merge them \
+         into its branch {}, then run `{diff}` and `{}`.\n",
+        count(r.places_left_behind, "other place", "other places"),
+        quoted(r.branch.as_bytes()),
+        here("sandyard land"),
+        diff = here("sandyard diff")
+    )
 }
 
 fn count(n: usize, one: &str, more: &str) -> String {
@@ -931,6 +1148,17 @@ pub(crate) fn is_in_another_worktree(place: &RecordedPlace, branch: &str) -> boo
 
 fn quoted(name: &[u8]) -> String {
     format!("\"{}\"", escape_untrusted(name, 300))
+}
+
+/// The owner can copy this whole word for FILE or NAME. Keep the usual double quotes where
+/// the shell will read the bytes unchanged, and never shorten a name used in a command.
+fn command_name(name: &[u8]) -> String {
+    let shown = escape_untrusted(name, usize::MAX);
+    if shown.as_bytes() != name || shown.contains(['$', '`', '!']) {
+        shell_name(name)
+    } else {
+        format!("\"{shown}\"")
+    }
 }
 
 fn list(lines: impl ExactSizeIterator<Item = String>) -> String {
@@ -969,6 +1197,8 @@ struct Changed {
     /// The number of the content in the base.
     old: String,
     new_mode: String,
+    /// What can run or be read on startup according to the reviewed commit.
+    startup: Option<&'static str>,
 }
 
 /// A file to compare with the folder, from the base commit or the index.
@@ -1102,9 +1332,9 @@ impl Landing {
             let (new, old) = (new.unwrap_or("NEW".into()), shell_word(branch));
             return format!(
                 "There is no branch {mine} any more. If you have renamed it, give it its old name back \
-                 with `git branch -m {new} {old}`. If you have deleted it, make it again with `git switch \
-                 -c {old} {}`. Then run `{}` again.",
-                self.meta.base_commit,
+                 with `{}`. If you have deleted it, make it again with `{}`. Then run `{}` again.",
+                git_here(&format!("branch -m {new} {old}")),
+                git_here(&format!("switch -c {old} {}", self.meta.base_commit)),
                 here("sandyard land")
             );
         }
@@ -1114,8 +1344,8 @@ impl Landing {
         };
         let again = here("sandyard land");
         format!(
-            "{first}Go back with `git switch {}`, and run `{again}` again.",
-            shell_word(branch)
+            "{first}Go back with `{}`, and run `{again}` again.",
+            git_here(&format!("switch {}", shell_word(branch)))
         )
     }
 
@@ -1132,10 +1362,26 @@ impl Landing {
         {
             return Ok(());
         }
+        // A `diff` without commits records no review, and `land` drops the one that it has landed.
+        // What the last of them showed is still noted, and another `diff` may show nothing new.
+        let shown = self.meta.finished_review.as_ref();
+        if self.meta.reviewed_commit.is_none()
+            && shown.is_some_and(|s| s.branch == self.meta.branch && s.end == self.meta.base_commit)
+        {
+            return Err(Refusal::new(
+                RefusalKind::UnreviewedCommit,
+                format!(
+                    "The last `sandyard diff` or `sandyard land` here left nothing to land. If the \
+                     agent has worked since the last review, run `{}` first.",
+                    here("sandyard diff")
+                ),
+            ));
+        }
         Err(Refusal::new(
             RefusalKind::UnreviewedCommit,
             format!(
-                "Run `{}` first, because `land` only lands commits that it has shown.",
+                "Run `{}` first, because `land` only lands commits that it has shown. \
+                 A review in another worktree of this yard can replace the review here.",
                 here("sandyard diff")
             ),
         ))
@@ -1216,6 +1462,7 @@ impl Landing {
             .args(["diff-tree", "-r", "-z", "--raw", "--no-renames"])
             .args([&self.meta.base_commit, &self.tip])
             .read()?;
+        let through_omp = crate::report::linked_omp_files(&self.layout.review_repo_dir, &self.tip)?;
         let words: Vec<_> = output.split(|b| *b == 0).collect();
         let mut found = vec![];
         for [head, name] in words.as_chunks::<2>().0 {
@@ -1224,11 +1471,18 @@ impl Landing {
             let [old_mode, new_mode, old, _, _] = head.split(' ').collect::<Vec<_>>()[..] else {
                 return Err(broken("a changed file without its five parts"));
             };
+            let startup = if is_there(new_mode) {
+                crate::report::agent_start_risk(name, new_mode == "120000", &through_omp)
+                    .map(|(_, detail)| detail)
+            } else {
+                None
+            };
             found.push(Changed {
                 name: name.to_vec(),
                 old_mode: old_mode.trim_start_matches(':').into(),
                 old: old.into(),
                 new_mode: new_mode.into(),
+                startup,
             });
         }
         Ok(found)
@@ -1316,8 +1570,12 @@ impl Landing {
         found.sort_by_key(|(_, reason)| !reason.ends_with('.'));
         let names = found
             .iter()
-            .map(|(name, why)| format!("{}: {why}", quoted(name)));
+            .map(|(name, why)| format!("{}: {why}", command_name(name)));
         let names = list(names);
+        let needs_quotes = found
+            .iter()
+            .take(MAX_NAMES)
+            .any(|(name, _)| shell_name(name).as_bytes() != name.as_slice());
         let (code, what, last) = if self.meta.landing_started.is_some() {
             let what = "An earlier landing was interrupted, and your branch is still the old one. Git \
                         may have written a part of the commits. So these are from Git or from you:";
@@ -1342,6 +1600,10 @@ impl Landing {
         let parts = [
             (self.a_right_to_run_is_in_the_way(files)?, NO_RIGHTS),
             (true, TOP),
+            (
+                needs_quotes,
+                " In Bash or Zsh, copy each name with its quotes when replacing FILE or NAME.",
+            ),
             (any(&|r| r.ends_with("by hand.")), DO_FIRST),
             (any(&|r| r == OVERLOOKED), RESTORE),
             // In every round, because a step by hand can come before the stash.
@@ -1424,7 +1686,7 @@ impl Landing {
             " These files may hold an edit that Git does not see and would lose, or just the output \
              of a filter. Save them in this new folder beside your project. If a command fails, \
              stop:\n{}",
-            save_commands(files.iter().map(|name| &**name), &folder)
+            save_commands(files.iter().map(|name| &**name), &folder, "")
         );
         let mut last = format!(
             "\nOnly when all that is yours is back, compare the files in `{folder}` with those in \
@@ -1442,15 +1704,18 @@ impl Landing {
             return String::new();
         }
         let (folder, _) = self.free_folder("saved");
+        let root = shell_name(self.meta.place.worktree.as_os_str().as_bytes());
+        let at = format!("cd {root} && ");
+        let git = format!("{at}git --literal-pathspecs");
         let mut text = String::from(
             " Look at each of these files with your filter on. Save them in this new folder beside \
              your project, because they may hold your edit. Put back the bytes that Git has, with \
              the filter switched off for that one command. Then land. If a command fails, stop:\n",
         );
         for (name, _) in files {
-            text += &format!("  `git --literal-pathspecs diff -- {}`\n", shell_name(name));
+            text += &format!("  `{git} diff -- {}`\n", shell_name(name));
         }
-        text += &save_commands(files.iter().map(|(name, _)| &**name), &folder);
+        text += &save_commands(files.iter().map(|(name, _)| &**name), &folder, &at);
         for (name, filter) in files {
             let file = shell_name(name);
             let setting = |word: &str, value: &str| {
@@ -1458,7 +1723,7 @@ impl Landing {
                 shell_name(&[b"filter.", &**filter, key.as_bytes()].concat())
             };
             text += &format!(
-                "  `git --literal-pathspecs -c {} -c {} -c {} -c {} checkout -- {file}`\n",
+                "  `{git} -c {} -c {} -c {} -c {} checkout -- {file}`\n",
                 setting("clean", ""),
                 setting("smudge", ""),
                 setting("process", ""),
@@ -1471,12 +1736,12 @@ impl Landing {
             let file = shell_name(name);
             let saved = shell_name(&[folder.as_bytes(), b"/", name].concat());
             // Into the file that is there, others could read an edit that only the owner may read.
-            text += &format!("  `cp -pP --remove-destination -- {saved} {file}`\n");
+            text += &format!("  `{at}cp -pP --remove-destination -- {saved} {file}`\n");
         }
         text += "If it held what the interrupted landing wrote:\n";
         for (name, _) in files {
             let file = shell_name(name);
-            text += &format!("  `rm -- {file}`\n  `git --literal-pathspecs checkout -- {file}`\n");
+            text += &format!("  `{at}rm -- {file}`\n  `{git} checkout -- {file}`\n");
         }
         text
     }
@@ -1543,7 +1808,7 @@ impl Landing {
             let reason = match letter {
                 "U" => CONFLICT,
                 _ if old == ":160000" || mode == "160000" => {
-                    "a staged repository. Run `git --literal-pathspecs restore --staged NAME` for it first."
+                    "a staged repository. Run `git --literal-pathspecs restore --staged -- NAME` for it first."
                 }
                 _ => STAGED,
             };
@@ -1879,8 +2144,16 @@ impl Landing {
             Some((info.ino(), info.ctime(), info.ctime_nsec()))
         };
         let before: Vec<_> = files.iter().map(stamp).collect();
-        let merged = self
-            .owner()
+        // The owner can have moved the branch since [`Self::same_branch`], for example during a wait for
+        // the disk. A landing from another commit would bring what `diff` has not shown.
+        let hooks = self.layout.review_repo_dir.join("land-hooks");
+        let owner = self.owner().only_from(&self.meta.base_commit, &hooks);
+        let owner = owner.map_err(|e| {
+            // If this fails, the next `land` only speaks of an interruption for nothing.
+            let _ = self.note_nothing();
+            nothing_changed(e)
+        })?;
+        let merged = owner
             .args("merge --ff-only --no-overwrite-ignore --no-autostash --no-squash".split(' '))
             .args(["--no-verify-signatures", "--no-stat", &self.tip])
             // Then Git itself hears of an error at the file of the branch.
@@ -1891,6 +2164,17 @@ impl Landing {
         let branch = format!("refs/heads/{}", self.meta.branch);
         if self.commit_at(&branch).is_ok_and(|now| now == self.tip) {
             return Ok(());
+        }
+        if merged.as_ref().is_ok_and(moved_before) {
+            let _ = self.note_nothing();
+            let moved = self.same_branch().err().unwrap_or_else(|| {
+                refuse(
+                    RefusalKind::BranchMoved,
+                    "Your branch was moved while `sandyard land` ran.".into(),
+                    &format!("Run `{}` again.", here("sandyard land")),
+                )
+            });
+            return Err(nothing_changed(moved));
         }
         match self.head_and_name() {
             Ok((head, name)) if head == self.tip => {
@@ -1971,8 +2255,8 @@ impl Landing {
                 quoted(mine.as_bytes())
             ),
             &format!(
-                "Nothing is lost. To land them on your branch too:\n  `git switch {}`\n  `{land}`",
-                shell_word(mine)
+                "Nothing is lost. To land them on your branch too:\n  `{}`\n  `{land}`",
+                git_here(&format!("switch {}", shell_word(mine)))
             ),
         )
     }
@@ -2042,9 +2326,9 @@ fn joined<'a>(parts: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// Copies all these files into a new folder, which only the owner can open.
-fn save_commands<'n>(files: impl Iterator<Item = &'n [u8]>, folder: &str) -> String {
+fn save_commands<'n>(files: impl Iterator<Item = &'n [u8]>, folder: &str, at: &str) -> String {
     let names: String = files.map(|name| shell_name(name) + " ").collect();
-    format!("  `mkdir -m 700 {folder}`\n  `cp -pP --parents -- {names}{folder}`\n")
+    format!("  `{at}mkdir -m 700 {folder}`\n  `{at}cp -pP --parents -- {names}{folder}`\n")
 }
 
 /// `a/b/c` lies in `a` and `a/b`.
@@ -2111,6 +2395,70 @@ mod tests {
     use crate::types::RecordedPlace;
     use crate::update::tests::git;
 
+    #[test]
+    fn generated_copy_notes_keep_the_landing_and_refuse_bad_numbers() {
+        use crate::generated::{Inputs, refused};
+        use serde_json::json;
+
+        let mut inputs = Inputs::new();
+        for i in 0..256 {
+            let base = inputs.oid();
+            let tip = inputs.oid();
+            let branch = format!("work/{}", inputs.number());
+            let path = format!("/work/{}", inputs.text());
+            let old = json!({
+                "branch": branch, "base_commit": base,
+                "place": {"worktree": path, "git_dir": "/repo/.git", "common_dir": "/repo/.git"},
+                "has_submodules": i % 2 == 0, "has_git_lfs": false, "neutral_author": true,
+                "uncommitted_excluded": [], "secret_warnings": []
+            });
+            inputs.case(&old);
+            let mut note: CopyMetadata = serde_json::from_value(old).unwrap();
+            assert_eq!(note.has_submodules, i % 2 == 0);
+            note.landed = Some(Landed {
+                from: base.clone(),
+                to: tip.clone(),
+                first: i % 3 == 0,
+                on_disk: i % 5 == 0,
+            });
+            note.reviewed_commit = Some(tip.clone());
+            note.reviewed_base = Some(base.clone());
+            note.landing_started = Some(tip.clone());
+            note.landing_unsure = Some(tip.clone());
+            note.taken_over.push(tip.clone());
+            note.told.push(base.clone());
+            note.given.push(base);
+            note.offers.push(tip);
+            inputs.case(&note);
+            let wire = serde_json::to_vec(&note).unwrap();
+            let mut read: CopyMetadata = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(read, note);
+            check_note(&read).unwrap();
+
+            let (name, field) = match i % 11 {
+                0 => ("base_commit", &mut read.base_commit),
+                1 => ("landed.to", &mut read.landed.as_mut().unwrap().to),
+                2 => ("reviewed_commit", read.reviewed_commit.as_mut().unwrap()),
+                3 => ("given", &mut read.given[0]),
+                4 => ("offers", &mut read.offers[0]),
+                5 => ("reviewed_base", read.reviewed_base.as_mut().unwrap()),
+                6 => ("landing_started", read.landing_started.as_mut().unwrap()),
+                7 => ("landing_unsure", read.landing_unsure.as_mut().unwrap()),
+                8 => ("landed.from", &mut read.landed.as_mut().unwrap().from),
+                9 => ("taken_over", &mut read.taken_over[0]),
+                _ => ("told", &mut read.told[0]),
+            };
+            let at = inputs.below(40);
+            field.replace_range(at..at + 1, inputs.pick(&["g", "\n", "", "00"]));
+            inputs.case((name, field));
+            refused(
+                check_note(&read).unwrap_err(),
+                RefusalKind::UnsafeFolder,
+                "no commit number",
+            );
+        }
+    }
+
     fn meta_of(dir: &Path, from: &str, to: &str) -> CopyMetadata {
         let project = yards::identify_project(dir).unwrap();
         CopyMetadata {
@@ -2138,11 +2486,13 @@ mod tests {
             given: vec![],
             taken_over: vec![],
             told: vec![],
+            finished_review: None,
             uncommitted_excluded: vec![],
             secret_warnings: vec![],
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         }
     }
 

@@ -1127,6 +1127,144 @@ mod tests {
         text.parse().unwrap()
     }
 
+    #[test]
+    fn generated_host_names_agree_with_the_server_list() {
+        use crate::generated::{Inputs, refused};
+        use crate::rules::{is_listed, validate_listed_server, validate_server_target};
+        use crate::types::RefusalKind::{InvalidRules, NetworkBlocked};
+
+        let mut inputs = Inputs::new();
+        for _ in 0..256 {
+            let label = format!("box-{}", inputs.number());
+            let host = format!("{label}.example");
+            let raw = format!("{}.", host.to_ascii_uppercase());
+            let port = inputs.pick(&[1, 79, 81, 443, 8443, 65535]);
+            inputs.case((&raw, port));
+            assert_eq!(normalize_host(&raw, port).unwrap(), host);
+            assert_eq!(validate_server_target(&raw).unwrap().port, 443);
+            let server = validate_listed_server(&format!("{raw}:{port}")).unwrap();
+            assert_eq!(server.host, host);
+            assert_eq!(server.port, port);
+            let list = std::slice::from_ref(&server);
+            assert!(is_listed(list, &host, port));
+            assert!(!is_listed(list, &host, port - 1));
+            assert!(!is_listed(list, &format!("x.{host}"), port));
+
+            inputs.case(&label);
+            assert_eq!(normalize_host(&label, 443).unwrap(), label);
+            refused(
+                validate_server_target(&label).unwrap_err(),
+                InvalidRules,
+                "full name with a dot",
+            );
+            let route = format!("{label}.SANDYARD.INTERNAL.");
+            inputs.case(&route);
+            assert!(crate::routes::is_route_name(&route));
+            validate_server_target(&route).unwrap();
+            refused(
+                validate_listed_server(&route).unwrap_err(),
+                InvalidRules,
+                "own routes",
+            );
+
+            for (suffix, why) in [
+                (":80", "plain HTTP"),
+                (
+                    inputs.pick(&[":0", ":65536", ":+443", ":0443", ":"]),
+                    "port from 1 to 65535",
+                ),
+            ] {
+                let bad = format!("{host}{suffix}");
+                inputs.case(&bad);
+                refused(validate_listed_server(&bad).unwrap_err(), InvalidRules, why);
+            }
+            let wildcard = format!("*.{host}");
+            inputs.case(&wildcard);
+            refused(
+                validate_listed_server(&wildcard).unwrap_err(),
+                InvalidRules,
+                "Wildcards",
+            );
+            let bad = format!("{label}{}example", inputs.pick(&["..", "-.", ".-", "_."]));
+            inputs.case(&bad);
+            refused(
+                validate_server_target(&bad).unwrap_err(),
+                InvalidRules,
+                "Not a valid server name",
+            );
+            refused(
+                normalize_host(&bad, port).unwrap_err(),
+                NetworkBlocked,
+                "is not a hostname",
+            );
+            let number = format!("{label}.{}", inputs.number());
+            inputs.case(&number);
+            refused(
+                validate_server_target(&number).unwrap_err(),
+                InvalidRules,
+                "not an address",
+            );
+            refused(
+                normalize_host(&number, port).unwrap_err(),
+                NetworkBlocked,
+                "numeric address",
+            );
+
+            let octet = inputs.number() as u8;
+            let ip = std::net::Ipv4Addr::new(10, 1, 2, octet);
+            let public = IpAddr::from([8, 8, 8, octet]);
+            inputs.case(public);
+            check_address(public, &[], &[]).unwrap();
+            for (address, why) in [
+                (IpAddr::V4(ip), "local network"),
+                (IpAddr::from([127, 1, 2, octet]), "this computer"),
+                (IpAddr::from([169, 254, 1, octet]), "local network"),
+                (
+                    IpAddr::V6(ip.to_ipv6_mapped()),
+                    "not an ordinary internet address",
+                ),
+            ] {
+                inputs.case((address, port));
+                refused(
+                    normalize_host(&address.to_string(), port).unwrap_err(),
+                    NetworkBlocked,
+                    "numeric address",
+                );
+                refused(
+                    check_address(address, &[], &[]).unwrap_err(),
+                    RefusalKind::AddressRefused,
+                    why,
+                );
+            }
+        }
+
+        let full = "a".repeat(63);
+        for name in [
+            format!("{full}.example"),
+            format!("{full}.{full}.{full}.{}", "b".repeat(61)),
+        ] {
+            inputs.case(&name);
+            assert_eq!(normalize_host(&name, 443).unwrap(), name);
+            assert_eq!(validate_listed_server(&name).unwrap().host, name);
+            let bad = if name.ends_with(".example") {
+                format!("x{name}")
+            } else {
+                format!("{name}x")
+            };
+            inputs.case(&bad);
+            refused(
+                validate_server_target(&bad).unwrap_err(),
+                InvalidRules,
+                "Not a valid server name",
+            );
+            refused(
+                normalize_host(&bad, 443).unwrap_err(),
+                NetworkBlocked,
+                "is not a hostname",
+            );
+        }
+    }
+
     fn networks_of(addresses: &[IpAddr], mask: IpAddr) -> Vec<DirectNetwork> {
         addresses
             .iter()

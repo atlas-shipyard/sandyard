@@ -194,6 +194,7 @@ fn missing_home_still_reports_each_inspection_refusal() {
     for (name, args) in [
         ("summary", &["log"][..]),
         ("preview", &["delete", "--dry-run"]),
+        ("prune", &["prune"]),
         ("result", &["result"]),
         ("check", &["check"]),
         ("keys", &["key", "ls"]),
@@ -208,6 +209,19 @@ fn missing_home_still_reports_each_inspection_refusal() {
             object(name, &wire)["error"]["message"],
             "HOME is not set. Log in as your own user in a normal session, so that HOME is your home folder, then run the command again."
         );
+    }
+}
+
+#[test]
+fn malformed_prune_still_reports_usage_without_home() {
+    for word in ["--unknown", "--yes", "--force"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .args(["prune", "--json", word])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(object("prune", &out)["error"]["code"], "invalid-command");
     }
 }
 
@@ -327,6 +341,26 @@ fn finished_log_keeps_decisions_and_final_counts() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn a_full_output_device_cannot_hold_a_list_of_keys() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let args = ["key", "ls"];
+    let plain = invoke(tmp.path(), &args);
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(plain.stdout, b"No keys.\n");
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("HOME", tmp.path())
+        .args(args)
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("refused: output-failed"), "{error}");
 }
 
 #[test]

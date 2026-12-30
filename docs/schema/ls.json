@@ -36,6 +36,7 @@
           "memory_bytes",
           "memory_guaranteed_bytes",
           "memory_limit_bytes",
+          "nobody_waits",
           "ports",
           "project",
           "reason",
@@ -122,6 +123,10 @@
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
           },
+          "nobody_waits": {
+            "type": "boolean",
+            "description": "True while a run goes on whose `sandyard task` was killed. The time limit ends it, or `sandyard stop`."
+          },
           "started_at": {
             "type": [
               "string",
@@ -178,6 +183,7 @@
             }
           },
           "unlanded_commits": {
+            "description": "Reviewed commits still missing from the target branch, including earlier landings taken back from this copy. Null means the count could not be proved.",
             "type": [
               "integer",
               "null"
@@ -412,7 +418,16 @@
                 "reason": {
                   "type": "string"
                 },
-                "run": {
+                "started_at": {
+                  "type": "null"
+                },
+                "memory_bytes": {
+                  "type": "null"
+                },
+                "memory_guaranteed_bytes": {
+                  "type": "null"
+                },
+                "memory_limit_bytes": {
                   "type": "null"
                 },
                 "ports": {
@@ -426,6 +441,34 @@
                 },
                 "disk_bytes": {
                   "type": "integer"
+                }
+              },
+              "if": {
+                "properties": {
+                  "state": {
+                    "const": "starting"
+                  },
+                  "nobody_waits": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "state",
+                  "nobody_waits"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "run": {
+                    "type": "string"
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "run": {
+                    "type": "null"
+                  }
                 }
               }
             }
@@ -481,7 +524,7 @@
             "if": {
               "properties": {
                 "worktrees": {
-                  "minItems": 1
+                  "maxItems": 0
                 }
               },
               "required": [
@@ -489,13 +532,6 @@
               ]
             },
             "then": {
-              "properties": {
-                "worktree": {
-                  "type": "string"
-                }
-              }
-            },
-            "else": {
               "properties": {
                 "worktree": {
                   "type": "null"

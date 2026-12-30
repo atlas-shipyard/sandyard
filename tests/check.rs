@@ -1,8 +1,14 @@
 mod helpers;
 
 use sandyard::{
-    check::check_supported_system,
-    types::{ProbeKind, ProbeStatus, REFUSAL_EXIT_CODE},
+    check::{
+        ARM64_SUPPORTED, SystemFacts, check_system_with, collect_on, refuse_wsl_with, system_hint,
+    },
+    run::{plan_launch_on_system, run_command_on_system},
+    types::{
+        PresetKind, ProbeKind, ProbeStatus, REFUSAL_EXIT_CODE, RefusalKind, RunOptions,
+        RunOverrides, RunRequest, SandyardPaths,
+    },
 };
 use std::{
     fs,
@@ -12,6 +18,7 @@ use std::{
     },
     path::Path,
     process::Command,
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -20,13 +27,26 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(Path::new("target/tmp").canonicalize().unwrap()).unwrap()
 }
 
+/// Serializes tests that invoke `sandyard check` against `/usr/lib/sandyard/nono` while
+/// `whole_command` installs, tampers with, and removes it in `SANDYARD_CHECK_TRIAL=path`.
+fn host_install_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn only_exact_system_ids_and_versions_pass() {
     let dir = scratch();
     let path = dir.path().join("os-release");
+    let pc_facts = SystemFacts {
+        arch: "x86_64",
+        pointer_bits: 64,
+        page_size: 4096,
+        arm64_supported: false,
+    };
     let check = |text: &str| {
         fs::write(&path, text).unwrap();
-        check_supported_system(&path).status
+        check_system_with(&path, pc_facts)
     };
     for text in [
         "ID=arch",
@@ -37,8 +57,9 @@ fn only_exact_system_ids_and_versions_pass() {
         "ID=debian\nVERSION_ID=\"13\"",
         "ID='debian'\nVERSION_ID=13\nVERSION_CODENAME=trixie",
         "# ID=debian\n\nNAME=\"Arch Linux\"\nID=arch",
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\nVARIANT=\"Lab \\\"A\\\"\"\nPRETTY_NAME=\"Bob's \\\"Box\\\" \\\\\"",
     ] {
-        assert!(matches!(check(text), ProbeStatus::Pass { .. }));
+        assert!(check(text).is_ok(), "{text}");
     }
     for (text, reason) in [
         ("ID=debian", "Unsupported system debian ("),
@@ -84,6 +105,14 @@ fn only_exact_system_ids_and_versions_pass() {
             "ID=ubuntu\nVERSION_ID=24.04.1",
             "Unsupported system ubuntu 24.04.1",
         ),
+        (
+            "ID=ubuntu\nVERSION_ID=\"24.04\textra\"",
+            "Unsupported system ubuntu unknown (",
+        ),
+        (
+            "ID=ubuntu\nVERSION_ID=\"24.04\x1b\"",
+            "Unsupported system ubuntu unknown (",
+        ),
         ("ID_LIKE=arch", "Unsupported system unknown"),
         ("ID=arch\nID=debian", "Repeated ID="),
         (
@@ -99,9 +128,18 @@ fn only_exact_system_ids_and_versions_pass() {
         ("ID=arch\nNAME=x;ID=debian", "Unclear line"),
         ("NAME=x\\\nID=arch", "Unclear line"),
         ("NAME=\"x\nID=arch\n\"", "Unclear line"),
+        (
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVARIANT=\"unclosed\\\"",
+            "Unclear line",
+        ),
         ("ID=arch # or not", "Unclear line"),
     ] {
-        assert!(matches!(check(text),ProbeStatus::Fail{reason:r,..} if r.starts_with(reason)));
+        let err = check(text).unwrap_err();
+        assert!(
+            err.message.starts_with(reason),
+            "{text:?}: got {}",
+            err.message
+        );
     }
     // Nobody writes into this pipe, and the check must not wait for it.
     let pipe = dir.path().join("pipe");
@@ -113,16 +151,18 @@ fn only_exact_system_ids_and_versions_pass() {
             .success()
     );
     let (done, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || done.send(check_supported_system(&pipe).status));
-    let status = result.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        matches!(status, ProbeStatus::Fail { reason, .. } if reason.contains("no ordinary file"))
-    );
+    std::thread::spawn(move || done.send(check_system_with(&pipe, pc_facts)));
+    let err = result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert!(err.message.contains("no ordinary file"), "{err}");
     dir.close().unwrap();
 }
 
 #[test]
 fn check_shows_all_nine_lines_outside_a_git_project() {
+    let _guard = host_install_lock();
     let dir = scratch();
     let base = dir.path();
     let tmp = base.join("tmp");
@@ -165,7 +205,21 @@ fn check_shows_all_nine_lines_outside_a_git_project() {
             );
         }
     }
-    assert_eq!(lines.next(), None);
+    let expected_header = if helpers::needs::own_sockets() {
+        format!("socket-files: {}", sandyard::socket_wall::SOCKETS_WORK)
+    } else {
+        format!("socket-files: {}", sandyard::socket_wall::SOCKETS_BLOCKED)
+    };
+    assert_eq!(lines.next(), Some(expected_header.as_str()), "{text}");
+    assert!(!lines.next().unwrap().trim().is_empty(), "{text}");
+    if !helpers::needs::own_sockets() {
+        assert_eq!(
+            lines.next(),
+            Some(format!("  {}", sandyard::socket_wall::BLOCKED_HELP).as_str()),
+            "{text}"
+        );
+    }
+    assert_eq!(lines.next(), None, "{text}");
 
     let rejected = Command::new(env!("CARGO_BIN_EXE_sandyard"))
         .current_dir(outside)
@@ -203,6 +257,7 @@ fn check_shows_all_nine_lines_outside_a_git_project() {
 /// The line must speak of the disk and the reserve of the owner, and not of any others.
 #[test]
 fn the_disk_line_is_about_the_disk_of_the_yards_and_the_owners_reserve() {
+    let _guard = host_install_lock();
     let dir = scratch();
     let base = dir.path();
     let config = base.join(".config/sandyard/config.toml");
@@ -251,6 +306,7 @@ fn the_disk_line_is_about_the_disk_of_the_yards_and_the_owners_reserve() {
 /// variable the look at the protections makes folders below the state of the owner.
 #[test]
 fn a_start_without_a_session_leaves_no_runtime_folder() {
+    let _guard = host_install_lock();
     let dir = scratch();
     let base = dir.path();
     let project = base.join("project");
@@ -311,6 +367,7 @@ fn a_start_without_a_session_leaves_no_runtime_folder() {
 /// The way to the state folder is the owner's own affair. What Sandyard makes below it is not.
 #[test]
 fn a_link_on_the_way_to_the_state_folder_is_followed_and_one_below_it_is_not() {
+    let _guard = host_install_lock();
     let dir = scratch();
     let base = dir.path();
     // Without a session, so the runtime folder lies in the state folder too.
@@ -424,6 +481,7 @@ fn whole_command() {
     let pixi = Path::new("target/pixi").canonicalize().unwrap();
     helpers::install(&pixi.join("pixi"), &base.join("pixi"));
     // On Ubuntu the helper is installed, and then Sandyard's folder is that one.
+    let _guard = host_install_lock();
     let lib = Path::new("/usr/lib/sandyard");
     let installed = lib.join("sandyard-wall").exists();
     let beside = if installed { lib } else { base }.join("nono");
@@ -639,7 +697,21 @@ fn check(cmd: &mut Command, tmp: &Path, failed: &[(ProbeKind, &str)]) {
             assert!(line.starts_with(&format!("{kind}: passed (")), "{line}");
         }
     }
-    assert_eq!(lines.next(), None);
+    let expected_header = if helpers::needs::own_sockets() {
+        format!("socket-files: {}", sandyard::socket_wall::SOCKETS_WORK)
+    } else {
+        format!("socket-files: {}", sandyard::socket_wall::SOCKETS_BLOCKED)
+    };
+    assert_eq!(lines.next(), Some(expected_header.as_str()), "{text}");
+    assert!(!lines.next().unwrap().trim().is_empty(), "{text}");
+    if !helpers::needs::own_sockets() {
+        assert_eq!(
+            lines.next(),
+            Some(format!("  {}", sandyard::socket_wall::BLOCKED_HELP).as_str()),
+            "{text}"
+        );
+    }
+    assert_eq!(lines.next(), None, "{text}");
 }
 
 fn compare_check_json(mut plain: Command) {
@@ -664,7 +736,10 @@ fn compare_check_json(mut plain: Command) {
         if probe["passed"] == true {
             assert!(probe["advice"].is_null());
             // Available space can change between invocations.
-            assert!(header.starts_with(&format!("{kind}: passed (")));
+            assert!(
+                header.starts_with(&format!("{kind}: passed (")),
+                "{kind}: text={header:?} json={probe}"
+            );
             assert!(!detail.is_empty());
         } else {
             assert_eq!(header, format!("{kind}: failed"));
@@ -675,5 +750,468 @@ fn compare_check_json(mut plain: Command) {
             );
         }
     }
+    let sf = &result["data"]["socket_files"];
+    assert_eq!(sf["allowed"], helpers::needs::own_sockets());
+    let summary = sf["summary"].as_str().unwrap();
+    let reason = sf["reason"].as_str().unwrap();
+    if helpers::needs::own_sockets() {
+        // `check` does not know the agent, so it must not promise sockets for OMP.
+        assert!(
+            reason.contains("except in yards with OMP") && reason.contains("This is optional."),
+            "{reason}"
+        );
+    } else {
+        assert!(
+            !reason.contains("OMP") && reason.contains("This is optional; nothing is broken."),
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        lines.next(),
+        Some(format!("socket-files: {summary}").as_str())
+    );
+    assert_eq!(lines.next(), Some(format!("  {reason}").as_str()));
+    match sf["help"].as_str() {
+        Some(help) => assert_eq!(lines.next(), Some(format!("  {help}").as_str())),
+        None => assert_eq!(sf["allowed"], true),
+    }
     assert_eq!(lines.next(), None);
+}
+
+struct SystemCase {
+    name: String,
+    os_release: String,
+    machine: String,
+    page_size: usize,
+    is_32bit: bool,
+    check_default: String,
+    run_default: String,
+    arm64_on: String,
+    found: String,
+    kernel: String,
+}
+
+fn kernel_signs(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "normal" => (
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02)\n",
+        ),
+        "cloud" => (
+            "5.4.0-microsoft-cloud\n",
+            "Linux version 5.4.0-microsoft-cloud (buildd@cloud)\n",
+        ),
+        "wsl_mismatch" => (
+            "6.6.87.2-microsoft-standard-WSL2\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02)\n",
+        ),
+        "wsl2" => (
+            "6.6.87.2-microsoft-standard-WSL2\n",
+            "Linux version 6.6.87.2-microsoft-standard-WSL2 (oe-user@oe-host)\n",
+        ),
+        other => panic!("unexpected kernel kind {other:?}"),
+    }
+}
+
+fn load_system_cases() -> Vec<SystemCase> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/systems.tsv");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut cases = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 11, "bad row in systems.tsv: {line}");
+        cases.push(SystemCase {
+            name: cols[0].to_owned(),
+            os_release: cols[1].replace("\\n", "\n").replace("\\t", "\t"),
+            machine: cols[2].to_owned(),
+            page_size: cols[3].parse().unwrap(),
+            is_32bit: match cols[4] {
+                "0" => false,
+                "1" => true,
+                other => panic!("unexpected is_32bit {other:?} in {line}"),
+            },
+            check_default: cols[5].to_owned(),
+            run_default: cols[6].to_owned(),
+            arm64_on: cols[8].to_owned(),
+            found: cols[9].to_owned(),
+            kernel: cols[10].to_owned(),
+        });
+    }
+    assert_eq!(cases.len(), 28, "expected 28 cases in tests/systems.tsv");
+    cases
+}
+
+fn expected_refusal_message(case: &SystemCase, arm64_supported: bool) -> String {
+    if !arm64_supported && case.machine == "aarch64" {
+        format!(
+            "Unsupported system {}. Arm64 Linux is not supported in this build.",
+            case.found
+        )
+    } else {
+        format!("Unsupported system {}.", case.found)
+    }
+}
+
+#[test]
+fn twenty_systems_agree_across_check_and_run_before_sign_in() {
+    // Arm64 support stays off behind the build switch until the server trial passes.
+    let expected_arm64 = option_env!("SANDYARD_ARM64_SUPPORTED") == Some("1");
+    assert_eq!(ARM64_SUPPORTED, expected_arm64);
+
+    let dir = scratch();
+    let base = dir.path();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    let identity = [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+    ];
+    for words in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    ] {
+        let mut git = helpers::git::git_command(&project);
+        assert!(git.args(identity).args(words).status().unwrap().success());
+    }
+    // Put a dummy `claude` program in an allowed tool_dir so that any system without an early stop
+    // reaches the non-TTY sign-in check (`SignInRequired`), serving as the positive control.
+    let tools = base.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let fake_claude = tools.join("claude");
+    fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_toml = format!("tool_dirs = [\"{}\"]\n", tools.display());
+
+    let cases = load_system_cases();
+    for arm64_supported in [false, true] {
+        for case in &cases {
+            let check_mode = match (arm64_supported, case.arm64_on.as_str()) {
+                (true, "pass") => "pass",
+                (true, "refuse_wsl") => "refuse_wsl",
+                _ => case.check_default.as_str(),
+            };
+            let run_mode = match (arm64_supported, case.arm64_on.as_str()) {
+                (true, "pass") => "sign_in",
+                (true, "refuse_wsl") => "refuse_wsl",
+                _ => case.run_default.as_str(),
+            };
+            let facts = SystemFacts {
+                arch: &case.machine,
+                pointer_bits: if case.is_32bit { 32 } else { 64 },
+                page_size: case.page_size,
+                arm64_supported,
+            };
+            let case_dir = base.join(format!(
+                "{}-{}",
+                case.name,
+                if arm64_supported { "on" } else { "off" }
+            ));
+            fs::create_dir_all(&case_dir).unwrap();
+            let os_file = case_dir.join("os-release");
+            fs::write(&os_file, &case.os_release).unwrap();
+            let (k_rel, k_ver) = kernel_signs(&case.kernel);
+            let wsl_rel = case_dir.join("kernel-osrelease");
+            let wsl_ver = case_dir.join("proc-version");
+            fs::write(&wsl_rel, k_rel).unwrap();
+            fs::write(&wsl_ver, k_ver).unwrap();
+
+            let wsl_res = refuse_wsl_with(&wsl_rel, &wsl_ver, arm64_supported);
+            if check_mode == "refuse_wsl" {
+                let err = wsl_res.unwrap_err();
+                assert_eq!(err.kind, RefusalKind::UnsupportedSystem, "{}", case.name);
+                assert_eq!(
+                    err.message, "Sandyard does not support Linux inside Windows (WSL 2).",
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    err.hint.as_deref(),
+                    Some(system_hint(arm64_supported)),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(run_mode, "refuse_wsl", "{}", case.name);
+                continue;
+            }
+            wsl_res.unwrap_or_else(|e| {
+                panic!("{}: unexpected WSL refusal: {e}", case.name);
+            });
+
+            let paths = SandyardPaths::with_base(&case_dir.join("state"));
+            fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+            fs::set_permissions(
+                paths.config_file.parent().unwrap(),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            fs::write(&paths.config_file, &config_toml).unwrap();
+            fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let make_request = |preset: Option<PresetKind>, command: Vec<String>| RunRequest {
+                project_dir: project.clone(),
+                preset,
+                command,
+                yard: None,
+                unattended_flag: false,
+                overrides: RunOverrides::default(),
+                resolve: false,
+                resolve_command: String::new(),
+                live: false,
+                options: RunOptions::default(),
+                read_only: vec![],
+                env: vec![],
+                detach_keys: None,
+            };
+
+            let check_res = check_system_with(&os_file, facts);
+            let run_res = run_command_on_system(
+                &paths,
+                make_request(Some(PresetKind::Claude), vec![]),
+                &os_file,
+                facts,
+            );
+            let preview_res = plan_launch_on_system(
+                &paths,
+                make_request(None, vec!["/bin/true".into()]),
+                &os_file,
+                facts,
+            );
+
+            match check_mode {
+                "pass" => {
+                    let detail = check_res.unwrap_or_else(|e| {
+                        panic!(
+                            "{} (arm64={arm64_supported}): expected pass, got {e}",
+                            case.name
+                        )
+                    });
+                    if case.machine == "aarch64" {
+                        assert_eq!(
+                            detail,
+                            "ubuntu 24.04 (aarch64, 4 KiB pages; test machine: Google Cloud c4a-standard-8)",
+                            "{}",
+                            case.name
+                        );
+                        assert!(!detail.contains("tested on"), "{detail}");
+                    } else {
+                        assert_eq!(detail, case.found, "{}", case.name);
+                    }
+                    assert!(preview_res.is_ok(), "{}: preview failed", case.name);
+                }
+                "probe_fail" => {
+                    // Unsupported PCs keep exact base behaviour: `check` still runs all 10 probes
+                    // (failing only `system`), and `run --dry-run` still produces a preview.
+                    let want_msg = expected_refusal_message(case, arm64_supported);
+                    let want_hint = system_hint(arm64_supported);
+                    let check_err = check_res.unwrap_err();
+                    assert_eq!(
+                        check_err.kind,
+                        RefusalKind::UnsupportedSystem,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(check_err.message, want_msg, "{}", case.name);
+                    assert_eq!(check_err.hint.as_deref(), Some(want_hint), "{}", case.name);
+
+                    let report = collect_on(&paths, &os_file, facts).unwrap_or_else(|e| {
+                        panic!(
+                            "{}: PC check must still return all probes, got {e}",
+                            case.name
+                        )
+                    });
+                    assert_eq!(
+                        report.probes.len(),
+                        ProbeKind::ALL_REQUIRED.len(),
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(report.probes[0].kind, ProbeKind::System, "{}", case.name);
+                    assert!(
+                        matches!(
+                            &report.probes[0].status,
+                            ProbeStatus::Fail { reason, hint }
+                                if reason == &want_msg && hint.as_deref() == Some(want_hint)
+                        ),
+                        "{}: {:?}",
+                        case.name,
+                        report.probes[0]
+                    );
+                    assert!(
+                        preview_res.is_ok(),
+                        "{}: PC preview must still succeed as on base",
+                        case.name
+                    );
+                }
+                "early_refuse" => {
+                    let want_msg = expected_refusal_message(case, arm64_supported);
+                    let want_hint = system_hint(arm64_supported);
+
+                    let check_err = check_res.unwrap_err();
+                    assert_eq!(
+                        check_err.kind,
+                        RefusalKind::UnsupportedSystem,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(check_err.message, want_msg, "{}", case.name);
+                    assert_eq!(check_err.hint.as_deref(), Some(want_hint), "{}", case.name);
+
+                    // `collect_on` stops immediately without running any probe or creating folders.
+                    let collect_err = collect_on(&paths, &os_file, facts).unwrap_err();
+                    assert_eq!(
+                        collect_err.kind,
+                        RefusalKind::UnsupportedSystem,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(collect_err.message, want_msg, "{}", case.name);
+                    assert_eq!(
+                        collect_err.hint.as_deref(),
+                        Some(want_hint),
+                        "{}",
+                        case.name
+                    );
+                    assert!(
+                        !paths.runtime_dir.exists() && !paths.logs_dir.exists(),
+                        "{}: check created runtime or log folders despite unsupported system",
+                        case.name
+                    );
+
+                    // `plan_launch_on_system` also stops immediately with the same refusal.
+                    let preview_err = preview_res.unwrap_err();
+                    assert_eq!(
+                        preview_err.kind,
+                        RefusalKind::UnsupportedSystem,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(preview_err.message, want_msg, "{}", case.name);
+                    assert_eq!(
+                        preview_err.hint.as_deref(),
+                        Some(want_hint),
+                        "{}",
+                        case.name
+                    );
+                }
+                other => panic!("unexpected check mode {other:?}"),
+            }
+
+            match run_mode {
+                "sign_in" => {
+                    let run_err = run_res.unwrap_err();
+                    assert_eq!(
+                        run_err.kind,
+                        RefusalKind::SignInRequired,
+                        "{} (arm64={arm64_supported}): expected SignInRequired, got {run_err}",
+                        case.name
+                    );
+                }
+                "early_refuse" => {
+                    let want_msg = expected_refusal_message(case, arm64_supported);
+                    let want_hint = system_hint(arm64_supported);
+                    let run_err = run_res.unwrap_err();
+                    assert_eq!(
+                        run_err.kind,
+                        RefusalKind::UnsupportedSystem,
+                        "{} (arm64={arm64_supported}): expected UnsupportedSystem before sign-in, got {run_err}",
+                        case.name
+                    );
+                    assert_eq!(run_err.message, want_msg, "{}", case.name);
+                    assert_eq!(run_err.hint.as_deref(), Some(want_hint), "{}", case.name);
+                    assert!(
+                        !paths.yards_dir.exists()
+                            && !paths.runtime_dir.exists()
+                            && !paths.logs_dir.exists(),
+                        "{}: run made folders despite unsupported system",
+                        case.name
+                    );
+                }
+                other => panic!("unexpected run mode {other:?}"),
+            }
+        }
+    }
+    dir.close().unwrap();
+}
+
+#[test]
+fn shell_installer_and_rust_share_the_arm64_rule_and_hints() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let check_rs = fs::read_to_string(root.join("src/check.rs")).unwrap();
+    let install_sh = fs::read_to_string(root.join("packaging/install.sh")).unwrap();
+    let install_md = fs::read_to_string(root.join("docs/install.md")).unwrap();
+    for arm64 in [false, true] {
+        let hint = system_hint(arm64);
+        assert!(check_rs.contains(hint), "src/check.rs missing hint: {hint}");
+        assert!(
+            install_sh.contains(hint),
+            "packaging/install.sh missing hint: {hint}"
+        );
+    }
+    assert!(install_sh.contains("ubuntu:24.04)"));
+    assert!(check_rs.contains("id == \"ubuntu\"") && check_rs.contains("version == \"24.04\""));
+    assert!(
+        install_md.contains("Arm64 Linux is not supported in this build."),
+        "docs/install.md must document the ordinary build Arm64 refusal"
+    );
+    assert!(
+        install_md.contains("\nsandyard setup\n"),
+        "docs/install.md example should call sandyard setup directly"
+    );
+    assert!(
+        !install_md.contains("grep -qx 'ID=ubuntu'"),
+        "docs/install.md example must not use literal grep for ID=ubuntu"
+    );
+}
+
+#[test]
+fn check_reports_socket_files_apart_from_required_checks() {
+    let _guard = host_install_lock();
+    let dir = scratch();
+    let base = dir.path();
+    let tmp = base.join("tmp");
+    let runtime = base.join("run");
+    fs::create_dir(&tmp).unwrap();
+    fs::create_dir(&runtime).unwrap();
+
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_sandyard"));
+    plain
+        .current_dir("/")
+        .env_clear()
+        .env("HOME", base)
+        .env("TMPDIR", &tmp)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("PATH", "/usr/bin")
+        .arg("check");
+    compare_check_json(plain);
+
+    // Non-Arch systems stay blocked regardless of the host kernel, and never alter required probes.
+    let paths = SandyardPaths::with_base(base);
+    let facts = SystemFacts {
+        arch: "x86_64",
+        pointer_bits: 64,
+        page_size: 4096,
+        arm64_supported: false,
+    };
+    for os_text in [
+        "ID=ubuntu\nVERSION_ID=24.04\n",
+        "ID=ubuntu\nVERSION_ID=26.04\n",
+        "ID=debian\nVERSION_ID=13\n",
+        "ID=omarchy\nID_LIKE=arch\n",
+    ] {
+        let os_file = base.join("os-release");
+        fs::write(&os_file, os_text).unwrap();
+        let (report, sockets) =
+            sandyard::check::collect_with_sockets_on(&paths, &os_file, facts).unwrap();
+        assert_eq!(report.probes.len(), ProbeKind::ALL_REQUIRED.len());
+        assert_eq!(
+            sockets,
+            sandyard::socket_wall::SocketWall::Blocked(sandyard::socket_wall::WhyBlocked::NotTried)
+        );
+    }
+    dir.close().unwrap();
 }

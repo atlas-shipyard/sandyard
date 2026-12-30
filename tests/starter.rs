@@ -5,7 +5,15 @@ mod helpers;
 mod yard;
 
 use helpers::terminal::*;
-use sandyard::{folders::*, nono::*, nono_words::STARTER, starter::*, types::*, wall::*};
+use sandyard::{
+    folders::*,
+    nono::*,
+    nono_words::STARTER,
+    socket_wall::{OWN_SOCKETS, SocketWall, WhyBlocked},
+    starter::*,
+    types::*,
+    wall::*,
+};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -562,6 +570,31 @@ impl InYard {
         change_bwrap: impl FnOnce(&MountPlan, &mut Vec<OsString>, &mut Vec<RawFd>),
         change: impl FnOnce(&mut Command),
     ) -> Self {
+        Self::start_walled(
+            yard,
+            offline,
+            command,
+            read_only_dirs,
+            change_names,
+            change_bwrap,
+            change,
+            [SocketWall::Blocked(WhyBlocked::NotTried); 3],
+        )
+    }
+
+    /// `walls` are the ones for the profile, for the starter and for its supervisor. In a start of
+    /// Sandyard they are the same.
+    #[allow(clippy::too_many_arguments)]
+    fn start_walled(
+        yard: &Yard,
+        offline: bool,
+        command: &[&str],
+        read_only_dirs: Vec<CheckedDir>,
+        change_names: impl FnOnce(&mut Vec<String>),
+        change_bwrap: impl FnOnce(&MountPlan, &mut Vec<OsString>, &mut Vec<RawFd>),
+        change: impl FnOnce(&mut Command),
+        walls: [SocketWall; 3],
+    ) -> Self {
         let base = &yard.base;
         let mut names = expected_env_names(None, offline).unwrap();
         let profile = base.join("profile.json");
@@ -586,10 +619,22 @@ impl InYard {
         } else {
             NameCheck::Listed
         };
-        write_profile_with_routes(&profile, &rules, &names, check, &[], &shown_places).unwrap();
+        write_profile_with_routes(
+            &profile,
+            &rules,
+            &names,
+            check,
+            &[],
+            &shown_places,
+            walls[0],
+        )
+        .unwrap();
         change_names(&mut names);
         let (nono, place) = nono();
-        let command = starter(STARTER[0], &names, command);
+        let mut command = starter(STARTER[0], &names, command);
+        if walls[1].is_own_only() {
+            command.insert(STARTER.len(), OWN_SOCKETS.into());
+        }
         let profile = Path::new("/run/profile.json");
         // One link only: Cargo leaves a second name for the program that it has built.
         helpers::install(Path::new(PROGRAM), &base.join("sandyard"));
@@ -616,7 +661,7 @@ impl InYard {
             })
             .collect();
         let plan = build_mount_plan_showing(inputs, read_only_dirs).unwrap();
-        let mut link = StartLink::for_plan(&plan).unwrap();
+        let mut link = StartLink::for_plan(&plan).unwrap().expecting(walls[2]);
 
         let mut bwrap_args = plan.bwrap_args().to_vec();
         let mut fds = plan.inherited_fds();
@@ -761,6 +806,248 @@ fn the_command_gets_only_its_three_files_and_the_listed_variables() {
         let want = "/home/yard\n/run/pixi:/usr/local/bin:/usr/bin:/bin:/home/yard/env/bin\n/home/yard/.tmp\nxterm-256color\n";
         assert_eq!(values, want);
     }
+}
+
+/// The kernel takes the layer for sockets away between the decision and the starter. Here its call
+/// answers as when Landlock is switched off at boot. The command never runs, with the list of the
+/// starter or without it.
+#[test]
+fn a_starter_that_loses_the_layer_for_sockets_refuses_the_start() {
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let witness = folder.path().join("witness");
+    let words = ["touch", witness.to_str().unwrap()];
+    let without_landlock = |command: &mut Command| {
+        let refuse = || {
+            let line = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+            let call = libc::SYS_landlock_create_ruleset as u32;
+            let mut lines = [
+                line(0x20, 0, 0, 0), // the number of the call
+                line(0x15, 0, 1, call),
+                line(
+                    0x06,
+                    0,
+                    0,
+                    libc::SECCOMP_RET_ERRNO | libc::EOPNOTSUPP as u32,
+                ),
+                line(0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let list = libc::sock_fprog {
+                len: lines.len() as u16,
+                filter: lines.as_mut_ptr(),
+            };
+            // SAFETY: the first call takes plain numbers. The second reads `list`, which names
+            // exactly the lines, during the call.
+            let set = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && libc::prctl(libc::PR_SET_SECCOMP, 2, &raw const list) == 0
+            };
+            if set {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        // SAFETY: the function makes only system calls.
+        unsafe { command.pre_exec(refuse) };
+    };
+    let own = |command: &mut Command| {
+        let words: Vec<_> = command.get_args().map(OsString::from).collect();
+        let mut changed = Command::new(command.get_program());
+        changed.arg(&words[0]).arg(OWN_SOCKETS).args(&words[1..]);
+        changed
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/");
+        close_others(&mut changed);
+        without_landlock(&mut changed);
+        *command = changed;
+    };
+    let (link, mut guard) = alone(&words, own);
+    let mut link = link.expecting(SocketWall::OwnOnly);
+    let refusal = link.wait_until_checked(PATIENCE).unwrap_err();
+    assert_eq!(refusal.kind, RefusalKind::MissingProtection, "{refusal}");
+    let reason = format!("os error {}", libc::EOPNOTSUPP);
+    assert!(refusal.message.contains("local sockets"), "{refusal}");
+    assert!(refusal.message.contains(&reason), "{refusal}");
+    assert_eq!(guard.end().code(), Some(REFUSAL_EXIT_CODE));
+
+    // The word for the starter gets lost: its list is there, and that is not enough.
+    let (link, mut guard) = alone(&words, without_landlock);
+    let mut link = link.expecting(SocketWall::OwnOnly);
+    let refusal = link.wait_until_checked(PATIENCE).unwrap_err();
+    assert_eq!(refusal.kind, RefusalKind::MissingProtection, "{refusal}");
+    assert!(refusal.message.contains("do not agree"), "{refusal}");
+    drop(link);
+    guard.end();
+    assert!(!witness.exists(), "the command ran");
+
+    // The control: the list alone needs no Landlock, and is enough where it was decided for.
+    let (mut link, mut guard) = alone(&words, without_landlock);
+    link.wait_until_checked(PATIENCE).unwrap();
+    let started = link.start_command(stdio().0, PATIENCE).unwrap();
+    assert_eq!(started, CommandStart::Running);
+    assert!(guard.end().success() && witness.exists());
+}
+
+/// The same in a whole yard, with every way in which the three places could disagree. Where the
+/// kernel lacks the right, the start that all three want is refused as well.
+#[test]
+fn a_yard_starts_only_when_profile_starter_and_supervisor_have_one_wall_for_sockets() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let witness = yard.copy.join("witness");
+    let (blocked, own) = (
+        SocketWall::Blocked(WhyBlocked::NotTried),
+        SocketWall::OwnOnly,
+    );
+    let start = |walls| {
+        let touch = ["touch", "/work/shop/witness"];
+        let (names, bwrap) = (|_: &mut _| (), |_: &_, _: &mut _, _: &mut _| ());
+        InYard::start_walled(&yard, false, &touch, vec![], names, bwrap, |_| (), walls)
+    };
+    for walls in [
+        [own, blocked, own],
+        [own, own, blocked],
+        [blocked, own, own],
+        [blocked, own, blocked],
+        [blocked, blocked, own],
+    ] {
+        let mut run = start(walls);
+        let refusal = run.link.wait_until_checked(PATIENCE).unwrap_err();
+        assert!(
+            refusal.message.contains("local sockets"),
+            "{walls:?}: {refusal}"
+        );
+        drop(run.link);
+        run.wall.end();
+        assert!(!witness.exists(), "{walls:?}: the command ran");
+    }
+    // SAFETY: with this flag the kernel takes no structure and only answers with a number.
+    let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
+    let mut run = start([own; 3]);
+    match run.link.wait_until_checked(PATIENCE) {
+        Ok(()) => assert!(version >= 9, "confirmed with version {version}"),
+        Err(refusal) => {
+            assert!(version < 9, "version {version}: {refusal}");
+            assert_eq!(refusal.kind, RefusalKind::MissingProtection, "{refusal}");
+        }
+    }
+    drop(run.link);
+    run.wall.end();
+    assert!(!witness.exists(), "the command ran");
+    assert!(
+        version >= 9 || !helpers::needs::own_sockets(),
+        "version {version}"
+    );
+    // The control: the wall of today starts.
+    success(start([blocked; 3]).output());
+    assert!(witness.exists());
+}
+
+/// Tries to rename, link, exchange and move a folder between every two places: the four in which a
+/// yard writes, protected ones and foreign ones.
+const MOVES: &str = r#"
+import ctypes, errno, os, shutil
+libc = ctypes.CDLL(None, use_errno=True)
+
+def said(what):
+    try:
+        what()
+        return 'ok'
+    except OSError as e:
+        return errno.errorcode[e.errno]
+
+def exchange(a, b):
+    if libc.renameat2(-100, a.encode(), -100, b.encode(), 2):
+        raise OSError(ctypes.get_errno(), 'renameat2')
+
+def fill(path):
+    with open(path, 'w'):
+        pass
+
+def drop(path):
+    said(lambda: shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path))
+
+own = ['/home/yard/m1', '/home/yard/m2/deep', '/home/yard/.tmp/m', '/work/shop/m1', '/work/shop/m2/deep',
+       '/work/shop/.git', '/work/shop/.git/objects', '/tmp/m1', '/tmp/m2/deep', '/dev/shm/m1', '/dev/shm']
+foreign = ['/work/shop/.git/hooks', '/work', '/home', '/var', '/', '/dev', '/etc', '/usr/local', '/run',
+           '/run/nono-home', '/run/nono-state']
+fixed = ['/work/shop/.git/config', '/home/yard/.gitconfig', '/etc/hosts', '/usr/bin/env']
+for d in own:
+    os.makedirs(d, exist_ok=True)
+n = 0
+for src in own:
+    for dst in own + foreign:
+        for name, do in [('rename', os.rename), ('link', os.link), ('exchange', exchange), ('folder', os.rename)]:
+            n += 1
+            a, b = f'{src}/a{n}', f'{dst}/b{n}'
+            os.mkdir(a) if name == 'folder' else fill(a)
+            if name == 'exchange':
+                said(lambda: fill(b))
+            print(name, src, dst, said(lambda: do(a, b)))
+            drop(a), drop(b)
+for f in fixed:
+    for d in ('/tmp/m1', '/work/shop/m1', '/home/yard/m1'):
+        for name, do in [('link', os.link), ('rename', os.rename)]:
+            print(name, f, d, said(lambda: do(f, d + '/taken')))
+            drop(d + '/taken')
+        fill(d + '/other')
+        print('over', d, f, said(lambda: os.rename(d + '/other', f)))
+        drop(d + '/other')
+"#;
+
+/// The layer has to give the right to move files back, because every layer takes it away. That must
+/// allow nothing which the yard of most systems refuses, and refuse nothing which it allows.
+#[test]
+fn the_layer_for_sockets_changes_no_move_of_a_file() {
+    if !can_start() {
+        return;
+    }
+    let start = |wall| {
+        let yard = Yard::new();
+        let words = ["/usr/bin/python3", "-I", "-c", MOVES];
+        let (names, bwrap) = (|_: &mut _| (), |_: &_, _: &mut _, _: &mut _| ());
+        let run = InYard::start_walled(
+            &yard,
+            false,
+            &words,
+            vec![],
+            names,
+            bwrap,
+            |_| (),
+            [wall; 3],
+        );
+        success(run.output())
+    };
+    let today = start(SocketWall::Blocked(WhyBlocked::NotTried));
+    assert_eq!(today.lines().count(), 1004);
+    // The control: files do move to another folder in each place where a yard writes, not beyond.
+    for (from, to) in [
+        ("/home/yard/m1", "/home/yard/m2/deep"),
+        ("/work/shop/m1", "/work/shop/m2/deep"),
+        ("/tmp/m1", "/tmp/m2/deep"),
+        ("/dev/shm/m1", "/dev/shm"),
+    ] {
+        for how in ["rename", "link", "exchange", "folder"] {
+            let line = format!("{how} {from} {to} ok");
+            assert!(today.lines().any(|l| l == line), "{line}: {today}");
+            let beyond = format!("{how} {from} /work ok");
+            assert!(!today.lines().any(|l| l == beyond), "{beyond}");
+        }
+    }
+    if !helpers::needs::own_sockets() {
+        return;
+    }
+    let own = start(SocketWall::OwnOnly);
+    let differs: Vec<_> = today
+        .lines()
+        .zip(own.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(differs, [], "today and with the layer");
+    assert_eq!(own.lines().count(), 1004);
 }
 
 #[test]

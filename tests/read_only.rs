@@ -849,7 +849,8 @@ def race(path):
                 page[:8] = whole[:8]
         address = ctypes.addressof(ctypes.c_char.from_buffer(page))
         try:
-            end = time.monotonic() + 10
+            # Outside the way is open, and only a busy computer makes it slow.
+            end = time.monotonic() + (5 if 'HTTPS_PROXY' in os.environ else 10)
             while time.monotonic() < end:
                 if libc.connect(s.fileno(), ctypes.c_void_p(address), 110) == 0:
                     return
@@ -900,8 +901,9 @@ impl Listening {
 }
 
 /// A mount for reading only keeps nobody from connecting to a socket file, and nono's list of such
-/// files can be raced. So no program of a yard can make a socket that could still be connected,
-/// whether the file was there before the yard or came later.
+/// files can be raced. So no program of a yard can make a socket that could still be connected, or
+/// the kernel refuses every socket from outside of the yard, whether the file was there before the
+/// yard or came later.
 #[test]
 fn no_program_reaches_a_socket_of_the_owner_in_a_shown_folder() {
     let Some(owner) = Owner::new() else { return };
@@ -941,7 +943,12 @@ fn no_program_reaches_a_socket_of_the_owner_in_a_shown_folder() {
     assert_eq!(control.matches(" reached\n").count(), 12, "{control}");
     assert_eq!(listening.arrived(), [(2, 1); 4], "the control");
 
-    let wanted = control.replace("reached", "EACCES");
+    // With the wall of most systems the socket itself is refused. On Arch the layer refuses the
+    // socket file, and the race finds no gap until its time is over.
+    let mut wanted = control.replace("reached", "EACCES");
+    if needs::own_sockets() {
+        wanted = wanted.replace("race EACCES", "race ETIMEDOUT");
+    }
     let mut second = owner.sandyard();
     second.args(["exec", "--", "/usr/bin/python3", "-I", "-c", REACH]);
     second.args(["now", "/var/ro/shown"]).arg(&tools);

@@ -1,5 +1,7 @@
 //! Integration and security tests for `src/rules.rs`.
 
+#[path = "helpers/git.rs"]
+mod git_helper;
 #[path = "helpers/locks.rs"]
 mod locks;
 
@@ -41,7 +43,7 @@ use sandyard::types::{
 };
 use sandyard::yards::{
     YardLock, acquire_yard, edit_existing_yard, finalize_staging_yard, find_existing_yard,
-    identify_project,
+    identify_project, try_lock_yard,
 };
 
 fn write_private_file(path: &Path, content: &str) {
@@ -179,7 +181,9 @@ fn empty_rules_keep_empty_server_list_and_default_limits() {
         .parse()
         .unwrap();
     let usual = if kib >= 15 << 20 { 6 << 30 } else { 3 << 30 };
-    assert_eq!(eff.rules.limits.memory_bytes, usual.min(kib * 512));
+    // The shared limit is half of that, and one yard gets one MiB less than 90% of it, in whole MiB.
+    let most = ((kib * 512 / 100 * 90) >> 20) - 1;
+    assert_eq!(eff.rules.limits.memory_bytes, usual.min(most << 20));
     assert_eq!(eff.rules.limits.max_processes, DEFAULT_MAX_PROCESSES);
     assert_eq!(
         eff.rules.limits.cpu_quota_percent,
@@ -291,7 +295,8 @@ fn each_layer_of_the_limits_wins_over_the_ones_below_it() {
     let rules = start(&settings, &options).unwrap();
     assert_eq!(rules.disk_reserve_bytes, 7 * 1024 * MIB);
     let usual = start(&ProjectRules::default(), &nothing).unwrap();
-    assert_eq!(usual.limits.memory_bytes, 2 << 30);
+    // 90% of 2048 MiB are 1843.2 MiB.
+    assert_eq!(usual.limits.memory_bytes, 1842 << 20);
     assert_eq!(rules.shared_memory_limit_bytes, Some(2 * 1024 * MIB));
     assert_eq!(rules.shared_cpu_quota_percent, Some(100));
     for limits in [
@@ -568,8 +573,8 @@ cpus = 2
         "[limits]\nmax_processes = 0\n",
         "[limits]\ncpus = 0\n",
         "[limits]\ncpus = 0.0\n",
-        "[limits]\ncpus = 0.005\n",
-        "[shared]\ncpus = 0.009\n",
+        "[limits]\ncpus = 0.09\n",
+        "[shared]\ncpus = 0.09\n",
         "[limits]\ntime_limit = \"0s\"\n",
         "[limits]\ntmp_size = \"0MB\"\n",
         "[limits]\ndisk_reserve = \"0GB\"\n",
@@ -996,8 +1001,8 @@ memory = "1GB"
 
     let b = parse_rules_toml(
         r#"
-# Different formatting, order, and equivalent unit.
-tool_dirs = ["/opt/a", "/opt/z"]
+# Different formatting, order of sets, and equivalent unit.
+tool_dirs = ["/opt/z", "/opt/a"]
 own_addresses = ["203.0.113.1", "203.0.113.2"]
 allowed_servers = ["a.example.com", "b.example.com"]
 
@@ -1010,6 +1015,9 @@ memory = "1024MB"
     let sum_a = checksum_effective_rules(&a).unwrap();
     let sum_b = checksum_effective_rules(&b).unwrap();
     assert_eq!(sum_a, sum_b);
+    let mut reversed = b.clone();
+    reversed.tool_dirs.reverse();
+    assert_ne!(sum_a, checksum_effective_rules(&reversed).unwrap());
     assert_eq!(sum_a.len(), 64);
     assert!(
         sum_a
@@ -1785,6 +1793,33 @@ fn invalid_own_addresses_tool_dirs_preset_and_corrupt_existing_file_are_refused(
     assert!(!clean_dir.join(".rules.toml.tmp").exists());
 }
 
+/// An earlier version took 0.01. A file that still has such a number says at the start what to change.
+#[test]
+fn a_file_with_too_few_processors_names_the_smallest_number() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = SandyardPaths::with_base(tmp.path());
+    let load = || load_effective_rules(&paths, None, None, &RunOverrides::default());
+    for table in ["limits", "shared"] {
+        write_private_file(&paths.config_file, &format!("[{table}]\ncpus = 0.05\n"));
+        let refusal = load().unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InvalidRules);
+        assert_eq!(
+            refusal.message,
+            format!(
+                "\"{table}.cpus\": The smallest number of processors is 0.1, and 0.05 is less."
+            )
+        );
+        let hint = format!(
+            "Set cpus to at least 0.1 in config.toml. Correct {}, then run the command again.",
+            paths.config_file.display()
+        );
+        assert_eq!(refusal.hint.as_deref(), Some(&*hint));
+        // The control: with the number that the message names, the same file is good.
+        write_private_file(&paths.config_file, &format!("[{table}]\ncpus = 0.1\n"));
+        load().unwrap();
+    }
+}
+
 #[test]
 fn a_broken_rules_file_asks_to_correct_the_path_as_typed() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1893,6 +1928,50 @@ fn approve_settings(paths: &SandyardPaths, project: &Path, text: &str) {
         &mut out,
     );
     assert_eq!(code.unwrap(), 0, "{}", String::from_utf8_lossy(&out));
+}
+
+#[test]
+fn allow_answers_for_the_selected_worktree_with_several_yards() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(tmp.path());
+    let main = tmp.path().join("main");
+    let linked = tmp.path().join("linked");
+    make_fake_git_repo(&main);
+    let admin = main.join(".git/worktrees/linked");
+    fs::create_dir_all(&admin).unwrap();
+    fs::create_dir(&linked).unwrap();
+    fs::write(admin.join("HEAD"), "ref: refs/heads/linked\n").unwrap();
+    fs::write(admin.join("gitdir"), "../../../../linked/.git\n").unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        linked.join(".git"),
+        "gitdir: ../main/.git/worktrees/linked\n",
+    )
+    .unwrap();
+    write_private_file(&paths.config_file, "allowed_servers = [\"kept.example\"]\n");
+    approve_settings(&paths, &main, "allowed_servers = [\"main.example\"]\n");
+    approve_settings(&paths, &linked, "allowed_servers = [\"shop.example\"]\n");
+    let yards = ["one", "two"].map(|name| make_yard(&paths, &linked, name, None));
+    for (cwd, other, host) in [
+        (&main, &linked, "main.example"),
+        (&linked, &main, "shop.example"),
+    ] {
+        let (code, _, err) = run_sandyard_cli(tmp.path(), cwd, &["deny", host]);
+        assert_eq!(code, Some(0), "{err}");
+        let (code, out, err) = run_sandyard_cli(tmp.path(), cwd, &["allow", host]);
+        assert_eq!(code, Some(0), "{err}");
+        for yard in &yards {
+            let opens = |dir: &Path| {
+                start_of(&paths, yard, dir)
+                    .unwrap()
+                    .rules
+                    .allowed_servers
+                    .contains(&srv(host))
+            };
+            assert!(opens(cwd) && !opens(other), "{host}");
+        }
+        assert_eq!(out, format!("Allowed from the next start: {host}:443\n"));
+    }
 }
 
 /// What a start of this yard would reach, with the approved settings of its project.
@@ -2168,7 +2247,7 @@ fn required_preset_server_refuses_launch_exempts_active_key_route_and_subtracts_
         run_sandyard_cli(tmp.path(), &proj, &["deny", "api.anthropic.com"]);
     assert_eq!(d_code, Some(0), "{d_err}");
     assert!(
-        d_out.contains("Denied: api.anthropic.com:443 (required by preset claude; next start refuses until allowed)."),
+        d_out.contains("Denied: api.anthropic.com:443 (required by preset claude; next start refuses until allowed (unless a key route or supported --model-server applies))."),
         "unexpected stdout: {d_out}"
     );
     assert_eq!(
@@ -2183,7 +2262,7 @@ fn required_preset_server_refuses_launch_exempts_active_key_route_and_subtracts_
         RefusalKind::InvalidRules
     );
 
-    // Store one key bound to `api.anthropic.com:443`: `deny` discloses `sandyard key rm`, and
+    // Store one key bound to `api.anthropic.com:443`: `deny` names `sandyard key revoke`, and
     // preset launch now succeeds because the active key route serves `api.anthropic.com:443` while
     // direct connections to `api.anthropic.com:443` remain closed.
     let fake_creds = Path::new("/nonexistent/systemd-creds");
@@ -2253,7 +2332,7 @@ fn required_preset_server_refuses_launch_exempts_active_key_route_and_subtracts_
     assert_eq!(d2_code, Some(0), "{d2_err}");
     assert!(
         d2_out.contains("Note: stored key claude-key is bound to api.anthropic.com:443")
-            && d2_out.contains("`sandyard key rm claude-key`"),
+            && d2_out.contains("`sandyard key revoke -- claude-key`"),
         "expected key route note on stdout: {d2_out}"
     );
 
@@ -2537,6 +2616,35 @@ fn scope_reallow_rules_zero_yard_projects_and_surviving_wider_denials() {
         .allowed_servers
         .contains(&srv("crates.io"))
     );
+}
+
+#[test]
+fn a_deny_cannot_write_a_file_too_large_to_read() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(tmp.path());
+    let proj = tmp.path().join("proj");
+    make_fake_git_repo(&proj);
+    let host = |n: usize| {
+        let a = "a".repeat(63);
+        format!("{n:04}{}.{a}.{a}.{}", "a".repeat(59), "b".repeat(61))
+    };
+    let deny = |n| run_deny_command(&paths, &host(n), false, Some(&proj), None);
+    deny(0).unwrap();
+    let id = identify_project(&proj).unwrap().project_id;
+    let file = tmp
+        .path()
+        .join(format!("share/sandyard/denials/projects/{id}.json"));
+    let names: Vec<_> = (0..4031).map(|n| format!("{}:443", host(n))).collect();
+    let json = serde_json::json!({"denied_servers": names});
+    write_private_file(&file, &json.to_string());
+    deny(4031).unwrap();
+    let before = fs::read(&file).unwrap();
+    assert_eq!(before.len(), 1_048_341);
+    let err = deny(4032).unwrap_err();
+    assert_eq!(err.kind, RefusalKind::InvalidRules);
+    assert!(err.message.contains("1048576"), "{err}");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    run_allow_command(&paths, &host(4031), Some(&proj), None, false).unwrap();
 }
 
 #[test]
@@ -3041,6 +3149,70 @@ fn load_yard(paths: &SandyardPaths, layout: &YardLayout) -> SandyardResult<Effec
     )
 }
 
+#[test]
+fn a_global_allow_names_the_project_step_before_an_empty_yard_list() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(tmp.path());
+    let proj = tmp.path().join("project");
+    make_fake_git_repo(&proj);
+    let yard = make_yard(&paths, &proj, "one", None);
+    let run = |args: &[&str]| {
+        let (code, out, err) = run_sandyard_cli(tmp.path(), &proj, args);
+        assert_eq!(code, Some(0), "{args:?}: {err}");
+        out
+    };
+    run(&["allow", "--yard", "one", "shop.example"]);
+    run(&["deny", "shop.example"]);
+    // A run elsewhere does not answer. The exclusion and the way to take it back still matter.
+    let quiet = sandyard::types::RunId::new("quiet").unwrap();
+    let listener = sandyard::control::ControlListener::bind(&paths, &quiet).unwrap();
+    let err =
+        sandyard::control::run_allow_command(&paths, "shop.example", true, None, None).unwrap_err();
+    drop(listener);
+    assert!(!sandyard::control::control_socket_path(&paths, &quiet).exists());
+    assert_eq!(err.code, "yard-not-confirmed");
+    assert!(
+        err.message
+            .contains("run quiet (did not confirm within 1.5s)"),
+        "{err:?}"
+    );
+    assert!(
+        err.message
+            .contains("1 project still excludes shop.example:443")
+            && err.message.contains("`sandyard allow shop.example`")
+            && !err.message.contains("allow --yard"),
+        "{err:?}"
+    );
+    assert!(err.hint.unwrap().contains("sandyard allow --global"));
+    let out = run(&["allow", "--global", "shop.example"]);
+    assert!(
+        out.contains("1 project still excludes shop.example:443")
+            && out.contains("`sandyard allow shop.example`"),
+        "{out}"
+    );
+    assert!(!out.contains("allow --yard"), "{out}");
+    assert!(
+        !load_yard(&paths, &yard)
+            .unwrap()
+            .rules
+            .allowed_servers
+            .contains(&srv("shop.example"))
+    );
+    run(&["allow", "shop.example"]);
+    assert!(
+        load_yard(&paths, &yard)
+            .unwrap()
+            .rules
+            .allowed_servers
+            .contains(&srv("shop.example"))
+    );
+    let out = run(&["allow", "--global", "other.example"]);
+    assert!(
+        out.contains("`sandyard allow --yard one other.example`"),
+        "{out}"
+    );
+}
+
 /// `allow` never says "Allowed" for a yard where the server stays closed. What it writes does not
 /// change: only the words say, for each yard, whether the server is open there from the next
 /// start, and which command opens it where it is not.
@@ -3278,6 +3450,46 @@ fn allow_says_allowed_for_a_server_that_the_preset_of_the_yards_opens() {
     }
 }
 
+/// A start holds its yard before its run can be asked, and with `--live` it takes the server in.
+/// `allow` cannot see `--live` then, so it says what it knows instead of the next start alone. The
+/// control is the same yard while nobody holds it.
+#[test]
+fn allow_does_not_promise_only_the_next_start_for_a_yard_that_is_held() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let paths = SandyardPaths::with_base(tmp.path());
+    let proj = tmp.path().join("proj");
+    make_fake_git_repo(&proj);
+    let y1 = make_yard(&paths, &proj, "y1", None);
+    let words = |rest: &str| {
+        format!(
+            "{rest} just starting with --live, the start takes in shop.example:443 too, and says \
+             whether it is open.\n"
+        )
+    };
+    let one = words("Yard y1 is in use, but no run could be asked there yet. If it is");
+    let all = words("1 yard is in use, but no run could be asked there yet. If it is");
+    for held in [false, true] {
+        let _start = held.then(|| try_lock_yard(&y1.yard_dir).unwrap());
+        for (more, said) in [(&[][..], &one), (&["--global"], &all)] {
+            let args = [&["allow", "shop.example"], more].concat();
+            let (code, out, err) = run_sandyard_cli(tmp.path(), &proj, &args);
+            assert_eq!(code, Some(0), "{args:?}: {err}");
+            let said = if held { said } else { "" };
+            let first = "Allowed from the next start: shop.example:443\n";
+            assert_eq!(out, format!("{first}{said}"), "{args:?}, held: {held}");
+        }
+    }
+
+    // An exclusion of the project that is taken back, with a second yard that nobody holds.
+    make_yard(&paths, &proj, "y2", None);
+    let (code, _, err) = run_sandyard_cli(tmp.path(), &proj, &["deny", "shop.example"]);
+    assert_eq!(code, Some(0), "{err}");
+    let _start = try_lock_yard(&y1.yard_dir).unwrap();
+    let (code, out, err) = run_sandyard_cli(tmp.path(), &proj, &["allow", "shop.example"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.ends_with(&all), "{out}");
+}
+
 /// The project's own settings open a server at the next start. `allow` must say that, and it must
 /// not promise a server is open when those settings cannot be read.
 #[test]
@@ -3291,6 +3503,15 @@ fn allow_uses_the_servers_that_the_settings_of_the_project_open() {
         &paths,
         &proj,
         "allowed_servers = [\"from-settings.example\"]\n",
+    );
+    // Even without a yard, the approved list already names the server.
+    let (code, _, err) = run_sandyard_cli(tmp.path(), &proj, &["deny", "from-settings.example"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, out, err) = run_sandyard_cli(tmp.path(), &proj, &["allow", "from-settings.example"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "Allowed from the next start: from-settings.example:443\n"
     );
     let y1 = make_yard(&paths, &proj, "y1", None);
     let y2 = make_yard(&paths, &proj, "y2", None);
@@ -4077,4 +4298,80 @@ fn a_refused_command_leaves_no_new_folder_behind() {
         !denials.join("projects").exists(),
         "`deny --global` stores nothing per project"
     );
+}
+
+#[test]
+fn a_launch_warns_about_leftover_kept_rules_files_without_refusing() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let paths = SandyardPaths::with_base(tmp.path());
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let git = |args: &[&str]| {
+        let out = git_helper::git_command(&proj).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(proj.join("README.md"), "hello\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    write_private_file(&paths.config_file, "allowed_servers = []\n");
+    drop(sandyard::upgrade::require(&paths).unwrap());
+    let yard = make_yard(&paths, &proj, "y1", None);
+    let global_kept = paths.config_file.with_file_name(".config.toml.kept");
+    let yard_kept = yard.yard_rules_file.with_file_name(".rules.toml.kept");
+
+    let preview = || {
+        run_sandyard_cli(
+            tmp.path(),
+            &proj,
+            &["run", "--dry-run", "--yard", "y1", "--", "true"],
+        )
+    };
+
+    // Neither `.kept` file exists: no warning.
+    let (code, _, err) = preview();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(".kept"), "{err}");
+
+    // Global `.config.toml.kept` warns and still succeeds.
+    write_private_file(&global_kept, "allowed_servers = [\"one.example\"]\n");
+    let (code, _, err) = preview();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("sandyard: warning:"), "{err}");
+    assert!(err.contains(&format!("{global_kept:?}")), "{err}");
+    assert!(err.contains("Compare it with"), "{err}");
+    assert!(!err.contains(&format!("{yard_kept:?}")), "{err}");
+
+    // Both global and yard `.kept` files warn.
+    write_private_file(&yard_kept, "allowed_servers = [\"two.example\"]\n");
+    let (code, _, err) = preview();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(&format!("{global_kept:?}")), "{err}");
+    assert!(err.contains(&format!("{yard_kept:?}")), "{err}");
+
+    // Yard `.rules.toml.kept` only.
+    fs::remove_file(&global_kept).unwrap();
+    let (code, _, err) = preview();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(&format!("{global_kept:?}")), "{err}");
+    assert!(err.contains(&format!("{yard_kept:?}")), "{err}");
+
+    // Redirecting stderr to `/dev/full` must not panic or prevent the dry-run plan on stdout.
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .current_dir(&proj)
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("share"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+        .args(["run", "--dry-run", "--yard", "y1", "--", "true"])
+        .stderr(Stdio::from(full))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(shown.contains("y1"), "{shown}");
 }

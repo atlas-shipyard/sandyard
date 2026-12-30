@@ -22,9 +22,9 @@ The last file is sourced before each `sandyard` command; it can set `PATH` and t
 
 ## Results, 18 December 2026
 
-Sandyard 0.2.0 at commit `1581ead`, installed, on Arch (Omarchy) with Git 2.56. The repository was private, in an organization on a paid plan, with one ruleset on the default branch: restrict updates, restrict deletions, block force pushes, and only organization admins may bypass it. The App had Administration read, Contents write, Pull requests write.
+Sandyard 0.2.0 as it was that day, installed, on Arch (Omarchy) with Git 2.56. The repository was private, in an organization on a paid plan, with one ruleset on the default branch: restrict updates, restrict deletions, block force pushes, and only organization admins may bypass it. The App had Administration read, Contents write, Pull requests write.
 
-Two faults found by this run were repaired on the same day. At commit `e0a50a7` every part but `hour` passed again.
+Two faults found by this run were repaired on the same day. With both repairs every part but `hour` passed again.
 
 **`main` never moved by a token or from a yard.** It moved twice by the admin's own two commits of the `warning` part.
 
@@ -124,4 +124,4 @@ These are faults or surprises in Sandyard or on this computer, not holes in the 
 5. Once, the answer to an LFS request with a body was cut off (`curl: (18) end of response with 180 bytes missing`). The route answers and closes without reading the body.
 6. `sandyard run -e` refuses a value that looks like a token. The test sets its made-up marker inside the yard instead.
 
-Repaired since, in `e0a50a7`: in a yard with pushing the record of nono was never checked, and `ls`, `allow`, `exec`, `shell` and `stop --yard` did not see that such a yard was running. And the log now calls the push of point 3 `NOT TAKEN BY GITHUB`. The false line of point 2 is gone: Git's first request comes without the proxy's sign-in, and the log now says that. A push that is refused for one of its branches or tags now names the reason in the yard too (point 1), when Git asked for a report and the names are safe to show. Other refusals are still a bare `403`.
+Repaired since: in a yard with pushing the record of nono was never checked, and `ls`, `allow`, `exec`, `shell` and `stop --yard` did not see that such a yard was running. And the log now calls the push of point 3 `NOT TAKEN BY GITHUB`. The false line of point 2 is gone: Git's first request comes without the proxy's sign-in, and the log now says that. A push that is refused for one of its branches or tags now names the reason in the yard too (point 1), when Git asked for a report and the names are safe to show. Other refusals are still a bare `403`.

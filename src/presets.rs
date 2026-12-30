@@ -85,6 +85,20 @@ pub fn accepted_for_the_owner(kind: PresetKind) -> Option<&'static str> {
     }
 }
 
+/// Whether the programs of a yard with this agent may use sockets of their own, on a system where a
+/// yard can have them at all.
+///
+/// OMP 19.6.1 starts a background process as soon as it can reach the socket of it. That process
+/// reads files in the home and in the copy that an earlier run could have written, and OMP has no
+/// switch for running without it. `OMP_DAEMON_DIR` only moves its folder. So OMP gets the same wall
+/// everywhere.
+pub fn may_use_own_sockets(kind: PresetKind) -> bool {
+    match kind {
+        PresetKind::Claude | PresetKind::Codex | PresetKind::Grok => true,
+        PresetKind::Omp => false,
+    }
+}
+
 /// The model API server that `kind` uses when a key is bound to it.
 ///
 /// When a stored key matches this server, a preset run sets up its key route automatically even
@@ -167,6 +181,279 @@ pub fn prepare_key_route_home(
             claude::approve_api_key_in_yard_home(home, placeholder)
         }
         _ => Ok(()),
+    }
+}
+
+/// Marker embedded only in private trial builds (`--features model-trial`).
+/// `packaging/release.py` refuses any archive whose binary contains these bytes.
+#[cfg(feature = "model-trial")]
+#[used]
+static TRIAL_BUILD_MARKER: &[u8] = b"SANDYARD_PRIVATE_TRIAL_BUILD_DO_NOT_RELEASE\0";
+
+/// Whether this binary is a private trial build (`--features model-trial`).
+pub const IS_MODEL_TRIAL_BUILD: bool = cfg!(feature = "model-trial");
+
+/// A combination of agent, model server and place that has passed the real-task trial.
+///
+/// The agent and its checked version, the server program as the owner named it, and the place that
+/// follows from the address must all match. The version of the server is the one of the trial. It is
+/// only shown, because nothing asks the server for its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassedModelCombination {
+    pub preset: Option<PresetKind>,
+    pub checked_version: Option<&'static str>,
+    pub server: crate::model::ModelProgram,
+    pub server_version: &'static str,
+    pub place: crate::model::ModelPlace,
+}
+
+/// Combinations that have passed the real-task trial: a real task from its start to a commit, judged
+/// from outside of the yard. Each trial ran on ordinary processors, without a graphics card. An
+/// ordinary start refuses every other combination and names it. `docs/agents.md` has the same rows.
+/// The versions of the agents are written out, so a new checked version needs a new trial.
+pub const PASSED_MODEL_COMBINATIONS: &[PassedModelCombination] = &[
+    PassedModelCombination {
+        preset: Some(PresetKind::Claude),
+        checked_version: Some("2.1.346"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::ThisComputer,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Claude),
+        checked_version: Some("2.1.346"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::PrivateNetwork,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Claude),
+        checked_version: Some("2.1.346"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::Tailscale,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Claude),
+        checked_version: Some("2.1.346"),
+        server: crate::model::ModelProgram::Vllm,
+        server_version: "0.23.0+cpu",
+        place: crate::model::ModelPlace::ThisComputer,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Codex),
+        checked_version: Some("0.177.3"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::ThisComputer,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Codex),
+        checked_version: Some("0.177.3"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::PrivateNetwork,
+    },
+    PassedModelCombination {
+        preset: Some(PresetKind::Codex),
+        checked_version: Some("0.177.3"),
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::Tailscale,
+    },
+    PassedModelCombination {
+        preset: None,
+        checked_version: None,
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::ThisComputer,
+    },
+    PassedModelCombination {
+        preset: None,
+        checked_version: None,
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::PrivateNetwork,
+    },
+    PassedModelCombination {
+        preset: None,
+        checked_version: None,
+        server: crate::model::ModelProgram::LlamaServer,
+        server_version: "b13368",
+        place: crate::model::ModelPlace::Tailscale,
+    },
+    PassedModelCombination {
+        preset: None,
+        checked_version: None,
+        server: crate::model::ModelProgram::Vllm,
+        server_version: "0.23.0+cpu",
+        place: crate::model::ModelPlace::ThisComputer,
+    },
+];
+
+/// Prefix of the refusal hint for unpassed model-server combinations so preview can keep the
+/// safe combination-naming diagnostic without leaking values.
+pub(crate) const MODEL_NOT_PASSED_HINT: &str =
+    "\"Model servers of your own\" in docs/agents.md lists what has passed.";
+
+/// Dedicated hint for presets without a checked model request table (`grok`, `omp`) so preview
+/// can preserve this refusal without substring matching on error messages.
+pub(crate) const MODEL_PRESET_UNSUPPORTED_HINT: &str =
+    "Use `claude`, `codex`, or a raw command after `--` with `--model-server`.";
+
+/// Outcome of checking whether a `(agent, server, place)` combination may start with
+/// `--model-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCombinationStatus {
+    /// With this version of the server.
+    Passed(&'static str),
+    TrialBuild,
+}
+
+/// Every cloud and sign-in server belonging to `kind` (`default_servers` plus `key_server`), all
+/// of which stay closed whenever `--model-server` is active.
+pub(crate) fn model_server_closed_servers(kind: PresetKind) -> SandyardResult<Vec<AllowedServer>> {
+    let mut closed = get_preset(kind)?.default_servers;
+    if let Some(key_host) = key_server(kind)
+        && !closed.contains(&key_host)
+    {
+        closed.push(key_host);
+    }
+    Ok(closed)
+}
+
+/// The entry of `list` for exactly this combination.
+fn passed(
+    list: &[PassedModelCombination],
+    preset: Option<PresetKind>,
+    version: Option<&str>,
+    server: crate::model::ModelProgram,
+    place: crate::model::ModelPlace,
+) -> Option<PassedModelCombination> {
+    list.iter()
+        .find(|entry| {
+            entry.preset == preset
+                && entry.checked_version == version
+                && entry.server == server
+                && entry.place == place
+        })
+        .copied()
+}
+
+/// Checks whether `(preset, server, selected_models)` is allowed to start with `--model-server`.
+/// Presets without a checked request table (`grok`, `omp`) are always refused. An ordinary build
+/// starts what stands in [`PASSED_MODEL_COMBINATIONS`], and refuses and names everything else. Only a
+/// private trial build (`--features model-trial`) can try an unpassed one.
+pub(crate) fn check_model_combination(
+    paths: &SandyardPaths,
+    preset: Option<PresetKind>,
+    server: &crate::model::ModelServer,
+    selected_models: &[String],
+) -> SandyardResult<ModelCombinationStatus> {
+    if let Some(kind @ (PresetKind::Grok | PresetKind::Omp)) = preset {
+        let name = get_preset(kind)?.display_name;
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "{name} cannot use `--model-server`: Sandyard has no checked request table for it."
+            ),
+        )
+        .with_hint(MODEL_PRESET_UNSUPPORTED_HINT));
+    }
+    let version = preset.map(checked_version);
+    if let Some(entry) = passed(
+        PASSED_MODEL_COMBINATIONS,
+        preset,
+        version,
+        server.program(),
+        server.place(),
+    ) {
+        return Ok(ModelCombinationStatus::Passed(entry.server_version));
+    }
+    #[cfg(feature = "model-trial")]
+    {
+        let _ = (paths, selected_models);
+        let _ = std::hint::black_box(TRIAL_BUILD_MARKER);
+        Ok(ModelCombinationStatus::TrialBuild)
+    }
+    #[cfg(not(feature = "model-trial"))]
+    {
+        let _ = paths;
+        let who = match preset {
+            Some(kind) => format!(
+                "{} {}",
+                get_preset(kind)?.display_name,
+                checked_version(kind)
+            ),
+            None => "raw command".to_owned(),
+        };
+        let models = selected_models.join(", ");
+        let model_part = if selected_models.len() == 1 {
+            format!("model `{models}`")
+        } else {
+            format!("models `{models}`")
+        };
+        Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "This combination has not passed the real-task trial: {who} with model server \
+                 `{}` ({}, {} as you named it) and {model_part}.",
+                server.name(),
+                server.place(),
+                server.program(),
+            ),
+        )
+        .with_hint(MODEL_NOT_PASSED_HINT))
+    }
+}
+
+/// Extra agent-specific environment variables when `--model-server` serves `kind`.
+pub fn model_route_env(
+    kind: PresetKind,
+    url: &str,
+    model: &str,
+    placeholder: &str,
+) -> SandyardResult<Vec<(String, String)>> {
+    match kind {
+        PresetKind::Claude => claude::model_route_env(url, model, placeholder),
+        PresetKind::Codex => Ok(codex::model_route_env(placeholder)),
+        PresetKind::Grok | PresetKind::Omp => Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("`{kind}` does not support `--model-server`."),
+        )),
+    }
+}
+
+/// Applies command-line flags or settings overrides needed by `kind` when `--model-server` is
+/// active.
+pub fn apply_model_route_command(
+    kind: PresetKind,
+    command: &mut Vec<String>,
+    url: &str,
+    model: &str,
+) -> SandyardResult<()> {
+    match kind {
+        PresetKind::Claude => claude::apply_model_route_args(command, url, model),
+        PresetKind::Codex => codex::apply_model_route_args(command, url, model),
+        PresetKind::Grok | PresetKind::Omp => Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("`{kind}` does not support `--model-server`."),
+        )),
+    }
+}
+
+/// Pins the run's ephemeral model-route placeholder into command-line settings inside the
+/// supervisor so project-local settings files cannot override or redirect the model route.
+pub fn pin_model_route_command(
+    kind: PresetKind,
+    command: &mut [String],
+    url: &str,
+    model: &str,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    match kind {
+        PresetKind::Claude => claude::pin_model_in_settings(command, url, model, placeholder),
+        PresetKind::Codex | PresetKind::Grok | PresetKind::Omp => Ok(()),
     }
 }
 
@@ -450,9 +737,9 @@ fn admit(dirs: &[PathBuf], tool_dirs: &[CheckedDir], owner: &Owner) -> SandyardR
     let mut all: Vec<_> = tool_dirs.iter().map(CheckedDir::path).collect();
     for dir in dirs {
         owner.open(dir)?;
+        // The new folder can hold another copy of an agent already in use.
         all.push(dir);
     }
-    all.sort();
     let line = toml::to_string(&BTreeMap::from([("tool_dirs", &all)])).map_err(refuse)?;
     // A message shows some letters in another way, and then the line would name another folder.
     let line = escape_control_chars(line.trim_end(), false);
@@ -632,4 +919,56 @@ fn interpreter(file: &Path) -> Option<String> {
         false => None,
     };
     Some(name.unwrap_or(program).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ModelPlace, ModelProgram};
+
+    /// An entry counts for its own combination and for no neighbour of it.
+    #[test]
+    fn a_passed_combination_counts_only_as_a_whole() {
+        let list = [PassedModelCombination {
+            preset: Some(PresetKind::Claude),
+            checked_version: Some("2.1.346"),
+            server: ModelProgram::LlamaServer,
+            server_version: "b13368",
+            place: ModelPlace::ThisComputer,
+        }];
+        let ask = |preset, version, server, place| passed(&list, preset, version, server, place);
+        let claude = Some(PresetKind::Claude);
+        let version = Some("2.1.346");
+        let llama = ModelProgram::LlamaServer;
+        let here = ModelPlace::ThisComputer;
+        assert_eq!(ask(claude, version, llama, here), Some(list[0]));
+        for (preset, version, server, place) in [
+            (Some(PresetKind::Codex), version, llama, here),
+            (None, None, llama, here),
+            (claude, Some("2.1.347"), llama, here),
+            (claude, version, ModelProgram::Vllm, here),
+            (claude, version, llama, ModelPlace::PrivateNetwork),
+            (claude, version, llama, ModelPlace::Tailscale),
+        ] {
+            assert_eq!(ask(preset, version, server, place), None);
+        }
+    }
+
+    /// Each entry can really be reached: with the version that is checked today, and only once.
+    #[test]
+    fn the_passed_list_fits_the_checked_versions() {
+        for (at, entry) in PASSED_MODEL_COMBINATIONS.iter().enumerate() {
+            assert_eq!(entry.checked_version, entry.preset.map(checked_version));
+            let (server, place) = (entry.server, entry.place);
+            let found = passed(
+                PASSED_MODEL_COMBINATIONS,
+                entry.preset,
+                entry.checked_version,
+                server,
+                place,
+            );
+            assert_eq!(found, Some(*entry));
+            assert!(!PASSED_MODEL_COMBINATIONS[..at].contains(entry));
+        }
+    }
 }

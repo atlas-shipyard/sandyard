@@ -19,7 +19,7 @@ use crate::folders::{
     at, child, ensure_private_dir, error, euid, optional_anchor, pinned, private, refuse,
 };
 use crate::types::{Refusal, RefusalKind, SandyardPaths, SandyardResult};
-use crate::yards::{optional, regular, resolved};
+use crate::yards::{flock_holders, optional, regular, resolved};
 
 /// How long a command waits for the lock, and for all that has just started. An upgrade takes less.
 const WAIT: Duration = Duration::from_secs(10);
@@ -546,14 +546,10 @@ fn has_open(process: u32, file: &fs::Metadata) -> bool {
 
 /// Who has taken the lock, if that can be known.
 fn holder(lock: &File) -> Option<String> {
-    let inode = format!(":{}", lock.metadata().ok()?.ino());
-    let locks = fs::read_to_string("/proc/locks").ok()?;
-    // `1: FLOCK  ADVISORY  WRITE 12345 00:25:67890 0 EOF`
-    let process = locks.lines().find_map(|line| {
-        let words: Vec<_> = line.split_whitespace().collect();
-        let ours = words.get(1) == Some(&"FLOCK") && words.get(5)?.ends_with(&inode);
-        ours.then(|| words[4].parse::<u32>().ok())?
-    })?;
+    let process: u32 = flock_holders(lock.metadata().ok()?.ino())
+        .first()?
+        .parse()
+        .ok()?;
     let name = match sandyard_name(process).ok()? {
         Some(name) => name,
         None => format!(

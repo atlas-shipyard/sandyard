@@ -784,7 +784,7 @@ fn certificate_check(case: &str) -> String {
     // follows no path into another mount.
     let mut words: Vec<_> = "--die-with-parent --unshare-pid --ro-bind /usr /var/usr --proc /proc
         --dev /dev --symlink var/usr/lib /lib --symlink var/usr/lib64 /lib64
-        --setenv LD_LIBRARY_PATH /var/usr/lib:/var/usr/lib/x86_64-linux-gnu"
+        --setenv LD_LIBRARY_PATH /var/usr/lib:/var/usr/lib/x86_64-linux-gnu:/var/usr/lib/aarch64-linux-gnu"
         .split_whitespace()
         .collect();
     words.extend([

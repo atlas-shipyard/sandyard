@@ -20,6 +20,8 @@
     "last_sync_time",
     "push",
     "pull_requests",
+    "model",
+    "socket_files",
     "limits",
     "disk_reserve_bytes",
     "blocked",
@@ -164,6 +166,12 @@
       "type": "boolean"
     },
     "pull_requests": {
+      "type": "boolean"
+    },
+    "model": {
+      "type": "boolean"
+    },
+    "socket_files": {
       "type": "boolean"
     },
     "limits": {

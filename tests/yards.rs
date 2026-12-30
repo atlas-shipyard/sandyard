@@ -405,11 +405,13 @@ fn metadata_round_trip_and_atomic_replace() {
         given: vec![],
         taken_over: vec![],
         told: vec![],
+        finished_review: None,
         uncommitted_excluded: vec![],
         secret_warnings: vec![],
         has_submodules: false,
         has_git_lfs: false,
         neutral_author: false,
+        last_run: None,
     };
     write_copy_metadata(p, &meta).unwrap();
     let old = fs::File::open(p).unwrap();
@@ -820,8 +822,8 @@ fn a_yard_whose_first_start_goes_on_is_not_called_missing() {
     assert_eq!(fs::read_dir(&paths.yards_dir).unwrap().count(), 0);
     let (stage, start) = acquire_yard(&paths, &project, Some(PresetKind::Claude), None).unwrap();
     let not_ready = "The yard claude-1 is not ready yet: its first start began ";
-    let next = "Run the same command again when the command of that yard has started. \
-                `sandyard stop --yard claude-1` ends this start.";
+    let next = "Run the same command again once the yard has its name, which it gets when its \
+                command starts. `sandyard stop --yard claude-1` ends this start.";
     for words in commands {
         let (_, said) = sandyard(words);
         assert!(
@@ -1963,8 +1965,8 @@ fn a_yard_that_needs_a_later_version_is_only_seen_stopped_or_deleted_by_force() 
         let stored = fs::read_to_string(d.path().join("share/sandyard/denials/global.json"));
         assert!(stored.unwrap().contains("two.example.com"));
     }
-    // The control: this version, and what no version has said.
-    for number in [Some(5), None] {
+    // The control: this version, the previous release, and what no version has said.
+    for number in [Some(5), Some(6), None] {
         needs(number);
         wait();
         let (code, text) = run("land");

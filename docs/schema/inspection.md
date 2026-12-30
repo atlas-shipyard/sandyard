@@ -14,9 +14,11 @@ standard error, and standard output has no JSON object. The same happens when th
 of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
 [diff.json](diff.json) describe a successful object; they have no `error` field.
 
-* `check --json` lists each probe in `data.checks`. Use `name` for the check,
+* `check --json` lists each required probe in `data.checks`. Use `name` for the check,
   `passed` for the outcome, `detail` for the explanation and `advice` for the
-  suggested remedy.
+  suggested remedy. Apart from `data.checks`, `data.socket_files` reports whether yards on
+  this computer allow their own socket files (`allowed`, `summary`, `reason` and nullable
+  `help` for blocked systems), without failing `check` when sockets are blocked.
 * `prove --json` lists every promise in `data.promises`. `result` is `held`, `not held`,
   `not tested` or `invalid`, and `reason` says why. `control` says where the attempt had to
   work: `outside`, `inside` for one that is only in a yard, or null for `not tested`.
@@ -29,11 +31,21 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   (`ready`, `no-binding`, `interrupted-update`, `missing-secret`, `not-encrypted`
   or `unfinished-migration`), `host`, `port`, `header`, `methods`, `paths`,
   `projects` and `unassigned`. Empty `methods` means all seven supported ones. A null host
-  means no binding. An empty project list means no grants. Null `projects` with
+  means no binding. A missing or empty secret file gives `missing-secret`.
+  An empty project list means no grants. Null `projects` with
   `unassigned` true marks a key without a project. Each project has
   `folder` and `state` (`present`, `gone` or `another-project`).
   `unretired_legacy` names records still awaiting cleanup. Only a key from a
   development version before 0.5 can be unassigned, `unfinished-migration` or in this list.
+* `model ls --json` lists owner-named model servers in `servers`. Each server has `name`, `state`
+  (`ready`, `missing-key`, `not-encrypted`, `orphan-key` or `damaged`), `program` (`llama-server`,
+  `vllm` or null, as the owner named it and not checked), `address`, `place`
+  (`this-computer`, `private-network`, `tailscale` or null), `models`, `certificate_sha256`,
+  `certificate_expires_at`, `certificate_expired` and `has_key`. `has_key` says whether a stored key
+  for this server is there now. It is false when you saved none, and also when its file is
+  missing (`missing-key`), empty or otherwise unusable (`damaged`). Listing reads no key, so true
+  does not promise that the key can be decrypted or that the server takes it. Never contains a key.
+  See [model.json](model.json).
 * `log --json` gives `run_id`, `yard`, `preset`, `start`, `end`, `reason`,
   `exit_code`, `events`, `problems` and `unbelieved_files`, and `memory_cause`
   when `reason` is `memory-limit-exceeded` and the log records one
@@ -43,11 +55,16 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   logs include the final connection byte counts. When a throwaway yard stays, one
   `retained` event after `end` says why. `log --follow --json` stops at the end
   record, so that later `retained` event is in `log --json` and in plain `sandyard log`.
-* `result --json` says in numbers what the last run of a stopped yard has left, and never counts
-  as a review. No text in `data` was chosen by the yard. What nobody knows is null, and a null `run`
-  means that no run is recorded, or that nobody knows which one was the last. When `run.end_reason` is `memory-limit-exceeded` and the log
+* `result --json` says in numbers what is in a stopped yard's copy now and how its last run ended, and never counts
+  as a review. If it cannot match the last run to this worktree, it refuses with
+  `unsupported-project`. No text in `data` was chosen by the yard. What nobody knows is null, and a null `run`
+  means that no run is recorded or that the last run is not known. `other_yards` gives only three numbers (`yards`, `files`,
+  `not_known`) with no yard or file names, or null when this yard's own look is not known, the yard
+  or a branch changed after the look, or the yards list could not be read; omitting `--yard` when several yards
+  exist refuses without naming the yards and points to `sandyard ls`. When `run.end_reason` is `memory-limit-exceeded` and the log
   records a cause, `run.memory_cause` names it. If `blocked_connections_more` is true, the log is not complete, and
-  there can be more. The fields are in [result.json](result.json).
+  there can be more. `run.input_cut` is there, and true, only when the log says that the command got only a part of
+  its input. The fields are in [result.json](result.json).
 * `delete --dry-run --json` gives `would_delete`, `yard`, `project`, `copies`,
   `checkpoints`, `sign_ins` and `named_first`. Each copy has `folder`, `gone`,
   `safe`, `look` and `reason`. Each sign-in has `preset` and `state` (`there` or
@@ -57,7 +74,9 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   `admitted`, `unfinished` and `worktrees` (`names` and `more`). `staged` and
   `unstaged` split the files of `changed`, and one file can be in both. `nested`
   counts repositories inside a folder with committed files. A null `look` has a
-  `reason` (`missing_copy` or `unreadable`). Null `checkpoints` means unknown.
+  `reason` (`missing_copy` or `unreadable`). This includes `unreadable` when Git
+  can no longer count the landed commits that your branches and tags have lost.
+  Null `checkpoints` means unknown.
   Early refusals can leave lists empty. Each place or ignored folder is a pair
   containing its name and count. If only a rest of an unfinished deletion is there,
   nothing is looked at: the lists are empty, and `project` and `checkpoints` are null.
@@ -84,7 +103,10 @@ Treat all decoded strings as untrusted before displaying them.
   the names, inodes, sizes, modes and change times of all its files with its home and review
   storage. Two lists give the same token as long as nothing of that changed. A token permits
   nothing by itself. `keep` lists each reason as it is serialized in
-  [prune.json](prune.json). `warning` is non-null exactly when a removable yard is listed.
+  [prune.json](prune.json). For a `delivery` reason, `detail` identifies the earlier
+  commit and gives the branch command when it is available. The same warnings appear
+  in the optional `copies[].look.deliveries` list of a deletion preview.
+  `warning` is non-null exactly when a removable yard is listed.
   Nothing is changed.
 * `prune --yes TOKEN... --json` gives `chosen`, one entry for each token in the order given:
   the `token`, the yard `id` in it, the name of the yard with this ID as `yard` (null when

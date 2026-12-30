@@ -8,8 +8,8 @@
 //! 2. make a network with nothing but loopback, and for a normal yard open one port,
 //! 3. give the port to the filter, close the own copy, and wait for the filter's answer,
 //! 4. close every file that the plan does not name,
-//! 5. forbid the kernel's keyrings, new mounts and all sockets but [`FAMILIES`] for the whole yard
-//!    ([`REFUSED_CALLS`]), and become bubblewrap.
+//! 5. forbid the kernel's keyrings, new mounts and all sockets but [`calls::FAMILIES`] for the whole
+//!    yard ([`REFUSED_CALLS`]), and become bubblewrap.
 //!
 //! It is started as `sandyard-wall CHANNEL PLAN...`. CHANNEL is the number of an open file, the
 //! socket to the filter. A yard with no filter has the name of its kind there instead, one of
@@ -27,12 +27,47 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+#[allow(dead_code)]
+#[path = "../calls.rs"]
+pub mod calls;
 #[path = "../nono_words.rs"]
 mod nono_words;
 
 const BWRAP: &str = "/usr/bin/bwrap";
 /// No part of a start ends with this code by itself.
 const REFUSED: i32 = 125;
+
+const fn build_commit_mark(commit: Option<&str>) -> [u8; 63] {
+    let mut out = [0u8; 63];
+    let prefix = b"SANDYARD_BUILD_COMMIT:";
+    let mut i = 0;
+    while i < prefix.len() {
+        out[i] = prefix[i];
+        i += 1;
+    }
+    if let Some(c) = commit {
+        let bytes = c.as_bytes();
+        if bytes.len() == 40 {
+            let mut j = 0;
+            while j < 40 {
+                out[prefix.len() + j] = bytes[j];
+                j += 1;
+            }
+            return out;
+        }
+    }
+    let unknown = b"unknown";
+    let mut j = 0;
+    while j < unknown.len() {
+        out[prefix.len() + j] = unknown[j];
+        j += 1;
+    }
+    out
+}
+
+/// Full 40-digit commit marker embedded when `SANDYARD_COMMIT_FULL` is set at build time.
+#[used]
+static BUILD_COMMIT_MARK: [u8; 63] = build_commit_mark(option_env!("SANDYARD_COMMIT_FULL"));
 
 /// `sandyard check` starts a yard with this instead of nono. It asks for rights in new
 /// namespaces, which Ubuntu must refuse.
@@ -189,105 +224,12 @@ fn keep_only(files: &[RawFd]) -> Result<()> {
 // The keyrings, new mounts and sockets
 // ---------------------------------------------------------------------------
 
-pub const X86_64: u32 = 0xC000_003E;
-pub const I386: u32 = 0x4000_0003;
-/// Added to the numbers of x86-64 by programs of the kind "x32".
-pub const X32: u32 = 0x4000_0000;
-/// The answer of a kernel that has no keyrings, no `socketcall` or no `io_uring`. Programs know it
-/// and go on without them, while some take "not permitted" for a failure and stop.
-pub const NO_KEYRING: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
-/// The answer to a call that would make a new mount. Programs that mount know it from a process
-/// without the right.
-pub const NOT_PERMITTED: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
-
-/// The calls that make a mount which is not yet attached anywhere, with the same number for
-/// x86-64, x32 and 32-bit programs: `open_tree`, `fsopen`, `fspick` and `open_tree_attr` (since
-/// Linux 6.15, not yet named by `libc`). Landlock refuses only to attach a mount, so through these
-/// a yard in a user namespace of its own could open its control group and change the modes and
-/// `user.*` attributes there, such as the one that makes systemd-oomd spare a group. `fsmount`
-/// and `mount_setattr` need a descriptor from one of these to reach a new mount, and are allowed.
-pub const NEW_MOUNTS: [u32; 4] = [
-    libc::SYS_open_tree as u32,
-    libc::SYS_fsopen as u32,
-    libc::SYS_fspick as u32,
-    467,
-];
-
-/// The answer to a socket outside [`FAMILIES`], the one of a kernel that does not know the family.
-/// Programs with another way go on.
-pub const NO_FAMILY: u32 = libc::SECCOMP_RET_ERRNO | libc::EAFNOSUPPORT as u32;
-
-/// The only kinds of socket in a yard, the same as in nono's own list. Not every other kind belongs
-/// to a network namespace: `AF_VSOCK` reaches from a virtual machine to its host, and `AF_ALG` uses
-/// keys of the kernel. So this names what is allowed, and a kind that Linux gets later is refused.
-///
-/// The kernel cuts the family to 32 bits, and the list reads the same 32. It cannot read what
-/// `socketcall` of 32-bit programs points to, so that call is refused as a whole. It cannot see what
-/// a ring of `io_uring` does, which can make sockets too, so nobody gets a [`NEW_RING`]. It does not
-/// see a finished socket or ring that another process hands over.
-pub const FAMILIES: [u32; 3] = [
-    libc::AF_UNIX as u32,
-    libc::AF_INET as u32,
-    libc::AF_INET6 as u32,
-];
-
-/// `io_uring_setup`, with the same number for x86-64, x32 and 32-bit programs.
-pub const NEW_RING: u32 = libc::SYS_io_uring_setup as u32;
-
 /// The owner's keyrings belong to the user and not to a namespace, so every process of the owner
 /// can read them, also in a yard. This list for the kernel refuses `add_key`, `request_key` and
-/// `keyctl`, whose numbers follow each other, the [`NEW_MOUNTS`], a [`NEW_RING`], every `socket` and
-/// `socketpair` outside [`FAMILIES`], and every call of an unknown processor type. It holds for
-/// bubblewrap and all that it starts, also in namespaces made later, and nobody can take it off
-/// again.
-///
-/// The last two numbers of a line say how many lines to skip when the answer is yes, and when
-/// it is no.
-pub const REFUSED_CALLS: [libc::sock_filter; 29] = [
-    line(LOAD, 4, 0, 0), // the processor type
-    line(EQUAL, X86_64, 0, 6),
-    line(LOAD, 0, 0, 0), // the number of the call
-    line(AND, !X32, 0, 0),
-    line(EQUAL, 41, 11, 0), // socket
-    line(EQUAL, 53, 10, 0), // socketpair
-    line(AT_LEAST, 248, 0, 14),
-    line(ABOVE, 250, 13, 7),
-    line(EQUAL, I386, 0, 6),
-    line(LOAD, 0, 0, 0),
-    line(EQUAL, 359, 5, 0), // socket
-    line(EQUAL, 360, 4, 0), // socketpair
-    line(EQUAL, 102, 2, 0), // socketcall
-    line(AT_LEAST, 286, 0, 7),
-    line(ABOVE, 288, 6, 0),
-    line(RETURN, NO_KEYRING, 0, 0),
-    // Both processor types, for a new socket.
-    line(LOAD, 16, 0, 0), // the family
-    line(EQUAL, FAMILIES[0], 8, 0),
-    line(EQUAL, FAMILIES[1], 7, 0),
-    line(EQUAL, FAMILIES[2], 6, 0),
-    line(RETURN, NO_FAMILY, 0, 0),
-    // Both processor types, with the number of the call loaded.
-    line(EQUAL, NEW_MOUNTS[0], 5, 0),
-    line(EQUAL, NEW_MOUNTS[1], 4, 0),
-    line(EQUAL, NEW_MOUNTS[2], 3, 0),
-    line(EQUAL, NEW_MOUNTS[3], 2, 0),
-    line(EQUAL, NEW_RING, 2, 0),
-    line(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
-    line(RETURN, NOT_PERMITTED, 0, 0),
-    line(RETURN, NO_KEYRING, 0, 0),
-];
-
-pub const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
-pub const AND: u32 = libc::BPF_ALU | libc::BPF_AND | libc::BPF_K;
-pub const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-pub const AT_LEAST: u32 = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
-pub const ABOVE: u32 = libc::BPF_JMP | libc::BPF_JGT | libc::BPF_K;
-pub const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
-
-const fn line(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-    let code = code as u16;
-    libc::sock_filter { code, jt, jf, k }
-}
+/// `keyctl`, [`calls::NEW_MOUNTS`], [`calls::NEW_RING`], every `socket` and `socketpair` outside
+/// [`calls::FAMILIES`], and every call of an unknown processor type. It holds for bubblewrap and
+/// all that it starts, also in namespaces made later, and nobody can take it off again.
+pub const REFUSED_CALLS: [libc::sock_filter; calls::WALL_LEN] = calls::WALL_FILTER;
 
 /// The kernel allows this because the process has all rights in its own user namespace. The
 /// other way, `no_new_privs`, would switch off Ubuntu's rule for everything in the yard.

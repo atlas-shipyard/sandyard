@@ -375,8 +375,12 @@ fn an_unfinished_copy_is_replaced_and_a_finished_one_is_never_deleted() {
         let refusal = case.copy().unwrap_err();
         assert_eq!(refusal.kind, RefusalKind::UnsafeFolder);
         assert!(refusal.message.contains("already exists"), "{refusal}");
-        let hint = refusal.hint.unwrap();
-        assert!(hint.contains("`sandyard delete`"), "{hint}");
+        assert_eq!(
+            refusal.hint.unwrap(),
+            "Sandyard never replaces a copy, because it can hold work of the agent. Look at that \
+             work first. Before deleting anything, run `sandyard ls` to inspect your yards, choose \
+             the yard again, and run `sandyard delete --dry-run --yard=NAME` for a fresh preview."
+        );
         assert!(work.exists());
         // The second time without its metadata.
         let _ = fs::remove_file(case.meta_file());

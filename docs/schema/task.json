@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sandyard task",
+  "description": "Facts-only report emitted on standard output as one JSON line at the end of `sandyard task`. Every fact comes from outside the yard; no commit message, path, branch, server name, or output file path appears here. Unknown facts are null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "yard",
+    "run",
+    "end",
+    "limit",
+    "memory_cause",
+    "exit_code",
+    "signal",
+    "started_at",
+    "ended_at",
+    "duration_ms",
+    "commits",
+    "files_changed",
+    "not_committed",
+    "blocked_connections",
+    "blocked_connections_more",
+    "other_yards"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "yard": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+      "description": "The yard that ran the task, or null when refused before a yard was chosen."
+    },
+    "run": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+      "description": "The run identifier, or null when refused before a run began."
+    },
+    "end": {
+      "type": "string",
+      "enum": [
+        "with-commits",
+        "without-commits",
+        "command-failed",
+        "not-started",
+        "stopped",
+        "limit",
+        "not-known"
+      ],
+      "description": "One of the seven fixed ending words. Process exit codes: 0 with-commits, 10 without-commits, 11 command-failed, 12 not-started, 13 stopped, 14 limit, 15 not-known (16 if the report itself could not be written)."
+    },
+    "limit": {
+      "enum": [
+        "time",
+        "memory",
+        "disk",
+        "log",
+        null
+      ],
+      "description": "Which limit ended the run when `end` is `limit`; null otherwise."
+    },
+    "memory_cause": {
+      "enum": [
+        "for-other-yards",
+        "for-computer",
+        "before-memory-guard",
+        "own-limit",
+        "shared-limit",
+        "memory-guard",
+        "computer",
+        "unknown",
+        null
+      ],
+      "description": "Why memory ran out when `limit` is `memory` (`unknown` when no specific cause could be established); null otherwise."
+    },
+    "exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Command exit status when the command exited on its own; null otherwise."
+    },
+    "signal": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Terminating signal number when the command was ended by a signal; null otherwise."
+    },
+    "started_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+      "description": "UTC start timestamp from this run's verified log, or null when not known."
+    },
+    "ended_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+      "description": "UTC end timestamp from this run's verified log, or null when not known."
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Elapsed milliseconds between `started_at` and `ended_at`, or null when either timestamp is missing or the clock moved backwards."
+    },
+    "commits": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "New commits that HEAD (the first worktree of the copy; a commit on a detached HEAD of a further worktree is not counted) or a local branch reaches at the end, that no ref, worktree HEAD, or stash entry of the copy reached at the start, and that Sandyard does not already know from the owner inside the copy (base, offers, given, and the owner's branch tip verified in this look when that commit exists in the copy). What the owner's branch already holds is left out only where the copy knows that commit (after a sync, or when the owner's branch is still at that exact commit), so a commit this task made still counts if the owner took it without sync and built or merged further commits on top of it. null when not known or when more than one independent tip has new commits."
+    },
+    "files_changed": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Files changed by this task's new commits (0 when `commits` is 0). null when not known."
+    },
+    "not_committed": {
+      "description": "Uncommitted work left in the copy, or null when not known.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "files",
+        "files_more",
+        "hidden",
+        "nested",
+        "unfinished",
+        "ignored"
+      ],
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Changed and new files."
+        },
+        "files_more": {
+          "type": "boolean",
+          "description": "true when there are more uncommitted files than `files` counts."
+        },
+        "hidden": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files whose changes Git was told not to show."
+        },
+        "nested": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Repositories inside a folder with committed files."
+        },
+        "unfinished": {
+          "type": "boolean",
+          "description": "true when Git is in the middle of a merge, rebase, or similar operation."
+        },
+        "ignored": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files that Git ignores."
+        }
+      }
+    },
+    "blocked_connections": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Each blocked connection counted once from this run's log, or null when the log could not be read."
+    },
+    "blocked_connections_more": {
+      "type": "boolean",
+      "description": "true when this run's log is incomplete or unreadable, so `blocked_connections` is only a lower bound or unknown."
+    },
+    "other_yards": {
+      "description": "Counts from comparing this yard's changed files against other yards of the same project. Never carries a yard name or file path. null when comparison could not be made.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "yards",
+        "files",
+        "not_known"
+      ],
+      "properties": {
+        "yards": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Other yards that share at least one changed file with this yard."
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Distinct file places shared with those other yards."
+        },
+        "not_known": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Other yards whose work could not be checked completely."
+        }
+      }
+    }
+  }
+}

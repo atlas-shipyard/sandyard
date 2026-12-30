@@ -36,6 +36,7 @@ const PROFILES: [&str; 4] = [
 const LIMIT: u64 = 128 << 20;
 const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 const APPARMOR_PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
+const PARSER: &str = "/usr/sbin/apparmor_parser";
 
 /// The system names no file in its errors.
 fn at<T>(path: impl AsRef<Path>, result: io::Result<T>) -> io::Result<T> {
@@ -120,20 +121,20 @@ which sandboxes use, stays on.{note}"
     )
 }
 
+/// Checks whether `sandyard setup` should run on this system, preserving the exact refusal reason
+/// and hint when `os-release` cannot be read or the system is unsupported.
+pub fn check_setup_system(
+    os_release: &Path,
+    facts: check::SystemFacts<'_>,
+) -> SandyardResult<bool> {
+    let detail = check::check_system_with(os_release, facts)?;
+    Ok(detail.starts_with("ubuntu "))
+}
+
 pub fn run_setup_command(remove: bool) -> SandyardResult<()> {
-    match check::check_supported_system(Path::new("/etc/os-release")).status {
-        ProbeStatus::Pass { detail } if !detail.starts_with("ubuntu ") => {
-            println!("Nothing to do. Only Ubuntu needs Sandyard setup.");
-            return Ok(());
-        }
-        ProbeStatus::Pass { .. } => (),
-        _ => {
-            return Err(Refusal::new(
-                RefusalKind::UnsupportedSystem,
-                "Sandyard does not support this system, so there is nothing to set up.",
-            )
-            .with_hint(check::SYSTEM_HINT));
-        }
+    if !check_setup_system(Path::new("/etc/os-release"), check::SystemFacts::current())? {
+        println!("Nothing to do. Only Ubuntu needs Sandyard setup.");
+        return Ok(());
     }
     setup(remove).map_err(|e| setup_failed(e, remove))
 }
@@ -151,6 +152,16 @@ fn setup_failed(e: io::Error, remove: bool) -> Refusal {
         )
         .with_hint(format!(
             "Install the sudo package, then run `{again}` again."
+        ));
+    }
+    if e.kind() == io::ErrorKind::NotFound && e.to_string().starts_with(&format!("{PARSER:?}:")) {
+        return Refusal::new(
+            RefusalKind::SetupFailed,
+            format!("Setup needs `apparmor_parser` at {PARSER}, and that program is missing."),
+        )
+        .with_hint(format!(
+            "Install the package apparmor (`sudo apt-get install apparmor`), then run `{again}` \
+             again."
         ));
     }
     Refusal::new(RefusalKind::SetupFailed, format!("Setup failed: {e}")).with_hint(format!(
@@ -196,16 +207,20 @@ fn setup(remove: bool) -> io::Result<()> {
         .parent()
         .ok_or(io::Error::other("Missing program directory"))?;
     let layout = Layout::system();
-    // Before the password question: nothing below works without it.
-    if let Some([found, step]) = no_apparmor(APPARMOR_ENABLED.as_ref(), APPARMOR_PROFILES.as_ref())
-    {
-        return Err(io::Error::other(format!("{found} {step}")));
-    }
+    let apparmor = [APPARMOR_ENABLED, APPARMOR_PROFILES].map(Path::new);
+    before_password(remove, apparmor, Path::new(PARSER))?;
+    let replaced = match remove {
+        false => layout.replaced(bundle, NONO_BINARY_SHA256, &today()),
+        true => layout.kept(),
+    };
     if euid() != 0 {
         if !remove {
             find_nono(bundle, &layout.programs, NONO_BINARY_SHA256)?;
         }
         writeln!(io::stderr(), "{}", notice(remove))?;
+        for line in &replaced {
+            writeln!(io::stderr(), "{line}")?;
+        }
         let mut sudo = Command::new("/usr/bin/sudo");
         sudo.env_clear().arg("--").arg(exe).arg("setup");
         if remove {
@@ -216,15 +231,39 @@ fn setup(remove: bool) -> io::Result<()> {
     for name in ["/", "/usr", "/usr/lib", "/run", "/etc", "/etc/apparmor.d"] {
         protected(Path::new(name), true)?;
     }
+    // Without sudo nobody has read it yet.
+    if env::var_os("SUDO_UID").is_none() {
+        for line in &replaced {
+            writeln!(io::stderr(), "{line}")?;
+        }
+    }
     let lock = Path::new("/run/sandyard-setup.lock");
     let _lock = at(lock, setup_lock(lock))?;
-    layout.run(remove, bundle)?;
+    let kept = layout.run(remove, bundle)?;
     let message = if remove {
         "Sandyard setup removed."
     } else {
         "Sandyard setup complete."
     };
     let _ = writeln!(io::stderr(), "{message}");
+    for old in kept {
+        let _ = writeln!(
+            io::stderr(),
+            "The one that was there before is kept as {old:?}."
+        );
+    }
+    Ok(())
+}
+
+/// Before the password question: nothing in setup works without AppArmor, and setup runs
+/// `parser` at its first step.
+fn before_password(remove: bool, [enabled, profiles]: [&Path; 2], parser: &Path) -> io::Result<()> {
+    if let Some([found, step]) = no_apparmor(enabled, profiles) {
+        return Err(io::Error::other(format!("{found} {step}")));
+    }
+    if !remove {
+        at(parser, fs::metadata(parser))?;
+    }
     Ok(())
 }
 
@@ -330,10 +369,21 @@ fn directory(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn nono_advice() -> String {
-    format!(
-        "Install Sandyard again, or get nono-v{}-x86_64-unknown-linux-gnu.tar.gz from nolabs-ai/nono on GitHub and put nono (SHA-256 {NONO_BINARY_SHA256}) in the same folder as sandyard or in /usr/bin. Setup also checks /usr/lib/sandyard first.",
-        crate::nono::NONO_REQUIRED_VERSION
-    )
+    nono_advice_for(std::env::consts::ARCH).unwrap_or_else(|| {
+        format!(
+            "Install Sandyard again, or install the pinned nono {} for {}.",
+            crate::nono::NONO_REQUIRED_VERSION,
+            std::env::consts::ARCH
+        )
+    })
+}
+
+/// Advice naming the pinned `nono` release archive and checksum for `arch`.
+pub fn nono_advice_for(arch: &str) -> Option<String> {
+    let (archive, sha256) = crate::nono::nono_pin_for(arch)?;
+    Some(format!(
+        "Install Sandyard again, or get {archive} from nolabs-ai/nono on GitHub and put nono (SHA-256 {sha256}) in the same folder as sandyard or in /usr/bin. Setup also checks /usr/lib/sandyard first."
+    ))
 }
 
 pub(crate) fn can_install_nono() -> bool {
@@ -441,7 +491,8 @@ fn process_uses_wall(label: &str) -> bool {
     })
 }
 
-fn no_running_yard(proc_root: &Path) -> io::Result<()> {
+/// `caller` is the user who asked for setup: only that one can stop its own yards.
+fn no_running_yard(proc_root: &Path, caller: &str) -> io::Result<()> {
     for entry in at(proc_root, fs::read_dir(proc_root))? {
         let entry = at(proc_root, entry)?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -468,8 +519,18 @@ fn no_running_yard(proc_root: &Path) -> io::Result<()> {
             Ok(None) => (),
             Ok(Some(_)) if !dir.try_exists()? => continue,
             Ok(Some(uid)) => {
+                let step = match uid == caller {
+                    true => {
+                        "Wait for a check to finish. For a running yard, use \
+                             `sandyard stop --run NAME`. Then try again."
+                    }
+                    false => {
+                        "It belongs to another user, who must stop it, or wait until it ends. Then \
+                         try again."
+                    }
+                };
                 return Err(io::Error::other(format!(
-                    "Process {pid} of user {uid} uses Sandyard. Run `sandyard stop` first."
+                    "Process {pid} of user {uid} uses Sandyard. {step}"
                 )));
             }
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) || !dir.try_exists()? => continue,
@@ -550,16 +611,147 @@ fn policy_file(path: &Path, pending: bool) -> io::Result<Option<Vec<u8>>> {
     {
         return Ok(Some(bytes));
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| damaged())?;
-    if !text.contains("@{SANDYARD}=/usr/lib/sandyard\n")
-        || !PROFILES.iter().all(|name| {
-            text.lines()
-                .any(|line| line.starts_with(&format!("profile {name} ")))
-        })
-    {
+    if !whole_rule(&bytes) {
         return Err(damaged());
     }
     Ok(Some(bytes))
+}
+
+/// Whether `bytes` are a whole rule of Sandyard, of this release or of another.
+fn whole_rule(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.contains("@{SANDYARD}=/usr/lib/sandyard\n")
+            && PROFILES.iter().all(|name| {
+                text.lines()
+                    .any(|line| line.starts_with(&format!("profile {name} ")))
+            })
+    })
+}
+
+/// Whether these are the bytes of this version's rule, or of the release before it, which had the
+/// same rule without its first line.
+fn is_this_rule(bytes: &[u8]) -> bool {
+    bytes == RULE || Some(bytes) == RULE.strip_prefix(HEADER)
+}
+
+/// The date of today, as it stands in the name of what setup keeps.
+fn today() -> String {
+    Timestamp::now().to_rfc3339()[..10].to_owned()
+}
+
+/// The first name beside `place` for what setup keeps of it on `date`: `.NAME.old-DATE`, and a
+/// number after it when that is taken. A name that starts with a dot is never loaded by AppArmor.
+fn beside(place: &Path, date: &str) -> io::Result<PathBuf> {
+    let name = place.file_name().unwrap_or_default().to_string_lossy();
+    let first = place.with_file_name(format!(".{name}.old-{date}"));
+    for n in 1..100 {
+        let candidate = match n {
+            1 => first.clone(),
+            n => PathBuf::from(format!("{}-{n}", first.display())),
+        };
+        match candidate.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            other => {
+                at(&candidate, other)?;
+            }
+        }
+    }
+    Err(io::Error::other(format!(
+        "Too many older copies beside {place:?}. Delete those that you do not need."
+    )))
+}
+
+/// What setup has kept beside `place` before: every `.NAME.old-…`.
+fn kept_beside(place: &Path) -> Vec<PathBuf> {
+    let name = place.file_name().unwrap_or_default().to_string_lossy();
+    let prefix = format!(".{name}.old-");
+    let dir = place.parent().unwrap_or(Path::new("/"));
+    let mut kept: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect();
+    kept.sort();
+    kept
+}
+
+// The preceding release removes the staging file on sight. Keep the old rule
+// outside staging, and make sure it is there before exchanging the two rules.
+fn save_rule(rule: &Path, date: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let path = beside(rule, date)?;
+    let mut file = at(
+        &path,
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path),
+    )?;
+    let mut save = || -> io::Result<()> {
+        at(&path, file.write_all(bytes))?;
+        at(&path, file.set_permissions(Permissions::from_mode(0o644)))?;
+        at(&path, file.sync_all())?;
+        if at(&path, fs::read(&path))? != bytes {
+            return Err(io::Error::other(format!(
+                "Damaged copy of the rule at {path:?}"
+            )));
+        }
+        sync(path.parent().unwrap())
+    };
+    if let Err(e) = save() {
+        at(&path, fs::remove_file(&path))?;
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Whether the programs in `dir` are others than those that this version installs.
+/// The look before the password question, by a user who is not root: the rule and the folder are
+/// root's and readable by everybody. Follows no link, and takes only what root or this user owns
+/// and nobody else may write. `None` when it is not there.
+fn looked(path: &Path, dir: bool) -> io::Result<Option<File>> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | if dir { libc::O_DIRECTORY } else { 0 };
+    let file = match File::options().read(true).custom_flags(flags).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => at(path, file)?,
+    };
+    let m = at(path, file.metadata())?;
+    let kind = if dir {
+        m.is_dir()
+    } else {
+        m.is_file() && m.nlink() == 1
+    };
+    if ![0, euid()].contains(&m.uid()) || m.mode() & 0o022 != 0 || !kind {
+        return Err(io::Error::other(format!(
+            "Unsafe setup destination {path:?}"
+        )));
+    }
+    Ok(Some(file))
+}
+
+/// The rule at `path` as [`looked`] finds it, at most 1 MiB of it.
+fn looked_rule(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = looked(path, false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    at(path, file.take(1024 * 1024 + 1).read_to_end(&mut bytes))?;
+    Ok(Some(bytes))
+}
+
+fn other_programs(dir: &Path, bundle: &Path, pin: &str) -> io::Result<bool> {
+    let hash = |path: &Path| match source(path).and_then(|mut file| digest(&mut file)) {
+        Ok(sum) => Ok(Some(sum)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        // A missing or invalid program still makes the folder different.
+        Err(_) => Ok(None),
+    };
+    let shipped = hash(&bundle.join(WALL))?;
+    Ok(shipped.is_none()
+        || hash(&dir.join(WALL))? != shipped
+        || hash(&dir.join("nono"))?.as_deref() != Some(pin))
 }
 
 fn recovery_error(first: io::Error, second: io::Error) -> io::Error {
@@ -585,7 +777,7 @@ fn removal_rule() -> io::Result<String> {
 }
 
 fn parser(action: &str, rule: &[u8]) -> io::Result<()> {
-    let program = "/usr/sbin/apparmor_parser";
+    let program = PARSER;
     let child = Command::new(program)
         .env_clear()
         .current_dir("/")
@@ -664,6 +856,125 @@ impl Layout {
             test: None,
         }
     }
+    /// Before the password question: what setup replaces because it differs from this version,
+    /// and where it keeps the old one.
+    fn replaced(&self, bundle: &Path, pin: &str, date: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        // `None`: it cannot be looked at before the password question.
+        let rule = match looked_rule(&self.rule) {
+            Ok(rule) => Some(rule.is_some_and(|old| !is_this_rule(&old))),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(_) => Some(false),
+        };
+        let programs = match looked(&self.programs, true) {
+            Ok(Some(_)) => other_programs(&self.programs, bundle, pin).ok(),
+            Ok(None) => Some(false),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(_) => Some(false),
+        };
+        for (differs, place, what) in [
+            (rule, &self.rule, "rule"),
+            (programs, &self.programs, "folder"),
+        ] {
+            let Ok(old) = beside(place, date) else {
+                continue;
+            };
+            match differs {
+                Some(true) => lines.push(format!(
+                    "The {what} {place:?} differs from the one of this version. Setup replaces it, \
+                     and keeps the old one beside it as {old:?}."
+                )),
+                None => lines.push(format!(
+                    "Setup cannot look at the {what} {place:?} before it has your password. If it \
+                     differs from the one of this version, setup replaces it, and keeps the old one \
+                     beside it as {old:?}."
+                )),
+                Some(false) => (),
+            }
+        }
+        lines
+    }
+
+    /// Before the password question of `--remove`: what an earlier setup has kept, which stays.
+    fn kept(&self) -> Vec<String> {
+        let kept = kept_beside(&self.rule).into_iter();
+        let kept = kept.chain(kept_beside(&self.programs));
+        kept.map(|old| {
+            format!(
+                "An older rule or folder that setup kept stays at {old:?}. `sandyard setup \
+                 --remove` does not put it back. Delete it when you do not need it."
+            )
+        })
+        .collect()
+    }
+
+    /// [`Self::clean`] for an installation: an old rule at `pending` or old programs at `next`
+    /// that differ from this version's are kept beside them, under a name with `date`. For
+    /// `remove` only those that an interrupted installation has put there, beside the new one:
+    /// what removal itself has hidden there goes.
+    fn clean_keeping(
+        &self,
+        bundle: &Path,
+        pin: &str,
+        date: &str,
+        remove: bool,
+        saved: Option<PathBuf>,
+    ) -> io::Result<Vec<PathBuf>> {
+        let mut kept = Vec::new();
+        if present(&self.pending, false)? && (!remove || present(&self.rule, false)?) {
+            // What cannot be read stays where it is: it can be the only copy of the old rule.
+            let read = || {
+                #[cfg(test)]
+                if let Some(t) = &self.test
+                    && t.unreadable.get()
+                {
+                    return at(&self.pending, Err(io::Error::from_raw_os_error(libc::EIO)));
+                }
+                at(&self.pending, fs::read(&self.pending))
+            };
+            let bytes = read().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}. Setup cannot read it and leaves it where it is: it can be the \
+                         rule that was there before."
+                    ),
+                )
+            })?;
+            if whole_rule(&bytes) && !is_this_rule(&bytes) {
+                // After an interruption find the dated copy again. Older
+                // setups may have left the only copy in staging.
+                let matches =
+                    |path: &PathBuf| looked_rule(path).ok().flatten().as_deref() == Some(&bytes);
+                if let Some(old) = saved
+                    .filter(matches)
+                    .or_else(|| kept_beside(&self.rule).into_iter().find(matches))
+                {
+                    kept.push(old);
+                } else {
+                    let old = beside(&self.rule, date)?;
+                    moved(&self.pending, &old, fs::rename(&self.pending, &old))?;
+                    kept.push(old);
+                }
+            }
+        }
+        // With the mark it is a tree of this setup that was not finished, and before the mark an
+        // empty one.
+        if present(&self.next, true)?
+            && (!remove || present(&self.programs, true)?)
+            && !present(&self.next.join(MARKER), false)?
+            && at(&self.next, fs::read_dir(&self.next))?.next().is_some()
+            && other_programs(&self.next, bundle, pin)?
+        {
+            tree(&self.next, 0, false)?;
+            let old = beside(&self.programs, date)?;
+            moved(&self.next, &old, fs::rename(&self.next, &old))?;
+            kept.push(old);
+        }
+        self.clean()?;
+        Ok(kept)
+    }
+
     fn clean(&self) -> io::Result<()> {
         if present(&self.pending, false)? {
             at(&self.pending, fs::remove_file(&self.pending))?;
@@ -698,7 +1009,9 @@ impl Layout {
             }
             return Ok(());
         }
-        no_running_yard(Path::new("/proc"))
+        // sudo names the user who asked for it.
+        let caller = env::var("SUDO_UID").unwrap_or_else(|_| euid().to_string());
+        no_running_yard(Path::new("/proc"), &caller)
     }
     fn entry_loaded(&self) -> io::Result<bool> {
         #[cfg(test)]
@@ -717,7 +1030,8 @@ impl Layout {
         parser("-R", b"profile sandyard { }\n")
     }
 
-    fn run(&self, remove: bool, bundle: &Path) -> io::Result<()> {
+    /// Returns where an old rule or old programs that differ from this version's are kept.
+    fn run(&self, remove: bool, bundle: &Path) -> io::Result<Vec<PathBuf>> {
         let had_programs = present(&self.programs, true)?;
         if had_programs {
             tree(&self.programs, 0, false)?;
@@ -735,7 +1049,10 @@ impl Layout {
         let pin = NONO_BINARY_SHA256;
         #[cfg(test)]
         let pin = self.test.as_ref().map_or(pin, |t| t.pin.as_str());
+        let date = today();
+        let mut kept = Vec::new();
         let mut done = Vec::new();
+        let mut saved = None;
         let steps = if remove { REMOVE } else { INSTALL };
         for &step in steps {
             let result = (|| {
@@ -744,7 +1061,7 @@ impl Layout {
                     CloseEntry if entry => self.policy("-r", BLOCK_ENTRY)?,
                     Recheck => self.idle()?,
                     UnloadEntry if entry => self.unload_entry()?,
-                    Clean => self.clean()?,
+                    Clean => kept.extend(self.clean_keeping(bundle, pin, &date, remove, None)?),
                     Build => stage(bundle, &self.programs, &self.next, pin)?,
                     Exchange => publish(&self.next, &self.programs, had_programs)?,
                     Write => {
@@ -766,6 +1083,9 @@ impl Layout {
                         at(&self.pending, file.sync_all())?;
                         if at(&self.pending, fs::read(&self.pending))? != RULE {
                             return Err(io::Error::other("Damaged AppArmor rule"));
+                        }
+                        if !is_this_rule(old) {
+                            saved = Some(save_rule(&self.rule, &date, old)?);
                         }
                     }
                     Publish => publish(&self.pending, &self.rule, had_rule)?,
@@ -813,6 +1133,13 @@ impl Layout {
                     if done.contains(&Clean) {
                         self.clean()?;
                     }
+                    // Only this attempt's copy is redundant after restoration.
+                    // If rollback failed, keep it for recovery.
+                    if let Some(path) = &saved
+                        && policy_file(&self.rule, false)?.as_deref() == Some(old)
+                    {
+                        at(path, fs::remove_file(path))?;
+                    }
                     Ok(())
                 };
                 return Err(match rollback() {
@@ -825,10 +1152,14 @@ impl Layout {
             if let Some(t) = &self.test
                 && t.stop == Some(step)
             {
-                return Ok(());
+                return Ok(kept);
             }
         }
-        self.clean()
+        if !remove {
+            kept.extend(self.clean_keeping(bundle, pin, &date, false, saved)?);
+        }
+        self.clean()?;
+        Ok(kept)
     }
 }
 
@@ -862,6 +1193,8 @@ mod tests {
         pub text: RefCell<Option<Vec<u8>>>,
         pub stop: Option<Step>,
         pub fail: Cell<Option<Step>>,
+        /// The rule at `pending` cannot be read where setup decides whether to keep it.
+        pub unreadable: Cell<bool>,
     }
     impl Trial {
         pub fn policy(&self, action: &str, bytes: &[u8]) -> io::Result<()> {
@@ -931,6 +1264,7 @@ mod tests {
                 text: RefCell::new(None),
                 stop: None,
                 fail: Cell::new(None),
+                unreadable: Cell::new(false),
             }),
         };
         (dir, layout)
@@ -999,6 +1333,304 @@ mod tests {
             }
         }
     }
+    /// A rule that the owner has changed and programs of another version are kept beside, under
+    /// a name with the date, and setup says so before the password question. `--remove` leaves
+    /// them and names them. The control: the same version again keeps nothing.
+    #[test]
+    fn a_rule_or_folder_that_differs_is_kept_beside_and_named() {
+        let (dir, layout) = fixture();
+        let base = dir.path();
+        let pin = layout.test.as_ref().unwrap().pin.clone();
+        let date = today();
+        assert_eq!(layout.run(false, base).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(layout.replaced(base, &pin, &date), Vec::<String>::new());
+        assert_eq!(layout.run(false, base).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(layout.kept(), Vec::<String>::new());
+
+        let adjusted = [RULE, b"\n# adjusted by the owner\n"].concat();
+        write(&layout.rule, &adjusted);
+        fs::write(base.join(WALL), "updated").unwrap();
+        let old_rule = base.join(format!(".rule.old-{date}"));
+        let old_programs = base.join(format!(".programs.old-{date}"));
+        let said = layout.replaced(base, &pin, &date);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains(&format!("{old_rule:?}")), "{said:?}");
+        assert!(said[1].contains(&format!("{old_programs:?}")), "{said:?}");
+        assert!(
+            said.iter().all(|line| line.contains("Setup replaces it")),
+            "{said:?}"
+        );
+        let kept = layout.run(false, base).unwrap();
+        assert_eq!(kept, [old_rule.clone(), old_programs.clone()]);
+        assert_eq!(fs::read(&old_rule).unwrap(), adjusted);
+        assert_eq!(fs::read(old_programs.join(WALL)).unwrap(), WALL.as_bytes());
+        verify(&layout, true);
+        // A second one of the same day gets a number.
+        write(&layout.rule, &adjusted);
+        let kept = layout.run(false, base).unwrap();
+        assert_eq!(kept, [base.join(format!(".rule.old-{date}-2"))]);
+        // The same version once more keeps nothing, and a third one that differs its own copy.
+        assert_eq!(layout.run(false, base).unwrap(), Vec::<PathBuf>::new());
+        write(&layout.rule, &adjusted);
+        let kept = layout.run(false, base).unwrap();
+        assert_eq!(kept, [base.join(format!(".rule.old-{date}-3"))]);
+        for old in [&old_rule, &base.join(format!(".rule.old-{date}-2"))] {
+            assert_eq!(fs::read(old).unwrap(), adjusted);
+        }
+
+        let named = layout.kept();
+        assert_eq!(named.len(), 4, "{named:?}");
+        assert!(
+            named
+                .iter()
+                .all(|line| line.contains("does not put it back"))
+        );
+        layout.run(true, base).unwrap();
+        verify(&layout, false);
+        assert!(old_rule.exists() && old_programs.join(WALL).exists());
+    }
+
+    #[test]
+    fn an_edited_rule_is_safe_before_the_exchange_even_if_the_previous_setup_cleans_up() {
+        for step in [Write, Publish] {
+            let (dir, mut layout) = fixture();
+            layout.run(false, dir.path()).unwrap();
+            let adjusted = [RULE, b"\n# local edit\n"].concat();
+            write(&layout.rule, &adjusted);
+            let old = beside(&layout.rule, &today()).unwrap();
+            layout.test.as_mut().unwrap().stop = Some(step);
+            layout.run(false, dir.path()).unwrap();
+            assert_eq!(
+                fs::read(&layout.rule).unwrap(),
+                if step == Write { &adjusted[..] } else { RULE }
+            );
+            // 0.5 removes both staging places on the next setup.
+            layout.clean().unwrap();
+            assert_eq!(fs::read(&old).unwrap(), adjusted, "{step:?}");
+            assert_eq!(fs::metadata(&old).unwrap().mode() & 0o777, 0o644);
+        }
+    }
+
+    #[test]
+    fn no_place_for_the_dated_rule_leaves_the_edit_in_use() {
+        let (dir, layout) = fixture();
+        layout.run(false, dir.path()).unwrap();
+        let adjusted = [RULE, b"\n# local edit\n"].concat();
+        write(&layout.rule, &adjusted);
+        let date = today();
+        for _ in 1..100 {
+            write(&beside(&layout.rule, &date).unwrap(), b"previous");
+        }
+        let err = layout.run(false, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("Too many older copies"), "{err}");
+        assert_eq!(fs::read(&layout.rule).unwrap(), adjusted);
+        assert!(!layout.pending.exists() && !layout.next.exists());
+    }
+
+    /// An update promises to keep what it replaces. Interrupted once it has replaced the folder or
+    /// the rule, `--remove` keeps the old one beside it as well and names it. The controls: a
+    /// removal without an interruption, and the completion of an interrupted removal, keep
+    /// nothing.
+    #[test]
+    fn removal_after_an_interrupted_update_keeps_what_it_replaced() {
+        let adjusted = [RULE, b"\n# adjusted by the owner\n"].concat();
+        let date = today();
+        for step in [Exchange, Write, Publish, Load, Finish] {
+            let (dir, mut layout) = fixture();
+            let base = dir.path();
+            layout.run(false, base).unwrap();
+            write(&layout.rule, &adjusted);
+            fs::write(base.join(WALL), "updated").unwrap();
+            layout.test.as_mut().unwrap().stop = Some(step);
+            layout.run(false, base).unwrap();
+            layout.test.as_mut().unwrap().stop = None;
+            let kept = layout.run(true, base).unwrap();
+            verify(&layout, false);
+            let old_rule = base.join(format!(".rule.old-{date}"));
+            let old_programs = base.join(format!(".programs.old-{date}"));
+            let replaced_rule = matches!(step, Publish | Load | Finish);
+            let expected = match replaced_rule {
+                true => vec![old_rule.clone(), old_programs.clone()],
+                false => vec![old_programs.clone()],
+            };
+            assert_eq!(kept, expected, "{step:?}");
+            if replaced_rule {
+                assert_eq!(fs::read(&old_rule).unwrap(), adjusted, "{step:?}");
+            }
+            assert_eq!(
+                fs::read(old_programs.join(WALL)).unwrap(),
+                WALL.as_bytes(),
+                "{step:?}"
+            );
+        }
+        for stop in [None, Some(HideRule), Some(HidePrograms)] {
+            let (dir, mut layout) = fixture();
+            let base = dir.path();
+            layout.run(false, base).unwrap();
+            write(&layout.rule, &adjusted);
+            fs::write(base.join(WALL), "updated").unwrap();
+            layout.test.as_mut().unwrap().stop = stop;
+            assert_eq!(layout.run(true, base).unwrap(), Vec::<PathBuf>::new());
+            layout.test.as_mut().unwrap().stop = None;
+            assert_eq!(layout.run(true, base).unwrap(), Vec::<PathBuf>::new());
+            verify(&layout, false);
+            assert_eq!(kept_beside(&layout.rule), Vec::<PathBuf>::new(), "{stop:?}");
+            assert_eq!(kept_beside(&layout.programs), Vec::<PathBuf>::new());
+        }
+    }
+
+    /// Before the password question setup has said that it keeps the old rule and the old folder.
+    /// When it cannot read the old rule at the end, it leaves it where it is and says so, and the
+    /// next setup keeps it. An old folder without the helper is kept as well.
+    #[test]
+    fn what_setup_said_it_keeps_is_kept_also_when_unreadable_or_incomplete() {
+        let (dir, layout) = fixture();
+        let base = dir.path();
+        let pin = layout.test.as_ref().unwrap().pin.clone();
+        let date = today();
+        let old_rule = base.join(format!(".rule.old-{date}"));
+        let old_programs = base.join(format!(".programs.old-{date}"));
+        layout.run(false, base).unwrap();
+        let adjusted = [RULE, b"\n# adjusted by the owner\n"].concat();
+        write(&layout.rule, &adjusted);
+        fs::write(base.join(WALL), "updated").unwrap();
+        assert_eq!(layout.replaced(base, &pin, &date).len(), 2);
+        let t = layout.test.as_ref().unwrap();
+        t.unreadable.set(true);
+        let e = layout.run(false, base).unwrap_err().to_string();
+        assert!(e.contains(&format!("{:?}", layout.pending)), "{e}");
+        assert!(e.contains("os error 5"), "{e}");
+        assert!(e.contains("leaves it where it is"), "{e}");
+        assert_eq!(fs::read(&layout.pending).unwrap(), adjusted);
+        assert_eq!(fs::read(&old_rule).unwrap(), adjusted);
+        t.unreadable.set(false);
+        let kept = layout.run(false, base).unwrap();
+        assert_eq!(kept, [old_rule.clone(), old_programs.clone()]);
+        assert_eq!(fs::read(&old_rule).unwrap(), adjusted);
+        assert_eq!(fs::read(old_programs.join(WALL)).unwrap(), WALL.as_bytes());
+        verify(&layout, true);
+
+        let (dir, layout) = fixture();
+        let base = dir.path();
+        let old_programs = base.join(format!(".programs.old-{date}"));
+        layout.run(false, base).unwrap();
+        fs::remove_file(layout.programs.join(WALL)).unwrap();
+        write(&layout.programs.join("nono"), b"older nono");
+        let said = layout.replaced(base, &pin, &date);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&format!("{old_programs:?}")), "{said:?}");
+        let kept = layout.run(false, base).unwrap();
+        assert_eq!(kept, vec![old_programs.clone()]);
+        assert_eq!(fs::read(old_programs.join("nono")).unwrap(), b"older nono");
+        assert!(!old_programs.join(WALL).exists());
+    }
+
+    /// Before the password question the rule and the folder are root's. The look takes them all
+    /// the same, follows no link, and says when it cannot read one. The control: the look of the
+    /// installation itself refuses a file of another owner.
+    #[test]
+    fn the_look_before_the_password_reads_what_root_owns() {
+        let (dir, mut layout) = fixture();
+        let base = dir.path();
+        let pin = layout.test.as_ref().unwrap().pin.clone();
+        let date = today();
+        // A file of root that everybody can read, as the rule of an older version is: one name,
+        // no link. `/usr/bin/env` is no such file on Ubuntu 26.04, and the look rightly refuses it
+        // there.
+        let of_root = Path::new("/usr/lib/os-release");
+        let info = fs::symlink_metadata(of_root).unwrap();
+        assert!(
+            info.is_file() && info.nlink() == 1 && info.mode() & 0o022 == 0,
+            "{info:?}"
+        );
+        let owner = info.uid();
+        layout.rule = of_root.to_owned();
+        let said = layout.replaced(base, &pin, &date);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("The rule \"/usr/lib/os-release\" differs"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains(&format!("\"/usr/lib/.os-release.old-{date}\"")),
+            "{said:?}"
+        );
+        if owner != euid() {
+            assert!(protected(of_root, false).is_err());
+        }
+        // A link is not followed.
+        let link = base.join("link");
+        symlink(of_root, &link).unwrap();
+        layout.rule = link;
+        assert_eq!(layout.replaced(base, &pin, &date), Vec::<String>::new());
+        // One that cannot be read is named.
+        let closed = base.join("closed");
+        write(&closed, b"old rule");
+        fs::set_permissions(&closed, Permissions::from_mode(0o000)).unwrap();
+        layout.rule = closed.clone();
+        let said = layout.replaced(base, &pin, &date);
+        if File::open(&closed).is_err() {
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].starts_with("Setup cannot look at the rule"),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_program_makes_the_preview_conditional() {
+        let (dir, layout) = fixture();
+        let base = dir.path();
+        layout.run(false, base).unwrap();
+        let pin = &layout.test.as_ref().unwrap().pin;
+        let preview = || layout.replaced(base, pin, &today());
+        let installed = layout.programs.join("nono");
+        assert!(preview().is_empty());
+        fs::set_permissions(&installed, Permissions::from_mode(0o000)).unwrap();
+        if euid() != 0 {
+            assert_eq!(
+                File::open(&installed).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let lines = preview();
+            assert_eq!(lines.len(), 1);
+            assert!(
+                lines[0].starts_with("Setup cannot look at the folder"),
+                "{lines:?}"
+            );
+            assert!(lines[0].contains("If it differs"), "{lines:?}");
+        }
+        fs::set_permissions(&installed, Permissions::from_mode(0o700)).unwrap();
+        assert!(preview().is_empty());
+        assert!(layout.run(false, base).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_parser_refusals_do_not_accumulate_dated_rules() {
+        let (dir, layout) = fixture();
+        let base = dir.path();
+        layout.run(false, base).unwrap();
+        let edit = [RULE, b"\n# local edit\n"].concat();
+        let previous = beside(&layout.rule, &today()).unwrap();
+        write(&previous, &edit);
+        write(&layout.rule, &edit);
+        for _ in 0..3 {
+            layout.test.as_ref().unwrap().fail.set(Some(Load));
+            let error = layout.run(false, base).unwrap_err();
+            assert_eq!(error.to_string(), "parser refused");
+            assert_eq!(fs::read(&layout.rule).unwrap(), edit);
+            assert_eq!(kept_beside(&layout.rule), std::slice::from_ref(&previous));
+            assert_eq!(fs::read(&previous).unwrap(), edit);
+            assert!(!layout.pending.exists() && !layout.next.exists());
+        }
+        let saved = layout.run(false, base).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_ne!(saved[0], previous);
+        assert_eq!(fs::read(&saved[0]).unwrap(), edit);
+        assert_eq!(fs::read(&layout.rule).unwrap(), RULE);
+    }
+
     #[test]
     fn rollback_after_parser_or_disk_failure() {
         for existing in [true, false] {
@@ -1161,21 +1793,45 @@ mod tests {
         fs::create_dir_all(&attr).unwrap();
         let path = attr.join("current");
         fs::write(&path, "unconfined\n").unwrap();
-        no_running_yard(dir.path()).unwrap();
+        no_running_yard(dir.path(), "1000").unwrap();
         fs::write(&path, "").unwrap();
-        let err = no_running_yard(dir.path()).unwrap_err().to_string();
+        let err = no_running_yard(dir.path(), "1000").unwrap_err().to_string();
         assert!(
             err.contains("PID 42") && err.contains("Empty process label"),
             "{err}"
         );
         fs::remove_file(&path).unwrap();
-        let err = no_running_yard(dir.path()).unwrap_err().to_string();
+        let err = no_running_yard(dir.path(), "1000").unwrap_err().to_string();
         assert!(
             err.contains("PID 42") && err.contains("os error 2"),
             "{err}"
         );
         fs::rename(dir.path().join("42"), dir.path().join("gone")).unwrap();
-        no_running_yard(dir.path()).unwrap();
+        no_running_yard(dir.path(), "1000").unwrap();
+    }
+
+    #[test]
+    fn a_yard_of_another_user_is_named_as_such() {
+        let (dir, _) = fixture();
+        let process = dir.path().join("42");
+        fs::create_dir_all(process.join("attr")).unwrap();
+        fs::write(process.join("attr/current"), "sandyard-wall (enforce)\n").unwrap();
+        fs::write(
+            process.join("status"),
+            "Name:\tbwrap\nUid:\t1001\t1001\t1001\t1001\n",
+        )
+        .unwrap();
+        let said = |caller| no_running_yard(dir.path(), caller).unwrap_err().to_string();
+        assert_eq!(
+            said("1001"),
+            "Process 42 of user 1001 uses Sandyard. Wait for a check to finish. For a running \
+             yard, use `sandyard stop --run NAME`. Then try again."
+        );
+        assert_eq!(
+            said("1000"),
+            "Process 42 of user 1001 uses Sandyard. It belongs to another user, who must stop it, \
+             or wait until it ends. Then try again."
+        );
     }
 
     #[test]
@@ -1221,7 +1877,7 @@ mod tests {
             error.to_string().starts_with(&format!("{missing:?}: ")),
             "{error}"
         );
-        let error = no_running_yard(&missing).unwrap_err().to_string();
+        let error = no_running_yard(&missing, "1000").unwrap_err().to_string();
         assert!(error.starts_with(&format!("{missing:?}: ")), "{error}");
         fs::remove_file(dir.path().join(WALL)).unwrap();
         let error = layout.run(false, dir.path()).unwrap_err().to_string();
@@ -1302,6 +1958,56 @@ mod tests {
             removal.hint.as_deref(),
             Some("Install the sudo package, then run `sandyard setup --remove` again.")
         );
+    }
+
+    #[test]
+    fn a_missing_apparmor_parser_names_its_package() {
+        let missing = || {
+            at(
+                PARSER,
+                Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)),
+            )
+        };
+        let refusal = setup_failed(missing().unwrap_err(), false);
+        assert_eq!(refusal.kind, RefusalKind::SetupFailed);
+        assert_eq!(
+            refusal.message,
+            "Setup needs `apparmor_parser` at /usr/sbin/apparmor_parser, and that program is missing."
+        );
+        assert_eq!(
+            refusal.hint.as_deref(),
+            Some(
+                "Install the package apparmor (`sudo apt-get install apparmor`), then run \
+                 `sandyard setup` again."
+            )
+        );
+        // The same error from another program keeps the general words.
+        let other = at(
+            "/usr/sbin/other",
+            Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)),
+        );
+        let refusal = setup_failed(other.unwrap_err(), false);
+        assert!(refusal.message.starts_with("Setup failed: "), "{refusal:?}");
+    }
+
+    /// Without the parser, setup stops before the password question, with the error that
+    /// [`setup_failed`] turns into the advice with the package. The controls: `--remove` and a
+    /// computer with the parser go on to the question.
+    #[test]
+    fn a_missing_apparmor_parser_is_named_before_the_password() {
+        let (dir, _) = fixture();
+        let enabled = dir.path().join("enabled");
+        let profiles = dir.path().join("apparmor/profiles");
+        fs::write(&enabled, "Y\n").unwrap();
+        fs::create_dir(profiles.parent().unwrap()).unwrap();
+        fs::write(&profiles, "").unwrap();
+        let apparmor = [enabled.as_path(), profiles.as_path()];
+        let missing = dir.path().join("apparmor_parser");
+        let e = before_password(false, apparmor, &missing).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().starts_with(&format!("{missing:?}: ")), "{e}");
+        before_password(true, apparmor, &missing).unwrap();
+        before_password(false, apparmor, &dir.path().join(WALL)).unwrap();
     }
 
     #[test]

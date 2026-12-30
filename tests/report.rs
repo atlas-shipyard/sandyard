@@ -58,6 +58,7 @@ fn summary(p: &Path, base: &str) -> HandoverSummary {
         worktrees: Default::default(),
         left: Default::default(),
         unpacked_bytes: 4,
+        folder_mark: String::new(),
     }
 }
 fn read(p: &Path, base: &str) -> ReviewReport {
@@ -86,6 +87,162 @@ fn risk(report: &ReviewReport, kind: RiskCategory, path: &str) -> Option<(String
         let details: Vec<_> = r.details.iter().map(ToString::to_string).collect();
         (details.join(", "), r.commit_count)
     })
+}
+
+#[test]
+fn agent_start_files_are_named_as_risks_on_add_and_change() {
+    let (temp, mut base) = fixture();
+    let p = temp.path();
+    let names = [
+        (
+            AgentSetting,
+            "AGENTS.md",
+            "Agents can read this as instructions",
+        ),
+        (Executable, ".venv/bin/python", "OMP can start this program"),
+        (
+            AgentSetting,
+            "CLAUDE.local.md",
+            "Claude can read this as instructions",
+        ),
+        (
+            AgentSetting,
+            "CLAUDE.md",
+            "Claude can read this as instructions",
+        ),
+    ];
+    for text in ["new", "changed"] {
+        for (_, path, _) in names {
+            put(p, path, text);
+        }
+        put(p, ".venv/bin/python-old", text);
+        put(p, "notes/CLAUDE.local.md.old", text);
+        let head = commit(p, text);
+        let report = read(p, &base);
+        let shown = format_review_report(&report);
+        for (kind, path, detail) in names {
+            assert_eq!(
+                risk(&report, kind, path),
+                Some((detail.into(), 1)),
+                "{shown}"
+            );
+            assert!(
+                shown.contains(&format!("\"{path}\" ({detail}, 1 commit)")),
+                "{shown}"
+            );
+        }
+        assert!(risk(&report, Executable, ".venv/bin/python-old").is_none());
+        assert!(risk(&report, AgentSetting, "notes/CLAUDE.local.md.old").is_none());
+        base = head;
+    }
+    for (_, path, _) in names {
+        fs::remove_file(p.join(path)).unwrap();
+    }
+    commit(p, "removed");
+    let removed = format_review_report(&read(p, &base));
+    for (_, _, detail) in names {
+        assert!(!removed.contains(detail), "{removed}");
+    }
+}
+
+#[test]
+fn a_link_above_the_program_of_omp_is_named_as_a_risk() {
+    const THROUGH: &str = "OMP can start a program through this link";
+    for (at, to, program) in [
+        (".venv", "tools", "tools/bin/python"),
+        (".venv/bin", "../tools", "tools/python"),
+    ] {
+        let (temp, base) = fixture();
+        let p = temp.path();
+        put(p, program, "other program");
+        link(p, at, to);
+        // The path that OMP starts leads to the program in the other folder.
+        assert_eq!(text_at(p, ".venv/bin/python"), "other program", "{at}");
+        let added = commit(p, "a link");
+        let report = read(p, &base);
+        let shown = format_review_report(&report);
+        assert_eq!(
+            risk(&report, Executable, at),
+            Some((THROUGH.into(), 1)),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("\"{at}\" ({THROUGH}, 1 commit)")),
+            "{shown}"
+        );
+        // What is said about a `.venv` without this stays.
+        assert!(risk(&report, DependencyFolder, ".venv").is_some());
+
+        // A changed link is named too, also when it leaves the project.
+        link(p, at, "../../elsewhere");
+        let changed = commit(p, "another end");
+        let report = read(p, &added);
+        assert_eq!(risk(&report, Executable, at), Some((THROUGH.into(), 1)));
+        assert_eq!(links(&report), [at]);
+
+        fs::remove_file(p.join(at)).unwrap();
+        commit(p, "removed");
+        let removed = format_review_report(&read(p, &changed));
+        assert!(!removed.contains(THROUGH), "{removed}");
+    }
+
+    // Folders without the program, and links in other places, give no line.
+    let (temp, base) = fixture();
+    let p = temp.path();
+    put(p, ".venv/bin/activate", "");
+    put(p, ".venv/lib/module.py", "");
+    link(p, "sub/.venv", "../tools");
+    link(p, ".venv-old", "tools");
+    link(p, ".venv/lib64", "lib");
+    commit(p, "ordinary folders");
+    let report = read(p, &base);
+    let shown = format_review_report(&report);
+    assert!(!shown.contains(THROUGH), "{shown}");
+    assert!(report.risks.iter().all(|r| r.category != Executable));
+}
+
+#[test]
+fn a_later_change_behind_an_omp_link_is_a_startup_risk() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    link(p, ".venv", "tools");
+    link(p, "tools/bin", "../versions/current");
+    link(p, "versions/current/python", "../python3");
+    put(p, "versions/python3", "first");
+    let base = commit(p, "links already on the branch");
+    assert_eq!(text_at(p, ".venv/bin/python"), "first");
+    put(p, "versions/python3", "second");
+    commit(p, "replace the program");
+    put(p, "versions/python3", "third");
+    put(p, "versions/python3-old", "unrelated");
+    let tip = commit(p, "replace it again");
+    assert_eq!(text_at(p, ".venv/bin/python"), "third");
+    // The reviewed tree decides, even if the worktree has a different link now.
+    link(p, ".venv", "elsewhere");
+    let report = read(p, &base);
+    let detail = "OMP can start this program through .venv/bin/python";
+    assert_eq!(
+        risk(&report, Executable, "versions/python3"),
+        Some((detail.into(), 2))
+    );
+    assert!(
+        report
+            .risks
+            .iter()
+            .any(|r| r.path.as_str() == "versions/python3" && r.runs_itself)
+    );
+    assert!(risk(&report, Executable, "versions/python3-old").is_none());
+    assert!(risk(&report, Executable, ".venv").is_none());
+
+    link(p, ".venv", "tools");
+    link(p, "tools/bin", "../other");
+    commit(p, "redirect the second link");
+    let report = read(p, &tip);
+    assert_eq!(
+        risk(&report, Executable, "tools/bin"),
+        Some(("OMP can start a program through this link".into(), 1))
+    );
+    assert!(risk(&report, Executable, "versions/python3").is_none());
 }
 
 /// `diff` says this whenever the owner has taken something back.
@@ -198,6 +355,42 @@ fn files_that_the_owner_has_taken_back_are_named() {
          tell whether the agent's work has something of them:\n  {old}\n{NOT_ALL}"
     );
     assert_eq!(shown(), deleted);
+}
+
+#[test]
+fn each_restored_empty_file_matches_only_its_own_name() {
+    for unrelated in [false, true] {
+        let (temp, base) = fixture();
+        let p = temp.path();
+        let names = ["a/__init__.py", "b/__init__.py"];
+        for name in names {
+            put(p, name, "");
+        }
+        let old = commit(p, "markers");
+        git(p, &["reset", "-q", "--hard", &base]);
+        if unrelated {
+            put(p, "unchanged", "");
+        }
+        let base = commit(p, "without markers");
+        for name in names {
+            put(p, name, "");
+        }
+        put(p, "another empty file", "");
+        commit(p, "restored");
+        let mut handover = summary(p, &base);
+        handover.given.push(old.clone());
+        let found = build_review_report(&handover, "main").unwrap().taken_back;
+        assert!(found.commits.is_empty());
+        let restored: Vec<_> = found
+            .files
+            .iter()
+            .map(|(path, source)| {
+                assert_eq!(source.oid, old);
+                path.as_str()
+            })
+            .collect();
+        assert_eq!(restored, names, "unrelated file in base: {unrelated}");
+    }
 }
 
 /// The owner has taken back three commits and changed another line of the same file. The agent makes
@@ -406,6 +599,99 @@ fn quotes_in_the_patch_stay_as_they_are() {
     assert!(!out.contains(['\x1b', '\u{202e}']), "{out}");
 }
 
+/// The line of Sandyard above the patch.
+const SHOWN_TWICE: &str = r"Every backslash in the patch below is shown twice: read `\\` as one `\`. A single `\` begins an escape, such as `\x1b` for a control character.";
+
+#[test]
+fn a_doubled_backslash_is_announced_above_the_patch_where_no_work_can_say_it() {
+    let (temp, base) = fixture();
+    let p = temp.path();
+    // The words of the line, once as they are and once so that they would look right when doubled.
+    let halved = SHOWN_TWICE.replace(r"\\", r"\");
+    let without = SHOWN_TWICE.replace('\\', "");
+    let said = |out: &str| -> Vec<usize> {
+        let own = "Every backslash in the patch";
+        let lines = out.lines().enumerate();
+        lines
+            .filter(|(_, line)| line.starts_with(own))
+            .map(|(n, _)| n)
+            .collect()
+    };
+
+    // The control: a carriage return is shown as an escape, and Git has a word of its own about the
+    // end of the file, but no backslash of the work was doubled. So there is no such line, whatever
+    // the work says.
+    put(p, "plain", format!("{without}\n\r{without}"));
+    commit(p, &format!("{without}\n\n{without}\n"));
+    let out = full(p, &read(p, &base));
+    assert!(out.contains(&format!("\n+{without}\n")), "{out}");
+    let end = format!("\n+\\r{without}\n\\\\ No newline at end of file\n");
+    assert!(out.contains(&end), "{out}");
+    assert_eq!(said(&out), [0; 0], "{out}");
+
+    // One backslash, in the last line of the work.
+    put(
+        p,
+        "code.py",
+        format!("{}print('a\\b')\n", "x\n".repeat(100_000)),
+    );
+    let head = commit(p, "code");
+    let out = full(p, &read(p, &base));
+    assert!(out.contains("\n+print('a\\\\b')\n"));
+    let border = format!("==== The report ends here. Below are the commits up to {head} ====");
+    let lines: Vec<_> = out.lines().collect();
+    let at = lines.iter().position(|line| *line == border).unwrap();
+    assert_eq!(lines[at - 1], SHOWN_TWICE);
+    assert_eq!(said(&out), [at - 1]);
+
+    // The work says the same words everywhere that it can: they never stand alone in a line.
+    for text in [SHOWN_TWICE, &halved] {
+        put(p, text.replace('/', " "), format!("{text}\n"));
+        put(p, "copy", format!("{text}\n{text}"));
+        let author = format!("user.name={text}");
+        git(p, &["add", "-A"]);
+        let message = format!("{text}\n\n{text}\n{text}");
+        git(p, &["-c", &author, "commit", "-qm", &message]);
+    }
+    let out = full(p, &read(p, &base));
+    let lines: Vec<_> = out.lines().collect();
+    let borders = |line: &&str| line.starts_with("==== The report ends here.");
+    let at = lines.iter().position(borders).unwrap();
+    assert_eq!(lines.iter().filter(|line| **line == SHOWN_TWICE).count(), 1);
+    assert_eq!((lines[at - 1], said(&out)), (SHOWN_TWICE, vec![at - 1]));
+    assert!(out.contains(&format!("\n+{}\n", SHOWN_TWICE.replace('\\', r"\\"))));
+}
+
+#[test]
+fn the_backslash_note_counts_only_the_context_that_git_shows() {
+    let (temp, _) = fixture();
+    let p = temp.path();
+    let start = "  one\\two\nfirst\nsecond\nthird\n";
+    put(p, "notes", start);
+    let base = commit(p, "base");
+
+    // Just outside the three lines of context. The escape for a real control character
+    // in the added line must not trigger the note either.
+    let body = format!("{start}new\x1b\n");
+    put(p, "notes", &body);
+    let next = commit(p, "append");
+    let out = full(p, &read(p, &base));
+    assert!(
+        out.contains("\n first\n second\n third\n+new\\x1b\n"),
+        "{out}"
+    );
+    assert!(!out.contains('\x1b'));
+    assert!(!out.contains("one\\\\two"), "{out}");
+    assert!(!out.contains(SHOWN_TWICE), "{out}");
+
+    // Change a line closer to the top. Only unchanged context has a backslash.
+    put(p, "notes", body.replace("third", "three"));
+    commit(p, "edit");
+    let out = full(p, &read(p, &next));
+    assert!(out.contains("\n   one\\\\two\n"), "{out}");
+    assert!(out.contains(SHOWN_TWICE), "{out}");
+}
+
 #[test]
 fn five_thousand_risks_are_counted() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
@@ -482,6 +768,7 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&yard, fs::Permissions::from_mode(0o700)).unwrap();
     let mut summary = summary(p, &base);
+    summary.folder_mark = "a".repeat(32);
     let meta = CopyMetadata {
         offers: Vec::new(),
         review: None,
@@ -502,11 +789,13 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
         given: vec![],
         taken_over: vec![],
         told: vec![],
+        finished_review: None,
         uncommitted_excluded: vec![],
         secret_warnings: vec![],
         has_submodules: false,
         has_git_lfs: false,
         neutral_author: false,
+        last_run: None,
     };
     write_copy_metadata(&path, &meta).unwrap();
     let mut buf = vec![];
@@ -515,6 +804,19 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
     let head = &summary.head_commit;
     assert!(review_matches(&seen, head));
     assert!(!review_matches(&seen, &meta.base_commit));
+    // Only for `ls`, which compares its mark with the one that the folder has from the beginning. No
+    // review counts because of it.
+    let shown = FinishedReview {
+        copy: "metadata".into(),
+        branch: "main".into(),
+        end: head.clone(),
+        mark: summary.folder_mark.clone(),
+    };
+    assert_eq!(seen.finished_review.as_ref(), Some(&shown));
+    let not_reviewed = CopyMetadata {
+        finished_review: Some(shown.clone()),
+        ..meta.clone()
+    };
     seen.branch = "side".into();
     assert!(!review_matches(&seen, head));
     seen.branch = meta.branch.clone();
@@ -523,11 +825,11 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
     let mut short = vec![0; buf.len() - 1];
     let err = show_and_record(&path, &summary, &mut short.as_mut_slice()).unwrap_err();
     assert!(err.message.contains("failed to write whole buffer"));
-    assert_eq!(read_copy_metadata(&path).unwrap(), meta);
+    assert_eq!(read_copy_metadata(&path).unwrap(), not_reviewed);
     let err = show_and_record(&path, &summary, &mut BrokenFlush(false)).unwrap_err();
     assert!(err.message.contains("closed at flush"), "{err:?}");
     assert_eq!(err.code, "output-failed");
-    assert_eq!(read_copy_metadata(&path).unwrap(), meta);
+    assert_eq!(read_copy_metadata(&path).unwrap(), not_reviewed);
 
     // Another handover than the one that this copy began with.
     let other = CopyMetadata {
@@ -554,9 +856,20 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
     assert!(out.is_empty());
     assert_eq!(read_copy_metadata(&path).unwrap(), newer);
     summary.head_commit = summary.base_commit.clone();
+    summary.folder_mark = "b".repeat(32);
     show_and_record(&path, &summary, &mut out).unwrap();
     assert!(out.starts_with(b"No new commits\n"));
-    assert_eq!(read_copy_metadata(&path).unwrap(), newer);
+    // Nothing to land, and `ls` knows that it is nothing.
+    let nothing = FinishedReview {
+        end: newer.base_commit.clone(),
+        mark: summary.folder_mark.clone(),
+        ..shown.clone()
+    };
+    let expected = CopyMetadata {
+        finished_review: Some(nothing),
+        ..newer
+    };
+    assert_eq!(read_copy_metadata(&path).unwrap(), expected);
 }
 
 #[test]
@@ -1819,6 +2132,48 @@ fn one_git_process_reads_ten_thousand_commits() {
     assert!(time.as_secs() < 8, "{time:?}");
 }
 
+/// A time limit that also holds on a slow computer: the time of 50,000 files is compared with that
+/// of 10,000. A reading that grows with the files is about five times as long, one that grows with
+/// their square 25 times.
+#[test]
+fn fifty_thousand_new_files_are_read_fast() {
+    let read_new_files = |count: usize| {
+        let (temp, base) = fixture();
+        let p = temp.path();
+        let files = (0..count).map(|n| {
+            let name = match n % 5 {
+                0 => format!("src/m{}/f{n}.rs", n / 1000),
+                1 => format!("a/b/c/d{}/e{n}.txt", n / 1000),
+                2 => format!("node_modules/p{n}/index.js"),
+                3 => format!(".github/workflows/w{n}.yml"),
+                _ => format!("docs/d{}/page{n}.md", n / 1000),
+            };
+            format!("M 100644 inline {name}\ndata 1\nx\n")
+        });
+        import(p, &base, std::iter::once(files.collect::<String>()));
+        // The shorter of two, so that a moment of another program counts less.
+        let time = (0..2)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let report = read(p, &base);
+                let time = start.elapsed();
+                assert_eq!(report.files_changed, count);
+                assert!(risk(&report, BuildScript, ".github/workflows/w3.yml").is_some());
+                time
+            })
+            .min()
+            .unwrap();
+        println!("{count} new files took {time:?}");
+        time
+    };
+    let few = read_new_files(10_000);
+    let many = read_new_files(50_000);
+    assert!(
+        many < few * 12,
+        "10,000 files took {few:?}, 50,000 {many:?}"
+    );
+}
+
 #[test]
 fn too_many_links_are_refused() {
     let refused = |commits: Vec<String>| {
@@ -1946,10 +2301,7 @@ fn a_renamed_file_shows_both_names_and_its_content() {
 #[test]
 fn diff_through_both_walls() {
     use sandyard::yards;
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+    if helpers::needs::skip_until_the_rule() {
         return;
     }
     if helpers::needs::skip(&[
@@ -2256,6 +2608,136 @@ fn admitted_files_are_named_before_every_other_danger() {
     let mut value = serde_json::to_value(summary(p, &base)).unwrap();
     value.as_object_mut().unwrap().remove("admitted").unwrap();
     assert!(serde_json::from_value::<HandoverSummary>(value).is_err());
+}
+
+/// An older commit of the owner had the admitted file, and the owner took it out. A merge with that
+/// commit as a parent holds it again, although no commit adds or changes it.
+#[test]
+fn admitted_files_that_a_merge_takes_from_an_older_commit_are_named() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let admitted = BTreeMap::from([(".env".to_owned(), vec![digest(b"SECRET=1\n")])]);
+    let named = |p: &Path, base: &str, head: &str| {
+        let mut handover = summary(p, base);
+        handover.head_commit = head.into();
+        handover.admitted = admitted.clone();
+        let report = build_review_report(&handover, "main").unwrap();
+        let items = report.admitted.iter();
+        let items = items.map(|item| {
+            let same_as = item.same_as.iter().map(ToString::to_string).collect();
+            (item.path.to_string(), same_as, item.commit_count)
+        });
+        items.collect::<Vec<(String, Vec<String>, usize)>>()
+    };
+    let row = |path: &str, same_as: &[&str], commits: usize| {
+        let same_as = same_as.iter().map(|name| name.to_string()).collect();
+        (path.to_owned(), same_as, commits)
+    };
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, ".env", "SECRET=1\n");
+    put(p, "copy", "SECRET=1\n");
+    put(p, "kept", "SECRET=1\n");
+    let old = commit(p, "old");
+    git(p, &["rm", "-q", ".env", "copy"]);
+    let base = commit(p, "base");
+    put(p, "work", "");
+    let work = commit(p, "work");
+    let merge = |tree: &str, parents: &[&str]| {
+        let parents = parents.iter().flat_map(|parent| ["-p", *parent]);
+        let words = ["commit-tree", tree, "-m", "merge"].into_iter();
+        git(p, &words.chain(parents).collect::<Vec<_>>())
+    };
+    let old_tree = format!("{old}^{{tree}}");
+    let both = vec![row(".env", &[], 1), row("copy", &[".env"], 1)];
+    for parents in [[&*work, &*old], [&*old, &*work]] {
+        assert_eq!(named(p, &base, &merge(&old_tree, &parents)), both);
+    }
+    // Removed again by a later commit: the merge still holds it.
+    let taken = merge(&old_tree, &[&work, &old]);
+    git(p, &["checkout", "-q", "--detach", &taken]);
+    git(p, &["rm", "-q", ".env", "copy"]);
+    let removed = commit(p, "removed");
+    assert_eq!(named(p, &base, &removed), both);
+    // The controls: a merge that keeps the tree of the work, and one with the base, whose file
+    // `kept` has the admitted content and is the owner's own.
+    let work_tree = format!("{work}^{{tree}}");
+    assert_eq!(named(p, &base, &merge(&work_tree, &[&work, &old])), vec![]);
+    git(p, &["checkout", "-q", "--detach", &base]);
+    put(p, "kept", "other\n");
+    let changed = commit(p, "change kept");
+    let base_tree = format!("{base}^{{tree}}");
+    let with_base = merge(&base_tree, &[&changed, &base]);
+    assert_eq!(named(p, &base, &with_base), vec![]);
+    // A commit of the agent adds it, and a merge with the base keeps it: counted once, as before.
+    git(p, &["checkout", "-q", "--detach", &work]);
+    put(p, ".env", "SECRET=1\n");
+    let added = commit(p, "add");
+    let kept = merge(&format!("{added}^{{tree}}"), &[&added, &base]);
+    assert_eq!(named(p, &base, &kept), vec![row(".env", &[], 1)]);
+}
+
+/// A commit of the agent adds a file with the content of one admitted file, and a merge with an
+/// older commit of the owner gives it the content of another. Both are named and both commits
+/// count, in either order of the parents. The control: a merge that keeps the file of the commit
+/// counts it once.
+#[test]
+fn a_merge_that_brings_another_admitted_content_names_both() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let admitted = BTreeMap::from([
+        ("one.txt".to_owned(), vec![digest(b"SECRET=1\n")]),
+        ("two.txt".to_owned(), vec![digest(b"SECRET=2\n")]),
+    ]);
+    let named = |p: &Path, base: &str, head: &str| {
+        let mut handover = summary(p, base);
+        handover.head_commit = head.into();
+        handover.admitted = admitted.clone();
+        let report = build_review_report(&handover, "main").unwrap();
+        let items = report.admitted.iter();
+        let items = items.map(|item| {
+            let same_as = item.same_as.iter().map(ToString::to_string).collect();
+            (item.path.to_string(), same_as, item.commit_count)
+        });
+        items.collect::<Vec<(String, Vec<String>, usize)>>()
+    };
+    let row = |path: &str, same_as: &[&str], commits: usize| {
+        let same_as = same_as.iter().map(|name| name.to_string()).collect();
+        (path.to_owned(), same_as, commits)
+    };
+    let (temp, _) = fixture();
+    let p = temp.path();
+    put(p, "copy", "SECRET=2\n");
+    let old = commit(p, "old");
+    git(p, &["rm", "-q", "copy"]);
+    let base = commit(p, "base");
+    put(p, "copy", "SECRET=1\n");
+    let work = commit(p, "work");
+    let merge = |tree: &str, parents: &[&str]| {
+        let parents = parents.iter().flat_map(|parent| ["-p", *parent]);
+        let words = ["commit-tree", tree, "-m", "merge"].into_iter();
+        git(p, &words.chain(parents).collect::<Vec<_>>())
+    };
+    let old_tree = format!("{old}^{{tree}}");
+    for parents in [[&*work, &*old], [&*old, &*work]] {
+        assert_eq!(
+            named(p, &base, &merge(&old_tree, &parents)),
+            vec![row("copy", &["one.txt", "two.txt"], 2)],
+            "{parents:?}"
+        );
+    }
+    let work_tree = format!("{work}^{{tree}}");
+    for parents in [[&*work, &*old], [&*old, &*work]] {
+        assert_eq!(
+            named(p, &base, &merge(&work_tree, &parents)),
+            vec![row("copy", &["one.txt"], 1)],
+            "{parents:?}"
+        );
+    }
 }
 
 #[test]

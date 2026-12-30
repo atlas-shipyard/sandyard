@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "sandyard result --json",
-  "description": "What the last run of a stopped yard has left. It is no review, and no text in `data` was chosen by the yard.",
+  "description": "What is in a stopped yard's copy now and how its last run ended. It is no review, and no text in `data` was chosen by the yard.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -27,6 +27,7 @@
         "files_changed",
         "up_to_date",
         "not_committed",
+        "other_yards",
         "run"
       ],
       "properties": {
@@ -59,7 +60,7 @@
           "description": "false when your branch has a commit that the agent's work does not have yet. `diff` and `land` refuse it then."
         },
         "not_committed": {
-          "description": "What is in the agent's copy and in no commit, in the numbers of `sandyard diff --json`. null when nobody can tell, and `sandyard diff` says why.",
+          "description": "What is in the agent's copy and in no commit, in the numbers of `sandyard diff --json`. If this is null, a successful `sandyard diff` says why. When up_to_date is false, the agent needs your present commit first.",
           "type": [
             "object",
             "null"
@@ -101,6 +102,36 @@
               "type": "integer",
               "minimum": 0,
               "description": "Files that Git ignores."
+            }
+          }
+        },
+        "other_yards": {
+          "description": "Counts from comparing this yard's changed files against other yards of the same project. Never carries a yard name or file path. null when comparison could not be made.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "yards",
+            "files",
+            "not_known"
+          ],
+          "properties": {
+            "yards": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Other yards that share at least one changed file with this yard."
+            },
+            "files": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Distinct file places shared with those other yards."
+            },
+            "not_known": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Other yards whose work could not be checked completely."
             }
           }
         },
@@ -180,7 +211,7 @@
                 "integer",
                 "null"
               ],
-              "description": "null when the command did not end by itself, or nobody knows it, as after a kill."
+              "description": "The status in the log, or null when no status was recorded. A signal gives 128 plus its number, so 137 can mean exit 137 or signal 9. A task report can distinguish them when it observed how the command ended."
             },
             "blocked_connections": {
               "type": [
@@ -193,6 +224,10 @@
             "blocked_connections_more": {
               "type": "boolean",
               "description": "The log is not complete, so blocked_connections is only a lower bound."
+            },
+            "input_cut": {
+              "const": true,
+              "description": "The command got only a part of its input, because the program that gave it was gone or hung before the end, and the run went on. Omitted when the log does not say so."
             }
           }
         }

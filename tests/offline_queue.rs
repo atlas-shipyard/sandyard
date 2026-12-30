@@ -568,8 +568,7 @@ fn killing_a_holder_frees_its_place_and_waiting_uses_stderr_only() {
         property(&dead_unit, "LoadState") == "not-found"
     });
 
-    // Now test Ctrl-C while waiting on both `result --json` (uses `hold_interrupts` + `wait_or_stop`)
-    // and `diff --json` (direct `SIGINT`).
+    // Now test Ctrl-C while waiting on both `result --json` and `diff --json`.
     let mut h1_again = start_holder("hold-1", "h1b");
     for (tag, args) in [
         (

@@ -36,6 +36,11 @@ pub const CHECKED_VERSION: &str = "2.1.346";
 /// The model API server that a Claude Code key route binds to (port 443).
 pub const KEY_HOST: &str = "api.anthropic.com";
 
+/// Request timeout (ms) set for Claude Code only when `--model-server` is active: 30 minutes,
+/// matching the model route's first-byte wait (`Times::default().first_byte`) so Claude Code does
+/// not give up after its 10-minute default while a local server processes a long prompt.
+pub const MODEL_API_TIMEOUT_MS: &str = "1800000";
+
 /// Cap on mutable Claude Code state files read outside the yard (matches `wall.rs`).
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Claude Code records the last 20 characters of an approved `ANTHROPIC_API_KEY`.
@@ -129,6 +134,8 @@ pub fn preset() -> SandyardResult<PresetSpec> {
         // agent could write a hook in there, or forbid the mode without questions.
         "remote-settings.json",
         "policy-limits.json",
+        // Cached hybrid organization policy read at startup when present.
+        "state/hybrid-settings.json",
     ];
     // Folders from which it loads instructions and programs.
     let folders = [
@@ -295,6 +302,75 @@ pub(super) fn pin_key_in_settings(
     let mut entries = Vec::with_capacity(2 + KEY_ROUTE_CLEARED_VARS.len());
     entries.push(("ANTHROPIC_BASE_URL", url));
     entries.push((key_var, placeholder));
+    for var in KEY_ROUTE_CLEARED_VARS {
+        entries.push((var, ""));
+    }
+    insert_settings_env(command, &entries)
+}
+
+/// Environment variables that route Claude Code to the owner's model server, bind every helper
+/// model slot to the selected model ID, and match the route's 30-minute first-byte timeout.
+pub(super) fn model_route_env(
+    url: &str,
+    model: &str,
+    placeholder: &str,
+) -> SandyardResult<Vec<(String, String)>> {
+    Ok(vec![
+        ("ANTHROPIC_BASE_URL".to_owned(), url.to_owned()),
+        ("ANTHROPIC_AUTH_TOKEN".to_owned(), placeholder.to_owned()),
+        ("API_TIMEOUT_MS".to_owned(), MODEL_API_TIMEOUT_MS.to_owned()),
+        ("ANTHROPIC_MODEL".to_owned(), model.to_owned()),
+        ("CLAUDE_CODE_SUBAGENT_MODEL".to_owned(), model.to_owned()),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_owned(), model.to_owned()),
+        (
+            "ANTHROPIC_DEFAULT_SONNET_MODEL".to_owned(),
+            model.to_owned(),
+        ),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL".to_owned(), model.to_owned()),
+    ])
+}
+
+/// Applies `--model` and pins the non-secret model-server settings inside `--settings` JSON.
+pub(super) fn apply_model_route_args(
+    command: &mut Vec<String>,
+    url: &str,
+    model: &str,
+) -> SandyardResult<()> {
+    insert_settings_env(
+        command,
+        &[
+            ("ANTHROPIC_BASE_URL", url),
+            ("API_TIMEOUT_MS", MODEL_API_TIMEOUT_MS),
+            ("ANTHROPIC_MODEL", model),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", model),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", model),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", model),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", model),
+        ],
+    )?;
+    command.extend(["--model".to_owned(), model.to_owned()]);
+    Ok(())
+}
+
+/// Pins the ephemeral model-route placeholder and clears `ANTHROPIC_API_KEY` plus alternate
+/// provider/gateway switches inside CLI `--settings` JSON so project settings or stored state
+/// cannot redirect Claude Code away from `model.sandyard.internal`.
+pub(super) fn pin_model_in_settings(
+    command: &mut [String],
+    url: &str,
+    model: &str,
+    placeholder: &str,
+) -> SandyardResult<()> {
+    let mut entries = Vec::with_capacity(9 + KEY_ROUTE_CLEARED_VARS.len());
+    entries.push(("ANTHROPIC_BASE_URL", url));
+    entries.push(("ANTHROPIC_AUTH_TOKEN", placeholder));
+    entries.push(("ANTHROPIC_API_KEY", ""));
+    entries.push(("API_TIMEOUT_MS", MODEL_API_TIMEOUT_MS));
+    entries.push(("ANTHROPIC_MODEL", model));
+    entries.push(("CLAUDE_CODE_SUBAGENT_MODEL", model));
+    entries.push(("ANTHROPIC_DEFAULT_HAIKU_MODEL", model));
+    entries.push(("ANTHROPIC_DEFAULT_SONNET_MODEL", model));
+    entries.push(("ANTHROPIC_DEFAULT_OPUS_MODEL", model));
     for var in KEY_ROUTE_CLEARED_VARS {
         entries.push((var, ""));
     }

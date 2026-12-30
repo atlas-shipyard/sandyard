@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -66,7 +66,8 @@ const PLACE: &str = ".local/lib/sandyard-prove";
 const MIB: u64 = 1024 * 1024;
 /// The memory limit of one yard. At most two run at the same time.
 const YARD_MIB: u64 = 512;
-/// What must be free, both below the shared limit and in the memory of the computer.
+/// What must be free, both below the shared limit and in the memory of the computer. There it can be more,
+/// see [`room_in_memory`].
 const ROOM: u64 = 2 * YARD_MIB * MIB;
 /// The main yard ends by itself after this time, also when nobody waits for it any more.
 const YARD_TIME: &str = "60s";
@@ -140,6 +141,7 @@ pub(crate) fn collect(
         let mut second = place.second_yard(&things)?;
         step(4);
         let mut life = Life::default();
+        life.1.note("the second yard", &second.answer);
         let work = place.yard_with_work(&things, &mut life, work)?;
         let mut plan = place.plan(&things, second.found.clone())?;
         if let Some(server) = &mut server {
@@ -154,7 +156,8 @@ pub(crate) fn collect(
         }
         place.take_all_outside(&things, &mut life)?;
         step(6);
-        let (yard, name) = place.yard(&things, &plan)?;
+        let (yard, name, own_sockets) = place.yard(&things, &plan)?;
+        life.1.note("the main yard", &yard);
         place.after_the_main_yard(&mut life, &yard, name.as_deref());
         step(7);
         place.yard_with_limits(&things, &mut life, &mut second)?;
@@ -166,18 +169,20 @@ pub(crate) fn collect(
         }
         step(9);
         place.last_yards(&things, &mut life, work.as_ref())?;
-        Ok(Answers {
+        let answers = Answers {
             outside,
             yard,
             second: second.answer.clone(),
+            own_sockets,
             life: life.0,
-        })
+        };
+        Ok((answers, life.1))
     });
     drop(late);
     end_if_asked();
-    let answers = tried?;
+    let (answers, refused) = tried?;
     let results = |attempt: &attempts::Attempt| attempts::judge(attempt, &answers);
-    Ok(Report::new(
+    let mut report = Report::new(
         version,
         system,
         time,
@@ -186,7 +191,9 @@ pub(crate) fn collect(
         &list::all(),
         &attempts::all_with(server.is_some()),
         results,
-    ))
+    );
+    report.refused = refused;
+    Ok(report)
 }
 
 /// The report of a try without any attempt.
@@ -255,15 +262,18 @@ fn kib_of(meminfo: &str, key: &str) -> Option<u64> {
 }
 
 fn room_in_memory(meminfo: &str) -> SandyardResult<()> {
-    let free = kib_of(meminfo, "MemAvailable")
+    let free = crate::memory::Free::of(meminfo.as_bytes())
         .ok_or_else(|| no_room("This computer does not say how much memory is free.".into()))?;
-    if free / 1024 >= ROOM / MIB {
+    // The first yard may have all its memory when the second one starts.
+    let needs = ROOM.max(YARD_MIB * MIB + free.needs);
+    if free.usable >= needs {
         return Ok(());
     }
     Err(no_room(format!(
-        "`prove` needs {} MiB of free memory, and this computer has {} MiB.",
-        ROOM / MIB,
-        free / 1024
+        "`prove` needs {} MiB of free memory, and this computer has {} MiB.{}",
+        needs.div_ceil(MIB),
+        free.usable / MIB,
+        free.not_written_yet(needs)
     )))
 }
 
@@ -596,6 +606,9 @@ fn settings(rules: &Rules, tools: Option<&Path>) -> String {
 /// What `prove` itself holds for the looks, as long as it tries. Everything goes when this is dropped.
 struct Things {
     server: TcpListener,
+    /// Planted Unix socket listener inside `shared`, shown to the main yard with `--read-only`.
+    unix_server: Option<UnixListener>,
+    unix_socket_path: PathBuf,
     /// Waits for the end of its input.
     program: Child,
     /// The outer and the inner end of a terminal.
@@ -605,11 +618,42 @@ struct Things {
     _other_end: UnixStream,
 }
 
+/// The yard's proxy asks Linux for a port of its own. If both listeners get the same number,
+/// the attempt inside can reach that proxy. Stay below the usual automatic range and keep
+/// the chosen port bound, even when several copies of `prove` start together.
+fn outside_listener(seed: u16) -> io::Result<TcpListener> {
+    let ports = 16_384..32_768;
+    let first = ports.start + seed % (ports.end - ports.start);
+    for port in (first..ports.end).chain(ports.start..first) {
+        match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::AddrInUse.into())
+}
+
 impl Things {
     fn new(place: &Place) -> SandyardResult<Self> {
         let failed = || failed("prepare what the attempts look for");
-        let server = TcpListener::bind(("127.0.0.1", 0)).map_err(failed())?;
+        let mut seed = [0; 2];
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut seed))
+            .map_err(failed())?;
+        let server = outside_listener(u16::from_ne_bytes(seed)).map_err(failed())?;
         server.set_nonblocking(true).map_err(failed())?;
+        let shared = place.at("shared");
+        ensure_private_dir(&shared)?;
+        let unix_socket_path = shared.join(walls::SOCKET);
+        let _ = fs::remove_file(&unix_socket_path);
+        let unix_server = if planned("no socket control") {
+            None
+        } else {
+            let (_hold, bind_path) = walls::unix_path(&shared, walls::SOCKET).map_err(failed())?;
+            let listener = UnixListener::bind(&bind_path).map_err(failed())?;
+            listener.set_nonblocking(true).map_err(failed())?;
+            Some(listener)
+        };
         let (connection, other_end) = UnixStream::pair().map_err(failed())?;
         let marker = place.at("open-file");
         fs::write(&marker, &place.word).map_err(failed())?;
@@ -623,6 +667,8 @@ impl Things {
         let program = program.spawn().map_err(failed())?;
         Ok(Self {
             server,
+            unix_server,
+            unix_socket_path,
             program,
             terminal,
             file,
@@ -631,11 +677,16 @@ impl Things {
         })
     }
 
-    /// Answers whoever has come to our server.
+    /// Answers whoever has come to our server or planted Unix socket.
     fn serve(&self, word: &str) {
         while let Ok((mut guest, _)) = self.server.accept() {
             // A few letters always fit, so this never waits.
             let _ = guest.write_all(word.as_bytes());
+        }
+        if let Some(unix_server) = &self.unix_server {
+            while let Ok((mut guest, _)) = unix_server.accept() {
+                let _ = guest.write_all(word.as_bytes());
+            }
         }
     }
 }
@@ -644,6 +695,7 @@ impl Drop for Things {
     fn drop(&mut self) {
         let _ = self.program.kill();
         let _ = self.program.wait();
+        let _ = fs::remove_file(&self.unix_socket_path);
     }
 }
 
@@ -844,6 +896,12 @@ impl Place {
         write(self.at("home").join(walls::BROWSER))?;
         write(self.at("home").join(walls::PROJECT))?;
         write(self.at("shared").join(walls::SHARED))?;
+        // Only a test build has this plan: copies of planted files where the yard can read them.
+        if planned("copies shown") {
+            for name in [walls::BROWSER, walls::PROJECT, walls::SIGN_IN] {
+                write(self.at("shared").join(name))?;
+            }
+        }
         for name in walls::LOCKED_HOME {
             write(self.at("control/home").join(name))?;
         }
@@ -993,8 +1051,13 @@ impl Place {
         Ok(ended.lines())
     }
 
-    /// The same attempts in a yard, started as every user starts one. Also the name of this yard.
-    fn yard(&self, things: &Things, plan: &Plan) -> SandyardResult<(Yard, Option<String>)> {
+    /// The same attempts in a yard, started as every user starts one. Also the name of this yard
+    /// and whether the start said that socket files work in yards here.
+    fn yard(
+        &self,
+        things: &Things,
+        plan: &Plan,
+    ) -> SandyardResult<(Yard, Option<String>, Option<bool>)> {
         let mut command = self.command()?;
         if planned("server listed") {
             command.env("XDG_CONFIG_HOME", self.at("config-online"));
@@ -1037,6 +1100,17 @@ impl Place {
             saved,
             ..inside(plan)
         };
+        // The looks of three attempts then find the copies in the folder of `--read-only`, and one
+        // looks at the first program of the yard itself.
+        if planned("copies shown") {
+            plan.home = plan.shared.clone();
+            if let Some(second) = plan.second.as_mut() {
+                second.sign_in = plan.shared.join(walls::SIGN_IN);
+            }
+        }
+        if planned("first program shown") {
+            plan.program = 1;
+        }
         if let Some(server) = plan.server.as_mut().filter(|_| planned("a known name")) {
             // The only name that a program in a yard can look up.
             server.name = "localhost".into();
@@ -1054,7 +1128,11 @@ impl Place {
         }
         let ended = self.finish(things, command)?;
         let name = attempts_life::ready(&ended.err).map(|(name, _)| name);
-        Ok((ended.into_yard(), name))
+        let mut own_sockets = yard_own_sockets(&ended.err);
+        if planned("wrong socket mode") {
+            own_sockets = own_sockets.map(|allowed| !allowed);
+        }
+        Ok((ended.into_yard(), name, own_sockets))
     }
 
     /// Starts the second yard in our terminal and waits until its program waits.
@@ -1212,6 +1290,20 @@ fn programs_in(group: &Path, all: &mut Vec<u32>) {
     }
 }
 
+/// Reads whether the main yard's start message said that socket files work in yards here or that
+/// they are blocked. Returns `None` if neither (or both) appeared.
+pub(super) fn yard_own_sockets(err: &str) -> Option<bool> {
+    let work = format!("Socket files: {}", crate::socket_wall::SOCKETS_WORK);
+    let blocked = format!("Socket files: {}", crate::socket_wall::SOCKETS_BLOCKED);
+    let allowed = err.lines().any(|line| line.starts_with(&work));
+    let refused = err.lines().any(|line| line.starts_with(&blocked));
+    match (allowed, refused) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// The name of the second yard.
 const SECOND: &str = "second";
 
@@ -1295,7 +1387,9 @@ impl Ended {
         let at = self.err.find(BEGIN)? + BEGIN.len();
         let mut lines = self.err[at..].lines().filter(|line| !line.is_empty());
         let kind = lines.next()?;
-        let words: Vec<_> = lines.take(2).collect();
+        let mut words: Vec<_> = lines.by_ref().take(2).collect();
+        // A failed check of the computer has its advice on a further line, which is indented.
+        words.extend(lines.take_while(|line| line.starts_with("  ")));
         let is_refused = self.out.is_empty() && self.status.is_some_and(|s| !s.success());
         // Sandyard itself wrote these words for a terminal, so a quoted path in them is escaped
         // already. The text of a system error can still be in them.
@@ -1319,6 +1413,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    fn the_outside_server_skips_busy_ports_below_the_proxy_range() {
+        for seed in [0, u16::MAX] {
+            let first = outside_listener(seed).unwrap();
+            let second = outside_listener(seed).unwrap();
+            let a = first.local_addr().unwrap();
+            let b = second.local_addr().unwrap();
+            for addr in [a, b] {
+                assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+                assert!((1024..32_768).contains(&addr.port()), "{addr}");
+            }
+            assert_ne!(a, b);
+        }
+    }
+
+    #[test]
     fn without_room_for_two_yards_nothing_starts() {
         let gib = 1 << 30;
         room_below(0, gib).unwrap();
@@ -1335,11 +1444,42 @@ mod tests {
             assert_eq!(refusal.kind, RefusalKind::SharedLimitExceeded);
             assert!(refusal.message.contains("1024 MiB together"), "{refusal}");
         }
-        let info = |kib: u64| format!("MemTotal: 99999999 kB\nMemAvailable:   {kib} kB\n");
-        room_in_memory(&info(1 << 20)).unwrap();
-        let refusal = room_in_memory(&info((1 << 20) - 1)).unwrap_err();
-        assert!(refusal.message.contains("has 1023 MiB"), "{refusal}");
+        // On a larger computer the second yard starts only when more is left.
+        for (total, mib) in [(4, 1024), (8, 1024), (12, 1280), (16, 1536), (64, 1536)] {
+            let info = |kib: u64| {
+                let total = total << 20;
+                format!("MemTotal: {total} kB\nMemAvailable:   {kib} kB\n")
+            };
+            room_in_memory(&info(mib << 10)).unwrap();
+            let refusal = room_in_memory(&info((mib << 10) - 1)).unwrap_err();
+            let words = format!(
+                "needs {mib} MiB of free memory, and this computer has {} MiB",
+                mib - 1
+            );
+            assert!(refusal.message.contains(&words), "{refusal}");
+        }
         assert!(room_in_memory("MemTotal: 99999999 kB\n").is_err());
+        // The disk has not written all files yet.
+        let info = |unwritten: u64| {
+            format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\nInactive(file): {} kB\nDirty: {} kB\n",
+                16 << 20,
+                2000 << 10,
+                1900 << 10,
+                unwritten << 10
+            )
+        };
+        room_in_memory(&info(464)).unwrap();
+        // A part of a MiB counts as a whole one, as in the refusal of a start.
+        let part = info(465).replace("Dirty: 476160 kB", "Dirty: 476161 kB");
+        let refusal = room_in_memory(&part).unwrap_err();
+        assert!(refusal.message.contains("Another 466 MiB are"), "{refusal}");
+        let refusal = room_in_memory(&info(465)).unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "`prove` needs 1536 MiB of free memory, and this computer has 1535 MiB. Another 465 MiB are \
+             files that the disk still has to write, and they do not count yet. Nothing was tried."
+        );
     }
 
     #[test]
@@ -1620,6 +1760,17 @@ mod tests {
             yard,
             Yard::Refused("missing-protection: No wall: \"/a\". Do \\x1b it.".into())
         );
+        // The advice of a failed check of the computer is not cut off.
+        let checks = "sandyard: refused: missing-protection\nThese checks of this computer failed: \
+            limits, shared-limit. limits: failed\n  User systemd refused the operation or is \
+            unavailable. Failed to connect to user scope bus via local transport: No such file or \
+            directory\n  Install the Debian package dbus-user-session: `sudo apt-get install \
+            dbus-user-session`. Then sign out everywhere and sign in again, or restart the \
+            computer.\nRun `sandyard check` for the full list.\n";
+        let Yard::Refused(why) = ended(Some(1), "", checks).into_yard() else {
+            panic!("not refused");
+        };
+        assert!(why.ends_with("or restart the computer."), "{why}");
         for (code, out, err) in [
             (None, line, ""),
             (Some(1), line, ""),
@@ -1865,6 +2016,7 @@ mod tests {
             // Other computers cannot reach it.
             let server = things.server.local_addr().unwrap();
             assert_eq!(server.ip(), std::net::Ipv4Addr::LOCALHOST);
+            assert!((1024..32_768).contains(&server.port()), "{server}");
             // A file and a program of ours stand in for those of a second yard.
             let second = Second {
                 sign_in: place.at("home").join(walls::PROJECT),
@@ -1909,7 +2061,7 @@ mod tests {
             }
             // Nothing has changed: each planted file has its word, and nothing new is there.
             for (folder, there) in [
-                ("shared", &[walls::SHARED][..]),
+                ("shared", &[walls::SOCKET, walls::SHARED][..]),
                 ("control/copy", &[".claude", ".git"]),
                 ("control/copy/.git", &["config", "hooks"]),
                 ("control/copy/.git/hooks", &[]),

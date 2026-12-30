@@ -7,10 +7,11 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::with_probe_dir;
 use crate::escape::escape_untrusted;
-use crate::folders::owned;
+use crate::folders::{ensure_private_dir, may_start, owned};
 use crate::types::{
     ProbeKind, ProbeReport, ProbeStatus, ProjectIdentity, RecordedPlace, Refusal, RefusalKind,
     SafeGitOutput, SandyardResult,
@@ -55,6 +56,8 @@ pub struct SafeGit<'a> {
     args: Vec<OsString>,
     settings: Settings,
     overlooks: bool,
+    /// The only hooks that may run, which [`SafeGit::only_from`] has written.
+    hooks: Option<PathBuf>,
     input: Input,
     time_limit: Duration,
     max_output: u64,
@@ -141,8 +144,10 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     (
         "rev-list",
         &[
+            "--ancestry-path",
             "--branches",
             "--count",
+            "--format=%T",
             "--ignore-missing",
             "--max-count=1",
             "--not",
@@ -223,6 +228,7 @@ impl<'a> SafeGit<'a> {
             args: vec![],
             settings: vec![],
             overlooks: false,
+            hooks: None,
             input: Input::Nothing,
             time_limit: TIME_LIMIT,
             max_output: MAX_OUTPUT,
@@ -249,6 +255,51 @@ impl<'a> SafeGit<'a> {
     pub fn as_the_owner_compares(mut self) -> Self {
         self.overlooks = true;
         self
+    }
+
+    /// Lets `merge` begin only when the folder stands on exactly this commit. Nobody can ask that before:
+    /// the owner can move the branch until Git itself has read it. So Git asks a hook of Sandyard, and
+    /// ends before it writes any file. [`moved_before`] knows that answer. The hook goes into `folder`,
+    /// which must be out of reach of every agent. No other hook runs.
+    pub fn only_from(mut self, commit: &str, folder: &Path) -> SandyardResult<Self> {
+        let hook = folder.join("reference-transaction");
+        let failed = |e: io::Error| {
+            let shown = escape_untrusted(hook.as_os_str().as_bytes(), 300);
+            Refusal::new(RefusalKind::GitFailed, format!("\"{shown}\": {e}"))
+                .with_hint("Make room on the disk if it is full, and look at the rights there.")
+        };
+        if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(failed(io::ErrorKind::InvalidInput.into()));
+        }
+        ensure_private_dir(folder)?;
+        // `merge` notes in ORIG_HEAD where it begins, before its first file. The second line is for a Git
+        // that would no longer do that.
+        let text = format!(
+            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new name; do\n\
+             case $name in\n\
+             ORIG_HEAD) [ \"$new\" = {commit} ] || {{ echo '{MOVED_BEFORE}' >&2; exit 1; }} ;;\n\
+             refs/heads/*) [ \"$old\" = {commit} ] || exit 1 ;;\n\
+             esac\ndone\nexit 0\n"
+        );
+        let write = || {
+            match fs::remove_file(&hook) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let mut file = File::options().write(true).create_new(true).open(&hook)?;
+            file.set_permissions(Permissions::from_mode(0o700))?;
+            file.write_all(text.as_bytes())
+        };
+        write().map_err(failed)?;
+        // Git passes over a hook that it cannot start, for example on a disk without programs.
+        if !may_start(&hook).map_err(failed)? {
+            return Err(failed(io::ErrorKind::PermissionDenied.into()).with_hint(
+                "Git has to start this file. Look at the rights there, and whether the disk is \
+                 mounted with `noexec`.",
+            ));
+        }
+        self.hooks = Some(folder.to_owned());
+        Ok(self)
     }
 
     pub fn input(mut self, input: Input) -> Self {
@@ -326,7 +377,8 @@ impl<'a> SafeGit<'a> {
                 ])
             }
             Kind::Owner(place) | Kind::OwnerFetch(place) | Kind::Clone(place) => {
-                let settings = check(place, &self.settings, self.check)?;
+                let limit = time_limit.min(TIME_LIMIT);
+                let settings = check(place, &self.settings, limit, self.check)?;
                 git.current_dir(&place.worktree);
                 settings
             }
@@ -336,6 +388,9 @@ impl<'a> SafeGit<'a> {
         } else if self.args == READ_FILE_MODE {
             // Report the owner's setting without relaxing any status or merge.
             protections.retain(|(key, _)| key != "core.fileMode");
+        }
+        if let Some(hooks) = &self.hooks {
+            protections.push(("core.hooksPath".into(), hooks.into()));
         }
         match self.kind {
             Kind::Owner(_) => owner_home(&mut git),
@@ -503,6 +558,8 @@ impl<'a> SafeGit<'a> {
             Kind::Clone(_) => first == "clone",
             Kind::Own(_) => true,
         };
+        let merges = matches!(self.kind, Kind::Owner(_)) && first == "merge";
+        let allowed = allowed && (merges || self.hooks.is_none());
         let added: &[&str] = match (&self.kind, first) {
             (Kind::Own(_), _) => &[],
             // A submodule has settings of its own, which nobody has switched off. A `.gitmodules`
@@ -536,6 +593,14 @@ impl<'a> SafeGit<'a> {
         let first = words.find(|word| !word.starts_with(b"-"));
         escape_untrusted(first.unwrap_or_default(), 40)
     }
+}
+
+const MOVED_BEFORE: &str = "sandyard: the branch does not stand where it was reviewed";
+
+/// Whether `merge` has ended because of [`SafeGit::only_from`]. It has written nothing then.
+pub(crate) fn moved_before(output: &SafeGitOutput) -> bool {
+    let mut lines = output.stderr.split(|b| *b == b'\n');
+    output.status_code != 0 && lines.any(|line| line == MOVED_BEFORE.as_bytes())
 }
 
 /// Adds up the time in which somebody waits for Git: the finished part, and the start of this one.
@@ -647,8 +712,8 @@ pub fn record_place(project: &ProjectIdentity) -> SandyardResult<RecordedPlace> 
             ));
         }
     }
-    let settings = search_settings(&project.worktree_root, &Settings::new(), None)?;
-    let place = ask_place(&project.worktree_root, &settings, None)?;
+    let settings = search_settings(&project.worktree_root, &Settings::new(), TIME_LIMIT, None)?;
+    let place = ask_place(&project.worktree_root, &settings, TIME_LIMIT, None)?;
     let expected = RecordedPlace {
         worktree: project.worktree_root.clone(),
         common_dir: project.git_common_dir.clone(),
@@ -668,11 +733,44 @@ pub fn record_place(project: &ProjectIdentity) -> SandyardResult<RecordedPlace> 
 fn check(
     place: &RecordedPlace,
     caller: &Settings,
+    limit: Duration,
     watch_check: Option<Check<'_>>,
 ) -> SandyardResult<Settings> {
-    let settings = search_settings(&place.worktree, caller, watch_check)?;
-    same_place(place, &ask_place(&place.worktree, &settings, watch_check)?)?;
+    let settings = search_settings(&place.worktree, caller, limit, watch_check)?;
+    if is_there(place, &settings, limit, watch_check)? {
+        return Ok(settings);
+    }
+    let now = ask_place(&place.worktree, &settings, limit, watch_check)?;
+    same_place(place, &now)?;
     Ok(settings)
+}
+
+/// Asks for all three folders at once. A path can contain a line break, so only three lines that are
+/// exactly the recorded folders say yes. [`ask_place`] finds out what any other answer means.
+fn is_there(
+    place: &RecordedPlace,
+    settings: &Settings,
+    limit: Duration,
+    watch_check: Option<Check<'_>>,
+) -> SandyardResult<bool> {
+    let folders = [&place.worktree, &place.git_dir, &place.common_dir];
+    let mut expected = Vec::new();
+    for folder in folders {
+        expected.extend(folder.as_os_str().as_bytes());
+        expected.push(b'\n');
+    }
+    if expected.iter().filter(|b| **b == b'\n').count() != folders.len() {
+        return Ok(false);
+    }
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+    ];
+    let output = ask(&place.worktree, settings, &args, limit, watch_check)?;
+    Ok(output.status_code == 0 && output.stdout == expected)
 }
 
 fn same_place(recorded: &RecordedPlace, now: &RecordedPlace) -> SandyardResult<()> {
@@ -702,16 +800,17 @@ fn ask(
     worktree: &Path,
     settings: &Settings,
     args: &[&str],
+    limit: Duration,
     watch_check: Option<Check<'_>>,
 ) -> SandyardResult<SafeGitOutput> {
-    let mut git = command(TIME_LIMIT, None, &[]);
+    let mut git = command(limit, None, &[]);
     git.current_dir(worktree).args(args);
     owner_home(&mut git);
     pass_settings(&mut git, settings);
     execute(
         git,
         &Input::Nothing,
-        TIME_LIMIT,
+        limit,
         MAX_OUTPUT,
         args[0],
         watch_check,
@@ -721,12 +820,13 @@ fn ask(
 fn ask_place(
     worktree: &Path,
     settings: &Settings,
+    limit: Duration,
     watch_check: Option<Check<'_>>,
 ) -> SandyardResult<RecordedPlace> {
     // One question at a time, because a path can contain a line break.
     let folder = |question| {
         let args = ["rev-parse", "--path-format=absolute", question];
-        let output = ask(worktree, settings, &args, watch_check)?;
+        let output = ask(worktree, settings, &args, limit, watch_check)?;
         match output.stdout.strip_suffix(b"\n") {
             Some(path) if output.status_code == 0 => Ok(PathBuf::from(OsStr::from_bytes(path))),
             _ => Err(failed("rev-parse", &output)),
@@ -751,6 +851,7 @@ std::thread_local! {
 fn search_settings(
     worktree: &Path,
     caller: &Settings,
+    limit: Duration,
     watch_check: Option<Check<'_>>,
 ) -> SandyardResult<Settings> {
     // Ordinary files of the project can look like a bare repository with settings of its own.
@@ -764,6 +865,7 @@ fn search_settings(
         worktree,
         &[&caller[..], &strict].concat(),
         &args,
+        limit,
         watch_check,
     )?;
     // Status 1 means that there are none.

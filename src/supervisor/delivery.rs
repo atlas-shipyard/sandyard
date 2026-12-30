@@ -1,7 +1,7 @@
 //! One delivery of the owner's commits to the running yard, from the accepted request to its one
 //! end.
 //!
-//! [`SyncSession`] talks to the owner's program, [`prepare_owner_offer`] reads the commits, and
+//! [`SyncSession`] talks to the owner's program, [`prepare_run_offer`] reads the commits, and
 //! [`StarterLink`] moves them. This joins the three. The preparation has a thread of its own, and
 //! the loop of the supervisor only asks [`Delivery::tend`] how far it is, so the loop never waits
 //! for a delivery.
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::printed::{Place, start_again};
 use crate::starter::{ImportOutcome, ImportProgress, ImportRequest, StarterLink};
-use crate::sync::{MAX_OFFER_BUNDLE_BYTES, OfferRequest, PreparedOffer, prepare_owner_offer};
+use crate::sync::{MAX_OFFER_BUNDLE_BYTES, OfferRequest, PreparedOffer, prepare_run_offer};
 use crate::terminal::{SYNC_PREPARE_TIME, SyncSession};
 use crate::types::{
     DeliveryStatus, EndReason, ProjectIdentity, Refusal, RefusalKind, RunId, SandyardPaths,
@@ -190,10 +190,11 @@ pub fn begin(
                     disk_reserve_bytes: source.disk_reserve_bytes,
                     max_bundle_bytes: MAX_OFFER_BUNDLE_BYTES,
                 };
-                prepare_owner_offer(&request, || match stop.load(Ordering::Relaxed) {
+                let check = || match stop.load(Ordering::Relaxed) {
                     true => Err(Refusal::new(RefusalKind::SyncFailed, "The yard stops.")),
                     false => session.check(),
-                })
+                };
+                prepare_run_offer(&request, Some(&source.run), check)
             });
             // The bundle is open and has no name any more.
             let _ = fs::remove_dir(&source.scratch_dir);
@@ -388,11 +389,15 @@ impl Delivery {
             }
             | Self::Sending {
                 session, transfer, ..
-            } => End {
-                status: outcome.status(),
-                reference: Some(transfer.reference),
-                answer: Some((session, Answer::Outcome(outcome))),
-            },
+            } => {
+                let status = outcome.status();
+                crate::sync::delivery_ended(status, transfer.request.tip);
+                End {
+                    status,
+                    reference: Some(transfer.reference),
+                    answer: Some((session, Answer::Outcome(outcome))),
+                }
+            }
             Self::Preparing { .. } => End::without_answer(),
         }
     }
@@ -649,6 +654,43 @@ pub(super) mod tests {
             assert_eq!(starter.take_unheard(), events, "{step}");
             assert_eq!(starter.take_unheard(), [], "{step}: each only once");
         }
+    }
+
+    /// The owner's program has ended, and `go_ahead` hears it only from the refused confirmation. It
+    /// reads the link once before that and once after it, and [`Delivery::give_up`] reads a third
+    /// time. With a buffer for one frame, each of them takes one answer of an `exec`, and none may
+    /// drop it.
+    #[test]
+    fn each_look_of_a_refused_go_ahead_keeps_the_answers_of_an_exec() {
+        use crate::starter::StarterEvent;
+        let (delivery, owner, mut starter, mut yard, _) = ready();
+        let null = || std::fs::File::open("/dev/null").unwrap().into();
+        let execs: Vec<u32> = (0..4)
+            .map(|_| {
+                let files = (null(), null(), null());
+                starter.open_exec(&["true".into()], files).unwrap()
+            })
+            .collect();
+        for &channel in &execs {
+            yard.enqueue(Frame::Opened { channel }).unwrap();
+        }
+        yard.flush().unwrap();
+        starter.set_read_cap(crate::frames::HEADER_BYTES);
+        // Not a drop: a child of another test can still hold the socket for a moment.
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(matches!(
+            delivery.go_ahead(&mut starter, Ok(())),
+            Next::Ended(_)
+        ));
+        let opened = |channels: &[u32]| -> Vec<_> {
+            let events = channels.iter();
+            events
+                .map(|&channel| StarterEvent::Opened { channel })
+                .collect()
+        };
+        assert_eq!(starter.take_unheard(), opened(&execs[..3]));
+        // The control: each look has taken only one.
+        assert_eq!(starter.poll_incoming().unwrap(), opened(&execs[3..]));
     }
 
     /// When the yard has already stopped, its reason still wins over a lost import.

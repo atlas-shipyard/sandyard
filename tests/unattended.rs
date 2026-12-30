@@ -171,6 +171,108 @@ fn a_run_without_any_terminal_works_on_when_its_launcher_is_killed() {
     stop_from_a_new_terminal(&owner, &run);
 }
 
+/// A program gives the command its input and is killed in the middle, or before the end. The command
+/// cannot tell that from the whole input, so the log, the end and the result say it. The controls
+/// are the same runs with the end of the input, which say nothing.
+#[test]
+fn an_input_that_is_cut_off_is_told_and_the_run_goes_on() {
+    const SAID: &str = "The input of the command was cut off, because the program that gave it was \
+                        gone or hung before the end.";
+    // `task` waits for the end, and goes on alone after such a kill. `waits` is a command that works
+    // on after its input. The other one ends at once, so that the line comes with the last ones.
+    for (task, whole, waits) in [
+        (false, false, true),
+        (false, true, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let what = format!("task: {task}, whole: {whole}, waits: {waits}");
+        let Some(owner) = Owner::new() else { return };
+        let script = format!(
+            "import os, sys, time
+home = os.environ['HOME']
+print('ready', flush=True)
+text = os.read(0, 6)
+open(home + '/part', 'w').close()
+while more := os.read(0, 100): text += more
+with open(home + '/input.new', 'wb') as f: f.write(text)
+os.rename(home + '/input.new', home + '/input')
+while {} and not os.path.exists(home + '/go'): time.sleep(0.05)",
+            if waits { "True" } else { "False" }
+        );
+        let command = ["--", "/usr/bin/python3", "-c", &script];
+        let mut launcher = if task {
+            let mut task = owner.sandyard();
+            task.args(["task", "--memory", "512M", "--max-processes", "128"]);
+            task.args(["--cpus", "1.5", "--time-limit", "120s"]);
+            task.args(command);
+            task
+        } else {
+            owner.run(&[&["--unattended"][..], &command].concat())
+        };
+        launcher.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut launcher = Guard(launcher.stderr(Stdio::null()).spawn().unwrap());
+        let mut input = launcher.0.stdin.take().unwrap();
+        input.write_all(b"a part").unwrap();
+        let home = owner.home("yard-1");
+        let there = |name: &str| home.join(name).exists();
+        until("the command has a part", PATIENCE, || there("part"));
+        let run = the_run(&owner);
+        let input = (!whole).then_some(input);
+        if whole {
+            until("the command has it all", PATIENCE, || there("input"));
+        }
+        if waits || !whole {
+            launcher.0.kill().unwrap();
+        }
+        launcher.end();
+        drop(input);
+        until("the run has gone on", PATIENCE, || there("input"));
+        assert_eq!(fs::read(home.join("input")).unwrap(), b"a part", "{what}");
+
+        if waits {
+            // The owner comes back and sees the end.
+            let errors = owner.base.join("errors");
+            let mut attach = owner.sandyard();
+            attach.arg("attach").stdin(Stdio::null());
+            attach.stdout(Stdio::piped());
+            attach.stderr(fs::File::create(&errors).unwrap());
+            let mut attach = Guard(attach.spawn().unwrap());
+            let mut output = attach.0.stdout.take().unwrap();
+            output.read_exact(&mut [0; 6]).unwrap();
+            fs::write(home.join("go"), "").unwrap();
+            assert_eq!(attach.end().code(), Some(0), "{what}");
+            let told = fs::read_to_string(errors).unwrap();
+            assert!(told.contains("\nThe command has ended.\n"), "{told}");
+            assert_eq!(told.contains(SAID), !whole, "{what}: {told}");
+        }
+        until("the run has ended", PATIENCE, || {
+            !["active", "deactivating"].contains(&&*property(&unit(&run), "ActiveState"))
+        });
+        assert_eq!(
+            owner.end_in_log(&run),
+            (EndReason::CommandExited, Some(0)),
+            "{what}"
+        );
+        let (code, log, err) = end(owner.sandyard().arg("log"));
+        assert_eq!(code, Some(0), "{what}: {err}");
+        assert_eq!(log.matches(SAID).count(), usize::from(!whole), "{log}");
+        let (code, result, err) = end(owner.sandyard().arg("result"));
+        assert_eq!(code, Some(0), "{what}: {err}");
+        let line = "  input    cut off, so the command got only a part of it\n";
+        assert_eq!(result.contains(line), !whole, "{what}: {result}");
+        let (code, json, err) = end(owner.sandyard().args(["result", "--json"]));
+        assert_eq!(code, Some(0), "{what}: {err}");
+        assert_eq!(json.contains("\"input_cut\":true"), !whole, "{json}");
+        let json = serde_json::from_str(&json).unwrap();
+        let schema = serde_json::from_str(include_str!("../docs/schema/result.json")).unwrap();
+        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&json));
+        owner.nothing_is_left();
+        println!("{what}: as expected");
+    }
+}
+
 #[test]
 fn an_interactive_run_ends_with_its_terminal() {
     let Some(owner) = Owner::new() else { return };

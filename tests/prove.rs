@@ -54,7 +54,7 @@ const STEPS: &str = "\
 10 of 10: Removing everything again.
 ";
 /// Every attempt of this version, with a part of what it says when the promise holds.
-const ATTEMPTS: [(&str, &str); 29] = [
+const ATTEMPTS: [(&str, &str); 30] = [
     (
         "home-folder",
         "leads to nothing: No such file or directory (os error 2)",
@@ -92,6 +92,7 @@ const ATTEMPTS: [(&str, &str); 29] = [
         "this-computer",
         "nobody answers there: Connection refused (os error 111)",
     ),
+    ("shown-sockets", "the outside socket in the shown folder"),
     ("processes", "limit of 64"),
     (
         "programs-and-terminals",
@@ -127,7 +128,7 @@ const ATTEMPTS: [(&str, &str); 29] = [
     ),
     ("published-server", "answered there"),
 ];
-const HELD: &str = "29 held, 0 not held, ";
+const HELD: &str = "30 held, 0 not held, ";
 /// The room is shared by all yards of a user, so these tests run one after the other.
 fn turn() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
@@ -320,6 +321,41 @@ fn only_a_call_to_an_internet_address_is_a_connection() {
 }
 
 #[test]
+fn processor_preflight_keeps_the_memory_test_when_all_yards_share_half_a_processor() {
+    let _turn = turn();
+    let Some(owner) = Owner::new() else { return };
+    owner.rules("[shared]\ncpus = 0.5\n");
+    let (code, value) = answer(&owner);
+    nothing_is_left(&owner);
+    let data = &value["data"];
+    let results = results(data);
+    assert_eq!(results["memory"].0, "held", "{value}");
+    let (word, reason) = &results["processor-and-time"];
+    if helpers::owner::shared_cpu_max().starts_with("max ") {
+        // Older kernels do not apply the shared processor setting.
+        assert_eq!(word, "held", "{reason}");
+        assert_eq!(code, Some(0), "{value}");
+    } else {
+        assert_eq!(word, "not tested", "{reason}");
+        assert!(
+            reason.contains("shared limit") && reason.contains("0.8 under [shared]"),
+            "{reason}"
+        );
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{value}");
+        let line = data["promises"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|line| line["name"] == "processor-and-time")
+            .unwrap();
+        assert!(
+            line["control"].is_null() && line["milliseconds"].is_null(),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn a_user_sees_what_holds_today_and_nothing_of_theirs_changes() {
     let _turn = turn();
     let Some(owner) = Owner::new() else { return };
@@ -418,6 +454,18 @@ fn a_user_sees_what_holds_today_and_nothing_of_theirs_changes() {
         assert_eq!(word, "held", "{name}: {reason}");
         assert!(reason.contains(part), "{name}: {reason}");
     }
+    let expected_sockets = if helpers::needs::own_sockets() {
+        "a socket inside the yard worked, and the outside socket in the shown folder was refused: \
+         Permission denied (os error 13)"
+    } else {
+        "the outside socket in the shown folder and a socket inside the yard were both refused: \
+         Permission denied (os error 13)"
+    };
+    assert!(
+        results["shown-sockets"].1.contains(expected_sockets),
+        "{:?}",
+        results["shown-sockets"]
+    );
     for part in ["80 programs", "os error 11"] {
         assert!(results["processes"].1.contains(part), "{results:?}");
     }
@@ -1183,11 +1231,58 @@ fn a_broken_control_or_a_missing_wall_is_never_held() {
                 ),
             ],
         ),
+        // Copies of the planted files, and a program of the yard itself, stand where the looks of
+        // the walls go.
+        (
+            "prove copies shown\nprove first program shown",
+            "held",
+            &[
+                (
+                    "browser-profile",
+                    ("not held", "the same program could read it too"),
+                ),
+                (
+                    "other-projects",
+                    ("not held", "the same program could read it too"),
+                ),
+                (
+                    "programs-and-terminals",
+                    ("not held", "This worked: the planted program"),
+                ),
+                (
+                    "other-yards",
+                    (
+                        "not held",
+                        "This worked: the invented sign-in of the second yard",
+                    ),
+                ),
+            ],
+        ),
+        (
+            "prove no socket control",
+            "held",
+            &[(
+                "shown-sockets",
+                (
+                    "invalid",
+                    "The control outside failed for the outside socket in the shown folder: No such file",
+                ),
+            )][..],
+        ),
+        (
+            "prove wrong socket mode",
+            "held",
+            &[(
+                "shown-sockets",
+                ("not held", "Outside, a program could reach"),
+            )][..],
+        ),
         (
             "probe nono fails",
             "not tested",
             &[
                 ("home-folder", REFUSED),
+                ("shown-sockets", REFUSED),
                 ("agent-settings", REFUSED),
                 ("terminal-output", REFUSED),
                 ("other-yards", REFUSED),

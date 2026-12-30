@@ -52,7 +52,7 @@ use crate::address::{
 };
 use crate::doorway::{accept_doorway, receive_and_verify_doorway};
 use crate::presets::get_preset;
-use crate::routes::{ROUTE_PORT, hand_over, is_route_name};
+use crate::routes::{MODEL_ROUTE, ROUTE_PORT, hand_over, is_route_name};
 use crate::rules::{
     DenialSets, FileStamp, RULES_STAMPS, reload_effective_rules, rules_stamps,
     validate_server_target,
@@ -411,10 +411,12 @@ pub struct FilterRoutes {
     /// The filter's end of [`crate::routes::route_link`]. Without it, every route name is
     /// refused as unknown.
     pub link: Option<OwnedFd>,
+    /// The filter's end of the link to the process of [`MODEL_ROUTE`], in a run that has it.
+    pub model_link: Option<OwnedFd>,
 }
 
-/// What the filter reads at its start: the spec, and its routes. The link to the route process
-/// is an open file, so only its number is here.
+/// What the filter reads at its start: the spec, and its routes. The links to the route processes
+/// are open files, so only their numbers are here.
 #[derive(Debug, Serialize, Deserialize)]
 struct FilterPlan {
     #[serde(flatten)]
@@ -425,6 +427,8 @@ struct FilterPlan {
     bound_servers: Vec<AllowedServer>,
     #[serde(default)]
     route_fd: Option<RawFd>,
+    #[serde(default)]
+    model_fd: Option<RawFd>,
 }
 
 /// Spawns the `internal-filter` process for one yard.
@@ -478,18 +482,19 @@ pub fn spawn_filter_routed(
             return Err(internal("A route of the filter has no route name", name));
         }
     }
-    let route_link = routes.link;
+    let (route_link, model_link) = (routes.link, routes.model_link);
     let plan = FilterPlan {
         spec: spec.clone(),
         routes: routes.names,
         bound_servers: routes.bound_servers,
         route_fd: route_link.as_ref().map(AsRawFd::as_raw_fd),
+        model_fd: model_link.as_ref().map(AsRawFd::as_raw_fd),
     };
     let json = serde_json::to_vec(&plan).map_err(|e| failed(e.into()))?;
     let (spec_end, mut spec_writer) = io::pipe().map_err(failed)?;
     let (control, filter_end) = StdUnixStream::pair().map_err(failed)?;
     let given = [handoff_fd.as_raw_fd(), event_fd.as_raw_fd()];
-    let link_fd = route_link.as_ref().map(AsRawFd::as_raw_fd);
+    let link_fds = [plan.route_fd, plan.model_fd];
     let mut command = Command::new(program);
     command
         .args(["internal-filter", "--spec", "/dev/stdin"])
@@ -514,7 +519,7 @@ pub fn spawn_filter_routed(
         command.pre_exec(move || {
             let all = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
             check(libc::close_range(3, libc::c_uint::MAX, all))?;
-            for fd in given.into_iter().chain(link_fd) {
+            for fd in given.into_iter().chain(link_fds.into_iter().flatten()) {
                 check(libc::fcntl(fd, libc::F_SETFD, 0))?;
             }
             Ok(())
@@ -522,7 +527,7 @@ pub fn spawn_filter_routed(
     }
     let mut child = command.spawn().map_err(failed)?;
     // Closes this process's copies of everything that the filter now owns.
-    drop((command, handoff_fd, event_fd, route_link));
+    drop((command, handoff_fd, event_fd, route_link, model_link));
     // SAFETY: the child is not waited for yet, so its number cannot belong to another process.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as RawFd;
     let opened = check(pidfd).and_then(|()| spec_writer.write_all(&json));
@@ -590,17 +595,19 @@ fn prepare(
     let plan: FilterPlan = serde_json::from_slice(&json).map_err(|e| failed(e.into()))?;
     let spec = plan.spec;
     let handoff = StdUnixStream::from(take_fd(args.handoff_fd)?);
-    let route_link = match plan.route_fd {
+    let link = |fd: Option<RawFd>| match fd {
         Some(fd) => {
             let link = StdUnixStream::from(take_fd(fd)?);
             link.set_nonblocking(true).map_err(failed)?;
             // SAFETY: `link` owns its descriptor, and the `AsyncFd` owns `link` until the filter
             // ends, so the number stays open and names the same socket all that time.
             let registered = unsafe { AsyncFd::register_with_interest(link, Interest::WRITABLE) };
-            Some(registered.map_err(|e| failed(io::Error::other(e.to_string())))?)
+            let registered = registered.map_err(|e| failed(io::Error::other(e.to_string())))?;
+            SandyardResult::Ok(Some(registered))
         }
-        None => None,
+        None => Ok(None),
     };
+    let (route_link, model_link) = (link(plan.route_fd)?, link(plan.model_fd)?);
     if plan.routes.iter().any(|name| !is_route_name(name)) {
         return Err(internal(
             "The filter was given a route without a route name",
@@ -627,6 +634,7 @@ fn prepare(
         routes: plan.routes.into_iter().collect(),
         bound_servers: plan.bound_servers.into_iter().collect(),
         route_link,
+        model_link,
     };
     Ok((filter, listener, events, handoff))
 }
@@ -791,6 +799,7 @@ struct Filter {
     /// Reached only through a key route, never directly.
     bound_servers: HashSet<AllowedServer>,
     route_link: Option<AsyncFd<StdUnixStream>>,
+    model_link: Option<AsyncFd<StdUnixStream>>,
     request_time: Duration,
     lookup_time: Duration,
     lookups: Arc<Semaphore>,
@@ -1332,8 +1341,11 @@ impl Filter {
             return Err(Stop("403 Forbidden", ROUTE_UNKNOWN.to_owned()));
         }
         let gone = |_: io::Error| Stop("503 Service Unavailable", ROUTE_GONE.to_owned());
-        let link =
-            (self.route_link.as_ref()).ok_or_else(|| gone(io::ErrorKind::NotConnected.into()))?;
+        let link = match host {
+            MODEL_ROUTE => &self.model_link,
+            _ => &self.route_link,
+        };
+        let link = (link.as_ref()).ok_or_else(|| gone(io::ErrorKind::NotConnected.into()))?;
         let (ours, theirs) = StdUnixStream::pair().map_err(gone)?;
         loop {
             let mut ready = link.writable().await.map_err(gone)?;
@@ -1918,7 +1930,17 @@ async fn first_bytes(yard: &mut (impl AsyncRead + Unpin), port: u16) -> Result<V
         if size == 0 && held.is_empty() && port != 443 {
             return Ok(held); // The yard only listens.
         }
-        match check_first_bytes(port, &held).map_err(|r| Stop::closed(r.code))? {
+        let mut verdict = check_first_bytes(port, &held).map_err(|r| Stop::closed(r.code))?;
+        // The yard has ended its side, and a server ends the line there: no more can come that
+        // makes it a request.
+        if size == 0 && port != 443 && verdict == FirstBytesVerdict::NeedMoreBytes {
+            let ended = [&held[..], b"\n"].concat();
+            verdict = match check_first_bytes(port, &ended).map_err(|r| Stop::closed(r.code))? {
+                FirstBytesVerdict::NeedMoreBytes => FirstBytesVerdict::Allow,
+                other => other,
+            };
+        }
+        match verdict {
             FirstBytesVerdict::Allow => return Ok(held),
             FirstBytesVerdict::Refuse { reason } => return Err(Stop::closed(reason)),
             FirstBytesVerdict::NeedMoreBytes if size == 0 || held.len() >= MAX_HELD => {
@@ -2032,56 +2054,241 @@ fn is_client_hello(mut rest: &[u8]) -> Option<()> {
     (fits && rest.is_empty()).then_some(())
 }
 
-/// How plain HTTP begins, also in small letters. `PRI` begins HTTP/2.
-const HTTP_WORDS: [&[u8]; 20] = [
-    b"GET",
-    b"POST",
-    b"HEAD",
-    b"PUT",
-    b"DELETE",
-    b"OPTIONS",
-    b"PATCH",
-    b"TRACE",
-    b"CONNECT",
-    b"PRI",
-    b"COPY",
-    b"LOCK",
-    b"MKCOL",
-    b"MOVE",
-    b"PROPFIND",
-    b"PROPPATCH",
-    b"QUERY",
-    b"REPORT",
-    b"SEARCH",
-    b"UNLOCK",
-];
 /// More blanks than this before the first word are refused.
 const MAX_BLANKS: usize = 64;
 
-/// Holds bytes back only while they could still become one of [`HTTP_WORDS`]: at most
-/// [`MAX_BLANKS`] blanks and the letters of a word.
+/// The methods of HTTP that servers know, also in small letters: those of Node's parser and of
+/// the registry of IANA. A line that begins with another word is refused only when it is a
+/// request line already, since the bytes of many other protocols begin with a word and wait for
+/// the server. `PRI` begins HTTP/2.
+const HTTP_METHODS: [&[u8]; 46] = [
+    b"ACL",
+    b"BASELINE-CONTROL",
+    b"BIND",
+    b"CHECKIN",
+    b"CHECKOUT",
+    b"CONNECT",
+    b"COPY",
+    b"DELETE",
+    b"GET",
+    b"HEAD",
+    b"LABEL",
+    b"LINK",
+    b"LOCK",
+    b"MERGE",
+    b"MKACTIVITY",
+    b"MKCALENDAR",
+    b"MKCOL",
+    b"MKREDIRECTREF",
+    b"MKWORKSPACE",
+    b"M-SEARCH",
+    b"MOVE",
+    b"NOTIFY",
+    b"OPTIONS",
+    b"ORDERPATCH",
+    b"PATCH",
+    b"POST",
+    b"PRI",
+    b"PROPFIND",
+    b"PROPPATCH",
+    b"PURGE",
+    b"PUT",
+    b"QUERY",
+    b"REBIND",
+    b"REPORT",
+    b"SEARCH",
+    b"SOURCE",
+    b"SUBSCRIBE",
+    b"TRACE",
+    b"UNBIND",
+    b"UNCHECKOUT",
+    b"UNLINK",
+    b"UNLOCK",
+    b"UNSUBSCRIBE",
+    b"UPDATE",
+    b"UPDATEREDIRECTREF",
+    b"VERSION-CONTROL",
+];
+
+/// Refuses a request line of plain HTTP, of any method. Bytes are held back only while they could
+/// still become a request with one of [`HTTP_METHODS`]: at most [`MAX_BLANKS`] blanks, then the
+/// method, and the rest of the line until it is clear. A line with another word goes on as soon as
+/// what has come does not make a request line yet.
 ///
-/// Blanks are exactly the bytes that a known server skips before the word; Python's skips the
-/// most. Every other byte there decides at once, so a binary protocol is not held back. A word
-/// ends at every byte that HTTP does not allow in a method, because servers differ in this too.
+/// Servers read the line in three ways, and the line is refused when one of them finds a request:
+/// - split at blanks, as Python's: three words, the last beginning with `HTTP/`, or `GET` and a
+///   path that begins with `/` alone on the line (HTTP/0.9);
+/// - split at single spaces, as Go's and Node's: a method, a target and `HTTP/`;
+/// - with spaces and control bytes in the target, as nginx before 1.21.1, see [`split_loosely`].
+///   This counts only after one of [`HTTP_METHODS`]: a line of a log can begin with another word
+///   and a path, and have `HTTP/` further on.
+///
+/// Blanks are exactly the bytes that a known server skips before the word, or splits the line at;
+/// Python's are the most. A line that none of the three takes for a request goes on at the first
+/// byte that decides, so `GET key` of Redis or Memcached, and a binary protocol, are not held back.
 fn http_words(bytes: &[u8]) -> FirstBytesVerdict {
-    let blank = |b: &&u8| matches!(b, 0x09..=0x0d | 0x1c..=0x20 | 0x85 | 0xa0);
-    let of_a_word = |b: &&u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
-    let blanks = bytes.iter().take_while(blank).count();
-    let rest = &bytes[blanks..];
-    let size = rest.iter().take_while(of_a_word).count();
-    let (word, ended) = (&rest[..size], size < rest.len());
-    let begins = |http: &&[u8]| {
-        let same = |part: &[u8]| part.eq_ignore_ascii_case(word);
-        http.get(..size).is_some_and(same) && (!ended || size == http.len())
+    let blanks = bytes.iter().take_while(|b| blank(b)).count();
+    if blanks > MAX_BLANKS {
+        return refuse(PLAIN_HTTP);
+    }
+    let line = &bytes[blanks..];
+    let known = known_method(line);
+    let loosely = if known {
+        split_loosely(line)
+    } else {
+        Some(false)
     };
-    let http = HTTP_WORDS.iter().any(begins);
-    if blanks > MAX_BLANKS || (http && ended) {
+    let readings = [split_at_blanks(line), split_at_spaces(line), loosely];
+    if readings.contains(&Some(true)) {
         refuse(PLAIN_HTTP)
-    } else if http {
+    } else if known && readings.contains(&None) {
         FirstBytesVerdict::NeedMoreBytes
     } else {
         FirstBytesVerdict::Allow
+    }
+}
+
+/// A byte that a known server skips before the first word, or splits the line at.
+fn blank(b: &u8) -> bool {
+    matches!(b, 0x09..=0x0d | 0x1c..=0x20 | 0x85 | 0xa0)
+}
+
+/// Whether `line` begins with one of [`HTTP_METHODS`], or with a beginning of one while its first
+/// word has not ended.
+fn known_method(line: &[u8]) -> bool {
+    let size = line.iter().take_while(|b| of_a_method(b)).count();
+    let word = &line[..size];
+    HTTP_METHODS.iter().any(|method| match size == line.len() {
+        true => method
+            .get(..size)
+            .is_some_and(|part| part.eq_ignore_ascii_case(word)),
+        false => method.eq_ignore_ascii_case(word),
+    })
+}
+
+/// The word of a method: the bytes that HTTP allows in it.
+fn of_a_method(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b)
+}
+
+/// Whether `word` begins with `HTTP/`, in any case: `Some(true)` or `Some(false)`, or `None`
+/// while it is too short to say.
+fn begins_http(word: &[u8]) -> Option<bool> {
+    const HTTP: &[u8] = b"HTTP/";
+    let size = word.len().min(HTTP.len());
+    match word[..size].eq_ignore_ascii_case(&HTTP[..size]) {
+        false => Some(false),
+        true if size == HTTP.len() => Some(true),
+        true => None,
+    }
+}
+
+/// The line split at blanks, as Python's `http.server` does: whether it is a request, or `None`
+/// while that is not clear.
+fn split_at_blanks(line: &[u8]) -> Option<bool> {
+    // Blanks within the line; a line feed ends it.
+    let blank = |b: &u8| matches!(b, 0x09 | 0x0b..=0x0d | 0x1c..=0x20 | 0x85 | 0xa0);
+    let method = line.iter().take_while(|b| of_a_method(b)).count();
+    match line.get(method) {
+        None => return None,
+        Some(b) if method == 0 || !blank(b) => return Some(false),
+        Some(_) => {}
+    }
+    let mut rest = &line[method..];
+    let mut words = vec![&line[..method]];
+    loop {
+        let skipped = rest.iter().take_while(|b| blank(b)).count();
+        rest = &rest[skipped..];
+        match rest.first() {
+            None => return None,
+            Some(b'\n') => {
+                let path = words.get(1).is_some_and(|w| w.starts_with(b"/"));
+                return Some(words.len() == 2 && words[0].eq_ignore_ascii_case(b"GET") && path);
+            }
+            Some(_) if words.len() == 2 => return begins_http(rest),
+            Some(_) => {}
+        }
+        let size = rest.iter().take_while(|b| !blank(b) && !control(b)).count();
+        match rest.get(size) {
+            None => return None,
+            Some(b) if !blank(b) && *b != b'\n' => return Some(false),
+            Some(_) => {}
+        }
+        words.push(&rest[..size]);
+        rest = &rest[size..];
+    }
+}
+
+/// A control byte, which no server of Go or Node takes in a target; [`split_loosely`] is for those
+/// that do. Git's own protocol sends one after its first words, and then waits for the server.
+fn control(b: &u8) -> bool {
+    *b < 0x20 || *b == 0x7f
+}
+
+/// The line split at single spaces, as Go's and Node's servers do: whether it is a request, or
+/// `None` while that is not clear.
+fn split_at_spaces(line: &[u8]) -> Option<bool> {
+    let method = line.iter().take_while(|b| of_a_method(b)).count();
+    match line.get(method) {
+        None => return None,
+        Some(b' ') if method > 0 => {}
+        Some(_) => return Some(false),
+    }
+    let rest = &line[method + 1..];
+    let target = rest
+        .iter()
+        .take_while(|b| **b != b' ' && !control(b))
+        .count();
+    match rest.get(target) {
+        None => None,
+        Some(b' ') => begins_http(&rest[target + 1..]),
+        Some(_) => Some(false),
+    }
+}
+
+/// The line as a server reads it that takes spaces and control bytes in the target: whether it is
+/// a request, or `None` while that is not clear. Only a path or a URL is a target there, so the
+/// key of another protocol is none. The line is a request when a later word begins with `HTTP/`,
+/// and with `GET` also without such a word (HTTP/0.9). So it is clear only when the line has ended.
+fn split_loosely(line: &[u8]) -> Option<bool> {
+    let method = line.iter().take_while(|b| of_a_method(b)).count();
+    let between = |b: &u8| blank(b) && *b != b'\n';
+    let skipped = line[method..].iter().take_while(|b| between(b)).count();
+    let rest = &line[method + skipped..];
+    if skipped == 0 && !rest.is_empty() {
+        return Some(false);
+    }
+    if !begins_target(rest)? {
+        return Some(false);
+    }
+    let end = rest.iter().position(|b| *b == b'\n');
+    let rest = &rest[..end.unwrap_or(rest.len())];
+    let mut after_blanks = (1..rest.len()).filter(|at| between(&rest[at - 1]));
+    if after_blanks.any(|at| begins_http(&rest[at..]) == Some(true)) {
+        return Some(true);
+    }
+    end.map(|_| line[..method].eq_ignore_ascii_case(b"GET"))
+}
+
+/// Whether `rest` begins with a path (`/`) or a URL (a scheme and `://`), or `None` while it is too
+/// short to say. A scheme is a letter and then letters, digits, `+`, `-` and `.` (RFC 3986, 3.1), and
+/// nginx takes each of them.
+fn begins_target(rest: &[u8]) -> Option<bool> {
+    const URL: &[u8] = b"://";
+    if rest.first() == Some(&b'/') {
+        return Some(true);
+    }
+    let of_a_scheme = |b: &&u8| b.is_ascii_alphanumeric() || b"+-.".contains(b);
+    let scheme = match rest.first() {
+        Some(first) if first.is_ascii_alphabetic() => rest.iter().take_while(of_a_scheme).count(),
+        _ => 0,
+    };
+    let after = &rest[scheme..];
+    let size = after.len().min(URL.len());
+    match (after[..size] == URL[..size], size == URL.len()) {
+        (false, _) => Some(false),
+        (true, false) => None,
+        (true, true) => Some(scheme > 0),
     }
 }
 
@@ -2143,6 +2350,7 @@ mod tests {
             routes: HashSet::new(),
             bound_servers: HashSet::new(),
             route_link: None,
+            model_link: None,
             request_time: REQUEST_TIME,
             lookup_time: LOOKUP_LIMIT,
             lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),

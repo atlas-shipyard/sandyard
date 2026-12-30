@@ -15,7 +15,9 @@
 //!
 //! **Git in the copy is not the only witness.** Its settings, its index and its filters belong to the
 //! agent, and each of them can make a changed file look unchanged. So every file of the copy is also
-//! compared with the commit in the owner's own repository, without any Git of the copy.
+//! compared with the commit in the owner's own repository, without any Git of the copy. When the agent
+//! has moved on to a commit that `sync` has delivered, that commit counts too, as long as the owner has
+//! it on a branch or a tag.
 //!
 //! Three limits stay. In a larger yard, a program that writes far below the top between the two looks
 //! is not noticed. A file that Git converts when it writes it, for example with `eol=crlf`, is never
@@ -46,6 +48,7 @@ use crate::escape::escape_untrusted;
 use crate::folders::{
     anchor, child, error, inode, open_in_root, optional_anchor, pinned, private, refuse,
 };
+use crate::handover::MAX_OFFERS;
 use crate::nono::KeptNono;
 use crate::offline::OUT_OF_TIME;
 use crate::safe_git::SafeGit;
@@ -56,7 +59,7 @@ use crate::types::{
 };
 use crate::work::{Look, count, entries, first_entries, walk};
 use crate::yards::{self, YardLock};
-use crate::{admit, checkpoint, land, wall};
+use crate::{admit, checkpoint, land, siblings, wall};
 
 const MAX_NAME: usize = 300;
 /// So many old copies with work are named for one yard.
@@ -83,6 +86,8 @@ pub enum KeepKind {
     /// A copy that the caller does not know of.
     ExtraCopy,
     Unlanded,
+    /// A delivery in the copy that no branch or tag of the owner is known to hold.
+    Delivery,
     /// Commits that were shown for a review, or whose landing has begun, and that did not land.
     ReviewNotLanded,
     /// Commits that only a reflog names.
@@ -152,6 +157,9 @@ impl KeepReason {
         let commits = |what| format!("{} {what}", n("commit", "commits"));
         match self.kind {
             Running => "the yard is in use".into(),
+            ChangedMeanwhile if self.detail.is_some() => {
+                "the conditions for removal changed while Sandyard looked".into()
+            }
             ChangedMeanwhile => "the yard changed while Sandyard looked".into(),
             UsedAgain => "another run has used the yard since".into(),
             UncertainHistory => "the history of the yard cannot be verified".into(),
@@ -159,7 +167,11 @@ impl KeepReason {
             UnknownEntry => n("unknown entry", "unknown entries"),
             MissingCopy => "a copy is missing".into(),
             ExtraCopy => "a copy that nobody has asked about".into(),
-            Unlanded => commits("not landed"),
+            // A lost landing has its own explanation. The ordinary count is relative
+            // to the copy's base, which an undo can put back behind the owner's branch.
+            Unlanded if self.detail.is_some() => commits("to check"),
+            Unlanded => commits("since the saved base"),
+            Delivery => n("delivery to check", "deliveries to check"),
             ReviewNotLanded => "a review or a landing that did not end".into(),
             Unnamed => commits("that only a reflog names"),
             Lost => format!(
@@ -173,7 +185,7 @@ impl KeepReason {
             Ignored => files("that Git ignores"),
             Admitted => files("that you admitted"),
             NotAsCommitted => format!(
-                "{} not as in your commit",
+                "{} different from the copy's base",
                 n("file or folder", "files or folders")
             ),
             NestedRepository => n("repository inside the copy", "repositories inside the copy"),
@@ -466,6 +478,7 @@ fn confirm(
     };
     // From before the long look, so that nothing falls between the two.
     let before = its_folder(layout, &lock).map(|yard| nearest(&yard, &lock));
+    let held = before.as_ref().ok().map(|_| commits_to_recheck(layout));
     let now = gather(project, layout, &lock, ask, within(), look);
     let answer = judge(token, &now);
     let found = now.found;
@@ -486,6 +499,12 @@ fn confirm(
         Keep::default(),
         |yard, lock, keep| {
             meanwhile();
+            if let Some(held) = held
+                && let Err(e) = still_held(held, keep)
+            {
+                answer = Recheck::ChangedFiles;
+                return Err(e);
+            }
             let (why, error) = match nearest(yard, lock) {
                 Err(e) if e.late => (Recheck::OutOfTime, e.why),
                 Err(e) => (Recheck::Unreadable, e.why),
@@ -928,6 +947,7 @@ fn decide(
     }
     // From before the long look, so that nothing falls between the two.
     let nearest = Print::of(&yard, Reach::Nearest(NEAREST));
+    let held = commits_to_recheck(layout);
     let before = keep.examine(layout, &lock, &yard, expected, look);
     // Without the first look there is a reason already.
     if let Ok(before) = &before
@@ -940,6 +960,7 @@ fn decide(
     }
     let (retention, _) = commit(paths, project, layout, lock, keep, |yard, _, keep| {
         meanwhile();
+        still_held(held, keep)?;
         match (&nearest, Print::of(yard, Reach::Nearest(NEAREST))) {
             (Ok(before), Ok(now)) if *before == now => Ok(()),
             _ => {
@@ -949,6 +970,66 @@ fn decide(
         }
     });
     retention
+}
+
+/// The long look checks which missing deliveries actually arrived. An offer that never
+/// arrived need not be held. Remember the others that the owner's refs account for.
+struct Held {
+    place: crate::types::RecordedPlace,
+    ids: Vec<String>,
+}
+
+fn commits_to_recheck(layout: &YardLayout) -> SandyardResult<Vec<Held>> {
+    let mut held = vec![];
+    for copy in yards::copies(layout)? {
+        let meta = land::read_note(&copy.copy_meta_file)?;
+        let ids = meta
+            .given
+            .iter()
+            .chain(&meta.offers)
+            .map(String::as_str)
+            .filter(|id| *id != meta.base_commit);
+        let missing = land::unkept(&meta, ids.clone());
+        let mut ids: Vec<_> = ids
+            .filter(|id| !missing.contains_key(id))
+            .map(str::to_owned)
+            .collect();
+        // A missing landing already stops the long look. If it allows removal,
+        // the owner's branches or tags must still hold the landing at the end.
+        if let Some(landed) = meta.landed.filter(|l| !land::is_nothing(l)) {
+            ids.push(landed.to);
+        }
+        if !ids.is_empty() {
+            held.push(Held {
+                place: meta.place,
+                ids,
+            });
+        }
+    }
+    Ok(held)
+}
+
+/// After the disk wait and the long comparison. Under the catalog lock, bound the
+/// whole check and stop at the first commit outside the owner's branches and tags.
+fn still_held(held: SandyardResult<Vec<Held>>, keep: &mut Keep) -> SandyardResult<()> {
+    let limit = Duration::from_secs(1);
+    let start = Instant::now();
+    for meta in held? {
+        if start.elapsed() >= limit
+            || !SafeGit::owner(&meta.place)
+                .args(["rev-list", "--max-count=1"])
+                .args(&meta.ids)
+                .args(["--not", "--branches", "--tags", "--"])
+                .time_limit(limit)
+                .read()
+                .is_ok_and(|answer| answer.is_empty())
+        {
+            let error = refuse("A branch or tag may no longer hold a delivery or a landing.");
+            keep.error(KeepKind::ChangedMeanwhile, None, &error);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// The one removal after a decision, for `run --rm`, `delete` and `prune --yes`: [`remove`], whose
@@ -1089,11 +1170,32 @@ impl Keep {
     ) -> Vec<YardLayout> {
         let mut copies = vec![];
         let mut needed: BTreeSet<&str> = expected.iter().copied().collect();
+        // A look writes no folder, and what somebody has put into one can be work.
+        let is_file = |name: &str| {
+            let there = fs::symlink_metadata(layout.yard_dir.join(name));
+            there.is_ok_and(|there| there.is_file())
+        };
         for name in names {
             let known = name.to_str().unwrap_or_default();
+            // Earlier checksums are for warnings only. They say nothing about the files
+            // that are still in the copy, or even whether there still is a copy.
+            let earlier = known
+                .strip_prefix('.')
+                .and_then(|s| s.split_once(".admitted-"));
+            if let Some((copy, digest)) = earlier
+                && copy.starts_with("copy-")
+                && !copy.contains('.')
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
             match known.split_once('.') {
                 _ if [".lock", "identity", yards::RECORD, "home", "rules.toml"]
                     .contains(&known) => {}
+                // A waited task writes `task-stop` via `.task-stop.new`; neither holds user work.
+                _ if known == yards::TASK_STOP && is_file(known) => {}
+                _ if known == yards::TASK_STOP_TMP && is_file(known) => {}
                 // The states that had these numbers are gone, or they are in the folder below.
                 _ if known == checkpoint::LAST_NUMBER => {}
                 _ if known == checkpoint::CHECKPOINTS_DIR => self.checkpoints(layout),
@@ -1105,6 +1207,11 @@ impl Keep {
                 Some((copy, "json" | "admitted")) if copy.starts_with("copy-") => {
                     needed.insert(copy);
                 }
+                Some((copy, siblings::NOTE)) if copy.starts_with("copy-") && is_file(known) => {
+                    needed.insert(copy);
+                }
+                // A look was killed while it wrote its note, which holds no work.
+                Some(("", rest)) if is_half_a_look(rest) && is_file(known) => {}
                 _ => self.named(KeepKind::UnknownEntry, None, name),
             }
         }
@@ -1122,7 +1229,8 @@ impl Keep {
 
     /// The folder is there, so it is a reason in any case.
     fn checkpoints(&mut self, layout: &YardLayout) {
-        match checkpoint::checkpoint_summary(layout) {
+        let mut lost = String::new();
+        match checkpoint::checkpoint_summary(layout, &mut lost) {
             // Also the old copies that a start has kept, whatever they hold. Nobody asks the owner here.
             // Those with work stay until the owner acts, so they are what fills a disk over the weeks.
             Ok(Some(saved)) => {
@@ -1132,22 +1240,34 @@ impl Keep {
                 if more > 0 {
                     named.push(count(more as u64, "more old copy", "more old copies"));
                 }
-                let detail = saved.old_work.first().map(|first| {
-                    let same = match saved.old_work.len() {
-                        1 => "",
-                        _ => ", and with another number another one",
-                    };
-                    format!(
-                        "{}. This command deletes {} for good{same}: {}",
-                        named.join("; "),
-                        first.id(),
-                        first.give_up(layout)
-                    )
-                });
+                let detail = saved
+                    .old_work
+                    .first()
+                    .map(|first| {
+                        let same = match saved.old_work.len() {
+                            1 => "",
+                            _ => ", and with another number another one",
+                        };
+                        format!(
+                            "{}.{lost} This command deletes {} for good{same}: {}",
+                            named.join("; "),
+                            first.id(),
+                            first.give_up(layout)
+                        )
+                    })
+                    .or_else(|| (!lost.is_empty()).then(|| lost.trim_start().to_owned()));
                 self.push(KeepKind::Checkpoint, None, saved.all, detail);
                 self.no_work = saved.no_work;
             }
-            Ok(None) => self.add(KeepKind::UnclearCheckpoint, None, 1),
+            Ok(None) => {
+                let preview =
+                    crate::printed::here_for("sandyard delete --dry-run", &layout.yard_id);
+                let advice = format!(
+                    "After removing the last old copy, run `{preview}` \
+                     to clear the empty folder under the yard lock. Then list the yards again."
+                );
+                self.push(KeepKind::UnclearCheckpoint, None, 1, Some(advice));
+            }
             Err(e) => self.error(KeepKind::UnclearCheckpoint, None, &e),
         }
         match checkpoint::unfinished_entries(layout) {
@@ -1158,7 +1278,9 @@ impl Keep {
 
     fn copy(&mut self, layout: &YardLayout, expected: &[&str], seen: &[Seen]) {
         let folder = file_name(&layout.copy_dir);
-        let look = seen.iter().find(|s| s.copy == folder).map(|s| &s.look);
+        let found = seen.iter().find(|s| s.copy == folder);
+        let look = found.map(|s| &s.look);
+        let head = found.and_then(|s| s.head.as_deref());
         let meta = yards::read_copy_metadata(&layout.copy_meta_file);
         let is_expected = expected.contains(&&*folder);
         let copy = KeptCopy::of(folder, meta.as_ref().ok());
@@ -1166,15 +1288,20 @@ impl Keep {
         self.add(KeepKind::ExtraCopy, copy, (!is_expected).into());
         let unreadable = KeepKind::Unreadable;
         match look {
-            Some(Ok(look)) => self.look(look, copy),
+            Some(Ok(look)) => {
+                self.look(look, copy);
+                // Recheck the current record under the lock, even after a clean look.
+                // History is for reports and says nothing about the present copy.
+                match admit::read_admissions(layout) {
+                    Ok(current) => {
+                        let extra = (current.len() as u64).saturating_sub(look.admitted);
+                        self.add(KeepKind::Admitted, copy, extra);
+                    }
+                    Err(e) => self.error(unreadable, copy, &e),
+                }
+            }
             Some(Err(e)) => self.error(unreadable, copy, e),
             None => self.error(unreadable, copy, &refuse("Git did not look into it.")),
-        }
-        // Without this list a look gives no answer, and has said so above.
-        if matches!(look, Some(Ok(_)))
-            && let Err(e) = admit::read_admissions(layout)
-        {
-            self.error(unreadable, copy, &e);
         }
         if let Err(e) = self.git_folder(layout, copy) {
             self.error(unreadable, copy, &e);
@@ -1188,7 +1315,10 @@ impl Keep {
             {
                 self.add(KeepKind::ReviewNotLanded, copy, 1);
             }
-            compare(layout, &meta, landed.unwrap_or(&meta.base_commit))
+            let files = compare(layout, &meta, landed.unwrap_or(&meta.base_commit), false)?;
+            let same = files == Files::default()
+                || files.repositories.0 == 0 && delivered(layout, &meta, head);
+            Ok(if same { Files::default() } else { files })
         });
         match files {
             Ok(files) => {
@@ -1201,6 +1331,14 @@ impl Keep {
 
     fn look(&mut self, look: &Look, copy: Option<&KeptCopy>) {
         let before = self.reasons.len();
+        if !look.deliveries.is_empty() {
+            self.push(
+                KeepKind::Delivery,
+                copy,
+                look.deliveries.len() as u64,
+                Some(look.deliveries.join("; ")),
+            );
+        }
         for (kind, n) in [
             (KeepKind::Unlanded, look.commits),
             (KeepKind::Unnamed, look.unnamed),
@@ -1216,15 +1354,14 @@ impl Keep {
         ] {
             self.add(kind, copy, n);
         }
-        match &look.taken_back {
-            Some(gone) if gone.state == land::GoneState::Unknown => {
-                self.error(KeepKind::Unreadable, copy, &refuse(gone.line()));
+        if let Some(gone) = &look.taken_back {
+            if let Some(commits) = gone.commits
+                && gone.state != land::GoneState::Unknown
+            {
+                self.push(KeepKind::Unlanded, copy, commits, Some(gone.advice()));
+            } else {
+                self.error(KeepKind::Unreadable, copy, &refuse(gone.advice()));
             }
-            Some(gone) => {
-                let commits = gone.commits.unwrap_or(1);
-                self.push(KeepKind::Unlanded, copy, commits, Some(gone.line()));
-            }
-            None => (),
         }
         // [`compare`] counts the repositories inside the copy, and names the first one.
         let nothing = Look {
@@ -1256,6 +1393,12 @@ impl Keep {
         }
         Ok(())
     }
+}
+
+/// Whether [`yards::replace`] has left this for the note of a look. The dot at the beginning is cut off.
+fn is_half_a_look(name: &str) -> bool {
+    let note = name.strip_suffix(".new").and_then(|n| n.split_once('.'));
+    note.is_some_and(|(copy, end)| copy.starts_with("copy-") && end == siblings::NOTE)
 }
 
 /// What Git and the wall put into a Git folder when nothing is unfinished. The look reads what these
@@ -1668,9 +1811,34 @@ impl Found {
     }
 }
 
+/// Whether everything in the copy is as in a commit that `sync` has delivered and that the owner still
+/// has. Only the owner's repository and the note of the copy say which commits those are. What is not
+/// clear is a no, and then the difference from the first commit stays a reason.
+fn delivered(layout: &YardLayout, meta: &CopyMetadata, head: Option<&str>) -> bool {
+    // The copy can point us at one older delivery, never supply a commit of its own.
+    let split = meta.offers.len().saturating_sub(MAX_OFFERS);
+    let (older, newest) = meta.offers.split_at(split);
+    let taken = older.iter().find(|id| Some(id.as_str()) == head);
+    let mut offers = taken
+        .into_iter()
+        .chain(newest.iter().rev())
+        .map(String::as_str);
+    let missing = land::unkept(meta, offers.clone());
+    offers.any(|offer| {
+        !missing.contains_key(offer)
+            && compare(layout, meta, offer, true).is_ok_and(|files| files == Files::default())
+    })
+}
+
 /// Compares everything in the copy but its Git folder with a commit in the owner's repository. No
-/// filter runs, so a file that Git would convert counts as different.
-fn compare(layout: &YardLayout, meta: &CopyMetadata, commit: &str) -> SandyardResult<Files> {
+/// filter runs, so a file that Git would convert counts as different. With `is_short`, the first
+/// difference on the way is an error, so that nothing more is read.
+fn compare(
+    layout: &YardLayout,
+    meta: &CopyMetadata,
+    commit: &str,
+    is_short: bool,
+) -> SandyardResult<Files> {
     if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(refuse(
             "The recorded commit of the copy is no commit number.",
@@ -1731,6 +1899,9 @@ fn compare(layout: &YardLayout, meta: &CopyMetadata, commit: &str) -> SandyardRe
             } else {
                 kind.is_file() && info.len() == 0 && place == Some(&ProtectedEntryKind::File)
             };
+            if !is_same && is_short {
+                return Err(refuse("The copy differs from this commit."));
+            }
             if !is_same {
                 files.different.add(path);
             }
@@ -1876,7 +2047,12 @@ mod tests {
         fn decide(self, look: SandyardResult<Look>, meanwhile: impl FnOnce(&Self)) -> Outcome {
             let seen = [Ok(Look::default()), look];
             let seen = self.copies.iter().cloned().zip(seen);
-            let seen = seen.map(|(copy, look)| Seen { copy, look }).collect();
+            let seen = seen.map(|(copy, look)| Seen {
+                copy,
+                look,
+                head: None,
+            });
+            let seen = seen.collect();
             self.decide_with(|_, _| Ok(seen), meanwhile)
         }
 
@@ -1886,6 +2062,7 @@ mod tests {
             let seen = seen.map(|copy| Seen {
                 copy,
                 look: Ok(Look::default()),
+                head: None,
             });
             let seen = seen.collect();
             self.decide_between(|_, _| Ok(seen), |_| (), between)
@@ -1994,7 +2171,32 @@ mod tests {
         }
         fs::write(case.copy().join(".git/commondir"), "./\n").unwrap();
         fs::write(&case.layout.yard_rules_file, "").unwrap();
+        // The note of a look, and what a look leaves that was killed at that.
+        let copy = file_name(case.copy());
+        for note in [format!("{copy}.looked"), format!(".{copy}.looked.new")] {
+            fs::write(case.yard().join(note), "").unwrap();
+        }
         case.decide(Ok(Look::default()), |_| ()).is("clean", &[]);
+    }
+
+    #[test]
+    fn only_the_current_admission_keeps_the_yard() {
+        for (current, broken) in [(false, false), (true, false), (false, true)] {
+            let case = Case::new();
+            let file = file_name(case.copy());
+            let record = format!(r#"{{"sample":["{}"]}}"#, "a".repeat(64));
+            let name = format!(".{file}.admitted-{:x}", Sha256::digest(&record));
+            let path = case.yard().join(name);
+            fs::write(&path, if broken { "{" } else { &record }).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            let look = Look {
+                admitted: current.into(),
+                ..Look::default()
+            };
+            let expected = current.then_some((Admitted, true, 1));
+            case.decide(Ok(look), |_| ())
+                .is("earlier admission", expected.as_slice());
+        }
     }
 
     /// The launcher knows the lock file only as its own run has left it.
@@ -2133,6 +2335,7 @@ mod tests {
         let first = Seen {
             copy: case.copies[0].clone(),
             look: Ok(Look::default()),
+            head: None,
         };
         let outcome = case.decide_with(|_, _| Ok(vec![first]), |_| ());
         outcome.is("a copy that is left out", &[(Unreadable, true, 1)]);
@@ -2325,6 +2528,34 @@ mod tests {
                 &[(UnknownEntry, false, 1)],
             ),
             (
+                "files that only look like the note of a look",
+                &|c| {
+                    for name in [
+                        "looked",
+                        "x.looked",
+                        ".copy-x.looked.old",
+                        ".x.looked.new",
+                        ".copy-xlooked.new",
+                        ".copy-x.y.looked.new",
+                    ] {
+                        fs::write(c.yard().join(name), "").unwrap();
+                    }
+                },
+                &[(UnknownEntry, false, 6)],
+            ),
+            (
+                "folders in the place of the note of a look",
+                &|c| {
+                    let copy = file_name(c.copy());
+                    for name in [format!("{copy}.looked"), format!(".{copy}.looked.new")] {
+                        let folder = c.yard().join(name);
+                        fs::create_dir(&folder).unwrap();
+                        fs::write(folder.join("kept"), "").unwrap();
+                    }
+                },
+                &[(UnknownEntry, false, 2)],
+            ),
+            (
                 "an unknown file in the yard, with a name that is no text",
                 &|c| fs::write(c.yard().join(OsStr::from_bytes(b"a\xff\x1b")), "").unwrap(),
                 &[(UnknownEntry, false, 1)],
@@ -2451,6 +2682,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_nobody_can_open_or_that_is_too_deep_keeps_the_yard() {
+        let _alone = crate::work::tests::one_deep_test();
         let case = Case::new();
         let closed = case.copy().join("folder/closed");
         fs::create_dir(&closed).unwrap();
@@ -2475,6 +2707,7 @@ mod tests {
         let clean = |copy: &String| Seen {
             copy: copy.clone(),
             look: Ok(Look::default()),
+            head: None,
         };
         let seen = vec![clean(&first), clean(&case.copies[0])];
         let reasons = case.decide_with(|_, _| Ok(seen), |_| ()).reasons;
@@ -3059,8 +3292,21 @@ mod tests {
     #[test]
     fn landed_commits_that_git_does_not_know_keep_the_yard_too() {
         let h = History(Case::new());
-        h.land(1);
-        h.back(1);
+        h.land(2);
+        h.back(2);
+        let reason = || {
+            let mut keep = Keep::default();
+            let look = Look {
+                taken_back: land::landed_gone(&h.note()),
+                ..Default::default()
+            };
+            keep.look(&look, None);
+            assert_eq!(keep.reasons.len(), 1);
+            keep.reasons.remove(0)
+        };
+        let known = reason();
+        assert_eq!((known.kind, known.count), (Unlanded, 2));
+        assert!(known.to_string().contains("2 commits to check"));
         let state = || land::landed_gone(&h.note()).unwrap().state;
         assert_eq!(state(), land::GoneState::InGit);
         let root = h.0.folder.path();
@@ -3076,6 +3322,243 @@ mod tests {
         assert_eq!(state(), land::GoneState::Deleted);
         let gone = land::landed_gone(&h.note());
         assert_eq!(gone.unwrap().way_back(), None);
+        let unknown = reason();
+        assert_eq!(unknown.kind, Unreadable);
+        let text = unknown.to_string();
+        assert!(
+            text.contains("landed commits up to") && !text.contains("1 commit to check"),
+            "{text}"
+        );
+    }
+
+    fn check_after_long_look(h: History, change: &[&str], tagged: bool, prune: bool) {
+        if tagged {
+            h.owner(&["tag", "kept"]);
+        }
+        let owner = h.0.folder.path().join("linked");
+        let move_branch = || {
+            git(&owner, change);
+        };
+        let case = h.0;
+        if prune {
+            case.record(&case.copies);
+            let done = case.confirm(&case.token(), soon(), move_branch);
+            assert_eq!(
+                done.answer,
+                if tagged {
+                    Recheck::Unchanged
+                } else {
+                    Recheck::ChangedFiles
+                }
+            );
+            assert_eq!(case.yard().exists(), !tagged);
+        } else {
+            let limits = YardLimits::default();
+            let nono = &crate::work::tests::no_walls();
+            let look = |layout: &_, lock: &_| look_into_each(layout, lock, &limits, nono, true);
+            let done = case.decide_between(look, |_| (), |_| move_branch());
+            done.is(
+                change[0],
+                if tagged {
+                    &[]
+                } else {
+                    &[(ChangedMeanwhile, false, 1)]
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_reset_after_the_long_look_keeps_a_landing_unless_a_tag_holds_it() {
+        for tagged in [true, false] {
+            for prune in [true, false] {
+                let h = History(Case::new());
+                h.land(1);
+                check_after_long_look(h, &["reset", "-q", "--hard", "HEAD^"], tagged, prune);
+            }
+        }
+    }
+
+    #[test]
+    fn an_amend_after_the_long_look_keeps_a_delivery_unless_a_tag_holds_it() {
+        for tagged in [true, false] {
+            for prune in [true, false] {
+                let h = History(Case::new());
+                h.commit("owner");
+                let tip = h.owner(&["rev-parse", "HEAD"]);
+                let owner = h.0.folder.path().join("linked");
+                git(h.0.copy(), &["fetch", "-q", owner.to_str().unwrap(), &tip]);
+                let mut note = h.note();
+                note.offers.push(tip);
+                h.write(&note);
+                let amend = &["commit", "-q", "--amend", "--allow-empty", "-m", "later"];
+                check_after_long_look(h, amend, tagged, prune);
+            }
+        }
+    }
+
+    /// The files are then not as in the commit that the copy began with, and still nothing of the agent
+    /// is among them. Real Git answers here.
+    #[test]
+    fn a_yard_that_moved_on_to_a_delivered_commit_goes() {
+        /// The owner commits, `sync` notes it, and the commit arrives in the copy.
+        fn deliver(h: &History, text: &str) -> String {
+            fs::write(h.0.folder.path().join("linked/kept.txt"), text).unwrap();
+            h.owner(&["add", "kept.txt"]);
+            h.owner(&["commit", "-q", "-m", text]);
+            let tip = h.owner(&["rev-parse", "HEAD"]);
+            let from = h.0.folder.path().join("linked");
+            git(h.0.copy(), &["fetch", "-q", from.to_str().unwrap(), &tip]);
+            let mut note = h.note();
+            note.offers.push(tip.clone());
+            h.write(&note);
+            tip
+        }
+        let take = |h: &History, tip: &str| {
+            git(h.0.copy(), &["merge", "-q", "--ff-only", tip]);
+        };
+        let write = |h: &History, name: &str| {
+            fs::write(h.0.copy().join(name), "agent").unwrap();
+        };
+        type Change<'a> = &'a dyn Fn(&History, &str);
+        type Reasons<'a> = &'a [(KeepKind, bool, u64)];
+        let cases: &[(&str, Change, Reasons)] = &[
+            ("only delivered", &|_, _| (), &[]),
+            (
+                "an offer recorded before delivery that never arrived",
+                &|h, _| {
+                    let mut note = h.note();
+                    note.offers.push("2".repeat(40));
+                    h.write(&note);
+                },
+                &[],
+            ),
+            ("taken", &|h, tip| take(h, tip), &[]),
+            (
+                "taken and the agent's next commit landed",
+                &|h, tip| {
+                    take(h, tip);
+                    h.land(1);
+                },
+                &[],
+            ),
+            (
+                "a draft on a branch beside the replacement",
+                &|h, tip| {
+                    git(h.0.copy(), &["branch", "draft", tip]);
+                    h.back(1);
+                    take(h, &deliver(h, "final"));
+                },
+                &[(Delivery, true, 1)],
+            ),
+            (
+                "an earlier delivery now recorded only as given",
+                &|h, tip| {
+                    git(h.0.copy(), &["branch", "draft", tip]);
+                    h.back(1);
+                    let mut note = h.note();
+                    note.given = std::mem::take(&mut note.offers);
+                    h.write(&note);
+                    take(h, &deliver(h, "final"));
+                },
+                &[(Delivery, true, 1)],
+            ),
+            (
+                "an earlier delivery remains only as a loose object",
+                &|h, _| {
+                    h.back(1);
+                    take(h, &deliver(h, "final"));
+                },
+                &[(Delivery, true, 1)],
+            ),
+            (
+                "an earlier delivery is held by the owner's tag",
+                &|h, tip| {
+                    git(h.0.copy(), &["branch", "draft", tip]);
+                    h.owner(&["tag", "draft", tip]);
+                    h.back(1);
+                    take(h, &deliver(h, "final"));
+                },
+                &[],
+            ),
+            (
+                "taken, and a later one only delivered",
+                &|h, tip| {
+                    deliver(h, "three");
+                    take(h, tip);
+                },
+                &[],
+            ),
+            (
+                "taken, and a commit that nobody has delivered is noted nowhere",
+                &|h, tip| {
+                    take(h, tip);
+                    let mut note = h.note();
+                    note.offers.clear();
+                    h.write(&note);
+                },
+                &[(Unlanded, true, 1), (NotAsCommitted, true, 1)],
+            ),
+            (
+                "taken, and the owner has it no more",
+                &|h, tip| {
+                    take(h, tip);
+                    h.back(1);
+                },
+                &[(Delivery, true, 1), (NotAsCommitted, true, 1)],
+            ),
+            (
+                "taken, and the owner has it only on a tag",
+                &|h, tip| {
+                    take(h, tip);
+                    h.owner(&["tag", "kept"]);
+                    h.back(1);
+                },
+                &[],
+            ),
+            (
+                "taken, and a file changed",
+                &|h, tip| {
+                    take(h, tip);
+                    write(h, "kept.txt");
+                },
+                &[(Unstaged, true, 1), (NotAsCommitted, true, 1)],
+            ),
+            (
+                "taken, and a change that Git was told not to show",
+                &|h, tip| {
+                    take(h, tip);
+                    git(
+                        h.0.copy(),
+                        &["update-index", "--assume-unchanged", "kept.txt"],
+                    );
+                    write(h, "kept.txt");
+                },
+                &[(Hidden, true, 1), (NotAsCommitted, true, 1)],
+            ),
+            (
+                "taken, and a commit of the agent",
+                &|h, tip| {
+                    take(h, tip);
+                    h.commit("agent");
+                },
+                &[(Unlanded, true, 1)],
+            ),
+            (
+                "taken, and a file of the first commit missing",
+                &|h, tip| {
+                    take(h, tip);
+                    fs::remove_file(h.0.copy().join("link")).unwrap();
+                },
+                &[(Unstaged, true, 1), (NotAsCommitted, true, 2)],
+            ),
+        ];
+        for (what, change, expected) in cases {
+            let history = History(Case::new());
+            let tip = deliver(&history, "two");
+            change(&history, &tip);
+            history.0.ask_git().is(what, expected);
+        }
     }
 
     fn tags_in(repo: &Path) -> usize {
@@ -3229,6 +3712,7 @@ mod tests {
         let seen = case.copies.iter().map(|copy| Seen {
             copy: copy.clone(),
             look: Ok(Look::default()),
+            head: None,
         });
         let seen = seen.collect();
         let copies: Vec<_> = case.copies.iter().map(|copy| &**copy).collect();
@@ -3649,7 +4133,7 @@ mod tests {
             count: 2,
             detail: None,
         };
-        let expected = "2 files or folders not as in your commit, in the copy of \"/x\"";
+        let expected = "2 files or folders different from the copy's base, in the copy of \"/x\"";
         assert_eq!(reason.to_string(), expected);
         let json = serde_json::to_value(&reason).unwrap();
         assert_eq!(json["kind"], "not_as_committed");
@@ -3765,6 +4249,27 @@ mod tests {
         let history = yards::history(&File::open(case.yard()).unwrap()).unwrap();
         assert_eq!(found.instance, Some(history.instance));
         assert_eq!(fs::read(handover.join("objects/a")).unwrap(), b"left");
+    }
+
+    #[test]
+    fn an_empty_checkpoint_folder_has_a_way_out_without_changing_the_list() {
+        let case = Case::new();
+        case.record(&case.copies);
+        let store = case.yard().join("checkpoints");
+        ensure_private_dir(&store).unwrap();
+        let found = case.inspect();
+        assert!(found.token.is_none());
+        kinds_are(&found, "empty store", None, &[UnclearCheckpoint]);
+        let tip = found.reasons[0].to_string();
+        let yard = crate::printed::yard_option(&case.layout.yard_id);
+        assert!(
+            tip.contains(&format!("sandyard delete --dry-run {yard}")),
+            "{tip}"
+        );
+        assert!(store.is_dir());
+        crate::update::finish_exchange(&case.layout).unwrap();
+        assert!(!store.exists());
+        assert!(case.inspect().token.is_some());
     }
 
     #[test]

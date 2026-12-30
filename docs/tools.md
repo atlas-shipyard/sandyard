@@ -4,10 +4,10 @@ Every yard includes a pinned, checksum-checked `pixi` (`0.87.0`) mounted read-on
 
 ## Allowing the package server
 
-`conda.anaconda.org` is on no preset's default server list. Before a yard can download packages from `conda-forge`, allow it for that yard (or `--global` for all yards that have no [list of their own](settings.md#your-rules)):
+`conda.anaconda.org` is on no preset's default server list. Before a yard can download packages from `conda-forge`, allow it for that yard (or `--global` for all yards that have no [list of their own](settings.md#your-rules)). Run the command in the project folder, replacing `hello` with the yard's name. When the project has several yards at the start, the `pixi` instructions in `/run/sandyard/yard.json` include the yard name. The command needs a yard. If the project has none yet, `sandyard run -- /usr/bin/true` makes one, and `sandyard ls` shows its name.
 
 ```sh
-sandyard allow conda.anaconda.org
+sandyard allow conda.anaconda.org --yard hello
 ```
 
 > **Note:** Sandyard's network rules check server names and ports, not URL paths. Allowing `conda.anaconda.org` opens every channel stored on `conda.anaconda.org`, not only `conda-forge`, and the rule cannot tell them apart.
@@ -24,7 +24,7 @@ To install a global tool such as `jq` or `ffmpeg`:
 pixi global install jq
 ```
 
-Installed shims appear in `/home/yard/env/bin`. If the computer does not already have a program of that name, it runs directly by name (also in later runs of the same yard). A program of the system wins over the same program installed with `pixi` (for example, on Ubuntu `jq` runs `/usr/bin/jq` rather than the newly installed `jq`); to run the installed version in that case, invoke its whole path (`/home/yard/env/bin/jq --version`) or `pixi run ...`.
+Installed shims appear in `/home/yard/env/bin`. If the computer does not already have a program of that name, it runs directly by name (also in later runs of the same yard). A program of the system wins over the same program installed with `pixi` (for example, on Ubuntu `jq` runs `/usr/bin/jq` rather than the newly installed `jq`); to run the installed version in that case, invoke its whole path (`/home/yard/env/bin/jq --version`).
 
 ## Installing a library and building against it
 
@@ -35,7 +35,7 @@ pixi init /home/yard/env/dev
 pixi add --manifest-path /home/yard/env/dev/pixi.toml pkg-config json-c
 ```
 
-When building C or C++ code against the installed library, point `pkg-config` and the compiler/linker at that environment:
+When building C or C++ code against the installed library, point `pkg-config` and the compiler/linker at that environment. This example needs GCC on your computer and a `main.c` in the project:
 
 ```sh
 export PKG_CONFIG_PATH=/home/yard/env/dev/.pixi/envs/default/lib/pkgconfig
@@ -82,8 +82,8 @@ sandyard run -- sh -c 'export PATH="/home/you/.rustup/toolchains/stable-x86_64-u
 
 ## What does not work
 
-Three things do not work with `pixi` in an ordinary yard, and Sandyard does not open exceptions for them:
+Three things do not work with `pixi` in an ordinary yard:
 
-1. **System services and programs that talk over named Unix sockets** (such as a local PostgreSQL server listening on a filesystem socket, or systemd services): strict socket filtering (`af_unix_mediation`) stays enforced in ordinary yards and blocks connections over named Unix sockets.
+1. **System services and programs that talk over named Unix sockets** (such as a local PostgreSQL server listening on a filesystem socket, or systemd services): where the strict socket filter (`af_unix_mediation`) holds, connections over named Unix sockets stay blocked in yards. The exception for named sockets inside a yard is Arch `x86_64` (and an Omarchy whose `/etc/os-release` says `ID=arch`, though Omarchy itself was not tried) running a tried standard Arch kernel (7.1, 7.2 or 7.3) in a non-OMP yard (OMP yards keep the strict filter everywhere); see [Sockets on Arch](limits.md#sockets-on-arch).
 2. **Docker**: running Docker or a container daemon inside an ordinary yard is not supported.
 3. **Packages that `conda-forge` does not have**: only packages available on `conda-forge` (and other channels on `conda.anaconda.org` when allowed) can be installed this way; package names can differ from Debian or Arch package names, and packages outside `conda.anaconda.org` (such as PyPI packages) require allowing their own servers separately.

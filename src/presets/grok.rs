@@ -437,8 +437,8 @@ pub(super) fn check_start(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
     );
     let hint = format!(
         "Keep one of them. To use the key, delete {sign_in:?}. To use the sign-in, remove the key \
-         with `sandyard key rm {}`.",
-        key.key_name
+         with `{}`.",
+        crate::printed::key_rm(&key.key_name)
     );
     Err(Refusal::with_code(
         RefusalKind::InvalidRules,
@@ -451,6 +451,36 @@ pub(super) fn check_start(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dash_commands_in_the_grok_sign_in_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let preset = preset().unwrap();
+        let paths = crate::types::SandyardPaths::with_base(tmp.path());
+        let routes = crate::routes::RoutePlan {
+            preset_key: Some(crate::routes::PresetKeyRoute {
+                key_name: "-demo".into(),
+                route_name: "route".into(),
+                url: "https://route".into(),
+                env_var: "KEY".into(),
+                host: KEY_HOST.into(),
+                port: 443,
+                header: "Authorization".into(),
+            }),
+            ..Default::default()
+        };
+        let err = check_start(&PresetStartCheck {
+            paths: &paths,
+            preset: &preset,
+            yard_id: &crate::types::YardId::new("-demo").unwrap(),
+            yard_home: tmp.path(),
+            has_sign_in: true,
+            routes: &routes,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGN_IN_AND_KEY);
+        crate::printed::check_dash_commands(&err.hint.unwrap(), 1);
+    }
 
     #[test]
     fn the_settings_file_is_valid_and_names_each_switch() {

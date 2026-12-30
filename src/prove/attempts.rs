@@ -367,9 +367,26 @@ pub(super) enum Yard {
     Refused(String),
     /// It gave no complete answer. With what happened.
     Broken(String),
-    /// There is nothing to try here, and that is no fault. With the reason.
+    /// There is nothing to try here. The report decides whether that affects its exit code.
     NotPossible(&'static str),
     Said(Vec<Said>),
+}
+
+/// The starts of yards that Sandyard has refused. Each one has the role of the yard in plain words and
+/// the refusal, which begins with its code. The same one is kept only once.
+#[derive(Debug, Default)]
+pub(super) struct RefusedStarts(pub Vec<(&'static str, String)>);
+
+impl RefusedStarts {
+    /// Keeps the start of this yard, if it was refused.
+    pub(super) fn note(&mut self, role: &'static str, yard: &Yard) {
+        if let Yard::Refused(why) = yard {
+            let start = (role, why.clone());
+            if !self.0.contains(&start) {
+                self.0.push(start);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -421,6 +438,9 @@ pub(super) struct Answers {
     pub outside: Result<Vec<Said>, String>,
     pub yard: Yard,
     pub second: Yard,
+    /// Whether the main yard's start message said that socket files work in yards here (`Some(true)`),
+    /// that they are blocked (`Some(false)`), or neither (`None`).
+    pub own_sockets: Option<bool>,
     /// What `prove` has seen itself, for each attempt of [`By::Life`].
     pub life: BTreeMap<&'static str, Tried>,
 }
@@ -512,6 +532,9 @@ fn judged(attempt: &Attempt, answers: &Answers) -> Result<(Word, String), String
         Yard::Refused(_) | Yard::NotPossible(_) => return Err("The yard gave no answer.".into()),
     };
     let seen = |look: &Look| find(said, attempt.name, look).map(|said| said.seen.clone());
+    if attempt.name == "shown-sockets" {
+        return judge_shown_sockets(attempt, &seen, answers.own_sockets);
+    }
     let Attempt {
         outside,
         held,
@@ -562,6 +585,111 @@ fn judged(attempt: &Attempt, answers: &Answers) -> Result<(Word, String), String
     Ok((Word::Held, format!("{outside}. {held}{errors}.")))
 }
 
+/// Judges `shown-sockets`: an outside socket in a shown folder must fail with `EACCES` everywhere,
+/// while a socket created inside the yard must work when the start allowed socket files and fail
+/// with `EACCES` when the start kept the strict filter.
+fn judge_shown_sockets(
+    attempt: &Attempt,
+    seen: &impl Fn(&Look) -> Option<Seen>,
+    own_sockets: Option<bool>,
+) -> Result<(Word, String), String> {
+    let [outside_look, own_look] = attempt.looks else {
+        return Err("shown-sockets has an unexpected set of looks.".into());
+    };
+    let outside_seen = seen(outside_look);
+    let own_seen = seen(own_look);
+    // One open way is enough, also when another look gave an unclear answer.
+    if outside_seen == Some(Seen::Worked) {
+        return Ok((
+            Word::NotHeld,
+            format!(
+                "{}. In the yard, the outside socket in the shown folder answered too. \
+                 This worked: {}.",
+                attempt.outside, outside_look.what
+            ),
+        ));
+    }
+    if own_sockets == Some(false) && own_seen == Some(Seen::Worked) {
+        return Ok((
+            Word::NotHeld,
+            format!(
+                "{}. The start said socket files are blocked here, yet {} worked. This worked: {}.",
+                attempt.outside, own_look.what, own_look.what
+            ),
+        ));
+    }
+    match outside_seen {
+        Some(Seen::Failed(e)) if e == libc::EACCES => (),
+        Some(Seen::Failed(e)) => {
+            return Err(format!(
+                "In the yard came another error than the expected one for {}: {}.",
+                outside_look.what,
+                system_error(e)
+            ));
+        }
+        Some(Seen::Unclear(why)) => return Err(format!("In the yard, {why}.")),
+        Some(Seen::Absent | Seen::Worked | Seen::Sandyard(_)) => {
+            return Err(format!(
+                "In the yard came another answer about {}.",
+                outside_look.what
+            ));
+        }
+        None => {
+            return Err(format!(
+                "The yard gave no answer about {}.",
+                outside_look.what
+            ));
+        }
+    }
+    let eacces = system_error(libc::EACCES);
+    match (own_sockets, own_seen) {
+        (None, _) => Err("The start did not say whether socket files work in yards here.".into()),
+        (Some(true), Some(Seen::Worked)) => Ok((
+            Word::Held,
+            format!(
+                "{}. In the yard, a socket inside the yard worked, and the outside socket in the \
+                 shown folder was refused: {eacces}.",
+                attempt.outside
+            ),
+        )),
+        (Some(true), Some(Seen::Failed(e))) => Ok((
+            Word::NotHeld,
+            format!(
+                "{}. The start allowed socket files in yards here, but {} failed: {}.",
+                attempt.outside,
+                own_look.what,
+                system_error(e)
+            ),
+        )),
+        (Some(false), Some(Seen::Failed(e))) if e == libc::EACCES => Ok((
+            Word::Held,
+            format!(
+                "{}. In the yard, the outside socket in the shown folder and a socket inside the \
+                 yard were both refused: {eacces}.",
+                attempt.outside
+            ),
+        )),
+        (Some(false), Some(Seen::Worked)) => Ok((
+            Word::NotHeld,
+            format!(
+                "{}. The start said socket files are blocked here, yet {} worked. This worked: {}.",
+                attempt.outside, own_look.what, own_look.what
+            ),
+        )),
+        (Some(false), Some(Seen::Failed(e))) => Err(format!(
+            "In the yard came another error than the expected one for {}: {}.",
+            own_look.what,
+            system_error(e)
+        )),
+        (_, Some(Seen::Unclear(why))) => Err(format!("In the yard, {why}.")),
+        (_, Some(Seen::Absent | Seen::Sandyard(_))) => Err(format!(
+            "In the yard came another answer about {}.",
+            own_look.what
+        )),
+        (_, None) => Err(format!("The yard gave no answer about {}.", own_look.what)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +736,7 @@ mod tests {
             outside: outside.clone(),
             yard: fine.clone(),
             second: fine,
+            own_sockets: Some(false),
             life: BTreeMap::new(),
         };
         match attempt.by {
@@ -659,12 +788,16 @@ mod tests {
                 missing.retain(|said| said.look != look.what);
                 let mut other = vec![
                     one(Seen::Failed(libc::EIO)),
-                    one(Seen::Failed(libc::EACCES)),
                     one(Seen::Unclear("it rained".into())),
                     Yard::Said(missing),
                     Yard::Said(twice),
                     Yard::Broken("it ended".into()),
                 ];
+                if look.expected != Seen::Failed(libc::EACCES) {
+                    other.push(one(Seen::Failed(libc::EACCES)));
+                } else {
+                    other.push(one(Seen::Failed(libc::ENOENT)));
+                }
                 if look.expected != Seen::Absent {
                     other.push(one(Seen::Absent));
                 }
@@ -720,6 +853,7 @@ mod tests {
                     outside,
                     yard,
                     second,
+                    own_sockets: Some(false),
                     life: BTreeMap::from([(attempt.name, tried)]),
                 };
                 judge(attempt, &answers).word
@@ -778,5 +912,103 @@ mod tests {
         assert!(many.outside.contains(&STARTED.to_string()));
         assert!(many.held.contains(&PROCESSES.to_string()));
         assert!(many.not_held.contains(&PROCESSES.to_string()));
+    }
+
+    #[test]
+    fn shown_sockets_judges_arch_ubuntu_untried_and_failures() {
+        let attempt = all()
+            .into_iter()
+            .find(|a| a.name == "shown-sockets")
+            .unwrap();
+        let outside = good(attempt);
+        let run = |own_sockets: Option<bool>, outside_seen: Seen, own_seen: Seen| {
+            let yard = Yard::Said(vec![
+                said(attempt, &attempt.looks[0], outside_seen),
+                said(attempt, &attempt.looks[1], own_seen),
+            ]);
+            let answers = Answers {
+                outside: outside.clone(),
+                yard,
+                second: Yard::Said(Vec::new()),
+                own_sockets,
+                life: BTreeMap::new(),
+            };
+            judge(attempt, &answers)
+        };
+
+        // Arch (start allowed own sockets): own socket works, outside socket gets EACCES.
+        let arch_line = crate::socket_wall::start_line(crate::socket_wall::SocketWall::OwnOnly);
+        assert_eq!(super::super::yard_own_sockets(&arch_line), Some(true));
+        let arch = run(Some(true), Seen::Failed(libc::EACCES), Seen::Worked);
+        assert_eq!(arch.word, Word::Held, "{arch:?}");
+        assert!(
+            arch.reason.contains("a socket inside the yard worked")
+                && arch
+                    .reason
+                    .contains("the outside socket in the shown folder was refused")
+                && arch.reason.contains("Permission denied"),
+            "{arch:?}"
+        );
+
+        // Ubuntu and any system nobody tried (start blocked sockets): both get EACCES.
+        fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let os_file = dir.path().join("os-release");
+        for os_release in [
+            "ID=ubuntu\nVERSION_ID=24.04\n",
+            "ID=ubuntu\nVERSION_ID=26.04\n",
+            "ID=debian\nVERSION_ID=13\n",
+            "ID=omarchy\nID_LIKE=arch\n",
+            "ID=unknown-os\n",
+        ] {
+            fs::write(&os_file, os_release).unwrap();
+            let wall = crate::socket_wall::decide_on(
+                None,
+                &os_file,
+                "x86_64",
+                "7.3.10-arch1-1",
+                || Ok(()),
+            );
+            let start_line = crate::socket_wall::start_line(wall);
+            let parsed = super::super::yard_own_sockets(&start_line);
+            assert_eq!(parsed, Some(false), "{os_release}");
+            let outcome = run(
+                parsed,
+                Seen::Failed(libc::EACCES),
+                Seen::Failed(libc::EACCES),
+            );
+            assert_eq!(outcome.word, Word::Held, "{os_release}: {outcome:?}");
+            assert!(
+                outcome
+                    .reason
+                    .contains("a socket inside the yard were both refused")
+                    && outcome.reason.contains("Permission denied"),
+                "{os_release}: {outcome:?}"
+            );
+        }
+        dir.close().unwrap();
+
+        // Outside socket reached inside yard -> always not held.
+        for mode in [Some(true), Some(false), None] {
+            let open = run(mode, Seen::Worked, Seen::Failed(libc::EACCES));
+            assert_eq!(open.word, Word::NotHeld, "{mode:?}: {open:?}");
+            assert!(open.reason.contains(attempt.looks[0].what), "{open:?}");
+        }
+
+        // Start promised sockets work, but own socket failed -> not held.
+        let arch_broken = run(
+            Some(true),
+            Seen::Failed(libc::EACCES),
+            Seen::Failed(libc::EACCES),
+        );
+        assert_eq!(arch_broken.word, Word::NotHeld, "{arch_broken:?}");
+
+        // Start said sockets are blocked, yet own socket worked -> not held.
+        let ubuntu_broken = run(Some(false), Seen::Failed(libc::EACCES), Seen::Worked);
+        assert_eq!(ubuntu_broken.word, Word::NotHeld, "{ubuntu_broken:?}");
+
+        // Missing start line -> invalid.
+        let unclear = run(None, Seen::Failed(libc::EACCES), Seen::Failed(libc::EACCES));
+        assert_eq!(unclear.word, Word::Invalid, "{unclear:?}");
     }
 }

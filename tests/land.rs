@@ -10,7 +10,7 @@ mod locks;
 #[allow(dead_code)]
 mod needs;
 
-use hang_git::hang_git_asking;
+use hang_git::{hang_git_asking, hang_git_asking_after};
 use helpers_git::{Disk, ROUGH_TRAPS, TRAPS, TrapProject, git_version, run, text};
 use locks::wait_until_lock_free;
 use sandyard::report::{review_matches, show_and_record};
@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const ONLY_SHOWN: &str = "Only what `sandyard diff` had shown has landed. If the agent has worked \
     since then, run `sandyard diff` again.\n";
+const NOTHING_LEFT: &str = "The last `sandyard diff` or `sandyard land` here left nothing to land. \
+    If the agent has worked since the last review, run `sandyard diff` first.";
 const UNCHANGED: &str = "Nothing was changed in your project.";
 const WAITS: &str = "Sandyard waits until the disk of your project has everything. This takes longer \
     while other programs write a lot. After Ctrl-C, the next `sandyard land` goes on with it.";
@@ -148,9 +150,25 @@ impl Case {
         self.command(&self.project.owner).output().unwrap()
     }
 
+    fn land_yard(&self, yard: &str) -> Output {
+        self.command(&self.project.owner)
+            .args(["--yard", yard])
+            .output()
+            .unwrap()
+    }
+
     /// `land` succeeds and its note is complete. Returns what the owner reads.
     fn lands(&self) -> String {
         let output = self.land();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(self.meta().reviewed_commit, None);
+        assert_eq!(self.meta().reviewed_base, None);
+        assert_eq!(self.meta().base_commit, self.tip());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn lands_yard(&self, yard: &str) -> String {
+        let output = self.land_yard(yard);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(self.meta().reviewed_commit, None);
         assert_eq!(self.meta().reviewed_base, None);
@@ -234,6 +252,7 @@ fn receive(project: &TrapProject, layout: &YardLayout, limit: &str) -> HandoverS
         worktrees: Default::default(),
         left: Default::default(),
         unpacked_bytes: 0,
+        folder_mark: String::new(),
     }
 }
 
@@ -354,6 +373,147 @@ const AGENT_FOLDER_TO_LINK: fn(&Path) = |a| {
 // ------------------------------------------------------------------ what arrives
 
 #[test]
+fn agent_start_files_are_named_only_when_landing_them() {
+    const TITLE: &str = "Files an agent can use at startup\n";
+    const REVIEW: &str =
+        "Before landing, review the risks and the full patch with `sandyard diff`.";
+    let names = [
+        "AGENTS.md",
+        "CLAUDE.local.md",
+        "CLAUDE.md",
+        ".venv/bin/python",
+    ];
+    let write = |copy: &Path, text| {
+        for name in names {
+            put(copy, name, text);
+        }
+    };
+    let case = Case::new(|copy| write(copy, "new"));
+    for text in ["new", "changed"] {
+        if text == "changed" {
+            case.agent(|copy| write(copy, text));
+            case.diff();
+        }
+        let said = case.lands();
+        assert!(!said.contains("Risks\n"), "{said}");
+        let (_, risks) = said.split_once(TITLE).unwrap_or_else(|| panic!("{said}"));
+        assert!(!said.contains(REVIEW), "{said}");
+        for name in names {
+            assert!(risks.contains(&format!("\"{name}\"")), "{said}");
+            assert_eq!(case.content(name), text);
+        }
+    }
+    case.agent(|copy| {
+        for name in names {
+            fs::remove_file(copy.join(name)).unwrap();
+        }
+    });
+    case.diff();
+    let said = case.lands();
+    assert!(!said.contains("Risks"), "{said}");
+    assert!(!said.contains(TITLE) && !said.contains(REVIEW), "{said}");
+}
+
+#[test]
+fn land_startup_notice_matches_capped_diff_risk_list() {
+    const REVIEW: &str =
+        "Before landing, review the risks and the full patch with `sandyard diff`.";
+    let case = Case::new(|copy| {
+        put(copy, "AGENTS.md", "start\n");
+        for i in 1..=21 {
+            let name = format!("bin/tool{i:02}");
+            put(copy, &name, "#!/bin/sh\necho ok\n");
+            fs::set_permissions(copy.join(&name), Permissions::from_mode(0o755)).unwrap();
+        }
+    });
+    let diff = case.diff();
+    assert!(diff.contains("1 more are not named"), "{diff}");
+    let said = case.lands();
+    assert!(said.contains("\"AGENTS.md\""), "{said}");
+    assert!(!said.contains(REVIEW), "{said}");
+    assert!(!said.contains("lists all risks"), "{said}");
+}
+
+#[test]
+fn a_link_above_the_program_of_omp_is_named_when_landing_it() {
+    const THROUGH: &str = "OMP can start a program through this link";
+    for (at, to, program) in [
+        (".venv", "tools", "tools/bin/python"),
+        (".venv/bin", "../tools", "tools/python"),
+    ] {
+        let link = |copy: &Path, to: &str| {
+            let at = copy.join(at);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&at);
+            symlink(to, at).unwrap();
+        };
+        let case = Case::new(|copy| {
+            put(copy, program, "other program");
+            link(copy, to);
+        });
+        let named = format!("Files an agent can use at startup\n  \"{at}\" ({THROUGH})\n");
+        let said = case.lands();
+        assert!(said.contains(&named), "{said}");
+        assert_eq!(case.content(".venv/bin/python"), "other program");
+
+        case.agent(|copy| link(copy, "elsewhere"));
+        case.diff();
+        let said = case.lands();
+        assert!(said.contains(&named), "{said}");
+
+        case.agent(|copy| fs::remove_file(copy.join(at)).unwrap());
+        case.diff();
+        let said = case.lands();
+        assert!(!said.contains(THROUGH), "{said}");
+    }
+}
+
+#[test]
+fn a_later_landing_names_the_program_behind_an_omp_link() {
+    for (at, to, program) in [
+        (".venv", "tools", "tools/bin/python"),
+        (".venv/bin", "../tools", "tools/python"),
+        (".venv/bin/python", "../../tools/python", "tools/python"),
+    ] {
+        let case = Case::new(|copy| {
+            let at = copy.join(at);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(to, at).unwrap();
+            put(copy, program, "old");
+        });
+        case.lands();
+        assert_eq!(case.content(".venv/bin/python"), "old");
+        let reviewed = case.agent(|copy| put(copy, program, "new"));
+        let diff = case.diff();
+        let detail = "OMP can start this program through .venv/bin/python";
+        // A newer, unreviewed commit must not change which file the landing names.
+        case.agent(|copy| fs::remove_file(copy.join(at)).unwrap());
+        let output = case.land();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(case.head(), reviewed);
+        let said = String::from_utf8(output.stdout).unwrap();
+        let named = format!("Files an agent can use at startup\n  \"{program}\" ({detail})\n");
+        assert!(said.contains(&named), "{said}");
+        assert!(!said.contains("Before landing, review"), "{said}");
+        assert!(
+            diff.contains(&format!("\"{program}\" ({detail}, 1 commit)")),
+            "{diff}"
+        );
+        assert_eq!(case.content(".venv/bin/python"), "new");
+        case.agent(|copy| {
+            symlink(to, copy.join(at)).unwrap();
+            put(copy, "tools/unrelated", "other");
+        });
+        case.diff();
+        let said = case.lands();
+        assert!(
+            !said.contains("Files an agent can use at startup"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn exactly_the_shown_commits_arrive_and_other_work_stays() {
     let case = Case::new(AGENT_FILE);
     let first = case.tip();
@@ -377,7 +537,7 @@ fn exactly_the_shown_commits_arrive_and_other_work_stays() {
     assert_eq!(
         said,
         format!(
-            "Landed 2 commits on your branch \"main\".\n  before {}\n  now    {second}\n{ONLY_SHOWN}",
+            "Landed 2 commits on your branch \"main\".\n  before {}\n  now    {second}\n{ONLY_SHOWN}Before landing, no other yard changed these files.\n",
             case.base
         )
     );
@@ -405,8 +565,9 @@ fn exactly_the_shown_commits_arrive_and_other_work_stays() {
     assert!(!case.owner(".git/FETCH_HEAD").exists());
 
     // Nothing is left to land, and the next `diff` shows only what is new.
-    case.refused(&["Run `sandyard diff` first"]);
+    case.refused(&[NOTHING_LEFT]);
     assert!(case.diff().starts_with("No new commits\n"));
+    case.refused(&[NOTHING_LEFT]);
     let third = case.agent(AGENT_DELETES);
     let shown = case.diff();
     assert!(shown.contains("Commits (1)\n") && shown.contains(&third));
@@ -506,7 +667,12 @@ fn a_filter_is_named_and_does_not_run() {
     case.diff();
     let said = case.lands();
     assert!(said.contains("Git LFS"), "{said}");
-    assert!(said.ends_with(":\n  \"new\\x1b.big\"\n"), "{said}");
+    assert!(
+        said.ends_with(
+            ":\n  \"new\\x1b.big\"\nBefore landing, no other yard changed these files.\n"
+        ),
+        "{said}"
+    );
     assert_eq!(case.content("new\x1b.big"), "1\n");
     assert_eq!(case.content("old.big"), "X\n");
 
@@ -1454,7 +1620,7 @@ const OVERLOOKED: &str = "\"folder/one.txt\": not as Git has it, and Git does no
     that. Move it away by hand.";
 /// All that `land` names: one staged repository.
 const STAGED_REPOSITORY: &str = "overwrite them:\n  \"nested\": a staged repository. Run `git --literal-pathspecs \
-    restore --staged NAME` for it first.\nNothing";
+    restore --staged -- NAME` for it first.\nNothing";
 const NOT_STAGED_REPOSITORY: &str = "\"nested\": Git cannot put this aside. Move it away by hand.";
 const AGENT_NESTED: fn(&Path) = |a| put(a, "nested/new.txt", "agent\n");
 
@@ -1945,7 +2111,7 @@ const OBSTACLES: &[Obstacle] = &[
             p.must(&p.owner, &["add", "folder/one.txt"]);
         },
         "folder/one.txt/file",
-        "\"folder/one.txt\": a staged repository. Run `git --literal-pathspecs restore --staged NAME` for it first. Git \
+        "\"folder/one.txt\": a staged repository. Run `git --literal-pathspecs restore --staged -- NAME` for it first. Git \
          cannot put this aside. Move it away by hand.",
     ),
     (
@@ -2637,6 +2803,50 @@ fn the_advice_for_one_file_touches_no_file_that_its_name_matches() {
     assert_eq!(staged(&case, "pages/i"), "staged", "lost: {said}");
 }
 
+/// Copy the displayed name, with its quotes, into the printed command. In double quotes the
+/// shell expands $lang to nothing, and Git would restore the owner's other file.
+#[test]
+fn the_shell_receives_the_whole_name_from_the_landing_refusal() {
+    let long = format!("pages/{}/{}/file", "a".repeat(150), "b".repeat(150));
+    for name in ["pages/i$lang.js", "pages/[id].js", "pages/a'b $c.js", &long] {
+        let sibling = "pages/i.js";
+        let case = Case::of(TrapProject::harmless, |p| {
+            put(&p.owner, name, "base\n");
+            put(&p.owner, sibling, "base\n");
+            p.commit(&p.owner, "pages");
+        });
+        case.agent(|a| put(a, name, "agent\n"));
+        case.diff();
+        let p = &case.project;
+        p.must(&p.owner, &["update-index", "--assume-unchanged", name]);
+        p.write(name, "my edit\n");
+        p.write(sibling, "only here\n");
+        let said = case.refused(&["Git does not see that"]);
+        let word = said.lines().find_map(|line| {
+            let (word, _) = line.strip_prefix("  ")?.split_once(": not as Git has it")?;
+            Some(word)
+        });
+        let restore = said
+            .split('`')
+            .find(|part| part.starts_with("git --literal-pathspecs restore --ignore"))
+            .unwrap();
+        let command = restore.replace("FILE", word.unwrap());
+        fs::rename(case.owner(name), p.root.join("saved")).unwrap();
+        let output = Command::new("bash")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &p.root)
+            .envs(helpers_git::test_git::NO_AUTO_MAINTENANCE_ENV)
+            .args(["-c", &command])
+            .current_dir(&p.owner)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        assert_eq!(case.content(sibling), "only here\n", "{said}");
+        assert_eq!(case.content(name), "base\n", "{said}");
+    }
+}
+
 /// The same for the steps after an interrupted landing of a file with a filter.
 #[test]
 fn the_steps_after_an_interruption_touch_no_file_that_the_name_matches() {
@@ -2729,7 +2939,7 @@ fn many_names_are_listed_shortly_and_every_name_is_escaped() {
         put(a, "z.private", "agent\n");
     });
     case.project.write(odd, "owner\n");
-    let only = r#""line\nbreak \x1b[2J \u{202e}\"quote": a new file"#;
+    let only = r#"$'line\nbreak \x1b[2J \xe2\x80\xae\"quote': a new file"#;
     let said = case.refused(&[only]);
     assert!(!said.contains(['\x1b', '\u{202e}']));
     for number in 0..30 {
@@ -2813,8 +3023,9 @@ fn a_missing_object_stops_the_landing_before_the_first_file() {
 fn commits_in_other_places_are_mentioned() {
     let line = |places: &str| {
         format!(
-            "\nLeft in the yard: commits in {places}, such as a branch, a tag or a stash. To land \
-             them too, ask the agent to merge them into its branch \"main\", and run `sandyard diff` and `sandyard land` again.\n"
+            "\nThe last review left out commits in {places}, such as a branch, a tag or a stash. \
+             Check with `sandyard diff` again. If they are still separate, ask the agent to merge \
+             them into its branch \"main\", then run `sandyard diff` and `sandyard land`.\n"
         )
     };
     let show = |case: &Case, names: usize, more: usize| {
@@ -2828,20 +3039,49 @@ fn commits_in_other_places_are_mentioned() {
         show(&case, names, more);
         let note = case.meta();
         let said = case.lands();
-        assert!(said.ends_with(&line(words)), "{said}");
+        assert!(
+            said.ends_with(&format!(
+                "{}Before landing, no other yard changed these files.\n",
+                line(words)
+            )),
+            "{said}"
+        );
         // The answer of a landing that is only finished says it too.
         yards::write_copy_metadata(&case.layout.copy_meta_file, &note).unwrap();
         let said = case.lands();
         assert!(
-            said.starts_with("An earlier `sandyard land` has already landed")
+            said.starts_with("Your branch \"main\" already contains the reviewed commit")
                 && said.ends_with(&line(words))
         );
     }
+    // The agent can also bring the work together before the owner lands
+    // the review. The reviewed tip stays put, but the count is historical.
+    let case = Case::new(AGENT_FILE);
+    let reviewed = case.tip();
+    let git = |args: &[&str]| case.project.must(&case.layout.copy_dir, args);
+    git(&["switch", "-qc", "side"]);
+    let newer = case.agent(|copy| put(copy, "later", "work"));
+    git(&["switch", "-q", "main"]);
+    show(&case, 1, 0);
+    git(&["merge", "--ff-only", "side"]);
+    git(&["branch", "-d", "side"]);
+    assert_eq!(case.tip(), newer);
+    let output = case.land();
+    assert!(output.status.success(), "{output:?}");
+    let said = text(&output.stdout);
+    assert_eq!(case.head(), reviewed);
+    assert!(
+        said.contains("The last review left out commits in 1 other place"),
+        "{said}"
+    );
+    assert!(!said.contains("Left in the yard: commits"), "{said}");
+
     // A later review without other places counts, and not the one before it.
     let case = Case::new(AGENT_FILE);
     show(&case, 1, 0);
     show(&case, 0, 0);
-    assert!(!case.lands().contains("Left in the yard"));
+    let said = case.lands();
+    assert!(!said.contains("Left in the yard") && !said.contains("The last review left out"));
 }
 
 // ------------------------------------------------------------------ the wrong place or commit
@@ -2880,7 +3120,7 @@ fn another_place_is_refused() {
         }
         let said = case.refused(&[reason, "\"main\""]);
         assert_eq!(
-            said.contains("Go back with `git switch main`"),
+            said.contains("Go back with `git switch --no-overwrite-ignore main`"),
             *reason != moved
         );
     }
@@ -2899,7 +3139,7 @@ fn a_renamed_branch_gets_its_old_name_back() {
         "you are on the branch",
     ]);
     // Without `-c`, Git would make a branch from the one of the remote.
-    let again = format!("`git switch -c main {}`", case.base);
+    let again = format!("`git switch --no-overwrite-ignore -c main {}`", case.base);
     assert!(said.contains(&again), "{said}");
     assert_eq!(said.matches("git switch").count(), 1, "{said}");
     let way = r"`git branch -m 'new-name'\''s' main`";
@@ -2912,6 +3152,49 @@ fn a_renamed_branch_gets_its_old_name_back() {
     owner(&["branch", "-m", "other-name"]);
     owner(&["checkout", "-q", "--detach"]);
     case.refused(&["you are on no branch", "`git branch -m NEW main`"]);
+}
+
+/// The owner names the project and stands in another repository. Each Git command of the refusal works on
+/// the project that was named.
+#[test]
+fn the_way_back_leads_to_the_project_that_was_named() {
+    let case = Case::new(AGENT_FILE);
+    let there = &case.project.owner;
+    let here = case.project.root.join("another project");
+    let must = |place: &Path, words: &[&str]| case.project.must(place, words);
+    must(there, &["clone", "-q", ".", here.to_str().unwrap()]);
+    must(&here, &["checkout", "-q", "-b", "working"]);
+    let branch = |place: &Path| must(place, &["symbolic-ref", "--short", "HEAD"]);
+    let state = || must(&here, &["for-each-ref"]) + &branch(&here);
+    let before = state();
+    let follow = |words: &str| {
+        let output = case.command(&here).arg("--project").arg(there).output();
+        let output = output.unwrap();
+        let said = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let (_, line) = said.split_once(&format!("{words}`")).expect(&said);
+        let (line, _) = line.split_once('`').unwrap();
+        assert!(line.starts_with("git "), "{line}");
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", line]).current_dir(&here).env_clear();
+        shell.env("PATH", "/usr/bin:/bin").env("HOME", &here);
+        shell.env("GIT_CONFIG_NOSYSTEM", "1");
+        let output = shell
+            .envs(helpers_git::test_git::NO_AUTO_MAINTENANCE_ENV)
+            .output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{line}: {output:?}");
+        assert_eq!(branch(there).trim_end(), "main", "{line}");
+        assert_eq!(state(), before, "{line}");
+    };
+    must(there, &["checkout", "-q", "other"]);
+    follow("Go back with ");
+    must(there, &["branch", "-m", "renamed"]);
+    follow("give it its old name back with ");
+    must(there, &["checkout", "-q", "other"]);
+    must(there, &["branch", "-q", "-D", "main"]);
+    follow("make it again with ");
+    case.lands();
 }
 
 /// Git refuses to go to a branch that another worktree is on.
@@ -2930,12 +3213,12 @@ fn a_branch_in_another_worktree_is_named() {
     ]);
     owner(&["checkout", "-q", "--detach"]);
     let hint = "Another worktree of your project is on that branch now.";
-    let said = case.refused(&["Go back with `git switch main`"]);
+    let said = case.refused(&["Go back with `git switch --no-overwrite-ignore main`"]);
     assert!(!said.contains(hint), "{said}");
     case.project.must(&linked, &["checkout", "-q", "main"]);
     let switch = ["switch", "-q", "main"].map(Into::into);
     assert!(!case.git(&switch).status.success(), "the control");
-    case.refused(&[hint, "Go back with `git switch main`"]);
+    case.refused(&[hint, "Go back with `git switch --no-overwrite-ignore main`"]);
     case.project.must(&linked, &["checkout", "-q", "side"]);
     assert!(case.git(&switch).status.success());
     case.lands();
@@ -2962,6 +3245,11 @@ fn a_worktree_that_is_gone_comes_back_with_the_command_of_the_message() {
         (
             "deleted with the folder above",
             "rm -r \"${OLD%/*}\"",
+            "worktree repair",
+        ),
+        (
+            "moved and then deleted",
+            "git worktree move \"$OLD\" \"$NEW\"; rm -r \"$NEW\"",
             "worktree repair",
         ),
         ("removed", "git worktree remove \"$OLD\"", "worktree add"),
@@ -3134,6 +3422,67 @@ fn a_moved_project_hears_of_its_yard() {
     case.lands();
 }
 
+/// The only copy of the yard belongs to a linked worktree outside the project. After the project has
+/// its place back, the commands work in that worktree and not in the project, so the message names it.
+#[test]
+fn a_moved_project_names_the_worktree_of_its_yard() {
+    let case = Case::new(AGENT_FILE);
+    let (old, root) = (&case.project.owner, &case.project.root);
+    let linked = root.join("linked");
+    let add = [
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "side",
+        linked.to_str().unwrap(),
+    ];
+    case.project.must(old, &add);
+    fs::remove_dir_all(&case.layout.copy_dir).unwrap();
+    fs::remove_file(&case.layout.copy_meta_file).unwrap();
+    let identity = yards::identify_project(&linked).unwrap();
+    let (layout, lock) = yards::acquire_yard(&case.paths, &identity, None, None).unwrap();
+    assert_eq!(layout.yard_dir, case.layout.yard_dir);
+    copy::create_initial_copy(&identity, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    put(&layout.copy_dir, "folder/one.txt", "linked\n");
+    case.project.commit(&layout.copy_dir, "agent");
+    let tip = case.project.head(&layout.copy_dir);
+    let handover = receive(&case.project, &layout, "1");
+    show_and_record(&layout.copy_meta_file, &handover, &mut vec![]).unwrap();
+    release(lock, &layout);
+
+    let now = root.join("moved");
+    fs::rename(old, &now).unwrap();
+    let output = case.command(&now).output().unwrap();
+    let said = text(&output.stderr);
+    println!("{said}\n");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        said.contains("made for this project at its old place"),
+        "{said}"
+    );
+    let then = format!(
+        "Then `sandyard diff` and `sandyard land` work as before in the worktree {}:",
+        linked.display()
+    );
+    assert!(said.contains(&then), "{said}");
+    let way: Vec<_> = said.lines().filter(|line| line.starts_with("  ")).collect();
+    let shell = Command::new("/bin/bash")
+        .args(["-c", &way.join("\n")])
+        .status();
+    assert!(shell.unwrap().success());
+    assert!(!now.exists());
+    // The control: the project itself has no copy in the yard, so the place that the message named
+    // before has nothing to land.
+    let output = case.command(old).output().unwrap();
+    println!("{}\n", text(&output.stderr));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(case.project.head(old), case.base);
+    let output = case.command(&linked).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(case.project.head(&linked), tip);
+}
+
 /// On another disk the project has another Git folder, so only its history can say something. What an
 /// agent has in its copy says nothing.
 #[test]
@@ -3250,6 +3599,26 @@ fn a_setting_cannot_lead_the_landing_into_another_project() {
     let content = fs::read_to_string(outside.join("folder/one.txt")).unwrap();
     assert_eq!(content, "agent\n");
     assert_eq!(case.content("folder/one.txt"), "1\n2\n3\n");
+}
+
+/// A `diff` without commits records no review. `land` must not ask for that review again.
+#[test]
+fn after_an_empty_review_land_says_that_nothing_was_left() {
+    let case = Case::of(TrapProject::harmless, |p| {
+        p.write("number.txt", "1\n");
+        p.commit(&p.owner, "base");
+    });
+    case.refused(&["Run `sandyard diff` first"]);
+    assert!(case.diff().starts_with("No new commits\n"));
+    case.refused(&[NOTHING_LEFT]);
+    // The same for a review in JSON, which alone has been made here.
+    let mut meta = case.meta();
+    meta.finished_review = None;
+    yards::write_copy_metadata(&case.layout.copy_meta_file, &meta).unwrap();
+    case.refused(&["Run `sandyard diff` first"]);
+    let (yard, file) = (&case.layout.yard_id, &case.layout.copy_meta_file);
+    sandyard::report::show_json_and_record(yard, file, &case.receive(), &mut vec![]).unwrap();
+    case.refused(&[NOTHING_LEFT]);
 }
 
 #[test]
@@ -3705,9 +4074,9 @@ fn after_the_merge_git_is_only_asked_for_the_commit() {
     let merge = commands.iter().position(|c| c == "merge").unwrap();
     assert!(commands[..merge].contains(&"status".into()), "{commands:?}");
     let after = &commands[merge + 1..];
-    // Before each command, Sandyard asks for the settings and the three folders.
+    // Before each command, Sandyard asks once for the settings and once for all three folders.
     assert_eq!(after.first().unwrap(), "config");
-    assert_eq!(after[1..], ["rev-parse"; 4], "{commands:?}");
+    assert_eq!(after[1..], ["rev-parse"; 2], "{commands:?}");
 }
 
 /// GNU timeout sleeps until SIGCHLD. The tracer must pass that signal on, or timeout never sees
@@ -3776,22 +4145,37 @@ fn land_while(case: &Case, words: &[&str], now: impl FnOnce()) -> Output {
     land.wait_with_output().unwrap()
 }
 
+/// Like [`land_while`], but waits until a Git invocation matching `after` has run first.
+fn land_while_after(case: &Case, after: &[&str], words: &[&str], now: impl FnOnce()) -> Output {
+    let mut land = case.command(&case.project.owner);
+    land.stdout(Stdio::piped()).stderr(Stdio::piped());
+    land.process_group(0);
+    let after = after.iter().map(|&word| word.into()).collect();
+    let words = words.iter().map(|&word| word.into()).collect();
+    let (land, tracer) = hang_git_asking_after(&mut land, after, words);
+    if tracer.found().is_none() {
+        let saw = tracer.end();
+        panic!("no such Git: {saw}: {:?}", land.wait_with_output());
+    }
+    now();
+    tracer.go();
+    tracer.join();
+    land.wait_with_output().unwrap()
+}
+
 /// The owner changes the branch in another terminal while `land` works. Git lands on the branch
 /// that it finds, so `land` must look at the owner's branch by its name.
 #[test]
 fn a_branch_that_changes_during_the_landing_gets_no_false_note() {
     let merge = ["merge", "--ff-only"];
-    let ways: [(&str, &[&str]); 3] = [
+    let ways: [(&str, &[&str]); 2] = [
         ("the branch \"try\"", &["switch", "-q", "-c", "try"]),
-        // It stands behind the owner's branch, and Git moves it all the same.
-        ("the branch \"behind\"", &["switch", "-q", "behind"]),
         ("no branch", &["switch", "-q", "--detach"]),
     ];
     for (place, words) in ways {
         let case = Case::new(AGENT_FILE);
         let git = |words: &[&str]| case.project.must(&case.project.owner, words);
         let main = || git(&["rev-parse", "refs/heads/main"]).trim().to_owned();
-        git(&["branch", "behind", "HEAD~1"]);
         let note = case.meta();
         let output = land_while(&case, &merge, || {
             git(words);
@@ -3822,19 +4206,105 @@ fn a_branch_that_changes_during_the_landing_gets_no_false_note() {
 
     // The owner's branch has them, and only then goes the owner to another one. That is a landing.
     let case = Case::new(AGENT_FILE);
-    let output = land_while(&case, &["rev-parse", "refs/heads/main^{commit}"], || {
-        case.project
-            .must(&case.project.owner, &["switch", "-q", "other"]);
-    });
+    let output = land_while_after(
+        &case,
+        &merge,
+        &["rev-parse", "refs/heads/main^{commit}"],
+        || {
+            case.project
+                .must(&case.project.owner, &["switch", "-q", "other"]);
+        },
+    );
     assert!(output.status.success(), "{output:?}");
     assert!(text(&output.stdout).starts_with("Landed 1 commit on your branch \"main\"."));
     assert_eq!(case.meta().base_commit, case.tip());
+}
+
+/// `diff` has shown the commits after one certain commit. When the branch stands somewhere else at the
+/// moment when Git begins, a landing would also bring what nobody has looked at, such as a commit that
+/// the owner has just taken away.
+#[test]
+fn only_the_branch_as_it_was_reviewed_moves() {
+    let merge = ["merge", "--ff-only"];
+    let ways: [(&str, &[&[&str]], &str); 4] = [
+        (
+            "the owner takes the last commit away",
+            &[&["reset", "-q", "--hard", "HEAD~1"]],
+            "Your branch \"main\" has moved.",
+        ),
+        (
+            "another branch that is behind",
+            &[&["switch", "-q", "behind"]],
+            "you are on the branch \"behind\"",
+        ),
+        (
+            "no branch, and behind",
+            &[&["switch", "-q", "--detach", "HEAD~1"]],
+            "you are on no branch",
+        ),
+        (
+            "a new commit of the owner",
+            &[&[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "owner",
+            ]],
+            "Your branch \"main\" has moved.",
+        ),
+    ];
+    for (what, commands, reason) in ways {
+        println!("{what}");
+        let case = Case::new(AGENT_FILE);
+        let git = |words: &[&str]| case.project.must(&case.project.owner, words);
+        let state = || (git(&["rev-parse", "HEAD"]), git(&["for-each-ref"]));
+        // Git may have tried to lock something in its own folder, but it has written no file.
+        let files = || {
+            let mut all = Snapshot::of(&case.project.root);
+            all.0
+                .retain(|path, _| !path.starts_with(case.owner(".git")));
+            all
+        };
+        git(&["branch", "behind", "HEAD~1"]);
+        let note = case.meta();
+        let mut before = None;
+        let output = land_while(&case, &merge, || {
+            for words in commands {
+                git(words);
+            }
+            before = Some((state(), files()));
+        });
+        let said = text(&output.stdout) + &text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{what}: {said}");
+        for part in ["refused: branch-moved", reason, UNCHANGED] {
+            assert!(said.contains(part), "{what}: {part}: {said}");
+        }
+        assert!(!said.contains("Landed"), "{said}");
+        let (refs, old) = before.unwrap();
+        assert_eq!(state(), refs, "{what}");
+        old.same(&files());
+        assert_eq!(case.meta(), note, "{what}");
+        if what.contains("behind") {
+            // The file of the commit that is not here does not come back either.
+            assert!(!case.owner("folder").exists());
+            git(&["switch", "-q", "main"]);
+            assert!(case.lands().starts_with("Landed 1 commit"), "{what}");
+        }
+    }
+    // The control: nobody changes anything while Git waits.
+    let case = Case::new(AGENT_FILE);
+    let output = land_while(&case, &merge, || {});
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(case.head(), case.tip());
 }
 
 /// Git has landed the commits, and the branch moves once more before `land` can look. Nothing is
 /// "as it was" then, and the next `land` finds out where the commits are.
 #[test]
 fn a_branch_that_moves_on_right_after_the_landing_is_not_called_unchanged() {
+    let merge = ["merge", "--ff-only"];
     let look = ["rev-parse", "--verify", "refs/heads/main^{commit}"];
     let commit = [
         "commit",
@@ -3850,7 +4320,9 @@ fn a_branch_that_moves_on_right_after_the_landing_is_not_called_unchanged() {
             case.project.must(&case.project.owner, words);
         };
         git(&["branch", "elsewhere"]);
-        let output = land_while(&case, &look, || now.iter().for_each(|words| git(words)));
+        let output = land_while_after(&case, &merge, &look, || {
+            now.iter().for_each(|words| git(words));
+        });
         let said = text(&output.stdout) + &text(&output.stderr);
         assert!(!output.status.success(), "{said}");
         assert!(said.contains("refused: branch-moved"), "{said}");
@@ -3865,7 +4337,10 @@ fn a_branch_that_moves_on_right_after_the_landing_is_not_called_unchanged() {
     // A new commit of the owner on top.
     let case = moved(&[&commit]);
     let said = case.lands();
-    assert!(said.contains("already landed 1 commit"), "{said}");
+    assert!(
+        said.contains("already contains the reviewed commit."),
+        "{said}"
+    );
     assert_eq!(case.meta().base_commit, case.tip());
 
     // The branch went back, and the owner is on another one.
@@ -3919,6 +4394,47 @@ fn a_git_ended_by_force_does_not_drop_a_taken_back_commit() {
     assert_eq!(case.meta().told, case.meta().given);
 }
 
+#[test]
+fn a_file_restored_after_a_landing_sets_the_json_warning_again() {
+    let case = Case::new(AGENT_FILE);
+    let project = &case.project;
+    project.write("removed", "old contents");
+    project.commit(&project.owner, "old version");
+    let old = project.head(&project.owner);
+    project.must(&project.owner, &["reset", "-q", "--hard", &case.base]);
+    let file = &case.layout.copy_meta_file;
+    let mut meta = case.meta();
+    meta.given.push(old.clone());
+    yards::write_copy_metadata(file, &meta).unwrap();
+    let review = || {
+        let mut handover = case.receive();
+        handover.given = case.meta().given;
+        let mut out = vec![];
+        let report =
+            sandyard::report::show_json_and_record(&case.layout.yard_id, file, &handover, &mut out)
+                .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        (
+            sandyard::report::format_review_report(&report),
+            json["taken_back"].clone(),
+        )
+    };
+    let (text, warning) = review();
+    assert!(text.contains("Your branch once had commits"));
+    assert_eq!(warning["is_any"], true);
+    case.lands();
+    assert_eq!(case.meta().told, std::slice::from_ref(&old));
+    case.agent(|copy| put(copy, "unrelated", "new"));
+    let (text, warning) = review();
+    assert!(text.starts_with("Risks\n"), "{text}");
+    assert_eq!(warning["is_any"], false);
+    case.agent(|copy| put(copy, "removed", "old contents"));
+    let (text, warning) = review();
+    assert!(text.contains(&format!("\"removed\" from {old}")), "{text}");
+    assert_eq!(warning["files_total"], 1);
+    assert_eq!(warning["is_any"], true, "{warning}");
+}
+
 // ------------------------------------------------------------------ interrupted landings
 
 /// What a `land` that was killed between the merge and its note leaves: the folder after the
@@ -3933,15 +4449,54 @@ fn without_note(agent: fn(&Path)) -> Case {
 }
 
 #[test]
+fn a_retried_landing_reports_startup_files_of_the_reviewed_tip() {
+    for missing_review in [false, true] {
+        let case = without_note(|copy| put(copy, "AGENTS.md", "start\n"));
+        let tip = case.tip();
+        let mut before = case.meta();
+        before.landing_started = Some(tip.clone());
+        before.landing_unsure = Some(tip.clone());
+        yards::write_copy_metadata(&case.layout.copy_meta_file, &before).unwrap();
+        case.agent(|copy| put(copy, "CLAUDE.md", "later\n"));
+        if missing_review {
+            fs::remove_dir_all(&case.layout.review_repo_dir).unwrap();
+        }
+        let output = case.land();
+        assert!(output.status.success(), "{output:?}");
+        let said = text(&output.stdout);
+        assert!(
+            said.contains("already contains the reviewed commit"),
+            "{said}"
+        );
+        assert_eq!(case.meta().base_commit, tip);
+        assert_eq!(case.head(), tip);
+        assert!(!said.contains("CLAUDE.md"), "{said}");
+        assert!(!said.contains("Before landing, review"), "{said}");
+        if missing_review {
+            assert!(said.contains("could not check the startup files"), "{said}");
+        } else {
+            assert!(
+                said.contains("Files an agent can use at startup\n  \"AGENTS.md\""),
+                "{said}"
+            );
+        }
+        assert!(
+            said.contains("comparison from before this landing is unavailable"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn a_landing_without_its_note_is_finished_by_the_next_command() {
-    let there = "An earlier `sandyard land` has already landed 1 commit on your branch \"main\".";
+    let there = "Your branch \"main\" already contains the reviewed commit.";
     let git = |case: &Case, args: &[&str]| case.project.must(&case.project.owner, args);
 
     let case = without_note(AGENT_FILE);
     let before = Snapshot::of(&case.project.root);
     assert!(case.lands().starts_with(there));
     before.same(&Snapshot::of(&case.project.root));
-    case.refused(&["Run `sandyard diff` first"]);
+    case.refused(&[NOTHING_LEFT]);
 
     // `diff` does the same before it begins. The yard that it needs next does not start here.
     let case = without_note(AGENT_FILE);
@@ -4088,7 +4643,6 @@ fn an_untouched_filtered_file_does_not_stop_the_landing_after_an_interruption() 
 /// Follows the commands of a leftover filtered file, then sees that the landing worked.
 /// After the landing, only one of the two parts is followed, as an owner would.
 fn follow_leftover(case: &Case, said: &str, edit: bool) {
-    let owner = &case.project.owner;
     let edit_part = "If it held your edit:";
     let leftover_part = "If it held what the interrupted landing wrote:";
     assert!(said.contains(edit_part), "{said}");
@@ -4119,7 +4673,7 @@ fn follow_leftover(case: &Case, said: &str, edit: bool) {
                 .env("HOME", &case.project.root)
                 .envs(helpers_git::test_git::NO_AUTO_MAINTENANCE_ENV)
                 .args(["-c", command])
-                .current_dir(owner)
+                .current_dir(root)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{command}: {output:?}");
@@ -4142,7 +4696,13 @@ fn follow_leftover(case: &Case, said: &str, edit: bool) {
         }
     };
     run(before);
+    if !edit {
+        fs::write(root.join("old.big"), "keep me").unwrap();
+    }
     run(part);
+    if !edit {
+        assert_eq!(fs::read(root.join("old.big")).unwrap(), b"keep me");
+    }
 }
 
 /// The interrupted landing touched the filtered file, so it is still refused. The printed steps
@@ -4459,7 +5019,7 @@ fn a_save_folder_that_is_already_there_stops_before_anything_is_overwritten() {
     yards::write_copy_metadata(&case.layout.copy_meta_file, &meta).unwrap();
     case.project.write("old.big", "EDIT\n");
     put(&case.project.root, "saved/old.big", "KEEP\n");
-    let said = case.refused(&[INTERRUPTED, "`mkdir -m 700 ../saved-2`"]);
+    let said = case.refused(&[INTERRUPTED, "&& mkdir -m 700 ../saved-2`"]);
     // Somebody else makes the folder right after the answer.
     let saved = case.project.root.join("saved-2");
     fs::create_dir(&saved).unwrap();
@@ -4468,13 +5028,11 @@ fn a_save_folder_that_is_already_there_stops_before_anything_is_overwritten() {
         .split('`')
         .skip(1)
         .step_by(2)
-        .find(|command| command.starts_with("mkdir "))
+        .find(|command| command.contains("&& mkdir "))
         .unwrap();
-    let mut words = mkdir.split(' ').map(|word| word.replace('\'', ""));
-    let program = words.next().unwrap();
-    let output = Command::new(program)
-        .args(words)
-        .current_dir(&case.project.owner)
+    let output = Command::new("/bin/sh")
+        .args(["-c", mkdir])
+        .current_dir(&case.project.root)
         .output()
         .unwrap();
     assert!(!output.status.success(), "{mkdir}: {output:?}");
@@ -4487,7 +5045,7 @@ fn a_save_folder_that_is_already_there_stops_before_anything_is_overwritten() {
     assert!(!saved.join("old.big").exists());
 
     // The next answer leads through, and touches neither folder.
-    let said = case.refused(&["`mkdir -m 700 ../saved-3`"]);
+    let said = case.refused(&["&& mkdir -m 700 ../saved-3`"]);
     follow_leftover(&case, &said, true);
     assert_eq!(case.content("old.big"), "EDIT\n");
     assert_eq!(staged(&case, "old.big"), "1");
@@ -4697,7 +5255,7 @@ fn a_note_that_cannot_be_written_does_not_hide_the_landing() {
     );
     assert!(
         case.lands()
-            .starts_with("An earlier `sandyard land` has already landed")
+            .starts_with("Your branch \"main\" already contains the reviewed commit")
     );
 
     // The note from before the merge fails first. Then Git does not begin.
@@ -4745,7 +5303,7 @@ fn landed_settings_that_git_cannot_read_do_not_hide_the_landing() {
     case.project.write("project.gitconfig", "");
     assert!(
         case.lands()
-            .starts_with("An earlier `sandyard land` has already landed 1 commit")
+            .starts_with("Your branch \"main\" already contains the reviewed commit.")
     );
 }
 
@@ -4835,13 +5393,13 @@ fn kill_and_go_on(files: usize, with_git: bool, now: impl Fn(&Case, Instant) -> 
     }
     let state = match (landed, noted) {
         (true, true) => {
-            case.refused(&["Run `sandyard diff` first"]);
+            case.refused(&[NOTHING_LEFT]);
             "noted"
         }
         (true, false) => {
             assert!(
                 case.lands()
-                    .starts_with("An earlier `sandyard land` has already landed 1 commit")
+                    .starts_with("Your branch \"main\" already contains the reviewed commit.")
             );
             "landed"
         }
@@ -5101,7 +5659,7 @@ fn what_has_landed_is_on_the_disk_before_the_yard_says_so() {
         yards::write_copy_metadata(&case.layout.copy_meta_file, &note).unwrap();
         let output = traced_land(&case, &log, "");
         assert!(output.status.success(), "{output:?}");
-        assert!(text(&output.stdout).contains("has already landed 1 commit"));
+        assert!(text(&output.stdout).contains("already contains the reviewed commit."));
         assert_eq!(steps(&case, &log), order);
         assert_eq!(case.meta().base_commit, case.tip());
         assert_eq!(case.meta().landing_unsure, None);
@@ -5136,6 +5694,209 @@ fn is_written_again(case: &Case) {
     }
     owner(&["fsck", "--full"]);
     assert_eq!(owner(&["show", "HEAD:folder/one.txt"]), "agent");
+}
+
+/// The first disk wait failed. The agent then dropped the fetched commit
+/// and the next review found nothing to land.
+fn dropped_fetch() -> (Case, String) {
+    let case = Case::new(AGENT_FILE);
+    let tip = case.tip();
+    let failed = traced_land(&case, &case.project.root.join("trace"), "error=EIO:when=1");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        text(&failed.stderr).contains("cannot make sure that the disk"),
+        "{failed:?}"
+    );
+    assert_eq!(case.head(), case.base);
+    case.project.must(
+        &case.layout.copy_dir,
+        &["reset", "-q", "--hard", &case.base],
+    );
+    assert!(case.diff().starts_with("No new commits"));
+    let empty = case.meta();
+    assert_eq!(empty.reviewed_commit, None);
+    assert_eq!(empty.landing_started, None);
+    assert_eq!(empty.landing_unsure.as_ref(), Some(&tip));
+    (case, tip)
+}
+
+#[test]
+fn a_dropped_fetch_the_owner_kept_finishes_the_disk_wait() {
+    for keep in ["branch", "tag", "merge"] {
+        let (case, tip) = dropped_fetch();
+        let owner = |words: &[&str]| case.project.must(&case.project.owner, words);
+        if keep == "merge" {
+            owner(&["merge", "--ff-only", &tip]);
+        } else {
+            owner(&[keep, "kept", &tip]);
+        }
+        let mut expected = case.meta();
+        expected.landing_unsure = None;
+        let log = case.project.root.join("trace");
+        let output = traced_land(&case, &log, "");
+        assert!(output.status.success(), "{keep}: {output:?}");
+        assert_eq!(
+            text(&output.stdout),
+            "The disk of your project has everything now that had landed from this yard."
+        );
+        assert_eq!(steps(&case, &log), ["objects", "disk", "note"]);
+        assert_eq!(case.meta(), expected);
+        assert_eq!(case.head(), if keep == "merge" { tip } else { case.base });
+    }
+}
+
+#[test]
+fn a_dropped_fetch_is_checked_again_after_the_disk_wait() {
+    let (case, tip) = dropped_fetch();
+    let before = case.meta();
+    let log = case.project.root.join("trace");
+    let mut land = traced(&case, &log, "delay_enter=3000000:when=1")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut errors = std::io::BufReader::new(land.stderr.take().unwrap()).lines();
+    assert_eq!(errors.next().unwrap().unwrap(), WAITS);
+    // The first check is past. The owner now keeps the commit.
+    case.project
+        .must(&case.project.owner, &["tag", "kept", &tip]);
+    let output = land.wait_with_output().unwrap();
+    let said = errors.collect::<Result<Vec<_>, _>>().unwrap().join("\n");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(said.contains("refused: interrupted-landing"), "{said}");
+    assert_eq!(case.meta(), before);
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.contains("syncfs(") && line.contains(" = 0")),
+        "{trace}"
+    );
+    // On the next try the tag is already there and recovery can finish.
+    assert!(
+        case.lands()
+            .contains("The disk of your project has everything")
+    );
+    assert_eq!(case.meta().landing_unsure, None);
+}
+
+#[test]
+fn an_empty_review_cannot_close_an_earlier_landing_or_one_at_another_base() {
+    let (case, tip) = dropped_fetch();
+    let mut note = case.meta();
+    let check = |note: &CopyMetadata, words: &str| {
+        yards::write_copy_metadata(&case.layout.copy_meta_file, note).unwrap();
+        case.refused(&["unreviewed-commit", words]);
+    };
+    let base = case
+        .project
+        .must(&case.project.owner, &["rev-parse", "HEAD^"]);
+    for (to, on_disk) in [(&case.base, false), (&tip, true)] {
+        note.landed = Some(sandyard::types::Landed {
+            from: base.clone(),
+            to: to.clone(),
+            first: true,
+            on_disk,
+        });
+        check(&note, NOTHING_LEFT);
+    }
+    note.landed = None;
+    note.finished_review.as_mut().unwrap().end = tip;
+    check(&note, "Run `sandyard diff` first");
+}
+
+#[test]
+fn an_empty_review_after_an_interrupted_fetch_can_close_the_landing() {
+    let (case, tip) = dropped_fetch();
+    let mut empty = case.meta();
+    let save = |note: &CopyMetadata| {
+        yards::write_copy_metadata(&case.layout.copy_meta_file, note).unwrap()
+    };
+
+    let log = case.project.root.join("trace");
+    assert!(packs(&case).is_empty());
+    let failed = traced_land(&case, &log, "error=EIO:when=1");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        text(&failed.stderr).contains("cannot make sure that the disk"),
+        "{failed:?}"
+    );
+    assert_eq!(case.meta(), empty);
+    // The initial fetch left loose objects. Even this failed retry must
+    // have written a new pack containing the dropped commit before waiting.
+    let [pack] = &packs(&case)[..] else {
+        panic!("{:?}", packs(&case));
+    };
+    let index = case
+        .owner(".git/objects/pack")
+        .join(pack)
+        .with_extension("idx");
+    let listed = case.project.must(
+        &case.project.owner,
+        &["verify-pack", "-v", index.to_str().unwrap()],
+    );
+    assert!(listed.contains(&format!("{tip} commit ")), "{listed}");
+
+    let shallow = case.owner(".git/shallow");
+    fs::write(&shallow, format!("{}\n", case.base)).unwrap();
+    case.refused(&["interrupted-landing"]);
+    fs::remove_file(shallow).unwrap();
+    let mut started = empty.clone();
+    started.landing_started = Some(tip);
+    save(&started);
+    case.refused(&["unreviewed-commit"]);
+    let mut missing = empty.clone();
+    missing.landing_unsure = Some("1".repeat(40));
+    save(&missing);
+    case.refused(&["interrupted-landing"]);
+    save(&empty);
+
+    let output = traced_land(&case, &log, "");
+    assert_eq!(output.status.code(), Some(1));
+    let said = text(&output.stderr);
+    assert!(
+        said.contains("unreviewed-commit") && said.contains("Nothing was left to land"),
+        "{said}"
+    );
+    assert_eq!(case.head(), case.base);
+    assert!(steps(&case, &log).ends_with(&["disk", "note"]));
+    empty.landing_unsure = None;
+    assert_eq!(case.meta(), empty);
+    case.refused(&["unreviewed-commit"]);
+}
+
+#[test]
+fn a_pruned_fetch_stays_open_until_the_owner_can_restore_it() {
+    let (case, tip) = dropped_fetch();
+    let owner = |words: &[&str]| case.project.must(&case.project.owner, words);
+    let backup = "../backup.bundle";
+    owner(&["tag", "saved", &tip]);
+    owner(&["bundle", "create", backup, "refs/tags/saved"]);
+    owner(&["tag", "-d", "saved"]);
+    owner(&["prune", "--expire=now"]);
+    let absent = case.git(&[
+        "rev-parse".into(),
+        "--verify".into(),
+        "-q".into(),
+        format!("{tip}^{{commit}}"),
+    ]);
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    case.refused(&[
+        "interrupted-landing",
+        "Keep the yard.",
+        &tip,
+        "restore it from a backup",
+        "run `sandyard land` again",
+    ]);
+    owner(&["fetch", "-q", backup, "refs/tags/saved:refs/tags/saved"]);
+    assert_eq!(owner(&["rev-parse", "saved"]), tip);
+    assert!(
+        case.lands()
+            .contains("The disk of your project has everything")
+    );
+    assert_eq!(case.meta().landing_unsure, None);
+    assert_eq!(case.head(), case.base);
 }
 
 /// strace answers for the disk. Nothing is called landed then.
@@ -5186,7 +5947,10 @@ fn a_disk_that_does_not_take_the_commits_stops_the_landing() {
     // Only `land` ends this, and it waits for what it has written itself.
     failed(1, &[there, disk, keep]);
     assert_eq!(case.meta(), unsure);
-    assert!(case.lands().contains("has already landed 1 commit"));
+    assert!(
+        case.lands()
+            .contains("already contains the reviewed commit.")
+    );
     assert_eq!(case.meta().landing_unsure, None);
 }
 
@@ -5310,7 +6074,10 @@ fn the_mark_goes_whatever_the_owner_has_done_meanwhile() {
     owner(&["fetch", "-q", receiving, &case.tip()]);
     owner(&["merge", "-q", "--ff-only", &case.tip()]);
     let said = case.lands();
-    assert!(said.contains("has already landed 1 commit"), "{said}");
+    assert!(
+        said.contains("already contains the reviewed commit."),
+        "{said}"
+    );
     assert_eq!(case.meta().landing_unsure, None);
 }
 
@@ -5566,13 +6333,7 @@ fn a_landing_is_whole_after_a_power_loss() {
 /// The real `diff`, with its yard, and then `land`. A killed `land` between two of them.
 #[test]
 fn diff_and_land_through_both_walls() {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        let _ = writeln!(
-            std::io::stdout(),
-            "SKIPPED here. A later step of ci.yml installs the AppArmor rule."
-        );
+    if needs::skip_until_the_rule() {
         return;
     }
     if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
@@ -5636,7 +6397,7 @@ fn diff_and_land_through_both_walls() {
     let first = case.tip();
     let said = sandyard("land");
     assert!(said.starts_with("Landed 1 commit on your branch \"main\"."));
-    assert!(said.contains("\nLeft in the yard: commits in 1 other place, "));
+    assert!(said.contains("\nThe last review left out commits in 1 other place, "));
     assert_eq!(case.head(), first);
 
     // As if `land` had been killed before its note. The agent has worked again since then.
@@ -5644,9 +6405,7 @@ fn diff_and_land_through_both_walls() {
     let second = case.agent(|a| put(a, "folder/second.txt", "agent\n"));
     let shown = sandyard("diff");
     assert!(
-        shown.starts_with(
-            "An earlier `sandyard land` has already landed 1 commit on your branch \"main\"."
-        ),
+        shown.starts_with("Your branch \"main\" already contains the reviewed commit."),
         "{shown}"
     );
     assert!(shown.contains("Commits (1)\n") && shown.contains(&format!("  {second} agent\n")));
@@ -5700,7 +6459,10 @@ fn an_old_landing_is_finished_before_the_next_review() {
     meta.review = None;
     meta.landing_started = Some(case.tip());
     yards::write_copy_metadata(&case.layout.copy_meta_file, &meta).unwrap();
-    assert!(case.lands().contains("has already landed"));
+    assert!(
+        case.lands()
+            .contains("already contains the reviewed commit")
+    );
     assert_eq!(case.meta().landing_started, None);
     assert_eq!(case.meta().base_commit, case.tip());
     case.agent(|a| put(a, "second", "more"));
@@ -5735,7 +6497,10 @@ fn a_contradictory_review_cannot_finish_a_landing() {
     assert_eq!(case.meta(), meta);
     meta.review.as_mut().unwrap().tip = case.tip();
     yards::write_copy_metadata(&case.layout.copy_meta_file, &meta).unwrap();
-    assert!(case.lands().contains("has already landed"));
+    assert!(
+        case.lands()
+            .contains("already contains the reviewed commit")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -6047,4 +6812,238 @@ fn a_project_beside_the_folders_of_sandyard_works() {
         case.lands();
         assert_eq!(case.content("new.txt"), "agent\n", "{name}");
     }
+}
+
+/// Helper for L3 tests in `tests/land.rs`: creates a second yard in the same project, optionally
+/// changes the given committed/uncommitted paths in it and writes a valid `copy-*.looked` note for it.
+fn plant_sibling_yard(
+    case: &Case,
+    name: &str,
+    committed: &[&str],
+    uncommitted: &[&str],
+    write_looked: bool,
+) -> YardLayout {
+    let identity = yards::identify_project(&case.project.owner).unwrap();
+    let id = sandyard::types::YardId::new(name).unwrap();
+    let (stage, lock) = yards::acquire_yard(&case.paths, &identity, None, Some(&id)).unwrap();
+    let layout = yards::finalize_staging_yard(&stage).unwrap();
+    copy::create_initial_copy(&identity, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    if write_looked {
+        let meta = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        let change = |names: &[&str]| {
+            for name in names {
+                fs::write(layout.copy_dir.join(name), format!("{id}\n")).unwrap();
+            }
+        };
+        // Files count as committed only with a commit that the owner's branch does not have.
+        let mut first_commits = vec![];
+        if !committed.is_empty() {
+            change(committed);
+            let project = &case.project;
+            project.must(&layout.copy_dir, &["add", "-f", "-A"]);
+            project.must(&layout.copy_dir, &["commit", "-q", "-m", "sibling"]);
+            first_commits.push(project.head(&layout.copy_dir));
+        }
+        change(uncommitted);
+        let facts = sandyard::siblings::Facts::of(&layout).unwrap();
+        let mut note_json = serde_json::json!({
+            "version": 3,
+            "facts": facts,
+            "work": {
+                "from": meta.base_commit,
+                "to": first_commits.first().unwrap_or(&meta.base_commit),
+            },
+            "first_commits": first_commits,
+            "files": {
+                "committed": committed,
+                "uncommitted": uncommitted,
+            },
+            "extent": "whole",
+            "reviewed": null,
+            "landings": [],
+            "has_all_landings": true,
+        });
+        let note: sandyard::siblings::Note = serde_json::from_value(note_json.take()).unwrap();
+        sandyard::siblings::write_note(&layout, &note).unwrap();
+    }
+    release(lock, &layout);
+    layout
+}
+
+/// F183: `land` after the yard has worked again compares ONLY the reviewed commit, never newer
+/// unreviewed commits in the copy, and always lands in spite of warnings.
+#[test]
+fn land_compares_only_the_reviewed_commit_even_after_yard_worked_again() {
+    // Part 1: Yard 1 commits `reviewed.txt` and diffs. Then Yard 1 works again and commits
+    // `later.txt`. Yard 2 overlaps ONLY on `later.txt`. `land` must report no overlap!
+    let case = Case::new(|copy| fs::write(copy.join("reviewed.txt"), "v1\n").unwrap());
+    let reviewed_tip = case.tip();
+    let _later_tip = case.agent(|copy| fs::write(copy.join("later.txt"), "v2\n").unwrap());
+    let _y2 = plant_sibling_yard(&case, "yard-2", &["later.txt"], &[], true);
+
+    let output = case.land_yard("yard-1");
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(case.head(), reviewed_tip);
+    assert!(
+        said.contains("Before landing, no other yard changed these files.\n"),
+        "land should compare reviewed commit only, not later.txt:\n{said}"
+    );
+    assert!(!said.contains("yard-2"), "{said}");
+    assert!(!said.contains("later.txt"), "{said}");
+
+    // Part 2 (reverse): Yard 1 commits `reviewed2.txt` and diffs. Then Yard 1 reverts
+    // `reviewed2.txt` and commits `other2.txt`. Yard 2 overlaps ONLY on `reviewed2.txt`.
+    // `land` MUST still warn about `reviewed2.txt` and STILL land!
+    let case = Case::new(|copy| fs::write(copy.join("reviewed2.txt"), "v1\n").unwrap());
+    let reviewed_tip = case.tip();
+    let _reverted_tip = case.agent(|copy| {
+        fs::remove_file(copy.join("reviewed2.txt")).unwrap();
+        fs::write(copy.join("other2.txt"), "v2\n").unwrap();
+    });
+    let _y2 = plant_sibling_yard(&case, "yard-2", &["reviewed2.txt"], &[], true);
+
+    let output = case.land_yard("yard-1");
+    assert!(
+        output.status.success(),
+        "land must succeed despite warning: {output:?}"
+    );
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(case.head(), reviewed_tip);
+    assert!(said.contains("Before landing:\n"), "{said}");
+    assert!(said.contains("Yard yard-2:"), "{said}");
+    assert!(said.contains("\"reviewed2.txt\""), "{said}");
+    assert!(
+        !said.contains("no other yard changed these files."),
+        "{said}"
+    );
+}
+
+/// Cost budget: all that `land` does for the sibling warning gets 5 seconds together; if that
+/// expires, `land` reports "not checked in time" and the landing still succeeds.
+#[test]
+fn land_warning_stops_at_five_seconds_and_still_lands() {
+    let case = Case::new(AGENT_FILE);
+    let mut land = case.command(&case.project.owner);
+    land.stdout(Stdio::piped()).stderr(Stdio::piped());
+    land.process_group(0);
+    // Stall the first Git query made by `siblings::compare_within` (`target` rev-parse -q).
+    let words = vec![
+        "rev-parse".into(),
+        "-q".into(),
+        "--verify".into(),
+        "refs/heads/main^{commit}".into(),
+    ];
+    let start = Instant::now();
+    let (land, tracer) = hang_git_asking(&mut land, words);
+    assert!(
+        tracer.found().is_some(),
+        "control: sibling comparison should run rev-parse before landing"
+    );
+    // Do NOT release the stalled Git: the 5-second budget must terminate it and proceed with land.
+    let output = land.wait_with_output().unwrap();
+    tracer.join();
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "land must succeed after warning timeout: {output:?}"
+    );
+    assert_eq!(case.head(), case.tip());
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "land warning should time out near 5s, took {elapsed:?}"
+    );
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        said.contains("Before landing, other yards were not checked in time.\n"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("no other yard changed these files"),
+        "{said}"
+    );
+}
+
+/// F184 & F185 in `land`: yard's own `.gitattributes` changes nothing, owner's `.gitattributes`
+/// and lock files stand on their own line, ANSI/bidi and a file named "No other yard changed these
+/// files" are shown safely, unknown yards are grouped onto one line, and `land` lands in spite of
+/// every warning.
+#[test]
+fn land_warns_about_generated_ansi_spoofed_names_and_unknown_yards_and_still_lands() {
+    let spoof = "No other yard changed these files";
+    let ansi = "color\x1b[31mred\x1b[0m\u{202e}.txt";
+    let case = Case::of(TrapProject::harmless, |p| {
+        p.write(".gitattributes", "gen.txt linguist-generated\n");
+        p.commit(&p.owner, "base with owner gitattributes");
+    });
+    case.agent(|copy| {
+        // Yard 1 tries to mark all files generated in its own `.gitattributes` (must change nothing).
+        fs::write(
+            copy.join(".gitattributes"),
+            "* linguist-generated\n* gitlab-generated\n",
+        )
+        .unwrap();
+        fs::write(copy.join("code.txt"), "agent\n").unwrap();
+        fs::write(copy.join("gen.txt"), "agent\n").unwrap();
+        fs::write(copy.join("Cargo.lock"), "agent\n").unwrap();
+        fs::write(copy.join(spoof), "agent\n").unwrap();
+        fs::write(copy.join(ansi), "agent\n").unwrap();
+    });
+    case.diff();
+
+    // Yard 2 overlaps on all 5 files (with `code.txt` uncommitted too); yards 3, 4, 5 are never looked at.
+    let _y2 = plant_sibling_yard(
+        &case,
+        "yard-2",
+        &["Cargo.lock", "gen.txt", spoof, ansi],
+        &["code.txt"],
+        true,
+    );
+    let _y3 = plant_sibling_yard(&case, "yard-3", &[], &[], false);
+    let _y4 = plant_sibling_yard(&case, "yard-4", &[], &[], false);
+    let _y5 = plant_sibling_yard(&case, "yard-5", &[], &[], false);
+
+    // Control: `land` lands in spite of every warning!
+    let said = case.lands_yard("yard-1");
+    assert!(
+        said.starts_with("Landed 1 commit on your branch \"main\"."),
+        "{said}"
+    );
+    assert!(said.contains("Before landing:\n"), "{said}");
+    assert_eq!(case.content("code.txt"), "agent\n");
+
+    // `code.txt` is regular (marked uncommitted), NOT on Lock or generated.
+    assert!(said.contains("    \"code.txt\" (uncommitted)\n"), "{said}");
+    // Lock and owner-generated stand on their own line.
+    assert!(
+        said.contains("    Lock or generated (2): \"Cargo.lock\", \"gen.txt\"\n"),
+        "{said}"
+    );
+    // ANSI and bidi are escaped visibly; no raw control/bidi bytes in output.
+    assert!(
+        !said.contains('\x1b') && !said.contains('\u{202e}'),
+        "{said}"
+    );
+    assert!(
+        said.contains(r#"    "color\x1b[31mred\x1b[0m\u{202e}.txt""#),
+        "{said}"
+    );
+    // Spoofed filename appears ONLY indented in quotes, NEVER as a bare all-clear sentence.
+    assert!(said.contains(&format!("    \"{spoof}\"\n")), "{said}");
+    assert!(
+        !said
+            .lines()
+            .any(|l| l == "No other yard changed these files." || l == spoof),
+        "{said}"
+    );
+    // All three unknown yards sharing NeverLookedAt are grouped onto one readable line (plural).
+    assert!(
+        said.lines().any(|l| {
+            l.contains("yard-3")
+                && l.contains("yard-4")
+                && l.contains("yard-5")
+                && l.contains("were not looked at yet")
+        }),
+        "expected grouped unknown yards on one line:\n{said}"
+    );
 }

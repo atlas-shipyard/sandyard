@@ -3,30 +3,31 @@
 //! Every number and name in the answer comes from the agent.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::escape::escape_untrusted;
+use crate::escape::{escape_untrusted, shell_name};
 use crate::folders::{anchor, child, error, open_checked_dir, open_in_root, pinned, refuse};
 use crate::handover::Inventory;
 use crate::land::{Gone, GoneState};
 use crate::nono::KeptNono;
+use crate::printed::git_here;
 use crate::safe_git::SafeGit;
 use crate::types::{
     CheckedDir, CopyMetadata, INSIDE_COPY_DIR, LeftFiles, OfflinePlan, OfflineYardSpec,
     ProtectedRoot, Refusal, RefusalKind, SafeGitOutput, SandyardResult, Worktrees, YardLayout,
     YardLimits,
 };
-use crate::{admit, land, offline, safe_git, wall, yards};
+use crate::{admit, land, offline, safe_git, wall};
 
 /// So many places with commits are named for the whole yard, and so many folders for each copy.
 pub(crate) const MAX_PLACES: usize = 20;
@@ -35,6 +36,8 @@ const MAX_WORKTREES: usize = 10;
 const MAX_PATH: usize = 180;
 /// Among so many folders with ignored files the largest ones are searched.
 const MAX_COUNTED: usize = 1000;
+/// So many different uncommitted files are counted exactly.
+pub(crate) const MAX_UNCOMMITTED: u64 = 10_000;
 /// The owner is asked about so many annotated tags. Each further one counts as the agent's.
 const MAX_TAGS: usize = 100_000;
 /// No folder may lie deeper, because each one on the way stays open.
@@ -62,6 +65,9 @@ pub(crate) struct Look {
     pub(crate) unnamed: u64,
     /// What only the objects of the copy show. Only [`Eye::lost`] counts it.
     pub(crate) lost: u64,
+    /// Advice for the owner, separate from work that would make manual deletion refuse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) deliveries: Vec<String>,
     /// Where the first ones are, escaped, with their number. One commit can be in several places.
     pub(crate) places: Vec<(String, u64)>,
     pub(crate) more_places: bool,
@@ -70,6 +76,10 @@ pub(crate) struct Look {
     pub(crate) staged: u64,
     pub(crate) unstaged: u64,
     pub(crate) new: u64,
+    /// So many files are in [`Self::changed`] or [`Self::new`] twice, for example one that the agent has taken
+    /// out of Git and left in its folder. Git gives it as deleted and as new.
+    #[serde(default)]
+    pub(crate) twice: u64,
     /// Files whose changes Git was told not to show.
     pub(crate) hidden: u64,
     /// Repositories that lie in a folder with committed files. Git shows any other one as a new file.
@@ -93,6 +103,14 @@ impl Gone {
         let short = last.get(..12).unwrap_or(last);
         let command = format!("git branch taken-back-{short} {last}");
         (self.state == GoneState::InGit).then_some(command)
+    }
+
+    pub(crate) fn advice(&self) -> String {
+        let mut line = self.line();
+        if let Some(command) = self.way_back() {
+            line += &format!(". To keep them in your project, run `{command}` there");
+        }
+        line
     }
 
     pub(crate) fn line(&self) -> String {
@@ -124,6 +142,12 @@ impl Look {
             || self.unfinished
             || self.worktrees.count() > 0
             || self.taken_back.is_some()
+    }
+
+    /// How many different files are in no commit. It is exact up to [`MAX_UNCOMMITTED`], and more than that is
+    /// never less.
+    pub(crate) fn uncommitted(&self) -> u64 {
+        self.changed + self.new - self.twice
     }
 
     /// What `sandyard diff` says besides the number of uncommitted files.
@@ -201,6 +225,12 @@ impl Worktrees {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Search {
+    Delete,
+    Retention,
+}
+
 pub(crate) struct Eye<'a> {
     pub(crate) layout: &'a YardLayout,
     pub(crate) limits: &'a YardLimits,
@@ -268,12 +298,27 @@ impl Eye<'_> {
         offline::run(spec, &*self.binary.for_a_wall()?, self.scratch, read)
     }
 
-    fn open(&self) -> SandyardResult<CheckedDir> {
+    pub(crate) fn open(&self) -> SandyardResult<CheckedDir> {
         let name = self.layout.copy_dir.file_name().unwrap_or_default();
         open_checked_dir(&self.layout.yard_dir, Path::new(name))
     }
 
+    /// Only a hint for which of the owner's recorded deliveries to compare.
+    pub(crate) fn head(&self) -> SandyardResult<String> {
+        let args = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let head = self.ask(&args, |pipe| offline::bounded(pipe, 41))?;
+        let id = head.strip_suffix(b"\n").unwrap_or(&head);
+        if !crate::sync::is_commit_id(id) {
+            return Err(refuse("Git did not name the commit of the copy."));
+        }
+        String::from_utf8(id.to_vec()).map_err(offline::invalid)
+    }
+
     pub(crate) fn look(&self, names_left: &mut usize) -> SandyardResult<Look> {
+        self.inspect(names_left, Search::Delete)
+    }
+
+    pub(crate) fn inspect(&self, names_left: &mut usize, search: Search) -> SandyardResult<Look> {
         let mut meta = land::read_note(&self.layout.copy_meta_file)?;
         if let Some(landed) = self.landed {
             meta.base_commit = landed.into();
@@ -282,13 +327,58 @@ impl Eye<'_> {
         // What the owner has. Git stops if the copy does not have the base. But the agent may delete
         // a branch that `--resolve` has put there, so Git skips such a commit if it is gone.
         let mut owned = vec![&*meta.base_commit, "--ignore-missing"];
-        owned.extend(meta.given.iter().map(|commit| &**commit));
-        owned.extend(meta.offers.iter().map(String::as_str));
-        owned.extend(self.also);
         let mut look = Look {
             unfinished: unfinished(&self.layout.copy_dir)?,
             ..Default::default()
         };
+        let deliveries = meta.given.iter().chain(&meta.offers).map(String::as_str);
+        let mut missing = land::unkept(
+            &meta,
+            deliveries.clone().filter(|id| *id != meta.base_commit),
+        );
+        owned.extend(deliveries.clone().filter(|id| !missing.contains_key(id)));
+        // A delivery is recorded before it arrives. Only a commit actually in the copy
+        // can go with it. Count it separately from the agent's work, even when it is
+        // loose. Never exclude an uncertain delivery from automatic checks without
+        // giving the yard a reason to stay.
+        if !missing.is_empty() {
+            let mut args = vec!["rev-list", "--no-walk=unsorted", "--ignore-missing"];
+            args.extend(missing.keys().copied());
+            args.push("--");
+            let mut present = HashSet::new();
+            let read = self.ask(&args, |pipe| {
+                records(pipe, b'\n', |line| {
+                    if let Ok(name) = std::str::from_utf8(line)
+                        && let Some((&id, _)) = missing.get_key_value(name)
+                    {
+                        present.insert(id);
+                    }
+                    Ok(())
+                })
+            });
+            if search == Search::Retention {
+                read?;
+            } else if read.is_err() {
+                look.deliveries.push(
+                    "Git could not check which earlier deliveries would go with the copy".into(),
+                );
+            }
+            // Show the newest syncs first, then the other commits the owner
+            // gave the copy. A commit can be in both lists.
+            for id in deliveries.rev() {
+                let Some(available) = missing.remove(id) else {
+                    continue;
+                };
+                if present.contains(id) {
+                    let offered = meta.offers.iter().any(|offer| offer == id);
+                    look.deliveries.push(delivery_line(id, offered, available));
+                } else if search == Search::Retention {
+                    continue;
+                }
+                owned.push(id);
+            }
+        }
+        owned.extend(self.also);
         self.worktrees(&mut look)?;
         // Every branch, tag and stash, and the commit of every worktree. What was landed is in the
         // base, wherever the owner's branch is now.
@@ -303,7 +393,12 @@ impl Eye<'_> {
         // of the copy that was removed.
         let unnamed = [&["--reflog", "--not", "--all"], &*owned].concat();
         look.unnamed = self.commits(&unnamed, &meta.taken_over)?;
-        self.files(&mut look)?;
+        // Without a readable list, a draft of the agent in an admitted file would pass for an ignored file.
+        let admitted = admit::read_admissions(self.layout)?;
+        self.files(&mut look, &admitted, &mut |_| ())?;
+        if search == Search::Retention {
+            look.lost = self.lost(&look, &meta, &owned)?;
+        }
         Ok(look)
     }
 
@@ -313,12 +408,8 @@ impl Eye<'_> {
     ///
     /// Also every annotated tag that the owner does not have, and every name that points to files
     /// without a commit. A copy starts with the owner's tags, but without their names.
-    pub(crate) fn lost(&self, look: &Look) -> SandyardResult<u64> {
-        let meta = yards::read_copy_metadata(&self.layout.copy_meta_file)?;
+    fn lost(&self, look: &Look, meta: &CopyMetadata, owned: &[&str]) -> SandyardResult<u64> {
         let is_number = |c: &String| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit());
-        if !meta.offers.iter().all(is_number) {
-            return Err(refuse("A recorded offer is no commit number."));
-        }
         let (mut all, mut others, mut tags) = (0, 0, vec![]);
         let format = "--batch-check=%(objecttype) %(objectname)";
         let list = ["cat-file", "--batch-all-objects", "--unordered", format];
@@ -342,7 +433,7 @@ impl Eye<'_> {
                 Ok(())
             })
         })?;
-        others += foreign_tags(&meta, &tags)?;
+        others += foreign_tags(meta, &tags)?;
         self.ask(
             &["for-each-ref", "--format=%(objecttype)", "refs/"],
             |pipe| {
@@ -354,9 +445,7 @@ impl Eye<'_> {
         )?;
         // Without the graph that Git keeps beside the commits, because it can name other parents.
         let mut range = vec!["-c", "core.commitGraph=false", "rev-list"];
-        range.extend([self.landed.unwrap_or(&meta.base_commit), "--ignore-missing"]);
-        range.extend(meta.given.iter().chain(&meta.offers).map(|c| &**c));
-        range.extend(self.also);
+        range.extend_from_slice(owned);
         range.push("--");
         let owned = self.listed(&range, &meta.taken_over)?;
         Ok(others + all.saturating_sub(owned + look.commits + look.unnamed))
@@ -380,24 +469,9 @@ impl Eye<'_> {
         if base == gone.last {
             return Ok(());
         }
-        let landing = meta.landed.ok_or_else(|| refuse("The landing changed."))?;
-        let ids = SafeGit::owner(&meta.place)
-            .args([
-                "rev-list",
-                &landing.to,
-                "--not",
-                &landing.from,
-                "--branches",
-                "--tags",
-                "--",
-            ])
-            .read()?;
-        let ids = std::str::from_utf8(&ids).map_err(refuse)?;
-        if Some(ids.lines().count() as u64) != gone.commits {
-            return Err(refuse("Your branches or tags changed during the count."));
-        }
+        let ids = Self::missing_landing(&meta, gone)?;
         let mut omit = meta.taken_over;
-        omit.extend(ids.lines().map(str::to_owned));
+        omit.extend(ids);
         let mut owned = vec![base, "--ignore-missing"];
         owned.extend(meta.given.iter().chain(&meta.offers).map(String::as_str));
         if look.commits > 0 {
@@ -414,6 +488,49 @@ impl Eye<'_> {
             look.unnamed = self.commits(&range, &omit)?;
         }
         Ok(())
+    }
+
+    fn missing_landing(meta: &CopyMetadata, gone: &Gone) -> SandyardResult<Vec<String>> {
+        land::check_note(meta)?;
+        let count = gone
+            .commits
+            .ok_or_else(|| refuse("The landing size is unknown."))?;
+        let landing = meta
+            .landed
+            .as_ref()
+            .ok_or_else(|| refuse("The landing changed."))?;
+        let ids = SafeGit::owner(&meta.place)
+            .args([
+                "rev-list",
+                &landing.to,
+                "--not",
+                &landing.from,
+                "--branches",
+                "--tags",
+                "--",
+            ])
+            .read()?;
+        let ids = std::str::from_utf8(&ids).map_err(refuse)?;
+        if ids.lines().count() as u64 != count
+            || !ids
+                .lines()
+                .all(|id| crate::sync::is_commit_id(id.as_bytes()))
+        {
+            return Err(refuse("Your branches or tags changed during the count."));
+        }
+        Ok(ids.lines().map(str::to_owned).collect())
+    }
+
+    /// A restored copy can predate the landing that its note remembers.
+    pub(crate) fn landed_here(&self, meta: &CopyMetadata, gone: &Gone) -> SandyardResult<u64> {
+        let ids = Self::missing_landing(meta, gone)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut range = vec!["rev-list", "--no-walk=unsorted", "--ignore-missing"];
+        range.extend(ids.iter().map(String::as_str));
+        range.push("--");
+        self.listed(&range, &[])
     }
 
     /// Counts the commits, without those that Sandyard itself has made. They stand on the agent's, so
@@ -497,23 +614,52 @@ impl Eye<'_> {
         look.worktrees.complete(self.open()?)
     }
 
-    /// Only what is in no commit, for `sandyard diff`. It tells the commits itself.
-    pub(crate) fn uncommitted(&self) -> SandyardResult<Look> {
+    /// Only what is in no commit, for `sandyard diff`. It tells the commits itself. `name` gets the name of
+    /// each file that counts as changed or new, some of them twice.
+    ///
+    /// `admitted` is the list that the caller has read. A second reading could fail alone, and then a
+    /// changed file would be missing without a word.
+    pub(crate) fn uncommitted(
+        &self,
+        admitted: &BTreeMap<String, Vec<String>>,
+        name: &mut dyn FnMut(&[u8]),
+    ) -> SandyardResult<Look> {
         let mut look = Look {
             unfinished: unfinished(&self.layout.copy_dir)?,
             ..Default::default()
         };
-        self.files(&mut look)?;
+        self.files(&mut look, admitted, name)?;
         Ok(look)
     }
 
-    fn files(&self, look: &mut Look) -> SandyardResult<()> {
+    fn files(
+        &self,
+        look: &mut Look,
+        admitted: &BTreeMap<String, Vec<String>>,
+        name: &mut dyn FnMut(&[u8]),
+    ) -> SandyardResult<()> {
+        let folder = self.open()?;
         let copy = File::from(self.open()?.into_fd());
-        // Git says more clearly what it cannot open, so its answer comes before this trouble.
-        let (mut repositories, trouble) = match repositories(&copy) {
-            Ok(found) => (found, None),
-            Err(e) => (HashSet::new(), Some(e)),
+        let mut wait = None;
+        let until = offline::until(self.time_limit);
+        let found = repositories(&copy, &mut wait, &offline::seldom(&until));
+        if let Some(wait) = wait {
+            return Err(offline::waits(folder.path(), &wait));
+        }
+        // Git says more clearly what it cannot open, so its answer comes before this trouble. But this has
+        // not seen all files then.
+        let (mut repositories, trouble) = match found {
+            Ok(found) => {
+                offline::nothing_waits(&folder, Part::Files)?;
+                (found, None)
+            }
+            Err(e) => {
+                offline::nothing_keeps_git_waiting(&folder, Part::Files, &until)?;
+                (HashSet::new(), Some(e))
+            }
         };
+        // Files that Git can give once more.
+        let mut again = HashSet::new();
         // `LETTER MODE NUMBER STAGE`, a tab and the name. `H` is a file that Git compares. The other
         // letters are for files whose changes it does not show, apart from `M`, a conflict.
         self.ask(&["ls-files", "-v", "-s", "-z"], |pipe| {
@@ -531,18 +677,22 @@ impl Eye<'_> {
                 } else if entry.starts_with(b"H 160000 ") && !is_empty(&copy, &entry[tab + 1..]) {
                     // A submodule starts as an empty folder, and Git does not look into it here.
                     look.new += 1;
+                    name(&entry[tab + 1..]);
+                    if again.len() as u64 <= MAX_UNCOMMITTED {
+                        again.insert(entry[tab + 1..].to_vec());
+                    }
                 }
                 Ok(())
             })
         })?;
 
-        // Without a readable list, a draft of the agent in an admitted file would pass for an ignored file.
-        let admitted = admit::read_admissions(self.layout)?;
         look.admitted = admitted.len() as u64;
         let status = "status --porcelain=v1 -z --untracked-files=all --ignored --no-renames \
                       --ignore-submodules=dirty";
         let status: Vec<_> = status.split_whitespace().collect();
-        self.ask(&status, |pipe| look.count_files(pipe, &copy, &admitted))?;
+        self.ask(&status, |pipe| {
+            look.count_files(pipe, &copy, admitted, &mut again, name)
+        })?;
         trouble.map_or(Ok(()), Err)
     }
 }
@@ -588,12 +738,205 @@ impl Eye<'_> {
     }
 }
 
-/// The folders in the copy that are a repository of their own. The copy itself is none of them.
-fn repositories(copy: &File) -> SandyardResult<HashSet<PathBuf>> {
+/// The files outside of a Git folder that Git opens without a look at their kind.
+const OPENED: [&str; 4] = [".gitattributes", ".gitignore", ".gitmodules", ".mailmap"];
+/// Git makes this socket itself. To open a socket fails at once, so nothing waits there.
+const MONITOR: &str = "fsmonitor--daemon.ipc";
+
+/// Where Git opens files in a copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Part {
+    /// The folder `.git`. Every question does that.
+    Records,
+    /// Everywhere else, also in the `.git` of a repository inside the copy. Only a question about the
+    /// files of the agent does that. In a big project it takes long to look there.
+    Files,
+}
+
+/// A place where Git would wait, and what is there.
+pub(crate) type Wait = (PathBuf, &'static str);
+
+/// The first pipe, socket or device at a place in this part that Git opens. This opens only folders, and
+/// goes through no link. A folder that lets nobody in is left out, because Git cannot open anything there
+/// either, and says that more clearly. Whatever else this cannot see is an error, and so is a `.git` of the
+/// copy that is a link or a file, because it names another place.
+pub(crate) fn keeps_git_waiting(
+    copy: &File,
+    part: Part,
+    check: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<Option<Wait>> {
+    if part == Part::Files {
+        return look_for_waits(copy, &mut PathBuf::new(), 0, false, check);
+    }
+    let mut path = PathBuf::from(".git");
+    let elsewhere = || {
+        let words = "This is no folder, so Git would look for its files somewhere else.";
+        at(Path::new(".git"), refuse(words)).with_hint(format!(
+            "Look at what the agent did in its copy. Deletion with `--force` removes everything \
+             in the yard. {}",
+            crate::printed::CHOOSE_AGAIN
+        ))
+    };
+    let records = child(copy, &path);
+    if matches!(&records, Err(e) if e.raw_os_error() == Some(libc::ELOOP)) {
+        return Err(elsewhere());
+    }
+    let Some(records) = reached(records).map_err(|e| at(&path, e))? else {
+        return Ok(None);
+    };
+    let kind = records.metadata().map_err(|e| at(&path, error(e)))?;
+    if kind.is_dir() {
+        return look_for_waits(&records, &mut path, 1, true, check);
+    }
+    match holds_up(kind.file_type(), OsStr::new(".git"), true) {
+        Some(what) => Ok(Some((path, what))),
+        None => Err(elsewhere()),
+    }
+}
+
+/// The refusal of the folder at `path`, which lies in `dir`. The owner can always do what it says, also when
+/// no yard starts with this copy.
+fn too_deep(dir: &File, path: &Path) -> Refusal {
+    let mut hint =
+        "Move a folder of this path out of the agent's copy, and then try again.".to_owned();
+    let above = path.components().count().saturating_sub(1);
+    // The kernel does not name a very long path.
+    if let Ok(place) = fs::read_link(pinned(dir))
+        && let Some(copy) = place.ancestors().nth(above)
+    {
+        hint += &format!(
+            " The copy is:\n  {}",
+            shell_name(copy.as_os_str().as_bytes())
+        );
+    }
+    at(path, refuse("The folders are too deep.")).with_hint(hint)
+}
+
+pub(crate) const A_SOCKET: &str = "a socket";
+
+/// What holds Git up when it opens this entry.
+fn holds_up(kind: fs::FileType, name: &OsStr, is_in_git: bool) -> Option<&'static str> {
+    let is_opened = is_in_git || OPENED.iter().any(|opened| name == *opened);
+    if !is_opened || kind.is_file() || kind.is_dir() || kind.is_symlink() {
+        None
+    } else if kind.is_fifo() {
+        Some("a pipe")
+    } else if !kind.is_socket() {
+        Some("a device")
+    } else {
+        (name != MONITOR).then_some(A_SOCKET)
+    }
+}
+
+/// Nothing if the entry is gone, is a link by now, or lies in a folder that lets nobody in.
+fn reached<T>(entry: io::Result<T>) -> SandyardResult<Option<T>> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::EACCES | libc::ELOOP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            Err(refuse("Another disk begins there."))
+        }
+        Err(e) => Err(error(e)),
+    }
+}
+
+/// `check` is asked at each entry, because one folder can have a great many.
+fn look_for_waits(
+    dir: &File,
+    path: &mut PathBuf,
+    depth: usize,
+    is_in_git: bool,
+    check: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<Option<Wait>> {
+    check()?;
+    let all = match fs::read_dir(pinned(dir)) {
+        Ok(all) => all,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Who may enter a folder can open a name there without a list of the names.
+            return match reached(child(dir, Path::new("."))).map_err(|e| at(path, e))? {
+                None => Ok(None),
+                Some(_) => {
+                    let words = "Nobody can list this folder, but Git can open files in it.";
+                    let e = at(path, refuse(words));
+                    Err(match fs::read_link(pinned(dir)) {
+                        Ok(place) => e.with_hint(format!(
+                            "This gives you the rights back:\n  chmod u+rwx {}",
+                            shell_name(place.as_os_str().as_bytes())
+                        )),
+                        Err(_) => e,
+                    })
+                }
+            };
+        }
+        Err(e) => return Err(at(path, error(e))),
+    };
+    // They come later, so that only one folder is open for each level.
+    let mut folders = vec![];
+    for entry in all {
+        check()?;
+        let entry = entry.map_err(|e| at(path, error(e)))?;
+        let name = entry.file_name();
+        let kind = reached(entry.file_type()).map_err(|e| at(&path.join(&name), e))?;
+        let Some(kind) = kind else { continue };
+        if depth == 0 && name == ".git" {
+            // The other part.
+            continue;
+        }
+        let is_in_git = is_in_git || name.eq_ignore_ascii_case(".git");
+        if kind.is_dir() {
+            folders.push((name, is_in_git));
+        } else if let Some(what) = holds_up(kind, &name, is_in_git) {
+            return Ok(Some((path.join(&name), what)));
+        }
+    }
+    for (name, is_in_git) in folders {
+        path.push(&name);
+        if let Some(inner) = reached(child(dir, Path::new(&name))).map_err(|e| at(path, e))? {
+            // Not only at the limit: a look can begin below it.
+            if depth >= MAX_DEPTH {
+                return Err(too_deep(dir, path));
+            }
+            let found = look_for_waits(&inner, path, depth + 1, is_in_git, check)?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        path.pop();
+    }
+    Ok(None)
+}
+
+/// The folders in the copy that are a repository of their own. The copy itself is none of them. This sees
+/// every file of the agent, so it is the look at [`Part::Files`] too, and ends at the first `wait`.
+fn repositories(
+    copy: &File,
+    wait: &mut Option<Wait>,
+    check: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<HashSet<PathBuf>> {
     let mut found = HashSet::new();
-    walk(copy, &mut PathBuf::new(), 0, &mut |path, _, _, _| {
+    walk(copy, &mut PathBuf::new(), 0, &mut |path, _, entry, info| {
+        check()?;
         let name = path.file_name().unwrap_or_default();
         let is_git = name.eq_ignore_ascii_case(".git");
+        if path == Path::new(".git") {
+            return Ok(false);
+        }
+        *wait = if is_git && info.is_dir() {
+            let depth = path.components().count();
+            look_for_waits(entry, &mut path.into(), depth, true, check)?
+        } else {
+            holds_up(info.file_type(), name, is_git).map(|what| (path.into(), what))
+        };
+        if wait.is_some() {
+            return Err(refuse("Git cannot go on there."));
+        }
         let parent = path.parent().unwrap_or(Path::new(""));
         if is_git && parent != Path::new("") {
             found.insert(parent.into());
@@ -644,8 +987,8 @@ pub(crate) fn walk(
             return Err(at(path, refuse("Another disk begins there.")));
         }
         if each(path, dir, &entry, &info)? && info.is_dir() {
-            if depth == MAX_DEPTH {
-                return Err(at(path, refuse("The folders are too deep.")));
+            if depth >= MAX_DEPTH {
+                return Err(too_deep(dir, path));
             }
             walk(&entry, path, depth + 1, each)?;
         }
@@ -660,6 +1003,8 @@ impl Look {
         pipe: &mut dyn Read,
         copy: &File,
         admitted: &BTreeMap<String, Vec<String>>,
+        again: &mut HashSet<Vec<u8>>,
+        found: &mut dyn FnMut(&[u8]),
     ) -> SandyardResult<Vec<u8>> {
         let look = self;
         // The places that nobody in the yard can write to. What is there comes from Sandyard.
@@ -681,6 +1026,7 @@ impl Look {
             // Also what lies in a folder in the place of such a file.
             let mut above = path.ancestors().filter_map(Path::to_str);
             let was_admitted = above.any(|name| admitted.contains_key(name));
+            let before = look.changed + look.new;
             match letters {
                 // No placeholder is ever created here, even if Git ignores the name.
                 b"!!" | b"??" if path.starts_with(wall::PROJECT_SETTINGS) => look.new += 1,
@@ -702,6 +1048,15 @@ impl Look {
                     look.changed += 1;
                     look.staged += u64::from(letters[0] != b' ');
                     look.unstaged += u64::from(letters[1] != b' ');
+                }
+            }
+            if look.changed + look.new > before {
+                found(name);
+                look.twice += u64::from(again.contains(name));
+                // Not in the index any more, so it comes again if the file is still there. More of them than
+                // this are too many for the total anyway.
+                if letters[0] == b'D' && again.len() as u64 <= MAX_UNCOMMITTED {
+                    again.insert(name.to_vec());
                 }
             }
             Ok(())
@@ -763,12 +1118,22 @@ fn records(
 
 /// Anything but a clear "not there" counts.
 pub(crate) fn unfinished(copy: &Path) -> SandyardResult<bool> {
+    is_any_there(copy, &UNFINISHED)
+}
+
+/// The same for what Git leaves there beside those, or without them: changes that it has put aside for a
+/// merge, and the rest of several commits to pick. Only the comparison with other yards asks for it.
+pub(crate) fn has_more_to_do(copy: &Path) -> SandyardResult<bool> {
+    is_any_there(copy, &["MERGE_AUTOSTASH", "sequencer"])
+}
+
+fn is_any_there(copy: &Path, names: &[&str]) -> SandyardResult<bool> {
     let copy = anchor(copy)?;
     let is_there = |name: &&str| {
         let there = child(&copy, &Path::new(".git").join(name));
         !there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
-    Ok(UNFINISHED.iter().any(is_there))
+    Ok(names.iter().any(is_there))
 }
 
 /// A missing folder holds nothing either. A link, a file or a folder that cannot be read does.
@@ -816,7 +1181,12 @@ fn nested_line(n: u64) -> Option<String> {
 fn ignored_line(n: u64, folders: &[(impl fmt::Display, u64)]) -> Option<String> {
     let mut line = format!("{} that Git ignores", count(n, "file", "files"));
     if !folders.is_empty() {
-        line += &format!(", most of them in {}", list(folders));
+        let shown = folders.iter().map(|(_, files)| files).sum::<u64>();
+        let part = match shown > n / 2 {
+            true => "most of them in",
+            false => "including those in",
+        };
+        line += &format!(", {part} {}", list(folders));
     }
     (n > 0).then_some(line)
 }
@@ -830,7 +1200,7 @@ pub(crate) fn work_lines(look: &Look) -> Vec<String> {
     let mut lines = vec![];
     if look.commits > 0 {
         let commits = count(look.commits, "commit", "commits");
-        let mut line = format!("{commits} not landed");
+        let mut line = format!("{commits} since the saved base");
         line += &match (look.places.is_empty(), look.more_places) {
             (true, _) => String::new(),
             (false, false) => format!(", in {}", list(&look.places)),
@@ -869,12 +1239,54 @@ pub(crate) fn work_lines(look: &Look) -> Vec<String> {
 /// The same, and what goes with the copy and is no work of the agent.
 pub(crate) fn lines(look: &Look) -> Vec<String> {
     let mut lines = work_lines(look);
+    lines.extend(look.deliveries.iter().cloned());
     lines.extend(ignored_line(look.ignored, &look.folders));
     if look.admitted > 0 {
         let files = count(look.admitted, "file", "files");
         lines.push(format!("{files} that you admitted"));
     }
     lines
+}
+
+/// Advice for a copy that is being replaced. Keep it out of the counts and saved
+/// notes that decide whether to keep the previous copy.
+pub(crate) fn delivery_advice(lines: &[String]) -> Vec<String> {
+    // git_here has already quoted the project for the shell. Keep every
+    // command whole, including its final commit number.
+    let mut advice: Vec<_> = lines
+        .iter()
+        .take(MAX_PLACES)
+        .map(|line| crate::escape::escape_already_escaped(line, usize::MAX))
+        .collect();
+    if lines.len() > MAX_PLACES {
+        let more = count(
+            (lines.len() - MAX_PLACES) as u64,
+            "more delivery",
+            "more deliveries",
+        );
+        advice.push(format!("{more} not shown"));
+    }
+    advice
+}
+
+/// The number comes from the checked copy note, never from the agent's Git.
+fn delivery_line(id: &str, offered: bool, available: bool) -> String {
+    let short = &id[..12];
+    let how = if offered {
+        "delivered with `sandyard sync`"
+    } else {
+        "gave the copy"
+    };
+    if !available {
+        return format!(
+            "Sandyard cannot tell whether a branch or tag of yours still has {short}, which you {how}. \
+             The copy was the last known place for this commit"
+        );
+    }
+    let keep = git_here(&format!("branch delivered-{short} {id}"));
+    format!(
+        "The commit {short} that you {how} is on no branch or tag of yours now. To keep it in your project, run `{keep}`"
+    )
 }
 
 pub(crate) fn count(n: u64, one: &str, more: &str) -> String {
@@ -884,7 +1296,162 @@ pub(crate) fn count(n: u64, one: &str, more: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::yards;
     use std::io::Write;
+
+    #[test]
+    fn delivery_line_names_the_project_when_set() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let plain = crate::printed::without_project(|| delivery_line(id, true, true));
+        let expected_plain = format!("`git branch delivered-0123456789ab {id}`");
+        assert!(plain.contains(&expected_plain), "{plain}");
+        let other = Path::new("/tmp/a b");
+        let named = crate::printed::in_project_path(other, || delivery_line(id, true, true));
+        let expected = format!("`git -C '/tmp/a b' branch delivered-0123456789ab {id}`");
+        assert!(named.contains(&expected), "{named}");
+    }
+
+    #[test]
+    fn an_unreadable_delivery_names_the_last_known_place_without_a_branch_command() {
+        let line = delivery_line("0123456789abcdef0123456789abcdef01234567", true, false);
+        assert!(line.contains("0123456789ab"), "{line}");
+        assert!(line.contains("The copy was the last known place"), "{line}");
+        assert!(!line.contains("branch delivered-"), "{line}");
+    }
+
+    #[test]
+    fn one_question_covers_both_given_and_offered_commits() {
+        use crate::update::tests::{Case, git};
+        let case = Case::new();
+        let layout = &case.spec.layout;
+        let mut meta = land::read_note(&layout.copy_meta_file).unwrap();
+        let owner = &meta.place.worktree;
+        git(owner, &["commit", "--allow-empty", "-qm", "draft"]);
+        let draft = git(owner, &["rev-parse", "HEAD"]);
+        git(
+            case.copy(),
+            &["fetch", "-q", owner.to_str().unwrap(), &draft],
+        );
+        git(
+            owner,
+            &["commit", "--allow-empty", "--amend", "-qm", "final"],
+        );
+        meta.given.push(git(owner, &["rev-parse", "HEAD"]));
+        meta.offers.push(draft.clone());
+        yards::write_copy_metadata(&layout.copy_meta_file, &meta).unwrap();
+        let eye = Eye {
+            layout,
+            limits: &case.spec.effective_rules.rules.limits,
+            binary: &no_walls(),
+            scratch: &layout.yard_dir,
+            time_limit: Duration::from_secs(10),
+            also: None,
+            landed: None,
+        };
+        land::DELIVERY_QUERIES.set(0);
+        let look = eye.look(&mut 0).unwrap();
+        assert_eq!(look.deliveries, [delivery_line(&draft, true, true)]);
+        assert_eq!(land::DELIVERY_QUERIES.get(), 1);
+
+        // An expired object must not hide a different delivery or suggest a branch
+        // at an unknown commit. A tag still protects the draft.
+        let expired = "f".repeat(40);
+        let ids = [draft.as_str(), expired.as_str(), meta.given[0].as_str()];
+        let check = || land::unkept(&meta, ids.into_iter());
+        assert_eq!(
+            check(),
+            BTreeMap::from([(draft.as_str(), true), (expired.as_str(), false)])
+        );
+        git(owner, &["tag", "saved", &draft]);
+        assert_eq!(check(), BTreeMap::from([(expired.as_str(), false)]));
+
+        // Only the copy still has these commits. Put the latest delivery last
+        // in hash order too, so sorting by hash would hide it past the limit.
+        let mut ids: Vec<_> = (0..=MAX_PLACES)
+            .map(|n| {
+                git(
+                    case.copy(),
+                    &["commit-tree", "HEAD^{tree}", "-m", &n.to_string()],
+                )
+            })
+            .collect();
+        ids.sort();
+        meta.given = vec![ids[MAX_PLACES].clone()];
+        meta.offers = ids.clone();
+        yards::write_copy_metadata(&layout.copy_meta_file, &meta).unwrap();
+        let look = eye.look(&mut 0).unwrap();
+        assert_eq!(look.deliveries.len(), ids.len());
+        let advice = delivery_advice(&look.deliveries);
+        for (line, id) in advice.iter().zip(ids.iter().rev().take(MAX_PLACES)) {
+            assert_eq!(line, &delivery_line(id, true, false));
+        }
+        assert_eq!(advice[MAX_PLACES], "1 more delivery not shown");
+    }
+
+    #[test]
+    fn generated_git_records_keep_their_boundaries() {
+        use crate::generated::{Inputs, refused};
+
+        let mut inputs = Inputs::new();
+        for end in [0, b'\n'] {
+            inputs.case((end, b"x"));
+            let err = records(&mut &b"x"[..], end, |_| Ok(())).unwrap_err();
+            refused(
+                err,
+                RefusalKind::UnsafeFolder,
+                "Incomplete or oversized answer",
+            );
+            for _ in 0..256 {
+                let mut wire = Vec::new();
+                let mut expected = Vec::new();
+                for _ in 0..1 + inputs.below(12) {
+                    let mut bytes = inputs.bytes();
+                    bytes.retain(|&b| b != end);
+                    wire.extend(&bytes);
+                    wire.push(end);
+                    expected.push(bytes);
+                }
+                inputs.case((end, &wire));
+                let mut seen = Vec::new();
+                records(&mut &wire[..], end, |row| {
+                    seen.push(row.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(seen, expected);
+
+                wire.push(b'x');
+                inputs.case((end, &wire));
+                let err = records(&mut &wire[..], end, |_| Ok(())).unwrap_err();
+                refused(
+                    err,
+                    RefusalKind::UnsafeFolder,
+                    "Incomplete or oversized answer",
+                );
+            }
+            let mut answer = vec![b'a'; 65535];
+            answer.push(end);
+            inputs.case((end, answer.len()));
+            records(&mut &answer[..], end, |_| Ok(())).unwrap();
+            answer.insert(0, b'a');
+            inputs.case((end, answer.len()));
+            let err = records(&mut &answer[..], end, |_| Ok(())).unwrap_err();
+            refused(
+                err,
+                RefusalKind::UnsafeFolder,
+                "Incomplete or oversized answer",
+            );
+        }
+    }
+
+    thread_local! {
+        /// The commands that [`without_walls`] got in this thread, without their arguments.
+        pub(crate) static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+
+        /// Nobody finds this folder between the end of `ls-files` and the beginning of `status`. The files in
+        /// it do not change by that, not even their times.
+        pub(crate) static AWAY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
 
     /// In the place of the path of nono.
     pub(crate) const NO_WALLS: &str = "no walls";
@@ -908,6 +1475,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_walk_that_cannot_go_on_names_the_folder() {
+        let _alone = one_deep_test();
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
@@ -929,12 +1497,330 @@ pub(crate) mod tests {
         assert!(e.message.ends_with("The folders are too deep."), "{e:?}");
     }
 
+    /// A walk through folders down to [`MAX_DEPTH`] holds one of them open for each level. All tests together
+    /// have 1024 open files, so only one such test runs at a time.
+    pub(crate) fn one_deep_test() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes a pipe, and the folders above it.
+    pub(crate) fn pipe(place: &Path) {
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(place.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is NUL terminated and lives until the call has ended.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// A pipe in the place of a file, which notices whoever waits there. Nobody waits for long, because
+    /// this opens the other end then.
+    pub(crate) struct Trap {
+        place: PathBuf,
+        is_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        watch: Option<std::thread::JoinHandle<bool>>,
+    }
+
+    impl Trap {
+        pub(crate) fn at(place: PathBuf) -> Self {
+            use std::{os::unix::fs::OpenOptionsExt, sync::atomic::Ordering::SeqCst};
+            let _ = fs::remove_file(&place);
+            pipe(&place);
+            let is_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (pipe, over) = (place.clone(), is_over.clone());
+            let watch = std::thread::spawn(move || {
+                let mut has_waited = false;
+                while !over.load(SeqCst) {
+                    let mut other_end = File::options();
+                    other_end.write(true).custom_flags(libc::O_NONBLOCK);
+                    // This works only while somebody waits.
+                    has_waited |= other_end.open(&pipe).is_ok();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                has_waited
+            });
+            Self {
+                place,
+                is_over,
+                watch: Some(watch),
+            }
+        }
+
+        /// Removes the pipe, and says whether somebody has waited there.
+        pub(crate) fn remove(mut self) -> bool {
+            self.is_over
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            fs::remove_file(&self.place).unwrap();
+            self.watch.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for Trap {
+        fn drop(&mut self) {
+            self.is_over
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_trap_notices_who_waits_and_lets_them_go() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = folder.path().join("pipe");
+        assert!(!Trap::at(place.clone()).remove());
+        let trap = Trap::at(place.clone());
+        assert_eq!(fs::read(&place).unwrap(), b"");
+        assert!(trap.remove());
+    }
+
+    #[test]
+    fn a_pipe_is_found_where_git_opens_it_and_nowhere_else() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let seen = |part| keeps_git_waiting(&anchor(&root).unwrap(), part, &|| Ok(())).unwrap();
+        let look = || {
+            // The walk over all files sees the same as the look at that part.
+            let (files, mut wait) = (seen(Part::Files), None);
+            let walked = repositories(&anchor(&root).unwrap(), &mut wait, &|| Ok(()));
+            assert_eq!(walked.is_err(), wait.is_some());
+            assert_eq!(wait, files);
+            (seen(Part::Records), files)
+        };
+        let make = |place: &str| {
+            pipe(&root.join(place));
+            root.join(place)
+        };
+        let is_pipe = |place: &str| Some((PathBuf::from(place), "a pipe"));
+        for place in [
+            ".git",
+            ".git/packed-refs",
+            ".git/objects/info/alternates",
+            ".git/refs/heads/a/b",
+            // Only a socket may have this name, which Git gives to one.
+            ".git/fsmonitor--daemon.ipc",
+            ".git/refs/heads/fsmonitor--daemon.ipc",
+        ] {
+            let pipe = make(place);
+            assert_eq!(look(), (is_pipe(place), None));
+            fs::remove_file(pipe).unwrap();
+        }
+        for place in [
+            ".gitattributes",
+            "a/.gitignore",
+            ".gitmodules",
+            ".mailmap",
+            "b/.git",
+            "c/.GIT/modules/d/HEAD",
+            "d/e/.git/HEAD",
+            "d/e/.git/fsmonitor--daemon.ipc",
+        ] {
+            let pipe = make(place);
+            assert_eq!(look(), (None, is_pipe(place)));
+            fs::remove_file(pipe).unwrap();
+        }
+        assert_eq!(look(), (None, None));
+
+        // Git opens none of these, or they are no pipe.
+        make("a/pipe");
+        make("a/packed-refs");
+        make("a/fsmonitor--daemon.ipc");
+        symlink("../a/pipe", root.join(".git/index")).unwrap();
+        fs::create_dir(root.join(".git/closed")).unwrap();
+        make(".git/closed/pipe");
+        let rights = |mode| {
+            let closed = root.join(".git/closed");
+            fs::set_permissions(closed, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        rights(0o000);
+        let found = look();
+        rights(0o700);
+        // Nothing is closed for root.
+        assert!(
+            crate::folders::euid() == 0 || found == (None, None),
+            "{found:?}"
+        );
+        fs::remove_dir_all(root.join(".git/closed")).unwrap();
+        let socket = |place: &str| std::os::unix::net::UnixListener::bind(root.join(place));
+        let _monitor = socket(".git/fsmonitor--daemon.ipc").unwrap();
+        let _nested = socket("d/e/.git/fsmonitor--daemon.ipc").unwrap();
+        assert_eq!(look(), (None, None));
+        let _other = socket(".git/HEAD").unwrap();
+        assert_eq!(look().0, Some((".git/HEAD".into(), "a socket")));
+    }
+
+    /// What the look cannot see is no clean copy. Each of these hides a pipe that Git would open.
+    #[test]
+    fn a_look_that_cannot_see_everything_says_so() {
+        let _alone = one_deep_test();
+        use std::os::unix::fs::PermissionsExt;
+        let deep = "a/".repeat(MAX_DEPTH + 2);
+        for (part, place, words) in [
+            (
+                Part::Records,
+                ".git/refs/heads/",
+                "The folders are too deep.",
+            ),
+            (Part::Files, "", "The folders are too deep."),
+            (
+                Part::Files,
+                "b/.git/refs/heads/",
+                "The folders are too deep.",
+            ),
+            (
+                Part::Records,
+                ".git/refs/heads/",
+                "Git can open files in it.",
+            ),
+            (Part::Files, "", "Git can open files in it."),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+            let is_deep = words.contains("deep");
+            let closed = root.join(place).join("closed");
+            match is_deep {
+                true => pipe(&root.join(place).join(&deep).join(".gitignore")),
+                false => pipe(&closed.join(".gitignore")),
+            }
+            // Whoever knows a name in it can open it, but nobody can list the names.
+            let rights = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode));
+            if !is_deep {
+                rights(0o300).unwrap();
+            }
+            let found = keeps_git_waiting(&anchor(&root).unwrap(), part, &|| Ok(()));
+            if !is_deep {
+                rights(0o700).unwrap();
+            }
+            if is_deep || crate::folders::euid() != 0 {
+                let e = found.unwrap_err();
+                assert!(e.message.ends_with(words), "{part:?} {place}: {e:?}");
+                let begin = format!("\"{place}{}", if is_deep { "a/a/" } else { "closed\"" });
+                assert!(e.message.starts_with(&begin), "{part:?}: {e:?}");
+                // The owner can do this alone, because a start can refuse for the same reason.
+                let hint = e.hint.unwrap();
+                let way = match is_deep {
+                    true => format!("The copy is:\n  {}", root.display()),
+                    false => format!("\n  chmod u+rwx {}", closed.display()),
+                };
+                assert!(hint.ends_with(&way), "{part:?} {place}: {hint}");
+            }
+        }
+    }
+
+    /// The walk over the files calls the look for a `.git` that already lies below the limit.
+    #[test]
+    fn no_look_goes_deeper_than_the_limit_wherever_it_begins() {
+        let _alone = one_deep_test();
+        let look = |place: &str| {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            fs::create_dir_all(root.join(place)).unwrap();
+            let copy = anchor(&root).unwrap();
+            repositories(&copy, &mut None, &|| Ok(())).map(|found| found.len())
+        };
+        let above = |folders: usize| "a/".repeat(folders);
+        for deep in [
+            above(MAX_DEPTH) + ".git/x/y",
+            above(MAX_DEPTH - 1) + ".git/x/y",
+            above(MAX_DEPTH - 1) + ".git/x",
+        ] {
+            let e = look(&deep).unwrap_err();
+            assert!(e.message.ends_with("The folders are too deep."), "{e:?}");
+        }
+        // Here nothing lies too deep, and nothing is left out.
+        assert_eq!(look(&(above(MAX_DEPTH) + ".git")).unwrap(), 1);
+        assert_eq!(look(&(above(MAX_DEPTH - 2) + ".git/x")).unwrap(), 1);
+    }
+
+    /// A `.git` of the copy itself that names another place would lead Git around the look.
+    #[test]
+    fn the_records_of_a_copy_are_a_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let look = || keeps_git_waiting(&anchor(&root).unwrap(), Part::Records, &|| Ok(()));
+        let git = root.join(".git");
+        assert_eq!(look().unwrap(), None);
+        fs::create_dir(root.join("real")).unwrap();
+        for is_link in [false, true] {
+            match is_link {
+                true => std::os::unix::fs::symlink("real", &git).unwrap(),
+                false => fs::write(&git, "gitdir: real\n").unwrap(),
+            }
+            let e = look().unwrap_err();
+            assert!(
+                e.message.starts_with("\".git\": This is no folder"),
+                "{e:?}"
+            );
+            let hint = e.hint.unwrap();
+            assert!(hint.contains("--force") && hint.contains("choose the yard again"));
+            fs::remove_file(&git).unwrap();
+        }
+        fs::create_dir(&git).unwrap();
+        assert_eq!(look().unwrap(), None);
+    }
+
+    /// Who has asked for the end gets it also in the middle of a folder with a great many files.
+    #[test]
+    fn the_look_ends_in_the_middle_of_a_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        for n in 0..100 {
+            fs::write(root.join(".git").join(n.to_string()), "").unwrap();
+            fs::write(root.join(n.to_string()), "").unwrap();
+        }
+        for part in [Part::Records, Part::Files] {
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                match asked.get() {
+                    50 => Err(refuse("stopped")),
+                    _ => Ok(()),
+                }
+            };
+            let e = keeps_git_waiting(&anchor(&root).unwrap(), part, &stop).unwrap_err();
+            assert_eq!((&*e.message, asked.get()), ("stopped", 50));
+            if part == Part::Files {
+                // The walk over the same files, and then the look into a `.git` among them.
+                asked.set(0);
+                let e = repositories(&anchor(&root).unwrap(), &mut None, &stop).unwrap_err();
+                assert_eq!((&*e.message, asked.get()), ("stopped", 50));
+                let folder = tempfile::tempdir().unwrap();
+                fs::create_dir(folder.path().join("a")).unwrap();
+                fs::rename(root.join(".git"), folder.path().join("a/.git")).unwrap();
+                asked.set(0);
+                let copy = anchor(&folder.path().canonicalize().unwrap()).unwrap();
+                let e = repositories(&copy, &mut None, &stop).unwrap_err();
+                assert_eq!((&*e.message, asked.get()), ("stopped", 50));
+            }
+        }
+    }
+
     pub(crate) fn without_walls(
         copy: &Path,
         args: &[&str],
         read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
     ) -> SandyardResult<SafeGitOutput> {
-        plainly(copy, &safe_git::offline_command(args), read)
+        let name = args.iter().find(|word| !word.starts_with('-'));
+        ASKED.with_borrow_mut(|all| all.extend(name.map(|name| name.to_string())));
+        let away = AWAY
+            .with_borrow(|folder| Some((folder.clone()?, folder.as_ref()?.with_extension("away"))));
+        if let (Some(&"status"), Some((folder, away))) = (name, &away) {
+            fs::rename(away, folder).unwrap();
+        }
+        let answer = plainly_with_input(copy, &safe_git::offline_command(args), None, read);
+        if let (Some(&"ls-files"), Some((folder, away))) = (name, &away) {
+            fs::rename(folder, away).unwrap();
+        }
+        answer
+    }
+
+    pub(crate) fn without_walls_with_input(
+        copy: &Path,
+        args: &[&str],
+        input: File,
+        read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+    ) -> SandyardResult<SafeGitOutput> {
+        plainly_with_input(copy, &safe_git::offline_command(args), Some(input), read)
     }
 
     /// A command of an offline yard, without the yard.
@@ -943,12 +1829,22 @@ pub(crate) mod tests {
         command: &[OsString],
         read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
     ) -> SandyardResult<SafeGitOutput> {
+        plainly_with_input(copy, command, None, read)
+    }
+
+    fn plainly_with_input(
+        copy: &Path,
+        command: &[OsString],
+        input: Option<File>,
+        read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+    ) -> SandyardResult<SafeGitOutput> {
         let _guard = yards::FORK_GUARD.read().unwrap();
-        let output = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(copy)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(&command[0]);
+        cmd.args(&command[1..]).current_dir(copy);
+        if let Some(file) = input {
+            cmd.stdin(std::process::Stdio::from(file));
+        }
+        let output = cmd.output().unwrap();
         Ok(SafeGitOutput {
             status_code: output.status.code().unwrap(),
             stdout: read(&mut &output.stdout[..])?,
@@ -965,10 +1861,74 @@ pub(crate) mod tests {
             b"!! .sandyard.toml/child\0",
         ] {
             let mut look = Look::default();
-            look.count_files(&mut &status[..], &copy, &BTreeMap::new())
+            let none = &mut HashSet::new();
+            look.count_files(&mut &status[..], &copy, &BTreeMap::new(), none, &mut |_| ())
                 .unwrap();
             assert_eq!(look.new, 1);
             assert!(look.has_work());
+        }
+    }
+
+    /// `git rm --cached` leaves the file, so Git gives it as deleted and as new. The categories keep both.
+    #[test]
+    fn one_path_counts_once_in_the_total() {
+        let copy = File::open(".").unwrap();
+        let count = |status: &[u8]| {
+            let (mut look, mut names) = (Look::default(), BTreeSet::new());
+            let mut again = HashSet::new();
+            let none = BTreeMap::new();
+            let mut name = |name: &[u8]| names.extend([name.to_vec()]);
+            look.count_files(&mut &*status, &copy, &none, &mut again, &mut name)
+                .unwrap();
+            assert_eq!(look.uncommitted(), names.len() as u64, "{look:?}");
+            (look.changed, look.new, look.uncommitted())
+        };
+        assert_eq!(count(b"D  memo\0?? memo\0"), (1, 1, 1));
+        assert_eq!(count(b"D  memo\0 M a\0?? memo\0?? other\0"), (2, 2, 3));
+        // The controls: a file that is really gone, and one whose place a folder has taken.
+        assert_eq!(count(b"D  memo\0?? other\0"), (1, 1, 2));
+        assert_eq!(count(b"D  memo\0?? memo/a\0"), (1, 1, 2));
+        // More than the limit stays more than the limit.
+        let many = |letters: &str| -> String {
+            let name = |n| format!("{letters} {n}\0");
+            (0..MAX_UNCOMMITTED + 10).map(name).collect()
+        };
+        let mut look = Look::default();
+        let status = many("D ") + &many("??");
+        let (none, again) = (BTreeMap::new(), &mut HashSet::new());
+        look.count_files(&mut status.as_bytes(), &copy, &none, again, &mut |_| ())
+            .unwrap();
+        assert!(look.uncommitted() > MAX_UNCOMMITTED);
+        assert!(again.len() as u64 <= MAX_UNCOMMITTED + 1);
+    }
+
+    #[test]
+    fn most_is_said_only_of_more_than_half() {
+        let line = |n, folders: &[(&str, u64)]| ignored_line(n, folders).unwrap();
+        for (n, folders, expected) in [
+            (
+                4,
+                &[("build", 1)][..],
+                "4 files that Git ignores, including those in \"build\" (1)",
+            ),
+            (
+                2,
+                &[("build", 1)],
+                "2 files that Git ignores, including those in \"build\" (1)",
+            ),
+            (
+                3,
+                &[("build", 2)],
+                "3 files that Git ignores, most of them in \"build\" (2)",
+            ),
+            (
+                5,
+                &[("a", 2), ("b", 1)],
+                "5 files that Git ignores, most of them in \"a\" (2), \"b\" (1)",
+            ),
+            (1, &[], "1 file that Git ignores"),
+        ] {
+            assert_eq!(line(n, folders), expected);
         }
     }
 

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use sandyard::nono::*;
 use sandyard::nono_words::{PROGRAM, TO_THE_FILTER};
+use sandyard::socket_wall::{SocketWall, WhyBlocked};
 use sandyard::types::{
     AllowedServer, CheckedFile, ConnectionDecision, EffectiveRules, EventSource, LogEvent,
     NonoAuditStatus, RefusalKind,
@@ -114,7 +115,7 @@ fn the_first_file_with_the_name_counts() {
         hint.starts_with("Install Sandyard again, or get nono-v0.83.0-"),
         "{hint}"
     );
-    assert!(hint.contains("nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz"));
+    assert!(hint.contains(sandyard::nono::NONO_ARCHIVE_NAME));
     assert!(hint.contains(NONO_BINARY_SHA256));
 }
 
@@ -223,6 +224,7 @@ fn af_unix_mediation_is_pathname_in_ordinary_live_and_offline_profiles() {
     let routes = ["git.sandyard.internal".to_owned()];
     let shown = [PathBuf::from("/var/ro/lib")];
     let vars = ["PATH".to_owned()];
+    let today = SocketWall::Blocked(WhyBlocked::NotTried);
 
     let cases = [
         ("ordinary-listed", &servers[..], NameCheck::Listed, &[][..]),
@@ -251,15 +253,61 @@ fn af_unix_mediation_is_pathname_in_ordinary_live_and_offline_profiles() {
         if run_routes.is_empty() {
             write_profile_for(&path, &effective, &vars, check).unwrap();
         } else {
-            write_profile_with_routes(&path, &effective, &vars, check, run_routes, &shown).unwrap();
+            write_profile_with_routes(&path, &effective, &vars, check, run_routes, &shown, today)
+                .unwrap();
         }
         let raw = fs::read(&path).unwrap();
-        check_written_profile(&raw, check).unwrap();
+        check_written_profile(&raw, check, today).unwrap();
         let parsed: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(
             parsed["linux"]["af_unix_mediation"], "pathname",
             "{name}: unexpected af_unix_mediation in {parsed}"
         );
+        // OMP (WhyBlocked::Agent) keeps pathname everywhere too.
+        let agent_path = dir.path().join(format!("{name}-agent.json"));
+        let agent_block = SocketWall::Blocked(WhyBlocked::Agent);
+        write_profile_with_routes(
+            &agent_path,
+            &effective,
+            &vars,
+            check,
+            run_routes,
+            &shown,
+            agent_block,
+        )
+        .unwrap();
+        let agent_raw = fs::read(&agent_path).unwrap();
+        check_written_profile(&agent_raw, check, agent_block).unwrap();
+        let agent_parsed: Value = serde_json::from_slice(&agent_raw).unwrap();
+        assert_eq!(
+            agent_parsed["linux"]["af_unix_mediation"], "pathname",
+            "{name}: unexpected af_unix_mediation for Agent block"
+        );
+        // OwnOnly switches af_unix_mediation to "off" for ordinary/live yards and is refused offline.
+        let own_path = dir.path().join(format!("{name}-own.json"));
+        let own = write_profile_with_routes(
+            &own_path,
+            &effective,
+            &vars,
+            check,
+            run_routes,
+            &shown,
+            SocketWall::OwnOnly,
+        );
+        if check == NameCheck::Offline {
+            assert!(own.is_err(), "{name}: offline profile must refuse OwnOnly");
+            assert!(!own_path.exists());
+        } else {
+            own.unwrap();
+            let own_raw = fs::read(&own_path).unwrap();
+            check_written_profile(&own_raw, check, SocketWall::OwnOnly).unwrap();
+            assert!(check_written_profile(&own_raw, check, today).is_err());
+            let own_parsed: Value = serde_json::from_slice(&own_raw).unwrap();
+            assert_eq!(
+                own_parsed["linux"]["af_unix_mediation"], "off",
+                "{name}: unexpected af_unix_mediation for OwnOnly"
+            );
+        }
     }
 }
 
@@ -1489,6 +1537,177 @@ fn a_refusal_of_the_filter_is_no_refusal_of_nono() {
     assert_eq!(seen(events), names);
 }
 
+/// The rule and the hint of each connection.
+fn rules_and_hints(events: &[LogEvent]) -> Vec<(String, u16, String, bool)> {
+    let one = |event: &LogEvent| match event {
+        LogEvent::Connection {
+            source: EventSource::Nono,
+            decision: ConnectionDecision::Blocked,
+            host,
+            port,
+            rule,
+            ..
+        } => {
+            let hint = sandyard::hints::blocked_hint(event, &[]);
+            let no_route = hint.as_ref().is_some_and(|hint| {
+                hint.reason
+                    .starts_with("No route of this run has this name")
+            });
+            assert_eq!(hint.is_some(), no_route, "{hint:?}");
+            (host.clone(), *port, rule.clone(), no_route)
+        }
+        other => panic!("{other:?}"),
+    };
+    events.iter().map(one).collect()
+}
+
+/// nono says `deny` also when a route of the run was there and the connection to it ended. Every
+/// line that does not say so in each part stays a refusal.
+#[test]
+fn a_connection_to_a_route_that_ended_is_no_missing_route() {
+    let (dir, _, mut file) = written_record();
+    let line = |target: &str, decision: &str, category: &str, reason: &str| {
+        // As nono 0.83.0 writes it for a plain request.
+        let event = json!({
+            "timestamp_unix_ms": 1797080974250u64, "mode": "reverse", "decision": decision,
+            "denial_category": category, "target": target, "port": 80, "method": null,
+            "path": null, "status": null, "reason": reason,
+        });
+        json!({ "event": { "type": "network", "event": event } }).to_string() + "\n"
+    };
+    let (model, other) = ("model.sandyard.internal", "other.sandyard.internal");
+    let failed = "upstream_connect_failed";
+    let reset = "I/O error: Connection reset by peer (os error 104)";
+    let lines = [
+        line(model, "deny", failed, reset),
+        line(
+            model,
+            "deny",
+            failed,
+            "I/O error: Broken pipe (os error 32)",
+        ),
+        // Not on nono's list, also when the reason is made to look like the other one.
+        line(other, "deny", "host_denied", "not in the allowlist"),
+        line(other, "deny", "host_denied", reset),
+        // The filter is gone or did not answer, so nobody has reached the route.
+        line(
+            model,
+            "deny",
+            failed,
+            "Upstream connection failed to model.sandyard.internal: cannot connect to external \
+             proxy 127.0.0.1:1: Connection refused (os error 111)",
+        ),
+        line(
+            model,
+            "deny",
+            failed,
+            "Upstream connection failed to model.sandyard.internal: failed to read response from \
+             external proxy: I/O error: Connection reset by peer (os error 104)",
+        ),
+    ];
+    file.write_all(lines.concat().as_bytes()).unwrap();
+    let events = record_in(dir.path()).finish().unwrap();
+    let expected = [
+        (model, "route-connection-ended", false),
+        (model, "route-connection-ended", false),
+        (other, "nono", true),
+        (other, "nono", true),
+        (model, "nono", true),
+        (model, "nono", true),
+    ];
+    assert_eq!(
+        rules_and_hints(&events),
+        expected.map(|(name, rule, no_route)| (name.to_owned(), 80, rule.to_owned(), no_route))
+    );
+
+    // A server is no route, and an open connection is none that ended.
+    let (dir, _, mut file) = written_record();
+    let lines = [
+        line("a.test", "deny", failed, reset),
+        line(model, "allow", failed, reset),
+    ];
+    file.write_all(lines.concat().as_bytes()).unwrap();
+    for event in record_in(dir.path()).finish().unwrap() {
+        assert!(
+            matches!(&event, LogEvent::Connection { rule, .. } if rule == "nono"),
+            "{event:?}"
+        );
+    }
+}
+
+/// The same with the real nono: a program that hangs up in the middle of a long answer of a route,
+/// and beside it a request to a route that the run does not have.
+#[test]
+fn the_real_nono_says_which_connection_to_a_route_has_ended() {
+    if needs::skip(&[Need::Bubblewrap]) {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let filter = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n");
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            // An answer that goes on until nono closes the connection.
+            while stream.write_all(&[b'a'; 1024]).is_ok() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let (model, other) = ("model.sandyard.internal", "other.sandyard.internal");
+    let plan = Plan {
+        rules: rules(&[(model, 443)], &[]),
+        offline: false,
+        filter,
+        with_nono: true,
+        mounts: &[],
+    };
+    // `ask` reads the beginning of an answer and closes.
+    let requests = [
+        format!("GET http://{model}/"),
+        format!("GET http://{other}/"),
+        format!("GET http://{other}/again"),
+    ];
+    let command = [
+        "/usr/bin/python3",
+        "-c",
+        ASK,
+        "",
+        &requests[0],
+        &requests[1],
+        &requests[2],
+    ];
+    let mut yard = plan.start(&command);
+    assert_eq!(yard.line(), format!("GET http://{model}/ 200"));
+    assert_eq!(yard.line(), format!("GET http://{other}/ 403"));
+    let mut record = NonoRecord::new(yard.state().into());
+    let mut events = Vec::new();
+    let limit = Instant::now() + Duration::from_secs(15);
+    while events.len() < 2 {
+        assert!(Instant::now() < limit, "{events:?}");
+        events.extend(record.drain().unwrap());
+        thread::sleep(Duration::from_millis(10));
+    }
+    yard.go_on();
+    assert_eq!(yard.end().1.code(), Some(0));
+    events.extend(record.finish().unwrap());
+    let mut found = rules_and_hints(&events);
+    // The program goes on before nono has noticed that it hung up.
+    found.sort();
+    let ended = (
+        model.to_owned(),
+        80,
+        "route-connection-ended".to_owned(),
+        false,
+    );
+    let missing = (other.to_owned(), 80, "nono".to_owned(), true);
+    assert_eq!(found, [ended, missing.clone(), missing]);
+}
+
 /// The same with the real nono, and with a filter that refuses, one that closes at once, and none.
 #[test]
 fn the_real_nono_says_which_refusal_is_the_one_of_the_filter() {
@@ -1715,4 +1934,44 @@ fn the_probe_fails_without_the_exact_refusal() {
         let e = judge(code, stdout, stderr).unwrap_err();
         assert_eq!(e.kind, RefusalKind::NonoVerificationFailed);
     }
+}
+
+#[test]
+fn nono_pins_match_x86_64_and_arm64_and_refuse_wrong_checksum() {
+    let (x86_archive, x86_sum) = nono_pin_for("x86_64").unwrap();
+    let (arm_archive, arm_sum) = nono_pin_for("aarch64").unwrap();
+    assert_eq!(x86_archive, "nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz");
+    assert_eq!(arm_archive, "nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz");
+    assert_eq!(x86_sum, NONO_X86_64_BINARY_SHA256);
+    assert_eq!(arm_sum, NONO_AARCH64_BINARY_SHA256);
+    // Pinned Arm64 binary checksum from nolabs-ai/nono v0.83.0 release archive
+    // `nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz` (archive SHA-256
+    // `32916356a4c3a4d73a0ebe49586fddab0e8bd9d09652add359785ea02da5bed2`).
+    assert_eq!(
+        arm_sum,
+        "60bcd7192048e11ea586064e3d2c7cb224a1502b3c99387849ec5b4ab0963b20"
+    );
+    assert_ne!(arm_sum, x86_sum);
+    assert_ne!(
+        arm_sum,
+        "32916356a4c3a4d73a0ebe49586fddab0e8bd9d09652add359785ea02da5bed2"
+    );
+    assert!(nono_pin_for("riscv64").is_none());
+
+    // Positive control: the x86-64 binary verifies against the x86-64 pin.
+    verify_nono_binary_for(&program(), "x86_64").unwrap();
+
+    // The x86-64 binary must fail verification against the Arm64 pin and name the Arm64 archive
+    // and checksum in its hint.
+    let err = verify_nono_binary_for(&program(), "aarch64").unwrap_err();
+    assert_eq!(err.kind, RefusalKind::NonoVerificationFailed);
+    assert!(err.message.contains("its checksum is"), "{err}");
+    let hint = err.hint.as_deref().unwrap();
+    assert!(hint.contains(arm_archive), "{hint}");
+    assert!(hint.contains(arm_sum), "{hint}");
+    assert!(!hint.contains(x86_archive), "{hint}");
+
+    let err = verify_nono_binary_for(&program(), "riscv64").unwrap_err();
+    assert_eq!(err.kind, RefusalKind::NonoVerificationFailed);
+    assert!(err.message.contains("riscv64"), "{err}");
 }

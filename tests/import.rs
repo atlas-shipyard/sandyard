@@ -1579,6 +1579,9 @@ fn an_import_process_that_dies_or_a_run_that_ends_is_a_failure_with_the_old_ref(
     assert_eq!(lab.delivered(), None);
     assert!(run.starter.is_usable());
 
+    // Losing the connection can precede collection of the killed importer.
+    // Until then a second import would correctly report PreviousEnding.
+    run.until_collected();
     let channel = run.ready(&offer);
     run.process.signal(libc::SIGKILL);
     run.process.end();

@@ -169,3 +169,18 @@ All of this can fail a good night, but none of it lets a bad one pass.
 ## The files
 
 `run.py` is the command for the owner, and `night.py` the long night with pretend agents. `home.py` makes the folder of the test. `watch.py` gives the tasks and writes the evidence, with `yard.py`, `fixture.py` for the planted things, `third.py` for the third yard and `guardian.py`, which cleans up if the test program is killed. `companion.py`, `attempts.py` and `messages.py` go into the yards. `verify.py` lands the work and runs the hidden tests, `judge.py` decides, and `report.py` writes the report. `DIARY.md` is the page for your own week.
+
+### Looking at growth in a saved recording
+
+Run `python3 tests/eight_hours/growth.py RECORDING` on a cloud recording with
+`PROC` lines. This reads the recording without starting anything or changing the
+verdict. It separates processes by role, PID and parent, breaking the series at
+clock reversals and gaps over three minutes. PID reuse within that gap with the
+same parent and role may be invisible.
+
+The first hour from the first process sample is warmup. Each row gives elapsed
+minutes, sample count, a least-squares rate per hour, the range of rates after
+leaving out each half-hour in turn, and hourly medians. Rates need eight positive
+samples spanning at least four half-hour blocks. Time here is wall time, including
+sleep. The range shows sensitivity to isolated periods. It is not a confidence
+interval. Rising resident memory alone cannot establish a leak.

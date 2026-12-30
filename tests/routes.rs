@@ -367,6 +367,7 @@ impl Routed {
             names: plan.routes.iter().map(|r| r.name.clone()).collect(),
             bound_servers: plan.bound,
             link,
+            model_link: None,
         };
         let end: OwnedFd = filters_end.into();
         let mut filter =

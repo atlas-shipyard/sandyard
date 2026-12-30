@@ -45,7 +45,7 @@ cargo test --all-targets
 cargo deny check
 ```
 
-Tests that need something your computer does not have print `SKIPPED` with the reason. `ci.yml` runs them all and allows no such line where the test must run.
+Tests that need something your computer does not have print `SKIPPED` with the reason. `ci.yml` runs them all and allows no such line where the test must run. On a machine with `GITHUB_ACTIONS` set, the tests with the installed walls in `tests/handover.rs`, `report.rs`, `land.rs` and `delete.rs` fail unless the step has the AppArmor rule (`SANDYARD_HANDOVER_TRIAL=1`) or says that a later step runs them (`SANDYARD_HANDOVER_LATER=1`).
 
 In the pull request description, state in plain, whole sentences:
 - What you changed.
@@ -71,7 +71,7 @@ All parts of Sandyard compile into a single Rust binary (`src/main.rs` + library
 - `src/budget.rs`, `src/reserve.rs` — Shared memory/CPU slice limit across yards and periodic disk-reserve safety stop.
 - `src/check.rs`, `src/setup.rs` — System allowlist (`arch`, `omarchy`, `debian` 13, `ubuntu` 24.04 or 26.04), protection probes, and Ubuntu AppArmor setup.
 - `src/log.rs`, `src/hints.rs`, `src/escape.rs` — JSONL audit log with flood deduplication, owner/agent block hints, and terminal control-code escaping.
-- `src/safe_git.rs`, `src/copy.rs`, `src/update.rs`, `src/offline.rs`, `src/handover.rs`, `src/report.rs`, `src/land.rs`, `src/admit.rs`, `src/tools.rs`, `src/delete.rs`, `src/work.rs` — Safe Git execution, isolated copy management, offline-yard bundle handover, security-first diff report, safe fast-forward landing, single-file admission, read-only tool directories, yard deletion, and the search for work that is only in a copy.
+- `src/safe_git.rs`, `src/copy.rs`, `src/update.rs`, `src/offline.rs`, `src/handover.rs`, `src/report.rs`, `src/land.rs`, `src/admit.rs`, `src/tools.rs`, `src/delete.rs`, `src/work.rs`, `src/siblings.rs` — Safe Git execution, isolated copy management, offline-yard bundle handover, security-first diff report, safe fast-forward landing, single-file admission, read-only tool directories, yard deletion, the search for work that is only in a copy, and the note of the files that each yard has changed, with the comparison of all yards of a project.
 - `src/presets.rs`, `src/presets/claude.rs`, `src/presets/codex.rs`, `src/logins.rs` — Agent presets and pre-start GitHub login detection.
 - `tests/` — Integration and escape tests.
 - `packaging/` — Install/release scripts and AppArmor rule templates.

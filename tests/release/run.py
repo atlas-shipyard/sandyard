@@ -12,14 +12,18 @@ Cargo's test build, or by calling the source code. `starts.py` beside this file 
 from __future__ import annotations
 
 import argparse
+import base64
+import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -33,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = Path(__file__).resolve().with_name("requirements.tsv")
+AGENTS_JSON = ROOT / "tests" / "next_start_loads" / "agents.json"
 DEFAULT_RESULTS = ROOT / "target" / "release-results.json"
 REPEATED_RESULTS = ROOT / "target" / "release-repeated-without-sandyard.json"
 WATCHER = Path(__file__).resolve().with_name("starts.py")
@@ -43,7 +48,13 @@ SKIPPED_RE = re.compile(r"\bSKIPPED\b")
 # program in the place of the installed one.
 TEST_BUILD_RE = re.compile(r"\bTEST BUILD\b")
 # A test that passed says so when this computer could not show one of its cases.
-NOT_SHOWN_RE = re.compile(r"NOT SHOWN: (same tenth not reached, smallest gap \d+ ms)")
+NOT_SHOWN_RE = re.compile(
+    r"NOT SHOWN: ("
+    r"same tenth not reached, smallest gap \d+(?:\.\d{1,6})? ms"
+    r"|unguarded turn skipped because systemd-oomd is active for this user"
+    r"|unguarded turn skipped because systemd-oomd state could not be read"
+    r")"
+)
 NOT_SHOWN = "not shown on this system: "
 VERSION_LINE_RE = re.compile(r"^sandyard\s+([0-9]+\.[0-9]+\.[0-9]+(?:-dev)?)\s+\(([0-9a-f]{12})\)$")
 # This test makes and mounts an NTFS disk with mkntfs and lowntfs-3g.
@@ -62,6 +73,9 @@ _LOGIN_SPEC.loader.exec_module(user_login)
 NOT_ON_ARCH: dict[str, str] = {
     "On Ubuntu, setup adds one narrow rule and leaves Ubuntu's user-namespace protection on": (
         "Arch does not restrict user namespaces with AppArmor; setup loads no rule"
+    ),
+    "Both kernel call lists match the kernel headers for x86-64, x32, i386, Arm64 and 32-bit Arm (open_tree_attr from Linux 6.15 headers on)": (
+        "official Arch repositories have no 32-bit Arm kernel header package (linux-libc-dev-armhf-cross)"
     ),
 }
 
@@ -117,6 +131,9 @@ NEEDED_PROGRAMS = (
         "prove_ten::as_long_as_for_a_user",
         "budget::a_slice_that_ends_while_a_start_looks_at_it_leaves_no_settings",
         "land::what_has_landed_is_on_the_disk_before_the_yard_says_so",
+        "ls::f204_ls_gives_a_number_only_when_everything_proves_it",
+        "siblings::a_kill_leaves_the_old_note_or_the_new_one",
+        "siblings::a_killed_landing_forgets_nothing",
     ), places=("/usr/bin/strace",), how="file"),
     Need("mkntfs", "ntfs-3g", "ntfsprogs", tests=(NTFS_TEST,), places=("/usr/sbin/mkntfs",), how="file"),
     Need("lowntfs-3g", "ntfs-3g", "ntfs-3g", tests=(NTFS_TEST,), places=("/usr/bin/lowntfs-3g",), how="file"),
@@ -129,6 +146,16 @@ NEEDED_PROGRAMS = (
         "complete::one_life_of_a_yard_with_codex",
     ), how="ensurepip"),
     Need("cc", "gcc", "gcc", tests=("doorway::the_keys_of_the_owner_are_out_of_reach",)),
+    Need("cc", "gcc", "gcc", tests=("calls::headers_and_filters_match_kernel_tables",)),
+    Need("cc", "gcc", "gcc", tests=("calls::planted_arm_fault_turns_keys_and_sockets_red",)),
+    Need("cc", "gcc", "gcc", tests=("calls::really_called_on_this_kernel_outside_and_under_each_list",)),
+    Need("cc", "gcc", "gcc", tests=("calls::mount_calls_in_user_namespace_work_outside_and_fail_under_the_wall_list",)),
+    Need("armhf-headers", "linux-libc-dev-armhf-cross", "", ("ubuntu", "debian"),
+         tests=("calls::headers_and_filters_match_kernel_tables",
+                "calls::planted_arm_fault_turns_keys_and_sockets_red"),
+         places=("/usr/arm-linux-gnueabihf/include/asm/unistd.h",
+                 "/usr/include/arm-linux-gnueabihf/asm/unistd.h"),
+         how="header"),
     Need("cc", "gcc", "gcc", tests=(
         "own_folders::delete_does_not_look_where_an_agent_can_change_what_it_sees",)),
     Need("cc", "gcc", "gcc", tests=("keys::key_add_without_a_project_refuses_before_it_reads_the_key",),
@@ -156,7 +183,52 @@ KINDS: dict[str, str] = {
 }
 # These are named in the results, but they are no `sandyard`: the wall helper, and the test program under its own
 # name, which is mostly a helper of the test. A test that started only a wall helper says "wall_only".
-OTHER_KINDS = ("archive_wall", "debug_wall", "other_wall", "test_program_again")
+OTHER_KINDS = ("archive_wall", "debug_wall", "other_wall", "test_program_again", "stand_in")
+
+
+def installer_fake(name: str, version: str) -> bytes:
+    """The program `fake` of tests/install.rs, which its packages hold in the place of Sandyard."""
+    return (f'#!/bin/sh\necho {name} of {version} >>"$HOME/started"\n'
+            '[ "$1" != delete ] || . "$HOME/answers"\n# GLIBC_2.34\n').encode()
+
+
+# Every program that a test of the table starts under a name that begins with `sandyard`, and that is no Sandyard:
+# the name that the kernel shows, and the file of the system or the exact bytes. Only these count as no Sandyard, and
+# only for their test. Every other start under the name of Sandyard says "other", and the release page refuses it.
+# The wall helpers are left out: a start of another one says "other_wall", which does not count as a Sandyard.
+STAND_INS: dict[str, tuple[tuple[str, Path | bytes], ...]] = {
+    # It starts the installed `sandyard` of its package "new", after the changed archive was refused.
+    "install::a_changed_byte_is_refused_before_anything_is_started": (("sandyard", installer_fake("sandyard", "new")),),
+    "install::nothing_changes_while_a_yard_runs": (
+        # A process of the installation that waits: bash, copied to the installed `sandyard`.
+        ("sandyard", Path("/usr/bin/bash")),
+        # The removal asks the installed `sandyard` of the package "new" about the yard claude-1.
+        ("sandyard", installer_fake("sandyard", "new")),
+    ),
+    # An older Sandyard that hides which program it is: bash, copied to `sandyard-0.2`.
+    "upgrade::nothing_older_may_still_work": (("sandyard-0.2", Path("/usr/bin/bash")),),
+    # In the yard of these tests a script stands for the starter, at /run/sandyard/sandyard.
+    **{f"doorway::{test}": (("sandyard", b'#!/bin/sh\nshift\nexec "$@"\n'),) for test in (
+        "the_keys_of_the_owner_are_out_of_reach", "the_names_of_the_keys_are_out_of_reach",
+        "the_files_of_a_preset_are_protected_in_a_whole_yard", "exactly_the_files_of_the_plan_stay_open",
+        "an_empty_list_lets_no_packet_out", "one_allowed_name_opens_one_port_and_not_the_address",
+        "the_port_dies_with_the_filter", "yards_at_the_same_time_keep_their_own_filter")},
+    # The script for Orca asks a pretend `sandyard`, which gives the words of a file.
+    "orca_script::an_unknown_name_inside_a_fact_does_not_reach_the_report": (
+        ("sandyard", b'#!/bin/sh\n[ "$1" = ls ] && exec cat "${0%/bin/*}/listed"\nexec cat "${0%/bin/*}/said"\n'),
+        ("sandyard", b'#!/bin/sh\nrm "$0"\nexec cat "${0%/bin/*}/said"\n'),
+    ),
+    "orca_script::an_end_without_a_known_result_is_still_an_end": (
+        ("sandyard", b'#!/bin/sh\n[ "$1" = ls ] && exec cat "${0%/bin/*}/listed"\nexec cat "${0%/bin/*}/said"\n'),
+    ),
+}
+
+
+def stand_ins_of(item: str) -> frozenset[tuple[str, str]]:
+    """The name and SHA-256 of each stand-in of this test."""
+    return frozenset((name, sha256(made) if isinstance(made, Path) else hashlib.sha256(made).hexdigest())
+                     for name, made in STAND_INS.get(item, ()))
+
 
 # Ends with a code that nothing else uses, so its end can be told from every other one.
 FAILING_PROGRAM = """#!/bin/sh
@@ -271,9 +343,9 @@ def sha256(path: Path) -> str:
 
 
 def run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True,
-        capture: bool = False, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+        capture: bool = False, timeout: int | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        cmd, cwd=ROOT, env=env, check=check, text=True, timeout=timeout,
+        cmd, cwd=ROOT, env=env, check=check, text=True, timeout=timeout, pass_fds=pass_fds,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
     )
@@ -314,6 +386,8 @@ def program_is_there(program: Need) -> bool:
                                   capture_output=True, timeout=10).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
+    if program.how == "header":
+        return any(Path(place).is_file() for place in program.places)
     if program.how == "file":
         return any(_executable(Path(place)) for place in program.places)
     return bool(shutil.which(program.name))
@@ -350,9 +424,29 @@ def load_table(path: Path) -> list[tuple[str, str, set[str]]]:
     return rows
 
 
-def build_tests() -> tuple[dict[str, Path], Path]:
+def arm64_switch_for_arch(arch: str) -> bool:
+    """Return True when `arch` requires SANDYARD_ARM64_SUPPORTED=1, False for PCs."""
+    return arch == "aarch64"
+
+
+def cargo_build_env(
+    arch: str,
+    base_env: dict[str, str] | os._Environ[str] | None = None,
+) -> dict[str, str]:
+    """Build the environment for Cargo test builds: explicitly ON for Arm64, stripped for PCs."""
+    env = dict(os.environ if base_env is None else base_env)
+    if arm64_switch_for_arch(arch):
+        env["SANDYARD_ARM64_SUPPORTED"] = "1"
+    else:
+        env.pop("SANDYARD_ARM64_SUPPORTED", None)
+    return env
+
+
+def build_tests(arch: str | None = None) -> tuple[dict[str, Path], Path]:
+    target_arch = arch or detect_system()[4]
     proc = run(
         ["cargo", "test", "--all-targets", "--no-run", "--message-format=json"],
+        env=cargo_build_env(target_arch),
         capture=True,
     )
     bins: dict[str, Path] = {}
@@ -507,12 +601,237 @@ def find_pixi() -> Path:
     raise RuntimeError("pixi 0.87.0 binary not found")
 
 
-def build_archive() -> Path:
+def build_archive(arch: str | None = None) -> Path:
     archive_dir = ROOT / "target" / "release-archive"
     if archive_dir.exists():
         shutil.rmtree(archive_dir)
-    proc = run(["sh", "packaging/archive.sh", str(archive_dir)], capture=True)
+    # The time of the commit, as release.py and publish.py take it, so that this archive can be released.
+    env = {key: value for key, value in os.environ.items() if key != "SOURCE_DATE_EPOCH"}
+    cmd = ["sh", "packaging/archive.sh"]
+    if (arch or os.uname().machine) == "aarch64":
+        cmd.append("--arm64-trial")
+    cmd.append(str(archive_dir))
+    proc = run(cmd, env=env, capture=True)
     return Path(proc.stdout.strip().splitlines()[-1])
+
+
+AGENT_TARGETS: dict[str, tuple[str, str]] = {
+    "claude": ("claude-code", "SANDYARD_TEST_CLAUDE"),
+    "codex": ("codex", "SANDYARD_TEST_CODEX"),
+    "grok": ("grok", "SANDYARD_TEST_GROK"),
+    "omp": ("omp", "SANDYARD_TEST_OMP"),
+}
+
+
+def load_agent_pins(path: Path | None = None) -> dict[str, dict[str, object]]:
+    """Load the shared pinned agent list (tests/next_start_loads/agents.json)."""
+    pins_file = AGENTS_JSON if path is None else path
+    data = json.loads(pins_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise RuntimeError(f"Unsupported agent pin file schema in {pins_file}")
+    agents = data.get("agents")
+    if not isinstance(agents, dict) or set(agents) != set(AGENT_TARGETS):
+        raise RuntimeError(f"Agent pin file {pins_file} must define exactly {sorted(AGENT_TARGETS)}")
+    return agents
+
+
+def _safe_relpath(raw: object, *, label: str) -> Path:
+    if not isinstance(raw, str) or not raw or raw.startswith("/"):
+        raise ValueError(f"Invalid relative member path for {label}: {raw!r}")
+    rel = Path(raw)
+    if ".." in rel.parts:
+        raise ValueError(f"Path traversal in member path for {label}: {raw!r}")
+    return rel
+
+
+def agent_binary_paths(
+    arch: str | None = None,
+    *,
+    root: Path | None = None,
+    pins_path: Path | None = None,
+) -> dict[str, Path]:
+    """Return target binary paths for all four agents on `arch` from tests/next_start_loads/agents.json.
+
+    PC (`x86_64`) keeps the historical `target/<agent>/...` layout used by CI, while other
+    processors use a per-processor folder under `target/agents/<arch>/` so prepared files never
+    collide across architectures.
+    """
+    target_arch = arch or os.uname().machine
+    base_root = ROOT if root is None else root
+    pins_file = AGENTS_JSON if pins_path is None else pins_path
+    agents = load_agent_pins(pins_file)
+    base = base_root / "target" if target_arch == "x86_64" else base_root / "target" / "agents" / target_arch
+    paths: dict[str, Path] = {}
+    for agent, (subdir, _env_var) in AGENT_TARGETS.items():
+        entry = agents[agent]
+        if not isinstance(entry, dict) or target_arch not in entry:
+            raise ValueError(f"No pinned {agent} entry for processor {target_arch!r} in {pins_file}")
+        spec = entry[target_arch]
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid {agent} spec for {target_arch!r} in {pins_file}")
+        fmt = spec.get("format")
+        if fmt == "tgz":
+            rel = _safe_relpath(spec.get("binary_in_archive"), label=f"{agent}/{target_arch}")
+            paths[agent] = base / subdir / rel
+        elif fmt in ("tgz_brotli", "raw"):
+            paths[agent] = base / subdir / "bin" / agent
+        else:
+            raise ValueError(f"Unknown format {fmt!r} for {agent}/{target_arch} in {pins_file}")
+    return paths
+
+
+def verify_agent_binary(
+    agent: str,
+    path: Path,
+    arch: str,
+    *,
+    pins_path: Path | None = None,
+) -> None:
+    """Verify a prepared agent binary at use: ELF architecture and any pinned binary SHA-256."""
+    pins_file = AGENTS_JSON if pins_path is None else pins_path
+    agents = load_agent_pins(pins_file)
+    entry = agents.get(agent)
+    if not isinstance(entry, dict) or arch not in entry or not isinstance(entry[arch], dict):
+        raise ValueError(f"No pinned {agent} entry for processor {arch!r} in {pins_file}")
+    spec = entry[arch]
+    data = path.read_bytes()
+    actual_arch = read_elf_arch(data, label=f"{agent} ({arch}) at {path}")
+    if actual_arch != arch:
+        raise ValueError(
+            f"Prepared {agent} binary at {path} is built for {actual_arch}, not {arch}"
+        )
+    expected_sha = spec.get("binary_sha256")
+    if isinstance(expected_sha, str) and expected_sha:
+        verify_pinned_bytes(data, sha256_hex=expected_sha, label=f"{agent} ({arch}) at {path}")
+
+
+def verify_pinned_bytes(
+    data: bytes,
+    *,
+    sha256_hex: str | None = None,
+    sha512_b64: str | None = None,
+    label: str,
+) -> None:
+    """Verify `data` against every provided SHA-256 and/or base64 SHA-512 digest."""
+    if not sha256_hex and not sha512_b64:
+        raise ValueError(f"Refusing {label}: no checksum pinned")
+    if sha256_hex:
+        got = hashlib.sha256(data).hexdigest()
+        if got != sha256_hex.lower():
+            raise ValueError(f"SHA-256 mismatch for {label}: expected {sha256_hex}, got {got}")
+    if sha512_b64:
+        got_b64 = base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+        if got_b64 != sha512_b64:
+            raise ValueError(f"SHA-512 mismatch for {label}: expected {sha512_b64}, got {got_b64}")
+
+
+def _download_https_bytes(url: str) -> bytes:
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS agent URL: {url!r}")
+    proc = subprocess.run(
+        [
+            "curl",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            url,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return proc.stdout
+
+
+def _decompress_brotli(data: bytes) -> bytes:
+    proc = subprocess.run(
+        ["brotli", "-dc"],
+        input=data,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return proc.stdout
+
+
+def prepare_agents(
+    arch: str | None = None,
+    *,
+    root: Path | None = None,
+    pins_path: Path | None = None,
+    downloader: Callable[[str], bytes] = _download_https_bytes,
+    brotli_decompress: Callable[[bytes], bytes] = _decompress_brotli,
+) -> dict[str, Path]:
+    """Download, verify, and unpack the four pinned agents for `arch` into `root/target/`."""
+    target_arch = arch or os.uname().machine
+    base_root = ROOT if root is None else root
+    pins_file = AGENTS_JSON if pins_path is None else pins_path
+    agents = load_agent_pins(pins_file)
+    paths = agent_binary_paths(target_arch, root=base_root, pins_path=pins_file)
+    for agent, dst in paths.items():
+        spec = agents[agent][target_arch]
+        assert isinstance(spec, dict)
+        url = spec.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS URL for {agent}/{target_arch}: {url!r}")
+        fmt = spec.get("format")
+        label = f"{agent} ({target_arch})"
+        raw = downloader(url)
+        if fmt == "raw":
+            verify_pinned_bytes(raw, sha256_hex=spec.get("binary_sha256"), label=label)
+            binary_bytes = raw
+        elif fmt == "tgz":
+            verify_pinned_bytes(
+                raw,
+                sha256_hex=spec.get("archive_sha256"),
+                sha512_b64=spec.get("archive_sha512_base64"),
+                label=f"{label} archive",
+            )
+            member_rel = str(_safe_relpath(spec.get("binary_in_archive"), label=label))
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+                extracted = tf.extractfile(member_rel)
+                if extracted is None:
+                    raise ValueError(f"Archive for {label} is missing {member_rel!r}")
+                binary_bytes = extracted.read()
+            if spec.get("binary_sha256"):
+                verify_pinned_bytes(binary_bytes, sha256_hex=spec.get("binary_sha256"), label=label)
+        elif fmt == "tgz_brotli":
+            verify_pinned_bytes(
+                raw,
+                sha256_hex=spec.get("archive_sha256"),
+                sha512_b64=spec.get("archive_sha512_base64"),
+                label=f"{label} archive",
+            )
+            member_rel = str(_safe_relpath(spec.get("brotli_in_archive"), label=label))
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+                extracted = tf.extractfile(member_rel)
+                if extracted is None:
+                    raise ValueError(f"Archive for {label} is missing {member_rel!r}")
+                compressed = extracted.read()
+            binary_bytes = brotli_decompress(compressed)
+            verify_pinned_bytes(binary_bytes, sha256_hex=spec.get("binary_sha256"), label=label)
+        else:
+            raise ValueError(f"Unsupported format {fmt!r} for {label}")
+
+        actual_arch = read_elf_arch(binary_bytes, label=label)
+        if actual_arch != target_arch:
+            raise ValueError(f"Downloaded {label} binary is built for {actual_arch}, not {target_arch}")
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+        try:
+            tmp.write_bytes(binary_bytes)
+            tmp.chmod(0o755)
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return paths
 
 
 def archive_sums(archive: Path) -> dict[str, str]:
@@ -527,8 +846,234 @@ def archive_sums(archive: Path) -> dict[str, str]:
     return sums
 
 
-def install_from_archive(archive: Path) -> tuple[Path, Path, Path, Path]:
-    run(["sh", "packaging/install.sh", str(archive)])
+BUILD_INFO_KEYS = frozenset({
+    "archive",
+    "archive_sha256",
+    "commit",
+    "target",
+    "build",
+    "rustc",
+    "linker",
+    "library",
+    "install_sha256",
+    "arm64_supported",
+    "trial",
+})
+BUILD_INFO_MODES = frozenset({"native-aarch64", "cross-x86_64-to-aarch64"})
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_FULL_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+COMMIT_SHORT_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
+ELF_EM_X86_64 = 62
+ELF_EM_AARCH64 = 183
+ARM64_SWITCH_PREFIX = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED="
+ARM64_SWITCH_ON_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\0"
+ARM64_SWITCH_OFF_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\0"
+BUILD_COMMIT_PREFIX = b"SANDYARD_BUILD_COMMIT:"
+
+
+def read_elf_arch(data: bytes, *, label: str) -> str:
+    """Return 'x86_64' or 'aarch64' from a 64-bit little-endian ELF header, or raise ValueError."""
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise ValueError(f"{label} is not a 64-bit little-endian ELF binary")
+    machine = struct.unpack_from("<H", data, 18)[0]
+    if machine == ELF_EM_X86_64:
+        return "x86_64"
+    if machine == ELF_EM_AARCH64:
+        return "aarch64"
+    raise ValueError(f"{label} has unsupported ELF machine {machine}")
+
+
+def read_arm64_switch_mark(data: bytes, *, label: str) -> bool:
+    """Return True if `data` carries exactly one ON switch mark, False for one OFF mark."""
+    total = data.count(ARM64_SWITCH_PREFIX)
+    on = data.count(ARM64_SWITCH_ON_MARK)
+    off = data.count(ARM64_SWITCH_OFF_MARK)
+    if total != 1 or (on + off) != 1:
+        raise ValueError(
+            f"{label} must carry exactly one Arm64 build-switch mark "
+            f"(found total={total}, on={on}, off={off})"
+        )
+    return on == 1
+
+
+def read_build_commit_mark(data: bytes, *, label: str) -> str:
+    """Return the single 40-digit commit embedded in `data`, or raise ValueError."""
+    total = data.count(BUILD_COMMIT_PREFIX)
+    if total != 1:
+        raise ValueError(f"{label} must carry exactly one build-commit mark (found {total})")
+    start = data.index(BUILD_COMMIT_PREFIX) + len(BUILD_COMMIT_PREFIX)
+    end = data.find(b"\0", start)
+    if end == -1:
+        raise ValueError(f"{label} has an unterminated build-commit mark")
+    value = data[start:end].decode("ascii", errors="replace")
+    if not COMMIT_FULL_HEX_RE.fullmatch(value):
+        raise ValueError(f"{label} carries invalid build commit {value!r}")
+    return value
+
+
+def verify_test_launcher_matches_archive(
+    test_launcher: Path,
+    archive_launcher: Path,
+    *,
+    expected_arch: str,
+) -> None:
+    """Refuse to score requirements unless Cargo's test launcher matches the archive's processor and Arm64 switch."""
+    arc_bytes = archive_launcher.read_bytes()
+    test_bytes = test_launcher.read_bytes()
+    arc_arch = read_elf_arch(arc_bytes, label=f"archive launcher {archive_launcher}")
+    test_arch = read_elf_arch(test_bytes, label=f"test launcher {test_launcher}")
+    if arc_arch != expected_arch:
+        raise ValueError(
+            f"Refusing to score requirements: archive launcher {archive_launcher} is built for "
+            f"{arc_arch}, not {expected_arch}."
+        )
+    if test_arch != expected_arch:
+        raise ValueError(
+            f"Refusing to score requirements: test launcher {test_launcher} is built for "
+            f"{test_arch}, not {expected_arch}."
+        )
+    expected_switch = arm64_switch_for_arch(expected_arch)
+    arc_switch = read_arm64_switch_mark(arc_bytes, label=f"archive launcher {archive_launcher}")
+    test_switch = read_arm64_switch_mark(test_bytes, label=f"test launcher {test_launcher}")
+    if arc_switch != expected_switch:
+        raise ValueError(
+            f"Refusing to score requirements: archive launcher {archive_launcher} was built with "
+            f"SANDYARD_ARM64_SUPPORTED={int(arc_switch)}, expected {int(expected_switch)} for {expected_arch}."
+        )
+    if test_switch != arc_switch:
+        raise ValueError(
+            f"Refusing to score requirements: test launcher {test_launcher} was built with "
+            f"SANDYARD_ARM64_SUPPORTED={int(test_switch)}, which does not fit the archive launcher "
+            f"(SANDYARD_ARM64_SUPPORTED={int(arc_switch)})."
+        )
+
+
+def verify_arm64_build_info(
+    archive: Path,
+    expected_archive_sha256: str,
+    expected_commit: str | None = None,
+    *,
+    base_installer: Path = ROOT / "packaging" / "install.sh",
+) -> dict[str, str]:
+    """Verify the .build-info, trial install.sh, and embedded binary marks of an Arm64 trial archive."""
+    info_path = archive.with_name(f"{archive.name}.build-info")
+    if not info_path.is_file():
+        raise ValueError(f"Missing Arm64 build-info file beside archive: {info_path}")
+    info: dict[str, str] = {}
+    for line_no, raw in enumerate(info_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        if "=" not in raw:
+            raise ValueError(f"{info_path.name} line {line_no} is not key=value: {raw!r}")
+        key, val = raw.split("=", 1)
+        if key in info:
+            raise ValueError(f"{info_path.name} repeats key {key!r}")
+        if not val or any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise ValueError(f"{info_path.name} has invalid value for {key!r}")
+        info[key] = val
+    missing = sorted(BUILD_INFO_KEYS - set(info))
+    extra = sorted(set(info) - BUILD_INFO_KEYS)
+    if missing or extra:
+        raise ValueError(
+            f"{info_path.name} keys mismatch (missing={missing}, extra={extra})"
+        )
+    if info["archive"] != archive.name:
+        raise ValueError(
+            f"{info_path.name} names archive {info['archive']!r}, not {archive.name!r}"
+        )
+    if not HEX64_RE.fullmatch(info["archive_sha256"]) or info["archive_sha256"] != expected_archive_sha256:
+        raise ValueError(
+            f"{info_path.name} archive_sha256 {info['archive_sha256']!r} "
+            f"does not match {expected_archive_sha256!r}"
+        )
+    if info["target"] != "aarch64-unknown-linux-gnu":
+        raise ValueError(f"{info_path.name} target is {info['target']!r}, not 'aarch64-unknown-linux-gnu'")
+    if info["build"] not in BUILD_INFO_MODES:
+        raise ValueError(f"{info_path.name} build mode {info['build']!r} is not supported")
+    if info["arm64_supported"] != "1" or info["trial"] != "1":
+        raise ValueError(f"{info_path.name} must record arm64_supported=1 and trial=1")
+    if not COMMIT_FULL_HEX_RE.fullmatch(info["commit"]):
+        raise ValueError(f"{info_path.name} commit must be a 40-digit commit hash: {info['commit']!r}")
+    if expected_commit is not None:
+        if COMMIT_FULL_HEX_RE.fullmatch(expected_commit):
+            if info["commit"] != expected_commit:
+                raise ValueError(
+                    f"{info_path.name} commit {info['commit']!r} does not match expected commit {expected_commit!r}"
+                )
+        elif COMMIT_SHORT_HEX_RE.fullmatch(expected_commit):
+            if info["commit"][:12] != expected_commit:
+                raise ValueError(
+                    f"{info_path.name} commit {info['commit']!r} does not match program commit {expected_commit!r}"
+                )
+        else:
+            raise ValueError(f"Expected commit must be 12 or 40 hex digits: {expected_commit!r}")
+    if not info["rustc"].startswith("rustc "):
+        raise ValueError(f"{info_path.name} rustc version looks invalid: {info['rustc']!r}")
+    if info["linker"] == "prebuilt":
+        raise ValueError(f"{info_path.name} linker version is missing for {info['build']}")
+    # sandyard-wall holds a copy of this library. 2.39-0ubuntu8 alone is the one without any security update.
+    if not re.fullmatch(r"libc6-dev 2\.39-0ubuntu8\.[0-9.]+, archive of [0-9]{8}T[0-9]{6}Z", info["library"]):
+        raise ValueError(f"{info_path.name} does not name an updated C library: {info['library']!r}")
+
+    # Compare target, arm64_supported, and full 40-digit commit directly against both binaries in the archive.
+    with tarfile.open(archive, "r:gz") as packed:
+        member_bytes: dict[str, bytes] = {}
+        for bin_name in ("sandyard", "sandyard-wall"):
+            member = packed.extractfile(bin_name)
+            if member is None:
+                raise ValueError(f"Archive {archive.name} is missing {bin_name}")
+            member_bytes[bin_name] = member.read()
+    for bin_name, data in member_bytes.items():
+        bin_arch = read_elf_arch(data, label=f"{archive.name}:{bin_name}")
+        if bin_arch != "aarch64":
+            raise ValueError(
+                f"{archive.name}:{bin_name} is built for {bin_arch}, which does not match target {info['target']!r}"
+            )
+        bin_commit = read_build_commit_mark(data, label=f"{archive.name}:{bin_name}")
+        if bin_commit != info["commit"]:
+            raise ValueError(
+                f"{archive.name}:{bin_name} carries commit {bin_commit!r}, not {info['commit']!r}"
+            )
+    if not read_arm64_switch_mark(member_bytes["sandyard"], label=f"{archive.name}:sandyard"):
+        raise ValueError(
+            f"{archive.name}:sandyard was built with SANDYARD_ARM64_SUPPORTED=0, "
+            f"which contradicts arm64_supported={info['arm64_supported']!r}"
+        )
+
+    trial_installer = archive.with_name("install.sh")
+    if not trial_installer.is_file():
+        raise ValueError(f"Missing Arm64 trial installer beside archive: {trial_installer}")
+    if not HEX64_RE.fullmatch(info["install_sha256"]) or sha256(trial_installer) != info["install_sha256"]:
+        raise ValueError(
+            f"{info_path.name} install_sha256 {info['install_sha256']!r} "
+            f"does not match {trial_installer.name}"
+        )
+    base_bytes = base_installer.read_bytes()
+    expected_trial_bytes = base_bytes.replace(b"\narm64_supported=0\n", b"\narm64_supported=1\n", 1)
+    if expected_trial_bytes == base_bytes or trial_installer.read_bytes() != expected_trial_bytes:
+        raise ValueError(
+            f"{trial_installer.name} beside {archive.name} is not {base_installer.name} with only arm64_supported=1"
+        )
+    return info
+
+
+def installer_for_archive(
+    archive: Path,
+    *,
+    arch: str | None = None,
+    base_installer: Path = ROOT / "packaging" / "install.sh",
+) -> Path:
+    """Return the installer script for `archive`: the verified trial install.sh on Arm64, else packaging/install.sh."""
+    target_arch = arch or os.uname().machine
+    if target_arch == "aarch64" or "aarch64" in archive.name:
+        verify_arm64_build_info(archive, sha256(archive), base_installer=base_installer)
+        return archive.with_name("install.sh")
+    return base_installer
+
+
+def install_from_archive(archive: Path, *, arch: str | None = None) -> tuple[Path, Path, Path, Path]:
+    installer = installer_for_archive(archive, arch=arch)
+    run(["sh", str(installer), str(archive)])
     current = Path.home() / ".local" / "lib" / "sandyard" / "current"
     sandyard = current / "sandyard"
     wall = current / "sandyard-wall"
@@ -662,8 +1207,9 @@ class Starts:
 
 
 def name_programs(found: list[dict[str, object]] | None, known: dict[str, str], exe_name: str,
-                  exe_sum: str) -> list[dict[str, object]] | None:
-    """Says for each started program what it is. `known` has the kind of each SHA-256.
+                  exe_sum: str, stand_ins: frozenset[tuple[str, str]] = frozenset()) -> list[dict[str, object]] | None:
+    """Says for each started program what it is. `known` has the kind of each SHA-256, and `stand_ins` the name and
+    SHA-256 of each program that this test starts in the place of Sandyard and that is no Sandyard.
 
     The runner itself starts the test program once. When that start was not seen, the watcher was blind, and the
     answer is None.
@@ -680,6 +1226,8 @@ def name_programs(found: list[dict[str, object]] | None, known: dict[str, str], 
                 starts -= 1
         elif digest in known:
             kind = known[digest]
+        elif (name, digest) in stand_ins:
+            kind = "stand_in"
         elif name.startswith("sandyard-wall"):
             kind = "other_wall"
         elif name.startswith("sandyard"):
@@ -768,7 +1316,7 @@ def uses_debug_build(item: str) -> bool:
         return False
     # Routed::start spawns internal-route even for isolated echo tests.
     # Only a test build understands RouteKind::Text.
-    return (parse_test(item)[0] in {"keyroute", "push_guard", "push_pr"}
+    return (parse_test(item)[0] in {"keyroute", "model_route", "push_guard", "push_pr"}
             or item in {"omp::real_omp[ignored]",
                         "claude::claude_code_uses_key_route_and_never_sends_sign_in_token[ignored]",
                         "codex::codex_uses_key_route_and_never_sends_sign_in_token[ignored]",
@@ -813,10 +1361,63 @@ def uses_debug_build(item: str) -> bool:
                         "upgrade::a_stopped_upgrade_is_finished_by_the_next_command"})
 
 
+# Held from before the look at what is left until the test network is gone, so that two runs on the same computer
+# cannot both find it free. The hosts file and the network are of the computer, and not of one checkout. The shells
+# that change them hold it too, so that it stays held while one of them goes on after its run has ended. While a
+# network is up, or was not taken away whole, the file names the copy of /etc/hosts, for the runs of every checkout.
+NET_LOCK = Path("/var/tmp/sandyard-release-net.lock")
+net_lock: int | None = None
+
+
+def take_net_lock() -> int:
+    held = os.open(NET_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(held)
+        raise RuntimeError(f"Another run uses the test network outside ({NET_LOCK} is locked). "
+                           "Wait until it ends, then run this again.") from None
+    return held
+
+
+def net_note(held: int, text: str) -> None:
+    os.ftruncate(held, 0)
+    os.pwrite(held, text.encode(), 0)
+    os.fsync(held)
+
+
+def outside_net_left() -> list[str]:
+    """What of the test network outside is there already, before this run has made any of it."""
+    left = ["target/release-hosts.before"] if (ROOT / "target/release-hosts.before").exists() else []
+    if re.search(r"(?m)^outside( |$)", run(["ip", "netns", "list"], capture=True).stdout):
+        left.append("the network namespace outside")
+    if re.search(r"(?m)^[0-9]+: v0[@:]", run(["ip", "-o", "link", "show"], capture=True).stdout):
+        left.append("the link v0")
+    return left
+
+
 def start_outside_net() -> None:
+    global net_lock
+    held = take_net_lock()
+    earlier = os.pread(held, 4096, 0).decode(errors="replace").strip()
+    if earlier:
+        os.close(held)
+        raise RuntimeError(f"The test network of an earlier run was not taken away whole: {earlier}. "
+                           "If that copy still exists, put /etc/hosts back from it. Otherwise check /etc/hosts "
+                           "by hand. Remove the copy only after checking the restore. Remove the network outside "
+                           f"and the link v0 if they remain, then empty {NET_LOCK} before you run this again.")
+    left = outside_net_left()
+    if left:
+        os.close(held)
+        restore = ("Put /etc/hosts back from target/release-hosts.before and check it first. "
+                   if "target/release-hosts.before" in left else "")
+        raise RuntimeError(f"The test network of an earlier run is still there: {', '.join(left)}. "
+                           f"{restore}Check what belongs to that run and remove it before you run this again.")
     script = r"""
 set -euo pipefail
-sudo cp /etc/hosts target/release-hosts.before
+# Only a whole copy gets the name that the stop puts back.
+sudo cp /etc/hosts target/release-hosts.before.new
+sudo mv target/release-hosts.before.new target/release-hosts.before
 sudo ip netns add outside
 sudo ip link add v0 type veth peer name v1 netns outside
 sudo ip addr add 10.77.0.1/24 dev v0
@@ -910,7 +1511,14 @@ END
 $in python3 -I target/release-server.py > target/release-server.log 2>&1 </dev/null &
 timeout 20 bash -c "until curl -skf https://shop.example/page >/dev/null; do sleep 0.2; done"
 """
-    run(["bash", "-c", script])
+    net_lock = held
+    net_note(held, f"the path for the copy of /etc/hosts is {ROOT / 'target/release-hosts.before'}")
+    try:
+        run(["bash", "-c", script], pass_fds=(held,))
+    except BaseException:
+        # None of it was there before, so all of it is of this run.
+        stop_outside_net()
+        raise
 
 
 def stop_outside_net() -> None:
@@ -918,12 +1526,29 @@ def stop_outside_net() -> None:
 sudo ip netns pids outside 2>/dev/null | xargs -r sudo kill 2>/dev/null || true
 sudo ip link del v0 2>/dev/null || true
 sudo ip netns del outside 2>/dev/null || true
+sudo rm -f target/release-hosts.before.new /etc/hosts.sandyard-new
+# /etc/hosts is either the one of the run or the whole copy, and the copy goes only when it is back.
 if [ -f target/release-hosts.before ]; then
-  sudo cp target/release-hosts.before /etc/hosts
-  rm -f target/release-hosts.before
+  sudo cp target/release-hosts.before /etc/hosts.sandyard-new && sudo mv /etc/hosts.sandyard-new /etc/hosts &&
+    sudo rm -f target/release-hosts.before
 fi
 """
-    run(["bash", "-c", script], check=False)
+    global net_lock
+    if net_lock is None:
+        net_lock = take_net_lock()
+    try:
+        run(["bash", "-c", script], check=False, pass_fds=(net_lock,))
+        if (ROOT / "target/release-hosts.before").exists():
+            raise RuntimeError("/etc/hosts could not be put back from target/release-hosts.before. Put it back by "
+                               "hand and remove the copy, before you run this again.")
+        left = outside_net_left()
+        if left:
+            raise RuntimeError(f"The test network is still there after its stop: {', '.join(left)}.")
+        net_note(net_lock, "")
+    finally:
+        if net_lock is not None:
+            os.close(net_lock)
+            net_lock = None
 
 
 def has_active_user_session(uid: int) -> bool:
@@ -981,11 +1606,29 @@ def tags_of(item: str, tags: set[str]) -> set[str]:
     return tags
 
 
+def test_timeout(exe_name: str, name: str) -> int:
+    """Per-test timeout in seconds. Only tests whose measured runs exceed 300 s get a longer limit."""
+    # The full ten-yard trial allows 600 seconds internally, plus cleanup.
+    if exe_name.startswith("prove_ten-") and name == "as_long_as_for_a_user":
+        return 660
+    # Ten yards with 20 rounds in a machine with 8 processors: 443 s on Debian 13 and 465 s on
+    # Ubuntu 24.04, both passed. The other test of ten yards took 134 s and 146 s.
+    if exe_name.startswith("four_yards-") and name == "ten_yards_together_isolated_and_clean":
+        return 900
+    # Multiple `sandyard prove` rounds with planted faults: 154-179 s on Ubuntu and Arch, 393 s on
+    # a loaded Debian 13 cloud machine. 600 s leaves honest headroom without hiding a hang.
+    if exe_name.startswith("prove-") and name == "a_broken_control_or_a_missing_wall_is_never_held":
+        return 600
+    return 300
+
+
 def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Path,
                  sum_s: str, sum_w: str,
                  door_helper: Path = Path("/usr/lib/sandyard/sandyard-wall"),
                  expect_desktop: bool = False,
-                 login_marker_log: str | None = None) -> tuple[bool, str, bool]:
+                 login_marker_log: str | None = None,
+                 arch: str | None = None,
+                 installer: Path | None = None) -> tuple[bool, str, bool]:
     """Whether the test passed, why not, and whether it put its own program in the place of `sandyard`."""
     err = verify_checksums(debug_dir, sum_s, sum_w)
     if err:
@@ -1021,14 +1664,23 @@ def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Pat
         env["SANDYARD_DISPOSABLE_SETUP"] = "1"
     if "install" in tags:
         env["SANDYARD_DISPOSABLE_INSTALL"] = "1"
-    if exe.name.startswith("claude-"):
-        env["SANDYARD_TEST_CLAUDE"] = str(ROOT / "target/claude-code/package/claude")
-    if exe.name.startswith("codex-"):
-        env["SANDYARD_TEST_CODEX"] = str(ROOT / "target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex")
-    if exe.name.startswith("grok-"):
-        env["SANDYARD_TEST_GROK"] = str(ROOT / "target/grok/bin/grok")
-    if exe.name.startswith("omp-"):
-        env["SANDYARD_TEST_OMP"] = str(ROOT / "target/omp/bin/omp")
+    agent_paths: dict[str, Path] | None = None
+    target_arch = arch or os.uname().machine
+    if target_arch == "aarch64" and installer is not None:
+        env["SANDYARD_TEST_INSTALLER"] = str(installer)
+    else:
+        env.pop("SANDYARD_TEST_INSTALLER", None)
+    for agent, (_subdir, env_var) in AGENT_TARGETS.items():
+        if exe.name.startswith(f"{agent}-"):
+            if agent_paths is None:
+                agent_paths = agent_binary_paths(target_arch)
+            agent_bin = agent_paths[agent]
+            if agent_bin.is_file():
+                try:
+                    verify_agent_binary(agent, agent_bin, target_arch)
+                except ValueError as err:
+                    return False, str(err), False
+            env[env_var] = str(agent_bin)
     tiocsti_before = None
     if "tiocsti" in tags:
         tiocsti_before = run(["sysctl", "-n", "dev.tty.legacy_tiocsti"], capture=True).stdout.strip()
@@ -1037,12 +1689,7 @@ def run_one_test(exe: Path, name: str, ign: bool, tags: set[str], debug_dir: Pat
         cmd = [str(exe), "--exact", name, "--nocapture"]
         if ign:
             cmd.append("--ignored")
-        # The full ten-yard trial allows 600 seconds internally, plus cleanup.
-        timeout = 660 if exe.name.startswith("prove_ten-") and name == "as_long_as_for_a_user" else 300
-        # Ten yards with 20 rounds in a machine with 8 processors: 443 s on Debian 13 and 465 s on
-        # Ubuntu 24.04, both passed. The other test of ten yards took 134 s and 146 s.
-        if exe.name.startswith("four_yards-") and name == "ten_yards_together_isolated_and_clean":
-            timeout = 900
+        timeout = test_timeout(exe.name, name)
         proc = run(cmd, env=env, check=False, capture=True, timeout=timeout)
     except subprocess.TimeoutExpired as late:
         # Python gives these bytes without decoding them.
@@ -1071,9 +1718,8 @@ def run_items(items: list[str], tags: set[str], check: Callable[[str, set[str]],
               ) -> tuple[bool, str, str]:
     """Runs the tests of a row: whether all passed, the first failure, and the detail for the results.
 
-    All tests of a row run, so that one red test does not hide the next. The row is red with one of them,
-    and the detail says the first failure and how many more there are. With the tag `cases:N` each test
-    is one case of the same promise, and the detail says how many held, and why each of the others did not.
+    All tests of a row run. A failure takes precedence over a skip. When more than one test did
+    not pass, name each test and its reason. With the tag `cases:N` also count how many held.
     """
     expected = case_count(tags)
     failed: list[tuple[str, str]] = []
@@ -1084,13 +1730,13 @@ def run_items(items: list[str], tags: set[str], check: Callable[[str, set[str]],
             passed += 1
             continue
         failed.append((item, msg))
-    msg = failed[0][1] if failed else "passed"
+    msg = next((why for _, why in failed if why != "SKIPPED"), "SKIPPED" if failed else "passed")
+    reasons = "; ".join(f"{item}: {why}" for item, why in failed)
     if expected is None:
-        more = f", and {len(failed) - 1} more" if len(failed) > 1 else ""
-        return not failed, msg, msg + more
+        return not failed, msg, reasons if len(failed) > 1 else msg
     detail = f"kept safe: {passed} of {expected}"
     if failed:
-        detail += " (" + "; ".join(f"{item}: {why}" for item, why in failed) + ")"
+        detail += f" ({reasons})"
     return passed == expected and not failed, msg, detail
 
 
@@ -1113,6 +1759,11 @@ def main() -> int:
     _install_signal_handlers()
     ap = argparse.ArgumentParser(description="Check every requirement against installed Sandyard.")
     ap.add_argument("--list", action="store_true", help="Check that every named test exists and exit.")
+    ap.add_argument(
+        "--prepare-agents",
+        action="store_true",
+        help="Download and verify the pinned agent binaries for this processor from tests/next_start_loads/agents.json and exit.",
+    )
     ap.add_argument("--table", type=Path, default=TABLE, help="Path to requirements table.")
     ap.add_argument("--archive", type=Path, default=None,
                     help="Install and test an existing archive instead of building one.")
@@ -1135,18 +1786,25 @@ def main() -> int:
         ),
     )
     args = ap.parse_args()
+    # Pick processor and switch once for the whole run.
+    system_info = detect_system()
+    _pretty, os_id, _os_version_id, _kernel, host_arch = system_info
+    if args.prepare_agents:
+        prepared = prepare_agents(host_arch)
+        for agent, path in sorted(prepared.items()):
+            print(f"{agent} ({host_arch}): {path}")
+        return 0
     if args.out is None:
         args.out = DEFAULT_RESULTS if args.repeat_without_sandyard is None else REPEATED_RESULTS
 
     rows = load_table(args.table)
-    os_id = detect_system()[1]
     if not args.list:
         missing = missing_needed_programs(rows, os_id, args.archive)
         if missing:
             print(format_missing_programs(missing, os_id), file=sys.stderr)
             return 2
 
-    bins, debug_dir = build_tests()
+    bins, debug_dir = build_tests(arch=host_arch)
     if args.list:
         return check_list(rows, bins)
 
@@ -1165,13 +1823,43 @@ def main() -> int:
 
     args.out.unlink(missing_ok=True)
     (ROOT / "target" / "tmp").mkdir(parents=True, exist_ok=True)
-    archive = build_archive() if args.archive is None else args.archive.resolve()
+    archive = build_archive(arch=host_arch) if args.archive is None else args.archive.resolve()
     # Read before the installation, so that a mistake there cannot change what counts as the archive.
     sums = archive_sums(archive)
-    programs = install_from_archive(archive)
+    expected_full_commit: str | None = None
+    if args.archive is None and (ROOT / ".git").exists():
+        head_proc = run(
+            ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "rev-parse", "--verify", "HEAD"],
+            check=False,
+            capture=True,
+        )
+        head_val = head_proc.stdout.strip()
+        if head_proc.returncode == 0 and COMMIT_FULL_HEX_RE.fullmatch(head_val):
+            expected_full_commit = head_val
+    arm64_build_info: dict[str, str] | None = None
+    if host_arch == "aarch64" or "aarch64" in archive.name:
+        try:
+            arm64_build_info = verify_arm64_build_info(
+                archive, sums["archive"], expected_commit=expected_full_commit
+            )
+        except ValueError as err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+    installer_path = installer_for_archive(archive, arch=host_arch) if arm64_build_info is not None else None
+    programs = install_from_archive(archive, arch=host_arch)
     for name, installed in zip(("sandyard", "sandyard-wall"), programs):
         if sha256(installed) != sums[name]:
             print(f"The installed {name} is not the one of the archive.", file=sys.stderr)
+            return 1
+    if arm64_build_info is not None:
+        _ver, installed_commit = read_sandyard_version(programs[0])
+        if not installed_commit:
+            print(f"ERROR: could not read commit from {programs[0]} --version.", file=sys.stderr)
+            return 1
+        try:
+            verify_arm64_build_info(archive, sums["archive"], expected_commit=installed_commit)
+        except ValueError as err:
+            print(f"ERROR: {err}", file=sys.stderr)
             return 1
     starts = Starts(places_of_programs(debug_dir))
     try:
@@ -1186,7 +1874,10 @@ def main() -> int:
             try:
                 for name in ("sandyard", "sandyard-wall"):
                     (debug_dir / name).rename(originals / name)
-                return check_installed(args, rows, bins, debug_dir, originals, programs, sums["archive"], starts)
+                return check_installed(
+                    args, rows, bins, debug_dir, originals, programs, sums["archive"], starts,
+                    system_info=system_info, installer=installer_path,
+                )
             finally:
                 for name in ("sandyard", "sandyard-wall"):
                     original = originals / name
@@ -1198,9 +1889,11 @@ def main() -> int:
 
 def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str]]],
                     bins: dict[str, Path], debug_dir: Path, originals: Path,
-                    programs: tuple[Path, Path, Path, Path], archive_sum: str, starts: Starts) -> int:
+                    programs: tuple[Path, Path, Path, Path], archive_sum: str, starts: Starts,
+                    *, system_info: tuple[str, str, str, str, str] | None = None,
+                    installer: Path | None = None) -> int:
     sandyard, wall, nono, pixi = programs
-    pretty, os_id, os_version_id, kernel, arch = detect_system()
+    pretty, os_id, os_version_id, kernel, arch = system_info or detect_system()
     # Ubuntu's setup installs the rule and the helper. On Arch and Debian it does nothing, the
     # helper beside the installed program counts, and the empty-home install test needs the
     # user's systemd session before it runs.
@@ -1215,6 +1908,11 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
             file=sys.stderr,
         )
         return 2
+    try:
+        verify_test_launcher_matches_archive(originals / "sandyard", sandyard, expected_arch=arch)
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
     shutil.copy2(nono, debug_dir / "nono")
     shutil.copy2(pixi, debug_dir / "pixi")
 
@@ -1251,7 +1949,8 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
 
         def start() -> tuple[bool, str, bool]:
             return run_one_test(exe, name, ign, tags, debug_dir, in_place[program], sum_w, door_helper=door_helper,
-                                expect_desktop=expect_desktop, login_marker_log=active_login_marker_log)
+                                expect_desktop=expect_desktop, login_marker_log=active_login_marker_log,
+                                arch=arch, installer=installer)
 
         t0 = time.monotonic()
         starts.begin([*sizes, exe.stat().st_size])
@@ -1266,7 +1965,7 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
             other = failing if program == "failing" else originals / "sandyard"
             with in_its_place(other, debug_dir, originals):
                 ok, msg, _own = start()
-        programs = name_programs(starts.end(), known, exe.name, exe_sums[exe])
+        programs = name_programs(starts.end(), known, exe.name, exe_sums[exe], stand_ins_of(item))
         return {
             "test": item,
             "setting": sorted(tags),
@@ -1478,7 +2177,13 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
         t_col = "-" if tests_str.startswith("needs a person:") or not tests_str else tests_str
         row = structured[req]
         built = with_test_build(len(row["test_build"]), len(row["tests"]))
-        print(f"{req[:60]:<60} | {t_col[:45]:<45} | {status[:22]:<22} | {secs:5.1f}s" + (f" | {built}" if built else ""))
+        failed_row = row["result"] in ("failed", "skipped")
+        shown = "FAILED" if failed_row and len(status) > 22 else status[:22]
+        print(f"{req[:60]:<60} | {t_col[:45]:<45} | {shown:<22} | {secs:5.1f}s" + (f" | {built}" if built else ""))
+        if failed_row and row["detail"] not in shown:
+            print(f"    {row['detail']}")
+        for missed in row.get("not_shown", []):
+            print(f"    {NOT_SHOWN}{missed}")
     print("-" * 142)
     print(format_summary(passed, failed, not_on_system, manual))
     mixed = [row for row in structured.values() if row["test_build"]]

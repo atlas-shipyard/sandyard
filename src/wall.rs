@@ -231,6 +231,12 @@ pub fn prepare_placeholders(
 /// The first line of the yard's `.gitconfig` that Sandyard writes for the Git route.
 const GIT_ROUTE_MARK: &str =
     "# Written by Sandyard at each start: Git reaches GitHub only through the Git route.\n";
+/// The first line of the `.gitconfig` that Sandyard writes for every other yard.
+const GIT_PROXY_MARK: &str =
+    "# Written by Sandyard at each start: Git signs in to the yard's proxy at once.\n";
+/// The variable `GIT_HTTP_PROXY_AUTHMETHOD` of the yard says the same (see `starter`). It does not
+/// reach a Git that a program starts with a cleaned environment, as Hugo does; this file does.
+const GIT_PROXY_SETTING: &str = "[http]\n\tproxyAuthMethod = basic\n";
 
 /// The yard's `.gitconfig` for a yard that pushes to `repository` (`OWNER/REPO`): every address of
 /// that repository on GitHub leads to the Git route, which holds the push token outside of the
@@ -246,7 +252,8 @@ pub fn git_route_config(repository: &str) -> Option<String> {
         return None;
     }
     let route = crate::routes::GIT_ROUTE;
-    let mut text = format!("{GIT_ROUTE_MARK}[url \"http://{route}/{repository}\"]\n");
+    let mut text =
+        format!("{GIT_ROUTE_MARK}{GIT_PROXY_SETTING}[url \"http://{route}/{repository}\"]\n");
     for address in [
         format!("https://github.com/{repository}"),
         format!("http://github.com/{repository}"),
@@ -260,8 +267,8 @@ pub fn git_route_config(repository: &str) -> Option<String> {
 
 /// [`prepare_placeholders`] for a run that may have a Git route. With `git_repository`, the
 /// yard's `.gitconfig` gets [`git_route_config`] before it is mounted read-only, so the agent can
-/// never point Git elsewhere during the run. Without, a `.gitconfig` that Sandyard wrote for an
-/// earlier run with pushing is emptied, and any other one stays as it is.
+/// never point Git elsewhere during the run. Without, an empty `.gitconfig` and one that Sandyard
+/// wrote for an earlier run get only the setting for the proxy, and any other one stays as it is.
 pub fn prepare_placeholders_with_git_route(
     copy_dir: &CheckedDir,
     yard_home: &CheckedDir,
@@ -599,24 +606,25 @@ impl<'a> Tree<'a> {
         })
     }
 
-    /// Writes the Git route into the yard's `.gitconfig`, or takes an earlier one of Sandyard
-    /// out of it. Uses the checked, single-link file itself.
+    /// Writes the yard's `.gitconfig`: the Git route, or only the setting for the proxy. Without a
+    /// route, a file that somebody else wrote stays. Uses the checked, single-link file itself.
     fn set_git_route(&self, f: &File, config: Option<&str>) -> SandyardResult<()> {
         let path = Path::new(GITCONFIG);
         if let Some(config) = config {
             return self.restore_setting(path, f, config.as_bytes());
         }
         let failed = |e: io::Error| self.stop(path, &e.to_string(), RIGHTS);
+        let longest = GIT_ROUTE_MARK.len().max(GIT_PROXY_MARK.len()) as u64;
         let mut start = Vec::new();
         File::open(pinned(f))
-            .and_then(|f| f.take(GIT_ROUTE_MARK.len() as u64).read_to_end(&mut start))
+            .and_then(|f| f.take(longest).read_to_end(&mut start))
             .map_err(failed)?;
-        if start == GIT_ROUTE_MARK.as_bytes() {
-            File::options()
-                .write(true)
-                .truncate(true)
-                .open(pinned(f))
-                .map_err(failed)?;
+        let ours = [GIT_ROUTE_MARK, GIT_PROXY_MARK]
+            .iter()
+            .any(|mark| start.starts_with(mark.as_bytes()));
+        if ours || start.is_empty() {
+            let text = format!("{GIT_PROXY_MARK}{GIT_PROXY_SETTING}");
+            return self.restore_setting(path, f, text.as_bytes());
         }
         Ok(())
     }
@@ -1192,7 +1200,8 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{GIT_ROUTE_MARK}[url \"http://git.sandyard.internal/Owner/Repo.name_1\"]\n\
+                "{GIT_ROUTE_MARK}[http]\n\tproxyAuthMethod = basic\n\
+                 [url \"http://git.sandyard.internal/Owner/Repo.name_1\"]\n\
                  \tinsteadOf = https://github.com/Owner/Repo.name_1\n\
                  \tinsteadOf = http://github.com/Owner/Repo.name_1\n\
                  \tinsteadOf = git@github.com:Owner/Repo.name_1\n\

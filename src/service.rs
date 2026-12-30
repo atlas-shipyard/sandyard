@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::terminal::{LateEnd, asked_to_end};
+use crate::terminal::{LateEnd, StopLine, asked_to_end};
 use crate::types::{
     ProbeKind, ProbeReport, ProbeStatus, Refusal, RunId, SandyardResult, ServiceSpec,
     SupervisorStartSpec, YardLimits,
@@ -34,6 +34,30 @@ impl ServiceHandle {
 /// Computes the transient systemd unit name for a run identifier.
 pub fn unit_name_for_run(run_id: &RunId) -> String {
     format!("sandyard-{}.service", run_id.as_str())
+}
+
+/// The control group of a run, where systemd puts the services of Sandyard. Found without asking
+/// systemd, so a look costs nothing.
+pub(crate) fn group_of_run(run_id: &RunId) -> SandyardResult<PathBuf> {
+    Ok(slice_dir()?.join(unit_name_for_run(run_id)))
+}
+
+/// The control group of the slice of all yards, found in the same way.
+pub(crate) fn slice_dir() -> SandyardResult<PathBuf> {
+    let uid = fs::metadata("/proc/self").map_err(error)?.uid();
+    let user = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    Ok(Path::new(&user).join(crate::budget::SLICE))
+}
+
+/// Whether a program is still in this group or below it. A group that is gone has none. The one
+/// answer for a held yard: Linux can hold a program after its run, for example while it waits for
+/// a disk that does not answer, and nothing can end it.
+pub(crate) fn has_programs(group: &Path) -> bool {
+    match fs::read_to_string(group.join("cgroup.events")) {
+        Ok(events) => !events.lines().any(|line| line == "populated 0"),
+        // systemd can remove the group between the open and the read.
+        Err(e) => !(e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV)),
+    }
 }
 
 use crate::{
@@ -365,6 +389,7 @@ fn cleanup_of(
         file,
         root.join(format!("{id}.sock")),
         root.join(format!("{id}.ctl")),
+        root.join(format!("{id}.alone")),
     ] {
         unlink(&p)?;
     }
@@ -381,7 +406,7 @@ fn cleanup_of(
     // Do the cleanup even if the kernel counter cannot be read.
     if state.post
         && state.killed()
-        && let Some(cause) = memory_kill_cause(id, &state, slice_look)?
+        && let Some(cause) = memory_kill_cause(id, &state, slice_look, &look_path)?
         && let Some(mut record) = recovery_record
     {
         // Replace the locked record only after cleanup. A waiter on the old
@@ -405,15 +430,18 @@ fn cleanup_of(
             )?;
         }
     }
-    // Another command cleans up, and the launcher may ask only after that. Then it finds this line.
+    // Another command cleans up, for example `stop`, and lets the service go after that. Nobody could
+    // ask for the reason then, so a log that has no last line yet gets it here. A launcher that asks
+    // later finds this line. A supervisor that wrote its own is not touched.
     let result = run.as_ref().and_then(|run| run.result.as_ref());
+    let reason = result.and_then(|r| r.reason);
     if !state.post
-        && let Some(reason @ EndReason::MemoryLimitExceeded) = result.and_then(|r| r.reason)
+        && run.is_some()
         && paths.run_log_path(id).exists()
         && let Err(e) = crate::log::finish_run_log_with_cause(
             paths,
             id,
-            reason,
+            reason.unwrap_or(EndReason::SupervisorError),
             result.and_then(|r| r.memory_cause),
             None,
         )
@@ -505,13 +533,15 @@ pub(crate) fn manager_in(
     if tool == "/usr/bin/busctl" {
         cmd.arg("--");
     }
-    if LateEnd::is_held() {
+    if LateEnd::is_held() || StopLine::is_held() {
         // The Ctrl-C of the terminal must not end this in the middle: nobody would know whether
         // systemd has started or stopped the service.
         cmd.process_group(0);
     }
+    // A test that has failed leaves it poisoned. The cleanup of another one asks here too, and a second panic there
+    // would end the whole program before anybody reads the first one.
     #[cfg(test)]
-    let _guard = crate::yards::FORK_GUARD.read().unwrap();
+    let _guard = (crate::yards::FORK_GUARD.read()).unwrap_or_else(|poisoned| poisoned.into_inner());
     let out = cmd
         .args(args)
         .output()
@@ -529,6 +559,7 @@ pub(crate) fn manager_in(
         let hint = too_long_for_a_socket(line, runtime, 0);
         return Err(refusal.with_hint(match &hint {
             Some(hint) => hint,
+            None if lacks_the_bus_package_here(line, runtime) => INSTALL_THE_BUS_PACKAGE,
             None => after_refusal(line).unwrap_or(
                 "Run `systemctl --user status` to see whether the systemd of your user works. If \
                  it does, report the problem with this message.",
@@ -576,6 +607,27 @@ pub(crate) fn with_the_reason(refusal: Refusal, stderr: &[u8]) -> Refusal {
         Some(hint) => refusal.with_hint(hint),
         None => refusal,
     }
+}
+
+/// Debian's cloud images lack the package of the message bus of a user. `systemctl --user` works
+/// there, so a new login session alone changes nothing.
+const INSTALL_THE_BUS_PACKAGE: &str = "Install the Debian package dbus-user-session: \
+     `sudo apt-get install dbus-user-session`. Then sign out everywhere and sign in again, or \
+     restart the computer.";
+
+fn lacks_the_bus_package_here(line: &str, runtime: Option<&Path>) -> bool {
+    let (os, units) = ("/etc/os-release", "/usr/lib/systemd/user");
+    line.contains("Failed to connect")
+        && runtime.is_some_and(|dir| lacks_the_bus_package(Path::new(os), Path::new(units), dir))
+}
+
+/// Whether that package can be what is missing: the system is Debian, the systemd of the user runs
+/// in `runtime`, no bus is beside it, and `units` has nothing that would make one.
+fn lacks_the_bus_package(os_release: &Path, units: &Path, runtime: &Path) -> bool {
+    crate::check::system_id(os_release).as_deref() == Some("debian")
+        && runtime.join("systemd/private").exists()
+        && !runtime.join("bus").exists()
+        && !units.join("dbus.socket").exists()
 }
 
 /// What the owner can do when systemd refuses with this line.
@@ -640,7 +692,7 @@ fn exec_property(args: &mut Vec<String>, key: &str, argv: &[&str]) -> SandyardRe
 
 #[cfg(test)]
 fn launch(spec: &ServiceSpec, argv: &[&str], post: &[&str]) -> SandyardResult<ServiceHandle> {
-    launch_yard(spec, argv, post, &crate::types::Rules::default())
+    launch_yard(spec, argv, post, &crate::types::Rules::default(), || ())
 }
 
 fn launch_yard(
@@ -648,6 +700,7 @@ fn launch_yard(
     argv: &[&str],
     post: &[&str],
     rules: &crate::types::Rules,
+    before_request: impl FnOnce(),
 ) -> SandyardResult<ServiceHandle> {
     let unit_name = unit_name_for_run(&spec.run_id);
     launch_unit(
@@ -657,6 +710,7 @@ fn launch_yard(
         argv,
         post,
         rules,
+        before_request,
     )?;
     Ok(ServiceHandle {
         unit_name,
@@ -664,7 +718,8 @@ fn launch_yard(
     })
 }
 
-/// `place` is the memory that this service needs below the shared limit.
+/// `place` is the memory that this service needs below the shared limit. `before_request` runs when every
+/// check has passed, right before systemd is asked. After an error without it, nothing can have started.
 fn launch_unit(
     unit: &str,
     l: &YardLimits,
@@ -672,6 +727,7 @@ fn launch_unit(
     argv: &[&str],
     post: &[&str],
     rules: &crate::types::Rules,
+    before_request: impl FnOnce(),
 ) -> SandyardResult<()> {
     if l.runtime_limit_secs == 0
         || l.memory_bytes == 0
@@ -733,6 +789,7 @@ fn launch_unit(
     let limits = crate::budget::limits(rules)?;
     let admission = crate::budget::reserve_shared_slot(place, &limits)?;
     admission.append_slice(&mut args, &limits);
+    before_request();
     manager(
         "/usr/bin/busctl",
         &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -755,6 +812,14 @@ pub(crate) fn executable(path: &Path) -> SandyardResult<&str> {
 /// but systemd can still receive the request later, and the message says so. The launcher then
 /// releases the yard lock and cleans up as after any end, so a late service finds no start file.
 pub fn start_yard_service(spec: &ServiceSpec) -> SandyardResult<ServiceHandle> {
+    start_yard_service_with(spec, || ())
+}
+
+/// The same for a caller that must know whether systemd was asked at all, see [`launch_unit`].
+pub(crate) fn start_yard_service_with(
+    spec: &ServiceSpec,
+    before_request: impl FnOnce(),
+) -> SandyardResult<ServiceHandle> {
     let paths = SandyardPaths::from_env()?;
     if paths.run_spec_path(&spec.run_id) != spec.supervisor_spec_path
         || paths.run_socket_path(&spec.run_id) != spec.socket_path
@@ -787,6 +852,7 @@ pub fn start_yard_service(spec: &ServiceSpec) -> SandyardResult<ServiceHandle> {
         ],
         &[program, "internal-cleanup", "--", id],
         &rules,
+        before_request,
     )
     .map_err(|mut e| {
         if e.message == NO_ANSWER || e.message.contains(LOST) {
@@ -834,9 +900,10 @@ fn memory_kill_cause(
     id: &RunId,
     state: &UnitState,
     look: Option<SliceLook>,
+    look_path: &Path,
 ) -> SandyardResult<Option<MemoryCause>> {
     let unit = stopped_unit(id)?;
-    let order = crate::memory::order_cause(&unit)?;
+    let order = crate::memory::order_cause(&unit, look_path)?;
     let oomd_marked = state.managed_oom_kills > 0 || has_oomd_mark(&unit);
     let events = fs::read_to_string(unit.join("memory.events")).map_err(error)?;
     let unit_group_killed = has_group_kill(&events);
@@ -866,7 +933,7 @@ fn memory_kill_cause(
 
 #[allow(clippy::too_many_arguments)]
 fn classify_memory_kill(
-    order: Option<MemoryCause>,
+    order: Option<(MemoryCause, bool)>,
     oomd_marked: bool,
     unit_group_killed: bool,
     unit_local_oom: Option<u64>,
@@ -875,8 +942,8 @@ fn classify_memory_kill(
     exit_ms: u64,
     result_is_oom_kill: bool,
 ) -> Option<MemoryCause> {
-    // 1. An order in `sandyard-orders` is looked at first.
-    if let Some(cause) = order {
+    // 1. An order in `sandyard-orders` that another supervisor carried out is looked at first.
+    if let Some((cause, true)) = order {
         return Some(cause);
     }
     // 2. systemd-oomd ends a group without kernel `oom_group_kill`.
@@ -923,7 +990,9 @@ fn classify_memory_kill(
     if result_is_oom_kill {
         return Some(MemoryCause::Unknown);
     }
-    None
+    // 5. An order that was taken, and is not known to be carried out: its supervisor may have died
+    //    before it ended the yard. A yard that outlives such an order makes it void.
+    order.map(|(cause, _)| cause)
 }
 
 /// Checks whether `systemd-oomd` left `user.oomd_kill` or `user.oomd_ooms` on `unit` or its
@@ -1140,7 +1209,13 @@ impl UnitState {
         orders: &Path,
     ) -> Option<GroupKill> {
         oom.or_else(|| {
-            let cause = crate::memory::order_cause_of_gone(look, orders)?;
+            let (cause, carried_out) = crate::memory::order_cause_of_gone(look, orders)?;
+            // As in `classify_memory_kill`: one that was only taken never wins over the kernel or
+            // systemd-oomd.
+            let others = self.managed_oom_kills > 0 || self.result == "oom-kill";
+            if others && !carried_out {
+                return None;
+            }
             Some(GroupKill {
                 run: id.clone(),
                 invocation: self.invocation.clone(),
@@ -1244,6 +1319,15 @@ fn unit_state(id: &RunId) -> SandyardResult<UnitState> {
 /// True only while systemd still calls the service active. A service that is ending is not.
 pub fn service_is_active(id: &RunId) -> bool {
     unit_state(id).is_ok_and(|state| state.active == "active")
+}
+
+/// Whether the transient systemd service for `id` (or any process in its cgroup) is still live.
+/// Returns `Err` when systemd cannot be queried so callers treat unknown liveness as unconfirmed.
+pub(crate) fn run_service_running(id: &RunId) -> SandyardResult<bool> {
+    if unit_state(id)?.running() {
+        return Ok(true);
+    }
+    Ok(group_of_run(id).map_or(true, |group| has_programs(&group)))
 }
 
 /// None means unknown, including a successful unit already unloaded by systemd.
@@ -1588,6 +1672,7 @@ pub(crate) fn probe_service(
         &["/usr/bin/sleep", "14"],
         &["/usr/bin/true"],
         rules,
+        || (),
     )?;
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1755,6 +1840,39 @@ mod tests {
     }
 
     #[test]
+    fn the_package_of_debian_is_named_only_where_it_can_be_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (os, units) = (dir.path().join("os-release"), dir.path().join("units"));
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(runtime.join("systemd")).unwrap();
+        std::fs::create_dir(&units).unwrap();
+        let named = || lacks_the_bus_package(&os, &units, &runtime);
+        std::fs::write(&os, "ID=debian\nVERSION_ID=13\n").unwrap();
+        // The systemd of the user does not run here.
+        assert!(!named());
+        std::fs::write(runtime.join("systemd/private"), "").unwrap();
+        assert!(named());
+        for present in [runtime.join("bus"), units.join("dbus.socket")] {
+            std::fs::write(&present, "").unwrap();
+            assert!(!named(), "{present:?}");
+            std::fs::remove_file(&present).unwrap();
+        }
+        std::fs::write(&os, "ID=ubuntu\nVERSION_ID=24.04\n").unwrap();
+        assert!(!named());
+        // Whatever the computer is, another refusal or no folder names no package.
+        assert!(!lacks_the_bus_package_here(
+            "Unit is masked.",
+            Some(&runtime)
+        ));
+        assert!(!lacks_the_bus_package_here(
+            "Failed to connect to bus",
+            None
+        ));
+        // `check` shows at most this much of a hint.
+        assert!(INSTALL_THE_BUS_PACKAGE.len() <= 300);
+    }
+
+    #[test]
     fn a_refusal_of_systemd_has_a_next_step_when_there_is_one() {
         let taken = "Call failed: Unit sandyard.slice was already loaded or has a fragment file.";
         let hint = after_refusal(taken).unwrap();
@@ -1871,7 +1989,7 @@ mod tests {
         }
         let (orders, id) = (folder.path().join("orders"), probe_spec().run_id);
         let look = paths.run_look_path(&id);
-        crate::memory::taken_order_for_a_test(&look, &orders);
+        crate::memory::taken_order_for_a_test(&look, &orders, false);
         let record = Record {
             yards_dir: resolved(&paths).unwrap().yards_dir,
             yard_id: YardId::new("yard-1").unwrap(),
@@ -1963,6 +2081,11 @@ mod tests {
             let read = check_files(d.path(), &part, Layout::Yard);
             assert_eq!(read.is_ok(), right, "{low}: {read:?}");
         }
+        // systemd or Linux has left out the part of the probe of `check`.
+        fs::write(d.path().join("memory.low"), "0").unwrap();
+        let ignored = check_files(d.path(), &l, Layout::Yard).unwrap_err();
+        assert!(ignored.message.contains("memory.low expected"), "{ignored}");
+        fs::write(d.path().join("memory.low"), "100663296").unwrap();
         let mut unusual = l.clone();
         unusual.memory_bytes += 1;
         check_files(d.path(), &unusual, Layout::Yard).unwrap();
@@ -2346,6 +2469,65 @@ finally:
         accepted
     }
 
+    /// Model the two observations of a blocked disk without hanging any I/O. Only this test
+    /// service leaves a bounded child behind when its main process exits.
+    #[test]
+    fn service_result_can_be_final_while_the_group_is_still_populated() {
+        let id = probe_spec().run_id;
+        let unit = format!("--unit={}", unit_name_for_run(&id));
+        let group = group_of_run(&id).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let yard = dir.path().join("yard");
+        crate::folders::ensure_private_dir(&yard).unwrap();
+        drop(crate::yards::try_lock_yard(&yard).unwrap());
+        fs::write(yard.join(".lock"), id.as_str()).unwrap();
+        let working = format!("--working-directory={}", dir.path().display());
+        let slice = format!("--slice={}", crate::budget::SLICE);
+        let child = "timeout 30 sh -c 'while test -e hold; do sleep 0.05; done' & \
+                     while test -e main; do sleep 0.05; done; exit 17";
+        for file in ["main", "hold"] {
+            fs::write(dir.path().join(file), "").unwrap();
+        }
+        let words = [
+            "--quiet",
+            &unit,
+            &slice,
+            &working,
+            "--property=KillMode=process",
+            "--property=MemoryMax=16M",
+            "--property=TasksMax=12",
+            "--property=RuntimeMaxSec=30",
+            "/bin/sh",
+            "-c",
+            child,
+        ];
+        let rules = crate::types::Rules::default();
+        probe_service(ProbeKind::SharedLimit, &rules, |_, _| {
+            manager("/usr/bin/systemd-run", &words).map(drop)
+        })
+        .unwrap();
+        let active = service_result(&id);
+        fs::remove_file(dir.path().join("main")).unwrap();
+        until(5, || unit_state(&id).unwrap().active == "failed");
+        let result = service_result(&id);
+        let held = crate::yards::try_lock_yard(&yard);
+        fs::remove_file(dir.path().join("hold")).unwrap();
+        until(5, || !has_programs(&group));
+        forget_yard_service(&id).unwrap();
+        until(3, || service_result(&id).unwrap().is_none());
+        assert_eq!(active.unwrap_err().kind, RefusalKind::YardRunning);
+        let refusal = held.unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::YardBusy);
+        assert_eq!(
+            refusal.hint,
+            crate::yards::held_yard(&id, crate::yards::UNCHANGED).hint
+        );
+        drop(crate::yards::try_lock_yard(&yard).unwrap());
+        let result = result.unwrap().unwrap();
+        assert_eq!(result.result, "exit-code");
+        assert_eq!(result.exit_code, Some(17));
+    }
+
     /// systemd also says "timeout" when the time limit was never reached.
     #[test]
     fn slow_stop_is_not_the_time_limit() {
@@ -2489,12 +2671,13 @@ finally:
                 );
                 let mut mismatch = spec.clone();
                 mismatch.limits.max_processes += 1;
-                assert!(
-                    start_yard_service(&mismatch)
-                        .unwrap_err()
-                        .message
-                        .contains("does not match")
-                );
+                let asked = std::cell::Cell::new(false);
+                let start_it = |spec: &ServiceSpec| {
+                    asked.set(false);
+                    start_yard_service_with(spec, || asked.set(true))
+                };
+                let error = start_it(&mismatch).unwrap_err().message;
+                assert!(error.contains("does not match") && !asked.get());
                 let refused = |change: fn(&mut ServiceSpec)| {
                     let mut other = spec.clone();
                     change(&mut other);
@@ -2515,8 +2698,9 @@ finally:
                     let real = fs::read_link(&bus).unwrap();
                     fs::remove_file(&bus).unwrap();
                     let accepted = late_bus(&bus, real.clone(), action == "lost");
-                    let error = start_yard_service(&spec).unwrap_err().message;
+                    let error = start_it(&spec).unwrap_err().message;
                     let reason = if action == "late" { NO_ANSWER } else { LOST };
+                    assert!(asked.get(), "{action}");
                     assert!(error.ends_with(&format!("{reason} Run {id} may still start.")));
                     assert!(accepted.load(Ordering::Relaxed));
                     assert!(!unit_state(id).unwrap().running());
@@ -2793,6 +2977,89 @@ finally:
         neighbor.end(b"q", "success");
     }
 
+    /// A yard can outlive an order that was taken and never carried out. A later end at its own limit
+    /// or by the guard of the system has that reason, and not the order's.
+    #[test]
+    fn an_order_explains_only_the_end_that_it_caused() {
+        let look = SliceLook {
+            slice_oom: 5,
+            slice_changed_ms: None,
+            own_oom: 0,
+            own_changed_ms: None,
+        };
+        let classify = |order, oomd, group_killed, own| {
+            classify_memory_kill(
+                order,
+                oomd,
+                group_killed,
+                own,
+                Some(5),
+                Some(look),
+                10_000,
+                false,
+            )
+        };
+        let taken = Some((MemoryCause::ForOtherYards, false));
+        // Linux ended it at its own limit, and the guard ended it.
+        assert_eq!(
+            classify(taken, false, true, Some(1)),
+            Some(MemoryCause::OwnLimit)
+        );
+        assert_eq!(
+            classify(taken, true, false, Some(0)),
+            Some(MemoryCause::MemoryGuard)
+        );
+        // The control: the same ends after an order that a supervisor carried out.
+        let killed = Some((MemoryCause::ForOtherYards, true));
+        assert_eq!(
+            classify(killed, false, true, Some(1)),
+            Some(MemoryCause::ForOtherYards)
+        );
+        assert_eq!(
+            classify(killed, true, false, Some(0)),
+            Some(MemoryCause::ForOtherYards)
+        );
+        // Nothing else explains the kill: its supervisor may have died before it ended the yard.
+        assert_eq!(
+            classify(taken, false, false, Some(0)),
+            Some(MemoryCause::ForOtherYards)
+        );
+        // But Linux has ended a program for memory.
+        let oom = classify_memory_kill(taken, false, false, Some(0), Some(5), None, 10_000, true);
+        assert_eq!(oom, Some(MemoryCause::Unknown));
+    }
+
+    /// The same after a cleanup that was cut off.
+    #[test]
+    fn a_taken_order_does_not_explain_an_end_by_the_kernel_after_a_cut_off_cleanup() {
+        let folder = tempfile::tempdir().unwrap();
+        let (orders, look) = (folder.path().join("orders"), folder.path().join("run.look"));
+        let id = probe_spec().run_id;
+        let state = |result: &str, managed_oom_kills| UnitState {
+            invocation: "one".into(),
+            active: "failed".into(),
+            post: false,
+            result: result.into(),
+            code: libc::CLD_KILLED,
+            status: libc::SIGKILL,
+            ran: 0,
+            exit_monotonic_ms: 0,
+            managed_oom_kills,
+        };
+        let cause = |state: UnitState| {
+            let kill = state.kill(&id, None, &look, &orders);
+            kill.and_then(|kill| kill.cause)
+        };
+        for carried_out in [false, true] {
+            crate::memory::taken_order_for_a_test(&look, &orders, carried_out);
+            assert_eq!(cause(state("signal", 0)), Some(MemoryCause::ForComputer));
+            let expected = carried_out.then_some(MemoryCause::ForComputer);
+            assert_eq!(cause(state("oom-kill", 0)), expected);
+            assert_eq!(cause(state("signal", 1)), expected);
+            fs::remove_file(&look).unwrap();
+        }
+    }
+
     #[test]
     fn classify_memory_kill_covers_every_cause_and_edge_case() {
         let base_look = SliceLook {
@@ -2801,10 +3068,10 @@ finally:
             own_oom: 0,
             own_changed_ms: None,
         };
-        // 1. Watch orders always win first.
+        // 1. Orders that a supervisor carried out always win first.
         assert_eq!(
             classify_memory_kill(
-                Some(MemoryCause::ForOtherYards),
+                Some((MemoryCause::ForOtherYards, true)),
                 true,
                 true,
                 Some(1),
@@ -2817,7 +3084,7 @@ finally:
         );
         assert_eq!(
             classify_memory_kill(
-                Some(MemoryCause::ForComputer),
+                Some((MemoryCause::ForComputer, true)),
                 false,
                 false,
                 Some(0),
@@ -2831,7 +3098,7 @@ finally:
         // Also when the guard has left its mark at the same time.
         assert_eq!(
             classify_memory_kill(
-                Some(MemoryCause::BeforeMemoryGuard),
+                Some((MemoryCause::BeforeMemoryGuard, true)),
                 true,
                 false,
                 Some(0),

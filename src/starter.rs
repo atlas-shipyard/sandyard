@@ -66,6 +66,7 @@ use crate::folders::{open_in_root, open_root_no_follow};
 use crate::frames::{AGENT_CHANNEL, CHANNEL_WINDOW, Frame, FrameLink, MAX_FRAME_DATA, PortMux};
 use crate::nono::{NONO_STATE, nono_environment};
 use crate::printed::here;
+use crate::socket_wall::SocketWall;
 use crate::terminal::{check, receive_files, send_files, wait, watch};
 use crate::types::{
     AgentStatus, DeliveryStatus, INSIDE_YARD_HOME, MountAccess, MountPlan, PresetSpec, Refusal,
@@ -75,10 +76,14 @@ use crate::wall::NONO_STATE_BYTES;
 
 mod import;
 mod sockets;
+pub(crate) use import::import_locks;
 pub use import::{DeliveredOver, ImportOutcome, ImportRequest};
 
 const CHECKED: &[u8] = b"checked\n";
 const STARTED: &[u8] = b"checked\nstarted\n";
+/// Comes before [`CHECKED`] when the starter has put the layer of [`SocketWall::OwnOnly`] in place
+/// and tried it.
+const OWN_SOCKETS_HOLD: &[u8] = b"own-sockets\n";
 const MOUNT_LIST_MAGIC: &[u8; 4] = b"SYMT";
 const MAX_MOUNT_LIST_BYTES: usize = 1024 * 1024;
 const MAX_MOUNT_ENTRIES: usize = 16_384;
@@ -158,7 +163,8 @@ fn command_env(
         ("GIT_SSL_CAINFO", ca_bundle),
         // Git first asks a proxy without the password. nono answers that with 407 and closes the
         // connection without saying so, and Git gives up: "Proxy CONNECT aborted". With this, Git
-        // gives the password at once.
+        // gives the password at once. The yard's `.gitconfig` says the same, for a Git without this
+        // variable; this is for a yard whose `.gitconfig` somebody else wrote.
         ("GIT_HTTP_PROXY_AUTHMETHOD", "basic"),
         ("CURL_CA_BUNDLE", ca_bundle),
         pixi_home,
@@ -465,6 +471,12 @@ impl StarterLink {
             last_exits: Some(FrameLink::new(last_exits)?),
             ..Self::new(socket)?
         })
+    }
+
+    /// See [`FrameLink::set_read_cap`].
+    #[cfg(test)]
+    pub(crate) fn set_read_cap(&mut self, bytes: usize) {
+        self.link.set_read_cap(bytes);
     }
 
     /// Overrides the supervisor-side pending-open deadline for subsequent `open exec` and
@@ -1160,6 +1172,8 @@ pub struct StartLink {
     words: Vec<u8>,
     /// What the helper, bubblewrap and nono have written so far.
     text: Vec<u8>,
+    /// Whether the profile of nono leaves sockets to the starter, which then has to confirm it.
+    own_sockets: bool,
 }
 
 impl StartLink {
@@ -1222,7 +1236,17 @@ impl StartLink {
             ready,
             words: Vec::new(),
             text: Vec::new(),
+            own_sockets: false,
         })
+    }
+
+    /// Accepts only a starter that confirms `wall`. Without this call it is the one that refuses
+    /// every socket file.
+    pub fn expecting(self, wall: SocketWall) -> Self {
+        Self {
+            own_sockets: wall.is_own_only(),
+            ..self
+        }
     }
 
     /// The output and the error output of the yard. Its input must be `/dev/null`.
@@ -1235,9 +1259,23 @@ impl StartLink {
             .ok_or_else(|| refused("The yard already has its output."))
     }
 
-    /// Waits until the starter has found nothing wrong.
+    /// Waits until the starter has found nothing wrong and has the expected wall for sockets.
     pub fn wait_until_checked(&mut self, limit: Duration) -> SandyardResult<()> {
-        self.listen(limit, |words| words == CHECKED)
+        self.listen(limit, |words| {
+            words.strip_prefix(OWN_SOCKETS_HOLD).unwrap_or(words) == CHECKED
+        })?;
+        let confirmed = self.words.starts_with(OWN_SOCKETS_HOLD);
+        if confirmed != self.own_sockets {
+            return Err(Refusal::new(
+                RefusalKind::MissingProtection,
+                "The starter and the profile of nono do not agree on what keeps the yard from \
+                 local sockets.",
+            ));
+        }
+        if confirmed {
+            self.words.drain(..OWN_SOCKETS_HOLD.len());
+        }
+        Ok(())
     }
 
     /// Opens the folder with nono's record. It stays readable after the yard has ended.
@@ -1810,6 +1848,7 @@ fn run_starter_role_inner(
         .is_some_and(|w| w == crate::frames::INTERNAL_DIAL_FLAG)
     {
         if args.expected_env.is_empty()
+            && !args.own_sockets
             && args.command.len() == 2
             && std::env::vars_os().next().is_none()
             && nameless_connection(3)
@@ -1827,6 +1866,7 @@ fn run_starter_role_inner(
         .is_some_and(|w| w == import::INTERNAL_IMPORT_FLAG)
     {
         if args.expected_env.is_empty()
+            && !args.own_sockets
             && args.command.len() == 1
             && std::env::vars_os().all(|(name, _)| name == "HOME")
             && nameless_connection(0)
@@ -1840,7 +1880,7 @@ fn run_starter_role_inner(
     check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })
         .map_err(failed("close the memory of the starter"))?;
     // Before anything is started, so that the agent, every `exec` and every helper has it.
-    sockets::refuse_unconnected().map_err(|e| {
+    sockets::keep_out(args.own_sockets).map_err(|e| {
         Refusal::new(
             RefusalKind::MissingProtection,
             format!("The starter could not keep the yard from local sockets: {e}"),
@@ -1870,6 +1910,9 @@ fn run_starter_role_inner(
     let mounts = ensure_above_stdio(mounts)?;
     check_mounts(File::from(mounts))?;
     let mut ready = File::from(ready);
+    if args.own_sockets {
+        ready.write_all(OWN_SOCKETS_HOLD).map_err(&lost)?;
+    }
     ready.write_all(CHECKED).map_err(&lost)?;
 
     let (_, [stdin, stdout, stderr, framed_fd, exits_fd]) =
@@ -1958,25 +2001,15 @@ fn run_starter_role_inner(
         ports.reap_finished_dialers();
         let import_wait = ImportProcess::tend(&mut import, |channel| ports.has_channel(channel));
 
-        let mut finished_execs = Vec::new();
-        exec_children.retain(|&channel, child| match child.try_wait() {
-            Ok(Some(status)) => {
-                finished_execs.push((channel, status_exit_code(status)));
-                false
-            }
-            Ok(None) => true,
-            Err(_) => {
-                finished_execs.push((channel, 1));
-                false
-            }
-        });
+        let (ended, finished_execs) = who_has_ended(&mut agent, &mut exec_children, || ())
+            .map_err(failed("wait for the command"))?;
         if let Some(l) = &mut link {
             for (channel, code) in finished_execs {
                 let _ = l.enqueue(Frame::Exit { channel, code });
             }
         }
 
-        if let Some(status) = agent.try_wait().map_err(failed("wait for the command"))? {
+        if let Some(status) = ended {
             let code = status_exit_code(status);
             if let Some(mut l) = link.take() {
                 let frame = match status.signal() {
@@ -2069,6 +2102,37 @@ fn run_starter_role_inner(
             wait(&mut pfds, import_wait, None)?;
         }
     }
+}
+
+/// The channels of second programs that have ended, each with its exit code.
+type ExecExits = Vec<(u32, i32)>;
+
+/// The end of the main command, and the codes of the second programs that have ended.
+///
+/// The end of the main command ends the yard, and after it nobody hears of a second program any more.
+/// So it is asked first: whatever ended before it is then found in the same look. The other way
+/// around, a second program could end between the two questions, and its code would be lost.
+/// `between` stands there for a test.
+fn who_has_ended(
+    agent: &mut Child,
+    execs: &mut HashMap<u32, Child>,
+    between: impl FnOnce(),
+) -> io::Result<(Option<ExitStatus>, ExecExits)> {
+    let ended = agent.try_wait()?;
+    between();
+    let mut finished = Vec::new();
+    execs.retain(|&channel, child| match child.try_wait() {
+        Ok(Some(status)) => {
+            finished.push((channel, status_exit_code(status)));
+            false
+        }
+        Ok(None) => true,
+        Err(_) => {
+            finished.push((channel, 1));
+            false
+        }
+    });
+    Ok((ended, finished))
 }
 
 /// Says every exit code that `link` did not take, on a connection of its own. Data of ports and
@@ -2900,6 +2964,40 @@ mod tests {
         assert_eq!(starter.broken_reason(), None);
     }
 
+    /// The second program ends, then the main command, and both between the two questions of one
+    /// look. Whichever look finds the end of the main command must know the code of the other one.
+    #[test]
+    fn a_second_program_that_ends_before_the_main_command_keeps_its_code() {
+        let waiting = |code: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &format!("read line; exit {code}")]);
+            command.stdin(std::process::Stdio::piped()).spawn().unwrap()
+        };
+        let (mut agent, mut exec) = (waiting("0"), waiting("7"));
+        let inputs = [&mut exec, &mut agent].map(|child| (child.id(), child.stdin.take()));
+        let mut execs = HashMap::from([(5, exec)]);
+        let both_end = || {
+            for (id, input) in inputs {
+                drop(input);
+                // Waits for the end and leaves the code for the look.
+                // SAFETY: `end` is large enough and lives until the call is over.
+                let waited = unsafe {
+                    let mut end: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(libc::P_PID, id, &raw mut end, libc::WEXITED | libc::WNOWAIT)
+                };
+                assert_eq!(waited, 0, "{}", io::Error::last_os_error());
+            }
+        };
+        let (mut ended, mut known) = who_has_ended(&mut agent, &mut execs, both_end).unwrap();
+        while ended.is_none() {
+            let (now, more) = who_has_ended(&mut agent, &mut execs, || ()).unwrap();
+            ended = now;
+            known.extend(more);
+        }
+        assert_eq!(known, [(5, 7)]);
+        assert!(execs.is_empty());
+    }
+
     #[test]
     fn the_last_exit_codes_count_only_once_the_link_has_closed_without_them() {
         for said in [true, false] {
@@ -3500,6 +3598,46 @@ mod tests {
         let mut bytes = Vec::new();
         File::from(mounts_out).read_to_end(&mut bytes).unwrap();
         assert_eq!(decode_mount_list(&bytes).unwrap(), large);
+    }
+
+    /// The supervisor goes on only when the starter confirms the wall for sockets of this start.
+    #[test]
+    fn the_starter_must_confirm_the_expected_wall_for_sockets() {
+        use crate::socket_wall::WhyBlocked;
+        let today = SocketWall::Blocked(WhyBlocked::NotTried);
+        for (wall, words, reason) in [
+            (today, "checked\n", None),
+            (SocketWall::OwnOnly, "own-sockets\nchecked\n", None),
+            (today, "own-sockets\nchecked\n", Some("do not agree")),
+            (SocketWall::OwnOnly, "checked\n", Some("do not agree")),
+            (SocketWall::OwnOnly, "own-sockets\n", Some("ended before")),
+            (
+                SocketWall::OwnOnly,
+                "own-sockets\nown-sockets\nchecked\n",
+                Some("ended before"),
+            ),
+            (
+                SocketWall::OwnOnly,
+                "checked\nown-sockets\n",
+                Some("ended before"),
+            ),
+        ] {
+            let mut link = StartLink::from_encoded_mounts(Vec::new())
+                .unwrap()
+                .expecting(wall);
+            let output = link.take_yard_output().unwrap().into();
+            let (_, [ready, _mounts]) = receive_files(&output, &mut [0]).unwrap();
+            File::from(ready).write_all(words.as_bytes()).unwrap();
+            drop(output);
+            let end = link.wait_until_checked(Duration::from_secs(5));
+            match reason {
+                None => {
+                    end.unwrap();
+                    assert_eq!(link.words, CHECKED);
+                }
+                Some(reason) => assert!(end.unwrap_err().message.contains(reason), "{words:?}"),
+            }
+        }
     }
 
     #[test]

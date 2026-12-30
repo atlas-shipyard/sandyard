@@ -25,6 +25,11 @@ fn passes(file: &str) {
 }
 
 #[test]
+fn growth_is_measured_per_process_from_saved_samples() {
+    passes("eight_hours/test_growth.py");
+}
+
+#[test]
 fn the_judge_notices_every_failure() {
     passes("eight_hours/test_judge.py");
 }

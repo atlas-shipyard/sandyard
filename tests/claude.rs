@@ -75,7 +75,7 @@ fn the_preset_is_the_list_of_a_real_sign_in() {
     assert!(p.extra_env.is_empty());
 
     let files = "settings.json settings.local.json keybindings.json CLAUDE.md \
-        remote-settings.json policy-limits.json";
+        remote-settings.json policy-limits.json state/hybrid-settings.json";
     let folders = "agents commands skills rules output-styles workflows plugins";
     let paths: Vec<_> = [
         (files, ProtectedEntryKind::File),

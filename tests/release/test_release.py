@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+from collections import Counter
 import contextlib
 import dataclasses
 import hashlib
@@ -16,6 +17,7 @@ import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -41,6 +43,10 @@ release_run = importlib.util.module_from_spec(RUN_SPEC)
 sys.modules["sandyard_release_run"] = release_run
 RUN_SPEC.loader.exec_module(release_run)
 user_login = release_run.user_login
+# The lock of the test network on this computer is never touched here.
+DEFAULT_NET_LOCK = release_run.NET_LOCK
+NET_LOCK_FOLDER = tempfile.TemporaryDirectory(prefix="test-release-net-lock-")
+release_run.NET_LOCK = Path(NET_LOCK_FOLDER.name) / "net.lock"
 
 SESSION_SCRIPT = ROOT / "tests" / "release" / "debian_session.py"
 SESSION_SPEC = importlib.util.spec_from_file_location("sandyard_debian_session", SESSION_SCRIPT)
@@ -76,7 +82,7 @@ FAKE_ARCHIVE_SH = textwrap.dedent(
     cp bin/sandyard bin/sandyard-wall "$stage/"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)
+    time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)}
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -100,7 +106,7 @@ NON_REPRODUCIBLE_ARCHIVE_SH = textwrap.dedent(
     printf '# built-in=%s\\n' "$PWD" >>"$stage/sandyard"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)
+    time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)}
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -151,7 +157,7 @@ def make_fixture_repo(base: Path, *, archive_sh: str = FAKE_ARCHIVE_SH) -> Path:
     (repo / "bin" / "sandyard").write_bytes(PRETEND_SANDYARD)
     (repo / "bin" / "sandyard-wall").write_bytes(PRETEND_WALL)
     (repo / "packaging" / "archive.sh").write_text(archive_sh, encoding="utf-8")
-    (repo / "packaging" / "install.sh").write_text("#!/bin/sh\necho pretend-install\n", encoding="utf-8")
+    shutil.copy2(ROOT / "packaging" / "install.sh", repo / "packaging" / "install.sh")
     (repo / "tests" / "release" / "requirements.tsv").write_text(SAMPLE_TABLE, encoding="utf-8")
     (repo / "Cargo.toml").write_text(f'[package]\nname = "sandyard"\nversion = "{VERSION}"\n', encoding="utf-8")
     (repo / "CHANGELOG.md").write_text(f"# Changelog\n\n## {VERSION}\n\n- First.\n\n## 0.2.0\n", encoding="utf-8")
@@ -181,6 +187,26 @@ def head(repo: Path, rev: str = "HEAD") -> str:
     ).stdout.strip()
 
 
+def archive_of(repo: Path) -> str:
+    """The SHA-256 of the archive of HEAD with the time of the commit, as publish.py records it."""
+    with tempfile.TemporaryDirectory(prefix="test-release-archive-") as tmp:
+        source = Path(tmp) / "source"
+        release.run_git(repo, "clone", "--quiet", str(repo), str(source))
+        env = {key: value for key, value in release.git_env().items() if key != "SOURCE_DATE_EPOCH"}
+        subprocess.run(["sh", "packaging/archive.sh", str(Path(tmp) / "out")], cwd=source, env=env, check=True,
+                       stdout=subprocess.DEVNULL)
+        return hashlib.sha256((Path(tmp) / "out" / release.ARCHIVE_NAME).read_bytes()).hexdigest()
+
+
+def seen(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The rows as run.py writes them: a passed test says which program it started."""
+    return [
+        {"runs": [{"test": t, "result": "passed", "started": "archive"} for t in row["tests"]
+                  if isinstance(t, str)] if isinstance(row.get("tests"), list) else []} | row if row.get("result") == "passed" else row
+        for row in rows
+    ]
+
+
 def commit_all(repo: Path) -> None:
     git(repo, "add", ".")
     git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "change")
@@ -193,6 +219,7 @@ def write_auto(
     wall_sha: str = WALL_SHA,
     system: str = "Ubuntu 24.04.2 LTS",
     rows: list[dict[str, object]] | None = None,
+    archive_sha: str | None = None,
 ) -> Path:
     if rows is None:
         rows = [
@@ -237,8 +264,12 @@ def write_auto(
         "time": "2026-12-14T06:00:00Z",
         "sandyard_sha256": sandyard_sha,
         "sandyard_wall_sha256": wall_sha,
-        "results": rows,
+        # The fixture repository of the test is beside the file.
+        "archive_sha256": archive_of(path.parent / "repo") if archive_sha is None else archive_sha,
+        "results": seen(rows),
     }
+    if not payload["archive_sha256"]:
+        del payload["archive_sha256"]
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -573,6 +604,34 @@ class ReleaseScriptTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("the following arguments are required: --commit", proc.stderr)
+
+    def test_only_the_tested_archive_with_the_time_of_its_commit_is_released(self) -> None:
+        published = archive_of(self.repo)
+        # A time of the caller does not reach the builds: the page names what publish.py can reproduce.
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000100"}):
+            page = (self.run_ok() / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn(f"| `{release.ARCHIVE_NAME}` | `{published}` |", page)
+        shutil.rmtree(self.out)
+        # The same programs in another archive, and an older file that does not name its archive.
+        for archive_sha, reason in [
+            (OTHER_SHA, f"automated results checksum mismatch for the archive: results have {OTHER_SHA}, "
+                        f"built archive has {published}"),
+            ("", "automated results do not name the archive that was tested (run tests/release/run.py again on "
+                 "Ubuntu 24.04.2 LTS with --archive of this release)"),
+        ]:
+            with self.subTest(archive_sha=archive_sha), self.assertRaises(release.ReleaseError) as ctx:
+                release.run_release(
+                    repo=self.repo,
+                    expected_commit=head(self.repo),
+                    table_path=self.table,
+                    auto_path=write_auto(self.base / "auto.json", archive_sha=archive_sha),
+                    person_path=write_person(self.base / "person.toml", default_person_rows()),
+                    out_dir=self.out,
+                    rehearsal=False,
+                    os_release=self.ubuntu,
+                )
+            self.assertEqual(ctx.exception.problems, [reason])
+            self.assertFalse(self.out.exists())
 
     def test_package_change_list_and_page_name_one_version(self) -> None:
         changelog = self.repo / "CHANGELOG.md"
@@ -1113,6 +1172,13 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(rel, "limits.md")
             self.assertIn(frag, anchors, f"Missing anchor #{frag} in docs/limits.md")
 
+        # A yard on Arch with a tried kernel can use sockets of its own, so no summary may deny it.
+        about = [summary for _title, _href, summary in release.KNOWN_LIMITS if "socket" in summary]
+        self.assertEqual(len(about), 2)
+        for summary in about:
+            self.assertIn("non-OMP yards on Arch with a tried kernel", summary)
+            self.assertRegex(summary, r"\b(only|except)\b")
+
         changelog_lines = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
         sections: list[list[str]] = []
         for line in changelog_lines:
@@ -1181,6 +1247,18 @@ class ReleaseScriptTests(unittest.TestCase):
         page = self.release_with(self.COUNTED, {"detail": "kept safe: 2 of 2"})
         self.assertIn("\n1. kept safe: 2 of 2. `foo::test_one`, `foo::test_two`\n", page)
         self.assertIn("\n2. `bar::test_three`\n", page)
+
+    def test_a_skip_cannot_hide_a_later_timeout_from_packaging(self) -> None:
+        names = ["foo::test_one", "foo::test_two"]
+        reasons = dict(zip(names, ["SKIPPED", "timeout (300s)"]))
+        ok, msg, detail = release_run.run_items(names, set(), lambda name, tags: (False, reasons[name]))
+        with self.assertRaises(release.ReleaseError) as ctx:
+            self.release_with(SAMPLE_TABLE, {"result": release_run.result_word(ok, msg), "detail": detail})
+        why = str(ctx.exception)
+        self.assertIn("failed automated requirement", why)
+        for name, reason in reasons.items():
+            self.assertIn(f"{name}: {reason}", why)
+        self.assertFalse(self.out.exists())
 
     def test_an_incomplete_count_stops_the_release(self) -> None:
         both = ["foo::test_one", "foo::test_two"]
@@ -1258,6 +1336,27 @@ class ReleaseScriptTests(unittest.TestCase):
 
 
 class ReleaseRunCountTests(unittest.TestCase):
+    def test_ci_recognizes_quoted_ubuntu_ids(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        check = next(line.strip() for line in ci.splitlines() if line.endswith("then ubuntu=1; fi"))
+        check = check.replace("/etc/os-release", '"$1"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "os-release"
+            for value, expected in [("ubuntu", "1"), ('"ubuntu"', "1"), ("'ubuntu'", "1"),
+                                    ("debian", ""), ("ubuntu-extra", "")]:
+                path.write_text(f"ID={value}\n", encoding="utf-8")
+                script = f'ubuntu=\n{check}\nprintf "%s" "$ubuntu"'
+                self.assertEqual(subprocess.check_output(["bash", "-c", script, "_", path], text=True), expected, value)
+
+    def test_generated_text_tests_run_in_ci_and_in_the_release_table(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        required = set(re.findall(r"(?m)^ +([\w:]+::generated_\w+)$", ci))
+        registered = {item.removeprefix("lib::")
+                      for _, tests, _ in release_run.load_table(release_run.TABLE)
+                      for item in tests.split(",") if item.startswith("lib::") and "::generated_" in item}
+        self.assertTrue(required)
+        self.assertEqual(registered, required)
+
     ANSWERS = {
         "a::one": (True, "passed"),
         "a::two": (False, "SKIPPED"),
@@ -1278,7 +1377,7 @@ class ReleaseRunCountTests(unittest.TestCase):
         items = list(self.ANSWERS)
         result, ran = self.counted(items, {"cases:4"})
         why = "kept safe: 2 of 4 (a::two: SKIPPED; a::four: timeout (300s))"
-        self.assertEqual(result, (False, "SKIPPED", why))
+        self.assertEqual(result, (False, "timeout (300s)", why))
         self.assertEqual(ran, items)
         result, _ran = self.counted(["a::one", "a::three"], {"cases:2", "door"})
         self.assertEqual(result, (True, "passed", "kept safe: 2 of 2"))
@@ -1289,8 +1388,12 @@ class ReleaseRunCountTests(unittest.TestCase):
     def test_other_rows_go_on_after_a_red_test_and_stay_red(self) -> None:
         items = list(self.ANSWERS)
         result, ran = self.counted(items, {"door"})
-        self.assertEqual(result, (False, "SKIPPED", "SKIPPED, and 1 more"))
+        self.assertEqual(result, (False, "timeout (300s)", "a::two: SKIPPED; a::four: timeout (300s)"))
         self.assertEqual(ran, items)
+        result, _ran = self.counted(["a::four", "a::two"], {"door"})
+        self.assertEqual(result, (False, "timeout (300s)", "a::four: timeout (300s); a::two: SKIPPED"))
+        result, _ran = self.counted(["a::one", "a::two"], {"door"})
+        self.assertEqual(result, (False, "SKIPPED", "SKIPPED"))
         result, _ran = self.counted(["a::one", "a::four", "a::three"], {"door"})
         self.assertEqual(result, (False, "timeout (300s)", "timeout (300s)"))
 
@@ -1337,10 +1440,7 @@ class ReleaseRunSkipTests(unittest.TestCase):
         self.assertEqual(excerpt[15], "... 20 lines left out ...")
         self.assertEqual(excerpt[16:], [f"line {i}" for i in range(36, 61)])
 
-    def check_not_on_list(self, table: dict[str, str]) -> None:
-        expected = {
-            "On Ubuntu, setup adds one narrow rule and leaves Ubuntu's user-namespace protection on",
-        }
+    def check_not_on_list(self, table: dict[str, str], expected: set[str]) -> None:
         self.assertEqual(set(table.keys()), expected)
         rows = release_run.load_table(release_run.TABLE)
         by_req = {req: tests_str for req, tests_str, _tags in rows}
@@ -1350,10 +1450,15 @@ class ReleaseRunSkipTests(unittest.TestCase):
             self.assertTrue(reason.strip())
 
     def test_not_on_arch_list_is_short_and_exact(self) -> None:
-        self.check_not_on_list(release_run.NOT_ON_ARCH)
+        self.check_not_on_list(release_run.NOT_ON_ARCH, {
+            "On Ubuntu, setup adds one narrow rule and leaves Ubuntu's user-namespace protection on",
+            "Both kernel call lists match the kernel headers for x86-64, x32, i386, Arm64 and 32-bit Arm (open_tree_attr from Linux 6.15 headers on)",
+        })
 
     def test_not_on_debian_list_is_short_and_exact(self) -> None:
-        self.check_not_on_list(release_run.NOT_ON_DEBIAN)
+        self.check_not_on_list(release_run.NOT_ON_DEBIAN, {
+            "On Ubuntu, setup adds one narrow rule and leaves Ubuntu's user-namespace protection on",
+        })
 
     def test_only_a_plan_of_its_own_goes_without_the_installed_helper(self) -> None:
         both = {"nono_rule", "door", "outside"}
@@ -1370,14 +1475,33 @@ class ReleaseRunSkipTests(unittest.TestCase):
         for _req, tests_str, tags in release_run.load_table(release_run.TABLE):
             if "nono_rule" in tags:
                 for item in tests_str.split(","):
-                    whole = item.split("::")[0] not in ("nono", "filter_http") and "_yard_nono_" not in item
+                    whole = item.split("::")[0] not in ("nono", "filter_http", "calls") and "_yard_nono_" not in item
                     self.assertEqual("door" in release_run.tags_of(item, tags), whole, item)
+
+    def test_start_refusals_and_cleanup_run_with_the_wall_helper(self) -> None:
+        rows = release_run.load_table(release_run.TABLE)
+        tests = {item.strip() for _req, names, tags in rows if "door" in tags for item in names.split(",")}
+        for item in (
+            "run_preview::one_password_names_stop_the_start_and_the_preview",
+            "run_preview::one_password_names_in_earlier_approvals_are_checked_again",
+            "run_preview::configuration_refusals_match_and_binding_waits",
+            "run_preview::a_key_name_is_checked_before_the_key_is_read",
+            "run_preview::the_smallest_cpu_limit_works_on_the_command_line_and_in_files",
+            "result::ctrl_c_ends_the_command_and_leaves_no_folder",
+            "result::ctrl_c_reports_an_unfinished_review_after_a_project_move",
+            "result::a_killed_diff_leaves_work_for_result_and_a_second_review",
+            "throwaway::a_run_that_only_took_a_delivered_commit_leaves_no_yard",
+            "throwaway::a_copy_at_an_older_delivery_goes_only_without_work",
+            "throwaway::the_next_command_names_a_yard_whose_launcher_is_gone",
+        ):
+            with self.subTest(item=item):
+                self.assertIn(item, tests)
 
     def test_row_resolution_door_and_summary_on_each_system(self) -> None:
         rows = release_run.load_table(release_run.TABLE)
-        self.assertEqual(len(rows), 155)
+        self.assertEqual(len(rows), 174)
 
-        # On Ubuntu 24.04 and 26.04 nothing changes: 149 automated, 6 needs a person, 0 not_on_system.
+        # On Ubuntu 24.04 and 26.04 nothing changes: 168 automated, 6 needs a person, 0 not_on_system.
         ubuntu_counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
         for req, tests_str, _tags in rows:
             kind, items, _note = release_run.resolve_row_for_system(req, tests_str, "ubuntu")
@@ -1385,10 +1509,10 @@ class ReleaseRunSkipTests(unittest.TestCase):
             if kind == "run":
                 expected_items = [t.strip() for t in tests_str.split(",") if t.strip()]
                 self.assertEqual(items, expected_items)
-        self.assertEqual(ubuntu_counts, {"run": 149, "needs_person": 6, "not_on_system": 0})
+        self.assertEqual(ubuntu_counts, {"run": 168, "needs_person": 6, "not_on_system": 0})
         self.assertEqual(
-            release_run.format_summary(149, 0, 0, 6),
-            "Summary: 149 passed, 0 failed, 6 needs a person",
+            release_run.format_summary(168, 0, 0, 6),
+            "Summary: 168 passed, 0 failed, 6 needs a person",
         )
         installed_wall = Path("/home/example/.local/lib/sandyard/current/sandyard-wall")
         self.assertEqual(
@@ -1396,13 +1520,13 @@ class ReleaseRunSkipTests(unittest.TestCase):
             Path("/usr/lib/sandyard/sandyard-wall"),
         )
 
-        # On Arch, Omarchy and Debian, only the listed row is not_on_system, the Ubuntu install
+        # On Arch, Omarchy and Debian, only the listed rows are not_on_system, the Ubuntu install
         # test gives way to the counterpart of the system, and SANDYARD_TEST_DOOR points beside
         # the installed binary.
-        for os_id, counterpart in (
-            ("arch", release_run.ARCH_TEST_COUNTERPARTS),
-            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS),
-            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS),
+        for os_id, counterpart, expected_counts in (
+            ("arch", release_run.ARCH_TEST_COUNTERPARTS, {"run": 166, "needs_person": 6, "not_on_system": 2}),
+            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS, {"run": 166, "needs_person": 6, "not_on_system": 2}),
+            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS, {"run": 167, "needs_person": 6, "not_on_system": 1}),
         ):
             not_here = release_run.not_on_system(os_id)
             counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
@@ -1418,15 +1542,19 @@ class ReleaseRunSkipTests(unittest.TestCase):
                     self.assertNotIn("install::a_fresh_user_installs_runs_a_yard_and_removes", items)
                     if counterpart["install::a_fresh_user_installs_runs_a_yard_and_removes"] in items:
                         seen_counterpart += 1
-            self.assertEqual(counts, {"run": 148, "needs_person": 6, "not_on_system": 1})
+            self.assertEqual(counts, expected_counts)
             self.assertEqual(seen_counterpart, 2)
             self.assertEqual(
                 release_run.door_helper_for_system(os_id, installed_wall),
                 installed_wall,
             )
         self.assertEqual(
-            release_run.format_summary(148, 0, 1, 6),
-            "Summary: 148 passed, 0 failed, 1 not on this system, 6 needs a person",
+            release_run.format_summary(166, 0, 2, 6),
+            "Summary: 166 passed, 0 failed, 2 not on this system, 6 needs a person",
+        )
+        self.assertEqual(
+            release_run.format_summary(167, 0, 1, 6),
+            "Summary: 167 passed, 0 failed, 1 not on this system, 6 needs a person",
         )
 
 
@@ -1533,11 +1661,11 @@ class RowProgramTests(unittest.TestCase):
     BASE = {
         "bash and dash": "bash sh",
         "coreutils": "cat chown cp dd df echo env id install ln ls mkdir mkfifo mknod mv printf rm rmdir "
-                     "sha1sum sha256sum sleep sync tee test timeout touch true truncate unlink",
+                     "sha1sum sha256sum sleep sync tee test timeout touch true truncate uname unlink",
         "e2fsprogs": "mkfs.ext4",
         "grep, gzip and tar": "grep gzip tar",
         "iproute2": "ip",
-        "libc": "getent",
+        "libc": "getconf getent",
         "passwd or shadow": "useradd userdel",
         "procps": "kill pgrep",
         "systemd": "busctl loginctl systemctl systemd-creds systemd-run",
@@ -1582,7 +1710,7 @@ class RowProgramTests(unittest.TestCase):
     def test_a_program_that_leaves_the_table_is_missed(self) -> None:
         # The names from the real files, so this also says that they are still found there.
         table = release_run.NEEDED_PROGRAMS
-        special = {need.name for need in table if need.how != "ensurepip" and need.name != "cargo"}
+        special = {need.name for need in table if need.how not in ("ensurepip", "header") and need.name != "cargo"}
         self.assertLessEqual({"strace", "mkntfs", "lowntfs-3g", "tcpdump", "cc", "npm", "aa-exec"}, special)
         for name in special:
             rest = tuple(need for need in table if need.name != name)
@@ -1673,7 +1801,7 @@ class ReleaseRunPackageTests(unittest.TestCase):
             (self.base / "debug" / name).write_bytes(b"built")
         built = {"called": False}
 
-        def build() -> tuple[dict[str, Path], Path]:
+        def build(arch: str | None = None) -> tuple[dict[str, Path], Path]:
             built["called"] = True
             return {}, self.base / "debug"
 
@@ -1692,11 +1820,11 @@ class ReleaseRunPackageTests(unittest.TestCase):
                 ("check_list", lambda _rows, _bins: 0),
                 ("run", lambda cmd, **_options: subprocess.CompletedProcess(cmd, 0, "")),
                 ("detect_system", lambda: ("System", os_id, "13", "6.12", "x86_64")),
-                ("check_installed", lambda *_args: 0),
+                ("check_installed", lambda *_args, **_kwargs: 0),
                 ("program_is_there", self.present),
             ):
                 enter(mock.patch.object(release_run, name, value))
-            enter(mock.patch.object(release_run, "build_archive", lambda: self.base / "archive"))
+            enter(mock.patch.object(release_run, "build_archive", lambda arch=None: self.base / "archive"))
             enter(mock.patch.object(release_run, "archive_sums", return_value={
                 "archive": "a", "sandyard": SANDYARD_SHA, "sandyard-wall": WALL_SHA}))
             installed = [self.base / name for name in ("installed", "installed-wall", "nono", "pixi")]
@@ -1782,12 +1910,15 @@ class ReleaseRunPackageTests(unittest.TestCase):
         self.assertFalse(release_run.uses_debug_build(full))
         self.assertTrue(release_run.uses_debug_build(short))
         race = "budget::a_slice_that_ends_while_a_start_looks_at_it_leaves_no_settings"
-        for item in (traced, named, landed, full, short, race):
+        killed = "siblings::a_kill_leaves_the_old_note_or_the_new_one"
+        landing = "siblings::a_killed_landing_forgets_nothing"
+        number = "ls::f204_ls_gives_a_number_only_when_everything_proves_it"
+        for item in (traced, named, landed, full, short, race, killed, landing, number):
             self.assertIn("strace", self.asked(item))
         self.assertNotIn("strace", self.asked("prove::a_yard_that_still_works_is_ended"))
         strace_free = [row for row in rows if "run_preview::" not in row[1]
-                       and not any(item in row[1] for item in (traced, named, landed, full, short, race))]
-        self.assertEqual(len(rows) - len(strace_free), len([row for row in rows if "run_preview::" in row[1]]) + 6)
+                       and not any(item in row[1] for item in (traced, named, landed, full, short, race, killed, landing, number))]
+        self.assertEqual(len(rows) - len(strace_free), len([row for row in rows if "run_preview::" in row[1]]) + 9)
         self.assertNotIn("strace", [entry.name for entry in release_run.programs_needed_on(strace_free, "ubuntu")])
         small = [("A second mount", "yards::a_second_mount_of_a_copy_is_no_project", {"door"})]
         asked_small = [entry.name for entry in release_run.programs_needed_on(small, "ubuntu")]
@@ -1800,7 +1931,7 @@ class ReleaseRunPackageTests(unittest.TestCase):
 
     def test_list_asks_for_no_runtime_program(self) -> None:
         self.absent = {"sudo", "openssl", "curl", "git", "strace", "mkntfs", "lowntfs-3g",
-                       "tcpdump", "python3-venv", "cc", "apparmor_parser", "aa-exec", "bwrap", "npm"}
+                       "tcpdump", "python3-venv", "cc", "armhf-headers", "apparmor_parser", "aa-exec", "bwrap", "npm"}
         code, said, installed, built = self.start(self.NTFS_ROW, listing=True)
         self.assertEqual((code, said, installed, built), (0, "", False, True))
 
@@ -1828,6 +1959,14 @@ class ReleaseRunPackageTests(unittest.TestCase):
         self.assertFalse(release_run.program_is_there(program("file", missing)))
         self.assertFalse(release_run.program_is_there(program("file", named)))
         self.assertFalse(release_run.program_is_there(program("file", dull)))
+        self.assertTrue(release_run.program_is_there(program("header", dull)))
+        self.assertFalse(release_run.program_is_there(program("header", missing)))
+        self.assertFalse(release_run.program_is_there(program("header", named)))
+        self.assertIn("armhf-headers", self.asked("calls::headers_and_filters_match_kernel_tables"))
+        self.assertIn("armhf-headers", self.asked("calls::planted_arm_fault_turns_keys_and_sockets_red"))
+        self.assertIn("armhf-headers", self.asked("calls::headers_and_filters_match_kernel_tables", "debian"))
+        self.assertNotIn("armhf-headers", self.asked("calls::headers_and_filters_match_kernel_tables", "arch"))
+        self.assertNotIn("armhf-headers", self.asked("calls::headers_and_filters_match_kernel_tables", "omarchy"))
         with mock.patch.dict(os.environ, {"PATH": str(folder)}):
             self.assertTrue(release_run.program_is_there(program("path", there)))
         empty = self.base / "empty-bin"
@@ -1853,6 +1992,252 @@ class ReleaseRunPackageTests(unittest.TestCase):
         except (OSError, subprocess.TimeoutExpired):
             wanted = False
         self.assertEqual(release_run.program_is_there(ensurepip), wanted)
+
+    def test_real_table_armhf_headers_and_list_across_systems(self) -> None:
+        rows = release_run.load_table(release_run.TABLE)
+        body = "\n".join(
+            f"{req}\t{tests}\t{','.join(sorted(tags))}" for req, tests, tags in rows
+        ) + "\n"
+        for os_id in ("arch", "omarchy", "ubuntu", "debian"):
+            needed = release_run.programs_needed_on(rows, os_id)
+            names = {entry.name for entry in needed}
+            if release_run.is_arch_system(os_id):
+                self.assertNotIn("armhf-headers", names, os_id)
+                for entry in needed:
+                    self.assertTrue(entry.arch.strip(), f"missing Arch package name for {entry.name}")
+            else:
+                self.assertIn("armhf-headers", names, os_id)
+                for entry in needed:
+                    self.assertTrue(entry.debian.strip(), f"missing Debian/Ubuntu package name for {entry.name}")
+
+            self.absent = {"armhf-headers"}
+            # run.py --list succeeds on every system even without armhf-headers.
+            self.assertEqual(self.start(body, os_id, listing=True), (0, "", False, True), os_id)
+            # Without --list, Arch and Omarchy proceed (row is not on this system), while Ubuntu
+            # and Debian stop with code 2 naming linux-libc-dev-armhf-cross before building.
+            code, said, installed, built = self.start(body, os_id, listing=False)
+            if release_run.is_arch_system(os_id):
+                self.assertEqual((code, said, installed, built), (0, "", True, True), os_id)
+            else:
+                self.assertEqual((code, installed, built), (2, False, False), (os_id, said))
+                self.assertIn("armhf-headers", said)
+                self.assertIn("linux-libc-dev-armhf-cross", said)
+
+
+class OutsideNetTests(unittest.TestCase):
+    """The test network of run.py, with programs in the place of sudo and ip that change only a folder."""
+
+    SUDO = """#!/bin/sh
+[ "$1" != -- ] || shift
+n=$#
+for word; do
+    case $word in /etc/hosts*) word="$FAKE/${word#/etc/}" ;; esac
+    set -- "$@" "$word"
+done
+shift "$n"
+# A copy that ends in the middle: half of the file is there, and cp fails.
+half() { head -c 10 "$2" >"$3"; exit 1; }
+[ "$1 $2" != "cp target/release-hosts.before" ] || [ ! -e "$FAKE/restore-fails" ] || half "$@"
+[ "$1 $2" != "cp $FAKE/hosts" ] || [ ! -e "$FAKE/backup-fails" ] || half "$@"
+exec "$@"
+"""
+    IP = """#!/bin/sh
+case "$*" in
+"netns list") ls "$FAKE/netns" ;;
+"netns add "*) mkdir "$FAKE/netns/$3" ;;
+"netns del "*) [ ! -e "$FAKE/del-fails" ] && rmdir "$FAKE/netns/$3" ;;
+"netns pids "*) [ -d "$FAKE/netns/$3" ] ;;
+"netns exec "*) shift 3; exec "$@" ;;
+"link add v0 "*) mkdir "$FAKE/v0" ;;
+"link del v0") [ ! -e "$FAKE/del-fails" ] && rmdir "$FAKE/v0" ;;
+"-o link show") echo "1: lo: <LOOPBACK,UP>"; [ ! -d "$FAKE/v0" ] || echo "2: v0@if3: <UP>" ;;
+esac
+"""
+    HOSTS = b"127.0.0.1 localhost\n"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="test-outside-net-")
+        self.addCleanup(tmp.cleanup)
+        self.fake = Path(tmp.name)
+        self.root = self.fake / "root"
+        (self.root / "target").mkdir(parents=True)
+        (self.fake / "netns").mkdir()
+        (self.fake / "hosts").write_bytes(self.HOSTS)
+        programs = self.fake / "bin"
+        programs.mkdir()
+        # The server cannot start, and the readiness wait ends at once: ready or not.
+        for name, text in [("sudo", self.SUDO), ("ip", self.IP), ("openssl", "#!/bin/sh\n"),
+                           ("python3", "#!/bin/sh\nexit 1\n"),
+                           ("timeout", '#!/bin/sh\n[ -e "$FAKE/ready" ] || exit 124\n')]:
+            (programs / name).write_text(text, encoding="utf-8")
+            (programs / name).chmod(0o755)
+        environ = mock.patch.dict(os.environ, FAKE=str(self.fake), PATH=f"{programs}:{os.environ['PATH']}")
+        environ.start()
+        self.addCleanup(environ.stop)
+        root = mock.patch.object(release_run, "ROOT", self.root)
+        root.start()
+        self.addCleanup(root.stop)
+        self.backup = self.root / "target/release-hosts.before"
+        lock = mock.patch.object(release_run, "NET_LOCK", self.root / "net.lock")
+        lock.start()
+        self.addCleanup(lock.stop)
+
+    def left(self) -> tuple[bytes, list[str], bool, bool]:
+        return ((self.fake / "hosts").read_bytes(), sorted(p.name for p in (self.fake / "netns").iterdir()),
+                (self.fake / "v0").exists(), self.backup.exists())
+
+    def test_a_failed_start_leaves_nothing_and_a_retry_starts_from_the_same(self) -> None:
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt), redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                    release_run.start_outside_net()
+                self.assertEqual(ctx.exception.returncode, 124)
+                self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+        # Control: the same start goes when the server answers, and the stop gives the hosts file back.
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        changed = (self.fake / "hosts").read_bytes()
+        self.assertIn(b" shop.example ", changed)
+        self.assertEqual(self.left(), (changed, ["outside"], True, True))
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_a_lone_recovery_note_does_not_require_a_missing_backup(self) -> None:
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        # The stop shell finished, but its parent did not get to clear the note.
+        with mock.patch.object(release_run, "net_note"):
+            release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+        with self.assertRaisesRegex(RuntimeError, "If that copy still exists, put /etc/hosts back from it[.] "
+                                                  "Otherwise check /etc/hosts"):
+            release_run.start_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_the_copy_of_the_hosts_file_stays_until_it_is_back(self) -> None:
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        changed = (self.fake / "hosts").read_bytes()
+        (self.fake / "restore-fails").touch()
+        with self.assertRaisesRegex(RuntimeError, "^/etc/hosts could not be put back from target/release-hosts.before[.]"):
+            release_run.stop_outside_net()
+        self.assertEqual(self.left(), (changed, [], False, True))
+        self.assertEqual(self.backup.read_bytes(), self.HOSTS)
+        # The next run changes nothing, and says what is left.
+        with self.assertRaisesRegex(RuntimeError, "^The test network of an earlier run was not taken away whole: "
+                                                  ".* the copy of /etc/hosts is .*/target/release-hosts.before[.]"):
+            release_run.start_outside_net()
+        self.assertEqual(self.left(), (changed, [], False, True))
+        self.assertEqual(self.backup.read_bytes(), self.HOSTS)
+        (self.fake / "restore-fails").unlink()
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_a_copy_that_ends_in_the_middle_is_never_put_back(self) -> None:
+        (self.fake / "ready").touch()
+        (self.fake / "backup-fails").touch()
+        with self.assertRaises(subprocess.CalledProcessError) as ctx, redirect_stderr(io.StringIO()):
+            release_run.start_outside_net()
+        self.assertEqual(ctx.exception.returncode, 1)
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+        self.assertEqual(sorted(p.name for p in (self.root / "target").iterdir()), [])
+        (self.fake / "backup-fails").unlink()
+        release_run.start_outside_net()
+        changed = (self.fake / "hosts").read_bytes()
+        # The way back ends in the middle too: /etc/hosts stays whole, and so does the copy.
+        (self.fake / "restore-fails").touch()
+        with self.assertRaisesRegex(RuntimeError, "^/etc/hosts could not be put back from target/release-hosts.before[.]"):
+            release_run.stop_outside_net()
+        self.assertEqual(self.left(), (changed, [], False, True))
+        self.assertEqual(self.backup.read_bytes(), self.HOSTS)
+        (self.fake / "restore-fails").unlink()
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+        self.assertEqual(sorted(p.name for p in self.fake.iterdir()), ["bin", "hosts", "netns", "ready", "root"])
+
+    def test_two_runs_that_both_find_it_free_do_not_share_it(self) -> None:
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        changed = (self.fake / "hosts").read_bytes()
+        # The second one has looked before the first one made anything.
+        with mock.patch.object(release_run, "outside_net_left", return_value=[]), \
+                self.assertRaisesRegex(RuntimeError, "^Another run uses the test network outside "):
+            release_run.start_outside_net()
+        self.assertEqual(self.left(), (changed, ["outside"], True, True))
+        self.assertEqual(self.backup.read_bytes(), self.HOSTS)
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+        # Control: after the stop the next run can have it.
+        release_run.start_outside_net()
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_the_shells_hold_the_lock_too(self) -> None:
+        (self.fake / "ready").touch()
+        # In the middle of the start: the shell that changes the computer has the lock open itself, so that it
+        # stays held when the run ends before its shell.
+        lock = self.root / "net.lock"
+        (self.fake / "bin/openssl").write_text(
+            f'#!/bin/sh\nfor fd in /proc/$PPID/fd/*; do [ "$(readlink "$fd")" != "{lock}" ] || exit 0; done\n'
+            'echo "the shell does not hold the lock" >&2; exit 1\n', encoding="utf-8")
+        release_run.start_outside_net()
+        # The stop shell must still hold it when putting back the hosts file.
+        check = f"""if [ "$1 $2" = "cp target/release-hosts.before" ]; then
+    for fd in /proc/$PPID/fd/*; do
+        [ "$(readlink "$fd")" != "{lock}" ] || touch "$FAKE/stop-locked"
+    done
+fi
+"""
+        (self.fake / "bin/sudo").write_text(self.SUDO.replace('exec "$@"', check + 'exec "$@"'), encoding="utf-8")
+        release_run.stop_outside_net()
+        self.assertTrue((self.fake / "stop-locked").exists(), "the stop shell does not hold the lock")
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_a_network_that_was_not_taken_away_whole_stops_every_checkout(self) -> None:
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        (self.fake / "restore-fails").touch()
+        with self.assertRaisesRegex(RuntimeError, "^/etc/hosts could not be put back"):
+            release_run.stop_outside_net()
+        changed = (self.fake / "hosts").read_bytes()
+        # Another checkout has no copy of its own, and finds the copy of the first one.
+        other = self.fake / "other-checkout"
+        (other / "target").mkdir(parents=True)
+        with mock.patch.object(release_run, "ROOT", other), \
+                self.assertRaisesRegex(RuntimeError, "^The test network of an earlier run was not taken away whole: "
+                                                     f"the path for the copy of /etc/hosts is "
+                                                     f"{re.escape(str(self.backup))}[.]"):
+            release_run.start_outside_net()
+        self.assertEqual(sorted(p.name for p in (other / "target").iterdir()), [])
+        self.assertEqual((self.fake / "hosts").read_bytes(), changed)
+        (self.fake / "restore-fails").unlink()
+        release_run.stop_outside_net()
+        with mock.patch.object(release_run, "ROOT", other):
+            release_run.start_outside_net()
+            release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_a_network_that_stays_after_the_stop_is_an_error(self) -> None:
+        (self.fake / "ready").touch()
+        release_run.start_outside_net()
+        (self.fake / "del-fails").touch()
+        with self.assertRaisesRegex(RuntimeError, "^The test network is still there after its stop: "
+                                                  "the network namespace outside, the link v0[.]$"):
+            release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, ["outside"], True, False))
+        with self.assertRaisesRegex(RuntimeError, "^The test network of an earlier run was not taken away whole"):
+            release_run.start_outside_net()
+        (self.fake / "del-fails").unlink()
+        release_run.stop_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, [], False, False))
+
+    def test_a_network_that_this_run_has_not_made_stays(self) -> None:
+        (self.fake / "ready").touch()
+        (self.fake / "netns/outside").mkdir()
+        (self.fake / "v0").mkdir()
+        with self.assertRaisesRegex(RuntimeError, "still there: the network namespace outside, the link v0[.]"):
+            release_run.start_outside_net()
+        self.assertEqual(self.left(), (self.HOSTS, ["outside"], True, False))
 
 
 class SeesOnlyTheTest:
@@ -1922,7 +2307,10 @@ class ReleaseRunPlatformTests(unittest.TestCase):
         # What the setup of Ubuntu installs.
         real = release_run.sha256
         installed = lambda path: WALL_SHA if str(path) == self.SYSTEM_WALL else real(path)
-        with mock.patch.object(release_run, "sha256", installed):
+        with (
+            mock.patch.object(release_run, "sha256", installed),
+            mock.patch.object(release_run, "verify_test_launcher_matches_archive"),
+        ):
             return release_run.check_installed(
                 args, release_run.load_table(table), self.bins, self.debug_dir, self.originals, self.programs,
                 "the sum of the archive", SeesOnlyTheTest(self.bins),
@@ -1949,6 +2337,9 @@ class ReleaseRunPlatformTests(unittest.TestCase):
         events: list[str] = []
 
         def run(cmd: list[str], *, check: bool = True, **_options) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "ip":
+                # Nothing of the test network is there.
+                return subprocess.CompletedProcess(cmd, 0, "")
             if cmd[:2] == ["bash", "-c"]:
                 if check and fail_outside_net:
                     events.append("outside net on (failed)")
@@ -1972,7 +2363,9 @@ class ReleaseRunPlatformTests(unittest.TestCase):
         def run_one_test(exe: Path, name: str, ign: bool, _tags: set[str], _debug_dir: Path,
                          _sum_s: str, _sum_w: str, *, door_helper: Path,
                          expect_desktop: bool = False,
-                         login_marker_log: str | None = None) -> tuple[bool, str, bool]:
+                         login_marker_log: str | None = None,
+                         arch: str | None = None,
+                         installer: Path | None = None) -> tuple[bool, str, bool]:
             events.append(
                 f"test {exe.name}::{name}{'[ignored]' if ign else ''} via {door_helper}"
                 + (" [desktop]" if expect_desktop else "")
@@ -2950,6 +3343,57 @@ class UserLoginTests(unittest.TestCase):
 class DebianSessionTests(unittest.TestCase):
     """The parts of debian_session.py that need no throwaway machine."""
 
+    def test_the_user_bus_is_checked_before_installation_without_an_inherited_address(self) -> None:
+        session = debian_session
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.multiple(session, PLACE=Path(folder) / "place", RUNTIME=Path(folder),
+                                lingers=lambda: False, manager=lambda: "active"),
+            mock.patch.object(session, "answer_of", return_value="install ok installed") as package,
+            mock.patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=/made-up"),
+            mock.patch.object(session, "without_kvm", side_effect=RuntimeError("past the checks")),
+            mock.patch.object(session, "quiet") as quiet,
+            mock.patch.object(session, "say") as say,
+        ):
+            quiet.return_value = subprocess.CompletedProcess([], 1, "", "No such file or directory")
+            with self.assertRaisesRegex(session.Problem, "missing prerequisite.*user bus"):
+                session.before_restart(Path("unused"))
+            self.assertFalse(session.PLACE.exists())
+            package.assert_called_once_with("dpkg-query", "--show", "--showformat=${Status}", "dbus-user-session")
+            say.assert_any_call("before installation: dbus-user-session install ok installed")
+            self.assertEqual(quiet.call_args.args[:2], ("/usr/bin/busctl", "--user"))
+            self.assertEqual(quiet.call_args.kwargs["env"], {"XDG_RUNTIME_DIR": folder})
+            quiet.return_value = subprocess.CompletedProcess([], 0, 's "257"', "")
+            with self.assertRaisesRegex(RuntimeError, "past the checks"):
+                session.before_restart(Path("unused"))
+            say.assert_any_call("before installation: the systemd user manager answered on the user bus")
+
+    def test_no_login_is_no_evidence_of_a_missing_bus(self) -> None:
+        session = debian_session
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.multiple(session, PLACE=Path(folder) / "place", RUNTIME=Path(folder),
+                                lingers=lambda: False, manager=lambda: "inactive"),
+            mock.patch.object(session, "answer_of", return_value=None),
+            mock.patch.object(session, "without_kvm", side_effect=RuntimeError("past the checks")),
+            mock.patch.object(session, "quiet") as quiet,
+            mock.patch.object(session, "say") as say,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "past the checks"):
+                session.before_restart(Path("unused"))
+            quiet.assert_not_called()
+            say.assert_any_call("before installation: dbus-user-session not reported by dpkg-query")
+            say.assert_any_call("before installation: no active user manager, checking the bus at login")
+            login = session.Login.__new__(session.Login)
+            login.desktop = False
+            # Even an existing socket name does not show that the bus answers.
+            (session.RUNTIME / "bus").touch()
+            active = [{"Type": "tty", "State": "active", "Id": "1", "Service": "sshd", "Class": "user"}]
+            quiet.return_value = subprocess.CompletedProcess([], 1, "", "No such file or directory")
+            with mock.patch.object(session, "logins", return_value=active), mock.patch.object(session, "manager", return_value="active"):
+                with self.assertRaisesRegex(session.Problem, "missing prerequisite.*user bus"):
+                    login.wait()
+
     def test_only_a_throwaway_debian_13_machine_may_be_used_up(self) -> None:
         here = {"GITHUB_ACTIONS": "true"}
         debian = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nVERSION_ID="13"\nID=debian\n'
@@ -3118,6 +3562,57 @@ class DebianSessionTests(unittest.TestCase):
             self.assertEqual(res["kind"], "server")
             self.assertEqual(res["checks"], ["logout", "linger", "restart", "encryption"])
 
+    def test_after_the_restart_only_the_build_from_before_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+
+            def build(name: str, commit: str) -> Path:
+                place = base / name
+                place.mkdir()
+                (place / "sandyard").write_text(f"#!/bin/sh\necho 'sandyard 0.5.0 ({commit})'\n", encoding="utf-8")
+                (place / "sandyard").chmod(0o755)
+                (place / "sandyard-wall").write_bytes(b"the same wall helper")
+                return place
+
+            # Two builds that fit together: only the source ID is another one.
+            first, second = build("v.first", "0123456789ab"), build("v.second", "ba9876543210")
+            launcher = base / "sandyard"
+            launcher.symlink_to(first / "sandyard")
+            place = base / "debian-session"
+            place.mkdir()
+            state = {"boot": "before", "keys": {}, "marker": "marker",
+                     **debian_session.installed_binary_info(first)}
+            (place / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+            def nothing_may_start() -> None:
+                raise AssertionError("the second half has started")
+
+            with mock.patch.multiple(debian_session, SANDYARD=launcher, PLACE=place, boot=lambda: "after",
+                                     without_kvm=lambda: None, start_server=nothing_may_start), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(debian_session.the_same_installation(state),
+                                 debian_session.installed_binary_info(first))
+                launcher.unlink()
+                launcher.symlink_to(second / "sandyard")
+                for part in (lambda: debian_session.the_same_installation(state), debian_session.after_restart):
+                    with self.assertRaisesRegex(debian_session.Problem,
+                                                "^another Sandyard is installed than before the restart: "):
+                        part()
+                # The change comes after the first check: the end writes no success.
+                success = base / "success.json"
+                with mock.patch.object(debian_session, "read", return_value='ID=debian\nVERSION_ID="13"\n'), \
+                        self.assertRaisesRegex(debian_session.Problem, "^another Sandyard is installed "):
+                    debian_session.write_session_result(state, success)
+                self.assertFalse(success.exists())
+                # Control: with the build from before, the success is written for it.
+                launcher.unlink()
+                launcher.symlink_to(first / "sandyard")
+                with mock.patch.object(debian_session, "read", return_value='ID=debian\nVERSION_ID="13"\n'):
+                    debian_session.write_session_result(state, success)
+                written = json.loads(success.read_text(encoding="utf-8"))
+                self.assertEqual((written["result"], written["commit"], written["sandyard_sha256"]),
+                                 ("passed", "0123456789ab", state["sandyard_sha256"]))
+
 
 class MultiSystemReleaseTests(unittest.TestCase):
     """Multi-system --auto, Debian session evidence, and whole-page comparisons."""
@@ -3239,7 +3734,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "time": when,
             "sandyard_sha256": sandyard_sha,
             "sandyard_wall_sha256": wall_sha,
-            "results": rows,
+            "archive_sha256": archive_of(self.repo),
+            "results": seen(rows),
         }
         if commit is not None:
             payload["commit"] = commit
@@ -3385,7 +3881,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "After a successful install, run these commands in the same terminal. "
             "On Ubuntu, repeat `sandyard setup` after every Sandyard update.\n\n"
             '```sh\nexport PATH="$HOME/.local/bin:$PATH"\n'
-            "if grep -qx 'ID=ubuntu' /etc/os-release; then sandyard setup; fi\n"
+            'if grep -qxE "ID=[\\"\']?ubuntu[\\"\']?" /etc/os-release; then sandyard setup; fi\n'
             "sandyard check\n```\n\n"
             "In a Git project on a branch with a commit, preview the access Claude Code would get.\n\n"
             "```sh\nsandyard run --dry-run claude\n```\n\n"
@@ -3413,6 +3909,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "| 4 | Person req two | passed, checked by a person |\n\n"
             "## Checksums (SHA-256)\n\n"
             f"Built from commit `{self.commit}`.\n\n"
+            "That commit is in the development history, which is not published. The public commit of this release "
+            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.\n\n"
             "| File | SHA-256 |\n"
             "| --- | --- |\n"
             f"| `sandyard-x86_64-linux.tar.gz` | `{arc_sha}` |\n"
@@ -3567,7 +4065,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "After a successful install, run these commands in the same terminal. "
             "On Ubuntu, repeat `sandyard setup` after every Sandyard update.\n\n"
             '```sh\nexport PATH="$HOME/.local/bin:$PATH"\n'
-            "if grep -qx 'ID=ubuntu' /etc/os-release; then sandyard setup; fi\n"
+            'if grep -qxE "ID=[\\"\']?ubuntu[\\"\']?" /etc/os-release; then sandyard setup; fi\n'
             "sandyard check\n```\n\n"
             "In a Git project on a branch with a commit, preview the access Claude Code would get.\n\n"
             "```sh\nsandyard run --dry-run claude\n```\n\n"
@@ -3606,6 +4104,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             f"| 4 | {self.PERSON_ROW} | passed, checked by a person |\n\n"
             "## Checksums (SHA-256)\n\n"
             f"Built from commit `{self.commit}`.\n\n"
+            "That commit is in the development history, which is not published. The public commit of this release "
+            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.\n\n"
             "| File | SHA-256 |\n"
             "| --- | --- |\n"
             f"| `sandyard-x86_64-linux.tar.gz` | `{arc_sha}` |\n"
@@ -4216,16 +4716,109 @@ class DebugDoorTests(unittest.TestCase):
     reads no planned stop and no test file. A test that waits for one is then red on every system.
     """
 
-    # They reach a door and pass with the installed program too, each with its reason.
+    # Each entry names the exact door hit(s) that pass with the installed program too, and why.
+    # Any other door hit on the same test still fails `test_each_test_that_needs_a_door_gets_the_debug_build`.
     WITHOUT_THE_DOOR = {
-        "check::whole_command": "the probe that hangs is extra: the held wall helper keeps a probe service there",
-        "four_yards::four_yards_together_isolated_and_clean": "the test GitHub is written only for ten yards",
-        "prove_ten::as_long_as_for_a_user[ignored]": "its plan is empty",
-        "keyroute::a_key_without_a_project_never_replaces_the_sign_in_silently": "it ends before any server",
-        "keyroute::a_skipped_key_is_neither_in_the_message_nor_in_the_yard": "it ends before any server",
-        "keyroute::the_program_refuses_a_key_without_a_project_and_can_skip_it_once": "it ends before any server",
-        "push_github::push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_state":
+        "check::whole_command": (
+            ("whole_command: base: fail",),
+            "the probe that hangs is extra: the held wall helper keeps a probe service there",
+        ),
+        "four_yards::four_yards_together_isolated_and_clean": (
+            ("test-github",),
+            "the test GitHub is written only for ten yards",
+        ),
+        "prove_ten::as_long_as_for_a_user[ignored]": (
+            ("whole_try: owner: fail",),
+            "its plan is empty",
+        ),
+        "keyroute::a_key_without_a_project_never_replaces_the_sign_in_silently": (
+            ("test-github",),
+            "it ends before any server",
+        ),
+        "keyroute::a_skipped_key_is_neither_in_the_message_nor_in_the_yard": (
+            ("test-github",),
+            "it ends before any server",
+        ),
+        "keyroute::the_program_refuses_a_key_without_a_project_and_can_skip_it_once": (
+            ("test-github",),
+            "it ends before any server",
+        ),
+        "model_run::ordinary_start_refuses_and_names_unpassed_combination": (
+            ("test-model",),
+            "plants test-model-passed to prove the ordinary build ignores it (not the test-model debug file)",
+        ),
+        "push_github::push_on_emits_f77_workflow_warnings_and_push_off_manages_project_and_yard_state": (
+            ("test-github",),
             "the test GitHub serves the library in the test program; the program refuses before any request",
+        ),
+        "orca_script::worker_stop_ends_a_yard_that_starts": (
+            ("stops_with_the_task: owner: fail",) * 3,
+            "uses Owner::with_patience (stand-in debug build) passed into stops_with_the_task",
+        ),
+        "orca_script::worker_stop_ends_a_yard_that_works": (
+            ("stops_with_the_task: owner: fail",) * 3,
+            "uses Owner::with_patience (stand-in debug build) passed into stops_with_the_task",
+        ),
+        "task::a_caller_that_stood_still_hears_the_exit_code": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "uses Owner::with_patience (stand-in debug build) and clears fail in a helper",
+        ),
+        "task::a_killed_caller_leaves_a_mark_at_the_end": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) in killed_at_once",
+        ),
+        "task::a_killed_caller_leaves_a_mark_before_the_command_begins": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) in killed_at_once",
+        ),
+        "task::a_killed_caller_leaves_a_mark_while_the_command_works": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) in killed_at_once",
+        ),
+        "task::a_killed_caller_leaves_a_mark_while_the_copy_is_made": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) in killed_at_once",
+        ),
+        "task::a_signal_at_any_time_of_the_start_leaves_nothing": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::a_task_stops_with_its_caller_at_its_end": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) passed into stops_with_the_caller",
+        ),
+        "task::a_task_stops_with_its_caller_while_it_starts": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "uses Owner::with_patience (stand-in debug build) passed into stops_with_the_caller",
+        ),
+        "task::a_task_stops_with_its_caller_while_it_works": (
+            ("the_next_task_leaves_nothing: owner: fail", "bring_to: owner: fail"),
+            "Moment::Working passes an empty fail plan in bring_to and the_next_task_leaves_nothing",
+        ),
+        "task::a_paused_waiter_cannot_commit_half_the_input": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::agent_output_file_cap_question_permissions_and_pruning": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::other_yards_three_numbers_for_each_not_known_cause_alone_and_beside_overlap": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::planted_orders_and_control_signs_stay_out_of_reports_and_visible_in_output_file": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::stand_in_example_check_run_outcome_and_every_ending": (
+            ("the_next_task_leaves_nothing: owner: fail",),
+            "only writes an empty fail plan in the_next_task_leaves_nothing",
+        ),
+        "task::stop_ends_a_run_that_nobody_waits_for": (
+            ("bring_to: owner: fail",),
+            "Moment::Working passes an empty fail plan in bring_to",
+        ),
     }
     # It only leaves out a wait for the disk, so a test is as right without it.
     ONLY_FASTER = {"SANDYARD_TEST_DISK"}
@@ -4269,28 +4862,51 @@ class DebugDoorTests(unittest.TestCase):
             found += sorted(door for door in self.doors if re.search(rf"\b{door}\b", text))
         # A planned stop lies in the file `fail` of the home of one owner: whose program reads it?
         for function in re.split(r"(?m)^(?=(?: *#\[[^\n]*\n)* *(?:pub(?:\(\w+\))? )?fn )", text):
+            fn_match = re.search(r"(?m)^ *(?:pub(?:\(\w+\))? )?fn (\w+)\b", function)
+            fn_name = fn_match.group(1) if fn_match else ""
             for owner in re.findall(r'(\w+)(?:\.base)?\s*\.(?:fail\(|join\("fail"\))', function):
                 made = rf"\b{owner}\b\)*\s*=\s*{stand_in}|\b{owner}: &Lab\b"
                 if not re.search(made, function):
-                    found.append(f"{owner}: fail")
+                    found.append(f"{fn_name}: {owner}: fail" if fn_name else f"{owner}: fail")
         return found
+
+    def unexpected_doors(self, test: str, doors: list[str] | None = None) -> list[str]:
+        found = self.needs_a_door(test) if doors is None else doors
+        allowed = self.WITHOUT_THE_DOOR.get(test, ((), ""))[0]
+        return sorted((Counter(found) - Counter(allowed)).elements())
 
     def test_each_test_that_needs_a_door_gets_the_debug_build(self) -> None:
         self.assertTrue({"test-memory", "test-github", "test-routes"} <= self.doors)
         wrong = {
-            test: doors
+            test: extra
             for test in sorted(self.tests)
-            if test not in self.WITHOUT_THE_DOOR and not release_run.uses_debug_build(test)
-            and (doors := self.needs_a_door(test))
+            if not release_run.uses_debug_build(test)
+            and (extra := self.unexpected_doors(test))
         }
         self.assertEqual(wrong, {}, "name these in uses_debug_build of run.py, or say here why not")
 
     def test_each_exception_is_still_one(self) -> None:
-        for test in self.WITHOUT_THE_DOOR:
+        for test, (allowed, reason) in self.WITHOUT_THE_DOOR.items():
             with self.subTest(test=test):
                 self.assertIn(test, self.tests)
                 self.assertFalse(release_run.uses_debug_build(test))
-                self.assertTrue(self.needs_a_door(test))
+                self.assertTrue(allowed)
+                self.assertTrue(reason)
+                self.assertEqual(Counter(self.needs_a_door(test)), Counter(allowed))
+
+    def test_an_unexpected_door_on_an_exempted_test_is_flagged(self) -> None:
+        test = "task::a_caller_that_stood_still_hears_the_exit_code"
+        allowed = list(self.WITHOUT_THE_DOOR[test][0])
+        self.assertEqual(self.unexpected_doors(test, allowed), [])
+        self.assertEqual(self.unexpected_doors(test, [*allowed, "test-memory"]), ["test-memory"])
+        self.assertEqual(
+            self.unexpected_doors(test, [*allowed, "a_caller_that_stood_still_hears_the_exit_code: owner: fail"]),
+            ["a_caller_that_stood_still_hears_the_exit_code: owner: fail"],
+        )
+        self.assertEqual(
+            self.unexpected_doors(test, [*allowed, allowed[0]]),
+            [allowed[0]],
+        )
 
 
 def start(name: str, digest: str, starts: int = 1) -> dict[str, object]:
@@ -4408,6 +5024,23 @@ class ReleaseRunProgramTests(unittest.TestCase):
         self.assertIn(f"grep -aho '{pattern}'", (ROOT / "packaging" / "archive.sh").read_text(encoding="utf-8"))
         self.assertRegex(release_run.FAILING_PROGRAM, pattern)
 
+    def test_the_archive_that_it_builds_has_the_time_of_the_commit(self) -> None:
+        asked: list[dict[str, str] | None] = []
+
+        def run(cmd: list[str], *, env: dict[str, str] | None = None, **_words: object):
+            asked.append(env)
+            return subprocess.CompletedProcess(cmd, 0, "target/release-archive/sandyard-x86_64-linux.tar.gz\n")
+
+        with mock.patch.object(release_run, "run", run), mock.patch.object(release_run.shutil, "rmtree"), \
+                mock.patch.dict(os.environ, SOURCE_DATE_EPOCH="1700000100"):
+            release_run.build_archive()
+            path = os.environ["PATH"]
+        [env] = asked
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertNotIn("SOURCE_DATE_EPOCH", env)
+        self.assertEqual(env["PATH"], path)
+
     def test_the_sums_come_from_the_archive_itself(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
             base = Path(folder)
@@ -4519,9 +5152,15 @@ class ReleaseRunResultTests(unittest.TestCase):
         "source": ":",
         "plays": 'cp "$0" "$PLACE/played"; PLAYED=1 "$PLACE/played"',
         "breaks": "exit 1",
+        "skips": "echo SKIPPED",
+        "stands": 'mkdir -p "$PLACE/other" && cp "$PLACE/../stand-in" "$PLACE/other/sandyard" && "$PLACE/other/sandyard"',
         # As the test of two ends says it, which it may only with the switch of run.py.
         "misses": '[ -z "$SANDYARD_TEST_SAME_TENTH_MAY_MISS" ] || '
                   "echo 'NOT SHOWN: same tenth not reached, smallest gap 173 ms'",
+        "fraction": "echo 'NOT SHOWN: same tenth not reached, smallest gap 100.5 ms'",
+        "oomd": "echo 'NOT SHOWN: unguarded turn skipped because systemd-oomd is active for this user'",
+        "oomd_unknown": "echo 'NOT SHOWN: unguarded turn skipped because systemd-oomd state could not be read'",
+        "other_not_shown": "echo 'NOT SHOWN: something else'",
     }
 
     def setUp(self) -> None:
@@ -4573,7 +5212,7 @@ class ReleaseRunResultTests(unittest.TestCase):
 
         def run(cmd: list[str], **words: object) -> subprocess.CompletedProcess[str]:
             # Nothing here may change this computer.
-            if cmd[0] in ("sudo", "bash") or cmd[-1] == "setup":
+            if cmd[0] in ("sudo", "bash", "ip") or cmd[-1] == "setup":
                 return subprocess.CompletedProcess(cmd, 0, "")
             return real_run(cmd, **words)
 
@@ -4582,13 +5221,23 @@ class ReleaseRunResultTests(unittest.TestCase):
                                   door_helper_for_system=lambda _os_id, wall: self.helper or wall,
                                   detect_system=lambda: ("Test", "ubuntu", "24.04", "7", "x86_64"),
                                   read_sandyard_version=lambda _sandyard: (VERSION, "0123456789ab"),
+                                  verify_test_launcher_matches_archive=lambda *_a, **_k: None,
                                   has_active_graphical_session=lambda _uid: False,
                                   start_user_session=lambda: None, stop_user_session=lambda _handle: None),
-              mock.patch.object(release_run.time, "sleep"), redirect_stdout(io.StringIO())):
+              mock.patch.object(release_run.time, "sleep"), redirect_stdout(io.StringIO()) as printed):
             code = release_run.check_installed(
                 release_run.argparse.Namespace(out=out, repeat_without_sandyard=repeat), rows, self.bins, self.place,
                 self.base / "originals", self.installed, "the sum of the archive", Seen())
+        # A setup failure can stop the run before either the table or the results file exists.
+        self.table = printed.getvalue().partition("\nRequirement")[2]
         return code, json.loads(out.read_text(encoding="utf-8"))
+
+    def test_a_failure_after_a_skip_names_both_tests_in_the_final_table(self) -> None:
+        code, said = self.check("a::skips,a::breaks")
+        [row] = said["results"]
+        self.assertEqual((code, row["result"]), (1, "failed"))
+        self.assertEqual(row["detail"], "a::skips: SKIPPED; a::breaks: exit 1")
+        self.assertIn(row["detail"], self.table)
 
     def test_the_results_say_for_each_test_what_it_started(self) -> None:
         archive, built = release_run.sha256(self.installed[0]), release_run.sha256(self.built[0])
@@ -4621,13 +5270,426 @@ class ReleaseRunResultTests(unittest.TestCase):
         [row] = said["results"]
         self.assertEqual((code, row["result"]), (0, "passed"))
         self.assertEqual(row["not_shown"], ["same tenth not reached, smallest gap 173 ms"])
+        line = "not shown on this system: " + row["not_shown"][0]
+        self.assertIn(line, self.table)
+        self.assertIn("passed", self.table.split(line)[0])
         self.assertNotIn("not_shown", self.check("a::source")[1]["results"][0])
+        self.assertNotIn("not shown on this system:", self.table)
+
+    def test_a_fraction_of_a_millisecond_survives_the_table_and_json(self) -> None:
+        code, said = self.check("a::fraction")
+        [row] = said["results"]
+        self.assertEqual((code, row["result"]), (0, "passed"))
+        gap = "same tenth not reached, smallest gap 100.5 ms"
+        self.assertEqual(row.get("not_shown"), [gap])
+        self.assertIn(gap, self.table)
+
+    def test_an_active_oomd_not_shown_line_survives_and_unknown_ones_are_ignored(self) -> None:
+        for test_name, reason in (
+            ("a::oomd", "unguarded turn skipped because systemd-oomd is active for this user"),
+            ("a::oomd_unknown", "unguarded turn skipped because systemd-oomd state could not be read"),
+        ):
+            code, said = self.check(test_name)
+            [row] = said["results"]
+            self.assertEqual((code, row["result"]), (0, "passed"))
+            self.assertEqual(row.get("not_shown"), [reason])
+            self.assertIn(f"not shown on this system: {reason}", self.table)
+
+        code2, said2 = self.check("a::other_not_shown")
+        [row2] = said2["results"]
+        self.assertEqual((code2, row2["result"]), (0, "passed"))
+        self.assertNotIn("not_shown", row2)
+        self.assertNotIn("not shown on this system:", self.table)
 
     def test_a_run_that_nobody_watched_is_no_success(self) -> None:
         code, said = self.check("a::starts", sees=False)
         self.assertEqual((code, said["results"][0]["result"]), (1, "passed"))
         self.assertEqual(said["results"][0]["runs"][0]["started"], "unknown")
         self.assertEqual(self.check("a::starts")[0], 0)
+
+    def test_the_page_counts_a_test_only_when_its_start_was_seen(self) -> None:
+        archive, wall = (release_run.sha256(path) for path in self.installed[:2])
+        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
+                                     "", "", "", "")
+        table = [release.Requirement("Row", ("a::starts",), False, "")]
+        nobody = release.PersonResults("tested", {})
+        results = self.base / "results.json"
+        self.assertEqual(self.check("a::starts")[0], 0)
+        self.assertEqual(release.validate_results(table, built, release.parse_auto_results(results), nobody), [])
+        self.assertEqual(self.check("a::starts", sees=False)[0], 1)
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.validate_results(table, built, release.parse_auto_results(results), nobody)
+        self.assertEqual(ctx.exception.problems, [
+            "automated result: nobody saw which program a::starts started "
+            "(run tests/release/run.py again on Test): Row"])
+        # As a results file without the runs, or with a run that says nothing.
+        for runs in (None, [], [{"test": "a::starts"}], [{"test": "a::other", "started": "archive"}]):
+            said = json.loads(results.read_text(encoding="utf-8"))
+            said["results"][0]["runs"] = runs
+            results.write_text(json.dumps(said), encoding="utf-8")
+            with self.subTest(runs=runs), self.assertRaises(release.ReleaseError) as ctx:
+                release.validate_results(table, built, release.parse_auto_results(results), nobody)
+            self.assertEqual(ctx.exception.problems, [
+                "automated result does not say which program a::starts started "
+                "(run tests/release/run.py again on Test): Row"])
+
+    def test_the_page_counts_only_the_starts_of_a_good_run(self) -> None:
+        archive, wall = (release_run.sha256(path) for path in self.installed[:2])
+        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
+                                     "", "", "", "")
+        table = [release.Requirement("Row", ("a::starts",), False, "")]
+        nobody = release.PersonResults("tested", {})
+        results = self.base / "results.json"
+        self.assertEqual(self.check("a::starts")[0], 0)
+        written = json.loads(results.read_text(encoding="utf-8"))
+        again = "(run tests/release/run.py again on Test): Row"
+
+        def page(started: list[str], test_build: list[str]) -> list[str]:
+            said = json.loads(json.dumps(written))
+            row = said["results"][0]
+            row["runs"] = [row["runs"][0] | {"started": word} for word in started]
+            row["test_build"] = test_build
+            results.write_text(json.dumps(said), encoding="utf-8")
+            try:
+                release.validate_results(table, built, release.parse_auto_results(results), nobody)
+            except release.ReleaseError as e:
+                return e.problems
+            return []
+
+        for started, test_build in [(["archive"], []), (["none"], []), (["wall_only"], []),
+                                    (["test_program"], []), (["debug_build"], ["a::starts"]),
+                                    (["archive"], ["a::starts"])]:
+            with self.subTest(started=started, test_build=test_build):
+                self.assertEqual(page(started, test_build), [])
+        for started, test_build in [(["debug_build"], []), (["mixed"], []), (["mixed"], ["a::starts"]),
+                                    (["other"], []), (["failing_program"], []), (["failing_program"], ["a::starts"]),
+                                    (["archive_wall"], []), (["anything"], [])]:
+            with self.subTest(started=started, test_build=test_build):
+                self.assertEqual(page(started, test_build), [
+                    f"automated result: a::starts started {started[0]!r}, which a release does not count {again}"])
+        # A second entry of the same test hides nothing.
+        for started in (["unknown", "archive"], ["archive", "unknown"], ["archive", "archive"]):
+            with self.subTest(started=started):
+                self.assertEqual(page(started, []), [f"automated result names a::starts more than once in its runs {again}"])
+
+    def test_only_the_named_stand_in_of_a_test_is_no_other_sandyard(self) -> None:
+        archive, wall = (release_run.sha256(path) for path in self.installed[:2])
+        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
+                                     "", "", "", "")
+        table = [release.Requirement("Row", ("a::stands",), False, "")]
+        nobody = release.PersonResults("tested", {})
+        stand_in = self.script("stand-in", "# no Sandyard")
+        another = self.script("another", "# another program")
+
+        def page(named: dict[str, tuple[tuple[str, Path | bytes], ...]]) -> tuple[str, list[str]]:
+            with mock.patch.dict(release_run.STAND_INS, named, clear=True):
+                said = self.check("a::stands")[1]
+            started = said["results"][0]["runs"][0]["started"]
+            try:
+                release.validate_results(table, built, release.parse_auto_results(self.base / "results.json"), nobody)
+            except release.ReleaseError as e:
+                return started, e.problems
+            return started, []
+
+        for named in ({"a::stands": (("sandyard", stand_in),)}, {"a::stands": (("sandyard", stand_in.read_bytes()),)}):
+            with self.subTest(named=named):
+                self.assertEqual(page(named), ("none", []))
+        refused = ["automated result: a::stands started 'other', which a release does not count "
+                   "(run tests/release/run.py again on Test): Row"]
+        for named in ({}, {"a::starts": (("sandyard", stand_in),)}, {"a::stands": (("sandyard", another),)},
+                      {"a::stands": (("sandyard-0.2", stand_in),)}):
+            with self.subTest(named=named):
+                self.assertEqual(page(named), ("other", refused))
+
+    def test_every_stand_in_of_the_table_counts_and_no_other_start(self) -> None:
+        """Each start under the name of Sandyard that the tests of the table make with something else, as the
+        watcher sees it, and the page of the results with them."""
+        fake = lambda version: release_run.installer_fake("sandyard", version)  # noqa: E731
+        bash = Path("/usr/bin/bash")
+        seen = {
+            "install::a_changed_byte_is_refused_before_anything_is_started": [("sandyard", fake("new"))],
+            "install::nothing_changes_while_a_yard_runs": [("sandyard", bash), ("sandyard", fake("new"))],
+            "upgrade::nothing_older_may_still_work": [("sandyard-0.2", bash)],
+        }
+        starter = b'#!/bin/sh\nshift\nexec "$@"\n'
+        ask = b'#!/bin/sh\n[ "$1" = ls ] && exec cat "${0%/bin/*}/listed"\nexec cat "${0%/bin/*}/said"\n'
+        gone = b'#!/bin/sh\nrm "$0"\nexec cat "${0%/bin/*}/said"\n'
+        seen.update({f"doorway::{test}": [("sandyard", starter)] for test in (
+            "the_keys_of_the_owner_are_out_of_reach", "the_names_of_the_keys_are_out_of_reach",
+            "the_files_of_a_preset_are_protected_in_a_whole_yard", "exactly_the_files_of_the_plan_stay_open",
+            "an_empty_list_lets_no_packet_out", "one_allowed_name_opens_one_port_and_not_the_address",
+            "the_port_dies_with_the_filter", "yards_at_the_same_time_keep_their_own_filter")})
+        seen["orca_script::an_unknown_name_inside_a_fact_does_not_reach_the_report"] = [("sandyard", ask), ("sandyard", gone)]
+        seen["orca_script::an_end_without_a_known_result_is_still_an_end"] = [("sandyard", ask)]
+        self.assertEqual(set(release_run.STAND_INS), set(seen))
+        # The text of each stand-in matches what the Rust test writes.
+        install = (ROOT / "tests/install.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            '"#!/bin/sh\\necho {name} of {version} >>\\"$HOME/started\\"\\n\\\n'
+            '         [ \\"$1\\" != delete ] || . \\"$HOME/answers\\"\\n# GLIBC_2.34\\n"', install)
+        self.assertEqual(fake("new"), b'#!/bin/sh\necho sandyard of new >>"$HOME/started"\n'
+                                      b'[ "$1" != delete ] || . "$HOME/answers"\n# GLIBC_2.34\n')
+        doorway = (ROOT / "tests/doorway.rs").read_text(encoding="utf-8")
+        self.assertIn('helpers::write(&starter, "#!/bin/sh\\nshift\\nexec \\"$@\\"\\n", 0o700);', doorway)
+        orca = (ROOT / "tests/orca_script.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            'let pretend = "#!/bin/sh\\n[ \\"$1\\" = ls ] && exec cat \\"${0%/bin/*}/listed\\"\\n'
+            'exec cat \\"${0%/bin/*}/said\\"\\n";',
+            orca,
+        )
+        self.assertIn(
+            'let gone = "#!/bin/sh\\nrm \\"$0\\"\\nexec cat \\"${0%/bin/*}/said\\"\\n";',
+            orca,
+        )
+        upgrade = (ROOT / "tests/upgrade.rs").read_text(encoding="utf-8")
+        self.assertIn("cp /usr/bin/bash sandyard-0.2", upgrade)
+        tests = {t.strip() for _req, cell, _tags in release_run.load_table(release_run.TABLE) for t in cell.split(",")}
+        archive, wall = "a" * 64, "b" * 64
+        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "c" * 64, archive, wall, "", "", "", "")
+        nobody = release.PersonResults("tested", {})
+
+        def page(test: str, starts: list[tuple[str, Path | bytes]]) -> tuple[str, list[str]]:
+            found = [start("run-123", "t"), start("sandyard", archive)]
+            for name, made in starts:
+                digest = release_run.sha256(made) if isinstance(made, Path) else hashlib.sha256(made).hexdigest()
+                found.append(start(name, digest))
+            programs = release_run.name_programs(found, {archive: "archive"}, "run-123", "t",
+                                                 release_run.stand_ins_of(test))
+            started = release_run.what_started(programs)
+            row = {"requirement": "Row", "result": "passed", "tests": [test], "test_build": [], "detail": "passed",
+                   "runs": [{"test": test, "result": "passed", "started": started, "programs": programs}]}
+            results = Path(self.tmp.name) / "page.json"
+            write_auto(results, sandyard_sha=archive, wall_sha=wall, rows=[row], archive_sha="c" * 64)
+            try:
+                release.validate_results([release.Requirement("Row", (test,), False, "")], built,
+                                         release.parse_auto_results(results), nobody)
+            except release.ReleaseError as e:
+                return started, e.problems
+            return started, []
+
+        for test, starts in seen.items():
+            with self.subTest(test=test):
+                self.assertIn(test, tests)
+                self.assertEqual(page(test, starts), ("archive", []))
+                # One more start under the name of Sandyard that nobody has named.
+                for more in [("sandyard", b"another program"), ("sandyard", fake("old")),
+                             ("sandyard-0.2", fake("new")), ("sandyard", Path("/usr/bin/env"))]:
+                    started, problems = page(test, [*starts, more])
+                    self.assertEqual(started, "mixed", more)
+                    self.assertEqual(problems, [f"automated result: {test} started 'mixed', which a release does not "
+                                                "count (run tests/release/run.py again on Ubuntu 24.04.2 LTS): Row"])
+
+    def test_no_table_test_writes_an_unlisted_sandyard_stand_in(self) -> None:
+        """Scan every integration test in requirements.tsv and its file-local helpers so any test
+        that writes, copies, or mounts a stand-in named sandyard* fails here before a release."""
+        def mask_strings_and_comments(text: str) -> str:
+            out: list[str] = []
+            i, n = 0, len(text)
+            while i < n:
+                c = text[i]
+                if c == "/" and i + 1 < n and text[i + 1] == "/":
+                    while i < n and text[i] != "\n":
+                        out.append(" ")
+                        i += 1
+                elif c == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth = 1
+                    out.append("  ")
+                    i += 2
+                    while i < n and depth > 0:
+                        if text[i:i + 2] == "/*":
+                            depth += 1
+                            out.append("  ")
+                            i += 2
+                        elif text[i:i + 2] == "*/":
+                            depth -= 1
+                            out.append("  ")
+                            i += 2
+                        else:
+                            out.append("\n" if text[i] == "\n" else " ")
+                            i += 1
+                elif (c == "r" or (c == "b" and i + 1 < n and text[i + 1] == "r")) and (
+                    i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+                ):
+                    j = i + (2 if c == "b" else 1)
+                    hashes = 0
+                    while j < n and text[j] == "#":
+                        hashes += 1
+                        j += 1
+                    if j < n and text[j] == '"':
+                        out.append(" " * (j - i + 1))
+                        i = j + 1
+                        end_tok = '"' + "#" * hashes
+                        while i < n and not text.startswith(end_tok, i):
+                            out.append("\n" if text[i] == "\n" else " ")
+                            i += 1
+                        if i < n:
+                            out.append(" " * len(end_tok))
+                            i += len(end_tok)
+                    else:
+                        out.append(c)
+                        i += 1
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    while i < n and text[i] != '"':
+                        if text[i] == "\\" and i + 1 < n:
+                            out.append("\n" if text[i + 1] == "\n" else "  ")
+                            i += 2
+                        else:
+                            out.append("\n" if text[i] == "\n" else " ")
+                            i += 1
+                    if i < n:
+                        out.append(" ")
+                        i += 1
+                elif c == "'" and i + 2 < n and (text[i + 1] == "\\" or text[i + 2] == "'"):
+                    out.append(" ")
+                    i += 1
+                    if i < n and text[i] == "\\":
+                        out.append(" ")
+                        i += 1
+                    while i < n and text[i] != "'" and text[i] != "\n":
+                        out.append(" ")
+                        i += 1
+                    if i < n and text[i] == "'":
+                        out.append(" ")
+                        i += 1
+                else:
+                    out.append(c)
+                    i += 1
+            return "".join(out)
+
+        def parse_fns(text: str) -> dict[str, str]:
+            masked = mask_strings_and_comments(text)
+            fns: dict[str, str] = {}
+            pat = re.compile(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
+            for m in pat.finditer(masked):
+                name = m.group(1)
+                brace = masked.find("{", m.end())
+                semi = masked.find(";", m.end())
+                if brace == -1 or (semi != -1 and semi < brace):
+                    continue
+                depth, i = 0, brace
+                while i < len(masked):
+                    if masked[i] == "{":
+                        depth += 1
+                    elif masked[i] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            body = text[m.start():i + 1]
+                            fns[name] = fns.get(name, "") + "\n" + body
+                            break
+                    i += 1
+            return fns
+
+        def stand_in_reasons(mod: str, body: str) -> list[str]:
+            code = re.sub(r"(?m)^\s*//.*$", "", body)
+            reasons: list[str] = []
+            if re.search(r"\.program\([^)]*sandyard", code):
+                reasons.append("program(*sandyard*)")
+            if re.search(r"\bexecutable\([^)]*sandyard", code):
+                reasons.append("executable(*sandyard*)")
+            if ("STARTER[0]" in code or '"/run/sandyard/sandyard"' in code) and "helpers::write" in code:
+                reasons.append("starter script at STARTER[0]")
+            if re.search(r"cp\s+/usr/bin/\S+\s+sandyard", code):
+                reasons.append("cp /usr/bin/* sandyard*")
+            if re.search(r'(?:fs::copy|helpers::install)\(\s*(?:Path::new\()?"/usr/bin/', code) and "sandyard" in code:
+                reasons.append("copy/install /usr/bin/* -> sandyard*")
+            # Catch direct or variable-bound writes/creates of a file named sandyard*
+            # (e.g. `std::fs::write(dir.join("sandyard"), "#!/bin/sh\n...")` or
+            # `let p = dir.join("sandyard"); fs::write(&p, ...)`), excluding known non-executable
+            # paths (apparmor rule, directories, wall/data files) and install.rs archive fixtures.
+            non_exec = re.compile(
+                r"(?:^|/)(?:\.config/sandyard|apparmor(?:\.d)?/sandyard|(?:config|share|state|runtime)/sandyard|"
+                r"sandyard-(?:wall|import|orders|prove|review|test|calls|arm|setup|offline|model|round|secret|"
+                r"f\d+|marked|no-|key-|x86_64|aarch64|run|held|probe|foreign|new)|"
+                r"sandyard\.(?:slice|service|toml|json|out|err|lock|new))$"
+            )
+            path_lit = r'"((?:[^"\n]*/)?sandyard(?:-[a-zA-Z0-9._-]+)?)"'
+            write_call = r"\b(?:(?:std::)?fs::write|helpers::write|File::create)\s*\("
+            skip_install_fixture = mod == "install" and "fn fake(" not in code and "release(" in code
+            if not skip_install_fixture:
+                for m in re.finditer(rf"{write_call}[^;]*?{path_lit}", code):
+                    if not non_exec.search(m.group(1)):
+                        reasons.append(f"writes stand-in {m.group(1)}")
+                        break
+                else:
+                    for m in re.finditer(
+                        rf"\blet\s+(?:mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*[^;]*?"
+                        rf"(?:\.join|Path::new|PathBuf::from)\s*\(\s*{path_lit}",
+                        code,
+                    ):
+                        var, name = m.group(1), m.group(2)
+                        if non_exec.search(name) or "ensure_private_dir" in m.group(0):
+                            continue
+                        if re.search(rf"{write_call}\s*&?\s*{re.escape(var)}\b", code):
+                            reasons.append(f"writes stand-in {name}")
+                            break
+            if mod == "install" and "release(" in code and ("home.command(home.link())" in code or "home.remove()" in code):
+                reasons.append("runs installed fake sandyard")
+            return reasons
+
+        # Also scan tests/helpers/*.rs so a stand-in hidden in a shared helper is caught too.
+        helper_fns: dict[str, str] = {}
+        for helper_path in sorted((ROOT / "tests/helpers").glob("*.rs")):
+            for fn, body in parse_fns(helper_path.read_text(encoding="utf-8")).items():
+                helper_fns[fn] = helper_fns.get(fn, "") + "\n" + body
+        helper_creators = {fn: r for fn, body in helper_fns.items() if (r := stand_in_reasons("helpers", body))}
+
+        by_mod: dict[str, set[str]] = {}
+        for _req, cell, _tags in release_run.load_table(release_run.TABLE):
+            if cell.startswith("needs a person:"):
+                continue
+            for item in (t.strip() for t in cell.split(",") if t.strip()):
+                if not item.startswith("lib::"):
+                    mod, fn = item.split("::", 1)
+                    by_mod.setdefault(mod, set()).add(fn.removesuffix("[ignored]"))
+
+        found: dict[str, dict[str, list[str]]] = {}
+        for mod, tests in sorted(by_mod.items()):
+            path = ROOT / "tests" / f"{mod}.rs"
+            if not path.exists():
+                path = ROOT / "tests" / mod / "main.rs"
+            self.assertTrue(path.exists(), f"missing test file for {mod}")
+            fns = parse_fns(path.read_text(encoding="utf-8"))
+            creators = {**helper_creators, **{fn: r for fn, body in fns.items() if (r := stand_in_reasons(mod, body))}}
+            if not creators:
+                continue
+            all_fns = {**helper_fns, **fns}
+            calls = {fn: set(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", body)) & set(all_fns) - {fn}
+                     for fn, body in all_fns.items()}
+            for t in sorted(tests):
+                fn_name = t.split("::")[-1]
+                self.assertIn(fn_name, fns, f"{mod}::{t} not found in {path}")
+                seen_fns: set[str] = set()
+                stack = [fn_name]
+                hit: dict[str, list[str]] = {}
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen_fns:
+                        continue
+                    seen_fns.add(cur)
+                    if cur in creators:
+                        hit[cur] = creators[cur]
+                    stack.extend(calls.get(cur, ()))
+                if hit:
+                    found[f"{mod}::{t}"] = hit
+
+        missing = sorted(set(found) - set(release_run.STAND_INS))
+        extra = sorted(set(release_run.STAND_INS) - set(found))
+        self.assertEqual(missing, [], f"table tests create stand-in sandyard* not listed in STAND_INS: "
+                                      f"{ {k: found[k] for k in missing} }")
+        self.assertEqual(extra, [], f"STAND_INS lists tests not detected as stand-in creators: {extra}")
+
+    def test_timeout_overrides_stay_honest(self) -> None:
+        self.assertEqual(release_run.test_timeout("prove-0123", "a_broken_control_or_a_missing_wall_is_never_held"), 600)
+        self.assertEqual(release_run.test_timeout("prove-0123", "a_user_sees_what_holds_today_and_nothing_of_theirs_changes"), 300)
+        self.assertEqual(release_run.test_timeout("prove_ten-0123", "as_long_as_for_a_user"), 660)
+        self.assertEqual(release_run.test_timeout("four_yards-0123", "ten_yards_together_isolated_and_clean"), 900)
+        self.assertEqual(release_run.test_timeout("live-0123", "other_test"), 300)
+
+    def test_net_lock_lives_in_var_tmp_for_arch(self) -> None:
+        # /run/lock is root-owned (0755) on Arch; /var/tmp is writable by non-root on Arch, Debian and Ubuntu.
+        self.assertEqual(DEFAULT_NET_LOCK, Path("/var/tmp/sandyard-release-net.lock"))
 
     def test_a_test_that_started_sandyard_and_passes_without_it_is_no_success(self) -> None:
         for tests, code in [("a::ignores", 1), ("keyroute::ignores", 1), ("a::starts", 0), ("a::source,a::plays", 0)]:
@@ -4676,6 +5738,1506 @@ class ReleaseRunResultTests(unittest.TestCase):
         self.assertEqual(release_run.sha256(self.place / "sandyard"), release_run.sha256(self.installed[0]))
         code, said = self.check(tests, repeat=["a::starts,a::source"])
         self.assertEqual((code, len(said["repeated_without_sandyard"])), (0, 2))
+
+
+# Pretend tools for the C library of the Arm64 archive. The variable FAULT makes one of them fail or give the wrong thing.
+ARM64_LIBRARY_TOOLS = {
+    # As the real one: it looks into the folders after -B, and says only the name when it finds nothing.
+    "aarch64-linux-gnu-gcc": """
+        case "$*" in
+        -dumpversion) [ "${FAULT:-}" = gcc-14 ] && echo 14 || echo 13; exit ;;
+        --version) echo 'aarch64-linux-gnu-gcc (Ubuntu 13.3.0) 13.3.0'; exit ;;
+        esac
+        for arg in "$@"; do case $arg in -print-file-name=*) name=${arg#*=} ;; esac; done
+        for arg in "$@"; do case $arg in -B*) [ ! -e "${arg#-B}$name" ] || { echo "${arg#-B}$name"; exit; } ;; esac; done
+        echo "$name"
+        """,
+    "apt-get": """
+        echo "$*" >>"$TOOLS/apt-calls"; cp "$APT_CONFIG" "$TOOLS/apt.conf"
+        cp "$(sed -n 's/^Dir::Etc::sourcelist "\\(.*\\)";$/\\1/p' "$APT_CONFIG")" "$TOOLS/sources.list"
+        case "$2:${FAULT:-}" in
+        update:unsigned) echo 'E: The repository is not signed.' >&2; exit 100 ;;
+        update:*) exit 0 ;;
+        download:no-package) echo 'E: Unable to locate package libc6-dev' >&2; exit 100 ;;
+        esac
+        version=2.39-0ubuntu8.14
+        [ "${FAULT:-}" != old ] || version=2.39-0ubuntu8
+        [ "${FAULT:-}" != cross ] || version=2.39-0ubuntu8cross1
+        shift 2
+        for package in "$@"; do echo "$version" >"${package}_${version}_arm64.deb"; done
+        [ "${FAULT:-}" != nothing ] || rm libc6-dev_*
+        [ "${FAULT:-}" != two ] || echo "$version" >libc6-dev_1_arm64.deb
+        """,
+    "dpkg-deb": """
+        [ "$1" != --field ] || { cat "$2"; exit; }
+        dir=$(mktemp -d); lib=$dir/usr/lib/aarch64-linux-gnu; gcc=$dir/usr/lib/gcc/aarch64-linux-gnu/13; mkdir -p "$lib" "$gcc"
+        case $2 in
+        */libc6-dev_*) (cd "$lib" && touch libc.a libm.a rcrt1.o Scrt1.o crti.o crtn.o libc.so libm.so) ;;
+        */libc6_*) touch "$lib/ld-linux-aarch64.so.1" ;;
+        */libgcc-13-dev_*) (cd "$gcc" && touch libgcc.a libgcc_eh.a crtbeginS.o crtendS.o libgcc_s.so) ;;
+        */libgcc-s1_*) touch "$lib/libgcc_s.so.1" ;;
+        esac
+        [ "${FAULT:-}" != "${2##*/}" ] || rm -r "$dir/usr"/*
+        tar -c -C "$dir" .; rm -r "$dir"
+        """,
+}
+
+
+def write_arm64_library_tools(tools: Path) -> None:
+    for name, text in ARM64_LIBRARY_TOOLS.items():
+        (tools / name).write_text(f"#!/bin/sh\nset -eu\nTOOLS={shlex.quote(str(tools))}\n{textwrap.dedent(text)}", encoding="utf-8")
+        (tools / name).chmod(0o755)
+
+
+class Arm64TrialArchiveTests(unittest.TestCase):
+    """Tests for Arm64 trial archives, release.py Arm64-switch refusal, and Arm64 agent pins."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="test-arm64-trial-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = make_fixture_repo(self.base)
+        self.table = self.repo / "tests" / "release" / "requirements.tsv"
+        self.ubuntu = write_os_release(self.base / "ubuntu-release")
+
+    def _pack_custom(
+        self,
+        *,
+        sandyard: bytes = PRETEND_SANDYARD,
+        wall: bytes = PRETEND_WALL,
+        nono: str = f"0.83.0 {PRETEND_NONO_SHA}\n",
+        pixi: str = f"0.87.0 {PRETEND_PIXI_SHA}\n",
+        licences: str = "Third-party licences for Sandyard (x86_64-unknown-linux-gnu)\n\nMIT\n",
+        archive_name: str = release.ARCHIVE_NAME,
+    ) -> tuple[bytes, bytes]:
+        buf = io.BytesIO()
+        files = {
+            "LICENSE": b"Apache-2.0\n",
+            "README.md": b"# Sandyard\n",
+            "THIRD-PARTY-LICENSES.txt": licences.encode("utf-8"),
+            "nono-needed": nono.encode("utf-8"),
+            "pixi-needed": pixi.encode("utf-8"),
+            "sandyard": sandyard,
+            "sandyard-wall": wall,
+        }
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name in sorted(files):
+                data = files[name]
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mtime = 1700000000
+                tf.addfile(info, io.BytesIO(data))
+        arc_bytes = buf.getvalue()
+        sum_bytes = f"{hashlib.sha256(arc_bytes).hexdigest()}  {archive_name}\n".encode("utf-8")
+        return arc_bytes, sum_bytes
+
+    def test_release_refuses_arm64_switch_in_env_and_in_archive(self) -> None:
+        commit = head(self.repo)
+        # Positive control: clean x86_64 archive passes inspect_archive.
+        good_arc, good_sum = self._pack_custom()
+        built = release.inspect_archive(good_arc, good_sum, commit)
+        self.assertEqual(built.commit, commit)
+
+        # Positive control: clean x86_64 ELF binary with off-state mark passes inspect_archive.
+        x86_elf_base = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (62).to_bytes(2, "little") + b"\x00" * 44
+        x86_elf = x86_elf_base + release.ARM64_SWITCH_OFF_MARK
+        x86_elf_on = x86_elf_base + release.ARM64_SWITCH_ON_MARK
+        arm_elf = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 44 + release.ARM64_SWITCH_ON_MARK
+        good_elf_arc, good_elf_sum = self._pack_custom(sandyard=x86_elf, wall=x86_elf_base)
+        release.inspect_archive(good_elf_arc, good_elf_sum, commit)
+
+        # Red check without any sidecar .build-info file: an x86_64 archive whose binary carries
+        # ARM64_SWITCH_ON_MARK (or omits ARM64_SWITCH_OFF_MARK) is refused from the binary itself.
+        on_elf_arc, on_elf_sum = self._pack_custom(sandyard=x86_elf_on, wall=x86_elf_base)
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.inspect_archive(on_elf_arc, on_elf_sum, commit)
+        self.assertIn("SANDYARD_ARM64_SUPPORTED=1", str(ctx.exception))
+
+        unmarked_arc, unmarked_sum = self._pack_custom(sandyard=x86_elf_base, wall=x86_elf_base)
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.inspect_archive(unmarked_arc, unmarked_sum, commit)
+        self.assertIn("off-state Arm64 build switch mark", str(ctx.exception))
+
+        # 1. Environment variable SANDYARD_ARM64_SUPPORTED=1 refused before any build.
+        auto = write_auto(self.base / "auto.json")
+        person = write_person(self.base / "person.toml", default_person_rows())
+        with mock.patch.dict(os.environ, {"SANDYARD_ARM64_SUPPORTED": "1"}):
+            with self.assertRaises(release.ReleaseError) as ctx:
+                release.run_release(
+                    repo=self.repo,
+                    expected_commit=commit,
+                    table_path=self.table,
+                    auto_path=auto,
+                    person_path=person,
+                    out_dir=self.base / "out-env",
+                    rehearsal=False,
+                    os_release=self.ubuntu,
+                )
+            self.assertIn("SANDYARD_ARM64_SUPPORTED", str(ctx.exception))
+            self.assertFalse((self.base / "out-env").exists())
+
+        # 2. Binary built with the Arm64 switch (both fixed binary mark and explicit marker).
+        for marker in release.ARM64_SWITCH_MARKERS:
+            bad_arc, bad_sum = self._pack_custom(sandyard=PRETEND_SANDYARD + b"\n" + marker + b"\n")
+            with self.assertRaises(release.ReleaseError) as ctx:
+                release.inspect_archive(bad_arc, bad_sum, commit)
+            self.assertIn("SANDYARD_ARM64_SUPPORTED=1", str(ctx.exception))
+
+        # 3. Arm64 ELF binary, Arm64 nono/pixi pins, and Arm64 licences all refused.
+        for label, kwargs, expected_msg in (
+            ("aarch64 elf", {"sandyard": arm_elf, "wall": arm_elf}, "built for aarch64, not x86_64"),
+            ("arm64 nono", {"nono": f"0.83.0 {release.ARM64_NONO_SHA256}\n"}, "Arm64 nono"),
+            ("arm64 pixi", {"pixi": f"0.87.0 {release.ARM64_PIXI_SHA256}\n"}, "Arm64 pixi"),
+            (
+                "arm64 licences",
+                {"licences": "Third-party licences for Sandyard (aarch64-unknown-linux-gnu)\n\nMIT\n"},
+                "generated for Arm64",
+            ),
+        ):
+            with self.subTest(case=label):
+                bad_arc, bad_sum = self._pack_custom(**kwargs)
+                with self.assertRaises(release.ReleaseError) as ctx:
+                    release.inspect_archive(bad_arc, bad_sum, commit)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        # 4. Installer refusal runs install.sh on a pretended Arm64 machine and reads from the commit
+        # via `git show COMMIT:packaging/install.sh` (not the working tree).
+        good_installer = (ROOT / "packaging" / "install.sh").read_bytes()
+        trial_installer = good_installer.replace(b"\narm64_supported=0\n", b"\narm64_supported=1\n", 1)
+        indented_installer = good_installer.replace(
+            b"\narm64_supported=0\n", b"\narm64_supported=0\n    arm64_supported=1\n", 1
+        )
+        export_installer = good_installer.replace(
+            b"\narm64_supported=0\n", b"\narm64_supported=0\nexport arm64_supported=1\n", 1
+        )
+        renamed_installer = good_installer.replace(b"arm64_supported", b"other_switch").replace(
+            b"\nother_switch=0\n", b"\nother_switch=1\n", 1
+        )
+        self.assertNotEqual(good_installer, trial_installer)
+        release.inspect_archive(good_elf_arc, good_elf_sum, commit, installer_bytes=good_installer)
+        for bad_label, bad_installer in (
+            ("direct=1", trial_installer),
+            ("indented-second-line", indented_installer),
+            ("export", export_installer),
+            ("renamed-variable", renamed_installer),
+        ):
+            with self.subTest(bad_installer=bad_label):
+                with self.assertRaises(release.ReleaseError) as ctx:
+                    release.inspect_archive(good_elf_arc, good_elf_sum, commit, installer_bytes=bad_installer)
+                self.assertIn("did not refuse Arm64 Linux", str(ctx.exception))
+
+        # run_release refuses a committed installer with indented/export/renamed Arm64 enablement.
+        for bad_label, bad_installer in (
+            ("indented-second-line", indented_installer),
+            ("export", export_installer),
+            ("renamed-variable", renamed_installer),
+        ):
+            with self.subTest(run_release_bad_installer=bad_label):
+                (self.repo / "packaging" / "install.sh").write_bytes(bad_installer)
+                commit_all(self.repo)
+                out_inst = self.base / f"out-installer-{bad_label}"
+                with self.assertRaises(release.ReleaseError) as ctx:
+                    release.run_release(
+                        repo=self.repo,
+                        expected_commit=head(self.repo),
+                        table_path=self.table,
+                        auto_path=auto,
+                        person_path=person,
+                        out_dir=out_inst,
+                        rehearsal=False,
+                        os_release=self.ubuntu,
+                    )
+                self.assertIn("did not refuse Arm64 Linux", str(ctx.exception))
+                self.assertFalse(out_inst.exists())
+        (self.repo / "packaging" / "install.sh").write_bytes(good_installer)
+        commit_all(self.repo)
+
+        # Even if a working-tree edit is hidden with assume-unchanged, run_release reads and
+        # publishes the exact install.sh bytes from `git show COMMIT:packaging/install.sh`.
+        good_commit = head(self.repo)
+        good_auto = write_auto(self.base / "auto-good.json")
+        (self.repo / "packaging" / "install.sh").write_bytes(trial_installer)
+        git(self.repo, "update-index", "--assume-unchanged", "packaging/install.sh")
+        try:
+            self.assertEqual(release.read_commit_installer(self.repo, good_commit), good_installer)
+            out_assume = self.base / "out-assume-unchanged"
+            code = release.run_release(
+                repo=self.repo,
+                expected_commit=good_commit,
+                table_path=self.table,
+                auto_path=good_auto,
+                person_path=person,
+                out_dir=out_assume,
+                rehearsal=False,
+                os_release=self.ubuntu,
+            )
+            self.assertEqual(code, release.EXIT_OK)
+            self.assertEqual((out_assume / "install.sh").read_bytes(), good_installer)
+        finally:
+            git(self.repo, "update-index", "--no-assume-unchanged", "packaging/install.sh")
+            (self.repo / "packaging" / "install.sh").write_bytes(good_installer)
+
+        # 5. End-to-end run_release refuses a fixture repo whose binary carries the Arm64 switch.
+        (self.repo / "bin" / "sandyard").write_bytes(
+            PRETEND_SANDYARD + b"\n# SANDYARD_ARM64_SUPPORTED=1\n"
+        )
+        commit_all(self.repo)
+        bad_sha = hashlib.sha256((self.repo / "bin" / "sandyard").read_bytes()).hexdigest()
+        bad_auto = write_auto(self.base / "auto-arm64.json", sandyard_sha=bad_sha)
+        p_rows = default_person_rows()
+        for row in p_rows:
+            row["checksum"] = bad_sha
+        bad_person = write_person(self.base / "person-arm64.toml", p_rows)
+        out_arm64 = self.base / "out-arm64"
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.run_release(
+                repo=self.repo,
+                expected_commit=head(self.repo),
+                table_path=self.table,
+                auto_path=bad_auto,
+                person_path=bad_person,
+                out_dir=out_arm64,
+                rehearsal=False,
+                os_release=self.ubuntu,
+            )
+        self.assertIn("SANDYARD_ARM64_SUPPORTED=1", str(ctx.exception))
+        self.assertFalse(out_arm64.exists())
+
+    def test_the_arm64_archive_takes_only_the_updated_c_library(self) -> None:
+        work, tools = self.base / "library work", self.base / "library-tools"
+        for folder in (work / "packaging", tools):
+            folder.mkdir(parents=True)
+        shutil.copy2(ROOT / "packaging/archive.sh", work / "packaging/archive.sh")
+        (work / ".gitignore").write_text("target\n", encoding="utf-8")
+        git(work, "init", "-q", "-b", "main")
+        commit_all(work)
+        write_arm64_library_tools(tools)
+        for name, text in (("rustc", "echo 'rustc 1.100.1 (fixture)'"), ("uname", 'echo "$MACHINE"'), ("cargo", (
+            'echo "$1" >>"$TOOLS/cargo-calls"; [ "$1" = build ] || exit 0\n'
+            'echo "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER|$CC_aarch64_unknown_linux_gnu|$*" >"$TOOLS/built"; exit 1'))):
+            (tools / name).write_text(f"#!/bin/sh\nTOOLS={shlex.quote(str(tools))}\n{text}\n", encoding="utf-8")
+            (tools / name).chmod(0o755)
+
+        def build(fault: str, machine: str = "x86_64", how: tuple[str, ...] = ("--arm64",)) -> subprocess.CompletedProcess[str]:
+            for name in ("cargo-calls", "apt-calls", "built"):
+                (tools / name).unlink(missing_ok=True)
+            env = {**os.environ, "PATH": f"{tools}:/usr/bin:/bin", "FAULT": fault, "MACHINE": machine}
+            out = self.base / "library-out"
+            done = subprocess.run(["sh", str(work / "packaging/archive.sh"), *how, str(out)],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stderr)      # the pretend cargo builds nothing
+            self.assertEqual(list(out.iterdir()), [])
+            return done
+
+        # Green: cargo is asked to build, with the compiler that has only this library, the same on both kinds of computer.
+        library = re.search(r"^arm64_library_day=(\d{8}T\d{6}Z)$", (work / "packaging/archive.sh").read_text(), re.M)[1]
+        # The name decides the linker: rustc takes GNU ld with a name that ends in -gcc, and its own LLD with `cc`.
+        compiler = f"{work}/target/arm64-library-{library}/aarch64-linux-gnu-gcc"
+        for machine in ("x86_64", "aarch64"):
+            with self.subTest(machine=machine):
+                build("", machine)
+                linker, c_compiler, words = (tools / "built").read_text().strip().split("|")
+                self.assertEqual((linker, c_compiler), (compiler, compiler))
+                self.assertIn("--target aarch64-unknown-linux-gnu", words)
+        self.assertEqual((tools / "sources.list").read_text().splitlines(), [
+            "deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] "
+            f"https://snapshot.ubuntu.com/ubuntu/{library} {part} main" for part in ("noble-updates", "noble-security")])
+        settings = (tools / "apt.conf").read_text()
+        for line in ('APT::Get::AllowUnauthenticated "false";', 'Acquire::AllowInsecureRepositories "false";',
+                     'APT::Update::Error-Mode "any";', 'Dir::Etc::main "/dev/null";'):
+            self.assertIn(line, settings)
+
+        # Red: nothing is built.
+        for fault, says in (
+            ("old", "The C library for Arm64 is 2.39-0ubuntu8, without the security updates"),
+            ("cross", "The C library for Arm64 is 2.39-0ubuntu8cross1, without the security updates"),
+            ("nothing", "The C library for Arm64 is missing"),
+            ("two", "The C library for Arm64 is missing"),
+            ("unsigned", "could not be fetched and checked"),
+            ("no-package", "could not be fetched and checked"),
+            ("gcc-14", "needs GCC 13"),
+            ("libc6-dev_2.39-0ubuntu8.14_arm64.deb", "The compiler would take libc.a from libc.a"),
+            ("libgcc-13-dev_2.39-0ubuntu8.14_arm64.deb", "The compiler would take libgcc.a from libgcc.a"),
+        ):
+            with self.subTest(fault=fault):
+                self.assertIn(says, build(fault).stderr)
+                self.assertFalse((tools / "built").exists())
+        # A build for PCs asks for none of it.
+        build("", how=())
+        self.assertEqual((tools / "built").read_text(), "||build --release --locked --bins --target-dir target/dist\n")
+        self.assertFalse((tools / "apt-calls").exists())
+
+    def test_archive_sh_unsets_arm64_switch_on_pc_and_builds_arm64_trial(self) -> None:
+        def make_elf(machine: int, payload: bytes) -> bytes:
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + payload
+
+        work = self.base / "arch-work"
+        (work / "packaging").mkdir(parents=True)
+        (work / "src").mkdir(parents=True)
+        for rel in ("packaging/archive.sh", "packaging/install.sh", "src/nono.rs", "src/conda.rs"):
+            shutil.copy2(ROOT / rel, work / rel)
+        (work / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+        (work / "README.md").write_text("# Sandyard\n", encoding="utf-8")
+        (work / ".gitignore").write_text("target\n", encoding="utf-8")
+        git(work, "init", "-q", "-b", "main")
+        git(work, "add", ".")
+        git(work, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init")
+        work_commit = head(work)
+
+        tools = self.base / "tools"
+        tools.mkdir()
+        # Stub cargo writes real 64-bit LE ELF headers, ARM64 switch mark, and 40-digit commit mark;
+        # STUB_CARGO_MODE lets each negative test inject a specific defect without prebuilt routes.
+        fake_cargo = tools / "cargo"
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = fetch ]; then exit 0; fi\n"
+            "[ \"$1\" = build ] || exit 1\n"
+            "dest=target/dist/release\n"
+            "target=x86_64-unknown-linux-gnu\n"
+            "prev=\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = --target ]; then target=$arg; dest=\"target/dist/$arg/release\"; fi\n"
+            "  prev=$arg\n"
+            "done\n"
+            "mkdir -p \"$dest\"\n"
+            "/usr/bin/python3 - \"$dest\" \"$target\" \"${SANDYARD_ARM64_SUPPORTED:-unset}\" "
+            "\"${SANDYARD_COMMIT_FULL:-unknown}\" \"${STUB_CARGO_MODE:-good}\" <<'PY'\n"
+            "import os, pathlib, sys\n"
+            "dest, target, sw, commit, mode = sys.argv[1:]\n"
+            "def elf(machine, body):\n"
+            "    return b'\\x7fELF\\x02\\x01\\x01' + b'\\x00'*11 + machine.to_bytes(2, 'little') + b'\\x00'*44 + body\n"
+            "mach = 183 if (target.startswith('aarch64') or sw == '1') else 62\n"
+            "mark = b'SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\\x00' if sw == '1' else b'SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00'\n"
+            "cmark = f'SANDYARD_BUILD_COMMIT:{commit}\\x00'.encode()\n"
+            "s_body = b'GLIBC_2.39\\x00ARM64=' + sw.encode() + b'\\x00' + mark + cmark\n"
+            "w_body = b'GLIBC_2.39\\x00' + cmark\n"
+            "s_bytes = elf(mach, s_body)\n"
+            "w_bytes = elf(mach, w_body)\n"
+            "if mode == 'non-elf':\n"
+            "    s_bytes = b'#!/bin/sh\\n# GLIBC_2.39\\n' + mark + cmark\n"
+            "elif mode == 'wrong-arch-wall':\n"
+            "    w_bytes = elf(62, w_body)\n"
+            "elif mode == 'switch-off':\n"
+            "    s_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00' + cmark)\n"
+            "elif mode == 'double-mark':\n"
+            "    s_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00' + cmark)\n"
+            "elif mode == 'stale-wall-commit':\n"
+            "    w_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_COMMIT:' + b'0'*40 + b'\\x00')\n"
+            "elif mode == 'stale-sandyard-commit':\n"
+            "    s_bytes = elf(mach, b'GLIBC_2.39\\x00' + mark + b'SANDYARD_BUILD_COMMIT:' + b'0'*40 + b'\\x00')\n"
+            "pathlib.Path(dest, 'sandyard').write_bytes(s_bytes)\n"
+            "pathlib.Path(dest, 'sandyard-wall').write_bytes(w_bytes)\n"
+            "PY\n",
+            encoding="utf-8",
+        )
+        fake_cargo.chmod(0o755)
+        fake_py = tools / "python3"
+        fake_py.write_text(
+            "#!/bin/sh\n"
+            "out=$2\n"
+            "target=x86_64-unknown-linux-gnu\n"
+            "prev=\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = --target ]; then target=$arg; fi\n"
+            "  prev=$arg\n"
+            "done\n"
+            "printf 'Third-party licences for Sandyard (%s)\\n\\nMIT\\n' \"$target\" >\"$out\"\n",
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+        write_arm64_library_tools(tools)
+        fake_rustc = tools / "rustc"
+        fake_rustc.write_text("#!/bin/sh\necho 'rustc 1.100.1 (fixture)'\n", encoding="utf-8")
+        fake_rustc.chmod(0o755)
+
+        env = {
+            **os.environ,
+            "PATH": f"{tools}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SOURCE_DATE_EPOCH": "1700000000",
+            "SANDYARD_ARM64_SUPPORTED": "1",
+        }
+        # PC build must ignore ambient SANDYARD_ARM64_SUPPORTED=1.
+        pc_out = self.base / "pc-out"
+        pc_proc = subprocess.run(
+            ["sh", str(work / "packaging/archive.sh"), str(pc_out)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(pc_proc.returncode, 0, pc_proc.stderr)
+        pc_arc = pc_out / "sandyard-x86_64-linux.tar.gz"
+        self.assertTrue(pc_arc.is_file())
+        self.assertFalse((pc_out / "sandyard-x86_64-linux.tar.gz.build-info").exists())
+        with tarfile.open(pc_arc, "r:gz") as tf:
+            self.assertIn(b"ARM64=unset", tf.extractfile("sandyard").read())
+            self.assertNotIn(release.ARM64_NONO_SHA256.encode(), tf.extractfile("nono-needed").read())
+            self.assertIn(b"(x86_64-unknown-linux-gnu)", tf.extractfile("THIRD-PARTY-LICENSES.txt").read())
+
+        # Arm64 trial build explicitly enables SANDYARD_ARM64_SUPPORTED=1, passes 40-digit commit,
+        # verifies ELF/mark/commit on both binaries, and writes archive + build-info + trial install.sh.
+        arm_out = self.base / "arm-out"
+        arm_proc = subprocess.run(
+            ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(arm_out)],
+            env={**env, "SANDYARD_ARM64_SUPPORTED": "0"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(arm_proc.returncode, 0, arm_proc.stderr)
+        arm_arc = arm_out / "sandyard-aarch64-linux.tar.gz"
+        self.assertTrue(arm_arc.is_file())
+        self.assertTrue((arm_out / "sandyard-aarch64-linux.tar.gz.sha256").is_file())
+        trial_inst = arm_out / "install.sh"
+        self.assertTrue(trial_inst.is_file())
+        self.assertTrue((arm_out / "install.sh.sha256").is_file())
+        trial_inst_text = trial_inst.read_text(encoding="utf-8")
+        self.assertIn("\narm64_supported=1\n", trial_inst_text)
+        self.assertNotIn("\narm64_supported=0\n", trial_inst_text)
+        arm_sha = hashlib.sha256(arm_arc.read_bytes()).hexdigest()
+        inst_sha = hashlib.sha256(trial_inst.read_bytes()).hexdigest()
+        build_info_path = arm_out / "sandyard-aarch64-linux.tar.gz.build-info"
+        build_info = build_info_path.read_text(encoding="utf-8")
+        self.assertIn(f"archive_sha256={arm_sha}\n", build_info)
+        self.assertIn(f"install_sha256={inst_sha}\n", build_info)
+        self.assertIn(f"commit={work_commit}\n", build_info)
+        self.assertIn("target=aarch64-unknown-linux-gnu\n", build_info)
+        self.assertIn("rustc=rustc 1.100.1 (fixture)\n", build_info)
+        self.assertIn("linker=aarch64-linux-gnu-gcc (Ubuntu 13.3.0) 13.3.0\n", build_info)
+        day = re.search(r"^arm64_library_day=(\d{8}T\d{6}Z)$", (ROOT / "packaging/archive.sh").read_text(), re.M)[1]
+        self.assertIn(f"library=libc6-dev 2.39-0ubuntu8.14, archive of {day}\n", build_info)
+        self.assertIn("arm64_supported=1\n", build_info)
+        self.assertIn("trial=1\n", build_info)
+
+        # --arm64 gives the same archive and installer, byte for byte, without the file about the trial build.
+        public_out = self.base / "arm-public-out"
+        archive_sh = ["sh", str(work / "packaging/archive.sh")]
+        public = subprocess.run([*archive_sh, "--arm64", str(public_out)], env=env, capture_output=True, text=True)
+        self.assertEqual(public.returncode, 0, public.stderr)
+        kept = [arm_arc.name, f"{arm_arc.name}.sha256", "install.sh", "install.sh.sha256"]
+        self.assertEqual(sorted(p.name for p in public_out.iterdir()), sorted(kept))
+        for name in kept:
+            self.assertEqual((public_out / name).read_bytes(), (arm_out / name).read_bytes(), name)
+
+        # A public checkout has another commit. It gives the same bytes only with the whole released commit.
+        published = self.base / "published"
+        git(self.base, "clone", "-q", str(work), str(published))
+        tree = release.run_git(work, "rev-parse", "HEAD^{tree}").strip()
+        git(published, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q",
+            "--allow-empty", "-m", f"Sandyard\n\nSandyard-source: {work_commit[:12]} 1700000000 {tree}")
+        self.assertNotEqual(head(published), work_commit)
+        no_time = {key: value for key, value in env.items() if key != "SOURCE_DATE_EPOCH"}
+        for label, more, code, says in (
+            ("whole", [work_commit], 0, ""),
+            ("short", [work_commit[:12]], 2, "40 digits"),
+            ("missing", [], 2, "takes only OUT"),
+            ("another", ["f" * 40], 1, f"begins with {work_commit[:12]}"),
+        ):
+            with self.subTest(reproduce=label):
+                again = self.base / f"arm-again-{label}"
+                got = subprocess.run(
+                    ["sh", str(published / "packaging/archive.sh"), "--arm64", str(again), "--reproduce", *more],
+                    env=no_time, capture_output=True, text=True,
+                )
+                self.assertEqual(got.returncode, code, got.stderr)
+                self.assertIn(says, got.stderr)
+                if code == 0:
+                    self.assertEqual((again / arm_arc.name).read_bytes(), arm_arc.read_bytes())
+                else:
+                    self.assertFalse(list(again.iterdir()) if again.exists() else [])
+
+        # --arm64-trial refuses prebuilt PROGRAMS and --reproduce without writing anything to OUT.
+        for label, extra_arg in (("prebuilt", str(self.base / "some-progs")), ("reproduce", "--reproduce")):
+            with self.subTest(rejected_arg=label):
+                out_rej = self.base / f"arm-rej-{label}"
+                rej = subprocess.run(
+                    ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(out_rej), extra_arg],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rej.returncode, 2)
+                self.assertIn("takes only OUT", rej.stderr)
+                self.assertFalse(out_rej.exists())
+
+        # --arm64-trial refuses a source export without a Git commit at the start (even with SOURCE_DATE_EPOCH).
+        export_dir = self.base / "source-export"
+        shutil.copytree(work, export_dir, ignore=shutil.ignore_patterns(".git", "target"))
+        out_export = self.base / "arm-export-out"
+        exp_proc = subprocess.run(
+            ["sh", str(export_dir / "packaging/archive.sh"), "--arm64-trial", str(out_export)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(exp_proc.returncode, 1)
+        self.assertIn("40-digit commit", exp_proc.stderr)
+        self.assertFalse(out_export.exists())
+
+        # --arm64-trial refuses a dirty Git checkout with uncommitted changes (writing nothing to OUT).
+        orig_readme = (work / "README.md").read_text(encoding="utf-8")
+        try:
+            (work / "README.md").write_text(orig_readme + "dirty\n", encoding="utf-8")
+            out_dirty = self.base / "arm-dirty-out"
+            dirty_proc = subprocess.run(
+                ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(out_dirty)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dirty_proc.returncode, 1)
+            self.assertIn("needs a clean Git checkout", dirty_proc.stderr)
+            self.assertFalse(out_dirty.exists())
+        finally:
+            (work / "README.md").write_text(orig_readme, encoding="utf-8")
+
+        # Guard the first check in the sed step: packaging/install.sh must contain exactly one
+        # `arm64_supported=0` line (0 lines or 2 lines must fail and leave OUT empty).
+        orig_inst_text = (work / "packaging/install.sh").read_text(encoding="utf-8")
+        for bad_inst_label, bad_inst_text in (
+            ("missing-line", orig_inst_text.replace("\narm64_supported=0\n", "\n")),
+            ("two-lines", orig_inst_text.replace("\narm64_supported=0\n", "\narm64_supported=0\narm64_supported=0\n")),
+        ):
+            with self.subTest(bad_sed_input=bad_inst_label):
+                sed_work = self.base / f"sed-work-{bad_inst_label}"
+                shutil.copytree(work, sed_work, ignore=shutil.ignore_patterns("target"))
+                (sed_work / "packaging/install.sh").write_text(bad_inst_text, encoding="utf-8")
+                git(sed_work, "add", "packaging/install.sh")
+                git(
+                    sed_work,
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    f"bad sed {bad_inst_label}",
+                )
+                bad_sed_out = self.base / f"arm-bad-sed-{bad_inst_label}"
+                bad_sed_proc = subprocess.run(
+                    ["sh", str(sed_work / "packaging/archive.sh"), "--arm64-trial", str(bad_sed_out)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_sed_proc.returncode, 1)
+                self.assertIn("Expected exactly one arm64_supported=0 line", bad_sed_proc.stderr)
+                self.assertEqual(list(bad_sed_out.iterdir()) if bad_sed_out.exists() else [], [])
+
+        # PC mode refuses packing a PC ELF sandyard that carries SANDYARD_ARM64_SUPPORTED=1.
+        bad_pc_progs = self.base / "bad-pc-progs"
+        bad_pc_progs.mkdir()
+        (bad_pc_progs / "sandyard").write_bytes(make_elf(62, b"GLIBC_2.39\0" + release.ARM64_SWITCH_ON_MARK))
+        (bad_pc_progs / "sandyard-wall").write_bytes(make_elf(62, b"GLIBC_2.39\0"))
+        bad_pc_out = self.base / "bad-pc-out"
+        bad_pc_proc = subprocess.run(
+            ["sh", str(work / "packaging/archive.sh"), str(bad_pc_out), str(bad_pc_progs)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(bad_pc_proc.returncode, 1)
+        self.assertIn("cannot be packed as a PC release", bad_pc_proc.stderr)
+        self.assertEqual(list(bad_pc_out.iterdir()) if bad_pc_out.exists() else [], [])
+
+        # Before anything is written to OUT, --arm64-trial refuses non-ELF, wrong-arch wall, OFF switch,
+        # duplicate switch marks, and stale commits in either sandyard or sandyard-wall.
+        for bad_mode, expected_err in (
+            ("non-elf", "is not an ELF binary"),
+            ("wrong-arch-wall", "is not built for aarch64-unknown-linux-gnu"),
+            ("switch-off", "exactly one Arm64 build-switch mark and it must be ON"),
+            ("double-mark", "exactly one Arm64 build-switch mark and it must be ON"),
+            ("stale-wall-commit", f"does not carry commit {work_commit}"),
+            ("stale-sandyard-commit", f"does not carry commit {work_commit}"),
+        ):
+            with self.subTest(bad_trial_build=bad_mode):
+                bad_out = self.base / f"arm-bad-{bad_mode}"
+                bad_proc = subprocess.run(
+                    ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(bad_out)],
+                    env={**env, "STUB_CARGO_MODE": bad_mode},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_proc.returncode, 1, bad_proc.stderr)
+                self.assertIn(expected_err, bad_proc.stderr)
+                self.assertEqual(list(bad_out.iterdir()) if bad_out.exists() else [], [])
+
+        # Runner build-info & installer_for_archive verification accept the matching sidecar/installer
+        # (with both 40-digit and 12-digit expected_commit) and refuse every mismatch.
+        parsed_info = release_run.verify_arm64_build_info(
+            arm_arc, arm_sha, expected_commit=work_commit, base_installer=work / "packaging/install.sh"
+        )
+        self.assertEqual(parsed_info["commit"], work_commit)
+        release_run.verify_arm64_build_info(
+            arm_arc, arm_sha, expected_commit=work_commit[:12], base_installer=work / "packaging/install.sh"
+        )
+        self.assertEqual(
+            release_run.installer_for_archive(arm_arc, arch="aarch64", base_installer=work / "packaging/install.sh"),
+            trial_inst,
+        )
+        self.assertEqual(
+            release_run.installer_for_archive(pc_arc, arch="x86_64", base_installer=work / "packaging/install.sh"),
+            work / "packaging/install.sh",
+        )
+        # Changing only the 40th digit of expected_commit must fail (full 40-digit comparison).
+        wrong_last = work_commit[:-1] + ("0" if work_commit[-1] != "0" else "1")
+        with self.assertRaisesRegex(ValueError, "expected commit"):
+            release_run.verify_arm64_build_info(
+                arm_arc, arm_sha, expected_commit=wrong_last, base_installer=work / "packaging/install.sh"
+            )
+        with self.assertRaisesRegex(ValueError, "archive_sha256"):
+            release_run.verify_arm64_build_info(arm_arc, "0" * 64, expected_commit=work_commit[:12])
+        with self.assertRaisesRegex(ValueError, "commit"):
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit="0" * 12)
+        orig_info = build_info
+        for bad_name, bad_text, pattern in (
+            ("short-commit", orig_info.replace(f"commit={work_commit}", f"commit={work_commit[:12]}"), "40-digit"),
+            ("prebuilt-mode", orig_info.replace("cross-x86_64-to-aarch64", "prebuilt-aarch64").replace("native-aarch64", "prebuilt-aarch64"), "not supported"),
+            ("wrong-rustc", orig_info.replace("rustc=rustc 1.100.1 (fixture)", "rustc=not-rustc"), "rustc"),
+            ("missing-linker", orig_info.replace("linker=", "other="), "keys mismatch"),
+            ("missing-library", orig_info.replace("library=", "other="), "keys mismatch"),
+            ("old-library", orig_info.replace("2.39-0ubuntu8.14,", "2.39-0ubuntu8,"), "does not name an updated C library"),
+            ("cross-library", orig_info.replace("2.39-0ubuntu8.14,", "2.39-0ubuntu8cross1,"), "does not name an updated C library"),
+            ("wrong-target", orig_info.replace("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"), "target"),
+            ("wrong-install-sha", orig_info.replace(inst_sha, "0" * 64), "install_sha256"),
+        ):
+            with self.subTest(bad=bad_name):
+                build_info_path.write_text(bad_text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, pattern):
+                    release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+        build_info_path.write_text(orig_info, encoding="utf-8")
+
+        # verify_arm64_build_info compares target, arm64_supported, and 40-digit commit against BOTH
+        # binaries inside the archive (catching a valid .build-info paired with mismatched binaries).
+        def repack_arm(sandyard_bytes: bytes, wall_bytes: bytes) -> tuple[Path, str]:
+            out_dir = self.base / f"repack-{hashlib.sha256(sandyard_bytes + wall_bytes).hexdigest()[:8]}"
+            out_dir.mkdir(exist_ok=True)
+            arc_p = out_dir / "sandyard-aarch64-linux.tar.gz"
+            with tarfile.open(arm_arc, "r:gz") as src_tf, tarfile.open(arc_p, "w:gz") as dst_tf:
+                for member in src_tf.getmembers():
+                    data = sandyard_bytes if member.name == "sandyard" else (
+                        wall_bytes if member.name == "sandyard-wall" else src_tf.extractfile(member).read()
+                    )
+                    ti = tarfile.TarInfo(member.name)
+                    ti.size = len(data)
+                    dst_tf.addfile(ti, io.BytesIO(data))
+            arc_digest = hashlib.sha256(arc_p.read_bytes()).hexdigest()
+            shutil.copy2(trial_inst, out_dir / "install.sh")
+            (out_dir / "sandyard-aarch64-linux.tar.gz.build-info").write_text(
+                orig_info.replace(arm_sha, arc_digest), encoding="utf-8"
+            )
+            return arc_p, arc_digest
+
+        good_cmark = f"SANDYARD_BUILD_COMMIT:{work_commit}\0".encode()
+        bad_cmark = f"SANDYARD_BUILD_COMMIT:{'f' * 40}\0".encode()
+        good_arm_s = make_elf(183, b"GLIBC_2.39\0" + release.ARM64_SWITCH_ON_MARK + good_cmark)
+        good_arm_w = make_elf(183, b"GLIBC_2.39\0" + good_cmark)
+        for bad_label, s_b, w_b, pattern in (
+            ("off-launcher", make_elf(183, b"GLIBC_2.39\0" + release.ARM64_SWITCH_OFF_MARK + good_cmark), good_arm_w, "contradicts arm64_supported"),
+            ("x86-wall", good_arm_s, make_elf(62, b"GLIBC_2.39\0" + good_cmark), "does not match target"),
+            ("stale-wall-commit", good_arm_s, make_elf(183, b"GLIBC_2.39\0" + bad_cmark), "carries commit"),
+        ):
+            with self.subTest(bad_archive_binary=bad_label):
+                bad_p, bad_digest = repack_arm(s_b, w_b)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    release_run.verify_arm64_build_info(
+                        bad_p, bad_digest, expected_commit=work_commit, base_installer=work / "packaging/install.sh"
+                    )
+
+        # Tampered trial install.sh (even if install_sha256 is updated) is refused against packaging/install.sh.
+        tampered_inst = trial_inst.read_bytes() + b"\n# extra\n"
+        trial_inst.write_bytes(tampered_inst)
+        build_info_path.write_text(
+            orig_info.replace(inst_sha, hashlib.sha256(tampered_inst).hexdigest()),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "with only arm64_supported=1"):
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+        build_info_path.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing Arm64 build-info"):
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+
+        with tarfile.open(arm_arc, "r:gz") as tf:
+            self.assertEqual(sorted(tf.getnames()), list(release.EXPECTED_ARCHIVE_MEMBERS))
+            self.assertIn(b"ARM64=1", tf.extractfile("sandyard").read())
+            self.assertIn(release.ARM64_NONO_SHA256.encode(), tf.extractfile("nono-needed").read())
+            self.assertIn(release.ARM64_PIXI_SHA256.encode(), tf.extractfile("pixi-needed").read())
+            self.assertIn(b"(aarch64-unknown-linux-gnu)", tf.extractfile("THIRD-PARTY-LICENSES.txt").read())
+
+    def test_release_run_sets_cargo_switch_once_and_checks_test_launcher_before_scoring(self) -> None:
+        def make_elf(machine: int, mark: bytes) -> bytes:
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + mark
+
+        # 1. cargo_build_env sets SANDYARD_ARM64_SUPPORTED=1 on aarch64 and removes it on PCs,
+        # regardless of whether the parent variable is absent or holds the opposite value.
+        for parent_env in ({}, {"SANDYARD_ARM64_SUPPORTED": "0"}, {"SANDYARD_ARM64_SUPPORTED": "1"}):
+            arm_env = release_run.cargo_build_env("aarch64", parent_env)
+            self.assertEqual(arm_env.get("SANDYARD_ARM64_SUPPORTED"), "1")
+            pc_env = release_run.cargo_build_env("x86_64", parent_env)
+            self.assertNotIn("SANDYARD_ARM64_SUPPORTED", pc_env)
+
+        # 2. build_tests(arch=...) forwards cargo_build_env to cargo test --no-run.
+        seen_envs: list[dict[str, str]] = []
+
+        def fake_run(cmd: list[str], *, env: dict[str, str] | None = None, **_kw) -> subprocess.CompletedProcess[str]:
+            seen_envs.append(dict(env or {}))
+            return subprocess.CompletedProcess(cmd, 0, "")
+
+        with mock.patch.object(release_run, "run", side_effect=fake_run):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SANDYARD_ARM64_SUPPORTED", None)
+                release_run.build_tests(arch="aarch64")
+            with mock.patch.dict(os.environ, {"SANDYARD_ARM64_SUPPORTED": "0"}):
+                release_run.build_tests(arch="aarch64")
+            with mock.patch.dict(os.environ, {"SANDYARD_ARM64_SUPPORTED": "1"}):
+                release_run.build_tests(arch="x86_64")
+        self.assertEqual(seen_envs[0].get("SANDYARD_ARM64_SUPPORTED"), "1")
+        self.assertEqual(seen_envs[1].get("SANDYARD_ARM64_SUPPORTED"), "1")
+        self.assertNotIn("SANDYARD_ARM64_SUPPORTED", seen_envs[2])
+
+        # 3. check_installed verifies Cargo's test launcher against the archive launcher BEFORE scoring
+        # any row (both matching positive control and mismatched negative controls).
+        arm_on = make_elf(183, release.ARM64_SWITCH_ON_MARK)
+        arm_off = make_elf(183, release.ARM64_SWITCH_OFF_MARK)
+        x86_off = make_elf(62, release.ARM64_SWITCH_OFF_MARK)
+        x86_on = make_elf(62, release.ARM64_SWITCH_ON_MARK)
+        arm_dup = make_elf(183, release.ARM64_SWITCH_ON_MARK + release.ARM64_SWITCH_OFF_MARK)
+
+        def run_check_installed(
+            arch: str,
+            archive_bytes: bytes,
+            test_bytes: bytes,
+        ) -> tuple[int, str, list[str]]:
+            box = self.base / f"chk-{arch}-{len(archive_bytes)}-{hashlib.sha256(archive_bytes + test_bytes).hexdigest()[:8]}"
+            debug_dir = box / "debug"
+            originals = box / "originals"
+            installed = box / "installed"
+            for d in (debug_dir, originals, installed):
+                d.mkdir(parents=True)
+            (originals / "sandyard").write_bytes(test_bytes)
+            (originals / "sandyard-wall").write_bytes(test_bytes)
+            (installed / "sandyard").write_bytes(archive_bytes)
+            (installed / "sandyard-wall").write_bytes(archive_bytes)
+            (installed / "nono").write_bytes(b"nono")
+            (installed / "pixi").write_bytes(b"pixi")
+            programs = tuple(installed / n for n in ("sandyard", "sandyard-wall", "nono", "pixi"))
+            exe = box / "foo-test"
+            exe.write_bytes(b"exe")
+            bins = {"foo": exe}
+            rows = [("A row", "foo::t", set())]
+            events: list[str] = []
+            err = io.StringIO()
+            out_json = box / "results.json"
+            args = argparse.Namespace(out=out_json, repeat_without_sandyard=None, expect_desktop=False)
+            with (
+                mock.patch.object(release_run, "run", side_effect=lambda *a, **k: events.append("run") or subprocess.CompletedProcess([], 0, "")),
+                mock.patch.object(release_run, "start_user_session", side_effect=lambda: events.append("session") or None),
+                mock.patch.object(release_run, "stop_user_session"),
+                mock.patch.object(release_run, "has_active_graphical_session", return_value=False),
+                mock.patch.object(release_run, "read_sandyard_version", return_value=(VERSION, "0123456789ab")),
+                mock.patch.object(release_run, "run_one_test", side_effect=lambda *a, **k: events.append("test") or (True, "passed", False)),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                code = release_run.check_installed(
+                    args, rows, bins, debug_dir, originals, programs, "arc-sum",
+                    SeesOnlyTheTest(bins), system_info=("Debian", "debian", "13", "6.12", arch),
+                )
+            return code, err.getvalue(), events
+
+        # Positive controls: matching Arm64 ON pair and matching x86_64 OFF pair both reach scoring.
+        ok_arm_code, ok_arm_err, ok_arm_events = run_check_installed("aarch64", arm_on, arm_on)
+        self.assertEqual(ok_arm_code, 0, ok_arm_err)
+        self.assertIn("test", ok_arm_events)
+
+        ok_pc_code, ok_pc_err, ok_pc_events = run_check_installed("x86_64", x86_off, x86_off)
+        self.assertEqual(ok_pc_code, 0, ok_pc_err)
+        self.assertIn("test", ok_pc_events)
+
+        # Negative controls: mismatched test launcher switch, wrong processor, or duplicate mark
+        # MUST stop before running setup or scoring any row.
+        for label, arch, arc_b, tst_b, expected_text in (
+            ("arm64-off-test-launcher", "aarch64", arm_on, arm_off, "does not fit the archive launcher"),
+            ("x86-on-test-launcher", "x86_64", x86_off, x86_on, "does not fit the archive launcher"),
+            ("arm64-x86-test-launcher", "aarch64", arm_on, x86_on, "built for x86_64, not aarch64"),
+            ("arm64-dup-mark", "aarch64", arm_on, arm_dup, "exactly one Arm64 build-switch mark"),
+        ):
+            with self.subTest(case=label):
+                bad_code, bad_err, bad_events = run_check_installed(arch, arc_b, tst_b)
+                self.assertEqual(bad_code, 1)
+                self.assertIn(expected_text, bad_err)
+                self.assertEqual(bad_events, [])
+
+    def test_release_run_uses_shared_agent_pins_for_x86_64_and_aarch64(self) -> None:
+        def make_elf(machine: int, tag: bytes) -> bytes:
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + tag
+
+        pins = release_run.load_agent_pins()
+        self.assertEqual(set(pins), {"claude", "codex", "grok", "omp"})
+        x86_paths = release_run.agent_binary_paths("x86_64")
+        arm_paths = release_run.agent_binary_paths("aarch64")
+        self.assertEqual(
+            x86_paths["codex"],
+            ROOT / "target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex",
+        )
+        # Arm64 agents lie in their own per-processor folder under target/agents/aarch64/.
+        self.assertEqual(
+            arm_paths["codex"],
+            ROOT / "target/agents/aarch64/codex/package/vendor/aarch64-unknown-linux-musl/bin/codex",
+        )
+        self.assertEqual(arm_paths["claude"], ROOT / "target/agents/aarch64/claude-code/package/claude")
+        self.assertEqual(arm_paths["grok"], ROOT / "target/agents/aarch64/grok/bin/grok")
+        self.assertEqual(arm_paths["omp"], ROOT / "target/agents/aarch64/omp/bin/omp")
+        for agent in ("claude", "codex", "grok", "omp"):
+            self.assertNotEqual(x86_paths[agent], arm_paths[agent])
+        with self.assertRaises(ValueError):
+            release_run.agent_binary_paths("riscv64")
+
+        # Verify run_one_test exports arch-specific SANDYARD_TEST_CODEX and verifies prepared agent files at use.
+        place = self.base / "place"
+        place.mkdir()
+        s_bin = place / "sandyard"
+        w_bin = place / "sandyard-wall"
+        s_bin.write_bytes(PRETEND_SANDYARD)
+        w_bin.write_bytes(PRETEND_WALL)
+        seen_env = self.base / "seen-codex"
+        codex_exe = self.base / "codex-123"
+        codex_exe.write_text(
+            f"#!/bin/sh\nprintf '%s' \"$SANDYARD_TEST_CODEX\" > \"{seen_env}\"\n"
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored;'\n",
+            encoding="utf-8",
+        )
+        codex_exe.chmod(0o755)
+        for arch, expected in (("x86_64", x86_paths["codex"]), ("aarch64", arm_paths["codex"])):
+            with mock.patch.object(release_run, "verify_agent_binary"):
+                ok, msg, _ = release_run.run_one_test(
+                    codex_exe, "dummy", False, set(), place, SANDYARD_SHA, WALL_SHA, arch=arch
+                )
+            self.assertTrue(ok, msg)
+            self.assertEqual(seen_env.read_text(encoding="utf-8"), str(expected))
+
+        # Verify run_one_test exports SANDYARD_TEST_INSTALLER on aarch64 and clears it on x86_64.
+        seen_inst = self.base / "seen-installer"
+        inst_exe = self.base / "install-123"
+        inst_exe.write_text(
+            f"#!/bin/sh\nprintf '%s' \"${{SANDYARD_TEST_INSTALLER:-UNSET}}\" > \"{seen_inst}\"\n"
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored;'\n",
+            encoding="utf-8",
+        )
+        inst_exe.chmod(0o755)
+        trial_inst_path = self.base / "trial-install.sh"
+        trial_inst_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"SANDYARD_TEST_INSTALLER": "/ambient/wrong.sh"}):
+            ok_arm, msg_arm, _ = release_run.run_one_test(
+                inst_exe, "dummy", False, set(), place, SANDYARD_SHA, WALL_SHA,
+                arch="aarch64", installer=trial_inst_path,
+            )
+            self.assertTrue(ok_arm, msg_arm)
+            self.assertEqual(seen_inst.read_text(encoding="utf-8"), str(trial_inst_path))
+            ok_pc, msg_pc, _ = release_run.run_one_test(
+                inst_exe, "dummy", False, set(), place, SANDYARD_SHA, WALL_SHA,
+                arch="x86_64", installer=trial_inst_path,
+            )
+            self.assertTrue(ok_pc, msg_pc)
+            self.assertEqual(seen_inst.read_text(encoding="utf-8"), "UNSET")
+
+        # Verify prepare_agents unpacks all three formats, verifies ELF arch, and refuses a tampered byte.
+        def make_tgz(member_name: str, payload: bytes) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                info = tarfile.TarInfo(member_name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            return buf.getvalue()
+
+        claude_bin = make_elf(183, b"fake-claude-arm64")
+        codex_bin = make_elf(183, b"fake-codex-arm64")
+        grok_bin = make_elf(183, b"fake-grok-arm64")
+        omp_bin = make_elf(183, b"fake-omp-arm64")
+        claude_tgz = make_tgz("package/claude", claude_bin)
+        codex_tgz = make_tgz("package/vendor/aarch64-unknown-linux-musl/bin/codex", codex_bin)
+        grok_tgz = make_tgz("package/bin/grok.br", b"BR:" + grok_bin)
+        custom_pins = self.base / "agents.json"
+        custom_pins.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "agents": {
+                        "claude": {
+                            "version": "1.0.0",
+                            "aarch64": {
+                                "url": "https://example.invalid/claude.tgz",
+                                "format": "tgz",
+                                "archive_sha512_base64": base64.b64encode(hashlib.sha512(claude_tgz).digest()).decode(),
+                                "archive_sha256": hashlib.sha256(claude_tgz).hexdigest(),
+                                "binary_in_archive": "package/claude",
+                            },
+                        },
+                        "codex": {
+                            "version": "1.0.0",
+                            "aarch64": {
+                                "url": "https://example.invalid/codex.tgz",
+                                "format": "tgz",
+                                "archive_sha256": hashlib.sha256(codex_tgz).hexdigest(),
+                                "binary_in_archive": "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+                            },
+                        },
+                        "grok": {
+                            "version": "1.0.0",
+                            "aarch64": {
+                                "url": "https://example.invalid/grok.tgz",
+                                "format": "tgz_brotli",
+                                "archive_sha256": hashlib.sha256(grok_tgz).hexdigest(),
+                                "brotli_in_archive": "package/bin/grok.br",
+                                "binary_sha256": hashlib.sha256(grok_bin).hexdigest(),
+                            },
+                        },
+                        "omp": {
+                            "version": "1.0.0",
+                            "aarch64": {
+                                "url": "https://example.invalid/omp",
+                                "format": "raw",
+                                "binary_sha256": hashlib.sha256(omp_bin).hexdigest(),
+                            },
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        blobs = {
+            "https://example.invalid/claude.tgz": claude_tgz,
+            "https://example.invalid/codex.tgz": codex_tgz,
+            "https://example.invalid/grok.tgz": grok_tgz,
+            "https://example.invalid/omp": omp_bin,
+        }
+        fake_root = self.base / "fake-root"
+        prepared = release_run.prepare_agents(
+            "aarch64",
+            root=fake_root,
+            pins_path=custom_pins,
+            downloader=blobs.__getitem__,
+            brotli_decompress=lambda b: b.removeprefix(b"BR:"),
+        )
+        self.assertEqual(prepared["claude"].read_bytes(), claude_bin)
+        self.assertEqual(prepared["codex"].read_bytes(), codex_bin)
+        self.assertEqual(prepared["grok"].read_bytes(), grok_bin)
+        self.assertEqual(prepared["omp"].read_bytes(), omp_bin)
+
+        # At-use verification accepts a valid Arm64 binary and refuses wrong-processor or tampered files.
+        omp_exe = self.base / "omp-123"
+        omp_exe.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed; 0 ignored;'\n", encoding="utf-8")
+        omp_exe.chmod(0o755)
+        with (
+            mock.patch.object(release_run, "ROOT", fake_root),
+            mock.patch.object(release_run, "AGENTS_JSON", custom_pins),
+        ):
+            ok, msg, _ = release_run.run_one_test(
+                omp_exe, "real_omp", False, set(), place, SANDYARD_SHA, WALL_SHA, arch="aarch64"
+            )
+            self.assertTrue(ok, msg)
+
+            # Replacing the prepared Arm64 OMP binary with an x86_64 binary is refused at use.
+            prepared["omp"].write_bytes(make_elf(62, b"wrong-arch-omp"))
+            bad_ok, bad_msg, _ = release_run.run_one_test(
+                omp_exe, "real_omp", False, set(), place, SANDYARD_SHA, WALL_SHA, arch="aarch64"
+            )
+            self.assertFalse(bad_ok)
+            self.assertIn("built for x86_64, not aarch64", bad_msg)
+
+            # Replacing with an Arm64 binary whose checksum does not match is refused at use.
+            prepared["omp"].write_bytes(make_elf(183, b"tampered-arm64-omp"))
+            bad_sha_ok, bad_sha_msg, _ = release_run.run_one_test(
+                omp_exe, "real_omp", False, set(), place, SANDYARD_SHA, WALL_SHA, arch="aarch64"
+            )
+            self.assertFalse(bad_sha_ok)
+            self.assertIn("SHA-256 mismatch", bad_sha_msg)
+
+        # Tampering with a single byte must refuse before writing (both SHA-256 and SHA-512-only pins).
+        bad_blobs = {**blobs, "https://example.invalid/omp": b"tampered"}
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            release_run.prepare_agents(
+                "aarch64",
+                root=self.base / "fake-root-bad",
+                pins_path=custom_pins,
+                downloader=bad_blobs.__getitem__,
+                brotli_decompress=lambda b: b.removeprefix(b"BR:"),
+            )
+
+        sha512_only_pins = self.base / "agents-sha512-only.json"
+        sha512_data = json.loads(custom_pins.read_text(encoding="utf-8"))
+        del sha512_data["agents"]["claude"]["aarch64"]["archive_sha256"]
+        sha512_only_pins.write_text(json.dumps(sha512_data), encoding="utf-8")
+        # Positive control: valid SHA-512-only archive succeeds.
+        ok_sha512 = release_run.prepare_agents(
+            "aarch64",
+            root=self.base / "fake-root-sha512-ok",
+            pins_path=sha512_only_pins,
+            downloader=blobs.__getitem__,
+            brotli_decompress=lambda b: b.removeprefix(b"BR:"),
+        )
+        self.assertEqual(ok_sha512["claude"].read_bytes(), claude_bin)
+        # Negative check: 1-byte tamper in SHA-512-only archive is refused.
+        bad_claude = bytearray(claude_tgz)
+        bad_claude[-1] ^= 0xFF
+        bad_sha512_blobs = {**blobs, "https://example.invalid/claude.tgz": bytes(bad_claude)}
+        with self.assertRaisesRegex(ValueError, "SHA-512 mismatch"):
+            release_run.prepare_agents(
+                "aarch64",
+                root=self.base / "fake-root-sha512-bad",
+                pins_path=sha512_only_pins,
+                downloader=bad_sha512_blobs.__getitem__,
+                brotli_decompress=lambda b: b.removeprefix(b"BR:"),
+            )
+
+    def test_licences_py_passes_target_to_cargo_tree_and_metadata(self) -> None:
+        lic_spec = importlib.util.spec_from_file_location("sandyard_licences", ROOT / "packaging" / "licences.py")
+        assert lic_spec is not None and lic_spec.loader is not None
+        lic_mod = importlib.util.module_from_spec(lic_spec)
+        lic_spec.loader.exec_module(lic_mod)
+
+        seen_cmds: list[tuple[str, ...]] = []
+
+        def fake_run(*cmd: str, cwd=None) -> str:
+            seen_cmds.append(cmd)
+            if cmd[:2] == ("cargo", "tree"):
+                return ""
+            if cmd[:2] == ("cargo", "metadata"):
+                return json.dumps({"workspace_members": [], "packages": []})
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch.object(lic_mod, "run", side_effect=fake_run):
+            lic_mod.crate_entries(ROOT, target="aarch64-unknown-linux-gnu")
+            lic_mod.crate_entries(ROOT)
+
+        self.assertEqual(len(seen_cmds), 4)
+        self.assertIn("--target", seen_cmds[0])
+        self.assertEqual(seen_cmds[0][seen_cmds[0].index("--target") + 1], "aarch64-unknown-linux-gnu")
+        self.assertIn("--filter-platform", seen_cmds[1])
+        self.assertEqual(seen_cmds[1][seen_cmds[1].index("--filter-platform") + 1], "aarch64-unknown-linux-gnu")
+        self.assertEqual(seen_cmds[2][seen_cmds[2].index("--target") + 1], "x86_64-unknown-linux-gnu")
+        self.assertEqual(seen_cmds[3][seen_cmds[3].index("--filter-platform") + 1], "x86_64-unknown-linux-gnu")
+
+
+class TrialBuildReleaseRefusalTests(unittest.TestCase):
+    """packaging/release.py must refuse any private trial build (both binary marker and Cargo.toml)."""
+
+    def _make_archive(self, sandyard_bytes: bytes) -> tuple[bytes, bytes]:
+        buf = io.BytesIO()
+        files = {
+            "LICENSE": b"Apache-2.0\n",
+            "README.md": b"# Sandyard\n",
+            "THIRD-PARTY-LICENSES.txt": b"none\n",
+            "nono-needed": b"0.83.0 " + b"0" * 64 + b"\n",
+            "pixi-needed": b"0.87.0 " + b"1" * 64 + b"\n",
+            "sandyard": sandyard_bytes,
+            "sandyard-wall": b"ELF-wall",
+        }
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name in sorted(files):
+                data = files[name]
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        archive_bytes = buf.getvalue()
+        checksum = f"{hashlib.sha256(archive_bytes).hexdigest()}  {release.ARCHIVE_NAME}\n".encode()
+        return archive_bytes, checksum
+
+    def test_inspect_archive_refuses_trial_marker_and_accepts_normal_binary(self) -> None:
+        normal_arc, normal_sum = self._make_archive(b"ELF-sandyard-release")
+        built = release.inspect_archive(normal_arc, normal_sum, "a" * 40)
+        self.assertEqual(built.commit, "a" * 40)
+
+        trial_arc, trial_sum = self._make_archive(b"ELF-prefix-" + release.TRIAL_BUILD_MARKER + b"-suffix")
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.inspect_archive(trial_arc, trial_sum, "a" * 40)
+        self.assertIn("trial build", str(ctx.exception))
+        self.assertIn(release.TRIAL_FEATURE, str(ctx.exception))
+
+    def test_check_no_trial_build_config_refuses_default_trial_feature(self) -> None:
+        def fake_git(_repo: Path, *args: str) -> str:
+            if args == ("show", f"{'a' * 40}:Cargo.toml"):
+                return '[package]\nname = "sandyard"\nversion = "0.5.0"\n[features]\ndefault = ["model-trial"]\nmodel-trial = []\n'
+            return "#!/bin/sh\n"
+
+        with mock.patch.object(release, "run_git", side_effect=fake_git):
+            with self.assertRaises(release.ReleaseError) as ctx:
+                release.check_no_trial_build_config(Path("/tmp"), "a" * 40)
+        self.assertIn("model-trial", str(ctx.exception))
+
+        # Control: current repository commit passes.
+        commit = release.run_git(ROOT, "rev-parse", "HEAD").strip()
+        release.check_no_trial_build_config(ROOT, commit)
+
+    def test_build_archive_twice_strips_cargo_profile_and_feature_env_vars(self) -> None:
+        captured_envs: list[dict[str, str]] = []
+
+        def fake_run(cmd, *, cwd, env, **_kwargs):
+            captured_envs.append(dict(env))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="stop-early")
+
+        dirty = {
+            "CARGO_FEATURES": "model-trial",
+            "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS": "true",
+            "CARGO_BUILD_RUSTFLAGS": "--cfg debug_assertions",
+            "RUSTFLAGS": "--cfg feature=\"model-trial\"",
+        }
+        with (
+            mock.patch.dict(os.environ, dirty),
+            mock.patch.object(release, "run_git", return_value=""),
+            mock.patch.object(release.subprocess, "run", side_effect=fake_run),
+        ):
+            with self.assertRaises(release.ReleaseError):
+                release.build_archive_twice(ROOT, "a" * 40)
+        self.assertTrue(captured_envs)
+        for key in dirty:
+            self.assertNotIn(key, captured_envs[0])
+
+
+# As FAKE_ARCHIVE_SH, and with --arm64 pretend programs for Arm64 as the real script makes them.
+FAKE_BOTH_ARCHIVE_SH = FAKE_ARCHIVE_SH.replace(
+    'set -eu\n',
+    textwrap.dedent(
+        """\
+        set -eu
+        if [ "$1" = --arm64 ]; then
+            mkdir -p "$2"
+            exec /usr/bin/python3 -B bin/arm64.py "$2"
+        fi
+        """
+    ),
+    1,
+)
+FAKE_ARM64_PY = textwrap.dedent(
+    """\
+    import gzip, hashlib, io, pathlib, subprocess, sys, tarfile
+    out = pathlib.Path(sys.argv[1])
+    commit = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "rev-parse", "HEAD"],
+                            check=True, capture_output=True, text=True).stdout.strip()
+    MACHINE, SWITCH, COMMIT, NONO, TARGET, EXTRA = 183, "1", commit, "NONO_SUM", "aarch64-unknown-linux-gnu", b""
+    # FAULT
+    elf = b"\\x7fELF\\x02\\x01\\x01" + bytes(11) + MACHINE.to_bytes(2, "little") + bytes(44)
+    mark = f"SANDYARD_BUILD_COMMIT:{COMMIT}\\0".encode()
+    files = {
+        "LICENSE": pathlib.Path("LICENSE").read_bytes(),
+        "README.md": pathlib.Path("README.md").read_bytes(),
+        "THIRD-PARTY-LICENSES.txt": f"Third-party licences for Sandyard ({TARGET})\\n".encode(),
+        "nono-needed": f"0.83.0 {NONO}\\n".encode(),
+        "pixi-needed": b"0.87.0 PIXI_SUM\\n",
+        "sandyard": elf + f"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED={SWITCH}\\0".encode() + mark + EXTRA,
+        "sandyard-wall": elf + mark,
+    }
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    archive = gzip.compress(packed.getvalue(), mtime=0)
+    name = "sandyard-aarch64-linux.tar.gz"
+    (out / name).write_bytes(archive)
+    (out / f"{name}.sha256").write_text(f"{hashlib.sha256(archive).hexdigest()}  {name}\\n")
+    installer = pathlib.Path("packaging/install.sh").read_bytes().replace(b"\\narm64_supported=0\\n", b"\\narm64_supported=1\\n")
+    (out / "install.sh").write_bytes(installer)
+    (out / "install.sh.sha256").write_text(f"{hashlib.sha256(installer).hexdigest()}  install.sh\\n")
+    """
+).replace("NONO_SUM", release.ARM64_NONO_SHA256).replace("PIXI_SUM", release.ARM64_PIXI_SHA256)
+OFFER = f"# Install\n\n{release.ARM64_HEADING}\n\nIt runs there.\n"
+
+
+class Arm64ReleaseTests(unittest.TestCase):
+    """The public archive for Arm64: only with every result of the server, and with no open place on a page."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="test-arm64-release-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = make_fixture_repo(self.base, archive_sh=FAKE_BOTH_ARCHIVE_SH)
+        (self.repo / "bin/arm64.py").write_text(FAKE_ARM64_PY, encoding="utf-8")
+        self.page("docs/install.md", OFFER)
+        self.ubuntu = write_os_release(self.base / "ubuntu-release")
+
+    def page(self, name: str, text: str) -> None:
+        (self.repo / name).parent.mkdir(exist_ok=True)
+        (self.repo / name).write_text(text, encoding="utf-8")
+        commit_all(self.repo)
+
+    def day(self, made_up: str = "") -> Path:
+        """The folder of a day on which everything was green, for the commit that is there now."""
+        built = self.base / "built"
+        shutil.rmtree(built, ignore_errors=True)
+        subprocess.run(["sh", "packaging/archive.sh", "--arm64", str(built)], cwd=self.repo, check=True)
+        archive = built / release.ARM64_ARCHIVE_NAME
+        with tarfile.open(archive) as tar:
+            self.sums = [hashlib.sha256(tar.extractfile(n).read()).hexdigest() for n in ("sandyard", "sandyard-wall")]
+        folder = self.base / "day"
+        shutil.rmtree(folder, ignore_errors=True)
+        for step in release.ARM64_STEPS:
+            (folder / step / "files").mkdir(parents=True)
+            self.end(folder, step, commit=head(self.repo), rehearsal=made_up)
+        results = folder / "09-table/files/release-results.json"
+        packed = hashlib.sha256(archive.read_bytes()).hexdigest()
+        write_auto(results, sandyard_sha=self.sums[0], wall_sha=self.sums[1], archive_sha=packed)
+        self.change(results, lambda found: found.update(arch="aarch64"))
+        installer = hashlib.sha256((built / "install.sh").read_bytes()).hexdigest()
+        (folder / "04-archive/files/build-info").write_text(
+            f"archive_sha256={packed}\ntrial=1\ninstall_sha256={installer}\n")
+        (folder / "11-measure/files/numbers.txt").write_text("start: 100\nNumbers inside the limits, no verdict.\n")
+        return folder
+
+    def end(self, folder: Path, name: str, **change: str) -> None:
+        path = folder / name / "end.json"
+        end = json.loads(path.read_text()) if path.exists() else {
+            "step": name, "result": "success", "code": "0", "began": 1, "ended": 2, "rehearsal": ""}
+        path.write_text(json.dumps(end | change))
+
+    def change(self, path: Path, how: object) -> None:
+        found = json.loads(path.read_text())
+        how(found)  # type: ignore[operator]
+        path.write_text(json.dumps(found))
+
+    def rewrite(self, path: Path, old: str, new: str) -> None:
+        text, changed = re.subn(old, new, path.read_text())
+        self.assertEqual(changed, 1)
+        path.write_text(text)
+
+    def go(self, day: Path | None, *, rehearsal: bool = False, name: str = "out", code: int = release.EXIT_OK,
+           missing: tuple[str, ...] = (), renewal: tuple[str, str] = ("tested", "tested"), systems: int = 1) -> Path:
+        """Makes the release and gives its folder, or raises ReleaseError and has written nothing.
+
+        `missing` names the computers, "pc" or "arm64", on which a person did not make the first check.
+        """
+        out = self.base / name
+        shutil.rmtree(out, ignore_errors=True)
+        rows = default_person_rows()
+        there = [row | {"checksum": self.sums[0], "machine": "The Arm64 server"} for row in rows] if day else []
+        for where, made in (("pc", rows), ("arm64", there)):
+            if where in missing:
+                made[0] = {"requirement": made[0]["requirement"], "result": "not tested", "reason": "No time."}
+        autos = [write_auto(self.base / "auto.json")]
+        if systems == 2:
+            autos.append(write_auto(self.base / "auto-26.json", system="Ubuntu 26.04 LTS"))
+            for path, number in zip(autos, ("24.04", "26.04"), strict=True):
+                self.change(path, lambda found: found.update(
+                    os_version_id=number, commit=head(self.repo), version=VERSION, desktop_check="desktop checked"))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                ended = release.run_release(
+                    repo=self.repo,
+                    expected_commit=head(self.repo),
+                    table_path=self.repo / "tests/release/requirements.tsv",
+                    auto_paths=autos,
+                    person_path=write_person(self.base / "person.toml", rows, sign_in_renewal=renewal[0]),
+                    out_dir=out,
+                    rehearsal=rehearsal,
+                    os_release=self.ubuntu,
+                    arm64_day=day,
+                    arm64_person=write_person(self.base / "there.toml", there, sign_in_renewal=renewal[1]) if day else None,
+                )
+            except release.ReleaseError:
+                self.assertFalse(out.exists())
+                raise
+        self.assertEqual(ended, code)
+        return out
+
+    def refused(self, says: str, day: Path | None, **how: bool) -> None:
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go(day, **how)
+        self.assertIn(says, str(stopped.exception))
+
+    def test_a_whole_day_releases_both_archives_and_the_one_for_pcs_is_unchanged(self) -> None:
+        out = self.go(self.day())
+        page = (out / PAGE_NAME).read_text(encoding="utf-8")
+        for name in (release.ARCHIVE_NAME, release.ARM64_ARCHIVE_NAME):
+            digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
+            self.assertEqual((out / f"{name}.sha256").read_text(), f"{digest}  {name}\n")
+            self.assertIn(f"| `{name}` | `{digest}` |", page)
+        self.assertIn("\n## Arm64\n", page)
+        self.assertIn("2 of 2 automated requirements passed, 0 not on this system", page)
+        self.assertIn("Numbers inside the limits, no verdict.", page)
+        self.assertIn("Person req one: passed (2026-12-14, The Arm64 server)", page)
+        self.assertNotIn("made up", page)
+        self.assertNotIn("64-bit x86_64 Linux only", page)
+        self.assertIn(b"\narm64_supported=1\n", (out / "install.sh").read_bytes())
+        self.assertIn(b"\narm64_supported=0\n", (self.repo / "packaging/install.sh").read_bytes())
+        # The same source without Arm64 on its page: the release for PCs has the same archive, and nothing for Arm64.
+        with mock.patch.object(release, "ARM64_HEADING", "## Nothing"):
+            pc = self.go(None, name="pc")
+        for name in (release.ARCHIVE_NAME, release.CHECKSUM_NAME, release.SOURCE_NAME):
+            self.assertEqual((pc / name).read_bytes(), (out / name).read_bytes(), name)
+        self.assertEqual(sorted({p.name for p in out.iterdir()} - {p.name for p in pc.iterdir()}),
+                         [release.ARM64_ARCHIVE_NAME, release.ARM64_CHECKSUM_NAME])
+        self.assertEqual((pc / "install.sh").read_bytes(), (self.repo / "packaging/install.sh").read_bytes())
+        self.assertNotIn("Arm64", (pc / PAGE_NAME).read_text(encoding="utf-8"))
+
+    def test_the_summary_and_the_sign_in_say_which_computer_they_mean(self) -> None:
+        day = self.day()
+        good = "2 of 2 automated requirements passed, 0 not on this system; "
+        for systems, all_pc, some_pc in (
+            (1, "All 4 requirements passed.", "3 of 4 requirements passed; 1 person check(s) are not tested yet."),
+            (2, "listed above, and all 2 person checks passed.", "listed above; 1 person check(s) are not tested yet."),
+        ):
+            for missing, renewal in (((), ("tested", "tested")), (("arm64",), ("tested", "not tested")),
+                                     (("pc",), ("not tested", "tested"))):
+                with self.subTest(systems=systems, missing=missing):
+                    out = self.go(day, systems=systems, missing=missing, renewal=renewal,
+                                  code=release.EXIT_INCOMPLETE if missing else release.EXIT_OK)
+                    page = (out / PAGE_NAME).read_text(encoding="utf-8")
+                    results = page[page.index("\n## Verification results\n"):page.index("\n## Checksums")].splitlines()
+                    self.assertTrue(results[3].startswith("- **On PCs (`x86_64`):** "), results[3])
+                    self.assertTrue(results[3].endswith(some_pc if "pc" in missing else all_pc), results[3])
+                    there = "1 of 2 person checks passed, 1 not tested yet." if "arm64" in missing else "2 of 2 person checks passed, 0 not tested yet."
+                    self.assertEqual(results[4], f"- **On Arm64 (`aarch64`):** {good}{there}")
+                    self.assertIn(f"**Sign-in:** renewal of the sign-in: on PCs: {renewal[0]}; on Arm64: {renewal[1]}.", results)
+                    table = next(n for n, line in enumerate(results) if line.startswith("| No. "))
+                    self.assertEqual(results[table - 2], f"{release.ARM64_ONLY_PCS} What the Arm64 server has shown stands under [Arm64](#arm64).")
+                    self.assertIn(f"\n## How each requirement was shown\n\n{release.ARM64_ONLY_PCS}\n\n1. ", page)
+
+    def test_made_up_results_pass_only_a_rehearsal_and_the_page_says_so(self) -> None:
+        day = self.day("made up")
+        page = (self.go(day, rehearsal=True) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("These Arm64 results prove nothing.** They are made up or from a rehearsal: made up.", page)
+        self.refused("step 01-machine is made up or from a rehearsal ('made up')", day)
+        # One made-up step among real ones is enough.
+        day = self.day()
+        self.end(day, "14-night", rehearsal="made up")
+        self.refused("step 14-night is made up", day)
+
+    def test_an_open_place_stops_every_release_until_it_is_closed(self) -> None:
+        for text, says in (
+            ("One [OPEN arm64 07-yard: yard went to `land`.]", "docs/limits.md:3: open until the Arm64 server has shown it (step 07-yard, one yard"),
+            ("[OPEN arm64 all: See [this](install.md)\nand that.]", "(every step of the day): See [this](install.md) and that."),
+            ("[OPEN arm64 77-moon: A yard.]", "NO SUCH STEP: 77-moon"),
+            ("[OPEN arm64 07-yard A yard.]", "not written as it must be"),
+            ("[open Arm64 07-yard: A yard.]", "not written as it must be"),
+            ("OPEN  arm64: a yard", "not written as it must be"),
+        ):
+            with self.subTest(text=text):
+                self.page("docs/limits.md", f"# Limits\n\n{text}\n")
+                self.refused(says, self.day())
+                self.refused(says, self.day("made up"), rehearsal=True)
+                with mock.patch.object(release, "ARM64_HEADING", "## Nothing"):
+                    self.refused(says, None)
+        self.page("docs/limits.md", "# Limits\n\nOne yard went to `land`. An open Arm64 server.\n")
+        self.go(self.day())
+
+    def test_the_pages_offer_arm64_exactly_when_the_release_has_it(self) -> None:
+        self.refused("this release has no archive for it", None)
+        self.page("docs/install.md", "# Install\n")
+        self.refused("does not offer Arm64", self.day())
+        self.go(None)
+
+    def each_refused(self, cases: list) -> Path:  # type: ignore[type-arg]
+        """Breaks a copy of a good day in each way, and gives the good one back."""
+        good = self.day()
+        for label, break_it, says in cases:
+            with self.subTest(case=label):
+                day = self.base / "broken"
+                shutil.rmtree(day, ignore_errors=True)
+                shutil.copytree(good, day)
+                break_it(day)
+                self.refused(says, day)
+        return good
+
+    def test_each_missing_step_of_the_day_stops_the_release(self) -> None:
+        self.each_refused([
+            (step, lambda day, step=step: shutil.rmtree(day / step), f"step {step} has no readable result")
+            for step in release.ARM64_STEPS])
+
+    def test_each_red_step_of_the_day_stops_the_release(self) -> None:
+        good = self.each_refused([
+            (step, lambda day, step=step: self.end(day, step, result="exit-code", code="1"), f"step {step} is not green")
+            for step in release.ARM64_STEPS if step != release.ARM64_ONLY_MEASURED])
+        # The numbers are only measured: a red step 11 does not stop it. A repeated step is named.
+        self.end(good, release.ARM64_ONLY_MEASURED, result="exit-code", code="1")
+        (good / "10-presets.before-1").mkdir()
+        self.assertIn("- **Run more than once:** 10-presets.", (self.go(good) / PAGE_NAME).read_text(encoding="utf-8"))
+
+    def test_each_wrong_result_of_the_day_stops_the_release(self) -> None:
+        table, info, numbers = (f"{p}" for p in (
+            "09-table/files/release-results.json", "04-archive/files/build-info", "11-measure/files/numbers.txt"))
+        built = r"\barchive_sha256=[0-9a-f]{64}\n"
+
+        def another_archive(day: Path) -> None:
+            self.change(day / table, lambda f: f.update(archive_sha256="0" * 64))
+            self.rewrite(day / info, built, f"archive_sha256={'0' * 64}\n")
+
+        self.each_refused([
+            ("another commit", lambda day: self.end(day, "08-prove", commit="f" * 40), "step 08-prove was made with commit"),
+            ("another step", lambda day: self.end(day, "08-prove", step="07-yard"), "step 08-prove holds the result of '07-yard'"),
+            ("a PC", lambda day: self.change(day / table, lambda f: f.update(arch="x86_64")), "not Ubuntu 24.04 (aarch64)"),
+            ("26.04", lambda day: self.change(day / table, lambda f: f.update(os_version_id="26.04")), "not Ubuntu 24.04 (aarch64)"),
+            # Step 04 was repeated and gave other bytes; step 09 and the release have the first archive.
+            ("step 04 repeated", lambda day: self.rewrite(day / info, built, f"archive_sha256={'0' * 64}\n"),
+             f"04-archive and 09-table are about two archives: 04-archive has {'0' * 64}, 09-table tested "),
+            ("step 09 with another archive", lambda day: self.change(day / table, lambda f: f.update(archive_sha256="0" * 64)), f"09-table tested {'0' * 64}"),
+            ("step 09 without an archive", lambda day: self.change(day / table, lambda f: f.pop("archive_sha256")), "09-table tested one that it does not name"),
+            ("step 04 without an archive", lambda day: self.rewrite(day / info, built, ""), "04-archive does not name the archive"),
+            ("step 04 with two archives", lambda day: self.rewrite(day / info, f"({built})", r"\1\1"), "04-archive does not name the archive"),
+            ("another archive", another_archive, "Arm64: automated results checksum mismatch for the archive"),
+            ("another program", lambda day: self.change(day / table, lambda f: f.update(sandyard_sha256="0" * 64)), "Arm64: automated results checksum mismatch for sandyard:"),
+            ("a red row", lambda day: self.change(day / table, lambda f: f["results"][0].update(result="failed")), "Arm64: failed automated requirement"),
+            ("a row less", lambda day: self.change(day / table, lambda f: f["results"].pop(0)), "Arm64: missing automated result: Auto req one"),
+            ("another installer", lambda day: self.rewrite(day / info, r"\binstall_sha256=[0-9a-f]{64}\n", f"install_sha256={'0' * 64}\n"), "tested with another install.sh"),
+            ("no installer", lambda day: self.rewrite(day / info, r"\binstall_sha256=[0-9a-f]{64}\n", ""), "does not name the installer"),
+            ("no numbers", lambda day: (day / numbers).unlink(), "Arm64 results are not complete"),
+            ("a trial of the tool", lambda day: (day / numbers).write_text("A TRIAL OF THE TOOL, which proves nothing\n"), "which is no result"),
+        ])
+
+    def test_an_archive_that_is_not_the_right_one_for_arm64_is_refused(self) -> None:
+        for fault, says in (
+            ("MACHINE = 62", "sandyard-wall is not a 64-bit Arm64 program"),
+            ('SWITCH = "0"', "not built with Arm64 support switched on"),
+            ('COMMIT = "f" * 40', "sandyard does not carry the commit"),
+            ('NONO = "1" * 64', "nono-needed does not name the Arm64 program"),
+            ('TARGET = "x86_64-unknown-linux-gnu"', "THIRD-PARTY-LICENSES.txt was not made for Arm64"),
+            (f"EXTRA = {release.TRIAL_BUILD_MARKER!r}", "trial marker"),
+            ('(out / "extra").write_text("")', "archive.sh --arm64 build 1 wrote"),
+            ("import os; EXTRA = os.urandom(8)", "Two fresh builds produced different archive bytes"),
+        ):
+            with self.subTest(fault=fault):
+                (self.repo / "bin/arm64.py").write_text(FAKE_ARM64_PY.replace("# FAULT", fault), encoding="utf-8")
+                commit_all(self.repo)
+                self.refused(says, self.day())
+
+    def test_installer_checks_work_with_spaces_in_the_temporary_folder(self) -> None:
+        folder = self.base / "release jobs"
+        folder.mkdir()
+        both = release.installer_for_both((ROOT / "packaging/install.sh").read_bytes())
+        with mock.patch.object(tempfile, "tempdir", str(folder)):
+            release.check_installer_for_both(both)
+        self.assertEqual(list(folder.iterdir()), [])
+
+    def test_the_installer_of_the_release_takes_both_computers_and_refuses_the_others(self) -> None:
+        source = (ROOT / "packaging/install.sh").read_bytes()
+        both = release.installer_for_both(source)
+        self.assertEqual([(a, b) for a, b in zip(source.split(b"\n"), both.split(b"\n"), strict=True) if a != b],
+                         [(b"arm64_supported=0", b"arm64_supported=1")])
+        release.check_installer_for_both(both)
+        for label, bad, says in (
+            ("switch off", source, "does not fetch sandyard-aarch64-linux.tar.gz"),
+            ("every version", both.replace(b"\n        ubuntu:24.04)\n", b"\n        ubuntu:*)\n"), "does not refuse ubuntu 26.04 (aarch64)"),
+            ("every page size", both.replace(b'&& [ "$pages" = 4096 ]; then', b"; then"), "does not refuse ubuntu 24.04 (aarch64, 64 KiB pages)"),
+            ("one archive", both.replace(b"}sandyard-aarch64-linux.tar.gz", b"}sandyard-x86_64-linux.tar.gz"), "does not fetch sandyard-aarch64-linux.tar.gz"),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(bad, both)
+                with self.assertRaises(release.ReleaseError) as stopped:
+                    release.check_installer_for_both(bad)
+                self.assertIn(says, str(stopped.exception))
+        for bad in (source.replace(b"\narm64_supported=0\n", b"\n"), source + b"\narm64_supported=0\n", both):
+            with self.assertRaisesRegex(release.ReleaseError, "exactly one arm64_supported=0 line"):
+                release.installer_for_both(bad)
+
+    def test_the_open_places_of_our_own_pages_are_written_as_they_must_be(self) -> None:
+        """They may be open here. This only holds that release.py knows the step of each one."""
+        pages = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8")
+                 for p in (*ROOT.glob("*.md"), *ROOT.glob("docs/**/*.md"), *ROOT.glob("docs/**/*.html"))}
+        self.assertIn(release.ARM64_PAGE, pages)
+        for place in release.open_places(pages):
+            self.assertNotIn("NO SUCH STEP", place)
+            self.assertNotIn("not written as it must be", place)
+        if release.ARM64_HEADING in pages[release.ARM64_PAGE].splitlines():
+            self.assertIn("on-arm64", heading_anchors(ROOT / "docs/limits.md"))
 
 
 if __name__ == "__main__":

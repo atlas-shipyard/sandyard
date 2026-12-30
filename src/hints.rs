@@ -10,9 +10,9 @@ use std::path::Path;
 
 use crate::escape::escape_untrusted;
 use crate::filter::UNCLEAR_REQUEST;
-use crate::nono::NO_SIGN_IN_RULE;
+use crate::nono::{NO_SIGN_IN_RULE, ROUTE_ENDED_RULE};
 use crate::printed::here;
-use crate::routes::{PUSHING_CLOSED, is_route_name};
+use crate::routes::{MODEL_ROUTE, PUSHING_CLOSED, is_route_name};
 use crate::rules::{is_listed, validate_server_target};
 use crate::types::{
     AllowedServer, BlockedHint, ConnectionDecision, DEFAULT_LOG_NAME_MAX_CHARS, EventSource,
@@ -27,7 +27,8 @@ pub const MAX_BLOCKED_FILE_BYTES: usize = 16 * 1024;
 const NOTHING: &str = "Nothing has been blocked in this run so far.\n";
 const ABOVE: &str = "\
 These connections were blocked. Only the owner of this computer can allow one, outside of this \
-yard.\n\n";
+yard. Run the command from this project's folder (or add `--project FOLDER`); if the project has \
+several yards, add `--yard=NAME` to select this yard.\n\n";
 const MORE: &str = "There may be more. The owner sees all of them with: sandyard log\n";
 /// The agent of a `--live` yard reads this first, also before anything was blocked.
 const LIVE: &str = "\
@@ -58,6 +59,12 @@ const NEVER: [&str; 3] = [
     "localhost",
 ];
 
+/// Whether a line of nono with this rule is about no refusal, although nono calls it one: a request
+/// that the program repeats with its sign-in, or a connection to a route that was open and ended.
+pub(crate) fn is_no_refusal(source: EventSource, rule: &str) -> bool {
+    source == EventSource::Nono && [NO_SIGN_IN_RULE, ROUTE_ENDED_RULE].contains(&rule)
+}
+
 /// The hint for a blocked connection that names a server, straight from the filter or nono.
 /// `servers` is the list of this run.
 pub fn blocked_hint(event: &LogEvent, servers: &[AllowedServer]) -> Option<BlockedHint> {
@@ -69,7 +76,7 @@ pub fn blocked_hint(event: &LogEvent, servers: &[AllowedServer]) -> Option<Block
             source,
             decision: ConnectionDecision::Blocked,
             ..
-        } if !host.is_empty() && !(*rule == NO_SIGN_IN_RULE && *source == EventSource::Nono) => {
+        } if !host.is_empty() && !is_no_refusal(*source, rule) => {
             let host = escape_untrusted(host.as_bytes(), DEFAULT_LOG_NAME_MAX_CHARS);
             Some(hint_for_shown(&host, *port, rule, Some(servers)))
         }
@@ -100,6 +107,10 @@ pub(crate) fn hint_for_shown(
         // A route is never allowed: a run has the routes of its plan, and no others. nono writes
         // down its own refusal of such a name in a yard without `--live`.
         ("route-unavailable", _) => "This route of the run does not answer now.",
+        ("route-busy", _) if host == MODEL_ROUTE => {
+            "This route of the run serves as many connections as it can, so one more was told it \
+             is busy or closed without an answer."
+        }
         ("route-busy", _) => {
             "This route of the run serves as many connections as it can, so one more was closed \
              without an answer."
@@ -109,6 +120,7 @@ pub(crate) fn hint_for_shown(
              `sandyard allow`."
         }
         ("route-unknown", _) => "No route of this run has this name and port.",
+        ("closed-for-model", _) => "This server stays closed because this run uses a model server.",
         // With pushing on, Git over SSH to GitHub is closed for the whole run (F78).
         ("key-route-only", Some(server))
             if PUSHING_CLOSED.contains(&(server.host.as_str(), server.port)) =>
@@ -122,6 +134,13 @@ pub(crate) fn hint_for_shown(
         }
         _ if port == 80 => "Port 80 is not encrypted and is never allowed.",
         ("nono" | "not-on-list", None) if is_localhost => "This name is never allowed.",
+        // A literal mark in a name still fits inside the limit. The mark
+        // added by the log itself goes beyond it.
+        ("nono" | "not-on-list" | UNCLEAR_REQUEST, None)
+            if host.chars().count() > DEFAULT_LOG_NAME_MAX_CHARS && host.contains(r"\…(") =>
+        {
+            "The server name was shortened. Check the full name before allowing it."
+        }
         (UNCLEAR_REQUEST, None) if !host.is_empty() => {
             "This is no name of a server that can be allowed."
         }
@@ -231,7 +250,12 @@ pub fn write_agent_blocked_file_at(
         Moment::AtOnce => LIVE.to_owned(),
         Moment::NextStart => String::new(),
     };
-    text += if hints.is_empty() { NOTHING } else { ABOVE };
+    text += match (hints, moment) {
+        // Opening the last blocked name also leaves a live yard with an empty list.
+        ([], Moment::AtOnce) => "There are no blocked names to show now.\n",
+        ([], Moment::NextStart) => NOTHING,
+        _ => ABOVE,
+    };
     let mut more = hints.len() >= MAX_HINTS;
     for hint in hints {
         let lines = hint_lines(hint, "", moment);
@@ -254,4 +278,54 @@ pub fn write_agent_blocked_file_at(
             let reason = format!("Could not write the list of blocked names: {e}.");
             Refusal::new(RefusalKind::InternalError, reason)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_last_live_hint_does_not_deny_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        let hint = hint_for_shown("shop.example", 443, "not-on-list", Some(&[]));
+        write_agent_blocked_file_at(&path, &[hint], Moment::AtOnce).unwrap();
+        let blocked = fs::read_to_string(&path).unwrap();
+        assert!(
+            blocked.contains("blocked  shop.example, port 443."),
+            "{blocked}"
+        );
+        write_agent_blocked_file_at(&path, &[], Moment::AtOnce).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("{LIVE}There are no blocked names to show now.\n")
+        );
+    }
+
+    #[test]
+    fn model_route_busy_hint_says_busy_and_other_routes_keep_closed_text() {
+        let model = hint_for_shown(MODEL_ROUTE, 80, "route-busy", Some(&[]));
+        assert_eq!(model.allow_command, "");
+        assert!(
+            model.reason.contains("told it is busy"),
+            "unexpected model route-busy hint: {}",
+            model.reason
+        );
+
+        let other = hint_for_shown("echo.sandyard.internal", 80, "route-busy", Some(&[]));
+        assert_eq!(other.allow_command, "");
+        assert!(
+            other.reason.contains("closed without an answer")
+                && !other.reason.contains("told it is busy"),
+            "unexpected other route-busy hint: {}",
+            other.reason
+        );
+
+        let closed = hint_for_shown("api.anthropic.com", 443, "closed-for-model", Some(&[]));
+        assert_eq!(closed.allow_command, "");
+        assert_eq!(
+            closed.reason,
+            "This server stays closed because this run uses a model server."
+        );
+    }
 }

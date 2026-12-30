@@ -4,10 +4,13 @@
 mod helpers;
 
 use helpers::{
-    failpoints::{self, git, names, skipped},
-    owner::{Owner, end, property, unit, wait, words},
+    failpoints::{self, git, names, skipped, until},
+    owner::{
+        INPUT_RESET, Owner, branch, connected_input, end, go_on, pause, property, reset,
+        service_has_ended, unit, wait, words,
+    },
     queue::without_wait,
-    terminal::Window,
+    terminal::{Guard, Window},
 };
 use sandyard::{log::read_run_log, types::*};
 use std::{
@@ -34,6 +37,7 @@ static BEFORE_MAIN: extern "C" fn() = {
     role
 };
 
+const PATIENCE: Duration = Duration::from_secs(60);
 const REFUSED: &str = "sandyard: refused: ";
 const MISSING: &str = "missing-protection\nThese checks of this computer failed: ";
 const OTHER_PROGRAMS: &str = "Other programs that you run can reach into this yard.";
@@ -83,6 +87,139 @@ fn without_a_terminal_the_code_of_the_command_comes_back_and_nothing_waits() {
     }
 }
 
+/// An input that cannot be read is no end of input, also when the run would go on without this program.
+/// The run is stopped, and the exit code is no 0.
+#[test]
+fn a_broken_input_stops_the_run_and_is_no_success() {
+    let Some(owner) = Owner::new() else { return };
+    let command = "cat > received && cp received \"$HOME/received\"";
+    let received = owner.home("yard-1").join("received");
+    let whole = owner.base.join("whole");
+    fs::write(&whole, "all of it").unwrap();
+    for more in [&[][..], &["--unattended"]] {
+        let run = |input: File, command: &str| {
+            let words = [more, &["--", "/bin/sh", "-c", command]].concat();
+            let (code, _, err) = end(owner.run(&words).stdin(input));
+            let last = owner.end_in_log(owner.runs().last().unwrap());
+            owner.nothing_is_left();
+            (code, last, err)
+        };
+        let (code, last, err) = run(File::open(&owner.base).unwrap(), command);
+        assert_eq!(code, Some(1), "{more:?}: {err}");
+        assert_eq!(last, (EndReason::StoppedByOwner, None), "{err}");
+        let said = "\nThis program could not read its input and sent no end of it to the command: Is a \
+                    directory (os error 21).\n";
+        assert_eq!(err.matches(said).count(), 1, "{err}");
+        assert!(!received.exists(), "{more:?}: {err}");
+
+        // The controls: a whole input, and one that is open only for writing, as GNU `nohup` gives.
+        let (code, last, err) = run(File::open(&whole).unwrap(), command);
+        assert_eq!(code, Some(0), "{more:?}: {err}");
+        assert_eq!(last, (EndReason::CommandExited, Some(0)));
+        assert!(!err.contains("could not read"), "{err}");
+        assert_eq!(fs::read_to_string(&received).unwrap(), "all of it");
+        fs::remove_file(&received).unwrap();
+        let write_only = File::options().write(true).open("/dev/null").unwrap();
+        let (code, last, err) = run(write_only, "cat; exit 3");
+        assert_eq!(code, Some(3), "{more:?}: {err}");
+        assert_eq!(last, (EndReason::CommandExited, Some(3)));
+        assert!(!err.contains("could not read"), "{err}");
+    }
+}
+
+/// A command that has closed its input misses nothing when the one of the launcher breaks. It works to
+/// its end, and only the launcher ends without a 0.
+#[test]
+fn a_broken_input_that_nobody_reads_leaves_the_run_alone() {
+    let Some(owner) = Owner::new() else { return };
+    let home = owner.home(&owner.default_claude(
+        "exec < /dev/null; touch ~/works; while ! [ -e ~/go ]; do sleep 0.05; done; touch ~/saved",
+    ));
+    let errors = owner.base.join("errors");
+    let said = || fs::read_to_string(&errors).unwrap();
+    for more in [&["claude"][..], &["--unattended", "claude"]] {
+        // The control is an ordinary end of the input.
+        for breaks in [true, false] {
+            let what = format!("{more:?}, breaks: {breaks}");
+            let mut run = owner.run(more);
+            let giver = connected_input(&mut run);
+            run.stdout(Stdio::null())
+                .stderr(File::create(&errors).unwrap());
+            let mut launcher = Guard(run.spawn().unwrap());
+            until("the command works", PATIENCE, || {
+                home.join("works").exists()
+            });
+            if breaks {
+                reset(giver);
+                until("the launcher says it", PATIENCE, || {
+                    said().contains(INPUT_RESET)
+                });
+            } else {
+                drop(giver);
+            }
+            // The service has time to do something wrong.
+            std::thread::sleep(Duration::from_secs(1));
+            fs::write(home.join("go"), "").unwrap();
+            let code = launcher.end().code();
+            let err = said();
+            assert_eq!(code, Some(i32::from(breaks)), "{what}: {err}");
+            assert_eq!(err.matches(INPUT_RESET).count(), usize::from(breaks));
+            let last = owner.end_in_log(owner.runs().last().unwrap());
+            assert_eq!(last, (EndReason::CommandExited, Some(0)), "{what}: {err}");
+            for mark in ["works", "go", "saved"] {
+                fs::remove_file(home.join(mark)).unwrap();
+            }
+            owner.nothing_is_left();
+        }
+    }
+}
+
+/// The command has ended, and its launcher reads that only after its input broke. The code of the command
+/// comes back, as after an ordinary end of the input.
+#[test]
+fn an_input_that_breaks_after_the_end_does_not_change_the_code() {
+    let Some(owner) = Owner::new() else { return };
+    let home = owner.home("yard-1");
+    let errors = owner.base.join("errors");
+    for more in [&[][..], &["--unattended"]] {
+        for (code, breaks) in [(0, true), (17, true), (17, false)] {
+            let what = format!("{more:?}, {code}, breaks: {breaks}");
+            let script = format!(
+                "touch ~/works; while ! [ -e ~/go ]; do sleep 0.05; done; rm ~/works ~/go; exit {code}"
+            );
+            let mut run = owner.run(&[more, &["--", "/bin/sh", "-c", &script]].concat());
+            let giver = connected_input(&mut run);
+            run.stdout(Stdio::null())
+                .stderr(File::create(&errors).unwrap());
+            let mut launcher = Guard(run.spawn().unwrap());
+            until("the command works", PATIENCE, || {
+                home.join("works").exists()
+            });
+            let run = owner.runs().pop().unwrap();
+            let pid = launcher.0.id() as i32;
+            pause(pid);
+            fs::write(home.join("go"), "").unwrap();
+            until("the service has ended", PATIENCE, || {
+                service_has_ended(&run)
+            });
+            assert_eq!(
+                owner.end_in_log(&run),
+                (EndReason::CommandExited, Some(code))
+            );
+            match breaks {
+                true => reset(giver),
+                false => drop(giver),
+            }
+            go_on(pid);
+            let found = launcher.end().code();
+            let err = fs::read_to_string(&errors).unwrap();
+            assert_eq!(found, Some(code), "{what}: {err}");
+            assert!(!err.contains("could not read"), "{what}: {err}");
+            owner.nothing_is_left();
+        }
+    }
+}
+
 #[test]
 fn a_command_that_does_not_exist_gets_no_yard_and_no_terminal() {
     let Some(owner) = Owner::new() else { return };
@@ -105,6 +242,65 @@ fn a_command_that_does_not_exist_gets_no_yard_and_no_terminal() {
     assert!(!shown.contains('\x1b'), "{shown:?}");
     owner.nothing_is_left();
     assert!(!owner.yards().iter().any(|name| name != ".lock"));
+}
+
+/// The owner names a project and stands in another repository. The Git commands of a refused start work on
+/// the project that was named.
+#[test]
+fn the_git_commands_of_a_refused_start_are_about_the_named_project() {
+    let Some(owner) = Owner::new() else { return };
+    let there = owner.second_project();
+    let named = ["--project", there.to_str().unwrap(), "--", "/usr/bin/true"];
+    let refused = |why: &str| {
+        let (code, _, err) = end(&mut owner.run(&named));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+        assert!(err.contains(why), "{err}");
+        err
+    };
+    for (words, name) in [("a branch with ", "main"), ("make one with ", "made")] {
+        git(&there, &["switch", "-q", "--detach"]);
+        owner.types(&refused("not on a branch"), words, name);
+        assert_eq!(branch(&there), name);
+    }
+
+    let strange = std::os::unix::ffi::OsStrExt::from_bytes(b"x\xff");
+    let mut rename = helpers::git::git_command(&there);
+    let rename = rename
+        .args(["branch", "-m"])
+        .arg::<&std::ffi::OsStr>(strange);
+    assert!(rename.status().unwrap().success());
+    owner.types(&refused("is not UTF-8"), "the branch with ", "again");
+    assert_eq!(branch(&there), "again");
+
+    // Two commits that change the same line.
+    for (place, text) in [("again", "one"), ("main", "two")] {
+        git(&there, &["switch", "-q", place]);
+        fs::write(there.join("same"), text).unwrap();
+        git(&there, &["add", "same"]);
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid"];
+        git(&there, &[&who[..], &["commit", "-qm", text]].concat());
+    }
+    let mut rebase = helpers::git::git_command(&there);
+    rebase.args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"]);
+    assert!(
+        !rebase
+            .args(["rebase", "-q", "again"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(branch(&there), "");
+    let err = refused("in the middle of a rebase");
+    let go_on = format!(
+        "`git -C '{}' rebase --continue`",
+        there.display().to_string().replace('\'', r"'\''")
+    );
+    assert!(err.contains(&go_on), "{go_on}: {err}");
+    owner.types(&err, "go back with ", "");
+    assert_eq!(branch(&there), "main");
+    let (code, _, err) = end(&mut owner.run(&named));
+    assert_eq!(code, Some(0), "{err}");
+    owner.nothing_is_left();
 }
 
 #[test]
@@ -269,6 +465,7 @@ fn an_agent_signs_in_once_in_a_window_and_then_runs_without_one() {
         "Servers on the list: api.anthropic.com, platform.claude.com. To add one: sandyard allow",
         "Sandyard accepts this in your name.",
         "This yard has no sign-in yet.",
+        "The yard keeps it for the next time.",
         "- Shared servers.",
         "- Harmful use of",
         "- Flaws in Linux.",
@@ -292,7 +489,51 @@ fn an_agent_signs_in_once_in_a_window_and_then_runs_without_one() {
     let words = fs::read_to_string(owner.home("claude-1").join("words")).unwrap();
     assert!(words.starts_with("--permission-mode\nbypassPermissions\n"));
     assert!(words.ends_with("\n-p\nhello\n"), "{words}");
+
+    // In a fresh throwaway yard, the same agent signs in but its home goes with the yard.
+    let mut window = Window::new(50, 200);
+    let mut launcher = window.start(&mut owner.run(&["--rm", "claude"]));
+    let message = window.read_to("agent: open the link\r\n");
+    window.type_in("planted\r");
+    window.read_to("thanks\r\n");
+    assert_eq!(launcher.end().code(), Some(0));
+    assert_eq!(owner.yards(), ["claude-1"]);
     owner.nothing_is_left();
+    assert!(
+        message.contains("This yard has no sign-in yet."),
+        "{message}"
+    );
+    assert!(!message.contains("keeps it for the next time"), "{message}");
+    assert!(
+        message.contains("Deleting this yard also deletes this sign-in."),
+        "{message}"
+    );
+}
+
+#[test]
+fn nested_tool_folders_start_in_either_order_and_the_first_supplies_the_agent() {
+    let Some(owner) = Owner::new() else { return };
+    let outer = owner.program("tools/claude", "#!/bin/sh\necho outer-agent\n");
+    let inner = owner.program("tools/package/bin/claude", "#!/bin/sh\necho inner-agent\n");
+    let outer = outer.parent().unwrap();
+    let inner = inner.parent().unwrap();
+    for (dirs, expected) in [
+        ([outer, inner], "outer-agent"),
+        ([inner, outer], "inner-agent"),
+    ] {
+        owner.rules(&format!("tool_dirs = {dirs:?}\n"));
+        let mut window = Window::new(50, 400);
+        let mut launcher = window.start(&mut owner.run(&["claude"]));
+        helpers::terminal::until("the agent ends", || {
+            window.look(50);
+            launcher.0.try_wait().unwrap().is_some()
+        });
+        while window.look(0) {}
+        let shown = window.shown();
+        assert_eq!(launcher.end().code(), Some(0), "{dirs:?}: {shown}");
+        assert!(shown.contains(expected), "{shown}");
+        owner.nothing_is_left();
+    }
 }
 
 /// Another program of that name in the `PATH` of the owner, which the yard does not show.
@@ -1228,6 +1469,20 @@ fn a_killed_supervisor_leaves_a_reason_also_when_nobody_waited_for_it() {
     assert_eq!(owner.end_in_log(&second), reason);
     assert_eq!(owner.yards(), ["yard-1"]);
     owner.nothing_is_left();
+
+    // The same, but the owner stops the dead run before anything starts. `stop` lets the service go,
+    // so it writes the last line too.
+    let (mut child, third, _) = waiting(&owner);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    kill_supervisor(&third);
+    failpoints::until("the service has ended", failpoints::GONE, || {
+        property(&unit(&third), "ActiveState") == "failed"
+    });
+    let (code, _, err) = end(owner.sandyard().args(["stop", "--run", &third]));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(owner.end_in_log(&third), reason);
+    owner.nothing_is_left();
 }
 
 /// Its last line stands in the log, and its last message is not sent yet. systemd then only knows that it
@@ -1455,6 +1710,177 @@ fn a_nono_that_is_exchanged_before_or_during_the_report_never_runs() {
 }
 
 #[test]
+fn delivered_history_of_admissions_survives_a_fresh_copy_for_warnings_only() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let admit = |bytes: &str| {
+        fs::write(project.join("sample.txt"), bytes).unwrap();
+        end(owner.sandyard().args(["admit", "sample.txt"]))
+    };
+    let run = |script: &str| {
+        let (code, _, err) = end(&mut owner.script(script));
+        assert_eq!(code, Some(0), "{err}");
+        err
+    };
+    run("true");
+    assert_eq!(admit("alpha").0, Some(0));
+    run("cp sample.txt ~/first.txt");
+    assert_eq!(admit("beta").0, Some(0));
+    run("cp sample.txt ~/second.txt");
+    git(&project, &["switch", "-qc", "next"]);
+    let changed = run("test ! -e sample.txt");
+    assert!(changed.contains("admit` again"), "{changed}");
+    assert_eq!(admit("gamma").0, Some(0));
+    let short = run(
+        "cp ~/second.txt fixture.txt && cp ~/first.txt original.txt && \
+         git add fixture.txt original.txt && git commit -qm Examples",
+    );
+    let (code, out, err) = end(owner.sandyard().args(["diff", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["admitted_total"], 2, "{out}");
+    for name in ["fixture.txt", "original.txt"] {
+        let warning = format!(r#""{name}" (same content as "sample.txt", 1 commit)"#);
+        assert!(short.contains(&warning), "{short}");
+        assert!(
+            report["admitted"].as_array().unwrap().iter().any(|row| {
+                row["path"] == name && row["same_as"] == serde_json::json!(["sample.txt"])
+            }),
+            "{out}"
+        );
+    }
+    run("cp ~/second.txt sample.txt");
+    let (code, _, err) = admit("delta");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(err.contains("that the agent has changed"), "{err}");
+    run("cmp ~/second.txt sample.txt");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn an_earlier_admission_warns_but_cannot_authorize_replacement() {
+    let Some(owner) = Owner::new() else { return };
+    let sample = owner.base.join("project/sample.txt");
+    let admit = || end(owner.sandyard().args(["admit", "sample.txt"]));
+    let run = |script: &str| {
+        let (code, _, err) = end(&mut owner.script(script));
+        assert_eq!(code, Some(0), "{err}");
+        err
+    };
+    run("true");
+    fs::write(&sample, "one").unwrap();
+    assert_eq!(admit().0, Some(0));
+    run("cp sample.txt fixture.txt");
+    fs::write(&sample, "two").unwrap();
+    assert_eq!(admit().0, Some(0));
+    let short = run(
+        "printf ond > changed.txt && git add fixture.txt changed.txt && git commit -qm Examples",
+    );
+    let (code, out, err) = end(owner.sandyard().args(["diff", "--json"]));
+    assert_eq!(code, Some(0), "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["admitted_total"], 1, "{out}");
+    let found = &report["admitted"][0];
+    assert_eq!(found["path"], "fixture.txt");
+    assert_eq!(found["same_as"], serde_json::json!(["sample.txt"]));
+    let warning = r#""fixture.txt" (same content as "sample.txt", 1 commit)"#;
+    assert!(short.contains(warning), "{short}");
+    assert!(!short.contains(r#""changed.txt" (same content"#));
+
+    // The agent puts the earlier bytes back by hand. Only the second admission counts here.
+    run("cp fixture.txt sample.txt");
+    let (code, _, err) = admit();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(err.contains("that the agent has changed"), "{err}");
+    run("cmp fixture.txt sample.txt");
+    owner.nothing_is_left();
+}
+
+#[test]
+fn a_damaged_admission_does_not_turn_a_clean_run_into_work() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    fs::write(project.join(".gitignore"), "sample.txt\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-qm", "ignore the sample"]);
+    fs::write(project.join("sample.txt"), "unchanged\n").unwrap();
+    let run = || {
+        let (code, _, err) = end(&mut owner.script("true"));
+        assert_eq!(code, Some(0), "{err}");
+        err
+    };
+    run();
+    let (code, out, err) = end(owner.sandyard().args(["admit", "sample.txt"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let record = fs::read_dir(yard)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "admitted"))
+        .unwrap();
+    let copy = record.with_extension("").join("sample.txt");
+    let clean = || {
+        let text = run();
+        assert!(text.ends_with("\nNo new commits.\n"), "{text}");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "unchanged\n");
+    };
+    clean();
+    let valid = fs::read(&record).unwrap();
+    fs::write(&record, b"{").unwrap();
+    let warning = "Cannot use the admission record";
+    let text = run();
+    let warned = format!("{warning} {record:?}");
+    assert!(text.contains(&warned), "{text}");
+    let last = "No new commits. Sandyard could not check what other work remains.\n";
+    assert!(text.ends_with(last), "{text}");
+    assert!(!text.contains("Other work stays"), "{text}");
+    assert!(!text.contains("says what it is"), "{text}");
+    let (code, out, err) = end(owner.sandyard().args(["result", "--json"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let result: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["data"]["commits"], 0);
+    assert_eq!(
+        result["data"].get("not_committed"),
+        Some(&serde_json::Value::Null)
+    );
+    let (code, out, err) = end(owner.sandyard().arg("diff"));
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains(&warned), "{err}");
+    assert!(err.contains("unsafe-folder"), "{err}");
+    fs::write(&record, &valid).unwrap();
+    let name = record.file_name().unwrap().to_str().unwrap();
+    let earlier = record.with_file_name(format!(".{name}-{}", "0".repeat(64)));
+    for contents in [b"{".as_slice(), &valid] {
+        fs::copy(&record, &earlier).unwrap();
+        fs::write(&earlier, contents).unwrap();
+        let (code, out, err) = end(owner.sandyard().arg("diff"));
+        assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+        assert!(err.contains(&format!("{warning} {earlier:?}")), "{err}");
+        assert!(err.contains("earlier record"), "{err}");
+        assert!(err.contains("may no longer warn"), "{err}");
+        assert!(!err.contains("admit yours again"), "{err}");
+        let text = run();
+        assert!(text.contains(&format!("{warning} {earlier:?}")), "{text}");
+        assert!(text.contains("may no longer warn"), "{text}");
+        assert_eq!(fs::read(&earlier).unwrap(), contents);
+        fs::remove_file(&earlier).unwrap();
+    }
+    clean();
+    fs::write(&record, b"{").unwrap();
+    let (code, out, err) = end(owner.sandyard().args(["delete", "--force"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let text = format!("{out}{err}");
+    assert!(text.contains(&warned), "{text}");
+    assert!(
+        text.contains("If the yard was deleted, these steps no longer apply"),
+        "{text}"
+    );
+    assert!(!text.contains("First run the command again"), "{text}");
+    assert!(!record.try_exists().unwrap());
+    owner.nothing_is_left();
+}
+
+#[test]
 fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
     let Some(owner) = Owner::new() else { return };
     let project = owner.base.join("project");
@@ -1555,9 +1981,8 @@ fn admitted_files_warn_in_short_report_and_diff_and_still_land() {
     // Without the record nobody knows the agent's changes, so they are saved before it goes.
     let copy = record.with_extension("");
     let damaged_hint = format!(
-        "Look at them in the agent's copy {copy:?}, also at those that Git ignores, and save what you want \
-         to keep in a folder of your own. Only then delete the record, ask the agent to rename or \
-         delete these files in its copy, and admit yours again."
+        "If the copy {copy:?} still exists, check the admitted files, including ignored ones. \
+         Save any edits outside the yard. Only if the record is still damaged, move it out of the yard."
     );
     let damaged_hint = damaged_hint.as_str();
     assert!(

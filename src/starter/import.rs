@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::escape::escape_untrusted;
 use crate::folders::{anchor, child, mkdir, pinned, remove_dir_no_follow};
 use crate::frames::MAX_FRAME_DATA;
-use crate::printed::here;
+use crate::printed::{git_here, here};
 use crate::safe_git::{BUNDLE_V2, SafeGit};
 use crate::sync::{
     DELIVERY_REF_PREFIX, MAX_OFFER_BUNDLE_BYTES, MAX_SHALLOW_BOUNDARY, OfferIdentity,
@@ -249,7 +249,8 @@ impl ImportOutcome {
                  history of the yard's copy does not begin. Nothing was delivered."
                     .to_owned(),
                 format!(
-                    "Fetch the full history with `git fetch --unshallow`, then run `{sync}` again."
+                    "Fetch the full history with `{}`, then run `{sync}` again.",
+                    git_here("fetch --unshallow")
                 ),
             ),
             Self::DiskFull => (
@@ -756,6 +757,22 @@ fn same_folder(a: &File, b: &File) -> bool {
     place(a).is_some() && place(a) == place(b)
 }
 
+/// Only the original, idle copy still has the file numbers in the journal. Let the offline
+/// merge remove these locks from its duplicate. Leave every pack for Git, even an unused one.
+pub(crate) fn import_locks(copy: &File) -> Vec<PathBuf> {
+    let Ok(git) = child(copy, Path::new(".git")) else {
+        return vec![];
+    };
+    let Ok(Some(made)) = CopyFolders::journal(&git) else {
+        return vec![];
+    };
+    made.into_iter()
+        .filter(|file| !file.is_content())
+        .filter(|file| file.folder(&git).is_some_and(|dir| file.is_in(&dir)))
+        .map(|file| Path::new(".git").join(file.path))
+        .collect()
+}
+
 /// The folders of the copy, opened once and without following a link.
 struct CopyFolders {
     path: PathBuf,
@@ -893,12 +910,11 @@ impl CopyFolders {
         }
     }
 
-    /// Removes what an import left behind that died between its first name and its end.
-    fn clear_leftovers(&self) -> Step<()> {
+    fn journal(git: &File) -> Step<Option<Vec<Made>>> {
         // Something that no import has written is not ours to delete.
         let foreign = |_| ImportOutcome::ForeignJournal;
-        let journal = match child(&self.git, Path::new(JOURNAL)) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        let journal = match child(git, Path::new(JOURNAL)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             journal => journal.map_err(foreign)?,
         };
         let mut text = Vec::new();
@@ -910,6 +926,14 @@ impl CopyFolders {
         if !made.iter().all(Made::is_expected) {
             return Err(ImportOutcome::ForeignJournal);
         }
+        Ok(Some(made))
+    }
+
+    /// Removes what an import left behind that died between its first name and its end.
+    fn clear_leftovers(&self) -> Step<()> {
+        let Some(made) = Self::journal(&self.git)? else {
+            return Ok(());
+        };
         // While the lock has its name, the rename has not happened. Without the lock it may have,
         // and then the ref needs the pack. An unused pack does no harm: `git gc` removes it.
         let in_place: Vec<_> = made
@@ -1187,6 +1211,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_boundary_hint_names_the_project_when_set() {
+        let plain = crate::printed::without_project(|| {
+            ImportOutcome::MissingBoundary.refusal("main").unwrap().hint
+        });
+        let plain = plain.unwrap();
+        assert!(plain.contains("`git fetch --unshallow`"), "{plain}");
+        let other = Path::new("/tmp/other project");
+        let named = crate::printed::in_project_path(other, || {
+            ImportOutcome::MissingBoundary.refusal("main").unwrap().hint
+        });
+        let named = named.unwrap();
+        let expected = "`git -C '/tmp/other project' fetch --unshallow`";
+        assert!(named.contains(expected), "{named}");
     }
 
     #[test]

@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -61,7 +62,9 @@ MAX_TRIES = 3  # of one block in all machines together, when it was disturbed
 EVERY_BLOCK = [f"{kind}:{n}" for kind in SAMPLES for n in range(1, BLOCKS + 1)]  # the plan of a full run
 PASSED, PASSED_CUT_OFF = "passed", "passed, but a run was cut off and a person must look at the reason"
 FORMAT = 2  # of the lines
-ARCH = "x86_64"  # there is no archive for another one
+ARCH = "x86_64"  # default processor architecture
+ARCHES = ("x86_64", "aarch64")
+ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 
 MS = 10**6
 MIB = 1 << 20
@@ -553,17 +556,36 @@ def git(*words: str) -> bytes:
                           cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
 
 
-def archive_problems(archive: Path, commit: str) -> list[str]:
+def elf_machine(data: bytes) -> int | None:
+    """ELF e_machine for a little-endian ELF binary, or None for non-ELF fixture data."""
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[5] != 1:
+        return None
+    return struct.unpack_from("<H", data, 18)[0]
+
+
+def archive_problems(archive: Path, commit: str, arch: str | None = None) -> list[str]:
     """packaging/archive.sh gives the files the time of the commit and packs its README.md.
 
     That finds a mixed-up archive. Only building it again proves that it comes from the commit.
     """
     when = int(git("log", "-1", "--format=%ct", commit))
     readme = git("show", f"{commit}:README.md")
+    problems: list[str] = []
     with tarfile.open(archive, "r:gz") as tar:
         times = {member.mtime for member in tar.getmembers()}
         same = tar.extractfile("README.md").read() == readme
-    return [] if times == {when} and same else [f"the archive was not built from commit {commit}"]
+        if times != {when} or not same:
+            problems.append(f"the archive was not built from commit {commit}")
+        if arch is not None:
+            expected_machine = ELF_MACHINES.get(arch)
+            for name in ("sandyard", "sandyard-wall"):
+                member = tar.extractfile(name)
+                if member is None:
+                    continue
+                machine = elf_machine(member.read(64))
+                if machine is not None and machine != expected_machine:
+                    problems.append(f"the archive binary {name} is not built for {arch}")
+    return problems
 
 
 def judge_problems(commit: str) -> list[str]:
@@ -717,8 +739,9 @@ def not_wanted(record: dict, wanted: dict) -> list[str]:
     reasons = []
     if record["system"] != wanted["system"]:
         reasons.append(f"it was measured on {record['system']}")
-    if record["arch"] != ARCH:
-        reasons.append(f"the processor is of the kind {record['arch']}")
+    expected_arch = wanted.get("arch", ARCH)
+    if record["arch"] != expected_arch:
+        reasons.append(f"the processor is of the kind {record['arch']}, not {expected_arch}")
     if record["kvm"] and wanted["system"].startswith("debian"):
         reasons.append("the machine had KVM")
     if record["source_tree"] != wanted["source_tree"]:
@@ -941,11 +964,13 @@ def run_judge(args: argparse.Namespace) -> int:
 def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]]) -> int:
     trees = {name: git("rev-parse", f"{c}^{{tree}}").decode().strip() for name, (c, _) in versions.items()}
     identities = {name: {"commit": c, **archive_identity(a)} for name, (c, a) in versions.items()}
+    arch = getattr(args, "arch", ARCH)
     wanted = {
         "system": args.system,
+        "arch": arch,
         "source_tree": trees["new"],
         "versions": identities,
-        "problems": [p for c, a in versions.values() for p in archive_problems(a, c)] + judge_problems(args.commit)
+        "problems": [p for c, a in versions.values() for p in archive_problems(a, c, arch)] + judge_problems(args.commit)
         + compared_with_itself(archive=[one["archive_sha256"] for one in identities.values()], tree=list(trees.values())),
     }
     records, damaged, watches = [], [], []
@@ -959,7 +984,7 @@ def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]])
         damaged += [f"{file.name}: {problem}" for problem in bad]
     results, notes = judge(records, damaged, wanted, watches, dict(args.cut_off))
 
-    print(f"System: {args.system}")
+    print(f"System: {args.system} ({arch})")
     for name, identity in wanted["versions"].items():
         print(f"The {name} version: commit {identity['commit']}, archive {identity['archive_sha256']}")
     for record in records:
@@ -998,9 +1023,13 @@ def load_run():
     return module
 
 
-def system_name(os_id: str, version: str, desktop: bool) -> str:
+def system_name(os_id: str, version: str, desktop: bool, arch: str = ARCH) -> str:
+    if arch not in ARCHES:
+        raise SystemExit(f"measure.py has no limits for processor {arch}.")
     for name, (ids, wanted_version, wanted_desktop) in SYSTEMS.items():
         if os_id in ids and wanted_version in (None, version) and wanted_desktop in (None, desktop):
+            if arch == "aarch64" and name != "ubuntu-24.04":
+                raise SystemExit(f"measure.py on aarch64 supports only ubuntu-24.04, not {os_id} {version}.")
             return name
     raise SystemExit(f"measure.py has no limits for {os_id} {version}.")
 
@@ -1084,7 +1113,9 @@ class Bench:
         ubuntu = self.os_id == "ubuntu"
         if ubuntu and self.installed:
             run.run([str(current / "sandyard"), "setup", "--remove"])
-        run.run(["sh", "packaging/install.sh", str(self.versions[version][1])])
+        archive = self.versions[version][1]
+        installer = run.installer_for_archive(archive)
+        run.run(["sh", str(installer), str(archive)])
         if ubuntu:
             run.run([str(current / "sandyard"), "setup"])
         # The tests start the programs from these places. Cargo's own files can be hard links.
@@ -1179,7 +1210,7 @@ def run_measure(args: argparse.Namespace) -> int:
     run = load_run()
     run._install_signal_handlers()
     pretty, os_id, os_version, kernel, arch = run.detect_system()
-    system = system_name(os_id, os_version, run.has_active_graphical_session(os.getuid()))
+    system = system_name(os_id, os_version, run.has_active_graphical_session(os.getuid()), arch)
     if git("status", "--porcelain").strip():
         print("The files here are not exactly those of a commit.", file=sys.stderr)
         return 2
@@ -1258,6 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
     measuring.add_argument("--plant", action="store_true", help="with --trial: run a foreign program beside each series")
     measuring.add_argument("--this-computer-may-be-changed", action="store_true")
     judging.add_argument("--system", choices=SYSTEMS, required=True)
+    judging.add_argument("--arch", choices=ARCHES, default=ARCH,
+                         help=f"processor architecture of the measured machine (default: {ARCH})")
     judging.add_argument("--watch", type=Path, action="append", default=[])
     judging.add_argument("--cut-off", type=reason, action="append", default=[], metavar="RUN=REASON",
                          help="a run without its end, and what cut its machine off; the report shows it")

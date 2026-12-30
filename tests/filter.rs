@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use helpers::needs::{self, Need};
 use helpers::servers::*;
 use sandyard::filter::WatchedRules;
 use sandyard::filter::{
@@ -39,6 +40,9 @@ fn a_mark_in_the_private_network_is_seen_outside() {
                 helpers::test_build();
             }
         });
+    }
+    if needs::skip(&[Need::PrivateNetwork]) {
+        return;
     }
     for marked in ["yes", "no"] {
         let mut again = Command::new(std::env::current_exe().unwrap());
@@ -347,6 +351,12 @@ fn on_another_port_the_server_may_speak_first_and_never_gets_plain_http() {
             b"\x0cGET\t/ HTTP/1.1\r\n\r\n",
             b"PROPFIND / HTTP/1.1\r\n\r\n",
             b"query / HTTP/1.1\r\n\r\n",
+            // Methods that no list knew.
+            b"PURGE / HTTP/1.1\r\n\r\n",
+            b"M-SEARCH * HTTP/1.1\r\n\r\n",
+            // A space and a control byte in the path, as old servers take them.
+            b"GET /a b HTTP/1.1\r\n\r\n",
+            b"POST /a\x01 HTTP/1.1\r\n\r\n",
         ];
         for words in refused {
             // All at once, and one byte at a time.
@@ -377,6 +387,14 @@ fn on_another_port_the_server_may_speak_first_and_never_gets_plain_http() {
         assert_eq!(read_rest(&mut yard), b"GEN<end>");
         let event = filter.event();
         assert_eq!((event.rule.as_str(), event.bytes), ("closed", (3, 22)));
+
+        // A command of Redis or Memcached begins with a word of HTTP, and is no request of HTTP.
+        let mut yard = greeted();
+        yard.write_all(b"GET key\r\n").unwrap();
+        yard.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_rest(&mut yard), b"GET key\r\n<end>");
+        let event = filter.event();
+        assert_eq!((event.rule.as_str(), event.bytes), ("closed", (9, 28)));
 
         // The greeting of a SOCKS5 proxy has only control bytes, and its client waits then.
         let mut yard = greeted();

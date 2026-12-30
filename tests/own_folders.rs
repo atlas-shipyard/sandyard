@@ -44,18 +44,19 @@ const HOME_IS_NONE: &str = "sandyard: refused: unsafe-folder\n\
      A yard cannot have your home for its project, nor a folder that holds your home or a folder of \
      Sandyard.";
 /// Everything that starts a yard, or says whether one could start.
-const STARTS: [&[&str]; 6] = [
+const STARTS: [&[&str]; 7] = [
     &["run", "--", "true"],
     &["run", "--rm", "--", "true"],
     &["run", "--unattended", "--", "true"],
     &["run", "--dry-run", "--", "true"],
+    &["task", "--time-limit", "60s", "--", "true"],
     &["check"],
     &["check", "--json"],
 ];
 
 /// The other commands that believe something of the owner's folders. `setup` asks for a password,
 /// so a unit test of `src/cli.rs` has it.
-const OTHERS: [&[&str]; 36] = [
+const OTHERS: [&[&str]; 41] = [
     &["prove"],
     &["prove", "--json"],
     &["approve", "--list"],
@@ -103,6 +104,23 @@ const OTHERS: [&[&str]; 36] = [
     &["key", "rm", "shop"],
     &["key", "ls"],
     &["key", "ls", "--json"],
+    &[
+        "model",
+        "add",
+        "home",
+        "--server",
+        "llama-server",
+        "--address",
+        "127.0.0.1:8443",
+        "--certificate",
+        "cert.pem",
+        "--model",
+        "m",
+    ],
+    &["model", "rm", "home"],
+    &["model", "ls"],
+    &["model", "ls", "--json"],
+    &["model", "off"],
     &["run", "claude"],
 ];
 /// What these find when they look for unsaved work decides whether it is deleted.
@@ -188,10 +206,33 @@ impl Home {
             set(&mut command);
             let (code, out, err) = end(&mut command);
             // `prune` has a code of its own for what it refuses before it looks at a yard.
-            let expected = if words[0] == "prune" { 2 } else { 1 };
+            // `task` writes one `not-started` JSON report on stdout and exits 12.
+            let expected = match words[0] {
+                "prune" => 2,
+                "task" => 12,
+                _ => 1,
+            };
             assert_eq!(code, Some(expected), "{words:?}: {out}{err}");
             assert_eq!(before, snapshot(&self.base), "{words:?}: {err}");
             // As with every other refusal, `diff --json` has no object for one.
+            if words[0] == "task" {
+                let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(report["end"], "not-started", "{out}");
+                assert_eq!(
+                    err,
+                    "sandyard: refused: unsafe-folder\n\
+                     To see why, use `sandyard run` with the same arguments (this can start the command).\n"
+                );
+                // Follow that hint in the same place with the same environment.
+                let mut retry = self.sandyard(&["run"]);
+                retry.args(&words[1..]);
+                set(&mut retry);
+                let (code, out, err) = end(&mut retry);
+                assert_eq!(code, Some(1), "{out}{err}");
+                assert!(out.is_empty() && err.starts_with(REFUSED), "{out}{err}");
+                assert_eq!(before, snapshot(&self.base), "{err}");
+                continue;
+            }
             if words.contains(&"--json") && words[0] != "diff" {
                 let report: serde_json::Value = serde_json::from_str(&out).unwrap();
                 assert_eq!(report["error"]["code"], "unsafe-folder", "{out}");
@@ -201,13 +242,14 @@ impl Home {
             }
             assert!(err.starts_with(REFUSED), "{words:?}: {err}");
             if words[0] == "delete" {
-                // The yard that was named stays in the line.
-                let named = match words.contains(&"--yard") {
-                    true => " --yard yard-1",
-                    false => "",
-                };
-                let line = format!("`sandyard delete --force{named}` goes on");
-                assert!(err.contains(&line), "{err}");
+                assert!(!err.contains("sandyard delete --force"), "{err}");
+                assert!(err.contains("choose the yard again"), "{err}");
+                if words.contains(&"--json") {
+                    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    let hint = report["error"]["hint"].as_str().unwrap();
+                    assert!(!hint.contains("sandyard delete --force"), "{out}");
+                    assert!(hint.contains("choose the yard again"), "{out}");
+                }
             }
             if words[0] == "run" && words.contains(&"--dry-run") {
                 // A preview shows no value of the owner's settings.
@@ -376,6 +418,40 @@ fn no_start_takes_the_home_for_the_project() {
         let (code, out, err) = end(home.sandyard(preview).current_dir(folder));
         assert_eq!((code, &*err), (Some(0), ""), "{folder:?}: {out}");
     }
+    home.close();
+}
+
+/// An empty `HOME` stands for the current folder, as in the paths of Sandyard, also when every
+/// `XDG_*` variable names a folder elsewhere.
+#[test]
+fn an_empty_home_is_the_current_folder() {
+    let home = Home::new();
+    let project = home.base.join("project");
+    let preview = &["run", "--dry-run", "--", "true"][..];
+    for words in &STARTS[..4] {
+        let mut command = home.sandyard(words);
+        let (code, out, err) = end(command.env("HOME", ""));
+        assert_eq!((code, &*out), (Some(1), ""), "{words:?}: {err}");
+        assert!(err.starts_with(HOME_IS_NONE), "{words:?}: {err}");
+        let found = format!("The project {project:?} is or holds your home folder \".\".");
+        assert_eq!(err.contains(&found), !words.contains(&"--dry-run"), "{err}");
+    }
+    // The controls: the same project from a folder outside it, and with the home set. Outside it, a
+    // later check refuses the empty HOME, which is no full path.
+    let mut outside = home.sandyard(&["run", "--project"]);
+    outside.arg(&project).args(&preview[1..]);
+    outside
+        .current_dir(home.base.join("outside"))
+        .env("HOME", "");
+    let (code, out, err) = end(&mut outside);
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert!(
+        err.starts_with("sandyard: refused: unsafe-folder\n"),
+        "{err}"
+    );
+    assert!(!err.starts_with(HOME_IS_NONE), "{err}");
+    let (code, out, err) = end(&mut home.sandyard(preview));
+    assert_eq!((code, &*err), (Some(0), ""), "{out}");
     home.close();
 }
 
@@ -668,6 +744,43 @@ fn the_folders_of_the_home_and_the_way_to_the_yards_count_too() {
     home.close();
 }
 
+/// The reviews lie in the data, and a link there can lead into a yard by itself. Every command
+/// that believes the folders refuses it with the words about the folders, and none takes it for a
+/// project that holds the home.
+#[test]
+fn a_link_from_the_reviews_into_a_yard_is_refused_by_every_command() {
+    let home = Home::new();
+    let reviews = home.base.join("share/sandyard/reviews");
+    // The control: the reviews where they belong.
+    let (code, out, err) = end(&mut home.sandyard(&["run", "--dry-run", "--", "true"]));
+    assert_eq!((code, &*err), (Some(0), ""));
+    assert!(out.starts_with("Preview of existing yard yard-1."), "{out}");
+    match fs::remove_dir(&reviews) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        removed => removed.unwrap(),
+    }
+    symlink(home.yard.join("home/reviews"), &reviews).unwrap();
+    let all = [&STARTS[..], &OTHERS, &LOOKS].concat();
+    let said = home.all_refused(&all, |_| {});
+    assert!(
+        said.contains(&format!("The way to the reviews, {reviews:?}, ")),
+        "{said}"
+    );
+    assert!(
+        said.contains("A link or a mount leads there. Remove it"),
+        "{said}"
+    );
+    assert_eq!(said.matches("The way to ").count(), 1, "{said}");
+    assert!(!said.contains(HOME_IS_NONE), "{said}");
+    // The data in a yard is named once, and the reviews in it are not named again.
+    let said = home.refused(|c| {
+        c.env(DATA, home.yard.join("home/data"));
+    });
+    assert!(said.contains("The way to the data, "), "{said}");
+    assert_eq!(said.matches("The way to ").count(), 1, "{said}");
+    home.close();
+}
+
 /// The control: the same kinds of ways to a folder outside are fine.
 #[test]
 fn a_folder_outside_the_yards_works() {
@@ -779,11 +892,12 @@ fn an_unclear_way_is_refused_and_a_closed_one_is_not() {
     ] {
         for words in STARTS {
             let (code, out, err) = end(home.sandyard(words).env(variable, way));
-            assert_eq!(code, Some(1), "{words:?}: {out}{err}");
+            let expected = if words[0] == "task" { 12 } else { 1 };
+            assert_eq!(code, Some(expected), "{words:?}: {out}{err}");
             assert_eq!(before, snapshot(base), "{words:?}");
             let said = out + &err;
             assert!(said.contains("unsafe-folder"), "{words:?}: {said}");
-            if !words.contains(&"--dry-run") {
+            if !words.contains(&"--dry-run") && words[0] != "task" {
                 assert!(said.contains("cannot find out where"), "{words:?}: {said}");
                 assert!(said.contains(error), "{words:?}: {said}");
             }
@@ -839,8 +953,16 @@ fn the_other_commands_go_on_with_the_wrong_setting() {
         assert_eq!(right, wrong, "{words:?}");
         wrong
     };
-    let (code, out, _) = both(&["ls"]);
-    assert!(code == Some(0) && out.contains("yard-1"), "{out}");
+    // Neither folder for sockets leads to systemd. The list is the same, and only the advice differs:
+    // the path of the wrong one can be too long as well.
+    let (code, out, one) = end(&mut home.sandyard(&["ls"]));
+    assert!(code == Some(0) && out.contains("yard-1"), "{out}{one}");
+    let (code, listed, other) = wrong(&["ls"]);
+    assert_eq!((code, listed), (Some(0), out));
+    for err in [one, other] {
+        let start = "The list lacks what only systemd knows, such as the memory of a yard. ";
+        assert!(err.starts_with(start) && err.lines().count() == 2, "{err}");
+    }
     let (_, _, err) = both(&["log", "--yard", "yard-1"]);
     assert!(!err.contains("unsafe-folder"), "{err}");
     let (_, _, err) = both(&["stop", "--yard", "yard-1"]);
@@ -1097,7 +1219,7 @@ fn delete_does_not_look_where_an_agent_can_change_what_it_sees() {
     let delete = || end(owner.sandyard().args(["delete", "--yard", "yard-1"]));
     let (code, _, err) = delete();
     assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("holds work that is nowhere else"), "{err}");
+    assert!(err.contains("holds work to check before deletion"), "{err}");
 
     // The part of the agent. It writes into the file that Sandyard has made and checked.
     let profile = serde_json::json!({

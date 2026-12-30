@@ -26,15 +26,46 @@ use crate::folders::{
 use crate::nono_words::{AFTER_PROFILE, BEFORE_PROFILE, PROGRAM, TO_THE_FILTER};
 use crate::routes::is_route_name;
 use crate::rules::validate_server_target;
+use crate::socket_wall::{SocketWall, WhyBlocked};
 use crate::types::{
     CheckedFile, ConnectionDecision, EffectiveRules, EventSource, LogEvent, NonoAuditStatus,
     Refusal, RefusalKind, SandyardResult, Timestamp,
 };
 
 pub const NONO_REQUIRED_VERSION: &str = "0.83.0";
+pub const NONO_X86_64_ARCHIVE_NAME: &str = "nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz";
+pub const NONO_AARCH64_ARCHIVE_NAME: &str = "nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz";
+/// The checksum of the x86-64 program, not of the archive.
+pub const NONO_X86_64_BINARY_SHA256: &str =
+    "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3";
+/// The checksum of the Arm64 program, not of the archive.
+/// Verified from nolabs-ai/nono release v0.83.0 (`nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz`,
+/// archive SHA-256 `32916356a4c3a4d73a0ebe49586fddab0e8bd9d09652add359785ea02da5bed2`).
+pub const NONO_AARCH64_BINARY_SHA256: &str =
+    "60bcd7192048e11ea586064e3d2c7cb224a1502b3c99387849ec5b4ab0963b20";
+
+#[cfg(target_arch = "aarch64")]
+pub const NONO_ARCHIVE_NAME: &str = NONO_AARCH64_ARCHIVE_NAME;
+#[cfg(target_arch = "x86_64")]
+pub const NONO_ARCHIVE_NAME: &str = NONO_X86_64_ARCHIVE_NAME;
 /// The checksum of the program, not of the archive.
+#[cfg(target_arch = "aarch64")]
+pub const NONO_BINARY_SHA256: &str = NONO_AARCH64_BINARY_SHA256;
+/// The checksum of the program, not of the archive.
+#[cfg(target_arch = "x86_64")]
 pub const NONO_BINARY_SHA256: &str =
     "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("Sandyard pins nono only for x86_64 and aarch64");
+
+/// Returns `(archive_name, binary_sha256)` for the pinned `nono` release on `arch`.
+pub fn nono_pin_for(arch: &str) -> Option<(&'static str, &'static str)> {
+    match arch {
+        "x86_64" => Some((NONO_X86_64_ARCHIVE_NAME, NONO_X86_64_BINARY_SHA256)),
+        "aarch64" => Some((NONO_AARCH64_ARCHIVE_NAME, NONO_AARCH64_BINARY_SHA256)),
+        _ => None,
+    }
+}
 const PROGRAM_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 /// A profile is a few KiB. The check reads no more than this of it again.
 const PROFILE_LIMIT_BYTES: u64 = 1024 * 1024;
@@ -112,11 +143,24 @@ fn not_installed(places: &[PathBuf]) -> Refusal {
 /// by its path in the `/usr` of the yard, because the AppArmor rule names that path and allows no
 /// mount over it. And bubblewrap finds the name of an open file and mounts that name.
 pub fn verify_nono_binary(path: &Path) -> SandyardResult<CheckedFile> {
-    verify_pinned_binary(path, NONO_BINARY_SHA256, PROGRAM_LIMIT_BYTES).map_err(|e| {
+    verify_nono_binary_for(path, std::env::consts::ARCH)
+}
+
+/// Verifies `path` against the pinned `nono` binary checksum for `arch`.
+pub fn verify_nono_binary_for(path: &Path, arch: &str) -> SandyardResult<CheckedFile> {
+    let Some((archive, expected_sha256)) = nono_pin_for(arch) else {
+        return Err(Refusal::new(
+            RefusalKind::NonoVerificationFailed,
+            format!("Sandyard has no pinned nono {NONO_REQUIRED_VERSION} for {arch}."),
+        ));
+    };
+    verify_pinned_binary(path, expected_sha256, PROGRAM_LIMIT_BYTES).map_err(|e| {
         let reason = e.message;
-        wrong(format!(
-            "{path:?} is not nono {NONO_REQUIRED_VERSION}: {reason}."
-        ))
+        wrong_for(
+            format!("{path:?} is not nono {NONO_REQUIRED_VERSION}: {reason}."),
+            archive,
+            expected_sha256,
+        )
     })
 }
 
@@ -416,13 +460,20 @@ impl NameCheck {
 /// `routes` are the route names of the run (below `sandyard.internal`). nono sends plain HTTP to
 /// a listed name on as `CONNECT name:80`, so a route needs its name on nono's list in a yard
 /// without `--live`. Routes are fixed at the start, so this needs no live change.
+///
+/// `wall` decides whether nono looks at the names of socket files. Only a yard with a starter can
+/// leave that to the layer of the starter.
 fn profile(
     rules: &EffectiveRules,
     allow_vars: &[String],
     check: NameCheck,
     routes: &[String],
     shown: &[PathBuf],
+    wall: SocketWall,
 ) -> SandyardResult<Value> {
+    if check == NameCheck::Offline && wall.is_own_only() {
+        return Err(refuse("an offline yard has no starter for its sockets"));
+    }
     let mut names = Vec::new();
     for server in &rules.rules.allowed_servers {
         // nono gives names with a star or a leading dot a wider meaning.
@@ -465,10 +516,18 @@ fn profile(
         "environment": { "allow_vars": allow_vars },
         "network": network,
         "linux": {
-            "af_unix_mediation": "pathname",
+            "af_unix_mediation": socket_files(wall),
             "isolate": { "network": true, "ipc": true, "uts": true, "mounts": false, "loopback": true },
         },
     }))
+}
+
+/// What nono does with the names of socket files.
+fn socket_files(wall: SocketWall) -> &'static str {
+    match wall {
+        SocketWall::Blocked(_) => "pathname",
+        SocketWall::OwnOnly => "off",
+    }
 }
 
 /// Writes the profile of an ordinary yard (`offline` false) or of an offline one, as a new file
@@ -490,18 +549,20 @@ pub fn write_profile(
 
 /// The same for each kind of yard. The file is read again afterwards, and its network part must
 /// be the one of `check`: an open list in any yard but one with [`NameCheck::FilterAlone`] is an
-/// error, whatever wrote it.
+/// error, whatever wrote it. nono refuses every socket file here.
 pub fn write_profile_for(
     path: &Path,
     rules: &EffectiveRules,
     allow_vars: &[String],
     check: NameCheck,
 ) -> SandyardResult<()> {
-    write_profile_with_routes(path, rules, allow_vars, check, &[], &[])
+    let wall = SocketWall::Blocked(WhyBlocked::NoStarter);
+    write_profile_with_routes(path, rules, allow_vars, check, &[], &[], wall)
 }
 
 /// [`write_profile_for`] for a run with routes, whose names go onto nono's list as well, and with
-/// folders of `--read-only`, whose places in the yard go onto its list of what can be read.
+/// folders of `--read-only`, whose places in the yard go onto its list of what can be read. `wall`
+/// must be the one that the starter gets as well.
 pub fn write_profile_with_routes(
     path: &Path,
     rules: &EffectiveRules,
@@ -509,8 +570,9 @@ pub fn write_profile_with_routes(
     check: NameCheck,
     routes: &[String],
     shown: &[PathBuf],
+    wall: SocketWall,
 ) -> SandyardResult<()> {
-    let text = profile(rules, allow_vars, check, routes, shown)?.to_string();
+    let text = profile(rules, allow_vars, check, routes, shown, wall)?.to_string();
     let dir = anchor(&trusted(path.parent().unwrap_or(path))?)?;
     let name = path.file_name().unwrap_or_default();
     new_file(&pinned(&dir).join(name))
@@ -524,13 +586,18 @@ pub fn write_profile_with_routes(
         .and_then(|file| file.take(PROFILE_LIMIT_BYTES).read_to_end(&mut written))
         .map_err(refuse)
         .map_err(at(path))?;
-    check_written_profile(&written, check).map_err(at(path))
+    check_written_profile(&written, check, wall).map_err(at(path))
 }
 
 /// Whether the network part of a written profile is the one of `check`. nono passes every name
 /// through when `allow_domain` is empty or missing and nothing is denied, so this accepts an
-/// open list only for [`NameCheck::FilterAlone`], and nothing else there.
-pub fn check_written_profile(written: &[u8], check: NameCheck) -> SandyardResult<()> {
+/// open list only for [`NameCheck::FilterAlone`], and nothing else there. nono must also refuse
+/// every socket file, unless `wall` leaves them to the starter.
+pub fn check_written_profile(
+    written: &[u8],
+    check: NameCheck,
+    wall: SocketWall,
+) -> SandyardResult<()> {
     let wrong = |what: &str| {
         Err(Refusal::new(
             RefusalKind::InternalError,
@@ -540,6 +607,11 @@ pub fn check_written_profile(written: &[u8], check: NameCheck) -> SandyardResult
     let Ok(profile) = serde_json::from_slice::<Value>(written) else {
         return wrong("cannot be read again");
     };
+    // An offline yard has no starter, so nobody but nono could refuse them there.
+    let left_alone = check == NameCheck::Offline && wall.is_own_only();
+    if left_alone || profile["linux"]["af_unix_mediation"] != socket_files(wall) {
+        return wrong("does not treat socket files as this start decided");
+    }
     let Some(network) = profile.get("network").and_then(Value::as_object) else {
         return wrong("has no network part");
     };
@@ -809,6 +881,11 @@ fn without_sign_in(target: &str) -> &str {
 /// down when the first request comes without the sign-in of its proxy; the program asks again
 /// with it, so no server has been refused yet.
 pub(crate) const NO_SIGN_IN_RULE: &str = "no-sign-in";
+/// No refusal at all: the connection to a route of the run was open and ended too early.
+///
+/// nono has only the word `deny` for each request that it could not bring to its end. Its category
+/// `upstream_connect_failed` is also the one of a request that never reached the route.
+pub(crate) const ROUTE_ENDED_RULE: &str = "route-connection-ended";
 /// Every other refusal of nono: the name is not on its list, or nono does not say why.
 pub(crate) const NONO_RULE: &str = "nono";
 
@@ -833,6 +910,22 @@ fn answer_of_the_filter(event: &Value) -> Option<u16> {
         .next()?
         .parse()
         .ok()
+}
+
+/// Whether nono had its way to a route of the run, and the connection ended before the whole request
+/// or answer was through. Either the route or the program in the yard has ended it.
+///
+/// nono begins the reason with these words only when it writes to a connection that is open: the
+/// request to the route, or the answer to the program. Before that, when the filter is gone, refuses
+/// or does not answer, the reason names the "external proxy" or the server that it did not reach.
+fn route_connection_ended(event: &Value) -> bool {
+    let is = |name: &str, word: &str| event[name].as_str() == Some(word);
+    is("decision", "deny")
+        && is("denial_category", "upstream_connect_failed")
+        && event["target"].as_str().is_some_and(is_route_name)
+        && event["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("I/O error: "))
 }
 
 /// One line of the record. Lines without a port are no connections that the owner could allow:
@@ -868,6 +961,7 @@ fn event(line: &[u8]) -> SandyardResult<Option<LogEvent>> {
         let (source, rule) = match of_the_filter {
             Some(rule) => (EventSource::Filter, rule),
             None if is_sign_in => (EventSource::Nono, NO_SIGN_IN_RULE),
+            None if route_connection_ended(event) => (EventSource::Nono, ROUTE_ENDED_RULE),
             None => (EventSource::Nono, NONO_RULE),
         };
         Some(LogEvent::Connection {
@@ -924,9 +1018,13 @@ fn not_there(e: &io::Error) -> bool {
 }
 
 fn wrong(reason: impl Into<String>) -> Refusal {
+    wrong_for(reason, NONO_ARCHIVE_NAME, NONO_BINARY_SHA256)
+}
+
+fn wrong_for(reason: impl Into<String>, archive: &str, sha256: &str) -> Refusal {
     Refusal::new(RefusalKind::NonoVerificationFailed, reason).with_hint(format!(
-        "Install Sandyard again, or get nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz \
-         from nolabs-ai/nono on GitHub and put nono (SHA-256 {NONO_BINARY_SHA256}) in the same \
+        "Install Sandyard again, or get {archive} \
+         from nolabs-ai/nono on GitHub and put nono (SHA-256 {sha256}) in the same \
          folder as sandyard or in /usr/bin."
     ))
 }
@@ -940,6 +1038,9 @@ fn broken(reason: impl std::fmt::Display) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wall of every system where the layer of Landlock is not used.
+    const TODAY: SocketWall = SocketWall::Blocked(WhyBlocked::NotTried);
     use std::io::Write;
     use std::process::Stdio;
 
@@ -978,7 +1079,7 @@ mod tests {
     #[test]
     fn a_read_only_folder_is_read_and_nothing_more() {
         let shown = [PathBuf::from("/var/ro/lib")];
-        let whole = profile(&listing(&[]), &[], NameCheck::Listed, &[], &shown).unwrap();
+        let whole = profile(&listing(&[]), &[], NameCheck::Listed, &[], &shown, TODAY).unwrap();
         let files = &whole["filesystem"];
         assert_eq!(
             files["read"],
@@ -1381,8 +1482,8 @@ mod tests {
             } else {
                 NameCheck::Listed
             };
-            check_written_profile(&text, kind).unwrap();
-            assert!(check_written_profile(&text, NameCheck::FilterAlone).is_err());
+            check_written_profile(&text, kind, TODAY).unwrap();
+            assert!(check_written_profile(&text, NameCheck::FilterAlone, TODAY).is_err());
         }
         assert_eq!(NameCheck::of_run(true), NameCheck::FilterAlone);
         assert_eq!(NameCheck::of_run(false), NameCheck::Listed);
@@ -1397,7 +1498,8 @@ mod tests {
             "git.sandyard.internal".to_owned(),
             "pulls.sandyard.internal".to_owned(),
         ];
-        let network = |check| profile(&rules, &[], check, &routes, &[]).unwrap()["network"].clone();
+        let network =
+            |check| profile(&rules, &[], check, &routes, &[], TODAY).unwrap()["network"].clone();
         let listed = json!({
             "allow_domain": ["git.sandyard.internal", "pulls.sandyard.internal", "shop.example"]
         });
@@ -1408,9 +1510,9 @@ mod tests {
         );
         assert_eq!(network(NameCheck::Offline), json!({ "block": true }));
         // Routes alone are a list too, and never the open one.
-        let only = profile(&listing(&[]), &[], NameCheck::Listed, &routes, &[]).unwrap();
+        let only = profile(&listing(&[]), &[], NameCheck::Listed, &routes, &[], TODAY).unwrap();
         let text = only.to_string().into_bytes();
-        check_written_profile(&text, NameCheck::Listed).unwrap();
+        check_written_profile(&text, NameCheck::Listed, TODAY).unwrap();
         // Only route names, written as the plan writes them.
         for wrong in [
             "shop.example",
@@ -1420,7 +1522,7 @@ mod tests {
         ] {
             let routes = [wrong.to_owned()];
             assert!(
-                profile(&rules, &[], NameCheck::Listed, &routes, &[]).is_err(),
+                profile(&rules, &[], NameCheck::Listed, &routes, &[], TODAY).is_err(),
                 "{wrong}"
             );
         }
@@ -1434,7 +1536,7 @@ mod tests {
         rules.rules.tool_dirs = vec!["/opt/tools".into()];
         let vars = ["PATH".to_owned(), "HOME".to_owned()];
         let of = |check| {
-            let mut whole = profile(&rules, &vars, check, &[], &[]).unwrap();
+            let mut whole = profile(&rules, &vars, check, &[], &[], TODAY).unwrap();
             let network = whole.as_object_mut().unwrap().remove("network").unwrap();
             (whole, network)
         };
@@ -1446,11 +1548,82 @@ mod tests {
         assert_eq!(live["filesystem"]["deny"], json!([NONO_HOME, NONO_STATE]));
     }
 
+    /// Every system without the layer of Landlock keeps its profile, byte for byte. With the layer
+    /// one word differs and nothing else, and an offline yard never gets it.
+    #[test]
+    fn only_a_start_with_the_layer_changes_the_word_about_sockets() {
+        let mut rules = listing(&["a.test"]);
+        rules.rules.tool_dirs = vec!["/opt/tools".into()];
+        let vars = ["PATH".to_owned()];
+        let shown = ["/var/ro/lib".into()];
+        let of = |check, wall| {
+            profile(&rules, &vars, check, &[], &shown, wall).map(|profile| profile.to_string())
+        };
+        let today = concat!(
+            r#"{"environment":{"allow_vars":["PATH"]},"filesystem":{"allow":["/home/yard","/work","#,
+            r#""/tmp","/dev/shm"],"deny":["/run/nono-home","/run/nono-state"],"read":["/usr","#,
+            r#""/run/sandyard","/run/pixi","/opt/tools","/var/ro/lib"]},"linux":{"#,
+            r#""af_unix_mediation":"pathname","isolate":{"ipc":true,"loopback":true,"#,
+            r#""mounts":false,"network":true,"uts":true}},"meta":{"name":"sandyard","#,
+            r#""version":"1"},"network":{"allow_domain":["a.test"]}}"#,
+        );
+        for why in [
+            WhyBlocked::NoStarter,
+            WhyBlocked::Agent,
+            WhyBlocked::NotTried,
+            WhyBlocked::NoRight,
+            WhyBlocked::NotHeld,
+        ] {
+            assert_eq!(
+                of(NameCheck::Listed, SocketWall::Blocked(why)).unwrap(),
+                today
+            );
+        }
+        let word = |mode| format!(r#""af_unix_mediation":"{mode}""#);
+        for check in [NameCheck::Listed, NameCheck::FilterAlone] {
+            let (blocked, own) = (
+                of(check, TODAY).unwrap(),
+                of(check, SocketWall::OwnOnly).unwrap(),
+            );
+            assert_eq!(own, blocked.replace(&word("pathname"), &word("off")));
+            assert_ne!(own, blocked);
+            // The file must fit the decision, whichever of the two is wrong.
+            let fits = |text: &str, wall| check_written_profile(text.as_bytes(), check, wall);
+            fits(&blocked, TODAY).unwrap();
+            fits(&own, SocketWall::OwnOnly).unwrap();
+            for (text, wall) in [
+                (own.clone(), TODAY),
+                (blocked.clone(), SocketWall::OwnOnly),
+                (blocked.replace(&word("pathname"), &word("abstract")), TODAY),
+                (blocked.replace("af_unix_mediation", "other"), TODAY),
+                (
+                    own.replace("af_unix_mediation", "other"),
+                    SocketWall::OwnOnly,
+                ),
+            ] {
+                let e = fits(&text, wall).unwrap_err();
+                assert!(e.message.contains("socket files"), "{e}");
+            }
+        }
+        assert!(of(NameCheck::Offline, TODAY).is_ok());
+        assert!(of(NameCheck::Offline, SocketWall::OwnOnly).is_err());
+        let offline = of(NameCheck::Offline, TODAY).unwrap();
+        let open = offline.replace(&word("pathname"), &word("off"));
+        for (text, wall) in [(&offline, TODAY), (&open, SocketWall::OwnOnly)] {
+            let fits = check_written_profile(text.as_bytes(), NameCheck::Offline, wall);
+            assert_eq!(fits.is_ok(), wall == TODAY, "{text}");
+        }
+    }
+
     /// The check after writing refuses every network part that does not fit the kind, so that a
     /// mistake in [`profile`] cannot open nono's list in an ordinary yard.
     #[test]
     fn a_written_profile_must_fit_its_kind() {
-        let with = |network: Value| json!({ "network": network }).to_string().into_bytes();
+        let with = |network: Value| {
+            json!({ "network": network, "linux": { "af_unix_mediation": "pathname" } })
+                .to_string()
+                .into_bytes()
+        };
         let open = with(json!({ "allow_domain": [] }));
         let missing = with(json!({}));
         let only_deny = with(json!({ "deny_domain": ["*"] }));
@@ -1468,7 +1641,7 @@ mod tests {
         let upper = with(json!({ "allow_domain": ["A.test"] }));
         let port = with(json!({ "allow_domain": ["a.test:443"] }));
         let number = with(json!({ "allow_domain": [1] }));
-        let fits = |text: &[u8], check| check_written_profile(text, check).is_ok();
+        let fits = |text: &[u8], check| check_written_profile(text, check, TODAY).is_ok();
         use NameCheck::*;
         for wrong in [
             &open,
@@ -1502,7 +1675,7 @@ mod tests {
             assert!(!fits(wrong, Offline), "{}", String::from_utf8_lossy(wrong));
         }
         assert!(!fits(b"not json", Listed));
-        let e = check_written_profile(&open, Listed).unwrap_err();
+        let e = check_written_profile(&open, Listed, TODAY).unwrap_err();
         assert!(e.message.contains("not on the list"), "{e}");
     }
 

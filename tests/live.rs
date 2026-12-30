@@ -659,7 +659,7 @@ open('/home/yard/asked', 'w').write(ask('platform.claude.com') + '|' + ask('api.
     assert!(
         out.starts_with(
             "platform.claude.com:443 is on the global list from the next start.\n\
-             It stays closed in yard yard-1: to open it there, run "
+             For later starts, the global list alone does not open it in yard yard-1. To add it there, run "
         ),
         "{out}"
     );
@@ -821,6 +821,10 @@ fn allow_opens_a_name_within_two_seconds_in_its_live_yard_alone() {
     let hint = format!("{at_once} chatgpt.com\n");
     let first = shown("yard-1");
     assert!(!first.contains("chatgpt.com"), "{first}");
+    assert!(
+        first.ends_with("There are no blocked names to show now.\n"),
+        "{first}"
+    );
     let second = shown("yard-2");
     assert!(
         second.contains(refused) && second.contains(&hint),
@@ -1067,7 +1071,7 @@ fn a_global_allow_opens_only_live_yards_that_follow_the_global_list() {
     for part in [
         "Allowed: chatgpt.com:443. It is open now in 1 running yard with --live",
         "This changes nothing in 1 running yard without --live while it runs: ",
-        "1 running yard with --live has a list of its own, so chatgpt.com:443 stays closed",
+        "1 running yard with --live has a list of its own. This change did not add chatgpt.com:443 there.",
     ] {
         assert!(out.contains(part), "{part}: {out}");
     }
@@ -1182,6 +1186,11 @@ while True:
         "{err}"
     );
     assert!(opens("shop.example"));
+    // The preset already opens this server, independently of the yard's own list.
+    let (out, _) = sandyard(&["allow", "--global", "chatgpt.com"]);
+    let own = "1 running yard with --live has a list of its own. This change did not add chatgpt.com:443 there.";
+    assert!(out.contains(own) && !out.contains("stays closed"), "{out}");
+    assert!(opens("chatgpt.com"));
     let (_, err) = sandyard(&["deny", "--yard", "codex-1", "chatgpt.com"]);
     let needed = "preset codex (used by yard codex-1) requires chatgpt.com:443, so its next start \
         will refuse until you run";
@@ -1190,15 +1199,14 @@ while True:
 
     // Another name for all yards: it stays out of the yard's own list, and chatgpt.com stays out.
     let (out, _) = sandyard(&["allow", "--global", "api.anthropic.com"]);
-    let own = "1 running yard with --live has a list of its own, so api.anthropic.com:443 stays \
-        closed there.";
-    assert!(out.contains(own), "{out}");
+    assert!(
+        out.contains("This change did not add api.anthropic.com:443 there."),
+        "{out}"
+    );
     assert!(!opens("api.anthropic.com"));
     assert!(!opens("chatgpt.com"));
     // The denied server itself, for all yards: the yard's own list does not hold it.
     let (out, _) = sandyard(&["allow", "--global", "chatgpt.com"]);
-    let own = "1 running yard with --live has a list of its own, so chatgpt.com:443 stays closed \
-        there.";
     assert!(out.contains(own), "{out}");
     assert!(!opens("chatgpt.com"));
     // The other server of the preset, taken away for all yards and then asked for on `RUN.ctl`.

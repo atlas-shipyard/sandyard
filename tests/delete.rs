@@ -318,7 +318,11 @@ fn force_deletes_what_sandyard_cannot_look_into() {
             "refused: work-unknown",
             "cannot find out",
             "What is in its 1 copy is not known: ",
-            "sandyard delete --force --yard yard-1",
+            &format!(
+                "sandyard delete --force --project {} --yard yard-1 --instance {}",
+                case.project.owner.display(),
+                instance(&case.layout)
+            ),
         ],
     );
     assert!(!said.contains(TOKEN));
@@ -441,6 +445,20 @@ fn compare_preview(
 }
 
 #[test]
+fn a_full_output_device_cannot_hold_a_delete_preview() {
+    let case = Case::new();
+    fs::remove_dir_all(&case.layout.copy_dir).unwrap();
+    fs::remove_file(&case.layout.copy_meta_file).unwrap();
+    let args = ["delete", "--dry-run"];
+    assert!(deleted(&case.sandyard(&args)).contains("would delete the yard"));
+    let before = tree(&case.layout.yard_dir);
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    let out = case.command(&args).stdout(full).output().unwrap();
+    refusal(&out, &["refused: output-failed", "preview"]);
+    same(&before, &tree(&case.layout.yard_dir));
+}
+
+#[test]
 fn busy_preview_is_one_refusal_and_changes_nothing() {
     let case = Case::new();
     let _lock = yards::try_lock_yard(&case.layout.yard_dir).unwrap();
@@ -500,6 +518,59 @@ fn json_preview_through_both_walls_keeps_work_and_checkpoints() {
             .as_str()
             .unwrap()
             .contains("cannot count")
+    );
+}
+
+#[test]
+fn a_checkpoint_preview_reports_finished_work_and_ignored_files_through_both_walls() {
+    let case = Case::new();
+    if !with_walls(&case) {
+        return;
+    }
+    let run = |args: &[&str]| walled(&case, args).output().unwrap();
+    let saved = run(&["checkpoint"]);
+    assert!(saved.status.success(), "{saved:?}");
+    put(&case.layout.copy_dir, "build/one.private", "keep\n");
+    put(&case.layout.copy_dir, "build/two.private", "keep\n");
+    let ignored = "2 files that Git ignores, most of them in \"build\" (2)";
+    let scratch = case.layout.yard_dir.join("sync");
+    let preview = |args: &[&str]| {
+        // Each preview has to finish the earlier command itself.
+        folders::ensure_private_dir(&scratch).unwrap();
+        put(&scratch, "file", "left\n");
+        let output = run(args);
+        assert!(!scratch.exists());
+        refusal(
+            &output,
+            &["refused: uncommitted-work", "1 checkpoint", ignored],
+        );
+        output
+    };
+    let plain = preview(&["delete", "--dry-run"]);
+    let json = preview(&["delete", "--dry-run", "--json"]);
+    assert!(
+        text(&plain.stdout).contains("It is finished now."),
+        "{plain:?}"
+    );
+    assert_eq!(without_wait(&plain.stderr), without_wait(&json.stderr));
+    let wire: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(wire["error"]["code"], "uncommitted-work");
+    assert_eq!(wire["data"]["checkpoints"], 1);
+    assert_eq!(wire["data"]["copies"][0]["look"]["ignored"], 2);
+    let message = wire["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(ignored) && text(&plain.stderr).contains(message),
+        "{wire}"
+    );
+    assert!(message.ends_with("Nothing else was changed."), "{message}");
+    assert!(!message.contains("Nothing was changed."), "{message}");
+
+    // The same refusal, this time with nothing left to finish.
+    let clean = compare_preview(&case.layout.yard_dir, run, Some("uncommitted-work"));
+    let message = clean["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(ignored) && message.ends_with("Nothing was changed."),
+        "{message}"
     );
 }
 
@@ -690,7 +761,7 @@ fn a_dry_run_says_what_delete_would_do_through_both_walls() {
     // Files that Git ignores do not stop it, so the owner must hear of them before.
     put(&case.layout.copy_dir, "build/1.private", "ignored\n");
     put(&case.layout.copy_dir, "notes.private", "ignored\n");
-    let ignored = "2 files that Git ignores, most of them in \"build\" (1)\n";
+    let ignored = "2 files that Git ignores, including those in \"build\" (1)\n";
 
     let said = deleted(&dry_run());
     assert!(said.contains("This would go with it:\n"), "{said}");
@@ -706,7 +777,7 @@ fn a_dry_run_says_what_delete_would_do_through_both_walls() {
         &[
             "refused: unlanded-commits",
             "`sandyard delete` would refuse",
-            "1 commit not landed",
+            "1 commit since the saved base",
         ],
     );
 
@@ -718,7 +789,7 @@ fn a_dry_run_says_what_delete_would_do_through_both_walls() {
         p.clear();
         refusal(
             &sandyard(args),
-            &["refused: unlanded-commits", "1 commit not landed"],
+            &["refused: unlanded-commits", "1 commit since the saved base"],
         );
     }
     let note = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
@@ -729,12 +800,15 @@ fn a_dry_run_says_what_delete_would_do_through_both_walls() {
     let output = dry_run();
     let said = text(&output.stdout);
     assert!(
-        said.contains("An earlier `sandyard land` has landed commits"),
+        said.contains(
+            "Your branch already contains the reviewed commits, and that is not noted yet."
+        ),
         "{said}"
     );
     refusal(&output, &["1 commit that no branch names any more"]);
     assert!(
-        !text(&output.stderr).contains("not landed, in"),
+        !text(&output.stderr).contains("not landed, in")
+            && !text(&output.stderr).contains("since the saved base, in"),
         "{output:?}"
     );
 
@@ -971,6 +1045,12 @@ fn a_yard_goes_by_its_name_when_its_project_is_gone() {
     }
     fs::remove_file(&p.owner).unwrap();
 
+    // A copied line must not fall back to the name, even when the instance itself matches.
+    let id = instance(&case.layout);
+    let guarded = ["--instance", &id, "--project", other.to_str().unwrap()];
+    let args = [&by_name[..], &guarded].concat();
+    refusal(&from(&other, &args), &["belongs to another project"]);
+    same(&before, &tree(&case.layout.yard_dir));
     refusal(&from(&other, &["--force"]), &["There is no yard"]);
     // A path that is no text cannot be recorded as it is. So Sandyard cannot know that it is gone.
     let identity = case.layout.yard_dir.join("identity");
@@ -1015,8 +1095,9 @@ fn a_review_that_cannot_be_deleted_is_named() {
         let output = case.sandyard(&["delete", "--force", "--yard", NAME]);
         fs::set_permissions(reviews, Permissions::from_mode(0o700)).unwrap();
         let review = &case.layout.review_repo_dir;
-        let command = format!("rm -rf --one-file-system -- {}", review.display());
-        refusal(&output, &["refused: not-all-deleted", "are gone", &command]);
+        let look = format!("Look inside {}", review.display());
+        refusal(&output, &["refused: not-all-deleted", "are gone", &look]);
+        assert!(!text(&output.stderr).contains("rm -rf"));
         assert!(output.stdout.is_empty() || is_rest, "{output:?}");
         assert!(review.exists());
         assert_eq!(names(&case.paths.yards_dir), [""; 0]);
@@ -1130,7 +1211,7 @@ C07_BTRFS="$PWD/mount" "$1" --exact what_cannot_be_deleted_is_named --nocapture
     ];
     let alone = names(&case.paths.yards_dir);
     let left = names(&case.aside());
-    // What the printed command would do, without the rights of the administrator.
+    // Make the subvolume readable again for cleanup.
     set(0, 0o700);
 
     let path = case.aside().join("home/a 'b'/blocked");
@@ -1143,16 +1224,24 @@ C07_BTRFS="$PWD/mount" "$1" --exact what_cannot_be_deleted_is_named --nocapture
             &[
                 "refused: not-all-deleted",
                 "The yard yard-1 is gone",
-                "sudo btrfs subvolume delete -- '",
-                r"/home/a '\''b'\''/blocked'",
+                "Unreadable read-only subvolume",
+                "administrator to look inside",
                 &format!("Still there: \"{}\"", path.display()),
                 "also be a copy of its sign-in",
-                "`sandyard delete --yard yard-1` deletes the rest",
+                "choose the yard again",
             ],
         );
+        assert!(!text(&output.stderr).contains("sudo "));
     }
     let warning = "A sign-in can still be in it.";
-    refusal(&outputs[3], &["There is no yard", warning, "sudo btrfs"]);
+    refusal(
+        &outputs[3],
+        &[
+            "There is no yard",
+            warning,
+            "Unreadable read-only subvolume",
+        ],
+    );
     assert_eq!(alone, [format!(".tmp-{NAME}")]);
     assert_eq!(left, ["home"]);
     drop(subvolume);
@@ -1164,13 +1253,7 @@ C07_BTRFS="$PWD/mount" "$1" --exact what_cannot_be_deleted_is_named --nocapture
 
 /// Sandyard with both walls. `false` means that this machine does not have the rule for them.
 fn with_walls(case: &Case) -> bool {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        let _ = writeln!(
-            std::io::stdout(),
-            "SKIPPED here. A later step of ci.yml installs the AppArmor rule."
-        );
+    if needs::skip_until_the_rule() {
         return false;
     }
     if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
@@ -1309,6 +1392,99 @@ fn without_its_copy(layout: &YardLayout) {
     fs::remove_file(&layout.copy_meta_file).unwrap();
 }
 
+fn instance(layout: &YardLayout) -> String {
+    yards::history(&File::open(&layout.yard_dir).unwrap())
+        .unwrap()
+        .instance
+}
+
+#[test]
+fn an_instance_only_narrows_what_delete_can_remove() {
+    for rest in [false, true] {
+        let case = Case::new();
+        let id = instance(&case.layout);
+        let second = second_project(&case);
+        let args = ["delete", "--yard", NAME, "--instance", &id];
+        case.refused(&args, &["refused: work-unknown"]);
+        let force = [&args[..], &["--force"]].concat();
+        if rest {
+            never_got_its_name(&case);
+            case.refused(&force, &["no longer matches this instance"]);
+            fs::remove_file(case.aside().join("entered")).unwrap();
+        }
+        let abandoned = case.paths.yards_dir.join(".tmp-neighbour");
+        folders::ensure_private_dir(&abandoned).unwrap();
+        put(&abandoned, "marker", "not this yard");
+        let mut wrong = force.clone();
+        wrong[4] = "00000000000000000000000000000000";
+        case.refused(&wrong, &["no longer matches this instance"]);
+        let other = [&force[..], &["--project", second.to_str().unwrap()]].concat();
+        case.refused(&other, &["another project"]);
+        let done = case.sandyard(&force);
+        assert!(done.status.success(), "{done:?}");
+        assert!(!case.layout.yard_dir.exists() && !case.aside().exists());
+        assert!(!case.layout.review_repo_dir.exists());
+        assert_eq!(names(&case.paths.yards_dir), [".tmp-neighbour", "other"]);
+        assert_eq!(
+            fs::read(abandoned.join("marker")).unwrap(),
+            b"not this yard"
+        );
+        case.refused(&force, &["no longer matches this instance"]);
+    }
+}
+
+#[test]
+fn a_printed_delete_does_not_take_the_next_yard_of_that_name() {
+    for rest in [false, true] {
+        let case = Case::new();
+        let other = second_project(&case);
+        if rest {
+            fs::rename(&case.layout.yard_dir, case.aside()).unwrap();
+        }
+        let mut preview = case.command(&["delete", "--dry-run", "--yard", NAME]);
+        let output = preview.current_dir(&other).output().unwrap();
+        let line = if rest {
+            named(&deleted(&output), "finish. `")
+        } else {
+            refusal(&output, &["refused: work-unknown"]);
+            named(&text(&output.stderr), "for good, run `")
+        };
+        let done = pasted(case.command(&[]), &other, &line);
+        assert!(done.status.success(), "{line}: {done:?}");
+        assert_eq!(names(&case.paths.yards_dir), ["other"]);
+        let new = add_copy(&case.paths, &case.identity, None);
+        assert_eq!(new.yard_id.as_str(), NAME);
+        without_its_copy(&new);
+        put(&new.yard_dir, "home/draft", "keep this");
+        let before = tree(&case.project.root);
+        let again = pasted(case.command(&[]), &other, &line);
+        refusal(&again, &["no longer matches this instance"]);
+        same(&before, &tree(&case.project.root));
+    }
+}
+
+#[test]
+fn no_ready_deletion_without_a_recorded_instance() {
+    let case = Case::new();
+    let id = instance(&case.layout);
+    fs::remove_file(case.layout.yard_dir.join("instance")).unwrap();
+    case.refused(
+        &["delete", "--yard", NAME, "--force", "--instance", &id],
+        &["no longer matches this instance"],
+    );
+    let said = case.refused(&["delete"], &["refused: work-unknown"]);
+    assert!(!said.contains("sandyard delete --force"), "{said}");
+    assert!(said.contains("choose the yard again"), "{said}");
+
+    fs::rename(&case.layout.yard_dir, case.aside()).unwrap();
+    let said = deleted(&case.sandyard(&["delete", "--dry-run", "--yard", NAME]));
+    assert!(
+        said.contains(&format!("Look inside {:?}", case.aside())),
+        "{said}"
+    );
+    assert!(!said.contains("sandyard delete"), "{said}");
+}
+
 /// The owner copies what a disturbed preview advises. So that is a preview again, in the same form and of
 /// the same yard, also in a project that has a yard of its own.
 #[test]
@@ -1391,17 +1567,21 @@ fn a_disturbed_dry_run_advises_a_dry_run_through_both_walls() {
         assert!(text.contains("would delete the yard yard-1"), "{said:#?}");
     }
     let owner = p.owner.display();
+    let id = instance(&case.layout);
     let advice: Vec<_> = said.iter().map(|(advice, ..)| advice.as_str()).collect();
     let expected = [
-        format!("sandyard delete --dry-run --project {owner} --yard yard-1"),
-        format!("sandyard delete --dry-run --json --project {owner} --yard yard-1"),
-        "sandyard delete --dry-run --yard yard-1".to_owned(),
+        format!("sandyard delete --dry-run --project {owner} --yard yard-1 --instance {id}"),
+        format!("sandyard delete --dry-run --json --project {owner} --yard yard-1 --instance {id}"),
+        format!("sandyard delete --dry-run --project {owner} --yard yard-1 --instance {id}"),
     ];
     assert_eq!(advice, expected, "{said:#?}");
 
     // A real deletion names the yard too, also while the project has no other.
     let advice = disturbed(&p.owner, &["delete"], "d.example");
-    assert_eq!(advice, "sandyard delete --yard yard-1");
+    assert_eq!(
+        advice,
+        format!("sandyard delete --project {owner} --yard yard-1 --instance {id}")
+    );
     let again = pasted(walled(&case, &[]), &p.owner, &advice);
     assert!(again.status.success(), "{again:?}");
     assert_eq!(names(&case.paths.yards_dir), ["other"]);
@@ -1449,6 +1629,7 @@ fn a_preview_of_a_yard_that_would_stay_names_that_yard_and_its_project() {
     let advice = named(&text(&output.stderr), "Look at that first. `");
 
     // The owner has looked, and the mount is gone.
+    let id = instance(&case.layout);
     let again = pasted(case.command(&[]), &second, &advice);
     assert_eq!(
         names(&case.paths.yards_dir),
@@ -1456,7 +1637,7 @@ fn a_preview_of_a_yard_that_would_stay_names_that_yard_and_its_project() {
         "{advice}: {again:?}"
     );
     let owner = case.project.owner.display();
-    let expected = format!("sandyard delete --project {owner} --yard yard-1");
+    let expected = format!("sandyard delete --project {owner} --yard yard-1 --instance {id}");
     assert_eq!(advice, expected);
 }
 
@@ -1465,19 +1646,29 @@ fn a_preview_of_a_yard_that_would_stay_names_that_yard_and_its_project() {
 #[test]
 fn a_printed_line_can_be_copied_for_a_yard_whose_name_begins_with_a_dash() {
     let case = Case::new();
-    add_copy(
+    let layout = add_copy(
         &case.paths,
         &case.identity,
         Some(&YardId::new("-demo").unwrap()),
     );
     // Without walls nobody can look into the copy, so this refuses and names the way on.
+    let id = instance(&layout);
     let output = case.sandyard(&["delete", "--yard=-demo"]);
     refusal(&output, &["refused: work-unknown"]);
     let advice = named(&text(&output.stderr), "for good, run `");
     let again = pasted(case.command(&[]), &case.project.owner, &advice);
     assert!(again.status.success(), "{advice}: {again:?}");
     assert_eq!(names(&case.paths.yards_dir), [NAME]);
-    assert_eq!(advice, "sandyard delete --force --yard=-demo");
+    let log = text(&again.stdout);
+    let line = log.split_once("To see it: ").unwrap().1.trim();
+    assert_eq!(line, "sandyard log --yard=-demo");
+    let shown = pasted(case.command(&[]), &case.project.owner, line);
+    refusal(&shown, &["There is no log of this yard yet."]);
+    let owner = case.project.owner.display();
+    assert_eq!(
+        advice,
+        format!("sandyard delete --force --project {owner} --yard=-demo --instance {id}")
+    );
 }
 
 #[test]
@@ -1518,7 +1709,7 @@ fn work_in_any_copy_refuses_through_both_walls() {
             "a commit",
             &|| drop(commit()),
             unlanded,
-            "1 commit not landed, in \"linked\" (1)\n",
+            "1 commit since the saved base, in \"linked\" (1)\n",
         ),
         (
             "another branch",
@@ -1529,19 +1720,19 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 git(&["switch", "-q", "linked"]);
             },
             unlanded,
-            "2 commits not landed, in \"side\\u{202e}\" (2)\n",
+            "2 commits since the saved base, in \"side\\u{202e}\" (2)\n",
         ),
         (
             "a tag",
             &|| drop(git(&["tag", "kept", &loose()])),
             unlanded,
-            "1 commit not landed, in \"(tag kept)\" (1)\n",
+            "1 commit since the saved base, in \"(tag kept)\" (1)\n",
         ),
         (
             "a note",
             &|| drop(git(&["notes", "add", "-m", "note"])),
             unlanded,
-            "1 commit not landed, in \"(refs/notes/commits)\" (1)\n",
+            "1 commit since the saved base, in \"(refs/notes/commits)\" (1)\n",
         ),
         (
             "a stash",
@@ -1550,7 +1741,7 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 git(&["stash", "push", "-q"]);
             },
             unlanded,
-            "2 commits not landed, in \"(stash)\" (2)\n",
+            "2 commits since the saved base, in \"(stash)\" (2)\n",
         ),
         (
             "no branch",
@@ -1559,7 +1750,7 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 commit();
             },
             unlanded,
-            "1 commit not landed, in \"(detached HEAD)\" (1)\n",
+            "1 commit since the saved base, in \"(detached HEAD)\" (1)\n",
         ),
         (
             "a second worktree",
@@ -1568,7 +1759,7 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 git(&[&add[..], &[".git/second", &loose()]].concat());
             },
             unlanded,
-            "1 commit not landed, in \"(worktree second)\" (1)\n",
+            "1 commit since the saved base, in \"(worktree second)\" (1)\n",
         ),
         (
             "a commit without a branch, and back",
@@ -1609,7 +1800,7 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 git(&["commit", "-q", "--allow-empty", "--amend", "-m", "better"]);
             },
             unlanded,
-            "    1 commit not landed, in \"linked\" (1)\n    1 commit that no branch names any more. It ",
+            "    1 commit since the saved base, in \"linked\" (1)\n    1 commit that no branch names any more. It ",
         ),
         (
             "a commit that only a second worktree remembers",
@@ -1637,13 +1828,13 @@ fn work_in_any_copy_refuses_through_both_walls() {
                 }
             },
             unlanded,
-            "2 commits not landed, in \"(stash)\" (2)\n    1 commit that no branch names any more. It ",
+            "2 commits since the saved base, in \"(stash)\" (2)\n    1 commit that no branch names any more. It ",
         ),
         (
             "a place of its own",
             &|| drop(git(&["update-ref", "refs/hidden/x", &loose()])),
             unlanded,
-            "1 commit not landed, in \"(refs/hidden/x)\" (1)\n",
+            "1 commit since the saved base, in \"(refs/hidden/x)\" (1)\n",
         ),
         (
             "a changed file",
@@ -1834,8 +2025,10 @@ fn work_in_any_copy_refuses_through_both_walls() {
             "a folder that Git cannot open" => "open that folder again with `chmod u+rwx`.\n",
             "a path that is too long for Git" => "Ask the agent to give it a shorter path.\n",
             "a copy without its note" => {
-                ".json\" back as it was, for example from a backup. If you have none, `sandyard delete \
-                 --force --yard yard-1` deletes the yard with all its work.\n"
+                ".json\" back as it was, for example from a backup. If you have no backup, deletion \
+                 with `--force` loses all the work in the yard. Before deleting anything, run \
+                 `sandyard ls` to inspect your yards, choose the yard again, and run \
+                 `sandyard delete --dry-run --yard=NAME` for a fresh preview.\n"
             }
             "files in a worktree that Git ignores" => {
                 "For each further worktree, ask the agent to commit its files there, to merge its \
@@ -1851,11 +2044,11 @@ fn work_in_any_copy_refuses_through_both_walls() {
         if line.contains("admission record") {
             // Whoever follows the advice must not lose the draft with the record.
             let advice = format!(
-                "First run the command again. If the record stays damaged, Sandyard cannot tell any more \
-                 whether the agent has changed the files that you admitted. Look at them in the agent's \
-                 copy {copy:?}, also at those that Git ignores, and save what you want to keep in a folder \
-                 of your own. Only then delete the record, ask the agent to rename or delete these files in \
-                 its copy, and admit yours again."
+                "If the copy {copy:?} still exists, check the admitted files, including ignored ones. \
+                 Save any edits outside the yard. Only if the record is still damaged, move it out of the yard. \
+                 Without it Sandyard may no longer warn about admitted contents in commits. \
+                 Only if the copy still exists and the file is still untracked, ask the agent to move \
+                 its file aside. Then you can admit yours again."
             );
             refusal(&output, &[&advice]);
             let wire = walled(&case, &["delete", "--dry-run", "--json"]).output();
@@ -1946,6 +2139,14 @@ fn work_in_any_copy_refuses_through_both_walls() {
         change();
         let output = child.wait_with_output().unwrap();
         refusal(&output, &["The yard was used while", "Nothing was deleted"]);
+        if args.contains(&"--force") {
+            let retry = named(&text(&output.stderr), "Run `");
+            assert!(
+                retry.starts_with("sandyard delete --force --project "),
+                "{retry}"
+            );
+            assert!(retry.contains("--yard yard-1 --instance "), "{retry}");
+        }
         assert!(copy.join("kept.txt").exists());
     };
     meanwhile(&["delete"], &|| fs::write(&lock_file, "run-2").unwrap());
@@ -2036,7 +2237,7 @@ fn land_refuses_and_delete_keeps_what_has_not_landed_through_both_walls() {
     same(&before, &folder());
     refusal(
         &delete(),
-        &["refused: unlanded-commits", "1 commit not landed"],
+        &["refused: unlanded-commits", "1 commit since the saved base"],
     );
     assert!(case.layout.yard_dir.join(SIGN_IN).exists());
     assert_eq!(p.head(&case.layout.copy_dir), tip);
@@ -2064,7 +2265,7 @@ fn land_refuses_and_delete_keeps_what_has_not_landed_through_both_walls() {
     let output = delete();
     let said = text(&output.stdout);
     assert!(
-        said.starts_with("An earlier `sandyard land` has already landed 1 commit"),
+        said.starts_with("Your branch \"main\" already contains the reviewed commit."),
         "{said}"
     );
     let older = "owner\":\n    1 commit that no branch names any more. It may be an older version";
@@ -2081,6 +2282,45 @@ fn land_refuses_and_delete_keeps_what_has_not_landed_through_both_walls() {
     );
     assert!(p.ran().is_empty(), "{:?}", p.ran());
     case.is_gone();
+}
+
+/// The agent dropped a commit after the fetch, but the owner kept it on
+/// another branch. The command that `delete` recommends must end the wait.
+#[test]
+fn land_unblocks_delete_after_a_kept_fetch_through_both_walls() {
+    let case = Case::new();
+    if !with_walls(&case) {
+        return;
+    }
+    let p = &case.project;
+    let run = |command| walled(&case, &[command]).output().unwrap();
+    let owner = |args: &[&str]| p.must(&p.owner, args);
+    let tip = owner(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "agent"]);
+    let file = &case.layout.copy_meta_file;
+    let mut note = yards::read_copy_metadata(file).unwrap();
+    note.landing_unsure = Some(tip.clone());
+    yards::write_copy_metadata(file, &note).unwrap();
+    let diff = run("diff");
+    assert!(diff.status.success(), "{diff:?}");
+    assert!(text(&diff.stdout).contains("No new commits"), "{diff:?}");
+    owner(&["branch", "kept", &tip]);
+    refusal(
+        &run("delete"),
+        &["refused: interrupted-landing", "Run `sandyard land`"],
+    );
+    assert_eq!(
+        yards::read_copy_metadata(file).unwrap().landing_unsure,
+        Some(tip.clone())
+    );
+    let land = run("land");
+    assert!(land.status.success(), "{land:?}");
+    assert_eq!(
+        yards::read_copy_metadata(file).unwrap().landing_unsure,
+        None
+    );
+    deleted(&run("delete"));
+    case.is_gone();
+    assert_eq!(owner(&["rev-parse", "kept"]), tip);
 }
 
 /// The power goes right after `delete`, and the project is on another disk than the yard. An older
@@ -2668,4 +2908,116 @@ fn only_a_yard_without_any_work_goes_without_asking_through_both_walls() {
     fs::remove_file(p.root.join("decider")).unwrap();
     case.is_gone();
     assert!(linked.join("kept.txt").exists());
+}
+
+#[test]
+fn stale_delete_json_preview_suggests_working_command_with_project_json_and_yard_option() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let paths = SandyardPaths::with_base(tmp.path());
+    let project = tmp.path().join("my shop");
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(project.join(".git/objects")).unwrap();
+    fs::create_dir_all(project.join(".git/refs")).unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    drop(sandyard::upgrade::require(&paths).unwrap());
+
+    let identity = yards::identify_project(&project).unwrap();
+    let create_yard = |name: &str| {
+        let id = YardId::new(name).unwrap();
+        let (layout, lock) = yards::acquire_yard(&paths, &identity, None, Some(&id)).unwrap();
+        let final_layout = yards::finalize_staging_yard(&layout).unwrap();
+        drop(lock);
+        final_layout
+    };
+    let old_demo = create_yard("-demo");
+    let _other = create_yard("other");
+
+    let run_sandyard = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .current_dir(cwd)
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("share"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Capture the old instance ID from the yard's instance record, then remove and recreate `-demo`.
+    let first = run_sandyard(
+        &elsewhere,
+        &[
+            "delete",
+            "--dry-run",
+            "--json",
+            "--project",
+            project.to_str().unwrap(),
+            "--yard=-demo",
+        ],
+    );
+    assert!(first.status.success(), "{first:?}");
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["data"]["yard"], "-demo");
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(old_demo.yard_dir.join(yards::RECORD)).unwrap()).unwrap();
+    let old_instance = record["instance"].as_str().unwrap().to_owned();
+    assert_eq!(old_instance.len(), 32, "{record}");
+
+    folders::remove_dir_no_follow(&old_demo.yard_dir).unwrap();
+    let _new_demo = create_yard("-demo");
+
+    // Replaying the stale `--dry-run --json --project ... --yard=-demo --instance OLD` refuses
+    // with a fresh preview hint keeping `--json`, the quoted `--project`, and `--yard=NAME`.
+    let stale = run_sandyard(
+        &elsewhere,
+        &[
+            "delete",
+            "--dry-run",
+            "--json",
+            "--project",
+            project.to_str().unwrap(),
+            "--yard=-demo",
+            "--instance",
+            &old_instance,
+        ],
+    );
+    assert!(!stale.status.success(), "{stale:?}");
+    let stale_json: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    let hint = stale_json["error"]["hint"].as_str().unwrap();
+    let quoted = sandyard::escape::shell_name(project.as_os_str().as_encoded_bytes());
+    let expected = format!("sandyard delete --dry-run --json --project {quoted} --yard=NAME");
+    assert!(hint.contains(&expected), "{hint}");
+    assert!(
+        !hint.contains("--force") && !hint.contains("--instance"),
+        "{hint}"
+    );
+
+    // Substituting the freshly chosen yard name (`-demo`) and executing the suggested command
+    // succeeds cleanly in a multi-yard project without hitting an ambiguity refusal.
+    let bin = sandyard::escape::shell_name(
+        Path::new(env!("CARGO_BIN_EXE_sandyard"))
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    let replay = expected
+        .replacen("sandyard", &bin, 1)
+        .replace("--yard=NAME", "--yard=-demo");
+    let fresh = Command::new("/bin/sh")
+        .current_dir(&elsewhere)
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("share"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+        .args(["-c", &replay])
+        .output()
+        .unwrap();
+    assert!(fresh.status.success(), "{replay}: {fresh:?}");
+    let fresh_json: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(fresh_json["data"]["yard"], "-demo");
+
+    // A named dry run alone from another directory also succeeds using the recorded project root.
+    let named_only = run_sandyard(&elsewhere, &["delete", "--dry-run", "--yard=-demo"]);
+    assert!(named_only.status.success(), "{named_only:?}");
 }

@@ -152,6 +152,39 @@ fn ten_thousand_equal_blocks_become_few_lines_with_the_right_count() {
 }
 
 #[test]
+fn shortened_server_names_keep_separate_counts() {
+    let folder = Folder::new();
+    let mut log = folder.started("run");
+    let [first, second] = ["example", "samples"].map(|end| format!("{}{end}", "a.".repeat(60)));
+    for host in [&first, &second, &first] {
+        sandyard::rules::validate_server_target(host).unwrap();
+        record_event(&mut log, blocked(0, host)).unwrap();
+    }
+    let events = whole(&log.path);
+    let lines = connections(&events);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, lines[1].0);
+    assert!(lines[0].0.contains(r"\…("));
+    assert_eq!((lines[0].1, lines[1].1), (2, 1));
+    record_event(
+        &mut log,
+        LogEvent::ServerAllowed {
+            time: Timestamp::from_unix_ms(1),
+            host: first.clone(),
+            port: 443,
+            until_stop: false,
+        },
+    )
+    .unwrap();
+    for host in [&second, &first] {
+        record_event(&mut log, blocked(2, host)).unwrap();
+    }
+    let events = whole(&log.path);
+    let counts: Vec<_> = connections(&events).iter().map(|line| line.1).collect();
+    assert_eq!(counts, [2, 2, 1]);
+}
+
+#[test]
 fn only_equal_decisions_share_a_line() {
     let folder = Folder::new();
     let mut log = folder.started("run");

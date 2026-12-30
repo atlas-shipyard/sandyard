@@ -46,6 +46,40 @@ fn events() -> Vec<LogEvent> {
             path: text(),
             reason: Some(text()),
         },
+        LogEvent::KeyOutcomeUnknown {
+            time: time(4),
+            key: text(),
+            host: text(),
+            path: text(),
+            reason: text(),
+        },
+        LogEvent::ModelUsed {
+            time: time(4),
+            server: text(),
+            path: text(),
+            outcome: ModelOutcome::Sent,
+            body_bytes: 12,
+            reason: None,
+            place: None,
+        },
+        LogEvent::ModelUsed {
+            time: time(4),
+            server: text(),
+            path: text(),
+            outcome: ModelOutcome::Refused,
+            body_bytes: 0,
+            reason: Some(text()),
+            place: Some(text()),
+        },
+        LogEvent::ModelUsed {
+            time: time(4),
+            server: text(),
+            path: text(),
+            outcome: ModelOutcome::BrokenOff,
+            body_bytes: 34,
+            reason: Some(text()),
+            place: None,
+        },
         LogEvent::Push {
             time: time(4),
             decision: ConnectionDecision::Allowed,
@@ -104,13 +138,17 @@ fn events() -> Vec<LogEvent> {
         },
         LogEvent::Attached { time: time(12) },
         LogEvent::Detached { time: time(13) },
+        LogEvent::ModelOff {
+            time: time(14),
+            server: text(),
+        },
     ]
 }
 
 /// The texts of a value, and where they stand. The words that Sandyard writes itself are left out.
 fn texts(value: &Value, name: &str, out: &mut Vec<(String, String)>) {
     match value {
-        Value::String(text) if !["event", "decision", "time"].contains(&name) => {
+        Value::String(text) if !["event", "decision", "outcome", "time"].contains(&name) => {
             out.push((name.to_owned(), text.clone()));
         }
         Value::Object(fields) => fields.iter().for_each(|(n, v)| texts(v, n, out)),
@@ -201,9 +239,13 @@ fn the_hostile_text_is_dangerous_before_it_is_written() {
     for event in &all {
         texts(&serde_json::to_value(event).unwrap(), "", &mut found);
     }
-    // One host, one host, three and four of the keys, four and five of the pushes, two and three
-    // of the pull requests.
-    assert_eq!(found.len(), 1 + 1 + 3 + 4 + 4 + 5 + 2 + 3);
+    // One host, one host, three and four of the keys, four of a key without a known outcome,
+    // two, four and three of the model servers, four and five of the pushes, two and three of the
+    // pull requests, one of a model server that was switched off.
+    assert_eq!(
+        found.len(),
+        1 + 1 + 3 + 4 + 4 + 2 + 4 + 3 + 4 + 5 + 2 + 3 + 1
+    );
     for (name, text) in &found {
         assert_eq!(*text, hostile(), "{name}");
     }
@@ -296,7 +338,20 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
                         *why = "wrong method".to_owned();
                     }
                 }
+                LogEvent::KeyOutcomeUnknown {
+                    key,
+                    host,
+                    path,
+                    reason,
+                    ..
+                } => {
+                    *key = "model".to_owned();
+                    *host = "api.example.com".to_owned();
+                    *path = "/v1/".to_owned();
+                    *reason = "key-sent-unknown".to_owned();
+                }
                 LogEvent::Push { repository, .. } => *repository = "o/r".to_owned(),
+                LogEvent::ModelOff { server, .. } => *server = "home".to_owned(),
                 _ => (),
             }
             event
@@ -322,6 +377,10 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
             "server_denied",
             "key_used",
             "key_used",
+            "key_outcome_unknown",
+            "model_used",
+            "model_used",
+            "model_used",
             "push",
             "push",
             "pull_request",
@@ -332,6 +391,7 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
             "exec",
             "attached",
             "detached",
+            "model_off",
             "end",
         ]
     );
@@ -340,6 +400,7 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
         "  allow  ",
         "  deny   ",
         "  key    ",
+        "  model  ",
         "  push   ",
         "  pull   ",
         "  publish    ",
@@ -350,12 +411,32 @@ fn the_new_events_are_told_in_words_and_keep_their_names_in_the_file() {
     ] {
         assert!(shown.contains(word), "{word:?} in {shown}");
     }
+    // It is written before the sending, so it does not say that something was sent.
+    assert!(
+        shown.contains("  model  rewritten request body of 12 bytes to "),
+        "{shown}"
+    );
+    // Another request may stand between its two lines, so this one has the size too.
+    assert!(
+        shown.contains(", rewritten request body of 34 bytes. Why: "),
+        "{shown}"
+    );
     assert!(
         shown.contains("model put in for api.example.com, path /v1/.\n"),
         "{shown}"
     );
     assert!(
         shown.contains("REFUSED model for api.example.com, path /v1/. Why: wrong method.\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "model SENT, OUTCOME NOT KNOWN for api.example.com, path /v1/. Why: key-sent-unknown.\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  model  home switched off by you for the rest of this run.\n"),
         "{shown}"
     );
     assert!(shown.contains("allowed, forced: o/r"), "{shown}");
@@ -450,6 +531,83 @@ fn server_denied_json_forms_match_the_log_schema() {
     let mut unknown = by_sandyard;
     unknown["reason"] = json!("denied-by-nobody");
     assert!(!validator.is_valid(&unknown));
+}
+
+/// The second line about a key that went out has its own event, which the schema knows, and no
+/// decision: a reader that counts the `key_used` lines counts the request once.
+#[test]
+fn a_key_outcome_unknown_line_matches_the_log_schema() {
+    let validator = log_schema();
+    let event = LogEvent::KeyOutcomeUnknown {
+        time: Timestamp::from_unix_ms(1),
+        key: "model".into(),
+        host: "api.example.com".into(),
+        path: "/v1/".into(),
+        reason: "key-sent-unknown".into(),
+    };
+    let line: Value = serde_json::from_str(&sandyard::json::to_line(&event).unwrap()).unwrap();
+    assert_eq!(line["event"], json!("key_outcome_unknown"));
+    assert!(validator.is_valid(&line), "{line}");
+    // The control: as a `key_used` line it would need a decision.
+    let mut used = line.clone();
+    used["event"] = json!("key_used");
+    assert!(!validator.is_valid(&used));
+}
+
+/// Each outcome of a request to the model server, with what the schema knows of it.
+#[test]
+fn the_lines_about_a_model_server_match_the_log_schema() {
+    let validator = log_schema();
+    for (outcome, name, reason, place) in [
+        (ModelOutcome::Sent, "sent", None, None),
+        (
+            ModelOutcome::Refused,
+            "refused",
+            Some("unknown-field"),
+            Some("Body: tools"),
+        ),
+        (
+            ModelOutcome::BrokenOff,
+            "broken-off",
+            Some("server-silent"),
+            None,
+        ),
+    ] {
+        let event = LogEvent::ModelUsed {
+            time: Timestamp::from_unix_ms(1),
+            server: "home".into(),
+            path: "/v1/messages?beta=true".into(),
+            outcome,
+            body_bytes: 7,
+            reason: reason.map(str::to_owned),
+            place: place.map(str::to_owned),
+        };
+        let line = sandyard::json::to_line(&event).unwrap();
+        let mut line: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["event"], json!("model_used"));
+        assert_eq!(line["outcome"], json!(name));
+        assert!(validator.is_valid(&line), "{line}");
+        // The control: with anything more it is not.
+        line["body"] = json!("x");
+        assert!(!validator.is_valid(&line));
+    }
+}
+
+/// `model off` has a line of its own, which names the server and nothing else.
+#[test]
+fn the_line_about_model_off_matches_the_log_schema() {
+    let validator = log_schema();
+    let event = LogEvent::ModelOff {
+        time: Timestamp::from_unix_ms(1),
+        server: "home".into(),
+    };
+    let line = sandyard::json::to_line(&event).unwrap();
+    let mut line: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(line["event"], json!("model_off"));
+    assert!(validator.is_valid(&line), "{line}");
+    // The control: with anything more it is not.
+    line["reason"] = json!("x");
+    assert!(!validator.is_valid(&line));
 }
 
 /// A summary built from a real log, with a marked event and without the field, checked

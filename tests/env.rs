@@ -10,7 +10,7 @@ mod helpers;
 
 use helpers::{
     failpoints::*,
-    owner::{Owner, end, wait, words},
+    owner::{LET_END, Owner, end, wait, words},
 };
 use sandyard::{starter::expected_env_names, types::*};
 use std::{
@@ -136,6 +136,8 @@ fn every_kind_of_variable_that_must_not_be_given_is_refused() {
     let prefix = "the names that start with SANDYARD_ or NONO_ belong to Sandyard and nono";
     let secret_name = "its name says that it holds a key, a token or a password";
     let secret_value = "its value looks like a key, a token or a password";
+    let dropped = "nono, which starts every yard, drops it from the environment of the yard, so \
+                   the agent would never get it";
     let cases = [
         ("LD_PRELOAD", "/x/evil.so", loader),
         ("GLIBC_TUNABLES", "glibc.malloc.check=3", loader),
@@ -201,6 +203,8 @@ fn every_kind_of_variable_that_must_not_be_given_is_refused() {
         ("AZURE_OPENAI_ENDPOINT", "http://x.example/", agent),
         ("MYSQL_PWD", "1", secret_name),
         ("SSHKey", "1", secret_name),
+        ("OP_CONNECT_HOST", "x.example", dropped),
+        ("OP_SESSION_owner", "1", dropped),
     ];
     for (name, value, why) in cases {
         let value = value.replace("{VALUE}", VALUE);
@@ -345,7 +349,7 @@ impl Started {
 }
 
 /// Prints the variables of the program as `NAME=VALUE` lines, without those that Python itself
-/// adds, and then says it is ready and waits for the file `done`.
+/// adds, and then says it is ready and waits for the end of the command `LET_END`.
 const PROBE: &str = "
 import os, sys, time
 skip = {'LC_CTYPE'}
@@ -354,6 +358,9 @@ for name in sorted(os.environ):
         print(name + '=' + os.environ[name], flush=True)
 print('ready', flush=True)
 while not os.path.exists('done'):
+    time.sleep(0.05)
+writer = '/proc/' + str(int(open('done').read()))
+while os.path.exists(writer):
     time.sleep(0.05)
 ";
 
@@ -426,7 +433,7 @@ fn a_harmless_variable_reaches_the_agent_and_is_the_only_change() {
     assert_eq!(names, wanted, "{out}");
 
     let mut done = owner.sandyard();
-    done.args(["exec", "--", "/usr/bin/touch", "done"]);
+    done.args(["exec", "--"]).args(LET_END);
     let (code, _, err) = end(&mut done);
     assert_eq!(code, Some(0), "{err}");
     let out = wait(started.child);

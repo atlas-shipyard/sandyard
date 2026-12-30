@@ -26,7 +26,7 @@ use crate::folders::{
     at, ensure_private_dir, error, open_checked_dir, open_checked_file, remove_dir_no_follow,
 };
 use crate::ls::format_bytes;
-use crate::printed::{here, here_for, start_again};
+use crate::printed::{git_here, here, here_for, start_again};
 use crate::reserve::check_disk_above_reserve;
 use crate::safe_git::{self, Input, SafeGit};
 use crate::supervisor::{finish_cleanup, running};
@@ -54,7 +54,16 @@ const MAX_OFFER_SECRETS: usize = 20;
 /// The most bytes of secret names that go into an offer, well below `LONGEST_NEWS`.
 const MAX_OFFER_SECRETS_BYTES: usize = 8 * 1024;
 
-static SYNC_ACTIVE: Mutex<()> = Mutex::new(());
+// One supervisor process serves one run, with one transfer at a time. This comparison is
+// for warnings only. The durable list of offers still includes every attempt.
+struct Retry {
+    run: RunId,
+    copy: PathBuf,
+    // The previous tip, followed by each distinct tip that may have replaced it.
+    tips: Vec<String>,
+}
+
+static SYNC_ACTIVE: Mutex<Option<Retry>> = Mutex::new(None);
 static NEXT_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// `sandyard sync`: asks the supervisor of the running yard to deliver the commits of the branch.
@@ -70,7 +79,15 @@ pub fn run_sync(
         let _ = writeln!(io::stderr(), "{text}");
     };
     let end = sync_with(paths, project, yard, &running, &news)?;
-    let _ = writeln!(io::stdout(), "{end}");
+    let mut out = io::stdout().lock();
+    writeln!(out, "{end}")
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            Refusal::new(
+                RefusalKind::OutputFailed,
+                format!("The yard answered, but its report could not be written: {e}.\n{end}"),
+            )
+        })?;
     Ok(0)
 }
 
@@ -83,7 +100,7 @@ fn sync_with(
     news: &dyn Fn(&str),
 ) -> SandyardResult<String> {
     let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
-    let layout = yards::find_existing_yard(paths, &project, None, yard)?;
+    let (layout, folder) = yards::find_open_yard(paths, &project, None, yard)?;
     let Some(run) = runs(&layout.yard_dir)? else {
         // A start takes the yard a moment before its service has it, and a second start would then
         // make another yard with a second agent.
@@ -103,6 +120,9 @@ fn sync_with(
             layout.yard_id
         )));
     };
+    // A new yard can have the same name. From here on the socket belongs to this run alone.
+    yards::check_same_yard(paths, &layout.yard_id, &folder)?;
+    drop(folder);
     let branch = current_branch(&project)?;
     news(&format!(
         "Asking the yard {} to take the commits of your branch \"{}\".",
@@ -344,7 +364,8 @@ fn current_branch(project: &ProjectIdentity) -> SandyardResult<String> {
             RefusalKind::UnsupportedProject,
             "Your worktree is not on a branch, so there is nothing to send.",
             format!(
-                "Change to the branch of the yard with `git switch NAME`, then run `{}` again.",
+                "Change to the branch of the yard with `{}`, then run `{}` again.",
+                git_here("switch NAME"),
                 here("sandyard sync")
             ),
         ));
@@ -354,7 +375,7 @@ fn current_branch(project: &ProjectIdentity) -> SandyardResult<String> {
         return Err(refuse(
             RefusalKind::UnsupportedProject,
             format!("The name of the branch \"{shown}\" is not UTF-8."),
-            "Rename the branch with `git branch -m NAME`.",
+            format!("Rename the branch with `{}`.", git_here("branch -m NAME")),
         ));
     };
     Ok(branch)
@@ -544,8 +565,34 @@ pub fn prepare_owner_offer(
     request: &OfferRequest<'_>,
     extra_check: impl Fn() -> SandyardResult<()>,
 ) -> SandyardResult<PreparedOffer> {
+    prepare_run_offer(request, None, extra_check)
+}
+
+/// The preparation thread has ended, and the next delivery cannot start until this one ends.
+/// A failed transfer changes nothing. After a missing answer either history can be in the
+/// copy. Only a reported delivery makes the latest recorded offer the sole comparison again.
+pub(crate) fn delivery_ended(status: DeliveryStatus, tip: String) {
+    let mut active = SYNC_ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
+    match status {
+        DeliveryStatus::Reported => *active = None,
+        DeliveryStatus::Unknown => {
+            if let Some(retry) = active.as_mut()
+                && !retry.tips.contains(&tip)
+            {
+                retry.tips.push(tip);
+            }
+        }
+        DeliveryStatus::Failed => (),
+    }
+}
+
+pub(crate) fn prepare_run_offer(
+    request: &OfferRequest<'_>,
+    run: Option<&RunId>,
+    extra_check: impl Fn() -> SandyardResult<()>,
+) -> SandyardResult<PreparedOffer> {
     let sync_cmd = here("sandyard sync");
-    let _active = match SYNC_ACTIVE.try_lock() {
+    let mut active = match SYNC_ACTIVE.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => {
@@ -573,8 +620,20 @@ pub fn prepare_owner_offer(
     }
 
     let tip = verify_identity_and_pin_tip(request, &meta, &check)?;
-    let previous_commit = meta.offers.last().unwrap_or(&meta.base_commit).to_owned();
-    let rewrite = classify_history(&meta, &previous_commit, &tip, &check)?;
+    let retry = active
+        .as_ref()
+        .filter(|r| Some(&r.run) == run && r.copy == request.copy_meta_file);
+    let last = meta.offers.last().unwrap_or(&meta.base_commit);
+    let tips = retry.map_or(std::slice::from_ref(last), |r| r.tips.as_slice());
+    let mut previous_commit = tips[0].clone();
+    let mut rewrite = None;
+    for candidate in tips {
+        rewrite = classify_history(&meta, candidate, &tip, &check)?;
+        if rewrite.is_some() {
+            previous_commit.clone_from(candidate);
+            break;
+        }
+    }
     // Against the base, not `previous_commit`: an offer that is written down
     // but never delivered must name the files again at the next sync.
     let secrets = cap_offer_secrets(new_secrets(&meta.place, &tip, &meta.base_commit, &check)?);
@@ -655,6 +714,15 @@ pub fn prepare_owner_offer(
     current.invalidate_review();
     current.offers.retain(|known| *known != tip);
     current.offers.push(tip.clone());
+    if let Some(run) = run
+        && retry.is_none()
+    {
+        *active = Some(Retry {
+            run: run.clone(),
+            copy: request.copy_meta_file.to_owned(),
+            tips: vec![previous_commit.clone()],
+        });
+    }
     yards::write_copy_metadata(request.copy_meta_file, &current).map_err(|e| {
         if is_disk_full(e.message.as_bytes()) {
             disk_full()
@@ -988,8 +1056,8 @@ fn verify_identity_and_pin_tip(
 
     let recorded = escape_untrusted(meta.branch.as_bytes(), MAX_SHOWN);
     let switch_hint = format!(
-        "Switch back with `git switch {}`, then run `{}` again.",
-        shell_word(&meta.branch),
+        "Switch back with `{}`, then run `{}` again.",
+        git_here(&format!("switch {}", shell_word(&meta.branch))),
         here("sandyard sync")
     );
     if let Some(asked) = request.requested_branch
@@ -1144,7 +1212,10 @@ fn too_many_shallow_commits() -> Refusal {
         format!(
             "This shallow repository has more than {MAX_SHALLOW_BOUNDARY} boundary commits on the branch."
         ),
-        format!("Fetch the full history with `git fetch --unshallow`, then run `{cmd}` again."),
+        format!(
+            "Fetch the full history with `{}`, then run `{cmd}` again.",
+            git_here("fetch --unshallow")
+        ),
     )
 }
 
@@ -1192,6 +1263,121 @@ mod tests {
     use crate::terminal::{RunSocketRequest, SYNC_PREPARE_TIME, SyncSession};
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn sync_cannot_follow_a_reused_yard_name() {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let _guard = yards::FORK_GUARD.write().unwrap();
+        for named in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = SandyardPaths::with_base(root.path());
+            let project_a = root.path().join("project-a");
+            let project_b = root.path().join("project-b");
+            for project in [&project_a, &project_b] {
+                fs::create_dir_all(project.join(".git/objects")).unwrap();
+                fs::create_dir_all(project.join(".git/refs")).unwrap();
+                fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            let id_a = yards::identify_project(&project_a).unwrap();
+            let id_b = yards::identify_project(&project_b).unwrap();
+            let demo = YardId::new("demo").unwrap();
+            let (stage_a, lock_a) = yards::acquire_yard(&paths, &id_a, None, Some(&demo)).unwrap();
+            let layout = yards::finalize_staging_yard(&stage_a).unwrap();
+            yards::tests::release(lock_a);
+            crate::folders::ensure_private_dir(&paths.runtime_dir).unwrap();
+
+            let run_a = RunId::new("run-a").unwrap();
+            let run_b = RunId::new("run-b").unwrap();
+            let yard = named.then_some(&layout.yard_id);
+            let news = |_: &str| {};
+
+            // Positive control: unchanged folder reaches run_a's socket.
+            let socket_a = paths.run_socket_path(&run_a);
+            let original = yards::tests::with_closing_door(&socket_a, || {
+                sync_with(
+                    &paths,
+                    Some(&project_a),
+                    yard,
+                    &|dir| {
+                        assert_eq!(dir, layout.yard_dir);
+                        Ok(Some(run_a.clone()))
+                    },
+                    &news,
+                )
+                .unwrap_err()
+            });
+            assert_eq!(original.kind, RefusalKind::YardStopped);
+
+            // Replacement case: swap project A's yard out for project B's yard of the same name
+            // during lookup and verify sync refuses without touching B's socket.
+            let socket_b = paths.run_socket_path(&run_b);
+            let door_b = UnixListener::bind(&socket_b).unwrap();
+            fs::set_permissions(&socket_b, fs::Permissions::from_mode(0o600)).unwrap();
+            door_b.set_nonblocking(true).unwrap();
+            let stop_b = Arc::new(AtomicBool::new(false));
+            let touched_b = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop_b);
+            let touched_flag = Arc::clone(&touched_b);
+            let watch_b = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match door_b.accept() {
+                        Ok((mut stream, _)) => {
+                            touched_flag.store(true, Ordering::SeqCst);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            crate::terminal::write_refusal_best_effort(
+                                &stream.into(),
+                                Refusal::new(
+                                    RefusalKind::YardStopped,
+                                    "The yard is no longer running.",
+                                ),
+                            );
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let refusal = sync_with(
+                &paths,
+                Some(&project_a),
+                yard,
+                &|dir| {
+                    assert_eq!(dir, layout.yard_dir);
+                    fs::rename(dir, root.path().join("old-a")).unwrap();
+                    let (stage_b, lock_b) =
+                        yards::acquire_yard(&paths, &id_b, None, Some(&demo)).unwrap();
+                    let _ = yards::finalize_staging_yard(&stage_b).unwrap();
+                    yards::tests::release(lock_b);
+                    Ok(Some(run_b.clone()))
+                },
+                &news,
+            )
+            .unwrap_err();
+            stop_b.store(true, Ordering::Relaxed);
+            watch_b.join().unwrap();
+            let _ = fs::remove_file(&socket_b);
+
+            assert!(!touched_b.load(Ordering::SeqCst), "project B was touched");
+            assert_eq!(refusal.kind, RefusalKind::InvalidCommand, "{refusal}");
+            assert!(
+                refusal
+                    .message
+                    .contains("was deleted while this command ran"),
+                "{refusal}"
+            );
+        }
+    }
 
     fn own(repo: &Path, args: &[&str], input: Input) -> String {
         let out = SafeGit::own(repo)
@@ -1591,11 +1777,13 @@ mod tests {
                 given: Vec::new(),
                 taken_over: Vec::new(),
                 told: Vec::new(),
+                finished_review: None,
                 uncommitted_excluded: Vec::new(),
                 secret_warnings: Vec::new(),
                 has_submodules: false,
                 has_git_lfs: false,
                 neutral_author: false,
+                last_run: None,
             };
             verify_bundle(
                 &meta,

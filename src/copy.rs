@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::escape::escape_untrusted;
 use crate::folders::{ensure_private_dir, remove_dir_no_follow};
-use crate::printed::here;
+use crate::printed::{git_here, here};
 use crate::safe_git::{Input, SafeGit, failed, record_place};
 use crate::types::{
     CopyMetadata, OwnerRepoSummary, ProjectIdentity, RecordedPlace, Refusal, RefusalKind,
@@ -125,8 +125,8 @@ pub fn create_initial_copy(
         )
         .with_hint(format!(
             "Sandyard never replaces a copy, because it can hold work of the agent. Look at that \
-             work first. Then remove the yard with `{}`, and start again.",
-            here("sandyard delete")
+             work first. {}",
+            crate::printed::CHOOSE_AGAIN
         )));
     }
     let mut prefix = target_copy_dir.file_name().unwrap_or_default().to_owned();
@@ -157,11 +157,13 @@ pub fn create_initial_copy(
             given: vec![],
             taken_over: vec![],
             told: vec![],
+            finished_review: None,
             uncommitted_excluded: found.uncommitted_excluded,
             secret_warnings: found.secret_warnings,
             has_submodules: found.has_submodules,
             has_git_lfs: found.has_git_lfs,
             neutral_author: found.neutral_author,
+            last_run: None,
         };
         crate::supervisor::check_start()?;
         write_copy_metadata(meta_file, &meta)?;
@@ -225,7 +227,7 @@ fn clone(found: &OwnerRepoSummary, copy: &Path) -> SandyardResult<()> {
 // ------------------------------------------------------------------ what Git knows
 
 pub(crate) fn branch_and_commit(place: &RecordedPlace) -> SandyardResult<(String, String)> {
-    let unsupported = |message: String, hint: &str| {
+    let unsupported = |message: String, hint: String| {
         Err(Refusal::new(RefusalKind::UnsupportedProject, message).with_hint(hint))
     };
     let head = SafeGit::owner(place)
@@ -237,20 +239,27 @@ pub(crate) fn branch_and_commit(place: &RecordedPlace) -> SandyardResult<(String
         if notes.iter().any(|n| place.git_dir.join(n).is_dir()) {
             return unsupported(
                 "The project is in the middle of a rebase.".into(),
-                "Finish it with `git rebase --continue`, or go back with `git rebase --abort`. \
-                 Then start again.",
+                format!(
+                    "Finish it with `{}`, or go back with `{}`. Then start again.",
+                    git_here("rebase --continue"),
+                    git_here("rebase --abort")
+                ),
             );
         }
         return unsupported(
             "The project is not on a branch, so there is nothing to land the work on later.".into(),
-            "Change to a branch with `git switch NAME`, or make one with `git switch -c NAME`.",
+            format!(
+                "Change to a branch with `{}`, or make one with `{}`.",
+                git_here("switch NAME"),
+                git_here("switch -c NAME")
+            ),
         );
     };
     let shown = escape_untrusted(branch, MAX_NAME);
     let Ok(branch) = String::from_utf8(branch.to_vec()) else {
         return unsupported(
             format!("The name of the branch \"{shown}\" is not UTF-8."),
-            "Rename the branch with `git branch -m NAME`.",
+            format!("Rename the branch with `{}`.", git_here("branch -m NAME")),
         );
     };
     let commit = SafeGit::owner(place)
@@ -259,7 +268,7 @@ pub(crate) fn branch_and_commit(place: &RecordedPlace) -> SandyardResult<(String
     if commit.status_code != 0 {
         return unsupported(
             format!("The branch \"{shown}\" has no commit that Git can read."),
-            "The agent gets committed files only. Make a first commit, and start again.",
+            "The agent gets committed files only. Make a first commit, and start again.".into(),
         );
     }
     let commit = String::from_utf8_lossy(commit.stdout.trim_ascii()).into_owned();
@@ -318,7 +327,7 @@ fn has_git_lfs(place: &RecordedPlace, commit: &str) -> SandyardResult<bool> {
 
 // ------------------------------------------------------------------ what stays outside
 
-fn left_out(place: &RecordedPlace) -> SandyardResult<Vec<String>> {
+pub(crate) fn left_out(place: &RecordedPlace) -> SandyardResult<Vec<String>> {
     let found = SafeGit::owner(place)
         // A submodule has settings of its own, which nobody has switched off. And a setting could
         // leave the new files out of this list.

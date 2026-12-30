@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+A yard gives an agent an isolated Git copy of your branch. Landing brings reviewed commits back to your branch.
+
+- **Model servers of your own.** Use `sandyard model add` and `--model-server` for a local or private `llama-server`
+  with Claude Code, Codex or a plain command. All but Codex can use local vLLM. Only [tried combinations](docs/agents.md#model-servers-of-your-own) start.
+  In such a run, Claude Code and Codex each lose access to their own cloud and sign-in servers. A plain command keeps its allowed servers.
+- **Tasks and waiting work.** `sandyard task` runs one agent or command with a time limit and prints one line of JSON.
+  The example script `tools/orca/yard-task` lets [Orca start tasks](docs/orca.md#give-a-yard-a-task-from-orca).
+  `sandyard ls --waiting` lists stopped yards with work. `diff` and `land` warn when yards change the same files.
+- **Sockets on Arch.** On Arch `x86_64` with a standard kernel 7.1, 7.2 or 7.3, yards can use their own named Unix
+  sockets. Host sockets stay closed. OMP yards and other systems [keep the strict filter](docs/limits.md#sockets-on-arch). `sandyard check` says which applies.
+- **Also new.** `sandyard deny` closes a server in running yards even during another `allow` or `deny`. After a review with no commits, `land` no longer asks for that review again.
+  `sandyard allow` tells you when a yard may be starting. On a system that is not supported, the installer says so and `check` asks for no report. Git over HTTPS now works even if a program clears
+  Git's variables. If your branches have lost landed commits, Sandyard warns at startup before deleting the [old copy](docs/going-back.md#old-copies-after-a-change-of-branch). On Debian, install `dbus-user-session` too: some cloud images lack it, no yard starts without it, and `check` and `prove` now [name it](docs/install.md#what-you-need).
+- **Before updating.** You keep your yards. `ls` shows `-` for unlanded work from 0.5 until the next `diff`. Remove
+  `OP_*` variables even from approved settings. Use at least 0.1 for `cpus`. `sandyard key add` now refuses
+  a new name that gives the same variable as another key. A start needs a sixteenth of total RAM available
+  (at least 512 MiB, at most 1 GiB), or the [yard's guarantee](docs/settings.md#how-yards-share-the-memory) if higher.
+  If piped input breaks, `run` and `exec` usually stop. A `run` that continues says its input was cut off.
+  `sandyard run --rm` and `sandyard prune --yes TOKEN` can now remove a clean yard whose only changes came
+  from `sandyard sync` if [you still have the commits](docs/commands.md#sandyard-run). The commit that the copy stands on counts even if you reset your branch behind it.
+  Checkpoint numbers now span all yards. Use the printed number. JSON has [new schemas](docs/schema).
+- **[Going back to 0.5](docs/install.md#going-back-to-05).** Read 0.6 logs with 0.6, and first save lost landed commits with the `git branch` command that Sandyard prints.
+  In 0.5 never reuse a deleted yard's name. An old `undo` command could restore a different copy.
+
 ## 0.5.0
 
 Sandyard runs Claude Code, Codex, Grok Build, OMP or a command of your choice in a yard.

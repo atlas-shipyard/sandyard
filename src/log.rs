@@ -13,20 +13,23 @@
 //! and [`read_run_log`] reports it and does not believe it.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::escape::escape_untrusted;
 use crate::folders::{ensure_private_dir, open_checked_dir, open_checked_file, optional_anchor};
 use crate::hints::{Moment, hint_for_owner, hint_for_shown};
+use crate::nono::ROUTE_ENDED_RULE;
 use crate::service::{ServiceResult, service_result};
 use crate::types::{
-    AllowedServer, CheckedFile, ClosedReason, ConnectionDecision, DEFAULT_LOG_MAX_BYTES,
-    DEFAULT_LOG_NAME_MAX_CHARS, EndReason, EventSource, LogEvent, MemoryCause, NonoAuditStatus,
-    Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp, YardId, count, duration,
-    shown_bytes,
+    AllowedServer, CheckedDir, CheckedFile, ClosedReason, ConnectionDecision,
+    DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_NAME_MAX_CHARS, EndReason, EventSource, LogEvent,
+    MemoryCause, ModelOutcome, NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths,
+    SandyardResult, Timestamp, YardId, count, duration, shown_bytes,
 };
 use crate::yards::{
     find_yard_to_look_at, identify_project, is_in_use, name_in_commands, wait_lock,
@@ -120,6 +123,19 @@ pub fn open_run_log(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<Log
 /// The error [`RefusalKind::LogLimitExceeded`] means that there was no place for this event. The
 /// yard must end then. The last line still has its place.
 pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResult<()> {
+    // Count by the whole server name, even when only its beginning fits on
+    // the line. Never keep an unbounded string from the yard in the index.
+    let full_host = match &event {
+        LogEvent::Connection { host, .. }
+        | LogEvent::ServerAllowed { host, .. }
+        | LogEvent::ServerDenied { host, .. }
+            if (DEFAULT_LOG_NAME_MAX_CHARS + 1..=254).contains(&host.len())
+                && crate::rules::validate_server_target(&format!("{host}:443")).is_ok() =>
+        {
+            Some(host.clone())
+        }
+        _ => None,
+    };
     for (text, max) in texts(&mut event) {
         *text = escape_untrusted(text.as_bytes(), max);
     }
@@ -139,8 +155,9 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
         if let LogEvent::ServerAllowed { host, port, .. }
         | LogEvent::ServerDenied { host, port, .. } = &event
         {
+            let name = full_host.as_ref().unwrap_or(host);
             for line in writer.lines.values_mut() {
-                if line.host == *host && line.port == *port {
+                if line.host == *name && line.port == *port {
                     line.after_change = true;
                 }
             }
@@ -154,6 +171,7 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
     } else {
         rule
     };
+    let host = full_host.as_ref().unwrap_or(host);
     let key = format!("{source:?} {decision:?} {port} {address:?} {rule:?} {host}");
     let (time_ms, numbers) = (time.unix_ms(), [*bytes_sent, *bytes_received, *count]);
     if let Some(line) = writer.lines.get_mut(&key)
@@ -368,6 +386,9 @@ impl LogWriter {
             | LogEvent::ServerAllowed { .. }
             | LogEvent::ServerDenied { .. }
             | LogEvent::KeyUsed { .. }
+            | LogEvent::KeyOutcomeUnknown { .. }
+            | LogEvent::ModelUsed { .. }
+            | LogEvent::ModelOff { .. }
             | LogEvent::Push { .. }
             | LogEvent::PullRequest { .. }
             | LogEvent::Access { .. }
@@ -452,6 +473,30 @@ fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
             items.extend(reason.iter_mut().map(other));
             items
         }
+        LogEvent::KeyOutcomeUnknown {
+            key,
+            host,
+            path,
+            reason,
+            ..
+        } => vec![
+            other(key),
+            (host, DEFAULT_LOG_NAME_MAX_CHARS),
+            other(path),
+            other(reason),
+        ],
+        LogEvent::ModelUsed {
+            server,
+            path,
+            reason,
+            place,
+            ..
+        } => {
+            let mut items = vec![other(server), other(path)];
+            items.extend(reason.iter_mut().chain(place).map(other));
+            items
+        }
+        LogEvent::ModelOff { server, .. } => vec![other(server)],
         // The commits, the reference and the reason come from the yard, so every one of them is a
         // text like any other.
         LogEvent::Push {
@@ -670,8 +715,9 @@ fn ended_without_a_last_line(
     }
     // A run has had its yard since before its first line. The first one has it under this name until
     // the copy is complete, so in this order nothing is missed.
-    let first = paths.yards_dir.join(format!(".tmp-{yard}"));
-    for dir in [first, paths.yard_dir(yard)] {
+    let real = crate::yards::resolved(paths).ok()?;
+    let first = real.yards_dir.join(format!(".tmp-{yard}"));
+    for dir in [first, real.yard_dir(yard)] {
         if !matches!(is_in_use(&dir), Ok(false)) {
             return None;
         }
@@ -757,12 +803,255 @@ fn missing_log(run_id: Option<&RunId>) -> Refusal {
     }
 }
 
+/// At most this many task output files (`<RunId>.output`) stay in the logs folder. First value.
+pub(crate) const MAX_TASK_OUTPUT_FILES: usize = 20;
+
+/// Path of a task's captured agent output file, beside its JSONL log.
+pub(crate) fn run_output_path(paths: &SandyardPaths, run_id: &RunId) -> PathBuf {
+    paths.logs_dir.join(format!("{}.output", run_id.as_str()))
+}
+
+/// Matches the exact run ID format generated by Sandyard: `YYYYMMDDTHHMMSS-mmm-xxxxxxxx`
+/// (UTC timestamp without separators, millisecond suffix, and 8 lowercase hex digits).
+pub(crate) fn is_generated_run_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 28
+        && b[0..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'T'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'-'
+        && b[16..19].iter().all(u8::is_ascii_digit)
+        && b[19] == b'-'
+        && b[20..28]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// Returns the run ID if `name` inside `dir` is a regular file named `<RunId>.output` where
+/// `<RunId>` has Sandyard's generated run-ID format AND a matching verified `<RunId>.jsonl` log
+/// lies beside it in `dir`. Unrelated files, symlinks, directories, and `.output` files without
+/// a matching run log return `None` so callers never remove them and `newest_log` still treats
+/// them as unknown ("strange") entries.
+pub(crate) fn task_output_run_id(dir: &CheckedDir, name: &OsStr) -> Option<RunId> {
+    let text = name.to_str()?;
+    let stem = text.strip_suffix(".output")?;
+    if !is_generated_run_id(stem) {
+        return None;
+    }
+    let run_id = RunId::new(stem).ok()?;
+    let meta = fs::symlink_metadata(dir.fd_path().join(name)).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let log_path = dir.fd_path().join(format!("{stem}.jsonl"));
+    let log_meta = fs::symlink_metadata(&log_path).ok()?;
+    if !log_meta.file_type().is_file() {
+        return None;
+    }
+    let mut first = Vec::new();
+    File::open(&log_path)
+        .and_then(|file| file.take(1 << 20).read_to_end(&mut first))
+        .ok()?;
+    let end = first.iter().position(|b| *b == b'\n')?;
+    match believed(&first[..end]) {
+        Some(LogEvent::Start { run_id: owner, .. }) if owner == run_id => Some(run_id),
+        _ => None,
+    }
+}
+
+/// Creates the task's output file (`0600`) before pruning under the same
+/// directory lock. If there is no free inode, keep every older output. If
+/// the lock is busy, the task can still write its file without pruning.
+pub(crate) fn open_task_output_file(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    warn: &mut impl Write,
+) -> Option<File> {
+    open_task_output_file_with(
+        paths,
+        run_id,
+        MAX_TASK_OUTPUT_FILES,
+        |id| is_run_active(paths, id),
+        warn,
+    )
+}
+
+const TASK_OUTPUT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const TASK_OUTPUT_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn try_lock_bounded(file: &File, max_wait: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(TASK_OUTPUT_LOCK_POLL);
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn open_task_output_file_with(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    max_files: usize,
+    is_active: impl Fn(&RunId) -> bool,
+    warn: &mut impl Write,
+) -> Option<File> {
+    let dir = ensure_private_dir(&paths.logs_dir).ok()?;
+    // `CheckedDir` is opened with `O_PATH`; re-open via `/proc/self/fd/N` to get a flockable fd.
+    let dir_lock = File::open(dir.fd_path()).ok()?;
+    let locked = try_lock_bounded(&dir_lock, TASK_OUTPUT_LOCK_WAIT);
+    if !locked {
+        let _ = writeln!(
+            warn,
+            "sandyard: warning: could not remove an old task output file."
+        );
+    }
+    let path = run_output_path(paths, run_id);
+    let name = path.file_name()?;
+    let mut opts = File::options();
+    opts.write(true).create_new(true).mode(0o600);
+    let opened = opts.open(dir.fd_path().join(name)).and_then(|file| {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
+    });
+    if locked && opened.is_ok() {
+        prune_task_outputs_in_dir(&dir, run_id, max_files, is_active, warn);
+    }
+    drop(dir_lock);
+    opened.ok()
+}
+
+fn is_run_active(paths: &SandyardPaths, run_id: &RunId) -> bool {
+    // Fail closed: if checking any live marker or lock returns an unexpected error (anything other
+    // than `NotFound`), preserve the file rather than risking deletion of an active run's output.
+    for marker in [
+        paths.run_socket_path(run_id),
+        paths.run_spec_path(run_id),
+        paths.run_alone_path(run_id),
+    ] {
+        match marker.symlink_metadata() {
+            Ok(_) => return true,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    let log_name = format!("{}.jsonl", run_id.as_str());
+    match open_checked_file(&paths.logs_dir, Path::new(&log_name), true) {
+        Ok(file) => match File::open(file.fd_path()) {
+            Ok(opened) => match opened.try_lock_shared() {
+                Ok(()) => {}
+                Err(_) => return true,
+            },
+            Err(_) => return true,
+        },
+        Err(_) => return true,
+    }
+    matches!(
+        service_result(run_id),
+        Err(ref refusal) if refusal.kind == RefusalKind::YardRunning
+    )
+}
+
+#[cfg(test)]
+fn prune_task_outputs_with(
+    paths: &SandyardPaths,
+    keep_run: &RunId,
+    max_files: usize,
+    is_active: impl Fn(&RunId) -> bool,
+    warn: &mut impl Write,
+) {
+    let Ok(dir) = ensure_private_dir(&paths.logs_dir) else {
+        let _ = writeln!(
+            warn,
+            "sandyard: warning: could not remove an old task output file."
+        );
+        return;
+    };
+    let Ok(dir_lock) = File::open(dir.fd_path()) else {
+        return;
+    };
+    let _ = dir_lock.lock();
+    prune_task_outputs_in_dir(&dir, keep_run, max_files, is_active, warn);
+    drop(dir_lock);
+}
+
+fn prune_task_outputs_in_dir(
+    dir: &CheckedDir,
+    keep_run: &RunId,
+    max_files: usize,
+    is_active: impl Fn(&RunId) -> bool,
+    warn: &mut impl Write,
+) {
+    let warn_once = |warned: &mut bool, warn: &mut dyn Write| {
+        if !*warned {
+            let _ = writeln!(
+                warn,
+                "sandyard: warning: could not remove an old task output file."
+            );
+            *warned = true;
+        }
+    };
+    let mut warned = false;
+    let Ok(entries) = fs::read_dir(dir.fd_path()) else {
+        warn_once(&mut warned, warn);
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            warn_once(&mut warned, warn);
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(run_id) = task_output_run_id(dir, &file_name) else {
+            continue;
+        };
+        if run_id == *keep_run {
+            continue;
+        }
+        let mtime = fs::symlink_metadata(dir.fd_path().join(&file_name))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((mtime, run_id, file_name));
+    }
+    let keep_old = max_files.saturating_sub(1);
+    if files.len() <= keep_old {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+    let mut to_remove = files.len() - keep_old;
+    for (_, run_id, file_name) in files {
+        if to_remove == 0 {
+            break;
+        }
+        if is_active(&run_id) {
+            continue;
+        }
+        let target = dir.fd_path().join(&file_name);
+        if !fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        match fs::remove_file(&target) {
+            Ok(()) => to_remove -= 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => to_remove -= 1,
+            Err(_) => warn_once(&mut warned, warn),
+        }
+    }
+}
+
 /// Also returns how many files have no first line that says whose log they are.
 fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, usize)> {
     let none =
         || no_log("There is no log of this yard yet.").with_hint("Its first run writes one.");
     if !paths.logs_dir.exists() {
-        return Err(none());
+        let run = recorded_last_run(paths, yard);
+        return Err(run.map_or_else(none, |run| missing_log(Some(&run))));
     }
     let (parent, name) = (paths.logs_dir.parent(), paths.logs_dir.file_name());
     let (parent, name) = parent.zip(name).ok_or_else(none)?;
@@ -770,6 +1059,9 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
     let (mut newest, mut strange) = (None, 0);
     for entry in fs::read_dir(dir.fd_path()).map_err(failed("read the folder of the logs"))? {
         let name = entry.map_err(failed("read the folder of the logs"))?;
+        if task_output_run_id(&dir, &name.file_name()).is_some() {
+            continue;
+        }
         let path = paths.logs_dir.join(name.file_name());
         let first = read_start(&path, 1 << 20).unwrap_or_default();
         let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
@@ -789,33 +1081,47 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
     }
     // The record of the yard knows which run came last, also when the clock went back. A yard
     // from before the record goes by the time of its starts.
-    if let Some(path) = recorded_last_log(paths, yard) {
+    if let Some(path) = recorded_last_log(paths, yard)? {
         return Ok((path, strange));
     }
     newest.map(|(_, path)| (path, strange)).ok_or_else(none)
 }
 
-/// The log of the run that the record of the yard names as its last, when the first line of that
-/// log says that it is this run of this yard. A yard from before the record, or whose record or
-/// log cannot be read, has none. The same goes for a record when a run may have come that it does not
-/// name.
-pub(crate) fn recorded_last_log(paths: &SandyardPaths, yard: &YardId) -> Option<PathBuf> {
-    let dir = optional_anchor(&paths.yard_dir(yard)).ok()??;
+/// The run that the record of the yard names as its last, unless a later run may be missing from
+/// it or the record cannot be read.
+pub(crate) fn recorded_last_run(paths: &SandyardPaths, yard: &YardId) -> Option<RunId> {
+    let real = crate::yards::resolved(paths).ok()?;
+    let dir = optional_anchor(&real.yard_dir(yard)).ok()??;
     let history = crate::yards::history(&dir).ok()?;
     if history.may_lack_a_run {
         return None;
     }
-    let run = history.last_run()?;
-    let path = paths.run_log_path(run);
-    let first = read_start(&path, 1 << 20).ok()?;
-    let end = first.iter().position(|b| *b == b'\n')?;
-    match believed(&first[..end])? {
-        LogEvent::Start {
+    history.last_run().cloned()
+}
+
+/// When the yard names a run, only that run's log can answer.
+pub(crate) fn recorded_last_log(
+    paths: &SandyardPaths,
+    yard: &YardId,
+) -> SandyardResult<Option<PathBuf>> {
+    let Some(run) = recorded_last_run(paths, yard) else {
+        return Ok(None);
+    };
+    let path = paths.run_log_path(&run);
+    if path.symlink_metadata().is_err() {
+        return Err(missing_log(Some(&run)));
+    }
+    let first = read_start(&path, 1 << 20)?;
+    let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
+    match believed(&first[..end]) {
+        Some(LogEvent::Start {
             run_id,
             yard: owner,
             ..
-        } if run_id == *run && owner == *yard => Some(path),
-        _ => None,
+        }) if run_id == run && owner == *yard => Ok(Some(path)),
+        _ => Err(no_log(&format!(
+            "The log of run {run} does not say that it is that run of the yard {yard}."
+        ))),
     }
 }
 
@@ -999,7 +1305,7 @@ pub(crate) fn end_reason_with_cause(
             "The yard was ended because all yards together had too little memory and this one used more than its guaranteed part".into()
         }
         (EndReason::MemoryLimitExceeded, Some(MemoryCause::ForComputer)) => {
-            "The yard was ended because this computer had too little memory left and this yard used more than its guaranteed part".into()
+            "The yard was ended because this computer had too little memory left and this yard used more than its guaranteed part (a slow disk that still has much to write can be a reason too)".into()
         }
         (EndReason::MemoryLimitExceeded, Some(MemoryCause::BeforeMemoryGuard)) => {
             "The yard was ended because programs waited too long for memory, before the memory guard of this system (systemd-oomd) could end other programs too".into()
@@ -1077,6 +1383,13 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
             count,
         } => {
             let what = match (decision, source) {
+                // nono calls it a refusal, but nothing has refused it.
+                (ConnectionDecision::Blocked, EventSource::Nono) if rule == ROUTE_ENDED_RULE => {
+                    format!(
+                        "  ended    {host}, port {port}. This route of the run was there, but the \
+                         connection ended before the whole request or answer was through.\n"
+                    )
+                }
                 (ConnectionDecision::Blocked, source) => {
                     let by = match source {
                         EventSource::Nono => ", by nono",
@@ -1155,6 +1468,48 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
                 .as_ref()
                 .map_or(String::new(), |r| format!(" Why: {r}."));
             format!("{time}  key    {what} for {host}, path {path}.{why}\n")
+        }
+        // The request reached the server, and no answer says what the server did with it.
+        LogEvent::KeyOutcomeUnknown {
+            time,
+            key,
+            host,
+            path,
+            reason,
+        } => format!(
+            "{time}  key    {key} SENT, OUTCOME NOT KNOWN for {host}, path {path}. Why: {reason}.\n"
+        ),
+        LogEvent::ModelUsed {
+            time,
+            server,
+            path,
+            outcome,
+            body_bytes,
+            reason,
+            place,
+        } => {
+            let what = match outcome {
+                // Written before the sending begins, so it does not say that something has arrived.
+                ModelOutcome::Sent => {
+                    format!(
+                        "rewritten request body of {body_bytes} bytes to {server}, path {path}."
+                    )
+                }
+                ModelOutcome::Refused => format!("REFUSED for {server}, path {path}."),
+                ModelOutcome::BrokenOff => {
+                    format!(
+                        "ANSWER BROKEN OFF from {server}, path {path}, \
+                         rewritten request body of {body_bytes} bytes."
+                    )
+                }
+            };
+            let why = reason.as_ref().map(|why| format!(" Why: {why}."));
+            let place = place.as_ref().map(|place| format!(" Place: {place}."));
+            let more = [why, place].into_iter().flatten().collect::<String>();
+            format!("{time}  model  {what}{more}\n")
+        }
+        LogEvent::ModelOff { time, server } => {
+            format!("{time}  model  {server} switched off by you for the rest of this run.\n")
         }
         LogEvent::Push {
             time,
@@ -1310,15 +1665,29 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
     }
 }
 
+/// `share`, the owner's data below this folder, is a link to another folder.
+#[cfg(test)]
+fn data_behind_a_link(base: &Path) {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    let real = base.join("data");
+    fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+    symlink(real, base.join("share")).unwrap();
+}
+
 /// A yard whose second run started after the clock went back by an hour, with the logs of both
-/// runs, first and second. Without `record`, the yard has no record, as one from before it.
+/// runs, first and second. Without `record`, the yard has no record, as one from before it. With
+/// `linked`, the way to the data leads over a link.
 #[cfg(test)]
 pub(crate) fn runs_across_a_clock_step(
     base: &Path,
     record: bool,
+    linked: bool,
 ) -> (SandyardPaths, YardId, [PathBuf; 2]) {
     let _guard = crate::yards::FORK_GUARD.write().unwrap();
     let paths = SandyardPaths::with_base(base);
+    if linked {
+        data_behind_a_link(base);
+    }
     let project = crate::types::ProjectIdentity {
         project_id: "project".into(),
         grant_id: String::new(),
@@ -1365,32 +1734,44 @@ mod tests {
     use crate::types::YardLimits;
 
     /// The second run started after the clock went back, so its start has the smaller time. The
-    /// record of the yard says that it came last. The control is the same yard without a record:
-    /// as before, the greater time wins.
+    /// record of the yard says that it came last, also when the way to the data leads over a link. The
+    /// control is the same yard without a record: as before, the greater time wins.
     #[test]
     fn the_newest_log_is_the_one_of_the_last_run_also_after_the_clock_went_back() {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        for record in [true, false] {
+        for (record, linked) in [(true, false), (true, true), (false, false)] {
             let dir = tempfile::tempdir_in(&target).unwrap();
-            let (paths, yard, [first, second]) = runs_across_a_clock_step(dir.path(), record);
+            let (paths, yard, [first, second]) =
+                runs_across_a_clock_step(dir.path(), record, linked);
             let (newest, strange) = newest_log(&paths, &yard).unwrap();
             assert_eq!(strange, 0);
-            assert_eq!(newest, if record { second } else { first }, "{record}");
+            let expected = if record { second } else { first };
+            assert_eq!(newest, expected, "{record}, {linked}");
         }
     }
 
-    /// A record that names a run whose log says another yard, or none at all, is not believed.
+    /// A missing or mismatched log must not turn the older run into the last one.
     #[test]
     fn a_recorded_run_counts_only_with_its_own_log() {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         let dir = tempfile::tempdir_in(&target).unwrap();
-        let (paths, yard, [first, second]) = runs_across_a_clock_step(dir.path(), true);
-        assert_eq!(recorded_last_log(&paths, &yard), Some(second.clone()));
+        let (paths, yard, [first, second]) = runs_across_a_clock_step(dir.path(), true, false);
+        assert_eq!(newest_log(&paths, &yard).unwrap().0, second);
         let other = YardId::new("other").unwrap();
-        assert_eq!(recorded_last_log(&paths, &other), None);
+        assert_eq!(newest_log(&paths, &other).unwrap_err().code, NO_LOG);
+        let refused = || {
+            let error = newest_log(&paths, &yard).unwrap_err();
+            assert_eq!(error.code, NO_LOG);
+            assert!(error.message.contains("second"), "{error:?}");
+        };
         fs::remove_file(&second).unwrap();
-        assert_eq!(recorded_last_log(&paths, &yard), None);
-        assert_eq!(newest_log(&paths, &yard).unwrap().0, first);
+        refused();
+        fs::copy(&first, &second).unwrap();
+        refused();
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(&first).unwrap();
+        fs::remove_dir(&paths.logs_dir).unwrap();
+        refused();
     }
 
     /// A change of the record was interrupted, or a run came for which not even the new file could be
@@ -1401,7 +1782,7 @@ mod tests {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         for leaves_a_file in [true, false] {
             let dir = tempfile::tempdir_in(&target).unwrap();
-            let (paths, yard, [first, second]) = runs_across_a_clock_step(dir.path(), true);
+            let (paths, yard, [first, second]) = runs_across_a_clock_step(dir.path(), true, false);
             assert_eq!(newest_log(&paths, &yard).unwrap().0, second);
             let folder = paths.yard_dir(&yard);
             if leaves_a_file {
@@ -1415,6 +1796,56 @@ mod tests {
             let newest = newest_log(&paths, &yard).unwrap().0;
             assert_eq!(newest, first, "{leaves_a_file}");
         }
+    }
+
+    /// A key that went out, with no answer that says what the server did, is not told as refused,
+    /// and its second line is no second use. The controls are the use and the refusal.
+    #[test]
+    fn a_key_that_was_sent_without_an_answer_is_not_refused() {
+        let used = |decision, reason: Option<&str>| LogEvent::KeyUsed {
+            time: Timestamp::now(),
+            decision,
+            key: "model".to_owned(),
+            host: "api.example.com".to_owned(),
+            path: "/v1/".to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let unknown = LogEvent::KeyOutcomeUnknown {
+            time: Timestamp::now(),
+            key: "model".to_owned(),
+            host: "api.example.com".to_owned(),
+            path: "/v1/".to_owned(),
+            reason: "key-sent-unknown".to_owned(),
+        };
+        let sent = words(&unknown, None, Moment::NextStart);
+        assert!(
+            sent.ends_with(
+                "  key    model SENT, OUTCOME NOT KNOWN for api.example.com, path /v1/. \
+                 Why: key-sent-unknown.\n"
+            ),
+            "{sent}"
+        );
+        let put = words(
+            &used(ConnectionDecision::Allowed, None),
+            None,
+            Moment::NextStart,
+        );
+        assert!(
+            put.ends_with("  key    model put in for api.example.com, path /v1/.\n"),
+            "{put}"
+        );
+        let blocked = used(ConnectionDecision::Blocked, Some("key-path"));
+        let refused = words(&blocked, None, Moment::NextStart);
+        assert!(
+            refused.ends_with(
+                "  key    REFUSED model for api.example.com, path /v1/. Why: key-path.\n"
+            ),
+            "{refused}"
+        );
+        // In the file: its own event, so a reader that counts the uses counts this request once.
+        let line = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(line["event"], "key_outcome_unknown");
+        assert!(line.get("decision").is_none(), "{line}");
     }
 
     #[test]
@@ -1941,6 +2372,28 @@ mod tests {
         // The command is on a line of its own below the sentence, so check the whole text.
         assert!(!shown.contains("sandyard allow"), "{shown}");
 
+        let shown = shown_for(
+            "run-route-ended",
+            &[
+                (
+                    1_100,
+                    "model.sandyard.internal",
+                    80,
+                    "route-connection-ended",
+                ),
+                (1_200, "other.sandyard.internal", 80, "nono"),
+            ],
+        );
+        for line in [
+            "  ended    model.sandyard.internal, port 80. This route of the run was there, but the \
+             connection ended before the whole request or answer was through.\n",
+            "  blocked  other.sandyard.internal, port 80, by nono. No route of this run has this \
+             name and port. Routes are not allowed with `sandyard allow`.\n",
+        ] {
+            assert!(shown.contains(line), "{shown}");
+        }
+        assert_eq!(shown.matches("  blocked  ").count(), 1, "{shown}");
+
         let shown = shown_for("run-not-on-list", &[(1_100, "shop.example", 443, "nono")]);
         assert!(
             shown.contains("  blocked  shop.example, port 443, by nono. Not on the list.\n"),
@@ -1950,6 +2403,97 @@ mod tests {
             shown.contains("To allow it from the next start: sandyard allow shop.example"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn generated_log_lines_round_trip_and_reject_partial_events() {
+        use crate::generated::{Inputs, checked_json, plain};
+        use crate::types::Timestamp;
+
+        let mut inputs = Inputs::new();
+        inputs.case("");
+        assert_eq!(read_events(b"").problems, ["The file is empty."]);
+        let too_late = "10000-01-01T00:00:00.000Z";
+        inputs.case(too_late);
+        let reason = Timestamp::parse_rfc3339(too_late).unwrap_err();
+        assert!(reason.contains("timestamp must match"));
+        let schema = serde_json::from_str(include_str!("../docs/schema/log.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let start = start_event(vec![]);
+        let first = json_line(&start).unwrap();
+        for i in 0..256 {
+            let time = match i {
+                0 => Timestamp::from_unix_ms(0),
+                1 => Timestamp::from_unix_ms(253_402_300_799_999),
+                _ => inputs.time(),
+            };
+            let text = inputs.text();
+            inputs.case((time, &text));
+            let event = LogEvent::Problem {
+                time,
+                message: escape_untrusted(text.as_bytes(), OTHER_TEXT_MAX_CHARS),
+            };
+            let line = json_line(&event).unwrap();
+            plain(line.strip_suffix('\n').unwrap());
+            let wire = crate::json::to_line(&event).unwrap();
+            let json = checked_json(&validator, &wire);
+            assert_eq!(serde_json::from_value::<LogEvent>(json).unwrap(), event);
+
+            let mut bytes = first.as_bytes().to_vec();
+            bytes.extend_from_slice(line.as_bytes());
+            let log = read_events(&bytes);
+            assert!(log.problems.is_empty(), "{:?}", log.problems);
+            assert_eq!(log.events, [start.clone(), event]);
+            for line in show(&log).split('\n') {
+                plain(line);
+            }
+
+            let cut = 1 + inputs.below(line.len() - 1);
+            inputs.case((time, &text, cut));
+            bytes.truncate(first.len() + cut);
+            let log = read_events(&bytes);
+            assert_eq!(log.events, std::slice::from_ref(&start));
+            assert_eq!(
+                log.problems,
+                ["Line 2 has no end, so it was not finished. It is ignored."]
+            );
+
+            // A complete line with a broken JSON object is different from an unfinished write.
+            let broken = format!("{{!{i}}}\n");
+            inputs.case(&broken);
+            let log = read_events((first.clone() + &broken).as_bytes());
+            assert_eq!(log.events, std::slice::from_ref(&start));
+            assert_eq!(log.problems, ["Line 2 is damaged. It is ignored."]);
+
+            inputs.case((time, &text, "escape"));
+            let bad = LogEvent::Problem {
+                time,
+                message: format!("{text}\x1b"),
+            };
+            let log = read_events((first.clone() + &json_line(&bad).unwrap()).as_bytes());
+            assert_eq!(log.events, std::slice::from_ref(&start));
+            assert_eq!(log.problems, ["Line 2 is damaged. It is ignored."]);
+        }
+    }
+
+    #[test]
+    fn generated_connection_counts_fit_the_same_log_space() {
+        let mut inputs = crate::generated::Inputs::new();
+        let width = tail([0; 3]).len();
+        for i in 0..512 {
+            let numbers = if i == 0 {
+                [u64::MAX; 3]
+            } else {
+                std::array::from_fn(|_| inputs.number())
+            };
+            inputs.case(numbers);
+            let fields = tail(numbers);
+            assert_eq!(fields.len(), width);
+            let data: serde_json::Value = serde_json::from_str(&format!("{{{fields}")).unwrap();
+            assert_eq!(data["bytes_sent"], numbers[0]);
+            assert_eq!(data["bytes_received"], numbers[1]);
+            assert_eq!(data["count"], numbers[2]);
+        }
     }
 
     fn start_event(servers: Vec<AllowedServer>) -> LogEvent {
@@ -2159,7 +2703,8 @@ mod tests {
         assert!(!shown.contains("Open only until this run stops"), "{shown}");
     }
 
-    /// Whoever has the yard, also while its first copy is made, may still write the end.
+    /// Whoever has the yard, also while its first copy is made, may still write the end. The way to
+    /// the data leads over a link, as with a home on another disk.
     #[test]
     fn a_log_without_a_last_line_says_that_its_run_has_ended_when_nobody_has_the_yard() {
         const GOES_ON: &str = "This log has no last line. The run goes on, or it was killed.\n";
@@ -2177,9 +2722,12 @@ mod tests {
         let log = read_run_log(&paths.run_log_path(run_id)).unwrap();
         let ended = |asked| ended_without_a_last_line(&paths, &log, asked, |_| Ok(None));
 
-        ensure_private_dir(&paths.yards_dir).unwrap();
+        data_behind_a_link(dir.path());
+        let real = crate::yards::resolved(&paths).unwrap().yards_dir;
+        assert_ne!(real, paths.yards_dir);
+        ensure_private_dir(&real).unwrap();
         for name in [format!(".tmp-{yard}"), yard.to_string()] {
-            let dir = paths.yards_dir.join(name);
+            let dir = real.join(name);
             ensure_private_dir(&dir).unwrap();
             let mut lock = File::options();
             lock.write(true).create_new(true).mode(0o600);
@@ -2353,6 +2901,10 @@ mod tests {
             (MemoryCause::OwnLimit, "own memory limit"),
             (MemoryCause::ForOtherYards, "guaranteed part"),
             (MemoryCause::ForComputer, "computer had too little memory"),
+            (
+                MemoryCause::ForComputer,
+                "a slow disk that still has much to write",
+            ),
             (MemoryCause::BeforeMemoryGuard, "waited too long for memory"),
             (MemoryCause::SharedLimit, "shared memory limit"),
             (MemoryCause::MemoryGuard, "systemd-oomd"),
@@ -2362,5 +2914,270 @@ mod tests {
             let line = end_reason_with_cause(&EndReason::MemoryLimitExceeded, Some(cause));
             assert!(line.contains(needle), "{cause:?}: {line}");
         }
+    }
+
+    fn gen_run_id(n: u64) -> RunId {
+        RunId::new(format!("20261226T0800{:02}-000-{n:08x}", n % 60)).unwrap()
+    }
+
+    fn write_start_log(paths: &SandyardPaths, run: &RunId, yard: &YardId) -> LogWriter {
+        let mut writer = open_run_log(paths, run).unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                run_id: run.clone(),
+                yard: yard.clone(),
+                preset: None,
+                version: "0.6.0".into(),
+                allowed_servers: vec![],
+                limits: crate::types::YardLimits::default(),
+                shared_cpu_quota_percent: None,
+                rules_checksum: String::new(),
+            },
+        )
+        .unwrap();
+        writer
+    }
+
+    #[test]
+    fn newest_log_skips_genuine_task_outputs_but_counts_unrelated_links_and_folders() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        let yard = YardId::new("yard-1").unwrap();
+        let run = gen_run_id(1);
+        drop(write_start_log(&paths, &run, &yard));
+
+        // Regular `<generated-run-id>.output` with its matching `.jsonl` log is skipped.
+        fs::write(run_output_path(&paths, &run), "agent output\n").unwrap();
+        let (found, strange) = newest_log(&paths, &yard).unwrap();
+        assert_eq!(found, paths.run_log_path(&run));
+        assert_eq!(strange, 0);
+
+        // Unrelated owner file `notes.output` is NOT skipped (counts as strange).
+        fs::write(paths.logs_dir.join("notes.output"), "owner notes\n").unwrap();
+        let (_, strange) = newest_log(&paths, &yard).unwrap();
+        assert_eq!(strange, 1);
+
+        // A generated-format `.output` without a matching `.jsonl` log stays strange too.
+        let orphan = gen_run_id(2);
+        fs::write(run_output_path(&paths, &orphan), "saved copy\n").unwrap();
+        let (_, strange) = newest_log(&paths, &yard).unwrap();
+        assert_eq!(strange, 2);
+
+        // A symlink with `<generated-run-id>.output` stays strange.
+        let target = tmp.path().join("outside");
+        fs::write(&target, "secret").unwrap();
+        let link_run = gen_run_id(3);
+        drop(write_start_log(&paths, &link_run, &yard));
+        symlink(&target, run_output_path(&paths, &link_run)).unwrap();
+        let (_, strange) = newest_log(&paths, &yard).unwrap();
+        assert_eq!(strange, 3);
+
+        // A directory with `<generated-run-id>.output` stays strange too.
+        let dir_run = gen_run_id(4);
+        drop(write_start_log(&paths, &dir_run, &yard));
+        fs::create_dir(run_output_path(&paths, &dir_run)).unwrap();
+        let (_, strange) = newest_log(&paths, &yard).unwrap();
+        assert_eq!(strange, 4);
+    }
+
+    #[test]
+    fn a_failed_create_keeps_the_previous_task_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        let yard = YardId::new("yard-1").unwrap();
+        let (old, new) = (gen_run_id(1), gen_run_id(2));
+        drop(write_start_log(&paths, &old, &yard));
+        drop(write_start_log(&paths, &new, &yard));
+        let prior = run_output_path(&paths, &old);
+        let next = run_output_path(&paths, &new);
+        fs::write(&prior, b"saved").unwrap();
+        let create = || open_task_output_file_with(&paths, &new, 1, |_| false, &mut Vec::new());
+        fs::create_dir(&next).unwrap();
+        assert!(create().is_none());
+        assert_eq!(fs::read(&prior).unwrap(), b"saved");
+        fs::remove_dir(&next).unwrap();
+        assert!(create().is_some());
+        assert!(next.is_file() && !prior.exists());
+    }
+
+    #[test]
+    fn prune_task_outputs_keeps_twenty_skips_active_unrelated_saved_copies_and_serializes() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        ensure_private_dir(&paths.logs_dir).unwrap();
+        let yard = YardId::new("yard-1").unwrap();
+
+        // Plant 25 genuine `<generated>.output` files with matching `.jsonl` logs (1 oldest .. 25 newest).
+        let base_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut active_guard = None;
+        for i in 1..=25u64 {
+            let run = gen_run_id(i);
+            let writer = write_start_log(&paths, &run, &yard);
+            if i == 1 {
+                active_guard = Some(writer);
+            } else {
+                drop(writer);
+            }
+            let path = run_output_path(&paths, &run);
+            let file = File::create(&path).unwrap();
+            let mtime = base_time + std::time::Duration::from_secs(i * 10);
+            file.set_modified(mtime).unwrap();
+        }
+        let active_run = gen_run_id(1);
+
+        // Plant an unrelated owner file (`notes.output`) and a saved copy with a generated name
+        // but NO matching `.jsonl` log, both older than all 25 runs: neither may be removed!
+        let older = base_time - std::time::Duration::from_secs(3600);
+        let notes = paths.logs_dir.join("notes.output");
+        File::create(&notes).unwrap().set_modified(older).unwrap();
+        let saved_copy = run_output_path(&paths, &gen_run_id(99));
+        File::create(&saved_copy)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        // Plant a symlink and a directory with genuine run names + logs; neither may be removed.
+        let outside = tmp.path().join("keep-me");
+        fs::write(&outside, "important").unwrap();
+        let link_run = gen_run_id(50);
+        drop(write_start_log(&paths, &link_run, &yard));
+        let link = run_output_path(&paths, &link_run);
+        symlink(&outside, &link).unwrap();
+        let dir_run = gen_run_id(51);
+        drop(write_start_log(&paths, &dir_run, &yard));
+        let folder = run_output_path(&paths, &dir_run);
+        fs::create_dir(&folder).unwrap();
+
+        let new_run = gen_run_id(26);
+        drop(write_start_log(&paths, &new_run, &yard));
+        let mut warn = Vec::new();
+        let opened = open_task_output_file(&paths, &new_run, &mut warn);
+        assert!(opened.is_some());
+        assert!(warn.is_empty(), "{}", String::from_utf8_lossy(&warn));
+        drop(opened);
+
+        // active_run (1) + runs 8..=25 (18 newest) + new_run (26) = 20 genuine outputs kept.
+        assert!(
+            run_output_path(&paths, &active_run).exists(),
+            "active run output was deleted"
+        );
+        for i in 2..=7 {
+            assert!(
+                !run_output_path(&paths, &gen_run_id(i)).exists(),
+                "old run {i} should have been pruned"
+            );
+        }
+        for i in 8..=26 {
+            assert!(
+                run_output_path(&paths, &gen_run_id(i)).exists(),
+                "newer run {i} should have been kept"
+            );
+        }
+        // Unrelated file, saved copy without log, symlink, its target, and directory are untouched.
+        assert!(notes.is_file(), "unrelated notes.output was deleted");
+        assert!(saved_copy.is_file(), "saved copy without log was deleted");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "important");
+        assert!(folder.is_dir());
+
+        // Concurrent opens from 4 threads starting at 20 files serialize under the directory lock
+        // so at most 20 genuine `.output` files remain after all threads finish.
+        drop(active_guard);
+        let mut handles = Vec::new();
+        for n in 27..=30u64 {
+            let run = gen_run_id(n);
+            drop(write_start_log(&paths, &run, &yard));
+            let paths = paths.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut w = Vec::new();
+                let f = open_task_output_file(&paths, &run, &mut w);
+                assert!(f.is_some());
+                assert!(w.is_empty(), "{}", String::from_utf8_lossy(&w));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let dir = ensure_private_dir(&paths.logs_dir).unwrap();
+        let genuine_count = fs::read_dir(dir.fd_path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| task_output_run_id(&dir, &e.file_name()).is_some())
+            .count();
+        assert!(
+            genuine_count <= MAX_TASK_OUTPUT_FILES,
+            "concurrent opens left {genuine_count} > {MAX_TASK_OUTPUT_FILES}"
+        );
+        assert!(notes.is_file());
+        assert!(saved_copy.is_file());
+
+        // When removal fails (read-only logs dir), it warns with a fixed sentence and does not fail.
+        fs::set_permissions(&paths.logs_dir, Permissions::from_mode(0o500)).unwrap();
+        let mut warn = Vec::new();
+        let next_run = gen_run_id(31);
+        prune_task_outputs_with(
+            &paths,
+            &next_run,
+            MAX_TASK_OUTPUT_FILES,
+            |_| false,
+            &mut warn,
+        );
+        fs::set_permissions(&paths.logs_dir, Permissions::from_mode(0o700)).unwrap();
+        let warn_text = String::from_utf8(warn).unwrap();
+        assert!(
+            warn_text.contains("could not remove an old task output file"),
+            "{warn_text:?}"
+        );
+        assert!(
+            !warn_text.contains(tmp.path().to_str().unwrap()),
+            "{warn_text:?}"
+        );
+
+        // Held logs directory lock (paused caller A): B times out quickly, warns once, skips
+        // pruning (existing files stay), and still opens its own output file.
+        let holder = File::open(&paths.logs_dir).unwrap();
+        holder.lock().unwrap();
+        let count_before = fs::read_dir(&paths.logs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| task_output_run_id(&dir, &e.file_name()).is_some())
+            .count();
+        let blocked_run = gen_run_id(32);
+        drop(write_start_log(&paths, &blocked_run, &yard));
+        let mut lock_warn = Vec::new();
+        let started = std::time::Instant::now();
+        let opened = open_task_output_file_with(
+            &paths,
+            &blocked_run,
+            MAX_TASK_OUTPUT_FILES,
+            |_| false,
+            &mut lock_warn,
+        );
+        let took = started.elapsed();
+        assert!(
+            opened.is_some(),
+            "must still open output file while lock is held"
+        );
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+        let lock_warn_text = String::from_utf8(lock_warn).unwrap();
+        assert!(
+            lock_warn_text.contains("could not remove an old task output file"),
+            "{lock_warn_text:?}"
+        );
+        let count_after = fs::read_dir(&paths.logs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| task_output_run_id(&dir, &e.file_name()).is_some())
+            .count();
+        assert_eq!(
+            count_after,
+            count_before + 1,
+            "must skip pruning when lock is held"
+        );
+        drop(holder);
     }
 }

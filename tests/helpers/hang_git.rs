@@ -134,6 +134,24 @@ fn wait_for_the_tracer(own: RawFd, tracers: RawFd) -> io::Result<()> {
 /// Starts `command` and follows it and every process it starts. The Git that asks this one question
 /// is left stopped, so that the test can end it or let it go on. Every other process goes on.
 pub fn hang_git_asking(command: &mut Command, words: Vec<String>) -> (Child, Tracer) {
+    hang_git_asking_impl(command, None, words)
+}
+
+/// Like [`hang_git_asking`], but ignores matches until a traced Git invocation has matched `after`.
+#[allow(dead_code)]
+pub fn hang_git_asking_after(
+    command: &mut Command,
+    after: Vec<String>,
+    words: Vec<String>,
+) -> (Child, Tracer) {
+    hang_git_asking_impl(command, Some(after), words)
+}
+
+fn hang_git_asking_impl(
+    command: &mut Command,
+    after: Option<Vec<String>>,
+    words: Vec<String>,
+) -> (Child, Tracer) {
     let (tell, found) = channel();
     let (go, wait) = channel();
     let (mut tracer, new) = UnixStream::pair().unwrap();
@@ -160,6 +178,7 @@ pub fn hang_git_asking(command: &mut Command, words: Vec<String>) -> (Child, Tra
         tracer.write_all(&[1]).unwrap();
         let mut watch = vec![child];
         let mut hung: Option<i32> = None;
+        let mut seen_after = after.is_none();
         let mut asked = false;
         let (mut followed, mut last) = (1, String::from("no program"));
         let start = Instant::now();
@@ -210,13 +229,21 @@ pub fn hang_git_asking(command: &mut Command, words: Vec<String>) -> (Child, Tra
                     let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
                     last = String::from_utf8_lossy(&line).replace('\0', " ");
                 }
-                if event == libc::PTRACE_EVENT_EXEC && !asked && asks(pid, &words) {
-                    asked = true;
-                    end = Instant::now() + LIMIT;
-                    hung = Some(pid);
-                    let _ = tell.send(pid);
-                    next.push(pid);
-                    continue;
+                if event == libc::PTRACE_EVENT_EXEC && !asked {
+                    if !seen_after {
+                        if let Some(first) = after.as_deref()
+                            && asks(pid, first)
+                        {
+                            seen_after = true;
+                        }
+                    } else if asks(pid, &words) {
+                        asked = true;
+                        end = Instant::now() + LIMIT;
+                        hung = Some(pid);
+                        let _ = tell.send(pid);
+                        next.push(pid);
+                        continue;
+                    }
                 }
                 if hung != Some(pid) {
                     // A stop without a ptrace event is a signal. GNU timeout waits for SIGCHLD,

@@ -13,7 +13,7 @@
     },
     "safe_text": {
       "type": "string",
-      "description": "Escaped untrusted text from inside a yard: control characters, invisible characters, invalid UTF-8, quotes, and backslashes are escaped visibly while consecutive spaces are preserved.",
+      "description": "Escaped untrusted text from inside a yard: control characters, invisible characters, invalid UTF-8, quotes, and backslashes are escaped visibly while consecutive spaces are preserved. This escaping is inside the decoded string, besides that of JSON: after decoding, `\\\\` stands for one backslash of the work, and a single `\\` begins an escape such as `\\x1b`.",
       "pattern": "^[^\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u070f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\ufffe\uffff\uD80D\uDC30-\uD80D\uDC3F\uD82F\uDCA0-\uD82F\uDCA3\uD834\uDD73-\uD834\uDD7A\uDB40\uDC00-\uDB43\uDFFF]*$"
     },
     "safe_nonempty": {
@@ -190,6 +190,7 @@
       ],
       "properties": {
         "is_any": {
+          "description": "True when there is a general warning or any commit, file or deleted commit listed here.",
           "type": "boolean"
         },
         "commits_total": {
@@ -324,6 +325,277 @@
         "commits": {
           "type": "integer",
           "minimum": 1
+        }
+      }
+    },
+    "other_why": {
+      "type": "string",
+      "enum": [
+        "runs-now",
+        "never-looked-at",
+        "changed-since",
+        "landed-since",
+        "landing-open",
+        "commit-gone",
+        "partly-on-branch",
+        "partly-on-this-branch",
+        "history-cut",
+        "changed-during",
+        "cut-short",
+        "work-elsewhere",
+        "unfinished",
+        "cannot-be-read",
+        "landing-gone",
+        "earlier-landing"
+      ]
+    },
+    "other_numbers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "yards",
+        "files",
+        "not_known"
+      ],
+      "properties": {
+        "yards": {
+          "$ref": "#/$defs/count"
+        },
+        "files": {
+          "$ref": "#/$defs/count"
+        },
+        "not_known": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "other_yard_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "yard",
+        "worktree",
+        "committed",
+        "committed_total",
+        "committed_more",
+        "uncommitted",
+        "uncommitted_total",
+        "uncommitted_more",
+        "landed",
+        "landed_total",
+        "landed_more",
+        "unknown"
+      ],
+      "properties": {
+        "yard": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        },
+        "worktree": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/safe_nonempty"
+            }
+          ]
+        },
+        "committed": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/safe_nonempty"
+          }
+        },
+        "committed_total": {
+          "$ref": "#/$defs/count"
+        },
+        "committed_more": {
+          "$ref": "#/$defs/count"
+        },
+        "uncommitted": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/safe_nonempty"
+          }
+        },
+        "uncommitted_total": {
+          "$ref": "#/$defs/count"
+        },
+        "uncommitted_more": {
+          "$ref": "#/$defs/count"
+        },
+        "landed": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/safe_nonempty"
+          }
+        },
+        "landed_total": {
+          "$ref": "#/$defs/count"
+        },
+        "landed_more": {
+          "$ref": "#/$defs/count"
+        },
+        "unknown": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/other_why"
+            }
+          ]
+        }
+      }
+    },
+    "other_yards": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "no_other",
+        "mine_unknown",
+        "numbers",
+        "on_branch",
+        "on_branch_total",
+        "on_branch_more",
+        "on_branch_unknown",
+        "others",
+        "others_unknown",
+        "by_programs",
+        "by_programs_total",
+        "by_programs_more"
+      ],
+      "properties": {
+        "no_other": {
+          "type": "boolean",
+          "description": "True only when every other yard was checked completely after its last run and nothing overlaps."
+        },
+        "mine_unknown": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/other_why"
+            }
+          ]
+        },
+        "numbers": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/other_numbers"
+            }
+          ]
+        },
+        "on_branch": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "$ref": "#/$defs/safe_nonempty"
+              }
+            }
+          ]
+        },
+        "on_branch_total": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/count"
+            }
+          ]
+        },
+        "on_branch_more": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/count"
+            }
+          ]
+        },
+        "on_branch_unknown": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/other_why"
+            }
+          ]
+        },
+        "others": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/other_yard_item"
+              }
+            }
+          ]
+        },
+        "others_unknown": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/other_why"
+            }
+          ]
+        },
+        "by_programs": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "$ref": "#/$defs/safe_nonempty"
+              }
+            }
+          ]
+        },
+        "by_programs_total": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/count"
+            }
+          ]
+        },
+        "by_programs_more": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/count"
+            }
+          ]
         }
       }
     }
@@ -515,6 +787,10 @@
           "$ref": "#/$defs/safe_nonempty"
         }
       ]
+    },
+    "other_yards": {
+      "description": "Comparison of the reviewed files against your branch and other yards of the same project. Omitted when no commits are reviewed.",
+      "$ref": "#/$defs/other_yards"
     }
   },
   "allOf": [

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "description": "Pinned public download URLs, archive layouts, and verified checksums for the four preset agents on x86_64 and aarch64.",
+  "agents": {
+    "claude": {
+      "version": "2.1.346",
+      "x86_64": {
+        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz",
+        "format": "tgz",
+        "archive_sha512_base64": "Q6rFxBhRL4snF1iEsAVkDXGYQbSEDjgkbDmmtCBhFHYt1N3v0k7AB0R6MZFbqkUBvRclX5RD9lDNfYMqrPrM8w==",
+        "binary_in_archive": "package/claude"
+      },
+      "aarch64": {
+        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.346.tgz",
+        "format": "tgz",
+        "archive_sha512_base64": "iQs5/P0ZcPgI3pkT8wN3m1eQFGrIO9YotOAGJic7Zsx5YNJzMxi2oBroNsj1SJgcY7f2nyQeDj5T/qaYw+lYcA==",
+        "archive_sha256": "0cb3958f0d874cf075b17cad85ce272b6dae5b8c6a94035b86c7e3c3a69bbe62",
+        "binary_in_archive": "package/claude"
+      }
+    },
+    "codex": {
+      "version": "0.177.3",
+      "x86_64": {
+        "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz",
+        "format": "tgz",
+        "archive_sha512_base64": "l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg==",
+        "binary_in_archive": "package/vendor/x86_64-unknown-linux-musl/bin/codex"
+      },
+      "aarch64": {
+        "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-arm64.tgz",
+        "format": "tgz",
+        "archive_sha256": "b0e25a0111b6302ede307ce9736daa7623c88cfe174dab345d0a94f6840a91dd",
+        "binary_in_archive": "package/vendor/aarch64-unknown-linux-musl/bin/codex"
+      }
+    },
+    "grok": {
+      "version": "1.0.112",
+      "x86_64": {
+        "url": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.112.tgz",
+        "format": "tgz_brotli",
+        "archive_sha512_base64": "9FQNq6CW/OLjnAho9XJ9ttJpCgkuGuI+1s4vL8topM1tZ9Q3HVnqrEqtGuB4GTeYJfqDoTwD8ZrLsYbUNQl9OQ==",
+        "brotli_in_archive": "package/bin/grok.br",
+        "binary_sha256": "ceafd11e39f97a608b7ff467bc7830a4f2102ae5ca2465445f032c12e2233145"
+      },
+      "aarch64": {
+        "url": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.112.tgz",
+        "format": "tgz_brotli",
+        "archive_sha512_base64": "lj3UxzzAGOtnpsr0s8ntjgmRzlJjyd5uTSUxQryQVc4YQorvGeAljDjZh68C5BcN6CY3GNDX6WdV5BLdh4ObaA==",
+        "archive_sha256": "6024a474884e9bd193c8439c36c4ba03e207c0fc08df705e2649a51b746c5cdb",
+        "brotli_in_archive": "package/bin/grok.br",
+        "binary_sha256": "9c6df4f65f27989298260b52bc206404472b2b878b803cf094115fbac07b9d27"
+      }
+    },
+    "omp": {
+      "version": "19.6.1",
+      "x86_64": {
+        "url": "https://github.com/can1357/oh-my-pi/releases/download/v19.6.1/omp-linux-x64",
+        "format": "raw",
+        "binary_sha256": "ce184ced5af38482d20be7ae5dabe8080ef175e30c1befe7cd6667887bd255a3"
+      },
+      "aarch64": {
+        "url": "https://github.com/can1357/oh-my-pi/releases/download/v19.6.1/omp-linux-arm64",
+        "format": "raw",
+        "binary_sha256": "c0c5c4c24bbfb9134e600f4514e52ed91bd5e86d2f45cb225aeac5272dc544a7"
+      }
+    }
+  }
+}

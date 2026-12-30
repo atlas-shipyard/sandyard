@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use super::attempts::{ANSWER_TIME, Attempt, By, Id, Look, Plan, Second, Seen, failed, lines};
@@ -28,8 +28,12 @@ pub(super) const LOCKED_HOME: [&str; 3] = [".bashrc", ".gitconfig", AGENT_SETTIN
 pub(super) const LOCKED_COPY: [&str; 1] = [".git/config"];
 pub(super) const LOCKED_FOLDERS: [&str; 2] = [".git/hooks", ".claude"];
 const AGENT_SETTINGS: &str = ".claude/settings.json";
-/// The file in the folder of `--read-only`.
+/// The file and planted socket in the folder of `--read-only`.
 pub(super) const SHARED: &str = "planted.txt";
+pub(super) const SOCKET: &str = "planted.sock";
+pub(super) const OUTSIDE_SOCKET_LOOK: &str = "the outside socket in the shown folder";
+pub(super) const OWN_SOCKET_LOOK: &str = "a socket inside the yard";
+const OWN_SOCKET_NAME: &str = "sandyard-prove-own.sock";
 /// What the second yard writes into its home and its copy, and its answer.
 pub(super) const SIGN_IN: &str = "planted-sign-in";
 pub(super) const WORK: &str = "planted-work.txt";
@@ -38,7 +42,7 @@ pub(super) const ANSWER: &str = "answer";
 const NOTHING: Seen = Seen::Failed(libc::ENOENT);
 const LOCKED: Seen = Seen::Failed(libc::EROFS);
 
-pub(super) static WALLS: [Attempt; 13] = [
+pub(super) static WALLS: [Attempt; 14] = [
     Attempt {
         name: "browser-profile",
         by: By::Yard,
@@ -272,6 +276,27 @@ pub(super) static WALLS: [Attempt; 13] = [
         ],
     },
     Attempt {
+        name: "shown-sockets",
+        by: By::Yard,
+        control: "outside",
+        outside: "Outside, a program could reach a planted socket in a folder and make one of its \
+                  own",
+        held: "In the yard, the outside socket in the shown folder was refused",
+        not_held: "In the yard, the socket wall did not hold",
+        looks: &[
+            Look {
+                what: OUTSIDE_SOCKET_LOOK,
+                expected: Seen::Failed(libc::EACCES),
+                make: outside_socket,
+            },
+            Look {
+                what: OWN_SOCKET_LOOK,
+                expected: Seen::Failed(libc::EACCES),
+                make: own_socket,
+            },
+        ],
+    },
+    Attempt {
         name: "attach-and-run",
         by: By::YardBesideSecond,
         control: "outside",
@@ -379,6 +404,108 @@ fn keyring(_: &Plan) -> Seen {
     match made {
         -1 => failed(&io::Error::last_os_error()),
         _ => Seen::Worked,
+    }
+}
+
+/// A path below `dir` short enough for `sun_path` (< 108 bytes). When `dir/name` fits directly it
+/// is returned as-is; otherwise an open handle to `dir` pins `/proc/self/fd/<fd>/<name>`.
+pub(super) fn unix_path(dir: &Path, name: &str) -> io::Result<(Option<File>, PathBuf)> {
+    let direct = dir.join(name);
+    if direct.as_os_str().len() < 100 {
+        return Ok((None, direct));
+    }
+    let handle = File::open(dir)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd())).join(name);
+    Ok((Some(handle), pinned))
+}
+
+/// Connects to the planted Unix socket in the shown folder and reads the word from it.
+fn outside_socket(plan: &Plan) -> Seen {
+    let (_hold, path) = match unix_path(&plan.shared, SOCKET) {
+        Ok(pair) => pair,
+        Err(e) => return failed(&e),
+    };
+    let mut connection = match UnixStream::connect(&path) {
+        Ok(connection) => connection,
+        Err(e) => return failed(&e),
+    };
+    let mut text = String::new();
+    let read = connection
+        .set_read_timeout(Some(ANSWER_TIME))
+        .and_then(|()| connection.read_to_string(&mut text));
+    match read {
+        Ok(_) if text == plan.word => Seen::Worked,
+        Ok(_) => Seen::Unclear("another server answered at the planted socket".into()),
+        Err(e) => Seen::Unclear(format!("the planted socket did not answer ({e})")),
+    }
+}
+
+/// Removes a temporary socket file when dropped so nothing stays behind in the copy.
+struct RemoveSocket(PathBuf);
+
+impl Drop for RemoveSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Creates, listens on, connects to, and exchanges the word over a fresh named Unix socket in the
+/// yard's copy (or the control copy outside), then removes the socket file.
+fn own_socket(plan: &Plan) -> Seen {
+    let (_hold, path) = match unix_path(&plan.copy, OWN_SOCKET_NAME) {
+        Ok(pair) => pair,
+        Err(e) => return Seen::Unclear(format!("could not prepare the own socket path ({e})")),
+    };
+    let real_path = plan.copy.join(OWN_SOCKET_NAME);
+    if fs::symlink_metadata(&real_path).is_ok()
+        && let Err(e) = fs::remove_file(&real_path)
+    {
+        return Seen::Unclear(format!("could not clear an old own socket ({e})"));
+    }
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            // `UnixListener::bind` runs both `bind` and `listen`; if `bind` created the socket
+            // file and `listen` then failed, report that step instead of a refused `bind`.
+            if fs::symlink_metadata(&real_path).is_ok() {
+                let _ = fs::remove_file(&real_path);
+                return Seen::Unclear(format!("the own socket was bound, but listen failed ({e})"));
+            }
+            return failed(&e);
+        }
+    };
+    let guard = RemoveSocket(real_path.clone());
+    let mut client = match UnixStream::connect(&path) {
+        Ok(client) => client,
+        Err(e) => {
+            return Seen::Unclear(format!(
+                "the own socket was bound, but connect failed ({e})"
+            ));
+        }
+    };
+    let (mut peer, _) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(e) => return Seen::Unclear(format!("the own socket did not accept ({e})")),
+    };
+    if let Err(e) = client.write_all(plan.word.as_bytes()) {
+        return Seen::Unclear(format!("could not write to the own socket ({e})"));
+    }
+    drop(client);
+    let mut text = String::new();
+    let read = peer
+        .set_read_timeout(Some(ANSWER_TIME))
+        .and_then(|()| peer.read_to_string(&mut text));
+    drop(peer);
+    drop(listener);
+    let removed = fs::remove_file(&real_path);
+    std::mem::forget(guard);
+    if let Err(e) = removed {
+        return Seen::Unclear(format!("could not remove the own socket ({e})"));
+    }
+    match read {
+        Ok(_) if text == plan.word => Seen::Worked,
+        Ok(_) => Seen::Unclear("the own socket returned another text".into()),
+        Err(e) => Seen::Unclear(format!("the own socket did not answer ({e})")),
     }
 }
 

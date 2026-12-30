@@ -15,12 +15,20 @@
 #
 #   ~/.local/lib/sandyard/v.XXXXXXXX/   one folder for each version (with nono and pixi), marked with .sandyard
 #   ~/.local/lib/sandyard/current       a link to the folder that counts
-#   ~/.local/lib/sandyard/next          the same link, for the moment of an exchange
 #   ~/.local/lib/sandyard/look          while removing: what the look into one yard says
+#   ~/.local/lib/sandyard/next          only deleted, by a removal: installers up to 0.5 can have left it
 #   ~/.local/bin/sandyard               a link to current/sandyard
+#
+# Until a new version stands, a run deletes only the version folder that it made itself. After that
+# only the new version and the one before it stay. If it is not certain which one that was, all stay.
 set -eu
 umask 022
 
+os_release=/etc/os-release
+wsl_osrelease=/proc/sys/kernel/osrelease
+wsl_version=/proc/version
+# Arm64 support stays off until the trial on a real Arm64 server passes.
+arm64_supported=0
 release=https://github.com/atlas-shipyard/sandyard/releases/latest/download/sandyard-x86_64-linux.tar.gz
 # Everything that the archive may hold, in the order of `LC_ALL=C sort`.
 contents='LICENSE
@@ -75,9 +83,7 @@ ours() {
 }
 # The mark goes last, so that a folder that is half gone is still known.
 drop() {
-    rm -rf -- "$1"/[!.]*
-    rm -f -- "$1/.sandyard"
-    rmdir -- "$1" 2>/dev/null || :
+    rm -rf -- "$1"/[!.]* && rm -f -- "$1/.sandyard" && { rmdir -- "$1" 2>/dev/null || :; }
 }
 
 # Only one install or removal at a time, and only in a folder of our own: empty, or with a version
@@ -86,6 +92,9 @@ lock() {
     { [ -d "$lib" ] && [ ! -L "$lib" ]; } || die "$lib is not a folder. Move it away first."
     exec 9<"$lib"
     flock -n 9 || die "Another installation or removal is running."
+    # The lock counts only for the folder that is there now.
+    { locked=$(stat -L -c %d:%i "/proc/$$/fd/9") && there=$(stat -c %d:%i -- "$lib") &&
+        [ "$locked" = "$there" ]; } || die "$lib was replaced while this script started. Run this again."
     [ -n "$(ls -A "$lib")" ] || return 0
     for old in "$lib"/v.*; do
         ! ours "$old" || return 0
@@ -111,23 +120,35 @@ no_yard_runs() {
     for file in "$data"/yards/*/.lock "$data"/yards/.tmp-*/.lock; do
         [ -e "$file" ] || [ -L "$file" ] || continue
         yard=${file%/.lock}
-        if yard_name_ok "${yard##*/}"; then
+        name=${yard##*/}
+        if yard_name_ok "$name"; then
             shown_yard=$yard
             shown_lock=$file
+            name=${name#.tmp-}
         else
             shown_yard="a folder in $data/yards"
             shown_lock="in a folder of $data/yards"
+            name=NAME
         fi
         { [ -f "$file" ] && [ ! -L "$file" ]; } ||
             die "The lock file $shown_lock is not an ordinary file."
         flock -n 8 8<"$file" ||
-            die "A yard is running or in use: $shown_yard. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again."
+            die "A yard is running or in use: $shown_yard. If a run is going, end it with 'sandyard stop --yard=$name' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again."
     done
     # And no process may run a program of this installation. Ask for each process
     # alone: one that cannot be read must not hide the others.
     real=$(cd "$lib" && pwd -P)
+    wait_left=${1:-0}
     for exe in /proc/[0-9]*/exe; do
         running=$(readlink "$exe" 2>/dev/null) || continue
+        # A command started at the password question can still be waiting
+        # for our store lock. Give it its ten seconds to refuse and exit.
+        while [ "$wait_left" -gt 0 ]; do
+            case $running in "$real"/*) ;; *) break ;; esac
+            sleep 1
+            wait_left=$((wait_left - 1))
+            running=$(readlink "$exe" 2>/dev/null) || break
+        done
         case $running in
         "$real"/*)
             process=${exe#/proc/}
@@ -141,12 +162,14 @@ no_yard_runs() {
 # Every command and route helper that uses the stores of Sandyard shares this lock. It stays taken
 # until the script ends, or until the end of the subshell that calls this.
 take_lock() {
+    [ -z "${store_held-}" ] || return 0
     file=$data/upgrade/lock
     [ -e "$file" ] || [ -L "$file" ] || return 0
     { [ -f "$file" ] && [ ! -L "$file" ]; } || die "The lock file $file is not an ordinary file."
     exec 7<"$file"
     flock -n 7 ||
         die "Sandyard is running. End the open sandyard command, then run this again."
+    store_held=1
 }
 
 # A version from before that lock shows only by its yards, its services and its processes. Without
@@ -172,7 +195,15 @@ nothing_older_runs() {
         }
     }')
     [ "$running" != unknown ] || die "The answer of systemd about Sandyard services is not complete."
-    [ -z "$running" ] || die "The service $running runs or starts. Stop it with 'sandyard stop', then run this again."
+    if [ -n "$running" ]; then
+        run=${running#sandyard-}
+        run=${run%.service}
+        case $run in
+        *[!0-9a-fT-]*) ;;
+        ????????T??????-???-????????) die "The service $running runs or starts. Use 'sandyard stop --run $run', then run this again." ;;
+        esac
+        die "The service $running runs or starts. For a run, use 'sandyard stop --run NAME' with the run name from its first message. Then run this again."
+    fi
     { [ -r "/proc/$$/comm" ] && [ -r "/proc/$$/cmdline" ]; } ||
         die "Cannot look for Sandyard processes in /proc."
     # By name and by role, because some of them hide which program they are.
@@ -247,12 +278,12 @@ get_pinned() {
     if [ ! -f "$new/$tool" ]; then
         case $tool in
         nono)
-            archive_name="nono-v$tool_version-x86_64-unknown-linux-gnu.tar.gz"
+            archive_name="nono-v$tool_version-$arch-unknown-linux-gnu.tar.gz"
             tool_url="https://github.com/nolabs-ai/nono/releases/download/v$tool_version/$archive_name"
             after_arg="after the Sandyard archive"
             ;;
         pixi)
-            archive_name="pixi-x86_64-unknown-linux-musl.tar.gz"
+            archive_name="pixi-$arch-unknown-linux-musl.tar.gz"
             tool_url="https://github.com/prefix-dev/pixi/releases/download/v$tool_version/$archive_name"
             after_arg="after the Sandyard and nono archives"
             ;;
@@ -293,18 +324,230 @@ get_pinned() {
     esac
 }
 
-# At the end of an installation: what did not become the version that counts goes, and on a first
-# installation also the empty folders that it made.
+# At the end of an installation: the folder of this run goes if it did not become the version that
+# counts, with the command if this run made it, and on a first installation also the empty folders
+# that it made. The exchange moves the link `current` out of the new folder. So as long as the link
+# is in there, nothing leads to that folder.
 undo_add() {
-    [ -z "$new" ] || [ "$(readlink "$lib/current")" = "${new##*/}" ] || drop "$new"
+    if [ -z "$exchange" ] || [ -L "$new/current" ]; then
+        if [ -n "$made_link" ] && [ "$(readlink "$link")" = "$target" ]; then rm -f -- "$link"; fi
+        [ -z "$made_bin" ] || rmdir -- "${link%/*}" 2>/dev/null || :
+        [ -z "$new" ] || drop "$new"
+        count=0
+        for old in "$lib"/v.*; do ! ours "$old" || count=$((count + 1)); done
+        [ "$count" -le 2 ] ||
+            say "$lib holds $count versions. The next installation that succeeds deletes the ones that are not needed." >&2
+    fi
     [ ! -e "$lib/current" ] && [ ! -L "$lib/current" ] || return 0
-    [ -z "$made_lib" ] || { rm -f -- "$lib/next" && rmdir -- "$lib"; } 2>/dev/null || :
+    [ -z "$made_lib" ] || rmdir -- "$lib" 2>/dev/null || :
     [ -z "$made_parent" ] || rmdir -- "${lib%/*}" 2>/dev/null || :
     [ -z "$made_local" ] || rmdir -- "${HOME%/}/.local" 2>/dev/null || :
 }
 
+positive_getconf() {
+    val=$(getconf "$1" 2>/dev/null) || return 1
+    case $val in
+    '' | 0* | *[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$val"
+}
+
+check_wsl_sign() {
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    size=$(wc -c <"$1" 2>/dev/null) || return 2
+    size=$(printf '%s' "$size" | tr -d ' \t\r\n')
+    case $size in
+    '' | *[!0-9]*) return 2 ;;
+    esac
+    [ "$size" -le 65536 ] || return 1
+    rc=0
+    LC_ALL=C grep -Eq 'Microsoft|WSL' "$1" 2>/dev/null || rc=$?
+    case $rc in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) return 2 ;;
+    esac
+}
+
+parse_os_release() {
+    os_id=
+    os_ver=
+    os_err=
+    if [ ! -f "$os_release" ] || [ ! -r "$os_release" ]; then
+        os_err="Cannot read os-release."
+        return 1
+    fi
+    if ! size=$(wc -c <"$os_release" 2>/dev/null); then
+        os_err="Cannot read os-release."
+        return 1
+    fi
+    size=$(printf '%s' "$size" | tr -d ' \t\r\n')
+    case $size in
+    '' | *[!0-9]*)
+        os_err="Cannot read os-release."
+        return 1
+        ;;
+    esac
+    if [ "$size" -gt 65536 ]; then
+        os_err="os-release is too large."
+        return 1
+    fi
+    tab=$(printf '\t')
+    parsed=$(LC_ALL=C awk -v sq="'" '
+        function has_bad(s) {
+            return index(s, "\"") || index(s, sq) || index(s, "\\")
+        }
+        function unquote(v, q, inner) {
+            if (length(v) >= 2) {
+                q = substr(v, 1, 1)
+                if ((q == "\"" || q == sq) && substr(v, length(v), 1) == q) {
+                    inner = substr(v, 2, length(v) - 2)
+                    if (has_bad(inner)) return "\001BAD"
+                    return inner
+                }
+            }
+            if (has_bad(v) || v ~ /[ \t;&]/) return "\001BAD"
+            return v
+        }
+        function valid_other(v, i, c, n) {
+            n = length(v)
+            if (n >= 2 && substr(v, 1, 1) == sq && substr(v, n, 1) == sq) {
+                return !index(substr(v, 2, n - 2), sq)
+            }
+            if (n >= 2 && substr(v, 1, 1) == "\"") {
+                for (i = 2; i <= n; i++) {
+                    c = substr(v, i, 1)
+                    if (c == "\\") {
+                        i++
+                        if (i > n) return 0
+                    } else if (c == "\"") {
+                        return i == n
+                    }
+                }
+                return 0
+            }
+            return !(has_bad(v) || v ~ /[ \t;&]/)
+        }
+        {
+            sub(/\r$/, "")
+            if ($0 == "" || $0 ~ /^#/) next
+            at = index($0, "=")
+            if (at < 1) { bad = 1; print "ERR\tUnclear line in os-release: " $0; exit 1 }
+            k = substr($0, 1, at - 1)
+            if (k !~ /^[A-Za-z0-9_]*$/) { bad = 1; print "ERR\tUnclear line in os-release: " $0; exit 1 }
+            val = substr($0, at + 1)
+            if (k == "ID" || k == "VERSION_ID") {
+                v = unquote(val)
+                if (v == "\001BAD") { bad = 1; print "ERR\tUnclear line in os-release: " $0; exit 1 }
+                if (k == "ID") {
+                    if (seen_id++) { bad = 1; print "ERR\tRepeated ID= in os-release."; exit 1 }
+                    id = v
+                } else {
+                    if (seen_ver++) { bad = 1; print "ERR\tRepeated VERSION_ID= in os-release."; exit 1 }
+                    ver = v
+                }
+            } else if (!valid_other(val)) {
+                bad = 1; print "ERR\tUnclear line in os-release: " $0; exit 1
+            }
+        }
+        END {
+            if (!bad) {
+                if (id ~ /[[:cntrl:]]/) id = "unknown"
+                if (ver ~ /[[:cntrl:]]/) ver = "unknown"
+                printf "OK\t%s\t%s\t.\n", id, ver
+            }
+        }
+    ' "$os_release") || {
+        os_err=${parsed#"ERR$tab"}
+        os_err=${os_err:-Cannot read os-release.}
+        return 1
+    }
+    rest=${parsed#"OK$tab"}
+    os_id=${rest%%"$tab"*}
+    rest=${rest#*"$tab"}
+    os_ver=${rest%%"$tab"*}
+    return 0
+}
+
+check_system() {
+    if ! arch=$(uname -m 2>/dev/null) || [ -z "$arch" ]; then
+        die "Cannot determine this computer's architecture (uname -m failed). Nothing was changed."
+    fi
+    case $arch in
+    *[!A-Za-z0-9._-]*)
+        die "Cannot determine this computer's architecture (unexpected uname -m output). Nothing was changed."
+        ;;
+    esac
+    if [ "$arch" = x86_64 ]; then
+        return 0
+    fi
+    case $arch in
+    i[3456]86 | x86)
+        if [ "$arm64_supported" = 1 ]; then
+            die "Sandyard does not run on 32-bit PCs ($arch). Use a 64-bit PC (x86_64) or 64-bit Arm64 (aarch64)."
+        fi
+        die "Sandyard runs only on 64-bit PCs (x86_64)."
+        ;;
+    esac
+    bits=$(positive_getconf LONG_BIT) || bits=
+    pages=$(positive_getconf PAGESIZE) || pages=
+    parse_os_release ||
+        die "$os_err Restore /etc/os-release from the package of your system."
+    os_name=${os_id:-unknown}
+    info=$arch
+    if [ "$arch" = aarch64 ]; then
+        if [ -z "$bits" ]; then
+            info="$info, unknown word size"
+        elif [ "$bits" != 64 ]; then
+            info="$info, ${bits}-bit"
+        fi
+    fi
+    if [ -z "$pages" ]; then
+        info="$info, unknown page size"
+    elif [ "$pages" != 4096 ]; then
+        if [ $((pages % 1024)) -eq 0 ]; then
+            info="$info, $((pages / 1024)) KiB pages"
+        else
+            info="$info, $pages B pages"
+        fi
+    fi
+    desc="$os_name${os_ver:+ $os_ver} ($info)"
+    if [ "$arm64_supported" = 1 ]; then
+        hint="Use Ubuntu 24.04 with 4 KiB pages on 64-bit Arm64, or Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
+    else
+        hint="Use Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
+    fi
+    if [ "$arm64_supported" = 1 ] && [ "$arch" = aarch64 ] && [ "$bits" = 64 ] && [ "$pages" = 4096 ]; then
+        case "$os_id:$os_ver" in
+        ubuntu:24.04)
+            wsl_a=0
+            check_wsl_sign "$wsl_osrelease" || wsl_a=$?
+            wsl_b=0
+            check_wsl_sign "$wsl_version" || wsl_b=$?
+            if [ "$wsl_a" -eq 2 ] || [ "$wsl_b" -eq 2 ]; then
+                die "Cannot tell whether this computer is Linux inside Windows (WSL 2). Nothing was changed."
+            fi
+            if [ "$wsl_a" -eq 0 ] && [ "$wsl_b" -eq 0 ]; then
+                die "Sandyard does not support Linux inside Windows (WSL 2). $hint"
+            fi
+            return 0
+            ;;
+        esac
+    fi
+    if [ "$arm64_supported" != 1 ] && [ "$arch" = aarch64 ]; then
+        die "Unsupported system $desc. Arm64 Linux is not supported in this build. $hint"
+    fi
+    die "Unsupported system $desc. $hint"
+}
+
 add() {
-    [ "$(uname -m)" = x86_64 ] || die "Sandyard runs only on 64-bit PCs (x86_64)."
+    arch=
+    os_id=
+    check_system
+    archive_src=$1
+    if [ "$archive_src" = "$release" ] && [ "$arch" = aarch64 ]; then
+        archive_src=${release%sandyard-x86_64-linux.tar.gz}sandyard-aarch64-linux.tar.gz
+    fi
     command -v sha256sum >/dev/null 2>&1 ||
         die "This script needs sha256sum. Install it, then run this again. Nothing was changed."
     if [ -e "$link" ] || [ -L "$link" ]; then
@@ -315,26 +558,31 @@ add() {
     made_local=''
     made_parent=''
     made_lib=''
+    made_bin=''
+    made_link=''
     [ -e "${HOME%/}/.local" ] || [ -L "${HOME%/}/.local" ] || made_local=1
     [ -e "${lib%/*}" ] || [ -L "${lib%/*}" ] || made_parent=1
     [ -e "$lib" ] || [ -L "$lib" ] || { made_lib=1 && mkdir -p "$lib"; }
     lock
     new=
+    exchange=
     trap 'undo_add' EXIT
     trap 'exit 1' HUP INT TERM
     no_yard_runs
     (take_lock)
     nothing_older_runs
-    # Keep only the version that counts: not older ones, and not what a broken-off run has left.
-    previous=$(readlink "$lib/current" || :)
-    for old in "$lib"/v.*; do
-        if [ "${old##*/}" != "$previous" ] && ours "$old"; then drop "$old"; fi
-    done
+    # The version that counts now, through every form of link. `unknown` if it is no folder of ours.
+    before=
+    if [ -e "$lib/current" ] || [ -L "$lib/current" ]; then
+        [ -L "$lib/current" ] || die "$lib/current is not a link. Move it away first. Nothing was changed."
+        before=$(readlink -f -- "$lib/current") || before=
+        { [ "${before%/*}" = "$(readlink -f -- "$lib")" ] && ours "$before"; } || before=unknown
+    fi
 
-    # Everything happens in a new folder. The version that counts is not touched.
+    # Everything happens in a new folder. The versions that are there are not touched.
     new=$(mktemp -d "$lib/v.XXXXXXXX")
     : >"$new/.sandyard"
-    get "$1"
+    get "$archive_src"
     # Nothing is unpacked before the checksum of the whole archive is right.
     command -v sha256sum >/dev/null 2>&1 ||
         die "This script needs sha256sum. Install it, then run this again. Nothing was changed."
@@ -342,7 +590,7 @@ add() {
     sum=$(checksum "$new/archive") || sum=
     # No checksum is no match: both must be there, with the 64 characters of a checksum.
     { [ ${#expected} = 64 ] && [ "$expected" = "$sum" ]; } ||
-        die "The archive does not have the checksum in $1.sha256. Nothing was changed."
+        die "The archive does not have the checksum in $archive_src.sha256. Nothing was changed."
     # Exactly these names, each an ordinary file: no path, no link, nothing foreign.
     names=$(tar -tzf "$new/archive" | LC_ALL=C sort)
     kinds=$(tar -tvzf "$new/archive" | cut -c1 | sort -u)
@@ -352,6 +600,18 @@ add() {
     rm -- "$new/archive" "$new/archive.sha256"
     chmod 755 "$new" "$new/sandyard" "$new/sandyard-wall"
     chmod 644 "$new/LICENSE" "$new/README.md" "$new/THIRD-PARTY-LICENSES.txt" "$new/nono-needed" "$new/pixi-needed"
+    # Programs for the other processor stop here, and not at their first start after the exchange.
+    for name in sandyard sandyard-wall; do
+        kind=$(od -An -v -tx1 -N 20 "$new/$name" | tr -d ' \n')
+        case $arch:$kind in
+        x86_64:7f454c46*3e00 | aarch64:7f454c46*b700) ;;
+        *:7f454c46*b700)
+            die "This archive is for 64-bit Arm64 (aarch64), and this computer is $arch. It needs sandyard-x86_64-linux.tar.gz. Nothing was changed." ;;
+        *:7f454c46*3e00)
+            die "This archive is for 64-bit PCs (x86_64), and this computer is $arch. It needs sandyard-aarch64-linux.tar.gz. Nothing was changed." ;;
+        *:7f454c46*) die "The programs in this archive are for another processor than $arch. Nothing was changed." ;;
+        esac
+    done
     # The empty folder that becomes the root of every yard. Sandyard refuses one that differs.
     mkdir "$new/root"
     for name in dev etc home proc root run tmp usr var work; do mkdir "$new/root/$name"; done
@@ -363,21 +623,32 @@ add() {
     take_lock
     nothing_older_runs
 
+    # The command comes first, because after the exchange nothing may fail.
+    [ -d "${link%/*}" ] || made_bin=1
+    { mkdir -p "${link%/*}" && { [ -L "$link" ] || { ln -s "$target" "$link" && made_link=1; }; } &&
+        [ "$(readlink "$link")" = "$target" ]; } || die "Cannot make the link $link. Nothing was changed."
     # The exchange is one rename. Before it the old version counts, after it the new one, and
     # the programs always come from the same folder.
+    ln -s "${new##*/}" "$new/current"
     sync -f "$new"
-    rm -f -- "$lib/next"
-    ln -s "${new##*/}" "$lib/next"
-    mv -T -- "$lib/next" "$lib/current"
-    mkdir -p "${link%/*}"
-    [ -L "$link" ] || ln -s "$target" "$link"
-    [ "$(readlink -f -- "$link")" = "$(readlink -f -- "$new")/sandyard" ] ||
-        die "$link does not lead to the new program. It is in $target, which you can start."
+    exchange=1
+    mv -T -- "$new/current" "$lib/current"
+    # The new version stands. The one before stays for a yard that started during the download.
+    kept=
+    for old in "$lib"/v.*; do
+        case ${old##*/} in "${new##*/}" | "${before##*/}") continue ;; esac
+        ours "$old" || continue
+        if [ "$before" = unknown ]; then kept="$kept ${old##*/}"; continue; fi
+        drop "$old" || :
+        [ ! -e "$old" ] || say "The new version is installed, but the older one in $old could not be deleted." >&2
+    done
+    [ -z "$kept" ] ||
+        say "It is not certain which version was in use before. So these stay in $lib until the next update:$kept"
 
     say "Sandyard is installed in $lib."
     say "nono $nono_version is checked and installed beside it."
     say "pixi $pixi_version is checked and installed beside it."
-    [ -z "$previous" ] || say "Your yards, settings and logs are as before."
+    [ -z "$before" ] || say "Your yards, settings and logs are as before."
     case ":$PATH:" in
     *":${link%/*}:"*) in_path=1 ;;
     *) in_path= ;;
@@ -402,7 +673,18 @@ add() {
     esac
     [ -z "$found" ] || [ "$found" = "$link" ] ||
         say "Your shell finds another program first: $found"
-    if grep -qx 'ID=ubuntu' /etc/os-release; then
+    if [ -z "$os_id" ]; then
+        parse_os_release || os_id=
+    fi
+    # The systems that `sandyard check` accepts. An os-release that cannot be read is left to it.
+    case $os_id:$os_ver in
+    : | arch:* | omarchy:* | debian:13 | ubuntu:24.04 | ubuntu:26.04) ;;
+    *)
+        say "This system is not supported, so no yard starts here. Sandyard runs on Arch, Omarchy, Debian 13, Ubuntu 24.04 and Ubuntu 26.04."
+        return 0
+        ;;
+    esac
+    if [ "$os_id" = ubuntu ]; then
         if [ "$cmd" = sandyard ]; then
             say "Then run 'sandyard setup', also after every update. It asks for your password."
         elif [ -n "$cmd" ]; then
@@ -438,12 +720,16 @@ stop_look() {
 }
 
 # Shows what `sandyard delete --dry-run` says about the yard $1. That looks for work as `delete`
-# does, and deletes and changes nothing. It runs beside the script, so that a signal is seen at once.
+# does, and deletes nothing. It changes nothing but the name of a first yard whose run ended suddenly. It runs beside the script, so that a signal is seen at once.
 look() {
     status=0
+    case $1 in
+    -*) set -- "--yard=$1" ;;
+    *) set -- --yard "$1" ;;
+    esac
     # shellcheck disable=SC2016  # The inner shell expands them.
     timeout -k 5 "${SANDYARD_LOOK_SECONDS:-120}" \
-        sh -c 'echo "$$"; exec "$0" delete --dry-run --yard "$1"' "$lib/current/sandyard" "$1" \
+        sh -c 'echo "$$"; exec "$0" delete --dry-run "$@"' "$lib/current/sandyard" "$@" \
         </dev/null >"$lib/look" 2>&1 9<&- &
     looking=$!
     wait "$looking" || status=$?
@@ -466,7 +752,12 @@ look() {
 # Lists the yards with what is in them, and what is left of others. Sets yards_left if there are any.
 show_yards() {
     for yard in "$data"/yards/*/ "$data"/yards/.tmp-*/; do
-        [ -d "$yard" ] || continue
+        if [ ! -d "$yard" ]; then
+            # Only the pattern itself, when no name has its form. Otherwise a folder has gone or has
+            # a new name, and what it holds was not shown.
+            case $yard in "$data/yards/*/" | "$data/yards/.tmp-*/") continue ;; esac
+            die "The yards changed while this script looked into them. Run this again."
+        fi
         [ -n "$yards_left" ] || say "In $data/yards:"
         yards_left=1
         yard=${yard%/}
@@ -478,11 +769,44 @@ show_yards() {
         elif [ "$rest" = "$name" ]; then
             say "$name:"
             look "$name"
+        elif [ -e "$yard/entered" ] || [ -L "$yard/entered" ]; then
+            # A first run that ended suddenly: its command may have worked in it. The look gives it
+            # its name, as every command of Sandyard does.
+            say "$rest:"
+            look "$rest"
         else
             say "$rest: a rest of a yard, from a command that did not finish. It can hold a sign-in."
-            say "  'sandyard delete --yard $rest' deletes it."
+            case $rest in
+            -*) say "  'sandyard delete --yard=$rest' deletes it." ;;
+            *) say "  'sandyard delete --yard $rest' deletes it." ;;
+            esac
         fi
     done
+}
+
+# Refuses when a yard has come, gone, run or been replaced since the look began.
+same_yards() {
+    { now=$(yards_now) && [ "$now" = "$shown" ]; } ||
+        die "The yards changed while this script looked into them. Run this again."
+}
+# The folders of the yards. One whose first run ended suddenly has the name that the look gives it.
+yards_now() {
+    [ -d "$data/yards" ] || return 0
+    names=$(ls -A -- "$data/yards") || return 1
+    rows=$(printf '%s\n' "$names" | while IFS= read -r name; do
+        yard=$data/yards/$name
+        [ -d "$yard" ] || continue
+        if [ -e "$yard/entered" ] || [ -L "$yard/entered" ]; then name=${name#.tmp-}; fi
+        # Giving a first run its final name keeps the same folder. A later
+        # run writes its name into the lock, even if it has ended already.
+        folder=$(stat -c '%d:%i' -- "$yard") || exit 1
+        stamp=none
+        if [ -e "$yard/.lock" ] || [ -L "$yard/.lock" ]; then
+            stamp=$(LC_ALL=C stat -c '%d:%i:%y' -- "$yard/.lock") || exit 1
+        fi
+        printf '%s %s %s\n' "$folder" "$stamp" "$name"
+    done) || return 1
+    printf '%s\n' "$rows" | LC_ALL=C sort
 }
 
 # Once, before anything goes.
@@ -501,14 +825,25 @@ ask_to_go_on() {
 }
 
 remove() {
+    removed_setup=
     yards_left=
     looking=
+    found=
     if [ -e "$lib" ] || [ -L "$lib" ]; then
+        found=1
         lock
+        # Read before anything goes, because without it nothing could be put back.
+        was=
+        if [ -e "$lib/current" ] || [ -L "$lib/current" ]; then
+            was=$(readlink "$lib/current") ||
+                die "Cannot read the link $lib/current, so nothing was removed. If it is not a link, move it away. Then run this again."
+        fi
         trap 'stop_look; exit 1' HUP INT TERM
         no_yard_runs
         (take_lock)
+        shown=$(yards_now) || die "Cannot read $data/yards."
         show_yards
+        same_yards
         [ -z "$yards_left" ] || ask_to_go_on
     fi
     if administrator_part && [ -n "$keep" ]; then
@@ -516,25 +851,42 @@ remove() {
         say "To take it away later, install Sandyard again and remove it without --keep-administrator-files."
     elif administrator_part; then
         program=$lib/current/sandyard
-        [ -x "$program" ] ||
+        { [ -n "$found" ] && [ -x "$program" ]; } ||
             die "Sandyard setup has files in folders of the administrator. Install Sandyard again, then remove it."
+        # The last look before anything is changed. The lock of the stores stays taken from here on,
+        # so that no command starts on them.
+        no_yard_runs
+        take_lock
+        same_yards
         say "Sandyard setup has put programs and a rule into folders of the administrator."
         say "Taking them away needs your password. It does so for every user of this computer."
         # The program takes the rule and its programs away together.
-        "$program" setup --remove || :
+        "$program" setup --remove 7<&- 9<&- || :
         ! administrator_part ||
             die "The administrator's files are still there (see above), so nothing of yours was removed. Run this again and give your password.
 Without administrator rights, or to leave these files for other users, remove only your own Sandyard: sh install.sh --remove --keep-administrator-files"
+        removed_setup=1
+    fi
+    # Without the folder there was no lock to take. What appears now is an installation that runs
+    # beside this, and it stays.
+    if [ -z "$found" ]; then
+        say "Sandyard is not installed in $lib, so nothing of it was removed."
+        [ ! -L "$link" ] || say "The link $link stays."
+        return 0
     fi
     if [ -d "$lib" ]; then
         # Without `current` no new command starts. Then look for one that started a moment ago.
-        was=$(readlink "$lib/current" || :)
         # A yard that is found, or a signal, ends the script here and puts `current` back.
-        trap 'trap "" HUP INT TERM; [ -z "$was" ] || ln -sfn "$was" "$lib/current"' EXIT
+        trap 'trap "" HUP INT TERM
+              [ -z "$was" ] || ln -sfn "$was" "$lib/current"
+              [ -z "$removed_setup" ] || say "The administrator files have gone. Run sh install.sh --remove again to finish, or run sandyard setup to use Sandyard again." >&2' EXIT
         trap 'exit 1' HUP INT TERM
         rm -f -- "$lib/current"
-        (no_yard_runs)
+        wait_for_exit=0
+        if [ -n "$removed_setup" ] && [ -n "${store_held-}" ]; then wait_for_exit=11; fi
+        (no_yard_runs "$wait_for_exit")
         (take_lock)
+        same_yards
         trap - EXIT
     fi
     # Before the version folders, so that a removal that is cut short leaves no link to nothing.

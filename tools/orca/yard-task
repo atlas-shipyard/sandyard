@@ -1,0 +1,554 @@
+#!/usr/bin/python3 -IB
+"""One task of Orca in a yard of Sandyard. See docs/orca.md, "Give a yard a task from Orca".
+
+  yard-task "TASK"      for a coordinator, in an Orca terminal, in the folder of the project: makes the task, opens a terminal for
+                        it and hands it over. It does not wait
+  yard-task --serve TASK_ID --project FOLDER
+                        runs in that terminal: starts `sandyard task`, asks Orca every 2 seconds if the task still stands, stops
+                        the yard when it does not, and writes a report for you. The same command again never starts a second
+                        yard. It only finishes a report that was cut off
+
+The coordinator is not told how a task ended.
+
+One setting, optional, in ~/.config/yard-task/settings.toml:
+  task = ["--time-limit", "2h", "claude", "--", "-p", "{TASK}"]  the words after `sandyard task`
+A task keeps the words that it was made with.
+
+What it keeps is in ~/.local/state/yard-task, one folder for each time that a task was handed over."""
+import ctypes, fcntl, json, os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, tomllib
+from pathlib import Path
+
+ASK_EVERY = 2.0             # seconds from one question to the next
+ANSWER_WITHIN = 10.0        # then the question is given up. Doubled after each one that hangs, at most to the next number
+ANSWER_AT_MOST = 60.0
+NOT_THERE = 3               # so many times in a row Orca must say that it has no such task
+SILENCE = 60.0              # after that, the terminal says that Orca does not answer
+HANDED_WITHIN = 60.0        # from the start of the terminal until the task is handed to it
+LIST_WITHIN = 30.0          # for `sandyard ls`, which says what kind of yard it was
+STOP_WITHIN = 45.0          # until `sandyard task` has written its report after this script was killed
+
+# A task that still stands, and one that has ended. Every other word is no clear answer.
+STANDS = ("pending", "dispatched")
+ENDED = ("completed", "failed", "circuit_broken")
+NO_SUCH_TASK = ("task_not_found", "dispatch_not_found")
+# After these nobody knows if Orca has done what it was asked.
+NOT_SURE = ("runtime_unavailable", "remote_runtime_unavailable", "runtime_timeout", "invalid_runtime_response", "delivery_in_progress",
+            "operation_unknown", "retry_not_replayable")
+
+ENDS = ("with-commits", "without-commits", "command-failed", "not-started", "stopped", "limit", "not-known")
+FACTS = {name: None for name in ("schema_version", "yard", "run", "end", "limit", "memory_cause", "exit_code", "signal", "started_at", "ended_at",
+                                 "duration_ms", "commits", "files_changed", "blocked_connections", "blocked_connections_more")}
+FACTS["not_committed"] = ("files", "files_more", "hidden", "nested", "unfinished", "ignored")
+FACTS["other_yards"] = ("yards", "files", "not_known")
+
+signals = []                # those that this script got
+notes_failed = False
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(number, lambda got, _: signals.append(got))
+
+
+def say(text):
+    """For the person at the terminal. The terminal may be gone."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def base(variable, usual):
+    given = os.environ.get(variable, "")
+    return (Path(given) if given.startswith("/") else Path.home() / usual) / "yard-task"
+
+
+def has_time_limit(words):
+    """Before the first "--", in a form that `sandyard task` takes. The start finds everything else that is wrong with the words."""
+    for word, after in zip(words, [*words[1:], ""]):
+        name, equals, value = word.partition("=")
+        if word == "--":
+            break
+        if name == "--time-limit":
+            found = re.fullmatch(r"([0-9]{1,15})(s|secs?|m|mins?|h|hrs?)", (value if equals else after).strip().lower())
+            return found is not None and int(found[1]) > 0
+    return False
+
+
+def settings():
+    """The words after `sandyard task`. Whatever is not surely right ends this script before anything starts."""
+    words = ["--time-limit", "2h", "claude", "--", "-p", "{TASK}"]
+    path = base("XDG_CONFIG_HOME", ".config") / "settings.toml"
+    try:
+        with open(path, "rb") as file:
+            about = os.fstat(file.fileno())
+            if about.st_uid != os.getuid() or stat.S_IMODE(about.st_mode) & 0o022:
+                sys.exit(f"Refused: others can write {path}.")
+            given = tomllib.load(file)
+    except FileNotFoundError:
+        given = {}
+    except (OSError, ValueError) as error:
+        sys.exit(f"Refused: {path} cannot be read: {error}")
+    if unknown := given.keys() - {"task"}:
+        sys.exit(f"Refused: {path} has the unknown name {sorted(unknown)[0]!r}.")
+    words = given.get("task", words)
+    if not isinstance(words, list) or not all(isinstance(word, str) for word in words) or words.count("{TASK}") != 1:
+        sys.exit(f"Refused: task in {path} must be a list of words, one of them \"{{TASK}}\".")
+    if not has_time_limit(words):
+        sys.exit(f"Refused: task in {path} needs a time limit such as \"--time-limit\", \"2h\" before the first \"--\".")
+    return words
+
+
+def made_with(task):
+    """(text, words) from the time when the task was made."""
+    path = base("XDG_STATE_HOME", ".local/state") / f"{task}.json"
+    try:
+        made = json.loads(path.read_text())
+        text, words = made["text"], made["task"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        # It may have run already, for example with an older script. So this advises no second task.
+        sys.exit(f"Refused: nobody knows what {task} was made with: {error!r}. Its settings were not saved. Look at its report or its run "
+                 f"first: {path.parent}/DISPATCH/report.txt or sandyard log. This names the DISPATCH: orca-ide orchestration dispatch-show "
+                 f"--task {task}. This ends the task in Orca: orca-ide orchestration worker-stop --dispatch DISPATCH")
+    return text, words
+
+
+def program(name):
+    return shutil.which(name) or sys.exit(f"Refused: there is no command {name}.")
+
+
+class Orca:
+    """One question or order to Orca, which does not hold up anything else."""
+
+    def __init__(self, *words, limit=ANSWER_WITHIN):
+        self.out, self.child, self.late = tempfile.TemporaryFile(), None, False
+        self.until = time.monotonic() + limit
+        try:
+            self.child = subprocess.Popen(["orca-ide", *words, "--json"], stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.DEVNULL,
+                                          start_new_session=True)
+        except OSError:
+            pass                    # Orca is being replaced just now. That is no answer, too
+
+    def over(self):
+        if self.child and self.child.poll() is None:
+            if time.monotonic() < self.until:
+                return False
+            self.late = True
+            self.end()
+        return True
+
+    def end(self):
+        if self.child and self.child.poll() is None:
+            os.killpg(self.child.pid, signal.SIGKILL)
+            self.child.wait()
+
+    def answer(self):
+        """What Orca said, or None when that was no answer."""
+        self.out.seek(0)
+        try:
+            found = json.loads(self.out.read())
+        except ValueError:
+            return None
+        return found if isinstance(found, dict) and isinstance(found.get("ok"), bool) else None
+
+    @classmethod
+    def ask(cls, *words, limit=ANSWER_WITHIN):
+        one = cls(*words, limit=limit)
+        while not one.over():
+            time.sleep(0.02)
+        return one.answer()
+
+
+def code_of(answer):
+    error = (answer or {}).get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "unknown"
+
+
+def dispatch_in(answer):
+    """The dispatch of the task, "none" when Orca says that there is none, or None when that was no clear answer."""
+    if not answer:
+        return None
+    if not answer["ok"]:
+        return "none" if code_of(answer) in NO_SUCH_TASK else None
+    result = answer.get("result")
+    if not isinstance(result, dict) or "dispatch" not in result:
+        return None
+    found = result["dispatch"]
+    if found is None:
+        return "none"
+    clear = isinstance(found, dict) and isinstance(found.get("id"), str) and re.fullmatch(r"\w{1,64}", found["id"])
+    return found if clear and found.get("status") in STANDS + ENDED else None
+
+
+class Standing:
+    """Does the task still stand? No answer is never a no: an Orca that starts anew must not end the work."""
+
+    def __init__(self, dispatch):
+        self.dispatch, self.none = dispatch, 0
+
+    def take(self, answer):
+        """True, None for "not known", or why it does not stand any more."""
+        found = dispatch_in(answer)
+        if found is None:
+            self.none = 0                                       # Orca may have started anew since then, so the count does too
+            return None
+        if found == "none":
+            self.none += 1
+            return "Orca does not know the task any more" if self.none >= NOT_THERE else None
+        self.none = 0
+        if found["id"] != self.dispatch:
+            return "Orca has handed the task to somebody else"
+        return True if found["status"] in STANDS else "the task has ended in Orca"
+
+
+def keep(path, text):
+    """Whole or not at all, also when the computer stops in the middle."""
+    new = path.with_name(path.name + ".new")
+    with open(new, "w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(new, path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+
+
+def note(folder, what, **more):
+    global notes_failed
+    try:
+        with open(folder / "notes.jsonl", "a") as file:
+            file.write(json.dumps({"at": time.time(), "what": what, **more}) + "\n")
+    except OSError:
+        if not notes_failed:
+            say("This script could not save all its notes. Its account of what it did may be incomplete.")
+            notes_failed = True
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# For the coordinator
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+
+def need(answer, what):
+    if not answer or not answer["ok"]:
+        sys.exit(f"Orca did not {what}: {code_of(answer) if answer else 'no answer'}")
+    return answer["result"]
+
+
+def start(text):
+    words = settings()
+    program("orca-ide"), program("sandyard")
+    if len(text.encode()) > 100_000 or "\0" in text:
+        sys.exit("Refused: the text of the task is too long.")
+    project = Path.cwd()
+    # Orca knows the caller by the terminal or the chat that it runs in.
+    create = ("orchestration", "task-create", "--spec", text, "--task-title", "Task in a yard")
+    made = Orca.ask(*create, limit=ANSWER_AT_MOST)
+    if made and code_of(made) == "run_required":                # the first task of this coordinator
+        need(Orca.ask("orchestration", "run-create", "--objective", "Tasks in yards", limit=ANSWER_AT_MOST), "begin a run")
+        made = Orca.ask(*create, limit=ANSWER_AT_MOST)
+    task = need(made, "make the task")["taskId"]
+    if not re.fullmatch(r"task_\w{1,64}", task):
+        sys.exit("Orca gave the task a name that is not known here.")
+    texts = base("XDG_STATE_HOME", ".local/state")
+    texts.mkdir(parents=True, exist_ok=True)
+    keep(texts / f"{task}.json", json.dumps({"text": text, "task": words}))
+    command = shlex.join([str(Path(__file__).resolve()), "--serve", task, "--project", str(project)])
+    terminal = need(Orca.ask("terminal", "create", "--worktree", f"path:{project}", "--title", "yard", "--keep-open", "--command", command,
+                             limit=ANSWER_AT_MOST), "open a terminal")
+    handle = terminal["terminal"]["handle"]
+    given = Orca.ask("orchestration", "dispatch", "--task", task, "--to", handle, limit=ANSWER_AT_MOST)
+    if given and not given["ok"] and code_of(given) not in NOT_SURE + ("unknown",):
+        need(given, "hand over the task")
+    dispatch = dispatch_in(given)
+    if not isinstance(dispatch, dict):
+        # The terminal can already be working even if the answer was lost.
+        dispatch = dispatch_in(Orca.ask("orchestration", "dispatch-show", "--task", task))
+        if not isinstance(dispatch, dict) or dispatch.get("assignee_handle") != handle:
+            sys.exit(f"Orca may already have handed over {task}. Before starting another task, check with "
+                     f"orca-ide orchestration dispatch-show --task {task}")
+    report = texts / dispatch["id"] / "report.txt"
+    if dispatch["status"] in ENDED:
+        print(f"The task {task} was handed over and has already ended in Orca. Look for its report in {report}.")
+        return 0
+    print(f"The task {task} is handed to Orca, and its yard is starting. "
+          "Only the owner learns how it ends, and no message about it comes to you. Do not wait for it.")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# In the terminal of the task
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+
+def handed_over(task):
+    """The dispatch of this task to this terminal. Somebody else's is refused before anything starts."""
+    mine = [(name, os.environ.get(variable)) for name, variable in (("assignee_handle", "ORCA_TERMINAL_HANDLE"), ("assignee_pane_key", "ORCA_PANE_KEY"))]
+    until, found = time.monotonic() + HANDED_WITHIN, None
+    while time.monotonic() < until and not signals:
+        found = dispatch_in(Orca.ask("orchestration", "dispatch-show", "--task", task))
+        if isinstance(found, dict) and any(value and found.get(name) == value for name, value in mine):
+            return found
+        time.sleep(0.5)
+    sys.exit("Refused: Orca did not answer." if found is None else "Refused: this task is not handed to this terminal.")
+
+
+def dies_with(parent):
+    """In the new program, before it begins: when this script is killed, the kernel asks `sandyard task` to end, and that stops the yard."""
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+
+    def last():
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(number, signal.SIG_DFL)
+        if prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:        # 1 is PR_SET_PDEATHSIG
+            os._exit(1)
+    return last
+
+
+def work(folder, text, task, dispatch, project, words):
+    """Runs `sandyard task` to its end. What it asked for and saw is in the notes."""
+    command = [program("sandyard"), "task", "--project", str(project), *(text if word == "{TASK}" else word for word in words)]
+    settings()                                                  # the hand-over took its time, and the file can have changed
+    keep(folder / "begun", "")                                  # from here on, no second yard for this dispatch
+    with open(folder / "sandyard.out", "xb") as out, open(folder / "sandyard.err", "xb") as err:
+        # The child's stdout keeps this lock after the monitor dies, until the last write.
+        fcntl.flock(out, fcntl.LOCK_EX)
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True, preexec_fn=dies_with(os.getpid()))
+    note(folder, "started", pid=child.pid)
+    say("A yard is starting for the task. This terminal shows neither the start nor the work.")
+    standing, why, question = Standing(dispatch), None, None
+    limit, following, heard, silent = ANSWER_WITHIN, time.monotonic() + ASK_EVERY, time.monotonic(), False
+    while child.poll() is None:
+        now = time.monotonic()
+        if signals and not why:
+            why = f"this script got the signal {signals[0]}, for example because its terminal was closed"
+            child.send_signal(signal.SIGTERM)
+            note(folder, "stop", why=why)
+        if question and question.over():
+            state = standing.take(question.answer())
+            limit = min(limit * 2, ANSWER_AT_MOST) if question.late else ANSWER_WITHIN
+            question = None
+            if isinstance(state, str) and not why:
+                why = state
+                child.send_signal(signal.SIGTERM)
+                note(folder, "stop", why=why)
+            if state is not None:
+                if silent:
+                    say("Orca answers again.")
+                    note(folder, "answers")
+                heard, silent = now, False
+        if not silent and not why and now - heard > SILENCE:
+            silent = True
+            say("Orca does not answer. The task goes on, at the latest until its time limit.")
+            note(folder, "silence")
+        if not why and not question and now >= following:
+            question, following = Orca("orchestration", "dispatch-show", "--task", task, limit=limit), now + ASK_EVERY
+        time.sleep(0.05)
+    if question:
+        question.end()
+    note(folder, "ended", code=child.returncode)
+
+
+def facts_in(folder):
+    """The report of `sandyard task` as one line, with the known facts only, and as a dictionary. (None, {}) when it is not surely one."""
+    def plain(value, name):
+        if value is None or isinstance(value, (bool, int)):
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+            return value
+        raise ValueError(name)
+    try:
+        text = (folder / "sandyard.out").read_bytes().decode("ascii")
+        given = json.loads(text)
+        if not text.endswith("\n") or text.count("\n") != 1 or given["schema_version"] != 1 or given["end"] not in ENDS:
+            return None, {}
+        facts = {}
+        for name, value in given.items():
+            if name in FACTS and FACTS[name] and value is not None:
+                facts[name] = {inner: plain(value[inner], inner) for inner in value if inner in FACTS[name]}
+            elif name in FACTS:
+                facts[name] = plain(value, name)
+        return (json.dumps(facts, separators=(",", ":")), facts) if facts.keys() == FACTS.keys() else (None, {})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, {}
+
+
+def refused_in(folder):
+    """Without a report, this line of `sandyard task` says that it has started nothing, for example because an option does not exist."""
+    try:
+        said = (folder / "sandyard.err").read_text(errors="replace")
+        return bool(re.search(r"^sandyard: refused: [a-z0-9-]{1,64}$", said, re.M)) and not (folder / "sandyard.out").read_bytes()
+    except OSError:
+        return False
+
+
+def end_in(facts):
+    """The end that `sandyard task` saw, or None. Without one the yard may still run. "not-known" with a time is an end, too: only its result
+    is not known, for example because the commits could not be counted."""
+    return None if facts.get("end") == "not-known" and not facts["ended_at"] else facts.get("end")
+
+
+def copy_unconfirmed(facts):
+    """After an undo or another run, the name can still match but every fact about the work is missing."""
+    return all(facts.get(key) is None for key in ("commits", "files_changed", "not_committed", "other_yards"))
+
+
+def words_about(line, facts):
+    where = f"the yard {facts['yard']}" if facts.get("yard") else "a yard"
+    end = (f"The task in {where} has ended: {end_in(facts)}." if end_in(facts) else
+           f"It is not known if the task in {where} has ended. The yard may still run, at the latest until its time limit.")
+    if end_in(facts) == "not-known":
+        end += " The run is over, but its result could not be established, for example because its commits could not be counted."
+    if facts.get("yard") and end_in(facts) not in (None, "not-started") and copy_unconfirmed(facts):
+        end += " Sandyard could not confirm that the yard still has the copy of this task."
+    return (f"{end}\n\n"
+            f"What Sandyard saw from outside the yard:\n{line or 'It gave no report that can be read.'}\n\n"
+            "These are facts and no review. \"with-commits\" does not mean that the work is right. Nothing has been reviewed or landed.")
+
+
+def place_of(project, yard):
+    """The options that name the copy of the task. A yard has a copy for each worktree, so its name alone can lead to another one."""
+    return f"--project={shlex.quote(str(project))} --yard={yard}"
+
+
+def takes_a_command(facts):
+    """Only a yard without one of Sandyard's agents starts again with a plain command. So `sandyard ls` must say that this is one. With the
+    name of a yard that is not there, `sandyard run` would make a new one. `commits` can be null, for example with new commits on two
+    branches. Then another fact must still identify the work."""
+    if facts.get("commits") == 0 or copy_unconfirmed(facts) or not facts.get("yard") or end_in(facts) in (None, "not-started") or signals:
+        return False
+    try:
+        # Without `program`, which would end this script here, before its report, when `sandyard` is gone.
+        seen = subprocess.run(["sandyard", "ls", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=LIST_WITHIN)
+        yards = [yard for yard in json.loads(seen.stdout)["yards"] if yard["yard"] == facts["yard"]]
+        # Without a project, nobody could read what the yard is.
+        return seen.returncode == 0 and len(yards) == 1 and yards[0]["agent"] is None and isinstance(yards[0]["project"], str)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
+def how_to_test(place):
+    """Fixed words: whoever tests the work outside runs the agent's code with the rights of the owner."""
+    inside = (f"To test the work, run the tests inside its yard: sandyard run {place} -- TEST COMMAND. At its end, Sandyard lists the commits above "
+              f"the base, if there are any: compare them with sandyard diff {place}. An empty or missing list does not tell which commit was "
+              "tested. ") if place else ""
+    return inside + "Do not run the agent's code outside the yard before somebody has reviewed it, also not in a scratch folder."
+
+
+def asked_for(folder):
+    """What this script did to end the yard, from its notes, so also after it was killed. How the yard ended is for the facts to say."""
+    notes = {}
+    try:
+        lines = (folder / "notes.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            one = json.loads(line)
+            notes[one["what"]] = one
+        except (ValueError, KeyError, TypeError):
+            pass                                                # cut off by a kill
+    if "stop" in notes:
+        return f"This script asked for a stop: {notes['stop'].get('why')}.\n"
+    return "" if "ended" in notes else "This script has recorded no end. If it was killed, that asks `sandyard task` for a stop too.\n"
+
+
+def for_a_person(folder, line, facts, project, testable):
+    text = words_about(line, facts) + "\n\n" + asked_for(folder)
+    if not end_in(facts):
+        if facts.get("run"):
+            text += f"Look with `sandyard ls` if a yard still runs. Its time limit ends it, and so does `sandyard stop --run={facts['run']}`.\n"
+        else:
+            text += "Find the original run in `sandyard ls --json` and use `sandyard stop --run=ID` only if you are sure it is the same run.\n"
+    try:
+        said = (folder / "sandyard.err").read_text(errors="replace").splitlines()
+    except OSError:
+        said = []
+    text += "".join(f"{seen}\n" for seen in said[-10:] if re.fullmatch(r"[ -~]{1,200}", seen))
+    if facts.get("yard") and facts["end"] != "not-started":
+        text += f"To read the work: sandyard diff {place_of(project, facts['yard'])}\n"
+    if facts.get("end") != "not-started":                       # also without a readable report or a count: there may be work
+        text += how_to_test(place_of(project, facts["yard"]) if testable else None) + "\n"
+    keep(folder / "report.txt", text)
+
+
+def hold(task, dispatch):
+    """Nobody but a person learns of the end. So this script stays, because Orca would tell the coordinator about a worker that is gone."""
+    if signals:                                                 # the terminal is gone, or somebody at it wants no more
+        return 0
+    say("Nothing was told to Orca.")
+    standing, following, told = Standing(dispatch), 0.0, False
+    while not signals:
+        if time.monotonic() >= following:
+            if isinstance(standing.take(Orca.ask("orchestration", "dispatch-show", "--task", task)), str):
+                break
+            if not told:
+                say(f"This terminal waits until you end the task there: orca-ide orchestration worker-stop --dispatch {dispatch}")
+            told, following = True, time.monotonic() + 10 * ASK_EVERY
+        time.sleep(0.1)
+    return 0
+
+
+def still_writing(folder):
+    try:
+        with open(folder / "sandyard.out", "rb") as out:
+            fcntl.flock(out, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def serve(task, project):
+    settings()                                                  # nothing starts while the file is not surely right
+    program("orca-ide"), program("sandyard")
+    if not re.fullmatch(r"task_\w{1,64}", task):
+        sys.exit("Refused: this is no task of Orca.")
+    text, words = made_with(task)
+    given = handed_over(task)
+    dispatch, folder = given["id"], base("XDG_STATE_HOME", ".local/state") / given["id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = open(folder / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Refused: this command runs already for the same task.")
+    if (folder / "begun").exists():
+        until = time.monotonic() + STOP_WITHIN
+        while (still_writing(folder) or not facts_in(folder)[0] and not refused_in(folder)) and time.monotonic() < until and not signals:
+            time.sleep(0.2)                                     # `sandyard task` was asked to end, and may still be doing it
+        if still_writing(folder):
+            sys.exit("Sandyard is still preparing the report. Give the same command again later to finish it.")
+    elif given["status"] not in STANDS:
+        sys.exit("Refused: this task has ended.")
+    else:
+        work(folder, text, task, dispatch, project, words)
+    line, facts = facts_in(folder)
+    if refused_in(folder):
+        facts = {"end": "not-started"}
+    testable = takes_a_command(facts)
+    if not (folder / "report.txt").exists():
+        try:
+            for_a_person(folder, line, facts, project, testable)
+        except OSError:
+            sys.exit("Could not save the report. Give the same command again later to finish it.")
+    say(("The task is over." if end_in(facts) else "It is not known if the task has ended, and its yard may still run.") +
+        f" The report for you is in {folder}/report.txt")
+    return hold(task, dispatch)
+
+
+def main(words):
+    os.umask(0o077)
+    if len(words) == 4 and words[0] == "--serve" and words[2] == "--project":
+        return serve(words[1], Path(words[3]))
+    if len(words) != 1 or not words[0].strip() or words[0].startswith("-"):
+        sys.exit("Usage: yard-task \"TASK\"   (in an Orca terminal, in the folder of the project)\n\n"
+                 "When the task ran a command of its own and has ended, the copy is confirmed, `commits` is not 0, and `sandyard ls` names its yard clearly:\n" +
+                 how_to_test(place_of("FOLDER", "NAME")) +
+                 "\n\nIn every other case (your report leaves this out when the task did not start):\n" + how_to_test(None))
+    return start(words[0])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

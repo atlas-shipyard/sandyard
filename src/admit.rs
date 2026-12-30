@@ -39,21 +39,26 @@ fn record_name(layout: &YardLayout) -> SandyardResult<String> {
 pub fn read_admissions(layout: &YardLayout) -> SandyardResult<BTreeMap<String, Vec<String>>> {
     let name = record_name(layout)?;
     let dir = anchor(&layout.yard_dir)?;
-    read_record(&dir, &name).map_err(|e| record_error(layout, e))
+    read_record(&dir, &name).map_err(|e| record_error(layout, &name, e))
 }
 
-fn record_error(layout: &YardLayout, e: Refusal) -> Refusal {
-    let path = layout.copy_dir.with_added_extension("admitted");
+fn record_error(layout: &YardLayout, name: &str, e: Refusal) -> Refusal {
+    let path = layout.yard_dir.join(name);
+    let next = if name.starts_with('.') {
+        "This is an earlier record. Check each commit for those contents before landing."
+    } else {
+        "Only if the copy still exists and the file is still untracked, ask the agent to move \
+         its file aside. Then you can admit yours again."
+    };
     refuse(format!(
         "Cannot use the admission record {path:?} ({})",
         e.message
     ))
     .with_hint(format!(
-        "First run the command again. If the record stays damaged, Sandyard cannot tell any more whether \
-         the agent has changed the files that you admitted. Look at them in the agent's copy {:?}, also \
-         at those that Git ignores, and save what you want to keep in a folder of your own. Only then \
-         delete the record, ask the agent to rename or delete these files in its copy, and admit yours \
-         again.",
+        "If the yard was deleted, these steps no longer apply. Otherwise check the record again. \
+         If the copy {:?} still exists, check the admitted files, including ignored ones. \
+         Save any edits outside the yard. Only if the record is still damaged, move it out of the yard. \
+         Without it Sandyard may no longer warn about admitted contents in commits. {next}",
         layout.copy_dir
     ))
 }
@@ -80,6 +85,62 @@ fn read_record(dir: &File, name: &str) -> SandyardResult<Records> {
         }
     }
     Ok(records)
+}
+
+/// Keep the superseded checksums in the same private record format. They are evidence for
+/// warnings only, never permission to overwrite a file or to discard it as the owner's work.
+pub(crate) fn remember(state: &File, layout: &YardLayout, old: &Records) -> SandyardResult<()> {
+    if old.is_empty() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(old).map_err(refuse)?;
+    let name = format!(".{}-{}", record_name(layout)?, digest(&bytes));
+    let damaged = |e| record_error(layout, &name, e);
+    if yards::optional(state, &name).map_err(damaged)?.is_some() {
+        if read_record(state, &name).map_err(damaged)? != *old {
+            return Err(damaged(refuse(
+                "The earlier admission record does not match its name.",
+            )));
+        }
+    } else {
+        publish(state, state, &name, &bytes, false, || Ok(()))?;
+    }
+    sync_dir(state)
+}
+
+/// For reports only. Keep the current digests first so that a replacement
+/// between the two locks of `diff` still changes the list, even with the same historical matches.
+pub(crate) fn for_warnings(layout: &YardLayout) -> SandyardResult<Records> {
+    with_history(layout, read_admissions(layout)?)
+}
+
+/// Only the names in this copy's record count by name. Keep the same combined
+/// list of checksums as the handover, including every earlier admission.
+pub(crate) fn warning_records(layout: &YardLayout) -> SandyardResult<(Records, Records)> {
+    let current = read_admissions(layout)?;
+    let all = with_history(layout, current.clone())?;
+    Ok((current, all))
+}
+
+fn with_history(layout: &YardLayout, mut all: Records) -> SandyardResult<Records> {
+    let state = anchor(&layout.yard_dir)?;
+    let prefix = format!(".{}-", record_name(layout)?);
+    for name in yards::names(&state)? {
+        let Some(expected) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let damaged = |e| record_error(layout, &name, e);
+        let old = read_record(&state, &name).map_err(damaged)?;
+        if old.is_empty() || digest(&serde_json::to_vec(&old).map_err(refuse)?) != expected {
+            return Err(damaged(refuse(
+                "The earlier admission record does not match its name.",
+            )));
+        }
+        for (key, hashes) in old {
+            all.entry(key).or_default().extend(hashes);
+        }
+    }
+    Ok(all)
 }
 
 fn changed() -> Refusal {
@@ -356,9 +417,10 @@ fn install(state: &File, layout: &YardLayout, key: &str, data: &[u8]) -> Sandyar
         return Err(changed());
     }
 
+    let record = record_name(layout)?;
     let save = |records: &Records| {
         let bytes = serde_json::to_vec(records).map_err(refuse)?;
-        publish(state, state, &record_name(layout)?, &bytes, true, || Ok(()))?;
+        publish(state, state, &record, &bytes, true, || Ok(()))?;
         sync_dir(state)
     };
     // On a retry the copy may hold either digest from the interrupted operation. Only
@@ -370,8 +432,14 @@ fn install(state: &File, layout: &YardLayout, key: &str, data: &[u8]) -> Sandyar
     {
         pending.push(hash.clone());
     }
+    if let Some(earlier) = records.get(key)
+        && earlier.iter().any(|hash| hash != &new)
+    {
+        let previous = Records::from([(key.to_owned(), earlier.clone())]);
+        remember(state, layout, &previous)?;
+    }
     records.insert(key.into(), pending);
-    save(&records).map_err(|e| record_error(layout, e))?;
+    save(&records).map_err(|e| record_error(layout, &record, e))?;
     #[cfg(test)]
     tests::interrupt("prepared");
     publish(state, &dest, name, data, old.is_some(), || {
@@ -386,7 +454,8 @@ fn install(state: &File, layout: &YardLayout, key: &str, data: &[u8]) -> Sandyar
     tests::interrupt("published");
     records.insert(key.into(), vec![new]);
     // Persist the destination rename before dropping the old checksum.
-    let finish = sync_dir(&dest).and_then(|_| save(&records).map_err(|e| record_error(layout, e)));
+    let finish =
+        sync_dir(&dest).and_then(|_| save(&records).map_err(|e| record_error(layout, &record, e)));
     finish.map_err(|mut e| {
         e.message = format!(
             "The agent can read and send this file to allowed servers, but finalizing admission failed. {}",

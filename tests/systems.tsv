@@ -1,0 +1,35 @@
+# Shared system table read by Rust tests (check and run) and packaging/install.sh tests.
+# For 64-bit PC rows (pc-arch through pc-fedora-41) and PC install.sh cases, the expected
+# answers were observed before Arm64 support was added (including where check, run before sign-in,
+# and install.sh differ on unsupported PCs). For pc-32bit-on-64bit and pc-i686, check and run
+# cannot occur in a 64-bit base binary and come from synthetic SystemFacts.
+# Columns (tab-separated):
+# case_name	os_release (\n,\t)	machine	page_size	is_32bit	check_default	run_before_signin_default	install_default	arm64_on	found	kernel
+pc-arch	ID=arch	x86_64	4096	0	pass	sign_in	pass	same	arch (x86_64)	normal
+pc-omarchy	ID='omarchy'\nID_LIKE=arch	x86_64	4096	0	pass	sign_in	pass	same	omarchy (x86_64)	normal
+pc-debian-13	ID=debian\nVERSION_ID="13"	x86_64	4096	0	pass	sign_in	pass	same	debian 13 (x86_64)	normal
+pc-ubuntu-2404	ID=ubuntu\nVERSION_ID="24.04"	x86_64	4096	0	pass	sign_in	pass	same	ubuntu 24.04 (x86_64)	normal
+pc-ubuntu-2604	ID=ubuntu\nVERSION_ID="26.04"	x86_64	4096	0	pass	sign_in	pass	same	ubuntu 26.04 (x86_64)	normal
+pc-debian-12	ID=debian\nVERSION_ID="12"	x86_64	4096	0	probe_fail	sign_in	pass	same	debian 12 (x86_64)	normal
+pc-ubuntu-2510	ID=ubuntu\nVERSION_ID="25.10"	x86_64	4096	0	probe_fail	sign_in	pass	same	ubuntu 25.10 (x86_64)	normal
+pc-fedora-41	ID=fedora\nVERSION_ID=41	x86_64	4096	0	probe_fail	sign_in	pass	same	fedora 41 (x86_64)	normal
+pc-32bit-on-64bit	ID=debian\nVERSION_ID="13"	x86_64	4096	1	probe_fail	sign_in	pass	same	debian 13 (x86_64)	normal
+pc-i686	ID=debian\nVERSION_ID="13"	i686	4096	1	early_refuse	early_refuse	refuse_pc_only	same	debian 13 (i686)	normal
+pc-ubuntu-2404-tab-ver	ID=ubuntu\nVERSION_ID="24.04\textra"	x86_64	4096	0	probe_fail	sign_in	pass	same	ubuntu unknown (x86_64)	normal
+pc-ubuntu-2404-wsl2	ID=ubuntu\nVERSION_ID="24.04"	x86_64	4096	0	refuse_wsl	refuse_wsl	pass	same	ubuntu 24.04 (x86_64)	wsl2
+arm64-ubuntu-2404	ID=ubuntu\nVERSION_ID="24.04"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	pass	ubuntu 24.04 (aarch64)	normal
+arm64-ubuntu-2404-quoted-id	ID="ubuntu"\nVERSION_ID="24.04"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	pass	ubuntu 24.04 (aarch64)	normal
+arm64-ubuntu-2404-cloud	ID=ubuntu\nVERSION_ID="24.04"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	pass	ubuntu 24.04 (aarch64)	cloud
+arm64-ubuntu-2404-wsl-mismatch	ID=ubuntu\nVERSION_ID="24.04"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	pass	ubuntu 24.04 (aarch64)	wsl_mismatch
+arm64-ubuntu-2404-wsl2	ID=ubuntu\nVERSION_ID="24.04"	aarch64	4096	0	refuse_wsl	refuse_wsl	early_refuse	refuse_wsl	ubuntu 24.04 (aarch64)	wsl2
+arm64-ubuntu-2404-tab-ver	ID=ubuntu\nVERSION_ID="24.04\textra"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	ubuntu unknown (aarch64)	normal
+arm64-ubuntu-2404-space-ver	ID=ubuntu\nVERSION_ID="24.04 "	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	ubuntu 24.04  (aarch64)	normal
+arm64-omarchy	ID=omarchy\nID_LIKE=arch	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	omarchy (aarch64)	normal
+arm64-ubuntu-2604	ID=ubuntu\nVERSION_ID="26.04"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	ubuntu 26.04 (aarch64)	normal
+arm64-debian-13	ID=debian\nVERSION_ID="13"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	debian 13 (aarch64)	normal
+arm64-arch	ID=arch	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	arch (aarch64)	normal
+arm64-raspberry-pi-os	ID=raspbian\nID_LIKE=debian\nVERSION_ID="12"	aarch64	4096	0	early_refuse	early_refuse	early_refuse	same	raspbian 12 (aarch64)	normal
+arm64-ubuntu-2404-16k	ID=ubuntu\nVERSION_ID="24.04"	aarch64	16384	0	early_refuse	early_refuse	early_refuse	same	ubuntu 24.04 (aarch64, 16 KiB pages)	normal
+arm64-ubuntu-2404-64k	ID=ubuntu\nVERSION_ID="24.04"	aarch64	65536	0	early_refuse	early_refuse	early_refuse	same	ubuntu 24.04 (aarch64, 64 KiB pages)	normal
+arm64-32bit-on-64bit	ID=ubuntu\nVERSION_ID="24.04"	aarch64	4096	1	early_refuse	early_refuse	early_refuse	same	ubuntu 24.04 (aarch64, 32-bit)	normal
+arm-32bit-armv7l	ID=raspbian\nID_LIKE=debian\nVERSION_ID="12"	armv7l	4096	1	early_refuse	early_refuse	early_refuse	same	raspbian 12 (armv7l)	normal

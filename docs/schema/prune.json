@@ -278,6 +278,7 @@
             "missing_copy",
             "extra_copy",
             "unlanded",
+            "delivery",
             "review_not_landed",
             "unnamed",
             "lost",

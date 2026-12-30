@@ -1407,10 +1407,20 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
         let (status, said) = guard.raw(&head, &body);
         assert_eq!(status, *expected, "{lines:?}: {said}");
         if *expected == 200 {
-            assert!(
-                said.contains("unpack ok") && said.contains("ng ") && said.contains("sandyard:"),
-                "{lines:?}: {said}"
-            );
+            assert!(said.contains("unpack ok"), "{lines:?}: {said}");
+            // Git prints the reason of each command, and one that is refused with the others has
+            // the same words.
+            let reason = match *code {
+                REF_DELETION => "a yard never deletes a branch",
+                OTHER_REF => "a yard may push only refs/heads/agent/yard-1/…",
+                other => panic!("no words for {other}"),
+            };
+            for line in lines {
+                let reference = line.split(['\0', '\n']).next().unwrap();
+                let reference = reference.rsplit(' ').next().unwrap();
+                let ng = format!("ng {reference} sandyard: {reason}\n");
+                assert!(said.contains(&ng), "{ng:?} in {lines:?}: {said}");
+            }
         } else {
             assert!(
                 said.contains(&format!("sandyard: refused: {code}")),
@@ -1499,6 +1509,8 @@ fn the_yard_pushes_only_its_own_branches_and_every_push_is_logged() {
         (deleted.0, deleted.5.as_deref()),
         (blocked, Some(REF_DELETION))
     );
+    let tag = find("refs/tags/v2", ZERO, &again);
+    assert_eq!((tag.0, tag.5.as_deref()), (blocked, Some(OTHER_REF)));
     assert_eq!(find("refs/heads/agent/yard-1/shallow", ZERO, &s).0, allowed);
     let certificate = logged
         .iter()
@@ -2027,20 +2039,39 @@ fn a_connection_carries_one_request_and_nothing_behind_it() {
     );
 }
 
+/// Runs a test whose first token must live through a clone and a push. On a slow computer that takes
+/// longer than the token lives, and then nothing can be said: the test begins again with a longer life.
+fn with_enough_life(test: impl Fn(Duration) -> bool) {
+    let lives = [4, 16, 64].map(Duration::from_secs);
+    let judged = lives.into_iter().any(|life| {
+        let judged = test(life);
+        if !judged {
+            println!("the clone and the first push took longer than {life:?}");
+        }
+        judged
+    });
+    assert!(judged, "too slow for each life");
+}
+
 /// F74: the route renews the push token on its own, before it ends, and does not wait for GitHub
 /// to refuse it. The fake still takes the first token after the time that its `expires_at` tells
 /// the route to renew, so a route that only renewed after a `401` would push with the old token.
 #[test]
 fn the_push_token_is_renewed_before_it_ends_without_a_refusal() {
+    with_enough_life(renewed_before_its_end);
+}
+
+fn renewed_before_its_end(life: Duration) -> bool {
     let dir = tempdir();
     let fake = Fake::start(dir.path());
     fake.repository(OWNER_REPO, dir.path());
-    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3));
+    *fake.state.life.lock().unwrap() = Some(life);
     *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
     let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
     fake.point_at(&paths);
     let guard = Guard::start(&paths, &project_id);
     let client = Client::new(dir.path(), guard.proxy);
+    let begin = Instant::now();
     client.ok(dir.path(), &["clone", "-q", REPO_URL, "work"]);
     let work = dir.path().join("work");
     let commit = |name: &str| {
@@ -2054,15 +2085,20 @@ fn the_push_token_is_renewed_before_it_ends_without_a_refusal() {
         client.ok(&work, &["rev-parse", "HEAD"])
     };
     commit("first");
+    if begin.elapsed() >= life {
+        return false;
+    }
     let first = fake.state.tokens();
     assert_eq!(first.len(), 1, "one token for the clone and the push");
     // `expires_at` is now less than 10 minutes ahead, and the fake still takes the token.
-    thread::sleep(Duration::from_secs(4));
+    thread::sleep(life + Duration::from_secs(1));
     assert!(
         fake.state.valid(&first[0]),
         "the control: GitHub would still take the first token"
     );
     let before = fake.state.seen().len();
+    // The next token must not end during the push that asks for it.
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
     let second = commit("second");
     assert_eq!(
         fake.refs(OWNER_REPO)["refs/heads/agent/yard-1/early"],
@@ -2084,6 +2120,7 @@ fn the_push_token_is_renewed_before_it_ends_without_a_refusal() {
         0,
         "no request was refused"
     );
+    true
 }
 
 /// F74: a push after the push token has expired gets a new one through the App, and goes on. A
@@ -2091,14 +2128,19 @@ fn the_push_token_is_renewed_before_it_ends_without_a_refusal() {
 /// taken by the fake when the second push goes out.
 #[test]
 fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
+    with_enough_life(renewed_after_its_end);
+}
+
+fn renewed_after_its_end(life: Duration) -> bool {
     let dir = tempdir();
     let fake = Fake::start(dir.path());
     fake.repository(OWNER_REPO, dir.path());
-    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(4));
+    *fake.state.life.lock().unwrap() = Some(life);
     let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
     fake.point_at(&paths);
     let guard = Guard::start(&paths, &project_id);
     let client = Client::new(dir.path(), guard.proxy);
+    let begin = Instant::now();
     client.ok(dir.path(), &["clone", "-q", REPO_URL, "work"]);
     let work = dir.path().join("work");
     let commit = |name: &str| {
@@ -2112,6 +2154,9 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
         client.ok(&work, &["rev-parse", "HEAD"])
     };
     let first = commit("first");
+    if begin.elapsed() >= life {
+        return false;
+    }
     assert_eq!(
         fake.refs(OWNER_REPO)["refs/heads/agent/yard-1/renew"],
         first
@@ -2119,11 +2164,13 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
     let minted = fake.state.tokens();
     assert_eq!(minted.len(), 1, "one token for the clone and the push");
     // The first token runs out at the fake, and the route sees that it is near its end.
-    thread::sleep(Duration::from_secs(5));
+    thread::sleep(life + Duration::from_secs(1));
     assert!(
         !fake.state.valid(&minted[0]),
         "the control: the first token is dead"
     );
+    // The next token must not end during the push that asks for it.
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
     let second = commit("second");
     assert_eq!(
         fake.refs(OWNER_REPO)["refs/heads/agent/yard-1/renew"],
@@ -2140,7 +2187,6 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
     assert_eq!(last.unwrap().token.as_deref(), Some(minted[1].as_str()));
 
     // GitHub refuses a token early (it was revoked): the route mints a new one and goes on.
-    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
     for m in fake.state.minted.lock().unwrap().iter_mut() {
         m.revoked = true;
     }
@@ -2166,6 +2212,7 @@ fn an_expired_push_token_is_renewed_and_the_push_goes_on() {
         "{events:#?}"
     );
     assert!(guard.connections.load(Ordering::SeqCst) > 0);
+    true
 }
 
 /// Whether the fake revokes `token`: the route asks for it after its answer to the yard.
@@ -2606,6 +2653,57 @@ fn a_busy_chip_at_a_renewal_leaves_the_token_of_a_push_on_its_way_alone() {
     assert_eq!(fake.state.tokens().len(), 2);
 }
 
+/// A token that GitHub does not revoke within the minute after such a line is in the log at the
+/// end of that minute, also when no Git request comes after it. The control is the first line.
+#[test]
+fn a_failed_revocation_in_the_rest_of_a_minute_is_logged_without_a_next_request() {
+    let dir = tempdir();
+    let fake = Fake::start(dir.path());
+    fake.repository(OWNER_REPO, dir.path());
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(1));
+    *fake.state.grace.lock().unwrap() = Duration::from_secs(3600);
+    let (paths, project_id) = owner_with_pushing(&dir.path().join("owner"));
+    fake.point_at(&paths);
+    let guard = Guard::start(&paths, &project_id);
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    thread::sleep(Duration::from_secs(2));
+    fake.state.keep_tokens.store(true, Ordering::SeqCst);
+    // The first token is renewed, and GitHub keeps it: the line comes at once.
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let events = guard.events_until(|e| matches!(e, LogEvent::Problem { .. }));
+    let first = Instant::now();
+    let messages = not_revoked(&events);
+    assert!(
+        messages[0].contains("did not revoke a push token"),
+        "{messages:?}"
+    );
+    // The second within the minute, and then nothing more.
+    thread::sleep(Duration::from_secs(2));
+    *fake.state.life.lock().unwrap() = Some(Duration::from_secs(3600));
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    assert_eq!(fake.state.tokens().len(), 3);
+    let end = first + Duration::from_secs(80);
+    let late = loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok((_, event)) = guard.events.recv_timeout(left) else {
+            panic!("no line for the second token within 80 seconds");
+        };
+        if let LogEvent::Problem { message, .. } = event {
+            break (message, Instant::now());
+        }
+    };
+    assert!(late.0.contains("did not revoke a push token"), "{}", late.0);
+    // Not before the minute is over.
+    assert!(
+        late.1 >= first + Duration::from_secs(55),
+        "{:?}",
+        late.1 - first
+    );
+    for token in fake.state.tokens() {
+        assert!(!late.0.contains(&token));
+    }
+}
+
 /// When GitHub does not revoke a token, a push goes on, and a refusal stays the same refusal. The
 /// log says that a token stays good, and never which one.
 #[test]
@@ -2665,7 +2763,7 @@ fn a_failed_revocation_stops_nothing_and_is_logged_without_the_token() {
 /// is refused, Git over SSH stays closed although listed, and the token is nowhere in the yard:
 /// not in its files, the environment or memory of its processes, or the traffic of its Git. The
 /// controls: the same scan finds a marker that the test put into the yard, and the same yard
-/// without pushing has no route and an empty `.gitconfig`.
+/// without pushing has no route in its `.gitconfig`.
 #[test]
 fn in_a_yard_the_route_works_and_the_token_never_enters() {
     if !outside() {
@@ -2694,7 +2792,7 @@ fn in_a_yard_the_route_works_and_the_token_never_enters() {
         export GIT_TRACE_CURL=/home/yard/traffic GIT_TRACE_REDACT=0
         git config --get-all url.http://git.sandyard.internal/Owner/Repo.insteadOf; echo "config $?"
         git clone -q https://github.com/Owner/Repo.git /home/yard/clone; echo "clone $?"
-        env -u GIT_HTTP_PROXY_AUTHMETHOD git ls-remote -q https://github.com/Owner/Repo.git >/dev/null; echo "asks-first $?"
+        env -u GIT_HTTP_PROXY_AUTHMETHOD git -c http.proxyAuthMethod=anyauth ls-remote -q https://github.com/Owner/Repo.git >/dev/null; echo "asks-first $?"
         cd /home/yard/clone
         echo yard > yard.txt && git add yard.txt && git -c user.name=a -c user.email=a@b commit -qm yard
         git push -q origin HEAD:refs/heads/agent/yard-1/from-yard; echo "own $?"
@@ -2922,7 +3020,7 @@ PY
     });
     assert!(pushed, "{log:#?}");
 
-    // The control: without pushing, the same yard has no route and an empty `.gitconfig`.
+    // The control: without pushing, the same yard has no route in its `.gitconfig`.
     let config = owner.home("yard-1").join(".gitconfig");
     assert!(
         fs::read_to_string(&config)
@@ -2943,7 +3041,11 @@ PY
     assert_eq!(code, Some(0), "{err}");
     let out2 = fs::read_to_string(owner.home("yard-1").join("out2")).unwrap();
     assert_eq!(out2.trim(), "config 1");
-    assert_eq!(fs::read_to_string(&config).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "# Written by Sandyard at each start: Git signs in to the yard's proxy at once.\n\
+         [http]\n\tproxyAuthMethod = basic\n"
+    );
     owner.nothing_is_left();
 }
 

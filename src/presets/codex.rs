@@ -24,6 +24,8 @@ pub const CHECKED_VERSION: &str = "0.177.3";
 pub const KEY_HOST: &str = "api.openai.com";
 /// Custom Codex `model_provider` identifier used when a key route is active.
 pub const KEY_PROVIDER_ID: &str = "sandyard";
+/// Environment variable carrying the per-run stand-in key for Codex with `--model-server`.
+pub const MODEL_KEY_VAR: &str = "SANDYARD_MODEL_KEY";
 
 const HINT: &str = "If a download or a connection fails, read /run/sandyard/blocked. It names \
     each blocked server and the command the owner can use to allow it. \
@@ -163,6 +165,58 @@ pub(super) fn apply_key_route_args(
         format!("model_providers.{KEY_PROVIDER_ID}.requires_openai_auth=false"),
         format!("model_providers.{KEY_PROVIDER_ID}.supports_websockets=false"),
         auth_setting,
+    ] {
+        command.extend(["-c".to_owned(), setting]);
+    }
+    Ok(())
+}
+
+/// Environment variable carrying Codex's stand-in key when `--model-server` is active.
+pub(super) fn model_route_env(placeholder: &str) -> Vec<(String, String)> {
+    vec![(MODEL_KEY_VAR.to_owned(), placeholder.to_owned())]
+}
+
+/// Configures Codex to send requests to the owner's model server through `model.sandyard.internal`
+/// with the chosen model ID and without `web_search` or `multi_agent` (both refused by the
+/// checked request table).
+pub(super) fn apply_model_route_args(
+    command: &mut Vec<String>,
+    url: &str,
+    model: &str,
+) -> SandyardResult<()> {
+    let valid_url = url.starts_with("http://") && !url.contains('\0');
+    let valid_model = !model.is_empty() && escape_control_chars(model, false) == model;
+    if !valid_url || !valid_model {
+        return Err(Refusal::new(
+            RefusalKind::InternalError,
+            "Codex model-server settings contain invalid characters.",
+        ));
+    }
+    let toml_str = |s: &str| toml::Value::String(s.to_owned()).to_string();
+    let base_url = format!("{}/v1", url.trim_end_matches('/'));
+    for setting in [
+        format!("model_provider={}", toml_str(KEY_PROVIDER_ID)),
+        format!(
+            "model_providers.{KEY_PROVIDER_ID}.name={}",
+            toml_str("Sandyard Model Server")
+        ),
+        format!(
+            "model_providers.{KEY_PROVIDER_ID}.base_url={}",
+            toml_str(&base_url)
+        ),
+        format!(
+            "model_providers.{KEY_PROVIDER_ID}.wire_api={}",
+            toml_str("responses")
+        ),
+        format!("model_providers.{KEY_PROVIDER_ID}.requires_openai_auth=false"),
+        format!("model_providers.{KEY_PROVIDER_ID}.supports_websockets=false"),
+        format!(
+            "model_providers.{KEY_PROVIDER_ID}.env_key={}",
+            toml_str(MODEL_KEY_VAR)
+        ),
+        format!("model={}", toml_str(model)),
+        r#"web_search="disabled""#.to_owned(),
+        "features.multi_agent=false".to_owned(),
     ] {
         command.extend(["-c".to_owned(), setting]);
     }

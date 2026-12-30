@@ -44,6 +44,8 @@ const MAX_LINE_BYTES: usize = 1 << 20;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often idle waiting checks run liveness and whether the path still points to the same file.
 const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// Consecutive idle checks without the yard, its recovery record or a reply from systemd.
+const UNANSWERED_LIMIT: u8 = 4;
 /// Grace window after a run's unit ends while a living launcher finishes writing `End`.
 const END_RECORD_GRACE: Duration = Duration::from_millis(1200);
 /// How long to wait for an active run's log file to appear right after start.
@@ -136,11 +138,17 @@ fn resolve_log_path(
     }
 }
 
+/// The way to the data may lead over a link, and the look into a yard follows none. A way that
+/// cannot be trusted stays as it is, and that look refuses it.
+fn with_real_data(paths: &SandyardPaths) -> SandyardPaths {
+    crate::yards::resolved(paths).unwrap_or_else(|_| paths.clone())
+}
+
 fn active_or_newest_log(
     paths: &SandyardPaths,
     yard: &YardId,
 ) -> SandyardResult<(PathBuf, usize, Option<RunId>)> {
-    let yard_dir = paths.yard_dir(yard);
+    let yard_dir = with_real_data(paths).yard_dir(yard);
     if yard_dir.exists()
         && let Ok(Some(active_run)) = running(&yard_dir)
     {
@@ -149,9 +157,10 @@ fn active_or_newest_log(
         while active_path.symlink_metadata().is_err() && Instant::now() < deadline {
             thread::sleep(ACTIVE_LOG_POLL);
         }
-        if active_path.symlink_metadata().is_ok() {
-            return Ok((active_path, 0, Some(active_run)));
+        if active_path.symlink_metadata().is_err() {
+            return Err(missing_log(Some(&active_run)));
         }
+        return Ok((active_path, 0, Some(active_run)));
     }
     let (path, strange) = newest_log(paths, yard)?;
     Ok((path, strange, None))
@@ -178,7 +187,8 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
     let none =
         || no_log("There is no log of this yard yet.").with_hint("Its first run writes one.");
     if !paths.logs_dir.exists() {
-        return Err(none());
+        let run = crate::log::recorded_last_run(paths, yard);
+        return Err(run.map_or_else(none, |run| missing_log(Some(&run))));
     }
     let (parent, name) = (paths.logs_dir.parent(), paths.logs_dir.file_name());
     let (parent, name) = parent.zip(name).ok_or_else(none)?;
@@ -186,6 +196,9 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
     let (mut newest, mut strange) = (None, 0);
     for entry in fs::read_dir(dir.fd_path()).map_err(failed("read the folder of the logs"))? {
         let name = entry.map_err(failed("read the folder of the logs"))?;
+        if crate::log::task_output_run_id(&dir, &name.file_name()).is_some() {
+            continue;
+        }
         let path = paths.logs_dir.join(name.file_name());
         let first = read_start(&path, 1 << 20).unwrap_or_default();
         let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
@@ -204,7 +217,7 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
         }
     }
     // As for `sandyard log`: the record of the yard knows which run came last.
-    if let Some(path) = crate::log::recorded_last_log(paths, yard) {
+    if let Some(path) = crate::log::recorded_last_log(paths, yard)? {
         return Ok((path, strange));
     }
     newest.map(|(_, path)| (path, strange)).ok_or_else(none)
@@ -223,6 +236,7 @@ enum RunStatus {
     Alive,
     Ended,
     Unknown,
+    Unverifiable,
 }
 
 trait FollowSource: Read {
@@ -297,6 +311,7 @@ impl FollowSource for RealLogFile {
 }
 
 trait RunMonitor {
+    fn on_data(&mut self) {}
     fn on_start(&mut self, _yard_id: &YardId, _run_id: &RunId) {}
     fn status(&mut self) -> RunStatus {
         RunStatus::Unknown
@@ -309,6 +324,10 @@ struct RunTracker {
     yard: Option<YardId>,
     run_id: Option<RunId>,
     saw_real_run: bool,
+    /// The first line of the log has come. The supervisor writes it, so the service has started.
+    saw_start: bool,
+    started: Instant,
+    unanswered: u8,
 }
 
 impl RunTracker {
@@ -319,21 +338,40 @@ impl RunTracker {
         run_id: Option<RunId>,
     ) -> Self {
         Self {
-            paths,
+            paths: with_real_data(&paths),
             project,
             yard,
             run_id,
             saw_real_run: false,
+            saw_start: false,
+            started: Instant::now(),
+            unanswered: 0,
         }
     }
 }
 
 impl RunTracker {
+    // A temporary loss of systemd alone must never cut short a live view. Check both
+    // names of the yard in publication order and distinguish absence from a read error.
+    fn only_log_left(&self, run: &RunId) -> bool {
+        let absent = |path: PathBuf| {
+            path.symlink_metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        };
+        self.saw_start
+            && self.yard.as_ref().is_some_and(|yard| {
+                absent(self.paths.yards_dir.join(format!(".tmp-{yard}")))
+                    && absent(self.paths.yard_dir(yard))
+                    && absent(self.paths.run_spec_path(run).with_extension("stage"))
+            })
+    }
+
     fn status_with(
         &mut self,
         check_yard: impl FnOnce(&Path) -> SandyardResult<Option<RunId>>,
         check_service: impl FnOnce(&RunId) -> Option<bool>,
     ) -> RunStatus {
+        let unanswered = std::mem::take(&mut self.unanswered);
         let mut lock_empty = false;
         if let Some(yard_id) = &self.yard {
             let yard_dir = self.paths.yard_dir(yard_id);
@@ -364,6 +402,9 @@ impl RunTracker {
         }
         if let Some(run_id) = &self.run_id
             && (self.saw_real_run
+                // The log can outlive both the yard and the runtime folder. Give a new run
+                // time to start, then ask its service even when neither folder is there.
+                || self.started.elapsed() >= ACTIVE_LOG_WAIT
                 || self
                     .paths
                     .run_spec_path(run_id)
@@ -376,20 +417,40 @@ impl RunTracker {
                 Some(true) => RunStatus::Alive,
                 Some(false) => RunStatus::Ended,
                 None if lock_empty => RunStatus::Ended,
+                None if self.only_log_left(run_id) => {
+                    self.unanswered = unanswered.saturating_add(1);
+                    if self.unanswered >= UNANSWERED_LIMIT {
+                        RunStatus::Unverifiable
+                    } else {
+                        RunStatus::Unknown
+                    }
+                }
                 None => RunStatus::Unknown,
             };
         }
         if self.saw_real_run || lock_empty {
             return RunStatus::Ended;
         }
-        RunStatus::Unknown
+        // Neither the yard nor a record of the run is there, as when the yard was deleted after a
+        // power cut. Then only systemd can say that nobody writes the last line any more.
+        match &self.run_id {
+            Some(run_id) if self.saw_start && check_service(run_id) == Some(false) => {
+                RunStatus::Ended
+            }
+            _ => RunStatus::Unknown,
+        }
     }
 }
 
 impl RunMonitor for RunTracker {
+    fn on_data(&mut self) {
+        self.unanswered = 0;
+    }
+
     fn on_start(&mut self, yard_id: &YardId, run_id: &RunId) {
         self.yard.get_or_insert_with(|| yard_id.clone());
         self.run_id.get_or_insert_with(|| run_id.clone());
+        self.saw_start |= self.run_id.as_ref() == Some(run_id);
         if let Ok(project) = identify_project(self.project.as_deref().unwrap_or(Path::new("."))) {
             name_in_commands(&self.paths, &project, yard_id);
         }
@@ -465,6 +526,30 @@ fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
             items.extend(reason.iter_mut().map(other));
             items
         }
+        LogEvent::KeyOutcomeUnknown {
+            key,
+            host,
+            path,
+            reason,
+            ..
+        } => vec![
+            other(key),
+            (host, DEFAULT_LOG_NAME_MAX_CHARS),
+            other(path),
+            other(reason),
+        ],
+        LogEvent::ModelUsed {
+            server,
+            path,
+            reason,
+            place,
+            ..
+        } => {
+            let mut items = vec![other(server), other(path)];
+            items.extend(reason.iter_mut().chain(place).map(other));
+            items
+        }
+        LogEvent::ModelOff { server, .. } => vec![other(server)],
         LogEvent::Push {
             repository,
             reference,
@@ -762,6 +847,7 @@ impl<'a, W: Write> FollowState<'a, W> {
         chunk_start_offset: u64,
         monitor: &mut impl RunMonitor,
     ) -> SandyardResult<bool> {
+        monitor.on_data();
         let mut emitted = false;
         let mut pos = 0;
         while pos < chunk.len() {
@@ -955,9 +1041,33 @@ fn handle_idle<W: Write>(
         if let Some(action) = check_file_status(state, source, monitor)? {
             return Ok(action);
         }
-        if state.ended_at.is_none() && monitor.status() == RunStatus::Ended {
+        if state.ended_at.is_none() {
+            let status = monitor.status();
+            if matches!(status, RunStatus::Alive | RunStatus::Unknown) {
+                return Ok(IdleAction::Sleep);
+            }
+            let before = state.total_read;
             state.drain(source, monitor)?;
-            if state.ended || state.out.broken_pipe || state.hit_max_bytes || end_grace.is_zero() {
+            if state.ended || state.out.broken_pipe || state.hit_max_bytes {
+                return finish_without_end(state);
+            }
+            if status == RunStatus::Unverifiable {
+                if state.total_read != before {
+                    return Ok(IdleAction::Continue);
+                }
+                let message = "The yard and its run record are gone. The systemd of your user does \
+                               not answer, so Sandyard cannot tell whether the run has ended.";
+                state.finish_summary()?;
+                if state.json && !state.out.broken_pipe {
+                    write_note(&mut state.out, true, message)?;
+                }
+                return if state.out.broken_pipe {
+                    Ok(IdleAction::Done)
+                } else {
+                    Err(internal(message))
+                };
+            }
+            if end_grace.is_zero() {
                 return finish_without_end(state);
             }
             state.ended_at = Some(Instant::now() + end_grace);
@@ -1314,14 +1424,57 @@ mod tests {
     #[test]
     fn follow_takes_the_log_of_the_last_run_also_after_the_clock_went_back() {
         let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        for record in [true, false] {
+        for (record, linked) in [(true, false), (true, true), (false, false)] {
             let dir = tempfile::tempdir_in(&target).unwrap();
             let (paths, yard, [first, second]) =
-                crate::log::runs_across_a_clock_step(dir.path(), record);
+                crate::log::runs_across_a_clock_step(dir.path(), record, linked);
             let (path, strange, active) = active_or_newest_log(&paths, &yard).unwrap();
             assert_eq!((strange, active), (0, None));
-            assert_eq!(path, if record { second } else { first }, "{record}");
+            let expected = if record { second } else { first };
+            assert_eq!(path, expected, "{record}, {linked}");
+            // The look for the end of the run takes the real folder, because it follows no link.
+            let real = paths.yards_dir.canonicalize().unwrap();
+            let mut tracker = RunTracker::new(paths, None, Some(yard), None);
+            let mut looked = None;
+            let look = |dir: &Path| {
+                looked = dir.parent().map(Path::to_path_buf);
+                Ok(None)
+            };
+            tracker.status_with(look, |_| None);
+            assert_eq!(looked, Some(real), "{linked}");
         }
+    }
+
+    #[test]
+    fn follow_uses_start_times_when_the_record_may_lack_a_run() {
+        for marker in [true, false] {
+            let dir = test_dir();
+            let (paths, yard, [first, second]) =
+                crate::log::runs_across_a_clock_step(dir.path(), true, false);
+            let newest = || active_or_newest_log(&paths, &yard).unwrap();
+            assert_eq!(newest(), (second, 0, None));
+            let folder = paths.yard_dir(&yard);
+            if marker {
+                fs::write(folder.join(crate::yards::RECORD_NEW), "partial").unwrap();
+            } else {
+                thread::sleep(Duration::from_millis(50));
+                fs::write(folder.join(".lock"), "third").unwrap();
+                fs::write(folder.join(".lock"), "").unwrap();
+            }
+            assert_eq!(newest(), (first, 0, None), "{marker}");
+        }
+    }
+
+    #[test]
+    fn follow_never_substitutes_an_earlier_log_for_a_missing_one() {
+        let dir = test_dir();
+        let (paths, yard, [first, second]) =
+            crate::log::runs_across_a_clock_step(dir.path(), true, false);
+        fs::remove_file(second).unwrap();
+        let error = active_or_newest_log(&paths, &yard).unwrap_err();
+        assert_eq!(error.code, "no-log");
+        assert!(error.message.contains("second"), "{error:?}");
+        assert!(first.is_file());
     }
 
     #[test]
@@ -2678,6 +2831,125 @@ mod tests {
         }
     }
 
+    /// The start line survived, but the yard and runtime folder did not.
+    #[test]
+    fn follow_of_a_run_with_only_its_log_left_asks_the_service() {
+        let dir = test_dir();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let run = RunId::new("run-1").unwrap();
+        let mut writer = open_run_log(&paths, &run).unwrap();
+        record_event(&mut writer, sample_start()).unwrap();
+        drop(writer);
+        let log = crate::log::read_run_log(&paths.run_log_path(&run)).unwrap();
+        let [LogEvent::Start { yard, run_id, .. }] = &log.events[..] else {
+            panic!("expected just the start");
+        };
+        let mut tracker = RunTracker::new(paths, None, None, Some(run.clone()));
+        tracker.on_start(yard, run_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let absent = |_: &Path| panic!("there is no yard");
+        while tracker.status_with(absent, |_| Some(true)) != RunStatus::Alive {
+            assert!(Instant::now() < deadline, "the service was never asked");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(tracker.status_with(absent, |_| None), RunStatus::Unknown);
+        let status = tracker.status_with(absent, |id| {
+            assert_eq!(id, &run);
+            Some(false)
+        });
+        assert_eq!(status, RunStatus::Ended);
+    }
+
+    #[test]
+    fn follow_bounds_silence_only_when_the_run_and_its_records_are_missing() {
+        struct Seen(RunTracker, Option<bool>);
+        impl RunMonitor for Seen {
+            fn on_data(&mut self) {
+                self.0.on_data();
+            }
+            fn on_start(&mut self, yard: &YardId, run: &RunId) {
+                self.0.on_start(yard, run);
+            }
+            fn status(&mut self) -> RunStatus {
+                self.0.status_with(|_| unreachable!(), |_| self.1)
+            }
+        }
+        let dir = test_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run = RunId::new("run-1").unwrap();
+        let follow = |service, json| {
+            let mut tracker = RunTracker::new(paths.clone(), None, None, Some(run.clone()));
+            tracker.started -= ACTIVE_LOG_WAIT;
+            let line = |event| {
+                let mut bytes = serde_json::to_vec(&event).unwrap();
+                bytes.push(b'\n');
+                bytes
+            };
+            // A finite input keeps the test itself from hanging if every idle check waits.
+            let mut chunks = VecDeque::from([line(sample_start())]);
+            chunks.extend(std::iter::repeat_n(vec![], 20));
+            chunks.push_back(line(dummy_end()));
+            let mut out = Vec::new();
+            let result = follow_source(
+                &mut PieceReader { chunks },
+                &mut out,
+                json,
+                0,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                &mut Seen(tracker, service),
+            );
+            (result, String::from_utf8(out).unwrap())
+        };
+        let (result, text) = follow(Some(true), true);
+        result.unwrap();
+        assert!(text.contains(r#""event":"end""#), "{text}");
+        let (result, text) = follow(Some(false), true);
+        result.unwrap();
+        assert!(text.contains("ended without an end record"), "{text}");
+
+        // New data or a live service interrupts a string of unanswered checks.
+        let mut tracker = RunTracker::new(paths.clone(), None, None, Some(run.clone()));
+        tracker.on_start(&YardId::new("yard-1").unwrap(), &run);
+        tracker.started -= ACTIVE_LOG_WAIT;
+        let absent = |_: &Path| unreachable!();
+        for _ in 0..3 {
+            for _ in 1..UNANSWERED_LIMIT {
+                assert_eq!(tracker.status_with(absent, |_| None), RunStatus::Unknown);
+            }
+            tracker.on_data();
+            for _ in 1..UNANSWERED_LIMIT {
+                assert_eq!(tracker.status_with(absent, |_| None), RunStatus::Unknown);
+            }
+            assert_eq!(
+                tracker.status_with(absent, |_| Some(true)),
+                RunStatus::Alive
+            );
+        }
+
+        let (result, text) = follow(None, true);
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, "internal-error");
+        let notice: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert!(schema_validator().is_valid(&notice));
+        assert_eq!(notice["event"], "notice");
+        assert_eq!(notice["message"], refusal.message);
+        assert!(
+            refusal
+                .message
+                .contains("cannot tell whether the run has ended")
+        );
+        assert_eq!(follow(None, false).0.unwrap_err().message, refusal.message);
+
+        // A run that is still starting has a recovery record even before its yard gets its name.
+        ensure_private_dir(&paths.runtime_dir).unwrap();
+        fs::write(paths.run_spec_path(&run).with_extension("stage"), "").unwrap();
+        let (result, text) = follow(None, true);
+        result.unwrap();
+        assert!(text.contains(r#""event":"end""#), "{text}");
+    }
+
     #[test]
     fn run_tracker_handles_empty_lock_and_staging_paths() {
         let dir = test_dir();
@@ -2694,6 +2966,30 @@ mod tests {
         );
         // Neither yard folder nor stage file exists yet -> Unknown.
         assert_eq!(tracker.status(), RunStatus::Unknown);
+
+        // Only a clear answer of systemd proves the end of a deleted yard's run,
+        // and before the first line not even that.
+        let gone = |_: &Path| panic!("there is no yard");
+        tracker.started = Instant::now();
+        assert_eq!(
+            tracker.status_with(gone, |_| Some(false)),
+            RunStatus::Unknown
+        );
+        let mut deleted = RunTracker::new(
+            paths.clone(),
+            Some(dir.path().to_path_buf()),
+            None,
+            Some(run_id.clone()),
+        );
+        deleted.on_start(&yard_id, &run_id);
+        for (service, expected) in [
+            (None, RunStatus::Unknown),
+            (Some(true), RunStatus::Unknown),
+            (Some(false), RunStatus::Ended),
+        ] {
+            deleted.started = Instant::now();
+            assert_eq!(deleted.status_with(gone, |_| service), expected);
+        }
 
         // Staging folder marks `saw_real_run = true`; unit running keeps Alive, finished -> Ended.
         let stage_dir = paths.yards_dir.join(format!(".tmp-{yard_id}"));

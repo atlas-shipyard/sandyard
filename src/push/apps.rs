@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::escape::shell_name;
 use crate::folders::{at, error, optional_anchor, pinned, refuse};
-use crate::push::github::{parse_app_id, parse_repository_slug, parse_rsa_key_pair};
+use crate::push::github::{
+    fits_branch_name, parse_app_id, parse_repository_slug, parse_rsa_key_pair,
+};
 use crate::secrets::{
     CapturedSecret, PreparedSecret, SYSTEMD_CREDS_BIN, SecretBytes, SecretScope, StorageMode,
     capture_scoped_secret, commit_prepared_scoped_secret, data_subdir_path, ensure_data_subdir,
@@ -478,6 +480,10 @@ impl CheckedPushDir {
     }
 
     fn sync(&self) -> SandyardResult<()> {
+        #[cfg(test)]
+        if tests::FAIL_SETTINGS_SYNC.replace(false) {
+            return Err(error(io::Error::from_raw_os_error(libc::EIO)));
+        }
         sync_dir_fd(&self.fd, &self.path)
     }
 
@@ -821,6 +827,7 @@ fn is_old_key_unnamed(paths: &SandyardPaths) -> SandyardResult<bool> {
 /// with `busy`.
 fn read_key_unlocked<S: PartialEq, E>(
     creds_bin: &Path,
+    raw_in_pinned: bool,
     until: Instant,
     busy: impl Fn() -> E,
     damaged: impl Fn(Refusal) -> E,
@@ -830,7 +837,7 @@ fn read_key_unlocked<S: PartialEq, E>(
     while tries < MAX_READER_RETRIES || Instant::now() < until {
         tries += 1;
         let (seen, key) = look()?;
-        let (_, pem) = key.decode(creds_bin, false).map_err(&damaged)?;
+        let (_, pem) = key.decode(creds_bin, raw_in_pinned).map_err(&damaged)?;
         parse_rsa_key_pair(pem.as_bytes()).map_err(&damaged)?;
         let (now, key_now) = look()?;
         if now == seen && key.is_same_file(&key_now) {
@@ -840,29 +847,58 @@ fn read_key_unlocked<S: PartialEq, E>(
     Err(busy())
 }
 
-/// The key of `app_id`, for the rule check and for reusing a stored key in `push on`.
+/// The key of `app_id`, for the rule check.
 pub fn load_app_key(
     paths: &SandyardPaths,
     app_id: u64,
     creds_bin: &Path,
 ) -> SandyardResult<SecretBytes> {
+    load_app_key_inner(paths, app_id, creds_bin, false)
+}
+
+/// The same for reusing the stored key in `push on`, also an unencrypted one in a store that is
+/// now encrypted: `push on` stores it again encrypted, so the owner needs no new key. Nothing
+/// gives it to a yard before.
+pub(crate) fn load_app_key_to_store_again(
+    paths: &SandyardPaths,
+    app_id: u64,
+    creds_bin: &Path,
+) -> SandyardResult<SecretBytes> {
+    load_app_key_inner(paths, app_id, creds_bin, true)
+}
+
+fn load_app_key_inner(
+    paths: &SandyardPaths,
+    app_id: u64,
+    creds_bin: &Path,
+    raw_in_pinned: bool,
+) -> SandyardResult<SecretBytes> {
     make_process_non_dumpable()?;
     check_nonzero_app_id(app_id)?;
     let with_hint = |e: Refusal| e.with_hint(repair_app_hint(app_id));
-    let (_, key) = read_key_unlocked(creds_bin, Instant::now(), busy_refusal, with_hint, || {
-        let _store = lock_store(paths, false, false, cli_wait())?.ok_or_else(|| no_app(app_id))?;
-        let name = read_record(paths, app_id)?
-            .ok_or_else(|| no_app(app_id))?
-            .key_name();
-        let key =
-            capture_scoped_secret(paths, SecretScope::GitHubApp, &name)?.ok_or_else(|| {
-                missing(format!(
-                    "Stored private key for GitHub App {app_id} is missing."
-                ))
-                .with_hint(repair_app_hint(app_id))
-            })?;
-        Ok((name, key))
-    })?;
+    let now = Instant::now();
+    let (_, key) = read_key_unlocked(
+        creds_bin,
+        raw_in_pinned,
+        now,
+        busy_refusal,
+        with_hint,
+        || {
+            let _store =
+                lock_store(paths, false, false, cli_wait())?.ok_or_else(|| no_app(app_id))?;
+            let name = read_record(paths, app_id)?
+                .ok_or_else(|| no_app(app_id))?
+                .key_name();
+            let key =
+                capture_scoped_secret(paths, SecretScope::GitHubApp, &name)?.ok_or_else(|| {
+                    missing(format!(
+                        "Stored private key for GitHub App {app_id} is missing."
+                    ))
+                    .with_hint(repair_app_hint(app_id))
+                })?;
+            Ok((name, key))
+        },
+    )?;
     Ok(key)
 }
 
@@ -1291,6 +1327,7 @@ fn active_push(
     };
     let (((target, app), _), key_pem) = read_key_unlocked(
         creds_bin,
+        false,
         until,
         || ActivePushError::Busy,
         not_read,
@@ -1468,11 +1505,17 @@ fn compare_stored_key(
     key_pem: &SecretBytes,
     key_file: &Path,
     creds_bin: &Path,
+    project: &ProjectIdentity,
+    yard: Option<&YardId>,
 ) -> SandyardResult<StorageMode> {
     let replace = || {
-        let f = shell_name(key_file.as_os_str().as_bytes());
+        let file = crate::printed::name_option("--key-file", key_file);
+        let folder = crate::printed::name_option("--project", &project.worktree_root);
+        let yard = yard.map_or_else(String::new, |y| {
+            format!(" {}", crate::printed::yard_option(y))
+        });
         format!(
-            "Run `sandyard push on --app-id {p_app_id} --key-file {f} --replace-key` to replace the stored private key."
+            "Run `sandyard push on --app-id {p_app_id} {file} --replace-key {folder}{yard}` to replace the stored private key."
         )
     };
     let (mode, bytes) = stored.decode(creds_bin, true).map_err(|mut e| {
@@ -1530,11 +1573,12 @@ pub(crate) fn check_provided_key_before_github(
     app_id: u64,
     key_file: &Path,
     key_pem: &SecretBytes,
-    replace_key: bool,
     creds_bin: &Path,
+    project: &ProjectIdentity,
+    yard: Option<&YardId>,
 ) -> SandyardResult<()> {
-    if !replace_key && let (_, _, Some(stored)) = current_key(paths, app_id)? {
-        compare_stored_key(&stored, app_id, key_pem, key_file, creds_bin)?;
+    if let (_, _, Some(stored)) = current_key(paths, app_id)? {
+        compare_stored_key(&stored, app_id, key_pem, key_file, creds_bin, project, yard)?;
     }
     Ok(())
 }
@@ -1563,11 +1607,34 @@ fn plan_key_write(paths: &SandyardPaths, p: &PushOnPersist<'_>) -> SandyardResul
     // While the record names the key of 0.2, nothing uses a file under the App's own name.
     let write = match (&seen, p.provided_key_file) {
         (None, _) => Some((prepare()?, from_0_2)),
-        // The key came from the store.
+        // The key came from the store. An unencrypted one in a store that is now encrypted is
+        // stored again, encrypted, when it is still the same key. So is one in a store that is
+        // not pinned yet, when this computer can encrypt now; when it cannot, all stays as it is.
+        (Some(cap), None) if cap.is_unencrypted() => {
+            let (_, stored) = cap.decode(p.creds_bin, true)?;
+            if stored != *p.key_pem {
+                None
+            } else if cap.is_unencrypted_in_pinned_store() {
+                Some((prepare()?, true))
+            } else {
+                let better = prepare().ok();
+                better
+                    .filter(|b| b.mode() == StorageMode::SystemdCredsUser)
+                    .map(|b| (b, true))
+            }
+        }
         (Some(_), None) => None,
         (Some(_), Some(_)) if p.replace_key => Some((prepare()?, true)),
         (Some(cap), Some(file)) => {
-            let mode = compare_stored_key(cap, p.app_id, p.key_pem, file, p.creds_bin)?;
+            let mode = compare_stored_key(
+                cap,
+                p.app_id,
+                p.key_pem,
+                file,
+                p.creds_bin,
+                p.project,
+                p.yard.map(|(yard, _)| yard),
+            )?;
             if from_0_2 || cap.is_unencrypted_in_pinned_store() {
                 Some((prepare()?, true))
             } else if mode == StorageMode::PrivateFile {
@@ -1582,9 +1649,12 @@ fn plan_key_write(paths: &SandyardPaths, p: &PushOnPersist<'_>) -> SandyardResul
 }
 
 /// Removes the key of Sandyard 0.2 once no record names it and it holds the key that `push on`
-/// has just stored. Another key there stays: it blocks nothing, and the note names it.
+/// has just stored. Another key there stays: it blocks nothing, and the note names it. The key that
+/// the App uses now is read back first: the old file goes only when the new one on the disk gives
+/// the same key.
 fn retire_old_key(
     paths: &SandyardPaths,
+    app_id: u64,
     key_pem: &SecretBytes,
     creds_bin: &Path,
 ) -> SandyardResult<()> {
@@ -1603,6 +1673,9 @@ fn retire_old_key(
         .decode(creds_bin, true)
         .is_ok_and(|(_, old)| old == *key_pem)
     {
+        return Ok(());
+    }
+    if load_app_key(paths, app_id, creds_bin)? != *key_pem {
         return Ok(());
     }
     let _store = lock_store(paths, false, true, cli_wait())?;
@@ -1682,12 +1755,14 @@ pub(crate) fn persist_push_on_after_verified_rule(
             rec.key_from_0_2 = false;
         }
         // The project's own settings: if they cannot be read, they are written new.
-        let same = read_config(paths, &project.project_id)
-            .ok()
-            .flatten()
-            .filter(|c| {
-                granted && c.app_id == p.app_id && c.repository.eq_ignore_ascii_case(p.repository)
-            });
+        let previous = read_config(paths, &project.project_id).ok().flatten();
+        let old_app = previous
+            .as_ref()
+            .map(|c| c.app_id)
+            .filter(|id| *id != p.app_id);
+        let same = previous.filter(|c| {
+            granted && c.app_id == p.app_id && c.repository.eq_ignore_ascii_case(p.repository)
+        });
         let this_grant = GrantedProject::from_identity(project)?;
         match rec.grant_index(&project.grant_id) {
             Some(index) if same.is_some() => {
@@ -1706,7 +1781,12 @@ pub(crate) fn persist_push_on_after_verified_rule(
         if changed {
             // A stop after granting must never make stale yard settings live.
             if !granted {
-                remove_config(paths, &project.project_id, "push-on-stale-settings")?;
+                remove_config_of_app(
+                    paths,
+                    &project.project_id,
+                    p.app_id,
+                    "push-on-stale-settings",
+                )?;
             }
             write_record(paths, &rec, "push-on-record")?;
         }
@@ -1736,17 +1816,50 @@ pub(crate) fn persist_push_on_after_verified_rule(
             disabled_yards,
         };
         cfg.validate(&project.project_id)?;
-        write_config(paths, &cfg, "push-on-settings")?;
+        let saved = write_config(paths, &cfg, "push-on-settings");
+        // A failed directory flush leaves the renamed file visible. Check under the same lock.
+        if saved.is_err()
+            && read_config(paths, &project.project_id)
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(&cfg)
+        {
+            return saved;
+        }
         drop(store);
-        if has_key_file {
-            // Pushing is on by now, so this is no failure of the command.
-            if let Err(e) = retire_old_key(paths, p.key_pem, p.creds_bin) {
-                let _ = writeln!(
-                    stderr,
-                    "sandyard: note: pushing is on, but the key of Sandyard 0.2 could not be removed: {} Nothing uses it any more. The next `sandyard push on` with a key file tries it again.",
-                    e.message
-                );
-            }
+        if let (Some(old), Some((yard, _))) = (old_app, p.yard) {
+            let _ = writeln!(
+                stderr,
+                "sandyard: note: Switching this project from GitHub App {old} to GitHub App {} for yard {yard} leaves pushing off for all other yards of this project.",
+                p.app_id
+            );
+        }
+        if let Err(mut err) = saved {
+            let folder = crate::printed::name_option("--project", &project.worktree_root);
+            let (scope, yard) = match p.yard {
+                Some((y, _)) => (
+                    format!("yard {y}"),
+                    format!(" {}", crate::printed::yard_option(y)),
+                ),
+                None => ("all yards of this project".to_owned(), String::new()),
+            };
+            err.message = format!(
+                "Pushing is on for {scope} with GitHub App {}, but the disk did not confirm the settings. {}",
+                p.app_id, err.message
+            );
+            return Err(err.with_hint(format!(
+                "Check the disk. To switch pushing off, run `sandyard push off {folder}{yard}`."
+            )));
+        }
+        // Also after Enter, and also when an earlier `push on` was stopped before this step.
+        // Pushing is on by now, so this is no failure of the command.
+        if let Err(e) = retire_old_key(paths, p.app_id, p.key_pem, p.creds_bin) {
+            let _ = writeln!(
+                stderr,
+                "sandyard: note: pushing is on, but the key of Sandyard 0.2 could not be removed: {} Nothing uses it any more. The next `sandyard push on` tries it again.",
+                e.message
+            );
         }
         return Ok(());
     }
@@ -1952,23 +2065,33 @@ pub fn change_app_grant(
                 );
                 yard = " --yard NAME".into();
             }
-            if !cfg.all_yards
-                && let Some(first) = cfg.enabled_yards.first()
-            {
-                yard = format!(" --yard {first}");
+            if !cfg.all_yards && !cfg.enabled_yards.is_empty() {
                 removed.push_str(&format!(
                     " Only these yards were on: {}.",
-                    cfg.enabled_yards.into_iter().collect::<Vec<_>>().join(", ")
+                    cfg.enabled_yards
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
+                if let Some(first) = cfg.enabled_yards.iter().find(|name| fits_branch_name(name)) {
+                    yard = format!(" {}", crate::printed::name_option("--yard", first));
+                } else {
+                    removed.push_str(
+                        " None of those names fits a Git branch for pushing. Choose a different yard for NAME.",
+                    );
+                    yard = " --yard NAME".into();
+                }
             }
         }
         // Left by a revoke that was stopped: the next `push on` names what is on.
         remove_config_of_app(paths, &project.project_id, app_id, "grant-stale-settings")?;
         let number = rec.add_grant(project)?;
         write_record(paths, &rec, "grant-record")?;
+        let folder = crate::printed::name_option("--project", &project.worktree_root);
         let _ = writeln!(
             stdout,
-            "GitHub App {app_id}: granted access to project {label}. A grant alone does not switch pushing on.{removed} Run `sandyard push on --app-id {app_id}{yard}` to enable pushing."
+            "GitHub App {app_id}: granted access to project {label}. A grant alone does not switch pushing on.{removed} Run `sandyard push on --app-id {app_id}{yard} {folder}` to enable pushing."
         );
         return Ok(Some(number));
     }
@@ -2427,9 +2550,9 @@ mod tests {
         let (_dir, paths, number) = store();
         let yard = YardId::new("yard-1").unwrap();
         let store = File::open(paths.yards_dir.with_file_name("push")).unwrap();
-        for pieces in [false, true] {
+        let round = |pieces: bool| {
             let stop = AtomicBool::new(false);
-            let free = thread::scope(|s| {
+            thread::scope(|s| {
                 for _ in 0..8 {
                     s.spawn(|| {
                         while !stop.load(Relaxed) {
@@ -2454,10 +2577,20 @@ mod tests {
                 }
                 stop.store(true, Relaxed);
                 free
-            });
-            // Measured: 39 to 47 with the rest of `my_turn`, 23 on a busy computer, and 0 to 12
-            // without it.
-            assert!(free > 17, "free in {free} of 60 looks, pieces: {pieces}");
+            })
+        };
+        // Measured: 39 to 47 with the rest of `my_turn`, 23 on a busy computer, and 0 to 12
+        // without it. Other programs can take the processor from one round, but not the rest from
+        // `my_turn`, so one good round of five is enough.
+        for pieces in [false, true] {
+            let mut free = Vec::new();
+            while free.last().is_none_or(|n| *n <= 17) {
+                assert!(
+                    free.len() < 5,
+                    "free in {free:?} of 60 looks, pieces: {pieces}"
+                );
+                free.push(round(pieces));
+            }
         }
     }
 
@@ -2496,6 +2629,101 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
         (dir, paths)
+    }
+
+    thread_local! {
+        pub(super) static FAIL_SETTINGS_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn push_on_reports_visible_settings_after_the_directory_flush_fails() {
+        for named in [true, false] {
+            let (_dir, paths) = fresh_paths();
+            let project = project_identity(PROJECT);
+            let yard = YardId::new("-one").unwrap();
+            let folder = paths.yards_dir.join(yard.as_str());
+            fs::create_dir_all(&folder).unwrap();
+            let held = File::open(folder).unwrap();
+            let creds = Path::new("/nonexistent/systemd-creds");
+            store_app_for_test(&paths, 7, Some(b"key"), Some(creds), &[(PROJECT, PROJECT)])
+                .unwrap();
+            write_config(&paths, &config_for(false, &[], &[]), "test-settings").unwrap();
+            let target = |y: &YardId| push_target_for_project(&paths, &project, y).unwrap();
+            assert_eq!(target(&yard), None);
+            let p = PushOnPersist {
+                project: &project,
+                repository: "o/r",
+                repository_id: 1,
+                installation_id: 2,
+                app_id: 7,
+                key_pem: &SecretBytes::new(b"key".to_vec()),
+                provided_key_file: None,
+                replace_key: false,
+                yard: named.then_some((&yard, &held)),
+                creds_bin: creds,
+            };
+            FAIL_SETTINGS_SYNC.set(true);
+            let err = persist_push_on_after_verified_rule(&paths, &p, &mut Vec::new()).unwrap_err();
+            assert_eq!(target(&yard).unwrap().app_id, 7);
+            assert_eq!(target(&YardId::new("two").unwrap()).is_some(), !named);
+            assert!(
+                err.message.contains("Pushing is on") && err.message.contains("disk"),
+                "{err:?}"
+            );
+            let scope = if named { " --yard=-one" } else { "" };
+            assert!(
+                err.hint
+                    .unwrap()
+                    .contains(&format!("`sandyard push off --project /{PROJECT}{scope}`"))
+            );
+            persist_push_on_after_verified_rule(&paths, &p, &mut Vec::new()).unwrap();
+        }
+    }
+
+    fn grant_again(enabled: &[&str]) -> String {
+        let (dir, paths) = fresh_paths();
+        let repo = dir.path().join("shop");
+        std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        std::fs::create_dir(repo.join(".git/refs")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let project = identify_project(&repo).unwrap();
+        let none = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 7, Some(b"planted"), none, &[]).unwrap();
+        let mut cfg = config_for(false, enabled, &[]);
+        cfg.project_id = project.project_id;
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        let mut out = Vec::new();
+        change_app_grant(&paths, 7, &repo, GrantChange::Grant, &mut out).unwrap();
+        assert!(read_config(&paths, &cfg.project_id).unwrap().is_none());
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn dash_commands_when_granting_an_app_again() {
+        crate::printed::check_dash_commands(&grant_again(&["-demo"]), 1);
+    }
+
+    #[test]
+    fn grant_recovery_names_only_a_yard_that_can_push() {
+        let some = grant_again(&["a..b", "dev", "test"]);
+        assert!(
+            some.contains("Only these yards were on: a..b, dev, test."),
+            "{some}"
+        );
+        assert!(
+            some.contains("sandyard push on --app-id 7 --yard dev --project "),
+            "{some}"
+        );
+        let none = grant_again(&["a..b", "dev.lock"]);
+        assert!(
+            none.contains("Only these yards were on: a..b, dev.lock."),
+            "{none}"
+        );
+        assert!(none.contains("Choose a different yard"), "{none}");
+        assert!(
+            none.contains("sandyard push on --app-id 7 --yard NAME --project "),
+            "{none}"
+        );
     }
 
     /// Push settings in a format or with a field that this version does not know push nothing,

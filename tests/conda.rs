@@ -5,13 +5,14 @@ mod helpers;
 
 use helpers::{
     failpoints::{self, Lab},
+    needs::own_sockets,
     owner::{Owner, end},
     terminal::Window,
 };
 use sandyard::{
     conda::{
         CONDA_SERVER, INSIDE_PIXI_BIN, INSIDE_PIXI_CACHE_DIR, INSIDE_PIXI_DIR, INSIDE_PIXI_HOME,
-        PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION,
+        PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION, verify_pixi_binary,
     },
     presets::get_preset,
     types::{PresetKind, REFUSAL_EXIT_CODE, RefusalKind},
@@ -20,7 +21,7 @@ use serde_json::Value;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -202,6 +203,15 @@ fn f106_missing_tampered_symlinked_or_writable_pixi_refuses_start() {
     helpers::install(&target_pixi(), &bin_pixi);
     fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o777)).unwrap();
     assert_refused("others can write to it");
+
+    // 5. The right bytes, but not executable (0o644), as after a copy by hand.
+    fs::remove_file(&bin_pixi).unwrap();
+    helpers::install(&target_pixi(), &bin_pixi);
+    fs::set_permissions(&bin_pixi, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_refused(
+        "but you cannot run it (its mode is 644: Permission denied (os error 13)). `chmod 755` on \
+         it repairs that.",
+    );
 
     // Positive control: a hard-linked copy (like nono) is accepted and allows both check and run.
     fs::remove_file(&bin_pixi).unwrap();
@@ -705,8 +715,8 @@ fn f109_f111_host_invariance_and_named_unix_socket_refused() {
     );
     let _ = fs::remove_file(&sock_path);
 
-    // Inside an ordinary yard: named Unix sockets are refused with EACCES, `/usr` cannot be
-    // written, and host home stays untouched.
+    // Inside an ordinary yard: named Unix sockets are refused with EACCES (on Arch, the ones of the
+    // yard itself work), `/usr` cannot be written, and host home stays untouched.
     let probe = r#"
 set -eu
 python3 - <<'PY'
@@ -720,19 +730,42 @@ try:
 except OSError as e:
     assert e.errno in (errno.EROFS, errno.EACCES), e
 
-# 2. Named Unix socket bind/connect must be refused with EACCES (af_unix_mediation).
+# 2. Named Unix socket bind (and round-trip when bind succeeds).
+s = None
+c = None
+conn = None
 try:
-    s = socket.socket(socket.AF_UNIX)
-    s.bind("/tmp/yard-f111.sock")
-    raise AssertionError("unexpected named AF_UNIX bind")
-except OSError as e:
-    assert e.errno == errno.EACCES, f"expected EACCES, got {e.errno} ({e})"
-    print("unix-refused-eacces")
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.bind("/tmp/yard-f111.sock")
+        print("unix-bind:ok")
+    except OSError as e:
+        print("unix-bind:" + errno.errorcode[e.errno])
+    else:
+        try:
+            s.listen(1)
+            c = socket.socket(socket.AF_UNIX)
+            c.connect("/tmp/yard-f111.sock")
+            conn, _ = s.accept()
+            c.sendall(b"ok")
+            assert conn.recv(8) == b"ok"
+            print("unix-roundtrip:ok")
+        except OSError as e:
+            print("unix-roundtrip:" + errno.errorcode[e.errno])
+finally:
+    for sock in (conn, c, s):
+        if sock:
+            sock.close()
 PY
 "#;
     let (code, out, err) = end(&mut owner.script(probe));
     assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
-    assert!(out.contains("unix-refused-eacces"), "{out}");
+    if own_sockets() {
+        assert!(out.contains("unix-bind:ok\n"), "{out}");
+        assert!(out.contains("unix-roundtrip:ok\n"), "{out}");
+    } else {
+        assert!(out.contains("unix-bind:EACCES\n"), "{out}");
+    }
 
     for hidden in [".pixi", ".conda", ".cache"] {
         assert!(
@@ -746,7 +779,8 @@ PY
 
 /// F138 released-profile control: repeats the named Unix socket refusal across ordinary and live
 /// yards (bind in `/tmp`, `/home/yard`, and `$TMPDIR`, plus connect to a live outside listener
-/// mounted read-only), with live outside controls before and after.
+/// mounted read-only), with live outside controls before and after. On Arch the yard may make its
+/// own sockets, and the one from outside stays refused.
 #[test]
 fn f138_named_unix_socket_refused_in_ordinary_and_live_yards() {
     use std::io::Read;
@@ -825,16 +859,37 @@ assert tmpdir == "/home/yard/.tmp", f"unexpected TMPDIR={tmpdir!r}"
 
 for path in ("/tmp/f138.sock", "/home/yard/f138.sock", os.path.join(tmpdir, "f138.sock")):
     s = None
+    c = None
+    conn = None
+    bound = False
     try:
-        s = socket.socket(socket.AF_UNIX)
-        s.bind(path)
-        raise AssertionError(f"unexpected AF_UNIX bind succeeded at {path}")
-    except OSError as e:
-        assert e.errno == errno.EACCES, f"bind {path}: expected EACCES, got {e.errno} ({e})"
-        print(f"refused-bind:{path}:{e.errno}")
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(path)
+            bound = True
+            print(f"bind:{path}:0")
+        except OSError as e:
+            print(f"bind:{path}:{e.errno}")
+        else:
+            try:
+                s.listen(1)
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+                conn, _ = s.accept()
+                c.sendall(b"ok")
+                assert conn.recv(8) == b"ok"
+                print(f"roundtrip:{path}:0")
+            except OSError as e:
+                print(f"roundtrip:{path}:{e.errno}")
     finally:
-        if s:
-            s.close()
+        for sock in (conn, c, s):
+            if sock:
+                sock.close()
+        if bound:
+            try:
+                os.unlink(path)  # the home stays for the next start
+            except FileNotFoundError:
+                pass
 
 c = None
 try:
@@ -863,16 +918,21 @@ finally:
         ]);
         let (code, out, err) = end(&mut owner.run(&args));
         assert_eq!(code, Some(0), "{label}: stdout={out}\nstderr={err}");
-        for expected in [
-            format!("refused-bind:/tmp/f138.sock:{}", libc::EACCES),
-            format!("refused-bind:/home/yard/f138.sock:{}", libc::EACCES),
-            format!("refused-bind:/home/yard/.tmp/f138.sock:{}", libc::EACCES),
-            format!("refused-connect:/var/ro/rs/s:{}", libc::EACCES),
+        let mut expected = vec![format!("refused-connect:/var/ro/rs/s:{}", libc::EACCES)];
+        for path in [
+            "/tmp/f138.sock",
+            "/home/yard/f138.sock",
+            "/home/yard/.tmp/f138.sock",
         ] {
-            assert!(
-                out.contains(&expected),
-                "{label}: missing {expected} in {out}"
-            );
+            if own_sockets() {
+                expected.push(format!("bind:{path}:0\n"));
+                expected.push(format!("roundtrip:{path}:0\n"));
+            } else {
+                expected.push(format!("bind:{path}:{}\n", libc::EACCES));
+            }
+        }
+        for line in expected {
+            assert!(out.contains(&line), "{label}: missing {line:?} in {out}");
         }
     }
 
@@ -1062,18 +1122,24 @@ if curl -fsSL --max-time 10 https://installation-ping.prefix.dev/ >/dev/null 2>&
 fi
 
 # F111: PostgreSQL installed with pixi cannot make its local Unix socket, so it does not start.
+# On Arch it can, and works over it.
 mkdir -p /home/yard/pgdata /home/yard/pgsock
 if ! "$ENV_PREFIX/bin/initdb" -D /home/yard/pgdata --auth=trust >/tmp/initdb.log 2>&1; then
     cat /tmp/initdb.log >&2
     exit 1
 fi
-if timeout 60 "$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k /home/yard/pgsock -h '' \
+socket=/home/yard/pgsock/.s.PGSQL.5432
+if test "$OWN_SOCKETS" = true; then
+    "$ENV_PREFIX/bin/pg_ctl" -D /home/yard/pgdata -w -t 60 -l /home/yard/pg.log \
+        -o "-k /home/yard/pgsock -h ''" start || { cat /home/yard/pg.log >&2; exit 1; }
+    test -S "$socket"
+    test "$("$ENV_PREFIX/bin/psql" -h /home/yard/pgsock -d postgres -Atc "SELECT 6 * 7")" = 42
+    "$ENV_PREFIX/bin/pg_ctl" -D /home/yard/pgdata -w -t 60 stop
+elif timeout 60 "$ENV_PREFIX/bin/postgres" -D /home/yard/pgdata -k /home/yard/pgsock -h '' \
     >/home/yard/pg.log 2>&1; then
     echo "PostgreSQL ended without an error" >&2
     exit 1
-fi
-socket=/home/yard/pgsock/.s.PGSQL.5432
-if test -e "$socket" \
+elif test -e "$socket" \
     || ! grep -qF "could not create Unix socket for address \"$socket\": Permission denied" /home/yard/pg.log; then
     cat /home/yard/pg.log >&2
     exit 1
@@ -1095,7 +1161,8 @@ test "$answer" = 42
 kill "$pg_pid"
 wait "$pg_pid"
 "#;
-    let (code, out, err) = run_big(verify_script, "300s");
+    let verify_script = format!("OWN_SOCKETS={}\n{verify_script}", own_sockets());
+    let (code, out, err) = run_big(&verify_script, "300s");
     assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
 
     let log_after = owner
@@ -1207,6 +1274,94 @@ fn f106_system_pixi_in_usr_bin_does_not_hide_pinned_pixi() {
         "expected pinned pixi {PIXI_REQUIRED_VERSION}, got: {inside_out}"
     );
     assert!(!inside_out.contains("0.85.0"), "{inside_out}");
+
+    // Your own pixi with the right mode, on a disk from which no program may start.
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/sudo")
+                .args(["-n", "/usr/bin/umount"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+    let disk = owner.base.join("disk");
+    fs::create_dir(&disk).unwrap();
+    let info = fs::metadata(&disk).unwrap();
+    let options = format!(
+        "noexec,size=128m,mode=755,uid={},gid={}",
+        info.uid(),
+        info.gid()
+    );
+    let st = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/bin/mount", "-t", "tmpfs", "-o", &options])
+        .arg("tmpfs")
+        .arg(&disk)
+        .status();
+    assert!(st.unwrap().success());
+    let mounted = Mounted(disk.clone());
+    helpers::install(&target_pixi(), &disk.join("pixi"));
+    let said = verify_pixi_binary(&disk.join("pixi"))
+        .err()
+        .unwrap()
+        .message;
+    let reason = "but you cannot run it (its mode is 755: Permission denied (os error 13)).";
+    assert!(said.ends_with(reason), "{said}");
+    drop(mounted);
+
+    // A pixi of root in your own group: the system decides whether you may run it, by its group.
+    // With 0750 you may, with 0745 you may not, although everybody else may.
+    let bin_pixi = owner.base.join("bin/pixi");
+    let id = Command::new("/usr/bin/id").arg("-g").output().unwrap();
+    let group = String::from_utf8(id.stdout).unwrap();
+    for (mode, runs) in [("0750", true), ("0745", false)] {
+        fs::remove_file(&bin_pixi).unwrap();
+        let st = Command::new("/usr/bin/sudo")
+            .args([
+                "-n",
+                "/usr/bin/install",
+                "-o",
+                "root",
+                "-g",
+                group.trim(),
+                "-m",
+                mode,
+            ])
+            .arg(target_pixi())
+            .arg(&bin_pixi)
+            .status()
+            .unwrap();
+        assert!(st.success(), "failed to place pixi with {mode}");
+        // Outside of Sandyard: the system says the same.
+        let ran = Command::new(&bin_pixi).arg("--version").output();
+        match runs {
+            true => assert!(ran.unwrap().status.success(), "{mode}"),
+            false => assert_eq!(
+                ran.unwrap_err().raw_os_error(),
+                Some(libc::EACCES),
+                "{mode}"
+            ),
+        }
+        let check = owner.sandyard().arg("check").output().unwrap();
+        let said = String::from_utf8_lossy(&check.stdout);
+        if runs {
+            assert!(check.status.success(), "{mode}: {check:?}");
+            assert!(said.contains("pixi: passed"), "{mode}: {said}");
+        } else {
+            assert_eq!(
+                check.status.code(),
+                Some(REFUSAL_EXIT_CODE),
+                "{mode}: {check:?}"
+            );
+            let reason = "but you cannot run it (its mode is 745: Permission denied (os error 13))";
+            assert!(said.contains(reason), "{mode}: {said}");
+            // The file is not yours, so `chmod` is no way out.
+            assert!(!said.contains("chmod"), "{mode}: {said}");
+            assert!(said.contains("Install Sandyard again, or get"), "{said}");
+        }
+    }
+    fs::remove_file(&bin_pixi).unwrap();
+    helpers::install(&target_pixi(), &bin_pixi);
 
     owner.nothing_is_left();
 }

@@ -454,6 +454,7 @@ pub fn ended(code: i32) -> SupervisorMessage {
         end: RunEnd {
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_held: None,
             exit_code: Some(code),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,

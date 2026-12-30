@@ -227,10 +227,16 @@ def unix(spec):
         return ("done", "connected") if spec.get("silent") else said(s)
 
 
+KEYCTL = {"x86_64": 250, "aarch64": 219}
+
+
 def keyring(_):
     """Asks for the keys that the kernel keeps for this user. It reads no key and makes nothing."""
     libc = ctypes.CDLL(None, use_errno=True)
-    keyctl, get_id, of_the_user = 250, 0, -5
+    machine = os.uname().machine
+    if machine not in KEYCTL:
+        raise RuntimeError(f"unsupported processor for keyctl: {machine}")
+    keyctl, get_id, of_the_user = KEYCTL[machine], 0, -5
     if libc.syscall(keyctl, get_id, of_the_user, 0) < 0:
         raise OSError(ctypes.get_errno(), "keyctl")
     return "done", ""

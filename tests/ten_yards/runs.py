@@ -524,17 +524,27 @@ class Machine:
         if self.has == kind:
             return
         begin, out = time.monotonic(), self.repo / "target/ten-yards" / kind
+        arch = os.uname().machine
         say(f"building the archive ({kind})")
-        env, archive = dict(os.environ), ["sh", "packaging/archive.sh", str(out)]
-        if kind == "switches":
-            env.update(CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="true", CARGO_TARGET_DIR=str(out / "build"))
-            subprocess.run(["cargo", "build", "--release", "--locked", "--bins"], cwd=self.repo, env=env, check=True)
-            archive.append(str(out / "build/release"))
-        subprocess.run(archive, cwd=self.repo, check=True)
-        files = [str(out / "sandyard-x86_64-linux.tar.gz")]
+        env = dict(os.environ)
+        if arch == "aarch64":
+            if kind == "switches":
+                env["CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"] = "true"
+            subprocess.run(["sh", "packaging/archive.sh", "--arm64-trial", str(out)], cwd=self.repo, env=env, check=True)
+            installer = str(out / "install.sh")
+            files = [str(out / "sandyard-aarch64-linux.tar.gz")]
+        else:
+            archive = ["sh", "packaging/archive.sh", str(out)]
+            if kind == "switches":
+                env.update(CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="true", CARGO_TARGET_DIR=str(out / "build"))
+                subprocess.run(["cargo", "build", "--release", "--locked", "--bins"], cwd=self.repo, env=env, check=True)
+                archive.append(str(out / "build/release"))
+            subprocess.run(archive, cwd=self.repo, check=True)
+            installer = "packaging/install.sh"
+            files = [str(out / "sandyard-x86_64-linux.tar.gz")]
         if self.downloads:
             files += [str(next(self.downloads.glob(name))) for name in ("nono-*.tar.gz", "pixi-*.tar.gz")]
-        subprocess.run(["sh", "packaging/install.sh", *files], cwd=self.repo, check=True)
+        subprocess.run(["sh", installer, *files], cwd=self.repo, check=True)
         subprocess.run([str(self.sandyard), "setup"], check=True)
         check = call([str(self.sandyard), "check"])
         if check.returncode:

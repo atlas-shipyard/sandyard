@@ -1,11 +1,17 @@
 [package]
 name = "sandyard"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
 description = "Linux safety launcher for autonomous coding agents"
 publish = false
+
+[features]
+default = []
+# Private trial build for trying unpassed model-server combinations.
+# Refused by packaging/release.py.
+model-trial = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

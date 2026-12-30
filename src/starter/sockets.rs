@@ -11,64 +11,29 @@
 //!
 //! nono needs such sockets for itself, so not the wall helper but the starter puts this list on. It
 //! holds for all that the starter starts from then on, and nobody can take it off again.
+//!
+//! When the start has decided for [`crate::socket_wall::SocketWall::OwnOnly`], the layer of that
+//! module stands here in place of the list.
 
 use std::io;
 
-/// What nono answers too, so that a program says the same as before.
-const REFUSED: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
-const ALLOWED: u32 = libc::SECCOMP_RET_ALLOW;
+use crate::calls;
 
-const X86_64: u32 = 0xC000_003E;
-const I386: u32 = 0x4000_0003;
-/// Added to the numbers of x86-64 by programs of the kind "x32".
-const X32: u32 = 0x4000_0000;
-const UNIX: u32 = libc::AF_UNIX as u32;
-/// The bits of the second number that hold the kind. The others are `SOCK_CLOEXEC` and
-/// `SOCK_NONBLOCK`.
-const KIND: u32 = 0xf;
+const LINES: [libc::sock_filter; calls::SOCKETS_LEN] = calls::SOCKETS_FILTER;
 
-const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
-const AND: u32 = libc::BPF_ALU | libc::BPF_AND | libc::BPF_K;
-const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
-
-/// The last two numbers of a line say how many lines to skip when the answer is yes, and when it is
-/// no. The wall helper has refused `socketcall` of 32-bit programs already, and so does this.
-const LINES: [libc::sock_filter; 23] = [
-    line(LOAD, 4, 0, 0), // the processor type
-    line(EQUAL, X86_64, 0, 5),
-    line(LOAD, 0, 0, 0), // the number of the call
-    line(AND, !X32, 0, 0),
-    line(EQUAL, libc::SYS_socket as u32, 6, 0),
-    line(EQUAL, libc::SYS_socketpair as u32, 9, 0),
-    line(RETURN, ALLOWED, 0, 0),
-    line(EQUAL, I386, 0, 14),
-    line(LOAD, 0, 0, 0),
-    line(EQUAL, 359, 1, 0), // socket
-    line(EQUAL, 360, 4, 3), // socketpair
-    // `socket`: no Unix socket at all.
-    line(LOAD, 16, 0, 0), // the family
-    line(EQUAL, UNIX, 9, 0),
-    line(RETURN, ALLOWED, 0, 0),
-    line(EQUAL, 102, 7, 6), // `socketcall`
-    // `socketpair`: only the two kinds that stay connected.
-    line(LOAD, 16, 0, 0), // the family
-    line(EQUAL, UNIX, 0, 4),
-    line(LOAD, 24, 0, 0), // the kind
-    line(AND, KIND, 0, 0),
-    line(EQUAL, libc::SOCK_STREAM as u32, 1, 0),
-    line(EQUAL, libc::SOCK_SEQPACKET as u32, 0, 1),
-    line(RETURN, ALLOWED, 0, 0),
-    line(RETURN, REFUSED, 0, 0),
-];
-
-const fn line(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-    let code = code as u16;
-    libc::sock_filter { code, jt, jf, k }
+/// Puts the wall of this start on this thread and on everything that it starts from now on. After an
+/// error nothing may be started: with `own_sockets` nono lets every socket file through, and the
+/// list alone does not make up for that.
+pub(super) fn keep_out(own_sockets: bool) -> io::Result<()> {
+    if own_sockets {
+        crate::socket_wall::hold_in_the_yard()
+    } else {
+        refuse_unconnected()
+    }
 }
 
 /// Puts the list on this thread and on everything that it starts from now on.
-pub(super) fn refuse_unconnected() -> io::Result<()> {
+fn refuse_unconnected() -> io::Result<()> {
     let mut lines = LINES;
     let list = libc::sock_fprog {
         len: lines.len() as u16,
@@ -105,61 +70,119 @@ mod tests {
 
     /// What the kernel answers to `call(first, second, …)`, by the list alone.
     fn verdict(processor: u32, call: u32, first: u32, second: u32) -> u32 {
-        let (mut at, mut value) = (0, 0);
+        let (mut at, mut value) = (0usize, 0u32);
         loop {
             let line = LINES[at];
             at += 1;
-            let equal = match u32::from(line.code) {
-                LOAD => {
-                    value = [call, processor, 0, 0, first, 0, second][line.k as usize / 4];
+            let jump = match u32::from(line.code) {
+                calls::LOAD => {
+                    value = match line.k {
+                        0 => call,
+                        4 => processor,
+                        16 => first,
+                        24 => second,
+                        other => panic!("unexpected seccomp_data offset {other}"),
+                    };
                     continue;
                 }
-                AND => {
+                calls::AND => {
                     value &= line.k;
                     continue;
                 }
-                RETURN => return line.k,
-                EQUAL => value == line.k,
-                other => panic!("{other}"),
+                calls::RETURN => return line.k,
+                calls::EQUAL => value == line.k,
+                calls::AT_LEAST => value >= line.k,
+                calls::ABOVE => value > line.k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
             };
-            at += usize::from(if equal { line.jt } else { line.jf });
+            at += usize::from(if jump { line.jt } else { line.jf });
         }
     }
 
     #[test]
     fn exactly_the_unix_sockets_that_can_be_connected_are_refused() {
-        // The numbers of 32-bit programs, from <asm/unistd_32.h>: `socket`, `socketpair`, and
-        // `socketcall`, which hides what it makes.
-        let plain = [libc::SYS_socket as u32, libc::SYS_socketpair as u32];
-        let kinds = [
-            (X86_64, 0, plain),
-            (X86_64, X32, plain),
-            (I386, 0, [359, 360]),
+        assert_eq!(LINES.len(), calls::SOCKETS_FILTER.len());
+        for (a, b) in LINES.iter().zip(calls::SOCKETS_FILTER.iter()) {
+            assert_eq!((a.code, a.jt, a.jf, a.k), (b.code, b.jt, b.jf, b.k));
+        }
+        let current = calls::CURRENT;
+        let mut kinds = vec![
+            (
+                current.native.arch,
+                0u32,
+                [current.native.socket, current.native.socketpair],
+                None,
+            ),
+            (
+                current.compat.arch,
+                0u32,
+                [current.compat.socket, current.compat.socketpair],
+                current.compat.socketcall,
+            ),
         ];
-        for (processor, bit, [socket, pair]) in kinds {
+        if let Some(bit) = current.native.mask_bit {
+            kinds.push((
+                current.native.arch,
+                bit,
+                [current.native.socket, current.native.socketpair],
+                None,
+            ));
+        }
+        for (processor, bit, [socket, pair], socketcall) in kinds {
             // Every kind of socket, the numbers behind them, and what can be added to a kind.
             let flags = [0, libc::SOCK_CLOEXEC, libc::SOCK_NONBLOCK, !0xf];
             for kind in (0..16).flat_map(|kind| flags.map(|flag| kind | flag as u32)) {
                 let stays =
                     [libc::SOCK_STREAM, libc::SOCK_SEQPACKET].contains(&(kind as i32 & 0xf));
-                let wanted = if stays { ALLOWED } else { REFUSED };
-                assert_eq!(verdict(processor, bit | socket, UNIX, kind), REFUSED);
-                assert_eq!(verdict(processor, bit | pair, UNIX, kind), wanted, "{kind}");
-                for family in (0..100).filter(|family| *family != UNIX) {
-                    assert_eq!(verdict(processor, bit | socket, family, kind), ALLOWED);
-                    assert_eq!(verdict(processor, bit | pair, family, kind), ALLOWED);
+                let wanted = if stays {
+                    calls::ALLOWED
+                } else {
+                    calls::SOCKET_REFUSED
+                };
+                assert_eq!(
+                    verdict(processor, bit | socket, calls::UNIX, kind),
+                    calls::SOCKET_REFUSED
+                );
+                assert_eq!(
+                    verdict(processor, bit | pair, calls::UNIX, kind),
+                    wanted,
+                    "{kind}"
+                );
+                for family in (0..100).filter(|family| *family != calls::UNIX) {
+                    assert_eq!(
+                        verdict(processor, bit | socket, family, kind),
+                        calls::ALLOWED
+                    );
+                    assert_eq!(verdict(processor, bit | pair, family, kind), calls::ALLOWED);
                 }
             }
-            let hidden = |call: u32| processor == I386 && call == 102;
             for call in (0..5000).filter(|call| ![socket, pair].contains(call)) {
-                let wanted = if hidden(call) { REFUSED } else { ALLOWED };
-                assert_eq!(verdict(processor, bit | call, UNIX, 1), wanted, "{call}");
+                let wanted = if socketcall == Some(call) {
+                    calls::SOCKET_REFUSED
+                } else {
+                    calls::ALLOWED
+                };
+                assert_eq!(
+                    verdict(processor, bit | call, calls::UNIX, 1),
+                    wanted,
+                    "{call}"
+                );
             }
         }
-        // ARM with 64 bits, and nothing at all.
-        for other in [0xC000_00B7, 0] {
+        // The other supported processor (64-bit and 32-bit), and nothing at all.
+        let other_native = if current.native.arch == calls::X86_64 {
+            calls::AARCH64
+        } else {
+            calls::X86_64
+        };
+        let other_compat = if current.compat.arch == calls::I386 {
+            calls::ARM
+        } else {
+            calls::I386
+        };
+        for other in [other_native, other_compat, 0] {
             for call in 0..5000 {
-                assert_eq!(verdict(other, call, UNIX, 1), REFUSED);
+                assert_eq!(verdict(other, call, calls::UNIX, 1), calls::SOCKET_REFUSED);
             }
         }
     }

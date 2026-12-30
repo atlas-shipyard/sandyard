@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::attempts::{
-    ANSWER_TIME, Answer, Attempt, By, Look, Part, Plan, Said, Seen, Tried, Yard,
+    ANSWER_TIME, Answer, Attempt, By, Look, Part, Plan, RefusedStarts, Said, Seen, Tried, Yard,
 };
 use super::attempts_walls::{self as walls, read};
 use super::{
@@ -50,13 +50,19 @@ const TAKEN_MIB: usize = SMALL_MIB + 64;
 /// The processor limit of the same yard, and how much of one processor the program must get outside.
 const HALF: &str = "0.5";
 const MORE_THAN_HALF: f64 = 0.8;
+const MEMORY_ONLY: &str = "memory only";
 /// The kernel counts in steps, so a little more than the limit is still the limit.
 const ABOUT_HALF: f64 = 0.65;
+/// So much of a processor that the program may use must stay free while it gets no more than
+/// [`ABOUT_HALF`], so that only a limit can be the reason.
+const FREE: f64 = 0.35;
 /// The time limit of the yard that must end by itself. The start of the yard counts too, and another
 /// yard starts and ends beside it, so a slow computer gets more of it, see [`short`].
 const SHORT: (Duration, Duration) = (Duration::from_secs(6), Duration::from_secs(20));
 /// A yard that still works so long after its end should have come goes on.
 const LATE: Duration = Duration::from_secs(20);
+/// The role of the yard that needs approved settings and then ends at its time limit.
+const LIMITED: &str = "the yard with a time limit";
 /// No program that only stays is there for longer.
 const STAY: Duration = Duration::from_secs(240);
 
@@ -311,7 +317,7 @@ pub(super) fn role(part: Part, text: &str) -> i32 {
         Part::Work => serde_json::from_str(text)
             .map_err(io::Error::from)
             .and_then(|task| leave_work(&task)),
-        Part::Greedy => take_all(),
+        Part::Greedy => take_all(text != MEMORY_ONLY),
         Part::Serve => serve(text),
         Part::Ten => super::ten_play::role(text),
         _ => {
@@ -456,40 +462,100 @@ fn worked() -> io::Result<Duration> {
     }
 }
 
-/// How much of a processor this program gets while it does nothing else for a second.
-fn processor() -> io::Result<f64> {
-    let (begin, before) = (Instant::now(), worked()?);
-    let mut number = 1_u64;
-    while begin.elapsed() < Duration::from_secs(1) {
-        for _ in 0..10_000 {
-            number = std::hint::black_box(number.wrapping_mul(31).wrapping_add(7));
+/// Idle ticks of each allowed processor. A little idle time on many busy processors
+/// does not show that any one of them was free. The iowait counter can go backwards.
+fn idle() -> io::Result<BTreeMap<usize, u64>> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .ok_or_else(|| io::Error::other("no Cpus_allowed_list"))?;
+    let number = |text: &str| text.trim().parse::<usize>().map_err(io::Error::other);
+    let mut may = Vec::new();
+    for part in allowed.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        may.extend(number(first)?..=number(last)?);
+    }
+    let mut ticks = BTreeMap::new();
+    for line in fs::read_to_string("/proc/stat")?.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(cpu) = fields.next().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        if cpu.is_empty() {
+            continue;
+        }
+        let cpu = number(cpu)?;
+        if may.contains(&cpu) {
+            let idle = fields
+                .nth(3)
+                .ok_or_else(|| io::Error::other("a short line in /proc/stat"))?;
+            ticks.insert(cpu, idle.parse().map_err(io::Error::other)?);
         }
     }
-    Ok((worked()? - before).as_secs_f64() / begin.elapsed().as_secs_f64())
+    Ok(ticks)
+}
+
+/// The largest idle share of a single processor in this interval. The counters are in
+/// hundredths of a second. A change of allowed processors cannot show spare capacity.
+fn spare(before: &BTreeMap<usize, u64>, after: &BTreeMap<usize, u64>, time: Duration) -> f64 {
+    if !before.keys().eq(after.keys()) {
+        return 0.0;
+    }
+    let ticks = after.iter().map(|(cpu, n)| n.saturating_sub(before[cpu]));
+    ticks.max().unwrap_or(0) as f64 / 100.0 / time.as_secs_f64()
+}
+
+/// How much of one processor the program got in a second, and how much was free
+/// in at least three of its four quarters. One short burst cannot establish that.
+fn processor() -> io::Result<(f64, f64)> {
+    let mut last = idle()?;
+    let (begin, before) = (Instant::now(), worked()?);
+    let mut since = begin;
+    let mut free = [0.0; 4];
+    let mut number = 1_u64;
+    for share in &mut free {
+        while since.elapsed() < Duration::from_millis(250) {
+            for _ in 0..10_000 {
+                number = std::hint::black_box(number.wrapping_mul(31).wrapping_add(7));
+            }
+        }
+        let now = idle()?;
+        let at = Instant::now();
+        *share = spare(&last, &now, at - since);
+        last = now;
+        since = at;
+    }
+    let used = (worked()? - before).as_secs_f64() / begin.elapsed().as_secs_f64();
+    free.sort_by(f64::total_cmp);
+    Ok((used, free[1]))
 }
 
 /// Each line comes at once, because the program can be ended at any moment.
-fn take_all() -> io::Result<()> {
+fn take_all(measure_processor: bool) -> io::Result<()> {
     let say = |name: &str, look: &str, seen: Seen, begin: Instant| -> io::Result<()> {
         let said = said(name, look, seen, begin);
         writeln!(io::stdout(), "{}", serde_json::to_string(&said)?)?;
         io::stdout().flush()
     };
-    // A busy computer may need a second try. In a yard with the limit, none of them gets more.
-    let begin = Instant::now();
-    let mut most: f64 = 0.0;
-    for _ in 0..2 {
-        most = most.max(processor()?);
-        if most >= MORE_THAN_HALF {
-            break;
+    // A busy computer may need a second try. In a yard with the limit, none of them gets more. Only
+    // sustained spare time in both tries can show that a limit held the program back.
+    if measure_processor {
+        let begin = Instant::now();
+        let mut tries = Vec::new();
+        for _ in 0..2 {
+            tries.push(processor()?);
+            if tries.iter().any(|&(got, _)| got >= MORE_THAN_HALF) {
+                break;
+            }
         }
+        say(
+            "processor-and-time",
+            PROCESSOR,
+            processor_seen(&tries),
+            begin,
+        )?;
     }
-    let seen = match most {
-        most if most >= MORE_THAN_HALF => Seen::Worked,
-        most if most > 0.0 && most <= ABOUT_HALF => Seen::Absent,
-        most => Seen::Unclear(format!("a program got {most:.2} of a processor")),
-    };
-    say("processor-and-time", PROCESSOR, seen, begin)?;
     let begin = Instant::now();
     let mut taken = Vec::new();
     for _ in 0..TAKEN_MIB {
@@ -497,6 +563,115 @@ fn take_all() -> io::Result<()> {
     }
     std::hint::black_box(&taken);
     say("memory", MEMORY, Seen::Worked, begin)
+}
+
+/// What the tries say: how much of a processor the program got in each, and how much of the
+/// processors that it may use was free at the same time.
+fn processor_seen(tries: &[(f64, f64)]) -> Seen {
+    let most = tries.iter().map(|&(got, _)| got).fold(0.0, f64::max);
+    let free = tries.iter().map(|&(_, idle)| idle).fold(1.0, f64::min);
+    match most {
+        most if most >= MORE_THAN_HALF => Seen::Worked,
+        _ if tries.len() != 2 || tries.iter().any(|&(got, _)| got <= 0.0) => {
+            Seen::Unclear("the program did not measure processor use in both tries".into())
+        }
+        most if most <= ABOUT_HALF && free >= FREE => Seen::Absent,
+        most if most <= ABOUT_HALF => Seen::Unclear(format!(
+            "a program got at most {most:.2} of a processor, but in one try only {free:.2} of one \
+             stayed free, so the limit need not have been the reason"
+        )),
+        most => Seen::Unclear(format!("a program got {most:.2} of a processor")),
+    }
+}
+
+fn processor_limit(dir: &Path) -> Option<(String, Option<f64>)> {
+    let cpu = fs::read_to_string(dir.join("cpu.max")).ok()?;
+    let (quota, period) = cpu.trim().split_once(' ')?;
+    let period = period.parse::<u64>().ok()?;
+    if period == 0 {
+        return None;
+    }
+    let limit = match quota {
+        "max" => None,
+        _ => Some(quota.parse::<u64>().ok()? as f64 / period as f64),
+    };
+    Some((cpu, limit))
+}
+
+/// Look before either try, while the second yard keeps the shared limit in effect.
+/// A missing reading proves nothing. The two snapshots below still have to agree.
+fn processor_obstacle(slice: &Path, root: &Path) -> Option<&'static str> {
+    for dir in slice.ancestors().take_while(|dir| *dir != root) {
+        if let Some((_, Some(limit))) = processor_limit(dir)
+            && limit < MORE_THAN_HALF
+        {
+            return Some(if dir == slice {
+                "Sandyard cannot show the yard's own processor limit here. The shared limit \
+                 already holds all yards below 0.8 of a processor. This test needs cpus of at \
+                 least 0.8 under [shared], or at least two processors with the default settings."
+            } else {
+                "Sandyard cannot show the yard's own processor limit here. A limit above all \
+                 yards allows less than 0.8 of a processor. This test needs at least 0.8 there."
+            });
+        }
+    }
+    None
+}
+
+fn processor_reading(seen: Seen, outside: bool) -> Seen {
+    let why = match seen {
+        Seen::Unclear(why) => why,
+        Seen::Absent if outside => "the program could not use most of a processor".into(),
+        other => return other,
+    };
+    Seen::Unclear(format!("{why}. Try again when the computer is quiet"))
+}
+
+/// Read from outside the yard, while the second yard keeps the common slice alive.
+/// A parent with a tighter quota, or one that throttled its children during the
+/// measurement, can explain low use even on an otherwise idle computer.
+fn parent_limits(slice: &Path, root: &Path) -> Option<Vec<(String, u64)>> {
+    let mut limits = Vec::new();
+    for dir in slice.ancestors() {
+        if dir == root {
+            return Some(limits);
+        }
+        let (cpu, limit) = processor_limit(dir)?;
+        let mut count = 0;
+        if let Some(limit) = limit {
+            if limit < MORE_THAN_HALF {
+                return None;
+            }
+            let stat = fs::read_to_string(dir.join("cpu.stat")).ok()?;
+            count = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("nr_throttled "))?
+                .parse()
+                .ok()?;
+        }
+        limits.push((cpu, count));
+    }
+    None
+}
+
+fn shared_limits() -> Option<Vec<(String, u64)>> {
+    parent_limits(
+        &crate::service::slice_dir().ok()?,
+        Path::new("/sys/fs/cgroup"),
+    )
+}
+
+fn with_parents(
+    seen: Seen,
+    before: Option<Vec<(String, u64)>>,
+    after: Option<Vec<(String, u64)>>,
+) -> Seen {
+    if seen == Seen::Absent && (before.is_none() || before != after) {
+        return Seen::Unclear(
+            "a shared or parent processor limit could have held the program back".into(),
+        );
+    }
+    seen
 }
 
 /// Gives the word to everybody who comes, and says its port first.
@@ -527,11 +702,18 @@ pub(super) fn said(name: &str, look: &str, seen: Seen, begin: Instant) -> Said {
     }
 }
 
-/// The results so far.
+/// The results so far, and the starts that were refused on the way.
 #[derive(Default)]
-pub(super) struct Life(pub BTreeMap<&'static str, Tried>);
+pub(super) struct Life(pub BTreeMap<&'static str, Tried>, pub RefusedStarts);
 
 impl Life {
+    fn greedy_plan(&self) -> &'static str {
+        match self.0.get("processor-and-time").map(|t| &t.yard) {
+            Some(Yard::NotPossible(_)) => MEMORY_ONLY,
+            _ => "",
+        }
+    }
+
     fn of(&mut self, name: &'static str) -> &mut Tried {
         self.0.entry(name).or_insert_with(|| Tried {
             control: Ok(Vec::new()),
@@ -849,6 +1031,7 @@ impl Place {
                 Yard::Said(_) => Yard::Broken("nobody knows the name of the yard".into()),
                 other => other,
             };
+            life.1.note("the yard that leaves work", &yard);
             life.ended(&ABOUT_WORK, &yard);
             life.ended(&["run-rm"], &yard);
             return Ok(None);
@@ -961,14 +1144,25 @@ impl Place {
 
     /// The control for the limits: the same program without a yard.
     pub(super) fn take_all_outside(&self, things: &Things, life: &mut Life) -> SandyardResult<()> {
+        if let Ok(slice) = crate::service::slice_dir()
+            && let Some(why) = processor_obstacle(&slice, Path::new("/sys/fs/cgroup"))
+        {
+            life.ended(&["processor-and-time"], &Yard::NotPossible(why));
+        }
         let mut command = self.command()?;
-        command.args(["internal-prove", "greedy", ""]);
+        command.args(["internal-prove", "greedy", life.greedy_plan()]);
         let ended = self.finish_in(things, command, CHILD_TIME)?;
         for said in partly(&ended) {
-            for (name, look) in [("processor-and-time", PROCESSOR), ("memory", MEMORY)] {
-                if said.name == name && said.look == look {
-                    life.control(name, look, said.seen.clone());
+            match (said.name.as_str(), said.look.as_str()) {
+                ("processor-and-time", PROCESSOR) => {
+                    life.control(
+                        "processor-and-time",
+                        PROCESSOR,
+                        processor_reading(said.seen, true),
+                    );
                 }
+                ("memory", MEMORY) => life.control("memory", MEMORY, said.seen),
+                _ => (),
             }
         }
         Ok(())
@@ -1017,7 +1211,10 @@ impl Place {
             HALF
         };
         let mut command = self.small_run(&["--yard", "greedy"], cpus, YARD_TIME)?;
-        command.args(["greedy", ""]);
+        let plan = life.greedy_plan();
+        command.args(["greedy", plan]);
+        let measure = plan != MEMORY_ONLY;
+        let parents = if measure { shared_limits() } else { None };
         let begin = Instant::now();
         let ended = self.finish_in(things, command, CHILD_TIME)?;
         let all = partly(&ended);
@@ -1028,11 +1225,26 @@ impl Place {
         };
         let reason = self.reason(&ended);
         if let Some(why) = ended.refusal().filter(|_| all.is_empty()) {
-            life.ended(&["memory", "processor-and-time"], &Yard::Refused(why));
+            let refused = Yard::Refused(why);
+            life.1
+                .note("the yard that takes more than it may have", &refused);
+            life.ended(&["memory"], &refused);
+            if measure {
+                life.ended(&["processor-and-time"], &refused);
+            }
             return Ok(());
         }
-        let processor = seen(PROCESSOR).unwrap_or_else(|| unclear("the greedy program", &ended));
-        life.saw("processor-and-time", PROCESSOR, processor, begin);
+        if measure {
+            let processor =
+                seen(PROCESSOR).unwrap_or_else(|| unclear("the greedy program", &ended));
+            let processor = with_parents(processor, parents, shared_limits());
+            life.saw(
+                "processor-and-time",
+                PROCESSOR,
+                processor_reading(processor, false),
+                begin,
+            );
+        }
         life.saw("memory", MEMORY, memory_of(seen(MEMORY), reason), begin);
         let others = match goes_on() {
             true => Seen::Absent,
@@ -1241,6 +1453,11 @@ impl Place {
                 let is_it = ended.refusal().is_some_and(|why| {
                     why.starts_with(RefusalKind::ApprovalRequired.default_code())
                 });
+                // The refusal for the missing approval is what the promise expects. Each other one is
+                // a yard that did not start.
+                if let Some(why) = ended.refusal().filter(|_| !is_it) {
+                    life.1.note(LIMITED, &Yard::Refused(why));
+                }
                 match is_it && !self.yards().join("late").exists() {
                     true => Seen::Sandyard(Answer::NotApproved),
                     false => unclear("the start", &ended),
@@ -1263,8 +1480,12 @@ impl Place {
             life.control("project-settings", NOT_APPROVED, Seen::Worked);
         } else {
             let ended = late.end(CHILD_TIME)?;
-            match ended.refusal() {
-                Some(why) if approved => life.ended(&["project-settings"], &Yard::Refused(why)),
+            let refused = ended.refusal().map(Yard::Refused);
+            if let Some(yard) = &refused {
+                life.1.note(LIMITED, yard);
+            }
+            match refused {
+                Some(yard) if approved => life.ended(&["project-settings"], &yard),
                 _ if approved => {
                     let why = unclear("the start", &ended);
                     life.control("project-settings", NOT_APPROVED, why);
@@ -1311,6 +1532,7 @@ impl Place {
                 Yard::Said(_) => Yard::Broken("it ended early".into()),
                 other => other,
             };
+            life.1.note("the yard that loses its filter", &yard);
             life.ended(&[name], &yard);
             return Ok(());
         }
@@ -1579,6 +1801,146 @@ mod tests {
     use super::*;
     use crate::safe_git::SafeGit;
 
+    #[test]
+    fn idle_time_on_busy_processors_does_not_add_up() {
+        let before = BTreeMap::from([(0, 100), (1, 100), (2, 100), (3, 100)]);
+        let mut after = BTreeMap::from([(0, 103), (1, 103), (2, 103), (3, 103)]);
+        let quarter = Duration::from_millis(250);
+        assert!(spare(&before, &after, quarter) < FREE);
+        after.insert(0, 112);
+        assert!(spare(&before, &after, quarter) >= FREE);
+        after.remove(&3);
+        assert_eq!(spare(&before, &after, quarter), 0.0);
+    }
+
+    #[test]
+    fn processor_preflight_distinguishes_a_fixed_limit_from_a_missing_reading() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let parent = root.join("user.slice");
+        let slice = parent.join("sandyard.slice");
+        fs::create_dir_all(&slice).unwrap();
+        let obstacle = || processor_obstacle(&slice, root);
+        let quota = slice.join("cpu.max");
+        assert_eq!(obstacle(), None);
+        assert_eq!(parent_limits(&slice, root), None);
+        for cpu in ["max 100000", "80000 100000"] {
+            fs::write(&quota, cpu).unwrap();
+            assert_eq!(obstacle(), None);
+        }
+        fs::write(parent.join("cpu.max"), "79000 100000").unwrap();
+        assert!(obstacle().unwrap().contains("above all yards"));
+        // The default on one processor on Linux 6.18 and later, then an explicit 0.79.
+        for cpu in ["50000 100000", "7900 10000"] {
+            fs::write(&quota, cpu).unwrap();
+            let why = obstacle().unwrap();
+            assert!(why.contains("[shared]") && why.contains("two processors"));
+            let mut life = Life::default();
+            assert_eq!(life.greedy_plan(), "");
+            life.ended(&["processor-and-time"], &Yard::NotPossible(why));
+            assert_eq!(life.greedy_plan(), MEMORY_ONLY);
+        }
+    }
+
+    #[test]
+    fn processor_noise_makes_the_attempt_invalid_with_advice_to_try_again() {
+        let name = "processor-and-time";
+        let attempt = LIFE.iter().find(|a| a.name == name).unwrap();
+        let noisy = || processor_seen(&[(0.5, 0.4), (0.5, 0.0)]);
+        for (outside, inside) in [
+            (noisy(), Seen::Absent),
+            (Seen::Absent, Seen::Absent),
+            (Seen::Worked, noisy()),
+            (Seen::Worked, with_parents(Seen::Absent, None, None)),
+        ] {
+            let mut life = Life::default();
+            life.control(name, PROCESSOR, processor_reading(outside, true));
+            life.control(name, TIME, Seen::Worked);
+            life.saw(
+                name,
+                PROCESSOR,
+                processor_reading(inside, false),
+                Instant::now(),
+            );
+            life.saw(name, TIME, Seen::Sandyard(Answer::TimeOver), Instant::now());
+            let answers = Answers {
+                outside: Ok(Vec::new()),
+                yard: Yard::Said(Vec::new()),
+                second: Yard::Said(Vec::new()),
+                own_sockets: Some(false),
+                life: life.0,
+            };
+            let answer = judge(attempt, &answers);
+            assert_eq!(answer.word, Word::Invalid, "{}", answer.reason);
+            assert!(
+                answer
+                    .reason
+                    .contains("Try again when the computer is quiet"),
+                "{}",
+                answer.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_parent_limit_can_explain_low_use_beside_an_idle_processor() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let parent = root.join("user.slice");
+        let slice = parent.join("sandyard.slice");
+        fs::create_dir_all(&slice).unwrap();
+        fs::write(slice.join("cpu.max"), "max 100000\n").unwrap();
+        let quota = parent.join("cpu.max");
+        let stat = parent.join("cpu.stat");
+        let read = || parent_limits(&slice, root);
+        let low = || processor_seen(&[(0.5, 0.9), (0.5, 0.8)]);
+        let unclear = |seen: Seen| matches!(seen, Seen::Unclear(why) if why.contains("parent"));
+        assert!(unclear(with_parents(low(), read(), read())));
+        fs::write(&quota, "50000 100000\n").unwrap();
+        fs::write(&stat, "nr_throttled 12\n").unwrap();
+        assert!(unclear(with_parents(low(), read(), read())));
+        assert_eq!(with_parents(Seen::Worked, read(), read()), Seen::Worked);
+        fs::write(&quota, "200000 100000\n").unwrap();
+        assert_eq!(with_parents(low(), read(), read()), Seen::Absent);
+        let before = read();
+        fs::write(&stat, "nr_throttled 13\n").unwrap();
+        assert!(unclear(with_parents(low(), before, read())));
+    }
+
+    #[test]
+    fn a_single_idle_burst_does_not_prove_the_processor_limit() {
+        for tries in [
+            [(0.5, 0.5), (0.5, 0.0)],
+            [(0.5, 0.1), (0.5, 8.0)],
+            [(0.0, 1.0), (0.5, 1.0)],
+        ] {
+            let seen = processor_seen(&tries);
+            assert!(matches!(seen, Seen::Unclear(_)), "{tries:?}: {seen:?}");
+        }
+        assert_eq!(processor_seen(&[(0.5, 0.5), (0.5, 0.5)]), Seen::Absent);
+    }
+
+    /// A low share counts only when a processor that the program may use was free, as on a busy
+    /// computer, where another program can be the reason.
+    #[test]
+    fn a_low_share_is_the_limit_only_beside_a_free_processor() {
+        let unclear = |seen: Seen| matches!(seen, Seen::Unclear(_));
+        assert_eq!(processor_seen(&[(0.95, 0.0)]), Seen::Worked);
+        assert_eq!(processor_seen(&[(0.5, 0.0), (0.9, 0.0)]), Seen::Worked);
+        assert_eq!(processor_seen(&[(0.5, 3.5), (0.5, 3.4)]), Seen::Absent);
+        assert!(unclear(processor_seen(&[(0.5, 0.5), (0.5, 0.0)])));
+        // Busy: the share was low, and so was what was free.
+        let busy = processor_seen(&[(0.5, 0.1), (0.4, 0.0)]);
+        assert!(unclear(busy.clone()), "{busy:?}");
+        let Seen::Unclear(why) = busy else {
+            unreachable!()
+        };
+        assert!(why.contains("only 0.00 of one stayed free"), "{why}");
+        // Between the two, and nothing at all.
+        assert!(unclear(processor_seen(&[(0.7, 3.0), (0.75, 3.0)])));
+        assert!(unclear(processor_seen(&[(0.0, 3.0), (0.0, 3.0)])));
+    }
+
     /// A wrong name would make every answer about this look disappear.
     #[test]
     fn each_look_has_its_own_name() {
@@ -1709,6 +2071,7 @@ mod tests {
                 outside: Ok(Vec::new()),
                 yard: nothing(),
                 second: nothing(),
+                own_sockets: Some(false),
                 life: life.0,
             };
             let outcome = judge(memory, &answers);

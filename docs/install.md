@@ -18,7 +18,7 @@ After a successful install, add Sandyard to this terminal's `PATH`. On Ubuntu ru
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-if grep -qx 'ID=ubuntu' /etc/os-release; then sandyard setup; fi
+sandyard setup
 sandyard check
 ```
 
@@ -44,7 +44,7 @@ Comparing `install.sh` with `install.sh.sha256` (and Sandyard's archive with `AR
 
 ## What you need
 
-- Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session. The installer refuses any other architecture: `"Sandyard runs only on 64-bit PCs (x86_64)."` Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
+- Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session. The installer refuses any other architecture: on 32-bit x86 it prints `"Sandyard runs only on 64-bit PCs (x86_64)."`, on Arm64 (`aarch64`) it prints `"Unsupported system ... Arm64 Linux is not supported in this build."`, and on other processors it prints `"Unsupported system ..."` with the detected system and architecture. Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
 - The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`:
   - On Arch or Omarchy: `sudo pacman -S --needed bubblewrap git curl ca-certificates`
   - On both Ubuntu releases: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates apparmor` (`apparmor` holds `/usr/sbin/apparmor_parser`, which `sandyard setup` runs)
@@ -74,7 +74,7 @@ Build the release archive on Ubuntu 24.04 with Rust `1.100.1` so it also works w
 sh packaging/archive.sh target/dist
 ```
 
-For an archive built from a Git checkout, `sandyard --version` names the commit, for example `sandyard 0.5.0 (0123456789ab)`. The archive script adds `, changed` when a tracked file differs from that commit. A plain `cargo build` says `(commit unknown)`, even in a checkout. A number ending in `-dev` belongs to an unreleased version.
+For an archive built from a Git checkout, `sandyard --version` names the commit, for example `sandyard 0.6.0 (0123456789ab)`. The archive script adds `, changed` when a tracked file differs from that commit. A plain `cargo build` says `(commit unknown)`, even in a checkout. A number ending in `-dev` belongs to an unreleased version.
 
 To build an archive from unpacked sources without `.git`, set `SOURCE_DATE_EPOCH` to the file timestamp you want, in seconds since the Unix epoch. The program will say `(commit unknown)`.
 
@@ -90,21 +90,23 @@ On another computer, put `packaging/install.sh`, `target/dist/sandyard-x86_64-li
 
 ## What the installer checks and writes
 
-- The files go to `~/.local/lib/sandyard/`: one version folder `v.XXXXXXXX` for the release (holding `sandyard`, `sandyard-wall`, `nono`, `pixi`, `root` and the notices) and the link `~/.local/lib/sandyard/current` to the version that counts. The link `~/.local/bin/sandyard` points to `current/sandyard`. Including the static `pixi` binary (`76,195,616` bytes, about `73 MiB`) increases each installed version folder by about `73 MiB`.
+- The files go to `~/.local/lib/sandyard/`: one version folder `v.XXXXXXXX` for the release (holding `sandyard`, `sandyard-wall`, `nono`, `pixi`, `root` and the notices) and the link `~/.local/lib/sandyard/current` to the version in use. The link `~/.local/bin/sandyard` points to `current/sandyard`. Including the static `pixi` binary (`76,195,616` bytes, about `73 MiB`) increases each installed version folder by about `73 MiB`.
 - The installer itself needs no administrator rights, changes no file of your shell, and starts nothing that it has downloaded. The system packages need administrator rights, and so does `sandyard setup` on Ubuntu (it uses `sudo`), without which no yard starts there. If you do not have them, ask an administrator to install the packages and to run `sandyard setup` of the same version of Sandyard as yours.
 - The installer downloads over HTTPS (`--proto '=https' --proto-redir '=https'`) and checks SHA-256 before switching to the new version.
   - Sandyard's archive is checked against `ARCHIVE.sha256` and checked to hold only the expected regular files before unpacking.
   - `nono-needed` inside the verified Sandyard archive names the pinned `nono` version (`0.83.0`) and the SHA-256 checksum of the `nono` **program** (`1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3`, not the checksum of the `.tar.gz` archive). When `~/.local/lib/sandyard/current/nono` does not already match that checksum, `install.sh` downloads `nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz` from `https://github.com/nolabs-ai/nono/releases/download/v0.83.0/nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz`, extracts only `nono` (capped at 64 MiB), and checks its SHA-256 checksum.
   - `pixi-needed` inside the verified Sandyard archive names the pinned `pixi` version (`0.87.0`) and the SHA-256 checksum of the static musl `pixi` **program** (`51d801ebdaec6e04d8f3c50bc1d011b3781124314d9847ad46ce84034d9f4723`, not the checksum of the `.tar.gz` archive). When `~/.local/lib/sandyard/current/pixi` does not already match that checksum, `install.sh` downloads `pixi-x86_64-unknown-linux-musl.tar.gz` from `https://github.com/prefix-dev/pixi/releases/download/v0.87.0/pixi-x86_64-unknown-linux-musl.tar.gz`, extracts only `pixi` (capped at 128 MiB), and checks its SHA-256 checksum.
   - If a checksum differs, `install.sh` refuses with `sandyard: refused:` and leaves the current version in place.
+- Until the new version stands, the installer deletes only the version folder that it made in the same run. Afterwards it keeps the new version and the one that was in use before, and deletes older ones. So a third version folder needs room during an update. If the installer cannot find out which version was in use before, it keeps all of them and names them, and the next update deletes what is not needed.
 - Run the installer again to update. `sandyard` itself never downloads `nono`, `pixi` or updates.
-- Updating refuses while any yard is running or in use (if a run is going, end it with `sandyard stop`; if another Sandyard command is using the yard, wait until it ends) and while another `sandyard` command uses your keys or yards, and swaps `current` atomically in one rename. Your yards (with their sign-ins and copies), custom `config.toml` settings and run logs stay intact.
+- An update refuses while a yard is running or in use, or another `sandyard` command is using your keys or yards. To end a run, use `sandyard stop --yard=NAME` in the project folder with the name from `sandyard ls`. On a first start, use `sandyard stop --run NAME` with the run name from the first message. For other commands, wait until they end. The installer switches `current` in one atomic rename. Your yards (with their sign-ins and copies), custom `config.toml` settings and run logs stay intact.
+- `cpus` below 0.1, which 0.5.0 took, is refused after an update. Write at least `0.1` in [your settings](settings.md#your-rules).
 
 See [Tools and libraries inside a yard](tools.md) for how an agent installs tools and libraries with `pixi`, and what still does not work.
 
 ## After the installation
 
-If `~/.local/bin` is not in your `PATH`, add it in the startup file of your shell. Run the line for your shell:
+If `~/.local/bin` is missing from `PATH`, run the line for your shell. Bash and zsh use a startup file. Fish saves the change in `fish_user_paths`.
 
 ```sh
 # bash
@@ -122,6 +124,8 @@ On either Ubuntu release, run `sandyard setup` once, and again after every updat
 ```sh
 sandyard setup
 ```
+
+When the rule or the folder that is there differs from the one of this version, for example because it is older or you have changed it, setup says so before it asks for your password, and when it cannot read one of them before that, it says so too. It replaces it and keeps the old one beside it, under a name with the date: `/etc/apparmor.d/.sandyard.old-DATE` and `/usr/lib/.sandyard.old-DATE`, with a number after it for a second one of the same day. Setup writes and checks the dated copy of a changed rule before it replaces the rule. You can read the copy without `sudo`. If setup fails and restores the rule, it removes the copy it just made. When setup cannot read the old rule at the end, it leaves it where it is, at `/etc/apparmor.d/.sandyard.setup`, and says so; the next `sandyard setup` keeps it beside in the same way. AppArmor does not load a file whose name starts with a dot. `sandyard setup --remove` does not put the old one back, but names it before the password question; delete it when you do not need it. When an update was interrupted after it had replaced one of them, `sandyard setup --remove` keeps the old one beside it in the same way and names it at the end.
 
 Debian 13, Arch and Omarchy do not need `sandyard setup`. Their standard kernels let ordinary users start `bubblewrap` in a user namespace without an AppArmor rule.
 
@@ -141,6 +145,16 @@ sandyard run --dry-run -- /usr/bin/true
 
 A preview shows the plan and reserves nothing. The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
 
+## Going back to 0.5
+
+Do not reuse the name of a deleted yard in 0.5. It can give the same checkpoint number again. An old `sandyard undo --checkpoint <ID>` command can then restore a different copy, even after you return to 0.6.
+
+Read the logs of 0.6 runs with 0.6 before going back. The old reader leaves the files in place, but some of its answers differ.
+
+- When a connection to a route ended before the whole request or answer went through, 0.5 counts it as blocked and says no route had that name and port. The route was there.
+- If a request went out with a key and no answer came back, 0.5 shows the key use but calls the next line damaged and skips it. Read that run with 0.6 before repeating the request. It may already have taken effect.
+- In 0.5, `sandyard log --yard NAME` counts each saved task output (`RUN.output`) as an unrecognized file, even for another yard. The suggested `sandyard log --run NAME` shows the log of the run. It does not show the task output.
+
 ## Remove
 
 The script removes Sandyard (and the `nono` and `pixi` installed beside it) in two ways. Run it in the folder that holds `install.sh`; if you no longer have the file, download it again. From a checkout of this repository, write `packaging/install.sh` instead.
@@ -149,7 +163,7 @@ The script removes Sandyard (and the `nono` and `pixi` installed beside it) in t
 sh install.sh --remove
 ```
 
-This removes Sandyard and keeps your yards. It asks first if you have any.
+This removes Sandyard and keeps your yards. It asks first if you have any. If a yard runs or is replaced while you read the work preview, removal stops. Run the script again to see the new preview.
 
 ```sh
 sh install.sh --remove --yes
@@ -161,18 +175,26 @@ On a computer that several people use, their installations share the files of `s
 
 Removing starts the installed `sandyard`: it looks for work in your yards, and on Ubuntu it runs `sandyard setup --remove` to take away what `sandyard setup` installed. Taking away the administrator's files on Ubuntu needs your password; if removal fails, run the script again with your password or use `--keep-administrator-files`.
 
-The script refuses when a yard is running or in use (if a run is going, end it with `sandyard stop` in the folder of its project, or with `sandyard stop --run NAME` from the first message of a first start; if another Sandyard command is using the yard, wait until it ends), when Sandyard itself is running (the message names the process, and `ps -fp` with that number shows it), or when started as `root` (run it as your own user, without `sudo`). Without a terminal, pass `--remove --yes`.
+If you start a command during the password question, removal gives it time to stop waiting for the stores. If the administrator files have gone and removal still stops, run `sh install.sh --remove` again to finish or `sandyard setup` to keep using Sandyard.
 
-What it deletes: the version folders that the script made (including `nono` and `pixi` inside them), the administrator files from `sandyard setup`, and `~/.local/bin/sandyard`. The script keeps your settings in `~/.config/sandyard`, your logs in `~/.local/state/sandyard`, and your stored API keys, bindings, push settings and yards with their sign-ins in `~/.local/share/sandyard`. If set to absolute paths, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` replace the respective parent folders. Installing Sandyard again brings the yards back.
+Removal refuses while a yard is running or in use. In its project folder, use `sandyard stop --yard=NAME` with the yard name from `sandyard ls`. On a first start, use `sandyard stop --run NAME` with the run name from the first message. Wait for any other Sandyard command to end. The script also refuses when Sandyard itself is running (the message names the process, and `ps -fp` with that number shows it), or when started as `root` (run it as your own user, without `sudo`). Without a terminal, pass `--remove --yes`.
 
-To delete a yard for good, do it before you remove Sandyard: run `sandyard delete --yard NAME` in the folder of its project. `sandyard delete` works only while Sandyard is installed. If the script already asks whether to remove Sandyard, answer `n` first.
+What it deletes: the version folders that the script made (including `nono` and `pixi` inside them), the administrator files from `sandyard setup`, and `~/.local/bin/sandyard`. The script keeps your settings in `~/.config/sandyard`, your logs in `~/.local/state/sandyard`, and your stored API keys, bindings, push settings and yards with their sign-ins in `~/.local/share/sandyard`. If set to absolute paths, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` replace the respective parent folders. Installing Sandyard again brings the yards back. Without `~/.local/lib/sandyard` the script deletes nothing of yours, also not `~/.local/bin/sandyard`.
+
+To delete a yard for good, do it before you remove Sandyard: in the folder of its project, check what would be removed with `sandyard delete --dry-run --yard=NAME`, save any ignored or admitted files, files in the yard's home, or delivered commits you still need, and then run `sandyard delete --yard=NAME`. `sandyard delete` works only while Sandyard is installed. If the script already asks whether to remove Sandyard, answer `n` first.
 
 ### Remove everything
 
-This destroys all work in your yards that you have not landed, and your stored keys, sign-ins, settings and logs. Nothing brings them back. First run `sandyard ls`. In the folder of each project that it names, run `sandyard delete --yard NAME` for each of its yards, until `sandyard ls` lists none. `sandyard delete` refuses while a yard has work that is nowhere else, or a checkpoint. Save what you need, and then add `--force`. Then remove Sandyard with `sh install.sh --remove`, or on a computer that several people use with `sh install.sh --remove --keep-administrator-files`, and delete its three folders. If you have set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` to absolute paths, the folders are there instead:
+This destroys all work in your yards that you have not landed, and your stored keys, sign-ins, settings and logs. Nothing brings them back. First run `sandyard ls`. In the folder of each project that it names, preview each yard with `sandyard delete --dry-run --yard=NAME` before deleting it: `sandyard delete` without `--force` refuses while a yard has commits since its saved base, uncommitted tracked or untracked files, or a checkpoint, but it removes ignored files, files that you gave it with `sandyard admit` and that nobody changed there, the yard's home folder, and commits delivered by `sync` that no branch or tag of yours still holds. Save any ignored or admitted files, files in the yard's home, or delivered commits you still need first. Then run `sandyard delete --yard=NAME` (adding `--force` only after saving anything that made it refuse) until `sandyard ls` lists none. Then remove Sandyard with `sh install.sh --remove`, or on a computer that several people use with `sh install.sh --remove --keep-administrator-files`, and delete its three folders. If you have set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` to absolute paths, the folders are there instead:
 
 ```sh
 rm -rf ~/.config/sandyard ~/.local/state/sandyard ~/.local/share/sandyard
 ```
 
-Then take the `PATH` line out of the startup file of your shell. If you switched linger on for Sandyard and need it for nothing else, run `loginctl disable-linger "$(id -u)"` without `sudo` in bash or zsh. A `sandyard prove` that was killed can leave `~/.local/lib/sandyard-prove` and `$XDG_RUNTIME_DIR/sandyard-prove`; delete them too. The services of the runs end with each run, and `sh install.sh --remove` takes away what `sandyard setup` installed. The keys were stored only in the folder `secrets` in `~/.local/share/sandyard`, so also revoke them where you got them, and delete the key of your GitHub App in its settings at GitHub.
+If you added `~/.local/bin` only for Sandyard, remove the `PATH` line from `~/.bashrc` or `~/.zshrc`. In fish, remove just that entry instead.
+
+```fish
+set -l i (contains -i ~/.local/bin $fish_user_paths); and set -e fish_user_paths[$i]
+```
+
+If you switched linger on for Sandyard and need it for nothing else, run `loginctl disable-linger "$(id -u)"` without `sudo` in bash or zsh. A `sandyard prove` that was killed can leave `~/.local/lib/sandyard-prove` and `$XDG_RUNTIME_DIR/sandyard-prove`; delete them too. The services of the runs end with each run, and `sh install.sh --remove` takes away what `sandyard setup` installed. The keys were stored only in the folder `secrets` in `~/.local/share/sandyard`, so also revoke them where you got them, and delete the key of your GitHub App in its settings at GitHub.

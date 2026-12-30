@@ -847,7 +847,7 @@ os.execv({:?}, [{:?}] + sys.argv[1:])
     .unwrap_err();
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_secs(45),
+        elapsed < Duration::from_secs(16),
         "hung systemd-creds retries took too long: {elapsed:?}"
     );
     assert_eq!(hung_err.kind, RefusalKind::MissingProtection);
@@ -1991,6 +1991,127 @@ fn f66_key_add_child_is_non_dumpable_and_never_leaks_with_real_positive_controls
 // ---------------------------------------------------------------------------
 // 4. Binding validation & strict path normalization (Must-Change 2 + Should-Change)
 // ---------------------------------------------------------------------------
+
+/// `key add` refuses a name that gives no route, and a name that gives the variable of another
+/// stored key: a run with such a key would refuse to start.
+#[test]
+fn key_add_refuses_names_that_no_run_can_use() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("names");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let proj_dir = tmp.path().join("proj-names");
+    let _proj = init_git_project(&proj_dir);
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let add = |name: &str| {
+        run_key_add_scoped_with(
+            &paths,
+            &sample_binding(name),
+            std::slice::from_ref(&proj_dir),
+            false,
+            &mut Cursor::new(b"KEY-OF-A-NAME-TEST\n".to_vec()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&no_creds),
+            None,
+        )
+    };
+    let stored = || -> Vec<String> {
+        list_stored_keys(&paths)
+            .unwrap()
+            .into_iter()
+            .map(|k| k.binding.name)
+            .collect()
+    };
+
+    // Control: names that fit are stored, the longest one too.
+    let longest = "k".repeat(63);
+    add("a_b").unwrap();
+    add(&longest).unwrap();
+    assert_eq!(stored(), vec!["a_b".to_owned(), longest.clone()]);
+
+    for bad in [
+        "model_".to_owned(),
+        "model.".to_owned(),
+        "model-".to_owned(),
+        "_model".to_owned(),
+        "k".repeat(64),
+    ] {
+        let refusal = add(&bad).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InvalidRules, "{bad}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "The key name `{bad}` gives no route: a name has 1 to 63 letters, digits, `.`, \
+                 `_` and `-`, and does not begin or end with `.`, `_` or `-`."
+            )
+        );
+    }
+
+    for same in ["a-b", "A.B", "A_b"] {
+        let refusal = add(same).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InvalidRules, "{same}");
+        assert_eq!(
+            refusal.message,
+            format!("The key `a_b` gives the same variable SANDYARD_KEY_A_B as `{same}`.")
+        );
+    }
+    assert_eq!(stored(), vec!["a_b".to_owned(), longest.clone()]);
+
+    // The variable of the address counts too, in both directions.
+    let refusal = add("a_b_url").unwrap_err();
+    assert_eq!(
+        refusal.message,
+        "The key `a_b` gives the same variable SANDYARD_KEY_A_B_URL as `a_b_url`."
+    );
+    add("c_url").unwrap();
+    let refusal = add("c").unwrap_err();
+    assert_eq!(
+        refusal.message,
+        "The key `c_url` gives the same variable SANDYARD_KEY_C_URL as `c`."
+    );
+
+    // Control: a key keeps its own name when it is stored again, and another variable is free.
+    add("a_b").unwrap();
+    add("a_c").unwrap();
+    assert_eq!(
+        stored(),
+        vec![
+            "a_b".to_owned(),
+            "a_c".to_owned(),
+            "c_url".to_owned(),
+            longest.clone()
+        ]
+    );
+
+    // A key of an earlier version whose variable another key gives is changed in place; only a
+    // new name is refused.
+    plant_legacy_0_2_key_fixture(&paths, &sample_binding("a-b"), b"an-old-made-up-key");
+    add("a-b").unwrap();
+    add("a_b").unwrap();
+    assert_eq!(add("A.B").unwrap_err().kind, RefusalKind::InvalidRules);
+    assert_eq!(
+        stored(),
+        vec![
+            "a-b".to_owned(),
+            "a_b".to_owned(),
+            "a_c".to_owned(),
+            "c_url".to_owned(),
+            longest
+        ]
+    );
+    let mut out = Vec::new();
+    run_key_rm_with(&paths, "a-b", &mut out).unwrap();
+    let removed = String::from_utf8(out).unwrap();
+    assert!(
+        removed.contains("key add NEW_NAME --project FOLDER"),
+        "{removed}"
+    );
+    assert!(!removed.contains("key add a-b "), "{removed}");
+    let err = add("a-b").unwrap_err();
+    assert!(err.message.contains("same variable SANDYARD_KEY_A_B"));
+    add("another-name").unwrap();
+}
 
 #[test]
 fn f66_refuses_too_wide_bindings_and_enforces_host_port_method_path_header() {
@@ -3345,6 +3466,33 @@ fn plant_legacy_0_2_key_fixture(paths: &SandyardPaths, binding: &KeyBinding, sec
     sf.write_all(b"sandyard-secret-v1:raw\n").unwrap();
     sf.write_all(secret).unwrap();
     sf.sync_all().unwrap();
+}
+
+#[test]
+fn dash_commands_when_a_key_has_lost_its_secret() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("lost");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let project = init_git_project(&tmp.path().join("shop"));
+    plant_legacy_0_2_key_fixture(&paths, &sample_binding("-demo"), b"planted");
+    fs::remove_file(secrets_dir_path(&paths).unwrap().join("api-key.-demo")).unwrap();
+    let err = run_key_grant_change_with(
+        &paths,
+        "-demo",
+        Some(&project.worktree_root),
+        GrantChange::Grant,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("has no stored secret"), "{err}");
+    let text = err.hint.unwrap();
+    assert!(text.contains("key rm -- -demo"), "{text}");
+    assert!(text.contains("key add NEW_NAME --project FOLDER"), "{text}");
+    for command in text.split('`').skip(1).step_by(2) {
+        sandyard::cli::parse_args(command.split_whitespace()).unwrap();
+    }
 }
 
 /// Exact replica of Sandyard 0.2's `list_key_bindings` directory scan and `KeyBinding` JSON loader
@@ -6044,6 +6192,59 @@ impl KeyLab {
     }
 }
 
+#[test]
+fn working_on_another_name_preserves_an_interrupted_update() {
+    let lab = KeyLab::new();
+    let no_creds = lab.tmp.path().join("no-systemd-creds");
+    for fault in [
+        KeyFault::AfterSecretWriteCrash,
+        KeyFault::AfterScopedPublish,
+    ] {
+        for name in ["pending.tmp", "json.tmp"] {
+            lab.start("none");
+            let paths = lab.paths();
+            let add = |key: &str, stop| {
+                run_key_add_scoped_with(
+                    &paths,
+                    &sample_binding(key),
+                    &[PathBuf::from(lab.dir('A'))],
+                    false,
+                    &mut &b"made-up-key\n"[..],
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    Some(&no_creds),
+                    stop,
+                )
+            };
+            add(name, None).unwrap();
+            load_stored_key(&paths, name).unwrap();
+            add(name, Some(fault)).unwrap_err();
+            let interrupted = || {
+                let (out, _) = lab.run(&["ls", "--json"], "", None);
+                assert!(out.status.success(), "{}", said(&out));
+                let wire: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                let rows = wire["data"]["keys"].as_array().unwrap();
+                let row = rows.iter().find(|r| r["name"] == name).unwrap();
+                assert_eq!(row["state"], "interrupted-update", "{name} {fault:?}");
+                assert_eq!(
+                    load_stored_key(&paths, name).unwrap_err().kind,
+                    RefusalKind::MissingProtection
+                );
+            };
+            interrupted();
+            let (out, _) = lab.run(&["rm", "pending"], "", None);
+            assert!(said(&out).contains("No key named `pending` was found."));
+            interrupted();
+            add("pending", None).unwrap();
+            interrupted();
+            run_key_rm_with(&paths, "pending", &mut Vec::new()).unwrap();
+            interrupted();
+            run_key_rm_with(&paths, name, &mut Vec::new()).unwrap();
+            assert!(lab.files().is_empty());
+        }
+    }
+}
+
 fn said(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -6236,6 +6437,64 @@ fn grants_of_a_removed_key_never_come_back() {
     );
 }
 
+/// `sandyard key rm -x` takes the name for an option, so no new key gets such a name. One that an earlier
+/// version has stored is still shown, and can be deleted.
+#[test]
+fn a_new_key_has_no_dash_in_front_of_its_name_and_an_old_one_can_be_deleted() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("dash");
+    mark_as_upgraded(&base);
+    let project = tmp.path().join("project");
+    init_git_project(&project);
+    let paths = paths_for_cli_base(&base);
+    let add = |name: &str| {
+        let project = project.to_str().unwrap();
+        let mut words = vec![
+            "key",
+            "add",
+            "--project",
+            project,
+            "--host",
+            "api.example.com",
+        ];
+        words.extend(["--header", "x-api-key", "--path", "/v1/", "--", name]);
+        run_cli_with_stdin(&base, &words, b"made-up-key\n")
+    };
+
+    let refused = add("-x");
+    let text = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(REFUSAL_EXIT_CODE), "{text}");
+    assert!(text.contains("does not begin with a dash: -x"), "{text}");
+    assert!(text.contains("`sandyard key rm -- -x`"), "{text}");
+    assert_eq!(collect_names(&secrets_dir_path(&paths).unwrap()), [""; 0]);
+    // The control: only the dash in front is the reason.
+    let added = add("x-y");
+    assert!(added.status.success(), "{added:?}");
+
+    plant_legacy_0_2_key_fixture(&paths, &sample_binding("-x"), b"an-old-made-up-key");
+    let shown = || {
+        let listed = run_cli_with_stdin(&base, &["key", "ls"], b"");
+        assert!(listed.status.success(), "{listed:?}");
+        let text = String::from_utf8(listed.stdout).unwrap();
+        text.lines()
+            .any(|line| line.split_whitespace().next() == Some("-x"))
+    };
+    assert!(shown());
+    let removed = run_cli_with_stdin(&base, &["key", "rm", "--", "-x"], b"");
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!shown());
+    let left = collect_names(&secrets_dir_path(&paths).unwrap());
+    assert!(!left.iter().any(|name| name.contains("-x")), "{left:?}");
+    assert!(left.iter().any(|name| name == "api-key.x-y"), "{left:?}");
+}
+
+/// Nothing when the folder is not there.
+fn collect_names(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).into_iter().flatten();
+    let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.collect()
+}
+
 /// A reader that tells whether anything was asked of it.
 struct Asked(std::cell::Cell<bool>);
 
@@ -6376,6 +6635,89 @@ fn an_interrupted_key_without_its_secret_asks_for_a_project() {
     let (out, _) = lab.add("two", "", None);
     assert!(out.status.success(), "{}", said(&out));
     assert_eq!(lab.usable("after the update"), "AB");
+}
+
+#[test]
+fn key_ls_puts_removal_first_for_an_unassigned_key_with_an_empty_file() {
+    let lab = KeyLab::new();
+    lab.start("old");
+    fs::write(
+        secrets_dir_path(&lab.paths()).unwrap().join("api-key.k"),
+        b"",
+    )
+    .unwrap();
+    let (json, _) = lab.run(&["ls", "--json"], "", None);
+    assert!(json.status.success(), "{}", said(&json));
+    let wire: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let row = &wire["data"]["keys"][0];
+    assert_eq!(row["state"], "missing-secret");
+    assert_eq!(row["unassigned"], true);
+    let (plain, _) = lab.run(&["ls"], "", None);
+    assert!(plain.status.success(), "{}", said(&plain));
+    let text = String::from_utf8(plain.stdout).unwrap();
+    let commands: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("  sandyard key "))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "rm k",
+            "add k --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
+        ],
+        "{text}"
+    );
+    assert!(
+        text.contains("empty") && text.contains("replacement"),
+        "{text}"
+    );
+
+    let (removed, _) = lab.run(
+        &commands[0].split_whitespace().collect::<Vec<_>>(),
+        "",
+        None,
+    );
+    assert!(removed.status.success(), "{}", said(&removed));
+    let args: Vec<_> = commands[1]
+        .split_whitespace()
+        .map(|word| match word {
+            "FOLDER" => lab.dir('C'),
+            "HOST" => "api.two.example.com",
+            "HEADER" => "x-api-key",
+            "PREFIX" => "/v1/messages",
+            "PORT" => "443",
+            "METHOD" => "POST",
+            _ => word,
+        })
+        .collect();
+    let (added, _) = lab.run(&args, "made-up-two", None);
+    assert!(added.status.success(), "{}", said(&added));
+    assert_eq!(lab.usable("after the replacement"), "C");
+}
+
+#[test]
+fn key_ls_treats_an_empty_secret_as_missing_in_text_and_json() {
+    let lab = KeyLab::new();
+    lab.start("scoped");
+    let file = secrets_dir_path(&lab.paths()).unwrap().join("api-key.k");
+    for (state, projects) in [("ready", "AB"), ("missing-secret", "")] {
+        if state == "missing-secret" {
+            fs::write(&file, b"").unwrap();
+        }
+        assert_eq!(lab.usable(state), projects);
+        let (json, _) = lab.run(&["ls", "--json"], "", None);
+        assert!(json.status.success(), "{}", said(&json));
+        let wire: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(wire["data"]["keys"][0]["state"], state);
+        let (plain, _) = lab.run(&["ls"], "", None);
+        assert!(plain.status.success(), "{}", said(&plain));
+        let text = String::from_utf8(plain.stdout).unwrap();
+        assert_eq!(
+            text.contains("(missing secret)"),
+            state == "missing-secret",
+            "{text}"
+        );
+    }
 }
 
 /// The hint after a failed `key revoke` names the project as `grant` does, by the folder in the
@@ -6541,6 +6883,26 @@ fn an_update_whose_old_secret_stays_away_is_said_to_be_unfinished() {
         assert_eq!(lab.usable(store), after, "{store}: again");
         lab.run(&["rm", "k"], "", None);
         assert!(lab.files().is_empty(), "{store}: {:?}", lab.names());
+    }
+}
+
+#[test]
+fn retrying_a_removal_syncs_the_folders_even_when_the_key_is_gone() {
+    let lab = KeyLab::new();
+    let args = ["rm", "k"];
+    lab.start("scoped");
+    let (out, calls) = lab.run(&args, "", None);
+    assert!(out.status.success(), "{}", said(&out));
+    let calls = KeyLab::plain(&calls);
+    for sync in ["sync keys/scoped", "sync keys"] {
+        let at = calls.iter().rposition(|call| call == sync).unwrap() + 1;
+        lab.start("scoped");
+        let (failed, _) = lab.run(&args, "", Some(Stop::Fail(at)));
+        assert!(said(&failed).contains("Only the last sync"), "{failed:?}");
+        assert!(lab.files().is_empty());
+        let (again, retry) = lab.run(&args, "", None);
+        assert!(said(&again).contains("No key named `k` was found."));
+        assert!(KeyLab::plain(&retry).iter().any(|c| c == sync), "{retry:?}");
     }
 }
 
@@ -6738,7 +7100,19 @@ fn a_plain_key_in_a_store_that_encrypts_now_is_named_and_key_add_stores_it_encry
     assert!(!listed().contains("not encrypted"), "{}", listed());
 
     // The computer encrypts now, and one key is stored encrypted: the store is pinned.
-    let said = add("new", std::slice::from_ref(&folder), &creds).unwrap();
+    // Preparation, including the round trip, must leave both directories free.
+    let check = tmp.path().join("check-locks");
+    install::write(
+        &check,
+        format!(
+            "#!/bin/sh\nexec flock -n \"{}\" flock -n \"{}\" \"{}\" \"$@\"\n",
+            keys_dir_path(&paths).unwrap().display(),
+            secrets_dir_path(&paths).unwrap().display(),
+            creds.display()
+        ),
+        0o700,
+    );
+    let said = add("new", std::slice::from_ref(&folder), &check).unwrap();
     assert!(
         said.contains("encrypted with systemd-creds --user"),
         "{said}"
@@ -6925,6 +7299,71 @@ fn key_add_cuts_the_blanks_around_a_key_and_refuses_what_no_route_can_send() {
         stored().unwrap(),
         key.as_bytes(),
         "a refusal changes nothing"
+    );
+}
+
+/// An old key can have a grant but a name that `key add` no longer takes.
+#[test]
+fn key_ls_gives_a_new_name_for_a_plain_key_that_cannot_be_rotated() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("store");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let project = init_git_project(&tmp.path().join("project"));
+    for name in ["demo_", "-demo", "usable"] {
+        plant_legacy_0_2_key_fixture(&paths, &sample_binding(name), b"fake-old-key");
+        if name != "-demo" {
+            run_key_grant_change_with(
+                &paths,
+                name,
+                Some(&project.worktree_root),
+                GrantChange::Grant,
+                &mut Vec::new(),
+                None,
+            )
+            .unwrap();
+        }
+    }
+    let creds = tmp.path().join("creds");
+    install::write(&creds, ENCODING_CREDS, 0o700);
+    run_key_add_scoped_with(
+        &paths,
+        &sample_binding("new"),
+        &[project.worktree_root],
+        false,
+        &mut Cursor::new(b"fake-new-key\n"),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&creds),
+        None,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_key_ls_with(&paths, &mut out).unwrap();
+    let said = String::from_utf8(out).unwrap();
+    assert!(
+        said.contains("sandyard key add usable --host HOST"),
+        "{said}"
+    );
+    for name in ["demo_", "-demo"] {
+        assert!(!said.contains(&format!("key add {name} ")), "{said}");
+        assert!(
+            said.contains(&format!("sandyard key rm -- {name}")),
+            "{said}"
+        );
+    }
+    assert_eq!(
+        said.matches("key add NEW_NAME --project FOLDER").count(),
+        2,
+        "{said}"
+    );
+    assert!(!said.contains("fake-old-key"), "{said}");
+    let mut out = Vec::new();
+    run_key_rm_with(&paths, "demo_", &mut out).unwrap();
+    let removed = String::from_utf8(out).unwrap();
+    assert!(
+        removed.contains("key add NEW_NAME --project FOLDER"),
+        "{removed}"
     );
 }
 
@@ -7167,6 +7606,35 @@ fn a_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone() {
             .len(),
         2
     );
+    // The new grant is gone after publication. Repeating the revoke would remove the old one.
+    let err = run_key_grant_change_with(
+        &paths,
+        "both",
+        Some(&main_dir),
+        GrantChange::Revoke,
+        &mut Vec::new(),
+        Some(KeyFault::AfterScopedPublish),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("already in effect"), "{err}");
+    let hint = err.hint.unwrap();
+    assert!(
+        hint.contains("sandyard key ls") && !hint.contains("sandyard key revoke"),
+        "{hint}"
+    );
+    let left = load_stored_key(&paths, "both").unwrap().projects.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(!left[0].is_project(&replaced) && left[0].names_path(&main_dir));
+
+    run_key_grant_change_with(
+        &paths,
+        "both",
+        Some(&main_dir),
+        GrantChange::Grant,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
     let said_now = revoke("both", &main_dir);
     assert!(!said_now.contains("no longer at"), "{said_now}");
     let left = load_stored_key(&paths, "both").unwrap().projects.unwrap();

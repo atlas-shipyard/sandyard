@@ -114,7 +114,10 @@ static ENTRY: extern "C" fn() = {
         {
             Some("internal-offline") => std::process::exit(sandyard::cli::parse_and_dispatch()),
             Some(
-                role @ ("offline-tmp-limit" | "offline-in-a-terminal" | "offline-two-seconds"),
+                role @ ("offline-tmp-limit"
+                | "offline-in-a-terminal"
+                | "offline-two-seconds"
+                | "offline-sockets"),
             ) => {
                 let look = (role == "offline-in-a-terminal").then(look_at_the_yard);
                 let work = std::env::args_os().nth(2).unwrap();
@@ -231,10 +234,7 @@ fn client(
 
 #[test]
 fn through_both_walls() {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+    if needs::skip_until_the_rule() {
         return;
     }
     if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
@@ -276,6 +276,7 @@ fn through_both_walls() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    let keyctl = sandyard::calls::CURRENT.native.keyctl;
     let probe = layout.copy_dir.join(".git/probe");
     fs::write(
         &probe,
@@ -296,7 +297,7 @@ def connect():
         sock.connect(('127.0.0.1',{port}))
 import ctypes
 libc=ctypes.CDLL(None,use_errno=True)
-assert libc.syscall(250, 99999, 0, 0, 0, 0) == -1
+assert libc.syscall({keyctl}, 99999, 0, 0, 0, 0) == -1
 assert ctypes.get_errno()==(errno.ENOSYS if inside else errno.EOPNOTSUPP), ctypes.get_errno()
 assert (os.readlink('/proc/self/ns/net')!='{host_net}')==inside
 assert (os.readlink('/proc/self/ns/ipc')!='{host_ipc}')==inside
@@ -464,10 +465,11 @@ print('one')
 
 #[test]
 fn measure_handover() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none()
-        || std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
         println!("Large projects run only in the Ubuntu handover job.");
+        return;
+    }
+    if needs::skip_until_the_rule() {
         return;
     }
     for fixture in ["django", "git", "history", "large", "untracked"] {
@@ -537,11 +539,13 @@ fn measure_handover() {
             given: vec![],
             taken_over: vec![],
             told: vec![],
+            finished_review: None,
             uncommitted_excluded: vec![],
             secret_warnings: vec![],
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         };
         yards::write_copy_metadata(&layout.copy_meta_file, &meta).unwrap();
         let size = if fixture == "large" { 150 << 20 } else { 8 };
@@ -596,10 +600,7 @@ fn install_wall(root: &Path) {
 
 #[test]
 fn branch_choice_and_leftovers() {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+    if needs::skip_until_the_rule() {
         return;
     }
     if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
@@ -855,10 +856,7 @@ fn a_leftover_folder_with_links_takes_nothing_outside_with_it() {
 /// The same with a whole handover, which also replaces the folder of the last review.
 #[test]
 fn a_handover_over_folders_with_links_leaves_their_targets_alone() {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+    if needs::skip_until_the_rule() {
         return;
     }
     if needs::skip(&[needs::Need::Product, needs::Need::UserSession]) {
@@ -1024,13 +1022,28 @@ print('ended', flush=True)
     assert_eq!((files, ended), ("open files: 0 1 2", "ended"));
 }
 
+/// Through a socket in a folder that it sees, a command could speak with a program outside. The only
+/// other one is the socket that nono makes in the `/tmp` of the yard, and it takes nobody. Nor can the
+/// command listen on one of its own.
+#[test]
+fn an_offline_command_sees_no_socket() {
+    let Some(out) = in_offline_service("offline-sockets", include_str!("helpers/sockets.py"))
+    else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!("{stdout}");
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let found = "sockets: /tmp/nono-url-sock-X/supervisor.sock /tmp/planted\nconnected:\n\
+                 a socket of its own: bind: ";
+    assert!(stdout.starts_with(found), "{stdout}");
+}
+
 /// Runs this program in this role as a small service, which starts an offline yard with this script.
 /// `None` where that cannot work.
 fn in_offline_service(role: &str, script: &str) -> Option<std::process::Output> {
-    if std::env::var_os("GITHUB_ACTIONS").is_some()
-        && std::env::var_os("SANDYARD_HANDOVER_TRIAL").is_none()
-    {
-        println!("SKIPPED here. A later step of ci.yml installs the AppArmor rule.");
+    if needs::skip_until_the_rule() {
         return None;
     }
     // It takes an installed helper of any build, and needs one of its own only without one.

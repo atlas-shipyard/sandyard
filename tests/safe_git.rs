@@ -114,6 +114,10 @@ fn land(project: &TrapProject) -> SandyardResult<()> {
         ])
         .args(["--no-squash", "--no-verify-signatures", "--no-stat", &tip])
         .setting("branch.main.mergeOptions", "")
+        .only_from(
+            &project.head(&project.owner),
+            &project.root.join("land-hooks"),
+        )?
         .read()?;
     let head = SafeGit::owner(&place).args(["rev-parse", "HEAD"]).read()?;
     assert_eq!(text(&head), tip);
@@ -191,6 +195,7 @@ pack-objects --revs --stdout | -
 rev-list OK | -
 rev-list --objects --quiet OK | -
 rev-list --topo-order --reverse OK | -
+rev-list --format=%T --ancestry-path --branches --not OK~2 -- | -
 rev-parse HEAD | -
 symbolic-ref HEAD | -
 config --get core.fsmonitor | -
@@ -366,6 +371,11 @@ fn every_command_line_of_sandyard_passes() {
             format!("{}\0", blob.trim()),
         ),
         (format!("rev-list {head}"), String::new()),
+        (format!("rev-parse --verify {head}^{{tree}}"), String::new()),
+        (
+            format!("rev-list --format=%T --ancestry-path --branches --not {head}~1 --"),
+            String::new(),
+        ),
         (
             format!("rev-list --max-count=1 {head} --not refs/heads/other --"),
             String::new(),
@@ -504,6 +514,56 @@ fn a_merge_lands_exactly_this_commit_or_nothing() {
 }
 
 /// Git can load a "bundle" from an address in the settings before it fetches.
+/// The owner can move the branch until Git has read it, so Git itself must refuse. No hook of the project
+/// runs beside the one that does this.
+#[test]
+fn a_merge_begins_only_at_the_given_commit() {
+    let (_folder, project) = harmless();
+    project.arm("hook-folder");
+    let (tip, base) = (project.head(&project.agent), project.head(&project.owner));
+    let place = place_of(&project.owner).unwrap();
+    let agent = project.agent.to_str().unwrap();
+    let hooks = project.root.join("land-hooks");
+    let fetch = || SafeGit::owner_fetch(&place).args(["fetch", agent, &tip]);
+    fetch().read().unwrap();
+    project.clear();
+    let merge = || SafeGit::owner(&place).args(["merge", "--ff-only", &tip]);
+    let file = || fs::read_to_string(project.owner.join("data.plain")).unwrap();
+    let before = file();
+
+    let output = merge().only_from(&tip, &hooks).unwrap().run().unwrap();
+    assert_ne!(output.status_code, 0, "{output:?}");
+    let said = text(&output.stderr);
+    assert!(
+        said.contains("sandyard: the branch does not stand where it was reviewed"),
+        "{said}"
+    );
+    assert_eq!(
+        (project.head(&project.owner), file()),
+        (base.clone(), before)
+    );
+    assert!(!project.owner.join(".git/ORIG_HEAD").exists());
+
+    // Only a commit number gets into the hook, and only `merge` gets the hook.
+    for wrong in ["", "HEAD", "1; touch sprung", "1\n"] {
+        assert!(merge().only_from(wrong, &hooks).is_err(), "{wrong:?}");
+    }
+    let status = SafeGit::owner(&place).args(STATUS);
+    for git in [status, fetch()] {
+        let refusal = git.only_from(&base, &hooks).unwrap().run().unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InternalError, "{refusal}");
+    }
+
+    let output = merge().only_from(&base, &hooks).unwrap().run().unwrap();
+    assert_eq!(output.status_code, 0, "{output:?}");
+    assert_eq!(project.head(&project.owner), tip);
+    assert_eq!(file(), "agent\n");
+    assert!(project.ran().is_empty(), "{:?}", project.ran());
+    // The control: the hook of the project would run.
+    project.must(&project.owner, &["update-ref", "refs/heads/x", "HEAD"]);
+    assert!(project.did_run("hook-folder"));
+}
+
 #[test]
 fn a_fetch_contacts_nobody() {
     for setting in ["[credential]\n helper", "[core]\n askPass"] {
@@ -1164,6 +1224,29 @@ fn a_hanging_git_ends_with_everything_it_started() {
     assert!(refusal.message.contains("time limit"), "{refusal}");
 }
 
+/// The questions about the settings and the folder have the same limit as the command after them. Nothing
+/// but `timeout` watches it here, as when this program was stopped with Ctrl-Z.
+#[test]
+fn settings_that_never_come_end_with_the_time_limit() {
+    let (_folder, project) = harmless();
+    let place = place_of(&project.owner).unwrap();
+    top(&place).unwrap();
+    let pipe = project.root.join("settings");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: the name is a live string that ends with a zero.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    project.settings(&format!("[include]\n path = {}\n", pipe.display()));
+
+    let start = Instant::now();
+    let git = SafeGit::owner(&place).args(["rev-parse", "HEAD"]);
+    let refusal = git.time_limit(Duration::from_secs(1)).run().unwrap_err();
+    assert!(
+        refusal.message.contains("time limit of 1 seconds"),
+        "{refusal}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 /// The parent of `pid`, from `/proc/<pid>/stat`.
 fn parent_of(pid: u32) -> u32 {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -1365,7 +1448,7 @@ fn only_the_safe_command_starts_git() {
         assert!(starts_git(bad), "{bad}");
     }
     for good in [
-        r#""Make one with `git switch -c NAME`.""#,
+        r#""Make one with `git switch --no-overwrite-ignore -c NAME`.""#,
         r#"join(".git")"#,
         r#"// Command::new("git")"#,
         r#"git_entry(&dir, "HEAD")"#,
@@ -1393,10 +1476,6 @@ fn only_the_safe_command_starts_git() {
         ),
         // What the owner can copy from a message for the agent.
         (
-            "handover.rs",
-            r#""Ask the agent to bring its work together with that commit:\n  git merge {base}""#,
-        ),
-        (
             "update.rs",
             r#"let restore = format!("git --literal-pathspecs restore --staged --source={branch}");"#,
         ),
@@ -1408,6 +1487,8 @@ fn only_the_safe_command_starts_git() {
             "update.rs",
             r#""\n  git {list} {base} {branch} -- {} | {command} --pathspec-from-file=- \"#,
         ),
+        // The start of every command that the owner can copy for the own project, see `git_here`.
+        ("printed.rs", r#"format!("git {there}{words}")"#),
         // What the owner can copy for the own project.
         (
             "work.rs",
@@ -1561,11 +1642,13 @@ mod owner_bundle {
                 given: vec!["8".repeat(40)],
                 taken_over: Vec::new(),
                 told: Vec::new(),
+                finished_review: None,
                 uncommitted_excluded: Vec::new(),
                 secret_warnings: Vec::new(),
                 has_submodules: true,
                 has_git_lfs: false,
                 neutral_author: false,
+                last_run: None,
             };
             write_copy_metadata(&meta_file, &meta).unwrap();
             project.clear();
@@ -2434,7 +2517,7 @@ mod owner_bundle {
             ("x;touch${IFS}pwned", "'x;touch${IFS}pwned'"),
             ("x\u{202e}y", r"$'x\xe2\x80\xaey'"),
         ] {
-            let command = format!("`git switch {word}`");
+            let command = format!("`git switch --no-overwrite-ignore {word}`");
             harness
                 .project
                 .must(owner, &["checkout", "-q", "-b", dangerous_branch]);

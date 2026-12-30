@@ -41,7 +41,7 @@ use crate::secrets::{
     MAX_SECRET_BYTES, SYSTEMD_CREDS_BIN, SecretBytes, SecretScope, StorageMode, list_scoped,
     list_scoped_plain_in_pinned_store, make_process_non_dumpable, read_scoped,
     read_scoped_to_replace, read_whole, remove_leftover, remove_scoped, secret_exists_scoped,
-    store_scoped, validate_secret_name,
+    secret_non_empty_scoped, store_scoped, validate_new_name, validate_secret_name,
 };
 use crate::types::{
     GrantChange, GrantedProject, KeyBinding, Refusal, RefusalKind, SandyardPaths, SandyardResult,
@@ -269,7 +269,7 @@ pub fn run_key_add_with(
     let (dir_path, dir) = ensure_keys_dir(paths)?;
     let _lock = lock_keys_dir(&dir, &dir_path)?;
     let file_name = format!("{}.json", normalized.name);
-    remove_leftover(&dir, &dir_path, &format!(".{file_name}.tmp"))?;
+    remove_leftover(&dir, &dir_path, &key_temp_name(&file_name))?;
     let mode = store_key_secret(paths, &normalized.name, secret.as_bytes(), creds_bin)?;
     drop(secret);
     let bytes = serde_json::to_vec_pretty(&normalized)
@@ -351,6 +351,71 @@ pub fn validate_key_name(name: &str) -> SandyardResult<()> {
     Ok(())
 }
 
+/// Before anything is read from standard input. The file of a key can be one of an earlier version.
+fn validate_new_key_name(name: &str) -> SandyardResult<()> {
+    validate_key_name(name)?;
+    validate_new_name(name).map_err(|refusal| {
+        refusal.with_hint(format!(
+            "Take another name. If `sandyard key ls` shows a key with this one, `sandyard key rm -- {name}` \
+             deletes it."
+        ))
+    })?;
+    // A name that gives no route would make every run with its server refuse.
+    crate::routes::key_label(name).map_err(|_| {
+        Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "The key name `{}` gives no route: a name has 1 to 63 letters, digits, `.`, `_` \
+                 and `-`, and does not begin or end with `.`, `_` or `-`.",
+                escape_control_chars(name, false)
+            ),
+        )
+        .with_hint("Take another name.")
+    })?;
+    Ok(())
+}
+
+/// Refuses a new `name` when another stored key gives one of its two variables, `SANDYARD_KEY_X`
+/// or `SANDYARD_KEY_X_URL`, so that a run with both refuses to start. A key that is there already
+/// is changed in place: such pairs could be stored before, each for its own project. Under the
+/// lock of the folder of key bindings.
+fn refuse_same_variable(
+    paths: &SandyardPaths,
+    dir: &File,
+    dir_path: &Path,
+    name: &str,
+) -> SandyardResult<()> {
+    let slots = list_key_slots_locked(dir, dir_path)?;
+    if slots.contains_key(name) || secret_exists_scoped(paths, SecretScope::ApiKey, name)? {
+        return Ok(());
+    }
+    let both = |name: &str| {
+        let variable = crate::routes::key_variable(name);
+        let url = format!("{variable}_URL");
+        [variable, url]
+    };
+    let mine = both(name);
+    let same = |other: &&String| both(other).iter().any(|v| mine.contains(v));
+    if let Some(other) = slots.keys().find(same) {
+        let shared = both(other)
+            .into_iter()
+            .find(|v| mine.contains(v))
+            .unwrap_or_default();
+        let other = escape_control_chars(other, false);
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "The key `{other}` gives the same variable {shared} as `{}`.",
+                escape_control_chars(name, false)
+            ),
+        )
+        .with_hint(format!(
+            "Take another name, or remove the other key with `sandyard key rm -- {other}`."
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a 64-character lowercase hexadecimal project grant identifier.
 pub fn validate_project_id(grant_id: &str) -> SandyardResult<()> {
     if !is_valid_grant_id(grant_id) {
@@ -428,6 +493,20 @@ pub fn key_allows_project(stored: &StoredKey, grant_id: &str) -> bool {
             .is_some_and(|ps| ps.iter().any(|g| g.matches_grant_id(grant_id)))
 }
 
+/// A key stored by an earlier version may have a name that cannot be used to store
+/// it again. Removing it also removes its grants and binding.
+pub(crate) fn key_add_hint(name: &str, usual: String) -> String {
+    if validate_new_key_name(name).is_ok() {
+        return usual;
+    }
+    format!(
+        "Choose a new name. Make sure you have the key or a new one before removing it with \
+         `{}`. Run `sandyard key add NEW_NAME --project FOLDER --host HOST --header HEADER \
+         --path PREFIX` with the projects, port, methods and paths you want.",
+        crate::printed::key_rm(name)
+    )
+}
+
 /// Refusal returned when a legacy key has not yet been assigned to any project.
 pub fn unassigned_key_refusal(name: &str) -> Refusal {
     let safe = escape_control_chars(name, false);
@@ -436,7 +515,10 @@ pub fn unassigned_key_refusal(name: &str) -> Refusal {
         format!("Key `{safe}` is unassigned and cannot be used by any project."),
     )
     .with_hint(format!(
-        "Assign a project with `sandyard key grant {safe} --project FOLDER`, remove the key with `sandyard key rm {safe}`, or pass `--skip-key {safe}` for one run."
+        "Assign a project with `{}`, remove the key with `{}`, or pass `{}` for one run.",
+        crate::printed::key_command("grant", name, Some("FOLDER")),
+        crate::printed::key_rm(name),
+        crate::printed::name_option("--skip-key", name)
     ))
 }
 
@@ -448,7 +530,8 @@ pub fn missing_grant_refusal(name: &str) -> Refusal {
         format!("This project has no grant for key `{safe}`."),
     )
     .with_hint(format!(
-        "Grant access outside the yard with `sandyard key grant {safe} --project FOLDER` if intended."
+        "Grant access outside the yard with `{}` if intended.",
+        crate::printed::key_command("grant", name, Some("FOLDER"))
     ))
 }
 
@@ -909,7 +992,8 @@ fn missing_project_on_create_refusal(name: &str, has_legacy_unassigned: bool) ->
                 "Key `{safe}` is unassigned; pass at least one `--project FOLDER` when updating it."
             ),
             format!(
-                "Run `sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX`, or assign the existing key with `sandyard key grant {safe} --project FOLDER`."
+                "Run `sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX`, or assign the existing key with `{}`.",
+                crate::printed::key_command("grant", name, Some("FOLDER"))
             ),
         )
     } else {
@@ -939,6 +1023,7 @@ fn run_key_add_scoped_inner(
     // which files it has open and takes it for an older program.
     let _guard = crate::upgrade::require(paths)?;
     make_process_non_dumpable()?;
+    validate_new_key_name(&binding.name)?;
     let normalized = validate_key_binding(binding)?;
     let requested_projects = resolve_requested_projects(paths, projects)?;
 
@@ -949,6 +1034,7 @@ fn run_key_add_scoped_inner(
         match existing_keys_dir {
             (dir_path, Some(dir)) => {
                 let _pre_lock = lock_keys_dir(&dir, &dir_path)?;
+                refuse_same_variable(paths, &dir, &dir_path, &normalized.name)?;
                 let slot = read_key_slot_locked(&dir, &dir_path, &normalized.name)?;
                 let has_live_scoped = keeps_its_projects(paths, &slot, &normalized.name)?;
                 if requested_projects.is_empty() && !has_live_scoped {
@@ -967,12 +1053,24 @@ fn run_key_add_scoped_inner(
         }
     }
 
-    // Read and validate stdin before taking the `keys/` directory lock for the write transaction
-    // so a slow pipe or interactive prompt never blocks concurrent `key ls` or route secret loads.
+    // Neither stdin nor preparing the new secret needs the binding lock. Check the slot
+    // again under that lock below. The secret store rechecks its pin when committing.
     let secret = read_key_from_stdin(interactive, stdin, stderr)?;
+    let bin = Path::new(SYSTEMD_CREDS_BIN);
+    #[cfg(any(test, debug_assertions))]
+    let bin = creds_bin.unwrap_or(bin);
+    let prepared = crate::secrets::prepare_scoped_secret(
+        paths,
+        SecretScope::ApiKey,
+        &normalized.name,
+        secret.as_bytes(),
+        bin,
+    );
+    drop(secret);
 
     let (dir_path, dir) = ensure_keys_dir(paths)?;
     let lock = lock_keys_dir(&dir, &dir_path)?;
+    refuse_same_variable(paths, &dir, &dir_path, &normalized.name)?;
 
     let slot = read_key_slot_locked(&dir, &dir_path, &normalized.name)?;
     let has_legacy = slot.legacy.is_some();
@@ -998,7 +1096,7 @@ fn run_key_add_scoped_inner(
         }
         None => {
             if requested_projects.is_empty() {
-                drop(secret);
+                drop(prepared);
                 return Err(missing_project_on_create_refusal(
                     &normalized.name,
                     has_legacy && had_secret_before && !had_pending_before,
@@ -1016,7 +1114,7 @@ fn run_key_add_scoped_inner(
 
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::BeforeScopedDir) {
-        drop(secret);
+        drop(prepared);
         return Err(injected_stop_refusal(
             "stopped before opening scoped folder",
         ));
@@ -1024,7 +1122,7 @@ fn run_key_add_scoped_inner(
 
     let file_name = format!("{}.json", normalized.name);
     let (scoped_path, scoped_dir) = ensure_scoped_dir(&dir, &dir_path)?;
-    remove_leftover(&scoped_dir, &scoped_path, &format!(".{file_name}.tmp"))?;
+    remove_leftover(&scoped_dir, &scoped_path, &key_temp_name(&file_name))?;
 
     let previous_secret = if had_secret_before && !had_pending_before {
         Some(read_replaced_key_secret(
@@ -1035,6 +1133,8 @@ fn run_key_add_scoped_inner(
     } else {
         None
     };
+    // Report an unreadable old key first, as before. Neither error may change the binding.
+    let prepared = prepared?;
 
     // It goes before the marker is written. Otherwise the next try after a stop would find it
     // beside the new secret, and take its grants for those of a key that is still there.
@@ -1055,11 +1155,11 @@ fn run_key_add_scoped_inner(
 
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::AfterPendingMarkerCrash) {
-        drop(secret);
+        drop(prepared);
         return Err(injected_stop_refusal("crash after pending marker"));
     }
 
-    let mode = match store_key_secret(paths, &normalized.name, secret.as_bytes(), creds_bin) {
+    let mode = match crate::secrets::commit_prepared_scoped_secret(paths, &prepared, true) {
         Ok(mode) => mode,
         Err(err) => {
             // The new secret can have its place already, when only the sync after it failed. Then the
@@ -1080,7 +1180,7 @@ fn run_key_add_scoped_inner(
             return Err(err);
         }
     };
-    drop(secret);
+    drop(prepared);
 
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::AfterSecretWriteCrash) {
@@ -1253,14 +1353,16 @@ fn run_key_grant_change_inner(
     let has_secret = secret_exists_scoped(paths, SecretScope::ApiKey, name)?;
     if change == GrantChange::Grant && !has_secret {
         let safe = escape_control_chars(name, false);
+        let hint = format!(
+            "Run `sandyard key add {safe} --project {} --host HOST --header HEADER --path PREFIX` again, or remove it with `{}`.",
+            shell_name(folder.as_os_str().as_bytes()),
+            crate::printed::key_rm(name)
+        );
         return Err(Refusal::new(
             RefusalKind::MissingProtection,
             format!("Key `{safe}` has no stored secret."),
         )
-        .with_hint(format!(
-            "Run `sandyard key add {safe} --project {} --host HOST --header HEADER --path PREFIX` again, or remove it with `sandyard key rm {safe}`.",
-            shell_name(folder.as_os_str().as_bytes())
-        )));
+        .with_hint(key_add_hint(name, hint)));
     }
 
     let has_legacy_on_disk = slot.legacy.is_some();
@@ -1334,29 +1436,31 @@ fn run_key_grant_change_inner(
     // Publish the validated scoped record by atomic rename BEFORE retiring any legacy file. Once
     // renamed, any post-rename sync or legacy-unlink error explicitly notes that the grant change
     // is already in effect.
+    let applied = |cause: &Refusal| {
+        grant_change_already_applied_refusal(
+            name,
+            change,
+            &folder,
+            updated.projects.as_deref().unwrap_or_default(),
+            cause,
+        )
+    };
     match write_json_bytes_atomic(&scoped_dir, &scoped_path, &file_name, &record, fault)? {
         PublishStep::Clean => {}
         PublishStep::RenamedSyncFailed(err) => {
-            return Err(grant_change_already_applied_refusal(
-                name, change, &folder, &err,
-            ));
+            return Err(applied(&err));
         }
     }
 
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::AfterScopedPublish) {
-        return Err(grant_change_already_applied_refusal(
-            name,
-            change,
-            &folder,
-            &injected_stop_refusal("stopped after scoped publish before legacy retirement"),
-        ));
+        return Err(applied(&injected_stop_refusal(
+            "stopped after scoped publish before legacy retirement",
+        )));
     }
 
     if has_legacy_on_disk && let Err(err) = retire_legacy_binding(&dir, &dir_path, name, fault) {
-        return Err(grant_change_already_applied_refusal(
-            name, change, &folder, &err,
-        ));
+        return Err(applied(&err));
     }
 
     let safe_key = escape_control_chars(name, false);
@@ -1455,6 +1559,14 @@ fn read_replaced_key_secret(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_RM_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_MISSING_KEYS_DIR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn run_key_rm_inner(
     paths: &SandyardPaths,
     name: &str,
@@ -1465,47 +1577,38 @@ fn run_key_rm_inner(
     #[cfg(not(any(test, debug_assertions)))]
     let _ = fault;
 
-    let keys_dir = open_existing_keys_dir(paths)?;
-    let lock_file = match &keys_dir {
-        (dir_path, Some(dir)) => Some((dir_path.clone(), lock_keys_dir(dir, dir_path)?)),
-        (_, None) => None,
-    };
+    // Even the first add must not get between this lookup and removal of the secret.
+    let (dir_path, dir) = ensure_keys_dir(paths)?;
+    let lock = lock_keys_dir(&dir, &dir_path)?;
 
     // Look at BOTH stores (including `keys/scoped/`) before taking anything away, so that a folder
     // that is not safe cannot leave half of a key behind.
     let file_name = format!("{name}.json");
-    let mut has_legacy_binding = false;
-    let mut has_scoped_binding = false;
-    let mut has_pending = false;
-    let mut scoped_handle: Option<(PathBuf, File)> = None;
-
-    if let (dir_path, Some(dir)) = &keys_dir {
-        let raw = stat_key_slot_locked(dir, dir_path, name)?;
-        has_legacy_binding = raw.legacy_file.is_some();
-        has_scoped_binding = raw.scoped_file.is_some();
-        has_pending = raw.pending_file.is_some();
-        scoped_handle = raw.scoped_dir;
-    }
+    let raw = stat_key_slot_locked(&dir, &dir_path, name)?;
+    let mut has_legacy_binding = raw.legacy_file.is_some();
+    let has_scoped_binding = raw.scoped_file.is_some();
+    let has_pending = raw.pending_file.is_some();
+    let scoped_handle = raw.scoped_dir;
     let _ = list_scoped(paths, SecretScope::ApiKey)?;
     let has_secret = secret_exists_scoped(paths, SecretScope::ApiKey, name)?;
 
-    // What stopped commands left half written goes first, also when that is all there is.
-    if let (dir_path, Some(dir)) = &keys_dir {
-        remove_leftover(dir, dir_path, &format!(".{file_name}.tmp"))?;
-        remove_leftover(dir, dir_path, &format!(".{name}.pending.tmp"))?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_RM_LOOKUP.with(|hook| hook.borrow_mut().take()) {
+        hook();
     }
+
+    // What stopped commands left half written goes first, also when that is all there is.
+    remove_leftover(&dir, &dir_path, &key_temp_name(&file_name))?;
+    remove_leftover(&dir, &dir_path, &key_temp_name(&format!("{name}.pending")))?;
     if let Some((scoped_path, sdir)) = &scoped_handle {
-        remove_leftover(sdir, scoped_path, &format!(".{file_name}.tmp"))?;
+        remove_leftover(sdir, scoped_path, &key_temp_name(&file_name))?;
     }
 
     // If an unfinished migration left both a scoped record and a legacy record on disk, finish
     // retiring the legacy record before the secret goes, so an interrupted removal can never
     // resurrect stale legacy metadata.
-    if has_scoped_binding
-        && has_legacy_binding
-        && let (dir_path, Some(dir)) = &keys_dir
-    {
-        retire_legacy_binding(dir, dir_path, name, None)?;
+    if has_scoped_binding && has_legacy_binding {
+        retire_legacy_binding(&dir, &dir_path, name, None)?;
         has_legacy_binding = false;
 
         #[cfg(any(test, debug_assertions))]
@@ -1532,6 +1635,11 @@ fn run_key_rm_inner(
     }
 
     if !has_legacy_binding && !has_scoped_binding && !has_pending && !has_secret {
+        // A previous removal may have unlinked the last file but failed to sync its folder.
+        if let Some((scoped_path, sdir)) = &scoped_handle {
+            sync_dir_fd(sdir, scoped_path)?;
+        }
+        lock.sync_all().map_err(error).map_err(at(&dir_path))?;
         return Err(missing_key_refusal(name));
     }
 
@@ -1542,8 +1650,8 @@ fn run_key_rm_inner(
 
     let mut gone = false;
     let mut remove_records = || -> SandyardResult<()> {
-        if has_legacy_binding && let (dir_path, Some(dir)) = &keys_dir {
-            fs::remove_file(pinned(dir).join(&file_name))
+        if has_legacy_binding {
+            fs::remove_file(pinned(&dir).join(&file_name))
                 .map_err(error)
                 .map_err(at(&dir_path.join(&file_name)))?;
         }
@@ -1560,14 +1668,11 @@ fn run_key_rm_inner(
             return Err(injected_stop_refusal("stopped after binding removal"));
         }
 
-        if has_pending && let (dir_path, Some(dir)) = &keys_dir {
-            remove_pending_marker(dir, dir_path, name)?;
+        if has_pending {
+            remove_pending_marker(&dir, &dir_path, name)?;
         }
         gone = true;
-        if let Some((dir_path, lock)) = &lock_file {
-            lock.sync_all().map_err(error).map_err(at(dir_path))?;
-        }
-        Ok(())
+        lock.sync_all().map_err(error).map_err(at(&dir_path))
     };
     if let Err(cause) = remove_records() {
         let left = match gone {
@@ -1578,10 +1683,17 @@ fn run_key_rm_inner(
     }
 
     let safe = escape_control_chars(name, false);
+    let next = if validate_new_key_name(name).is_ok()
+        && refuse_same_variable(paths, &dir, &dir_path, name).is_ok()
+    {
+        safe.as_str()
+    } else {
+        "NEW_NAME"
+    };
     let _ = writeln!(
         stdout,
         "Removed key `{safe}`. The old choices are gone with the key.\n\
-         To add it again, run `sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX`, \
+         To add it again, run `sandyard key add {next} --project FOLDER --host HOST --header HEADER --path PREFIX`, \
          adding `--port` and `--method` if needed. Without `--method`, every supported HTTP method is allowed."
     );
     Ok(())
@@ -1658,15 +1770,28 @@ impl KeyRow {
 }
 
 pub(crate) fn listing(paths: &SandyardPaths) -> SandyardResult<Listing> {
+    collect_listing(paths, &mut BTreeSet::new())
+}
+
+fn collect_listing(
+    paths: &SandyardPaths,
+    remove_first: &mut BTreeSet<String>,
+) -> SandyardResult<Listing> {
     // Inspect secret names (without reading secret bytes) and key records together, so `key ls`
     // never reports "No keys." while a secret or interrupted update remains in `secrets/`.
-    let (secret_names, plain_names, slots) = {
-        let keys_dir = open_existing_keys_dir(paths)?;
+    let mut keys_dir = open_existing_keys_dir(paths)?;
+    #[cfg(test)]
+    if keys_dir.1.is_none()
+        && let Some(add) = AFTER_MISSING_KEYS_DIR.with(|hook| hook.borrow_mut().take())
+    {
+        add();
+    }
+    let (secret_names, plain_names, slots) = loop {
         let _lock = match &keys_dir {
             (dir_path, Some(dir)) => Some(lock_keys_dir(dir, dir_path)?),
             (_, None) => None,
         };
-        let secret_names: BTreeSet<String> = list_scoped(paths, SecretScope::ApiKey)?
+        let mut secret_names: BTreeSet<String> = list_scoped(paths, SecretScope::ApiKey)?
             .into_iter()
             .collect();
         let plain_names: BTreeSet<String> =
@@ -1675,9 +1800,30 @@ pub(crate) fn listing(paths: &SandyardPaths) -> SandyardResult<Listing> {
                 .collect();
         let slots = match &keys_dir {
             (dir_path, Some(dir)) => list_key_slots_locked(dir, dir_path)?,
-            (_, None) => BTreeMap::new(),
+            (_, None) => {
+                // The first add may have created the folder before we saw its secret.
+                // Keep that handle and read both stores again under its lock, at most once.
+                keys_dir = open_existing_keys_dir(paths)?;
+                if keys_dir.1.is_some() {
+                    continue;
+                }
+                BTreeMap::new()
+            }
         };
-        (secret_names, plain_names, slots)
+        // A binding needs a nonempty file. Keep even empty files without a binding visible.
+        for (name, slot) in &slots {
+            if secret_names.contains(name)
+                && !secret_non_empty_scoped(paths, SecretScope::ApiKey, name)?
+            {
+                secret_names.remove(name);
+                // Both absent and empty mean missing-secret. Only an existing file without
+                // a pending update would be read by key add for rollback.
+                if slot.legacy.is_some() && slot.scoped.is_none() && !slot.has_pending {
+                    remove_first.insert(name.clone());
+                }
+            }
+        }
+        break (secret_names, plain_names, slots);
     };
     // The lock is let go. The folders of the projects are looked at below, and one that hangs (on a
     // network, for example) must not hold up a running yard that needs its key.
@@ -1753,26 +1899,53 @@ pub(crate) fn listing(paths: &SandyardPaths) -> SandyardResult<Listing> {
 }
 
 fn run_key_ls_inner(paths: &SandyardPaths, stdout: &mut dyn Write) -> SandyardResult<()> {
+    let mut remove_first = BTreeSet::new();
+    let listing = collect_listing(paths, &mut remove_first)?;
+    let written = write_listing(listing, &remove_first, stdout).and_then(|()| stdout.flush());
+    match written {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        written => written.map_err(|e| {
+            Refusal::new(
+                RefusalKind::OutputFailed,
+                format!("Could not write the list of keys: {e}."),
+            )
+        }),
+    }
+}
+
+fn write_listing(
+    listing: Listing,
+    remove_first: &BTreeSet<String>,
+    stdout: &mut dyn Write,
+) -> io::Result<()> {
     let Listing {
         rows,
         unretired_legacy,
-    } = listing(paths)?;
+    } = listing;
     if rows.is_empty() {
-        let _ = writeln!(stdout, "No keys.");
-        return Ok(());
+        return writeln!(stdout, "No keys.");
     }
 
+    // A key stored by an older version can still be listed and removed even when
+    // `key add` can no longer take its name. Give one way forward for such a key.
+    let replace: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.host.is_some() && validate_new_key_name(&row.name).is_err())
+        .map(|row| row.name.as_str())
+        .collect();
     // `key grant` is refused while the update is interrupted and when the secret is gone, and it
     // does not help a key that is not encrypted.
     let unassigned: Vec<(&str, &'static str)> = rows
         .iter()
-        .filter(|row| row.unassigned)
+        .filter(|row| row.unassigned && !replace.contains(row.name.as_str()))
         .map(|row| (row.name.as_str(), row.state))
         .collect();
     // One without a project is named with the keys without a project, with a command for both.
     let not_encrypted: Vec<&str> = rows
         .iter()
-        .filter(|row| row.state == "not-encrypted" && !row.unassigned)
+        .filter(|row| {
+            row.state == "not-encrypted" && !row.unassigned && !replace.contains(row.name.as_str())
+        })
         .map(|row| row.name.as_str())
         .collect();
     let rows: Vec<_> = rows.iter().map(KeyRow::cells).collect();
@@ -1797,16 +1970,45 @@ fn run_key_ls_inner(paths: &SandyardPaths, stdout: &mut dyn Write) -> SandyardRe
                 line.push_str(&" ".repeat(widths[i] - col.len()));
             }
         }
-        let _ = writeln!(stdout, "{line}");
+        writeln!(stdout, "{line}")
     };
 
-    write_row(headers);
+    write_row(headers)?;
     for row in &rows {
-        write_row(row.each_ref().map(String::as_str));
+        write_row(row.each_ref().map(String::as_str))?;
+    }
+
+    for name in &replace {
+        let safe = escape_control_chars(name, false);
+        writeln!(
+            stdout,
+            "Key `{safe}` has a name that `sandyard key add` no longer takes. Before removing \
+             it, make sure you have the key or a new one. Choose a new name and give all the \
+             projects, methods and paths you want again:"
+        )?;
+        writeln!(stdout, "  sandyard key rm -- {safe}")?;
+        writeln!(
+            stdout,
+            "  sandyard key add NEW_NAME --project FOLDER --host HOST --port PORT --header HEADER \
+             --method METHOD --path PREFIX"
+        )?;
     }
 
     for (raw_name, state) in unassigned {
         let safe = escape_control_chars(raw_name, false);
+        if remove_first.contains(raw_name) {
+            writeln!(
+                stdout,
+                "Key `{safe}` is unassigned and its secret file is empty. Have a replacement key \
+                 ready and note the settings above. Remove the key first, then add it again."
+            )?;
+            writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
+            writeln!(
+                stdout,
+                "  sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
+            )?;
+            continue;
+        }
         let refused = match state {
             "interrupted-update" => Some("its last update was interrupted"),
             "missing-secret" => Some("it has no secret"),
@@ -1815,44 +2017,51 @@ fn run_key_ls_inner(paths: &SandyardPaths, stdout: &mut dyn Write) -> SandyardRe
             _ => None,
         };
         if let Some(why) = refused {
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "Key `{safe}` is unassigned and usable by no project, and {why}. Give it a secret \
                  and a project again, or remove the key:"
-            );
-            let _ = writeln!(
+            )?;
+            writeln!(
                 stdout,
                 "  sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX"
-            );
+            )?;
         } else {
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "Key `{safe}` is unassigned and usable by no project. Assign a project or remove the key:"
-            );
-            let _ = writeln!(stdout, "  sandyard key grant {safe} --project FOLDER");
+            )?;
+            let grant = crate::printed::key_command("grant", raw_name, Some("FOLDER"));
+            writeln!(stdout, "  {grant}")?;
         }
-        let _ = writeln!(stdout, "  sandyard key rm {safe}");
+        writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
     }
 
     for raw_name in not_encrypted {
         let safe = escape_control_chars(raw_name, false);
-        let _ = writeln!(
+        writeln!(
             stdout,
             "Key `{safe}` was stored before this computer could encrypt keys, and no yard gets it \
              as it is. Store it encrypted, with the same key or a new one:"
-        );
-        let _ = writeln!(
+        )?;
+        writeln!(
             stdout,
             "  sandyard key add {safe} --host HOST --header HEADER --path PREFIX"
-        );
+        )?;
     }
 
     for raw_name in &unretired_legacy {
+        if replace.contains(raw_name.as_str()) {
+            continue;
+        }
         let safe = escape_control_chars(raw_name, false);
-        let _ = writeln!(
+        writeln!(
             stdout,
-            "Key `{safe}` still has an unretired legacy record `keys/{safe}.json`. Finish retiring it with `sandyard key grant {safe} --project FOLDER` or `sandyard key revoke {safe} --project FOLDER`, or remove the key with `sandyard key rm {safe}`."
-        );
+            "Key `{safe}` still has an unretired legacy record `keys/{safe}.json`. Finish retiring it with `{}` or `{}`, or remove the key with `{}`.",
+            crate::printed::key_command("grant", raw_name, Some("FOLDER")),
+            crate::printed::key_command("revoke", raw_name, Some("FOLDER")),
+            crate::printed::key_rm(raw_name)
+        )?;
     }
 
     Ok(())
@@ -1886,15 +2095,16 @@ fn missing_key_refusal(name: &str) -> Refusal {
 /// `keeps_its_projects` says whether `key add` without `--project` works again, see there.
 fn interrupted_update_refusal(name: &str, keeps_its_projects: bool) -> Refusal {
     let safe_name = escape_control_chars(name, false);
+    let remove = crate::printed::key_rm(name);
     let hint = if keeps_its_projects {
         format!(
             "Run `sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX` again \
-             (add `--project FOLDER` to grant another project), or remove it with `sandyard key rm {safe_name}`."
+             (add `--project FOLDER` to grant another project), or remove it with `{remove}`."
         )
     } else {
         format!(
             "Run `sandyard key add {safe_name} --project FOLDER --host HOST --header HEADER --path PREFIX` \
-             again, or remove it with `sandyard key rm {safe_name}`."
+             again, or remove it with `{remove}`."
         )
     };
     Refusal::new(
@@ -1903,11 +2113,15 @@ fn interrupted_update_refusal(name: &str, keeps_its_projects: bool) -> Refusal {
             "Key `{safe_name}` was interrupted during an update and may not match its binding."
         ),
     )
-    .with_hint(hint)
+    .with_hint(key_add_hint(name, hint))
 }
 
 fn unconfirmed_secret_refusal(name: &str, cause: &Refusal) -> Refusal {
     let safe_name = escape_control_chars(name, false);
+    let hint = format!(
+        "Run the same `sandyard key add` command again, or remove it with `{}`.",
+        crate::printed::key_rm(name)
+    );
     Refusal::new(
         cause.kind,
         format!(
@@ -1916,13 +2130,16 @@ fn unconfirmed_secret_refusal(name: &str, cause: &Refusal) -> Refusal {
             cause.message
         ),
     )
-    .with_hint(format!(
-        "Run the same `sandyard key add` command again, or remove it with `sandyard key rm {safe_name}`."
-    ))
+    .with_hint(key_add_hint(name, hint))
 }
 
 fn post_rename_interrupted_add_refusal(name: &str, cause: &Refusal) -> Refusal {
     let safe_name = escape_control_chars(name, false);
+    let hint = format!(
+        "Run `sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX` again \
+         (add `--project FOLDER` to grant another project), or remove it with `{}`.",
+        crate::printed::key_rm(name)
+    );
     Refusal::new(
         RefusalKind::MissingProtection,
         format!(
@@ -1931,10 +2148,7 @@ fn post_rename_interrupted_add_refusal(name: &str, cause: &Refusal) -> Refusal {
             cause.message
         ),
     )
-    .with_hint(format!(
-        "Run `sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX` again \
-         (add `--project FOLDER` to grant another project), or remove it with `sandyard key rm {safe_name}`."
-    ))
+    .with_hint(key_add_hint(name, hint))
 }
 
 fn add_in_effect_refusal(binding: &KeyBinding, cause: &Refusal) -> Refusal {
@@ -1969,10 +2183,11 @@ enum RemovalLeft {
 /// For a `key rm` that failed after the secret was taken away.
 fn removal_unfinished_refusal(name: &str, left: RemovalLeft, cause: &Refusal) -> Refusal {
     let safe_name = escape_control_chars(name, false);
+    let remove = crate::printed::key_rm(name);
     let (state, hint) = match left {
         RemovalLeft::Records => (
             "can no longer be used: its secret is removed. Removing the rest did not finish",
-            format!("Run `sandyard key rm {safe_name}` again to finish."),
+            format!("Run `{remove}` again to finish."),
         ),
         RemovalLeft::Nothing | RemovalLeft::Secret => {
             let again = match left {
@@ -1982,7 +2197,7 @@ fn removal_unfinished_refusal(name: &str, left: RemovalLeft, cause: &Refusal) ->
             (
                 "is removed. Only the last sync of its folder failed",
                 format!(
-                    "Run `sandyard key rm {safe_name}` once more: it makes the removal lasting, and it \
+                    "Run `{remove}` once more: it makes the removal lasting, and it \
                      answers that no key was found. If the computer loses power before that, \
                      `sandyard key ls` can show `{safe_name}` again{again}."
                 ),
@@ -2000,6 +2215,7 @@ fn grant_change_already_applied_refusal(
     name: &str,
     change: GrantChange,
     folder: &Path,
+    remaining: &[GrantedProject],
     cause: &Refusal,
 ) -> Refusal {
     let safe_name = escape_control_chars(name, false);
@@ -2015,10 +2231,14 @@ fn grant_change_already_applied_refusal(
             cause.message
         ),
     )
-    .with_hint(format!(
-        "Inspect `sandyard key ls` or run `sandyard key {cmd} {safe_name} --project {}` again to finish cleanup.",
-        shell_name(folder.as_os_str().as_bytes())
-    ))
+    .with_hint(if change == GrantChange::Revoke && remaining.iter().any(|g| g.names_path(folder)) {
+        "Inspect `sandyard key ls`. Repeating the revocation could remove another project's grant for this folder.".to_owned()
+    } else {
+        format!(
+            "Inspect `sandyard key ls` or run `{}` again to finish cleanup.",
+            crate::printed::key_command(cmd, name, Some(&shell_name(folder.as_os_str().as_bytes())))
+        )
+    })
 }
 
 fn conflicting_records_refusal(name: &str, scoped: &KeyBinding, legacy: &KeyBinding) -> Refusal {
@@ -2040,7 +2260,7 @@ fn conflicting_records_refusal(name: &str, scoped: &KeyBinding, legacy: &KeyBind
              is bound to `{scoped_server}` while `keys/{safe_name}.json` is bound to `{legacy_server}`."
         ),
     )
-    .with_hint(format!("Remove it with `sandyard key rm {safe_name}`."))
+    .with_hint(format!("Remove it with `{}`.", crate::printed::key_rm(name)))
 }
 
 fn validate_key_host(raw_host: &str, port: u16) -> SandyardResult<String> {
@@ -2380,15 +2600,27 @@ fn read_key_from_stdin(
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> SandyardResult<SecretBytes> {
+    read_key_from_stdin_with_prompt("Enter key value: ", interactive, stdin, stderr)
+}
+
+/// Reads a single-line visible-ASCII secret from `stdin`, hiding terminal echo and handling
+/// backspace, Ctrl-D, and signal-safe echo restoration when `interactive` is true on a TTY.
+pub(crate) fn read_key_from_stdin_with_prompt(
+    prompt: &str,
+    interactive: bool,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> SandyardResult<SecretBytes> {
     let echo_fd = if interactive && io::stdin().is_terminal() {
         Some(libc::STDIN_FILENO)
     } else {
         None
     };
-    read_key_from_stdin_on_fd(interactive, echo_fd, stdin, stderr)
+    read_key_from_stdin_on_fd(prompt, interactive, echo_fd, stdin, stderr)
 }
 
 fn read_key_from_stdin_on_fd(
+    prompt: &str,
     interactive: bool,
     echo_fd: Option<RawFd>,
     stdin: &mut dyn Read,
@@ -2404,7 +2636,7 @@ fn read_key_from_stdin_on_fd(
             None => None,
         };
         let non_canonical = echo_guard.is_some();
-        let _ = write!(stderr, "Enter key value: ");
+        let _ = write!(stderr, "{prompt}");
         let _ = stderr.flush();
         let res = read_bounded_line(stdin, &mut raw, MAX_SECRET_BYTES, non_canonical);
         drop(echo_guard);
@@ -2664,6 +2896,17 @@ fn zero_bytes(buf: &mut [u8]) {
 // Hardened Key Binding Store (`~/.local/share/sandyard/keys/`)
 // ---------------------------------------------------------------------------
 
+/// Older scratch names for e.g. `pending` are indistinguishable from the real markers of
+/// `pending.tmp` and `json.tmp`. Never clean those up on behalf of another key. A key name
+/// cannot begin with a dot, so a second leading dot keeps the two kinds apart.
+fn key_temp_name(file: &str) -> String {
+    let mut temp = format!(".{file}.tmp");
+    if temp.starts_with(PENDING_PREFIX) {
+        temp.insert(0, '.');
+    }
+    temp
+}
+
 fn pending_marker_name(name: &str) -> String {
     format!("{PENDING_PREFIX}{name}")
 }
@@ -2721,7 +2964,7 @@ fn write_pending_marker(dir: &File, dir_path: &Path, name: &str) -> SandyardResu
         }
         // It stays until the new one takes its place, so that a stop in between leaves one.
     }
-    let temp_name = format!(".{name}.pending.tmp");
+    let temp_name = key_temp_name(&format!("{name}.pending"));
     remove_leftover(dir, dir_path, &temp_name)?;
     let temp_pinned = pinned(dir).join(&temp_name);
     let dest_pinned = pinned(dir).join(&marker);
@@ -2952,7 +3195,8 @@ fn scoped_record_bytes(stored: &StoredKey) -> SandyardResult<Vec<u8>> {
             ),
         )
         .with_hint(format!(
-            "Take a project away first with `sandyard key revoke {name} --project FOLDER`. `sandyard key ls` shows them."
+            "Take a project away first with `{}`. `sandyard key ls` shows them.",
+            crate::printed::key_command("revoke", &stored.binding.name, Some("FOLDER"))
         )));
     }
     Ok(bytes)
@@ -2979,7 +3223,7 @@ fn write_json_bytes_atomic(
         }
     }
 
-    let temp_name = format!(".{file_name}.tmp");
+    let temp_name = key_temp_name(file_name);
     remove_leftover(dir, dir_path, &temp_name)?;
 
     let temp_pinned = pinned(dir).join(&temp_name);
@@ -3157,6 +3401,158 @@ impl fmt::Display for KeyBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dash_commands_in_key_refusals() {
+        use crate::printed::check_dash_commands;
+        let name = "-demo";
+        let folder = Path::new("FOLDER");
+        let cause = refuse("planted");
+        let binding = KeyBinding {
+            name: name.into(),
+            host: "api.example".into(),
+            port: 443,
+            header: "Authorization".into(),
+            methods: vec![],
+            paths: vec!["/api".into()],
+        };
+        let check = |refusal: Refusal, n| check_dash_commands(&refusal.hint.unwrap(), n);
+        check(validate_new_key_name(name).unwrap_err(), 1);
+        check(unassigned_key_refusal(name), 3);
+        check(missing_grant_refusal(name), 1);
+        for keeps in [true, false] {
+            check(interrupted_update_refusal(name, keeps), 2);
+        }
+        check(unconfirmed_secret_refusal(name, &cause), 2);
+        check(post_rename_interrupted_add_refusal(name, &cause), 2);
+        for left in [
+            RemovalLeft::Secret,
+            RemovalLeft::Records,
+            RemovalLeft::Nothing,
+        ] {
+            check(removal_unfinished_refusal(name, left, &cause), 1);
+        }
+        for change in [GrantChange::Grant, GrantChange::Revoke] {
+            check(
+                grant_change_already_applied_refusal(name, change, folder, &[], &cause),
+                1,
+            );
+        }
+        check(conflicting_records_refusal(name, &binding, &binding), 1);
+        let mut stored = StoredKey {
+            binding,
+            projects: Some(vec![]),
+        };
+        stored.binding.paths = vec!["a".repeat(MAX_BINDING_FILE_BYTES as usize)];
+        check(scoped_record_bytes(&stored).unwrap_err(), 1);
+    }
+
+    #[test]
+    fn generated_key_names_and_headers_survive_binding_json() {
+        use crate::generated::{Inputs, refused};
+        use crate::types::RefusalKind::InvalidRules;
+
+        let mut inputs = Inputs::new();
+        for _ in 0..256 {
+            let n = inputs.number();
+            let name = format!("sample{}{}", inputs.pick(&['.', '-', '_']), n);
+            let host = format!("api{n}.example.com");
+            let header = format!("X-Demo-{n}");
+            let path = format!("/v1/items/{n}");
+            let raw = KeyBinding {
+                name: name.clone(),
+                host: format!("{}.", host.to_ascii_uppercase()),
+                port: inputs.pick(&[443, 8443, 65535]),
+                header: header.clone(),
+                methods: vec!["post".into(), "POST".into()],
+                paths: vec![path.clone(), path.clone()],
+            };
+            inputs.case(&raw);
+            validate_new_key_name(&name).unwrap();
+            let binding = validate_key_binding(&raw).unwrap();
+            assert_eq!(binding.name, name);
+            assert_eq!(binding.host, host);
+            assert_eq!(binding.port, raw.port);
+            assert_eq!(binding.header, header);
+            assert_eq!(binding.methods, ["POST"]);
+            assert_eq!(binding.paths, [path]);
+            let wire = serde_json::to_vec(&binding).unwrap();
+            let read: KeyBinding = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(read, binding);
+            assert_eq!(validate_key_binding(&read).unwrap(), binding);
+
+            let wrong = format!("-{name}");
+            inputs.case(&wrong);
+            validate_key_name(&wrong).unwrap();
+            refused(
+                validate_new_key_name(&wrong).unwrap_err(),
+                InvalidRules,
+                "dash",
+            );
+            let invalid = format!("{header}{}", inputs.pick(&[' ', ':', '*', '\n', '界']));
+            inputs.case(&invalid);
+            refused(
+                validate_header_name(&invalid).unwrap_err(),
+                InvalidRules,
+                "invalid characters",
+            );
+            let reserved = format!(
+                "{}-{n}",
+                inputs.pick(&["PrOxY", "CONTENT", "sec", "X-Forwarded"])
+            );
+            inputs.case(&reserved);
+            refused(
+                validate_header_name(&reserved).unwrap_err(),
+                InvalidRules,
+                "cannot carry",
+            );
+            let local = format!("api{n}.internal");
+            inputs.case(&local);
+            refused(
+                validate_key_host(&local, 443).unwrap_err(),
+                InvalidRules,
+                "Reserved or local host",
+            );
+
+            let byte = inputs.pick(b"abcDEF012-_~");
+            let encoded = format!("/v1/%{byte:02x}{n}");
+            inputs.case(&encoded);
+            assert_eq!(
+                decode_strict_ascii_path_once(&encoded).unwrap(),
+                format!("/v1/{}{n}", char::from(byte))
+            );
+            refused(
+                validate_path_prefix(&encoded).unwrap_err(),
+                InvalidRules,
+                "disallowed characters",
+            );
+            let broken = format!("/v1/{n}/{}", inputs.pick(&["%", "%0", "%zz"]));
+            inputs.case(&broken);
+            refused(
+                decode_strict_ascii_path_once(&broken).unwrap_err(),
+                InvalidRules,
+                "ambiguous percent-encoding",
+            );
+        }
+        for len in [1, 120] {
+            inputs.case(("name", len));
+            validate_key_name(&"k".repeat(len)).unwrap();
+        }
+        inputs.case(("name", 121));
+        refused(
+            validate_key_name(&"k".repeat(121)).unwrap_err(),
+            InvalidRules,
+            "at most 120",
+        );
+        for len in [0, 1, 128, 129] {
+            inputs.case(("header", len));
+            let parsed = validate_header_name(&"X".repeat(len));
+            match len {
+                0 | 129 => refused(parsed.unwrap_err(), InvalidRules, "Header name must be"),
+                _ => parsed.unwrap(),
+            }
+        }
+    }
 
     fn sample_binding() -> KeyBinding {
         KeyBinding {
@@ -3493,12 +3889,54 @@ mod tests {
 
         let mut stderr = Vec::new();
         let mut input = io::Cursor::new(b"should-never-be-read\n".to_vec());
-        let call_site_err =
-            read_key_from_stdin_on_fd(true, Some(r.as_raw_fd()), &mut input, &mut stderr)
-                .unwrap_err();
+        let call_site_err = read_key_from_stdin_on_fd(
+            "Enter key value: ",
+            true,
+            Some(r.as_raw_fd()),
+            &mut input,
+            &mut stderr,
+        )
+        .unwrap_err();
         assert_eq!(call_site_err.kind, RefusalKind::InternalError);
         assert_eq!(input.position(), 0);
         drop(w);
+    }
+
+    #[test]
+    fn listing_during_the_first_add_sees_the_whole_binding() {
+        let (tmp, paths) = test_paths();
+        let project = crate::handover::fixtures::TrapProject::harmless(tmp.path());
+        let list = || crate::json_commands::key_data(&paths).unwrap()["keys"].clone();
+        assert_eq!(list(), serde_json::json!([]));
+        assert!(!keys_dir_path(&paths).unwrap().exists());
+
+        let other = paths.clone();
+        let folder = project.owner.clone();
+        AFTER_MISSING_KEYS_DIR.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                run_key_add_scoped_with(
+                    &other,
+                    &sample_binding(),
+                    &[folder],
+                    false,
+                    &mut &b"fixture-key\n"[..],
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    Some(Path::new("/nonexistent/systemd-creds")),
+                    None,
+                )
+                .unwrap();
+            }));
+        });
+        let during = list();
+        let after = list();
+        assert_eq!(after[0]["state"], "ready");
+        assert_eq!(after[0]["host"], "api.example.com");
+        assert_eq!(
+            after[0]["projects"][0]["folder"],
+            project.owner.to_str().unwrap()
+        );
+        assert_eq!(during, after);
     }
 
     #[test]
@@ -3667,6 +4105,29 @@ mod tests {
                 "expected refusal for folder {bad_folder:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_removal_before_the_first_key_holds_the_lock_through_the_lookup() {
+        let (_tmp, paths) = test_paths();
+        assert!(!keys_dir_path(&paths).unwrap().exists());
+        let other = paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        AFTER_RM_LOOKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // The first add opens the folder here, between the lookup and the unlink.
+                let (path, dir) = ensure_keys_dir(&other).unwrap();
+                let result = lock_keys_dir_within(&dir, &path, false, Duration::ZERO);
+                tx.send(result.err().map(|err| err.kind)).unwrap();
+            }));
+        });
+        let err = run_key_rm_with(&paths, "model", &mut Vec::new()).unwrap_err();
+        assert_eq!(err.message, missing_key_refusal("model").message);
+        assert_eq!(rx.try_recv().unwrap(), Some(RefusalKind::YardBusy));
+
+        // The same writer gets the lock after the removal has returned.
+        let (path, dir) = ensure_keys_dir(&paths).unwrap();
+        lock_keys_dir(&dir, &path).unwrap();
     }
 
     #[test]

@@ -316,7 +316,8 @@ sudo chown "$(id -u):$(id -g)" mount
     fd.set_permissions(fs::Permissions::from_mode(0o700))
         .unwrap();
     let e = result.unwrap_err();
-    assert!(e.message.contains("sudo btrfs subvolume delete --"), "{e}");
+    assert!(e.message.contains("administrator to look inside"), "{e}");
+    assert!(!e.message.contains("subvolume delete"), "{e}");
     assert!(
         e.message
             .contains(fs::canonicalize(&blocked).unwrap().to_str().unwrap()),

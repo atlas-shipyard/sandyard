@@ -12,24 +12,24 @@
 //! staging file, `fsync`, and `rename`. Secret bytes are zeroed on drop and never appear in
 //! `Debug` output, error messages, command lines, environment variables, or logs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::folders::{
-    anchor, at, child, ensure_private_dir, error, only_ours, owned, pinned, private, refuse,
-    trusted,
+    anchor, at, child, ensure_private_dir, error, owned, owned_folder, pinned, private, refuse,
+    trusted, trusted_parent,
 };
 use crate::types::{Refusal, RefusalKind, SandyardPaths, SandyardResult, escape_control_chars};
-use crate::yards::{names, optional, regular, wait_lock};
+use crate::yards::{names, optional, regular, wait_lock, wait_shared_lock};
 
 /// Production path to `systemd-creds`. Never resolved through an untrusted `PATH`.
 pub(crate) const SYSTEMD_CREDS_BIN: &str = "/usr/bin/systemd-creds";
@@ -40,7 +40,7 @@ pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Maximum on-disk envelope size (Base64 expansion + `systemd-creds` header + store header).
 const MAX_ENVELOPE_BYTES: u64 = 192 * 1024;
 
-/// Timeout for each `systemd-creds --user` subprocess attempt (covers queued TPM2 contention).
+/// One deadline for reading or preparing a secret, including pipe I/O and retries.
 const SYSTEMD_CREDS_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Fast timeout for querying `systemd-creds --version` without touching TPM2.
@@ -75,13 +75,16 @@ pub enum StorageMode {
 }
 
 /// Distinct namespaces inside `~/.local/share/sandyard/secrets/` so user-chosen key names
-/// (`sandyard key add`) can never collide with Sandyard's GitHub App private key.
+/// (`sandyard key add`) and model server keys (`sandyard model add`) can never collide with
+/// each other or with Sandyard's GitHub App private key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretScope {
     /// Private key of the owner's GitHub App (`sandyard push on`).
     GitHubApp,
     /// Service-bound API keys (`sandyard key add`).
     ApiKey,
+    /// Optional keys of owner-named model servers (`sandyard model add --key`).
+    ModelServer,
 }
 
 impl SecretScope {
@@ -89,6 +92,7 @@ impl SecretScope {
         match self {
             Self::GitHubApp => "github-app.",
             Self::ApiKey => "api-key.",
+            Self::ModelServer => "model-server.",
         }
     }
 }
@@ -202,6 +206,19 @@ pub fn validate_secret_name(name: &str) -> SandyardResult<()> {
     Ok(())
 }
 
+/// The same for something that is stored now. A command takes a name with a dash in front for an option.
+/// An earlier version took such names, so reading, listing and removing them still works.
+pub(crate) fn validate_new_name(name: &str) -> SandyardResult<()> {
+    validate_secret_name(name)?;
+    if name.starts_with('-') {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("The name of a secret or key does not begin with a dash: {name}"),
+        ));
+    }
+    Ok(())
+}
+
 fn scoped_name(scope: SecretScope, name: &str) -> SandyardResult<String> {
     validate_secret_name(name)?;
     let full = format!("{}{name}", scope.prefix());
@@ -307,15 +324,12 @@ pub(crate) fn open_existing_data_subdir(
         match child(&cur, name) {
             Ok(next) => {
                 let m = next.metadata().map_err(error).map_err(at(&cur_path))?;
-                owned(&m).map_err(at(&cur_path))?;
+                owned_folder(&cur_path, &m).map_err(at(&cur_path))?;
                 if !m.is_dir() {
                     return Err(at(&cur_path)(refuse("expected directory")));
                 }
-                if cur_path != dir_path && !only_ours(&m, None) {
-                    let mode = m.mode() & 0o7777;
-                    return Err(at(&cur_path)(refuse(format!(
-                        "others can write to the folder (mode {mode:04o})"
-                    ))));
+                if cur_path != dir_path {
+                    trusted_parent(&cur_path, &m, None).map_err(at(&cur_path))?;
                 }
                 cur = next;
             }
@@ -352,6 +366,7 @@ pub fn store_scoped(
     name: &str,
     secret: &[u8],
 ) -> SandyardResult<StorageMode> {
+    validate_new_name(name)?;
     let full = scoped_name(scope, name)?;
     store_secret(paths, &full, secret)
 }
@@ -440,6 +455,59 @@ pub fn remove_secret(paths: &SandyardPaths, name: &str) -> SandyardResult<bool> 
     Ok(true)
 }
 
+/// Removes secret files and `.tmp` leftovers in `scope` matching `matches(unscoped, is_temp)`.
+/// Scans unlocked first so callers with nothing to clean never wait on the `secrets/` lock.
+pub(crate) fn remove_scoped_matching(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    mut matches: impl FnMut(&str, bool) -> bool,
+) -> SandyardResult<bool> {
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(false);
+    };
+    let prefix = scope.prefix();
+    let hit = |entry: &str, pred: &mut dyn FnMut(&str, bool) -> bool| -> bool {
+        match entry.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) {
+            Some(rest) => rest.strip_prefix(prefix).is_some_and(|u| pred(u, true)),
+            None => entry.strip_prefix(prefix).is_some_and(|u| pred(u, false)),
+        }
+    };
+    if !names(&dir)
+        .map_err(at(&dir_path))?
+        .iter()
+        .any(|e| hit(e, &mut matches))
+    {
+        return Ok(false);
+    }
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_lock(&lock_file, "the folder of secrets")?;
+    let mut removed = false;
+    for entry_name in names(&dir).map_err(at(&dir_path))? {
+        if !hit(&entry_name, &mut matches) {
+            continue;
+        }
+        let file_path = dir_path.join(&entry_name);
+        let Some(entry) = optional(&dir, &entry_name).map_err(at(&file_path))? else {
+            continue;
+        };
+        let m = entry.metadata().map_err(error).map_err(at(&file_path))?;
+        owned(&m).map_err(at(&file_path))?;
+        if !m.is_file() {
+            return Err(at(&file_path)(refuse("expected regular secret file")));
+        }
+        fs::remove_file(pinned(&dir).join(&entry_name))
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        removed = true;
+    }
+    if removed {
+        lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
+    }
+    Ok(removed)
+}
+
 /// Removes `name` in `scope` from the secret store.
 pub fn remove_scoped(
     paths: &SandyardPaths,
@@ -451,11 +519,16 @@ pub fn remove_scoped(
 }
 
 /// Lists all stored secret names in sorted order without reading their contents. Every entry in
-/// the folder is checked for `0600` single-link regular-file ownership.
+/// the folder is checked for `0600` single-link regular-file ownership under a shared lock on the
+/// secrets directory.
 pub fn list_secrets(paths: &SandyardPaths) -> SandyardResult<Vec<String>> {
     let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
         return Ok(Vec::new());
     };
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_shared_lock(&lock_file, "the folder of secrets")?;
     let mut out = Vec::new();
     for entry_name in names(&dir).map_err(at(&dir_path))? {
         if entry_name.starts_with('.') {
@@ -482,6 +555,10 @@ pub(crate) fn list_scoped_plain_in_pinned_store(
     let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
         return Ok(Vec::new());
     };
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_shared_lock(&lock_file, "the folder of secrets")?;
     if !check_store_pinned_systemd_creds(&dir, &dir_path)? {
         return Ok(Vec::new());
     }
@@ -508,14 +585,115 @@ pub(crate) fn list_scoped_plain_in_pinned_store(
     Ok(out)
 }
 
-/// Lists secret names belonging to `scope` (with the scope prefix stripped) in sorted order.
+/// Lists secret names belonging to `scope` (with the scope prefix stripped) in sorted order under
+/// a shared lock on the secrets directory, ignoring entries from other scopes.
 pub fn list_scoped(paths: &SandyardPaths, scope: SecretScope) -> SandyardResult<Vec<String>> {
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(Vec::new());
+    };
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_shared_lock(&lock_file, "the folder of secrets")?;
     let prefix = scope.prefix();
-    let all = list_secrets(paths)?;
-    Ok(all
-        .into_iter()
-        .filter_map(|entry| entry.strip_prefix(prefix).map(str::to_owned))
-        .collect())
+    let mut out = Vec::new();
+    for entry_name in names(&dir).map_err(at(&dir_path))? {
+        if entry_name.starts_with('.') {
+            continue;
+        }
+        let Some(name) = entry_name.strip_prefix(prefix) else {
+            continue;
+        };
+        validate_secret_name(&entry_name)?;
+        let file_path = dir_path.join(&entry_name);
+        let entry = child(&dir, Path::new(&entry_name))
+            .map_err(error)
+            .map_err(at(&file_path))?;
+        regular(&entry).map_err(at(&file_path))?;
+        out.push(name.to_owned());
+    }
+    Ok(out)
+}
+
+/// Snapshot of one scope inside `secrets/`, taken under a shared directory lock.
+pub(crate) struct ScopedSecretSnapshot {
+    pub ok: Vec<String>,
+    pub plain: Vec<String>,
+    pub damaged: BTreeMap<String, String>,
+}
+
+/// Lists secret names belonging to `scope` under a shared lock on the secrets directory,
+/// separating valid `0600` entries from unreadable or wrong-mode entries so one damaged secret
+/// does not hide healthy servers in `model ls`. Also returns plain entries when the store is
+/// pinned to `systemd-creds --user`.
+pub(crate) fn list_scoped_snapshot(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+) -> SandyardResult<ScopedSecretSnapshot> {
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(ScopedSecretSnapshot {
+            ok: Vec::new(),
+            plain: Vec::new(),
+            damaged: BTreeMap::new(),
+        });
+    };
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_shared_lock(&lock_file, "the folder of secrets")?;
+    let pinned_store = check_store_pinned_for_snapshot(&dir);
+    let prefix = scope.prefix();
+    let mut ok = Vec::new();
+    let mut plain = Vec::new();
+    let mut damaged = BTreeMap::new();
+    for entry_name in names(&dir).map_err(at(&dir_path))? {
+        if entry_name.starts_with('.') {
+            continue;
+        }
+        let Some(name) = entry_name.strip_prefix(prefix) else {
+            continue;
+        };
+        if validate_secret_name(&entry_name).is_err() {
+            continue;
+        }
+        let file_path = dir_path.join(&entry_name);
+        let entry = match child(&dir, Path::new(&entry_name))
+            .map_err(error)
+            .map_err(at(&file_path))
+        {
+            Ok(e) => e,
+            Err(err) => {
+                damaged.insert(name.to_owned(), err.message);
+                continue;
+            }
+        };
+        // Only the header is read, and the length says whether anything follows it.
+        let head = regular(&entry).and_then(|meta| {
+            let mut file = File::open(pinned(&entry)).map_err(error)?;
+            let head = secret_file_head(&mut file).map_err(error)?;
+            let header = match head {
+                SecretFileHead::Encrypted => Some(HEADER_SYSTEMD_CREDS),
+                SecretFileHead::Plain => Some(HEADER_RAW),
+                SecretFileHead::Other => None,
+            };
+            match header.is_some_and(|header| meta.len() > header.len() as u64) {
+                true => Ok(head),
+                false => Err(refuse(
+                    "the file is empty, cut off or not a key file of Sandyard",
+                )),
+            }
+        });
+        match head.map_err(at(&file_path)) {
+            Ok(SecretFileHead::Plain) if pinned_store => plain.push(name.to_owned()),
+            Ok(_) => {}
+            Err(err) => {
+                damaged.insert(name.to_owned(), err.message);
+                continue;
+            }
+        }
+        ok.push(name.to_owned());
+    }
+    Ok(ScopedSecretSnapshot { ok, plain, damaged })
 }
 
 /// Test-only entry point allowing tests to exercise the system-binary / varlink-socket policy
@@ -577,6 +755,7 @@ pub fn store_scoped_with_creds_bin(
     secret: &[u8],
     creds_bin: &Path,
 ) -> SandyardResult<StorageMode> {
+    validate_new_name(name)?;
     let full = scoped_name(scope, name)?;
     store_secret_with_creds_bin(paths, &full, secret, creds_bin)
 }
@@ -593,6 +772,26 @@ pub fn read_scoped_with_creds_bin(
 ) -> SandyardResult<SecretBytes> {
     let full = scoped_name(scope, name)?;
     read_secret_with_creds_bin(paths, &full, creds_bin)
+}
+
+/// Test-only scoped read with hooks during the unlocked pin check: `after_pin_list` runs after
+/// listing `secrets/` and `after_pin_open` runs after opening each entry (before `regular()`),
+/// so barrier tests can unlink an unrelated slot before or after it is opened.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn read_scoped_with_pin_hooks(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+    creds_bin: &Path,
+    after_pin_list: impl FnOnce(),
+    after_pin_open: impl FnMut(&str),
+) -> SandyardResult<SecretBytes> {
+    let full = scoped_name(scope, name)?;
+    let captured = capture_secret_entry_with_hooks(paths, &full, after_pin_list, after_pin_open)?
+        .ok_or_else(|| missing_secret_refusal(&full))?;
+    let (_, decrypted) = captured.decode(creds_bin, false)?;
+    Ok(decrypted)
 }
 
 /// Reads the secret `name` in `scope` for the command that stores it again: also a plain file in a
@@ -629,6 +828,11 @@ impl CapturedSecret {
         self.store_pinned && self.raw.0.starts_with(HEADER_RAW)
     }
 
+    /// Whether the file holds the key without encryption. Nothing is decrypted.
+    pub(crate) fn is_unencrypted(&self) -> bool {
+        self.raw.0.starts_with(HEADER_RAW)
+    }
+
     /// Whether `other` is this same file with the same bytes, read again: nothing was replaced or
     /// changed in between. Nothing is decrypted.
     pub(crate) fn is_same_file(&self, other: &CapturedSecret) -> bool {
@@ -653,6 +857,7 @@ impl CapturedSecret {
                 &self.full_name,
                 ciphertext,
                 self.runtime.as_deref(),
+                Instant::now() + SYSTEMD_CREDS_TIMEOUT,
             )
             .map_err(|err| {
                 if let CredsCallError::Spawn(reason) = &err {
@@ -692,13 +897,37 @@ impl CapturedSecret {
                 );
                 // A key that was stored before this computer could encrypt. The command that
                 // stores it again is named; the names of keys have no characters to escape.
-                let refusal = match self.full_name.strip_prefix(SecretScope::ApiKey.prefix()) {
-                    Some(key) => refusal.with_hint(format!(
-                        "Store the key encrypted: run `sandyard key add {key} --host HOST --header \
-                         HEADER --path PREFIX` again, with the same key or a new one."
-                    )),
-                    None => refusal,
-                };
+                let refusal =
+                    if let Some(key) = self.full_name.strip_prefix(SecretScope::ApiKey.prefix()) {
+                        let hint = format!(
+                            "Store the key encrypted: run `sandyard key add {key} --host HOST \
+                             --header HEADER --path PREFIX` again, with the same key or a new one."
+                        );
+                        refusal.with_hint(crate::keys::key_add_hint(key, hint))
+                    } else if let Some(rest) = self
+                        .full_name
+                        .strip_prefix(SecretScope::ModelServer.prefix())
+                    {
+                        let name = match rest.rsplit_once('.') {
+                            Some((prefix, suffix))
+                                if suffix.len() == 32
+                                    && suffix.bytes().all(|b| {
+                                        b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+                                    }) =>
+                            {
+                                prefix
+                            }
+                            _ => rest,
+                        };
+                        let hint = format!(
+                            "Store the model server key encrypted: run `sandyard model add {name} \
+                             --server PROGRAM --address IP:PORT --certificate FILE --model ID \
+                             --key` again."
+                        );
+                        refusal.with_hint(crate::printed::model_add_hint(name, hint))
+                    } else {
+                        refusal
+                    };
                 return Err(at(&self.file_path)(refusal));
             }
             if plaintext.is_empty() || plaintext.len() > MAX_SECRET_BYTES {
@@ -731,12 +960,22 @@ fn capture_secret_entry(
     paths: &SandyardPaths,
     name: &str,
 ) -> SandyardResult<Option<CapturedSecret>> {
+    capture_secret_entry_with_hooks(paths, name, || (), |_| ())
+}
+
+fn capture_secret_entry_with_hooks(
+    paths: &SandyardPaths,
+    name: &str,
+    after_pin_list: impl FnOnce(),
+    after_pin_open: impl FnMut(&str),
+) -> SandyardResult<Option<CapturedSecret>> {
     make_process_non_dumpable()?;
     validate_secret_name(name)?;
     let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
         return Ok(None);
     };
-    let store_pinned = check_store_pinned_systemd_creds(&dir, &dir_path)?;
+    let store_pinned =
+        check_store_pinned_unlocked(&dir, &dir_path, after_pin_list, after_pin_open)?;
     let file_path = dir_path.join(name);
     let found = match child(&dir, Path::new(name)) {
         Ok(f) => f,
@@ -787,7 +1026,24 @@ pub(crate) fn prepare_scoped_secret(
     creds_bin: &Path,
 ) -> SandyardResult<PreparedSecret> {
     make_process_non_dumpable()?;
-    let full_name = scoped_name(scope, name)?;
+    prepare_secret(
+        paths,
+        scoped_name(scope, name)?,
+        secret,
+        creds_bin,
+        creds_bin == Path::new(SYSTEMD_CREDS_BIN),
+        Path::new(SYSTEMD_CREDS_VARLINK_SOCKET),
+    )
+}
+
+fn prepare_secret(
+    paths: &SandyardPaths,
+    full_name: String,
+    secret: &[u8],
+    creds_bin: &Path,
+    is_system_binary: bool,
+    varlink_socket: &Path,
+) -> SandyardResult<PreparedSecret> {
     if secret.is_empty() {
         return Err(Refusal::new(
             RefusalKind::InvalidRules,
@@ -801,13 +1057,13 @@ pub(crate) fn prepare_scoped_secret(
         ));
     }
     let store_pinned = match open_existing_secrets_dir(paths)? {
-        (dir_path, Some(dir)) => check_store_pinned_systemd_creds(&dir, &dir_path)?,
+        (dir_path, Some(dir)) => check_store_pinned_unlocked(&dir, &dir_path, || (), |_| ())?,
         (_, None) => false,
     };
     let (mode, envelope) = build_envelope_with(
         creds_bin,
-        creds_bin == Path::new(SYSTEMD_CREDS_BIN),
-        Path::new(SYSTEMD_CREDS_VARLINK_SOCKET),
+        is_system_binary,
+        varlink_socket,
         &full_name,
         secret,
         store_pinned,
@@ -823,6 +1079,27 @@ pub(crate) fn commit_prepared_scoped_secret(
     paths: &SandyardPaths,
     prepared: &PreparedSecret,
     replace_existing: bool,
+) -> SandyardResult<StorageMode> {
+    commit_prepared_secret(paths, prepared, replace_existing, || Ok(()), || Ok(()))
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn commit_prepared_scoped_secret_with_hooks(
+    paths: &SandyardPaths,
+    prepared: &PreparedSecret,
+    replace_existing: bool,
+    after_half: impl FnOnce() -> io::Result<()>,
+    after_rename: impl FnOnce() -> SandyardResult<()>,
+) -> SandyardResult<StorageMode> {
+    commit_prepared_secret(paths, prepared, replace_existing, after_half, after_rename)
+}
+
+fn commit_prepared_secret(
+    paths: &SandyardPaths,
+    prepared: &PreparedSecret,
+    replace_existing: bool,
+    after_half: impl FnOnce() -> io::Result<()>,
+    after_rename: impl FnOnce() -> SandyardResult<()>,
 ) -> SandyardResult<StorageMode> {
     make_process_non_dumpable()?;
     let (dir_path, dir) = ensure_secrets_dir(paths)?;
@@ -845,19 +1122,33 @@ pub(crate) fn commit_prepared_scoped_secret(
         &prepared.full_name,
         &prepared.envelope.0,
         replace_existing,
-        || Ok(()),
+        after_half,
     )?;
-    if prepared.mode == StorageMode::SystemdCredsUser && !store_pinned {
-        write_atomic_locked(
-            &dir,
-            &dir_path,
-            BACKEND_MARKER_FILE,
-            BACKEND_PIN_SYSTEMD_CREDS_USER,
-            true,
-            || Ok(()),
-        )?;
+    let finish = (|| -> SandyardResult<()> {
+        after_rename()?;
+        if prepared.mode == StorageMode::SystemdCredsUser && !store_pinned {
+            write_atomic_locked(
+                &dir,
+                &dir_path,
+                BACKEND_MARKER_FILE,
+                BACKEND_PIN_SYSTEMD_CREDS_USER,
+                true,
+                || Ok(()),
+            )?;
+        }
+        lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
+        Ok(())
+    })();
+    if let Err(err) = finish {
+        // When `replace_existing` is false, `write_atomic_locked` above created this slot itself,
+        // so clean it up before returning. When `write_atomic_locked` failed earlier (for example,
+        // `AlreadyExists`), this block is never reached and any pre-existing slot is untouched.
+        if !replace_existing {
+            let _ = fs::remove_file(pinned(&dir).join(&prepared.full_name));
+            let _ = lock_file.sync_all();
+        }
+        return Err(err);
     }
-    lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
     Ok(prepared.mode)
 }
 
@@ -910,54 +1201,74 @@ fn store_secret_inner_with(
     after_half: impl FnOnce() -> io::Result<()>,
 ) -> SandyardResult<StorageMode> {
     make_process_non_dumpable()?;
-    validate_secret_name(name)?;
-    if secret.is_empty() {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            "A secret cannot be empty.",
-        ));
-    }
-    if secret.len() > MAX_SECRET_BYTES {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            format!("Secret exceeds the {MAX_SECRET_BYTES}-byte limit."),
-        ));
-    }
-
-    let (dir_path, dir) = ensure_secrets_dir(paths)?;
-    private(&dir).map_err(at(&dir_path))?;
-    let lock_file = File::open(pinned(&dir))
-        .map_err(error)
-        .map_err(at(&dir_path))?;
-    wait_lock(&lock_file, "the folder of secrets")?;
-
-    let store_pinned = check_store_pinned_systemd_creds(&dir, &dir_path)?;
-    let (mode, mut envelope) = build_envelope_with(
+    validate_new_name(name)?;
+    let prepared = prepare_secret(
+        paths,
+        name.to_owned(),
+        secret,
         creds_bin,
         is_system_binary,
         varlink_socket,
-        name,
-        secret,
-        store_pinned,
     )?;
-    let write_res = write_atomic_locked(&dir, &dir_path, name, &envelope, true, after_half);
-    zero_slice(&mut envelope);
-    write_res?;
-    if mode == StorageMode::SystemdCredsUser && !store_pinned {
-        write_atomic_locked(
-            &dir,
-            &dir_path,
-            BACKEND_MARKER_FILE,
-            BACKEND_PIN_SYSTEMD_CREDS_USER,
-            true,
-            || Ok(()),
-        )?;
+    commit_prepared_secret(paths, &prepared, true, after_half, || Ok(()))
+}
+
+/// Read-only pinning check for listing snapshots: skips unreadable or wrong-mode entries so one
+/// damaged file never hides an encrypted entry after it.
+fn check_store_pinned_for_snapshot(dir: &File) -> bool {
+    let mut buf = Vec::new();
+    if let Ok(Some(marker)) = optional(dir, BACKEND_MARKER_FILE)
+        && regular(&marker).is_ok()
+        && let Ok(file) = File::open(pinned(&marker))
+        && file.take(64).read_to_end(&mut buf).is_ok()
+        && buf.as_slice() == BACKEND_PIN_SYSTEMD_CREDS_USER
+    {
+        return true;
     }
-    lock_file.sync_all().map_err(error).map_err(at(&dir_path))?;
-    Ok(mode)
+    names(dir).is_ok_and(|entries| {
+        entries.into_iter().any(|name| {
+            !name.starts_with('.')
+                && child(dir, Path::new(&name)).is_ok_and(|entry| {
+                    regular(&entry).is_ok()
+                        && File::open(pinned(&entry)).is_ok_and(|mut f| {
+                            matches!(secret_file_head(&mut f), Ok(SecretFileHead::Encrypted))
+                        })
+                })
+        })
+    })
+}
+
+fn check_store_pinned_unlocked(
+    dir: &File,
+    dir_path: &Path,
+    after_list: impl FnOnce(),
+    after_open: impl FnMut(&str),
+) -> SandyardResult<bool> {
+    match check_store_pinned_inner(dir, dir_path, after_list, after_open) {
+        Ok(pinned) => Ok(pinned),
+        Err(_) => {
+            // Any error during the unlocked scan (for example, an entry unlinked before or after
+            // opening, giving ENOENT or link count 0) triggers one authoritative re-check under
+            // the shared lock, which still refuses any genuinely bad file, then releases the lock.
+            let lock_file = File::open(pinned(dir))
+                .map_err(error)
+                .map_err(at(dir_path))?;
+            wait_shared_lock(&lock_file, "the folder of secrets")?;
+            check_store_pinned_systemd_creds(dir, dir_path)
+        }
+    }
 }
 
 fn check_store_pinned_systemd_creds(dir: &File, dir_path: &Path) -> SandyardResult<bool> {
+    check_store_pinned_inner(dir, dir_path, || (), |_| ())
+}
+
+fn check_store_pinned_inner(
+    dir: &File,
+    dir_path: &Path,
+    after_list: impl FnOnce(),
+    mut after_open: impl FnMut(&str),
+) -> SandyardResult<bool> {
     let marker_path = dir_path.join(BACKEND_MARKER_FILE);
     if let Some(marker) = optional(dir, BACKEND_MARKER_FILE).map_err(at(&marker_path))? {
         regular(&marker).map_err(at(&marker_path))?;
@@ -977,7 +1288,9 @@ fn check_store_pinned_systemd_creds(dir: &File, dir_path: &Path) -> SandyardResu
         )));
     }
 
-    for entry_name in names(dir).map_err(at(dir_path))? {
+    let entries = names(dir).map_err(at(dir_path))?;
+    after_list();
+    for entry_name in entries {
         if entry_name.starts_with('.') {
             continue;
         }
@@ -985,6 +1298,7 @@ fn check_store_pinned_systemd_creds(dir: &File, dir_path: &Path) -> SandyardResu
         let entry = child(dir, Path::new(&entry_name))
             .map_err(error)
             .map_err(at(&file_path))?;
+        after_open(&entry_name);
         regular(&entry).map_err(at(&file_path))?;
         let mut file = File::open(pinned(&entry))
             .map_err(error)
@@ -1056,12 +1370,12 @@ fn systemd_creds_varlink_present(socket_path: &Path) -> bool {
     fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_socket())
 }
 
-fn systemd_creds_major_version(creds_bin: &Path) -> Option<u32> {
+fn systemd_creds_major_version(creds_bin: &Path, deadline: Instant) -> Option<u32> {
     let out = run_creds_subprocess(
         creds_bin,
         &["--version"],
         &[],
-        SYSTEMD_CREDS_VERSION_TIMEOUT,
+        deadline.min(Instant::now() + SYSTEMD_CREDS_VERSION_TIMEOUT),
     )
     .ok()?;
     let text = String::from_utf8_lossy(&out);
@@ -1113,10 +1427,11 @@ fn creds_refusal(
     } else {
         ""
     };
+    let attempts = if detail == "timed out" { "up to " } else { "" };
     Refusal::new(
         RefusalKind::MissingProtection,
         format!(
-            "{subject} could not {action} after {MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy{also}.{context}{ending}"
+            "{subject} could not {action} after {attempts}{MAX_CREDS_ATTEMPTS} tries ({detail}): the TPM2 chip or the user credential service (`io.systemd.Credentials` socket) may be unavailable or busy{also}.{context}{ending}"
         ),
     )
     .with_hint(hint)
@@ -1177,8 +1492,9 @@ fn build_envelope_with(
         return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
     }
 
+    let deadline = Instant::now() + SYSTEMD_CREDS_TIMEOUT;
     if is_system_binary
-        && let Some(major) = systemd_creds_major_version(creds_bin)
+        && let Some(major) = systemd_creds_major_version(creds_bin, deadline)
         && major < 256
     {
         if store_pinned {
@@ -1197,8 +1513,9 @@ fn build_envelope_with(
     let varlink_present = systemd_creds_varlink_present(varlink_socket);
     let require_creds = store_pinned || !is_system_binary || varlink_present;
 
-    let ciphertext = match systemd_creds_encrypt_with_retry(creds_bin, name, secret, require_creds)
-    {
+    let encrypted =
+        systemd_creds_encrypt_with_retry(creds_bin, name, secret, require_creds, deadline);
+    let ciphertext = match encrypted {
         Ok(ct) => ct,
         Err(CredsCallError::UnsupportedUserOption) if !store_pinned => {
             return Ok((StorageMode::PrivateFile, raw_envelope(secret)));
@@ -1220,8 +1537,8 @@ fn build_envelope_with(
     };
 
     // Verify roundtrip decryption before committing so an unreadable blob can never be saved.
-    let roundtrip =
-        systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext, None).map_err(|err| {
+    let roundtrip = systemd_creds_decrypt_with_retry(creds_bin, name, &ciphertext, None, deadline)
+        .map_err(|err| {
             if matches!(err, CredsCallError::NullKeyRefused) {
                 return null_key_refusal(CredsStep::Store("verify roundtrip decryption"));
             }
@@ -1315,6 +1632,15 @@ fn is_systemd_null_key_credential(ciphertext: &[u8]) -> bool {
     decoded[..16] == SYSTEMD_CRED_NULL_KEY_UUID
 }
 
+fn remaining(deadline: Instant) -> Result<Duration, CredsCallError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(CredsCallError::TimedOut)
+    } else {
+        Ok(left)
+    }
+}
+
 fn backoff_for_attempt(attempt: usize) -> Duration {
     let pid_mix = u64::from(std::process::id() % 11);
     let base_ms = match attempt {
@@ -1330,11 +1656,11 @@ fn systemd_creds_encrypt_with_retry(
     name: &str,
     plaintext: &[u8],
     retry_on_failure: bool,
+    deadline: Instant,
 ) -> Result<Vec<u8>, CredsCallError> {
     let mut last_err = CredsCallError::Failed("not attempted".to_owned());
     for attempt in 0..MAX_CREDS_ATTEMPTS {
-        match systemd_creds_encrypt_with_timeout(creds_bin, name, plaintext, SYSTEMD_CREDS_TIMEOUT)
-        {
+        match systemd_creds_encrypt_with_timeout(creds_bin, name, plaintext, deadline) {
             Ok(ct) => return Ok(ct),
             Err(CredsCallError::UnsupportedUserOption) => {
                 return Err(CredsCallError::UnsupportedUserOption);
@@ -1350,7 +1676,7 @@ fn systemd_creds_encrypt_with_retry(
             Err(err) => {
                 last_err = err;
                 if attempt + 1 < MAX_CREDS_ATTEMPTS {
-                    thread::sleep(backoff_for_attempt(attempt));
+                    thread::sleep(backoff_for_attempt(attempt).min(remaining(deadline)?));
                 }
             }
         }
@@ -1363,16 +1689,11 @@ fn systemd_creds_decrypt_with_retry(
     name: &str,
     ciphertext: &[u8],
     runtime: Option<&Path>,
+    deadline: Instant,
 ) -> Result<SecretBytes, CredsCallError> {
     let mut last_err = CredsCallError::Failed("not attempted".to_owned());
     for attempt in 0..MAX_CREDS_ATTEMPTS {
-        match systemd_creds_decrypt_with_timeout(
-            creds_bin,
-            name,
-            ciphertext,
-            SYSTEMD_CREDS_TIMEOUT,
-            runtime,
-        ) {
+        match systemd_creds_decrypt_with_timeout(creds_bin, name, ciphertext, deadline, runtime) {
             Ok(pt) => return Ok(pt),
             Err(CredsCallError::UnsupportedUserOption) => {
                 return Err(CredsCallError::UnsupportedUserOption);
@@ -1383,7 +1704,7 @@ fn systemd_creds_decrypt_with_retry(
             Err(err) => {
                 last_err = err;
                 if attempt + 1 < MAX_CREDS_ATTEMPTS {
-                    thread::sleep(backoff_for_attempt(attempt));
+                    thread::sleep(backoff_for_attempt(attempt).min(remaining(deadline)?));
                 }
             }
         }
@@ -1395,7 +1716,7 @@ fn systemd_creds_encrypt_with_timeout(
     creds_bin: &Path,
     name: &str,
     plaintext: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, CredsCallError> {
     let name_arg = format!("--name={name}");
     let mut use_no_ask_password = true;
@@ -1405,7 +1726,7 @@ fn systemd_creds_encrypt_with_timeout(
             args.push("--no-ask-password");
         }
         args.extend(["encrypt", name_arg.as_str(), "-", "-"]);
-        match run_creds_subprocess(creds_bin, &args, plaintext, timeout) {
+        match run_creds_subprocess(creds_bin, &args, plaintext, deadline) {
             Ok(out) => break out,
             Err(CredsCallError::UnsupportedOption("--no-ask-password")) if use_no_ask_password => {
                 use_no_ask_password = false;
@@ -1428,7 +1749,7 @@ fn systemd_creds_decrypt_with_timeout(
     creds_bin: &Path,
     name: &str,
     ciphertext: &[u8],
-    timeout: Duration,
+    deadline: Instant,
     runtime: Option<&Path>,
 ) -> Result<SecretBytes, CredsCallError> {
     if is_systemd_null_key_credential(ciphertext) {
@@ -1446,7 +1767,7 @@ fn systemd_creds_decrypt_with_timeout(
             args.push("--refuse-null");
         }
         args.extend(["--newline=no", "decrypt", name_arg.as_str(), "-", "-"]);
-        match run_creds_in(creds_bin, &args, ciphertext, timeout, runtime) {
+        match run_creds_in(creds_bin, &args, ciphertext, deadline, runtime) {
             Ok(out) => break out,
             Err(CredsCallError::UnsupportedOption("--no-ask-password")) if use_no_ask_password => {
                 use_no_ask_password = false;
@@ -1497,16 +1818,16 @@ fn run_creds_subprocess(
     creds_bin: &Path,
     args: &[&str],
     input: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, CredsCallError> {
-    run_creds_in(creds_bin, args, input, timeout, None)
+    run_creds_in(creds_bin, args, input, deadline, None)
 }
 
 fn run_creds_in(
     creds_bin: &Path,
     args: &[&str],
     input: &[u8],
-    timeout: Duration,
+    deadline: Instant,
     runtime: Option<&Path>,
 ) -> Result<Vec<u8>, CredsCallError> {
     let mut cmd = Command::new(creds_bin);
@@ -1535,82 +1856,100 @@ fn run_creds_in(
             Ok(())
         });
     }
+    remaining(deadline)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| CredsCallError::Spawn(format!("spawn failed: {e}")))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| CredsCallError::Failed("missing child stdin".to_owned()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CredsCallError::Failed("missing child stdout".to_owned()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| CredsCallError::Failed("missing child stderr".to_owned()))?;
+    // Only this end of each pipe is nonblocking. A helper can fill either output before
+    // reading its input, or exit while a descendant still has a pipe open.
+    let mut input = input;
+    let mut write_res = Ok(());
+    let mut out = ZeroVec(vec![0; MAX_ENVELOPE_BYTES as usize + 1]);
+    let mut used = 0;
+    let mut err_head = Vec::new();
+    let mut err_buf = [0; 4096];
+    let status = (|| {
+        use crate::terminal::{wait_in_time, watch};
 
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timed_out_reader = Arc::clone(&timed_out);
-
-    // Drain stdout on a helper thread while writing stdin so payloads larger than the OS pipe
-    // buffer (64 KiB) can never deadlock. `ZeroVec` guarantees partial plaintext bytes are zeroed
-    // even if a timeout detaches this thread before it finishes.
-    let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let buf = ZeroVec(read_whole(stdout, MAX_ENVELOPE_BYTES)?);
-        if timed_out_reader.load(Ordering::Acquire) {
-            return Ok(Vec::new());
+        let failed = |e: Refusal| CredsCallError::Failed(e.message);
+        let later =
+            |e: &io::Error| matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock);
+        for fd in [
+            child.stdin.as_ref().unwrap().as_raw_fd(),
+            child.stdout.as_ref().unwrap().as_raw_fd(),
+            child.stderr.as_ref().unwrap().as_raw_fd(),
+        ] {
+            crate::frames::set_nonblocking_fd(fd).map_err(failed)?;
         }
-        Ok(buf.take())
-    });
-    let stderr_reader = thread::spawn(move || -> Vec<u8> {
-        let mut stderr = stderr;
-        let mut head = Vec::new();
-        let _ = stderr.by_ref().take(512).read_to_end(&mut head);
-        let _ = io::copy(&mut stderr, &mut io::sink());
-        head
-    });
-
-    let write_res = stdin.write_all(input);
-    drop(stdin);
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                timed_out.store(true, Ordering::Release);
-                let _ = child.kill();
-                let _ = child.wait();
-                // Do not `join` reader threads here: if a child spawned a descendant that kept
-                // stdio open, joining would block past the timeout.
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(CredsCallError::TimedOut);
+        loop {
+            let left = remaining(deadline)?;
+            if input.is_empty() || write_res.is_err() {
+                child.stdin.take();
             }
-            Err(e) => {
-                timed_out.store(true, Ordering::Release);
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(CredsCallError::Failed(format!("wait failed: {e}")));
+            if child.stdin.is_none() && child.stdout.is_none() && child.stderr.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => thread::sleep(left.min(Duration::from_millis(10))),
+                    Err(e) => return Err(CredsCallError::Failed(format!("wait failed: {e}"))),
+                }
+                continue;
+            }
+            let mut pipes = [
+                watch(child.stdin.as_ref(), libc::POLLOUT),
+                watch(child.stdout.as_ref(), libc::POLLIN),
+                watch(child.stderr.as_ref(), libc::POLLIN),
+            ];
+            wait_in_time(&mut pipes, left).map_err(failed)?;
+            remaining(deadline)?;
+            if pipes[0].revents != 0 {
+                match child.stdin.as_mut().unwrap().write(input) {
+                    Ok(0) => write_res = Err(io::Error::from(ErrorKind::WriteZero)),
+                    Ok(n) => input = &input[n..],
+                    Err(e) if later(&e) => {}
+                    Err(e) => write_res = Err(e),
+                }
+            }
+            // Each pipe has only one reader. Read once per readiness event, including EOF.
+            if pipes[1].revents != 0 {
+                match child.stdout.as_mut().unwrap().read(&mut out.0[used..]) {
+                    Ok(0) => {
+                        child.stdout.take();
+                    }
+                    Ok(n) => {
+                        used += n;
+                        if used == out.0.len() {
+                            child.stdout.take();
+                        }
+                    }
+                    Err(e) if later(&e) => {}
+                    Err(e) => {
+                        return Err(CredsCallError::Failed(format!("stdout read failed: {e}")));
+                    }
+                }
+            }
+            if pipes[2].revents != 0 {
+                match child.stderr.as_mut().unwrap().read(&mut err_buf) {
+                    Ok(0) => {
+                        child.stderr.take();
+                    }
+                    Ok(n) => err_head.extend_from_slice(&err_buf[..n.min(512 - err_head.len())]),
+                    Err(e) if later(&e) => {}
+                    Err(e) => {
+                        return Err(CredsCallError::Failed(format!("stderr read failed: {e}")));
+                    }
+                }
             }
         }
-    };
+    })()
+    .inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    out.0.truncate(used);
+    let mut out = out.take();
 
-    let mut out = stdout_reader
-        .join()
-        .map_err(|_| CredsCallError::Failed("stdout reader panicked".to_owned()))?
-        .map_err(|e| CredsCallError::Failed(format!("stdout read failed: {e}")))?;
-    let err_head = stderr_reader.join().unwrap_or_default();
-
-    // Inspect exit status and stderr before `write_res`: when a child fails or rejects `--user`
-    // before draining stdin, `stdin.write_all` hits `Broken pipe` and would otherwise mask the
-    // real diagnostic or `UnsupportedUserOption`.
+    // A helper can reject an option before reading its input. Report that before Broken pipe.
     if !status.success() {
         zero_slice(&mut out);
         let err_lower = String::from_utf8_lossy(&err_head).to_ascii_lowercase();
@@ -1673,7 +2012,6 @@ pub(crate) fn write_atomic_locked(
     after_half: impl FnOnce() -> io::Result<()>,
 ) -> SandyardResult<()> {
     use std::ffi::CString;
-    use std::os::fd::AsRawFd;
 
     private(dir).map_err(at(dir_path))?;
 
@@ -1753,6 +2091,33 @@ pub(crate) fn write_atomic_locked(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn dash_commands_for_a_plain_key_in_a_pinned_store() {
+        for name in ["-demo", "demo_", "demo"] {
+            let key = CapturedSecret {
+                full_name: format!("api-key.{name}"),
+                file_path: PathBuf::from("planted"),
+                store_pinned: true,
+                dev: 0,
+                ino: 0,
+                raw: ZeroVec([HEADER_RAW, b"planted"].concat()),
+                runtime: None,
+            };
+            let err = key.decode(Path::new("/nonexistent"), false).unwrap_err();
+            assert!(err.message.contains("unencrypted secret file"));
+            let hint = err.hint.unwrap();
+            if name == "demo" {
+                assert!(hint.contains("key add demo --host"), "{hint}");
+            } else {
+                assert!(!hint.contains(&format!("key add {name} ")), "{hint}");
+                assert!(hint.contains("key add NEW_NAME --project FOLDER"), "{hint}");
+                if name == "-demo" {
+                    crate::printed::check_dash_commands(&hint, 2);
+                }
+            }
+        }
+    }
 
     fn test_paths() -> (tempfile::TempDir, SandyardPaths) {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -1940,6 +2305,33 @@ mod tests {
         }
     }
 
+    /// One that an earlier version has stored can still be read and removed.
+    #[test]
+    fn a_new_secret_has_no_dash_in_front_of_its_name() {
+        let (_tmp, paths) = test_paths();
+        let nowhere = Path::new("/nonexistent/systemd-creds");
+        let store = |name: &str| {
+            let scope = SecretScope::ApiKey;
+            store_scoped_with_creds_bin(&paths, scope, name, b"made-up", nowhere)
+        };
+        store("a-key").unwrap();
+        let plain = store_secret_with_creds_bin(&paths, "-key", b"made-up", nowhere);
+        for refused in [store("-key"), store("--key"), plain] {
+            let refusal = refused.unwrap_err();
+            assert_eq!(refusal.kind, RefusalKind::InvalidRules);
+            assert!(
+                refusal.message.contains("begin with a dash: -"),
+                "{refusal}"
+            );
+        }
+        let dir = secrets_dir_path(&paths).unwrap();
+        fs::copy(dir.join("api-key.a-key"), dir.join("api-key.-key")).unwrap();
+        let there = || secret_exists_scoped(&paths, SecretScope::ApiKey, "-key").unwrap();
+        assert!(there());
+        remove_scoped(&paths, SecretScope::ApiKey, "-key").unwrap();
+        assert!(!there());
+    }
+
     #[test]
     fn aborted_mid_write_leaves_previous_secret_complete_and_removes_tmp() {
         let (_tmp, paths) = test_paths();
@@ -2061,11 +2453,11 @@ mod tests {
         // World-writable `sandyard` parent folder (`0757`) -> refused on both read and store.
         let sandyard_parent = sdir.parent().unwrap();
         fs::set_permissions(sandyard_parent, Permissions::from_mode(0o757)).unwrap();
+        let err = read_secret_with_creds_bin(&paths, "alpha", nowhere).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::UnsafeFolder);
         assert_eq!(
-            read_secret_with_creds_bin(&paths, "alpha", nowhere)
-                .unwrap_err()
-                .kind,
-            RefusalKind::UnsafeFolder
+            err.message,
+            format!("others can write to the folder {sandyard_parent:?}")
         );
         assert_eq!(
             store_secret_with_creds_bin(&paths, "beta", b"secret-beta", nowhere)
@@ -2322,14 +2714,152 @@ mod tests {
         assert_eq!(mode, StorageMode::PrivateFile);
     }
 
+    /// More than a pipeful. The alarm bounds the test even if the caller blocks in a write.
+    fn check_creds_deadline(mode: &str) {
+        let (tmp, _) = test_paths();
+        let bin = tmp.path().join("helper");
+        write_test_script(
+            &bin,
+            r#"#!/usr/bin/python3 -I
+import os, signal, sys, time
+signal.alarm(4)
+with open(__file__ + ".pid", "w") as marker:
+    marker.write(str(os.getpid()))
+if sys.argv[1] == "unread":
+    signal.pause()
+while data := os.read(0, 4096):
+    if sys.argv[1] == "slow":
+        time.sleep(0.09)
+    os.write(1, data)
+if sys.argv[1] == "stuck":
+    signal.pause()
+"#,
+        );
+        let input = vec![b'x'; 128 * 1024];
+        let run = |mode| {
+            run_creds_subprocess(
+                &bin,
+                &[mode],
+                &input,
+                Instant::now() + Duration::from_millis(500),
+            )
+        };
+        let control = run("copy").unwrap_or_else(|e| panic!("{}", e.reason()));
+        assert_eq!(control, input);
+        let marker = bin.with_extension("pid");
+        fs::remove_file(&marker).unwrap();
+        let start = Instant::now();
+        let result = run(mode);
+        let elapsed = start.elapsed();
+        let pid = fs::read_to_string(marker).unwrap();
+        assert!(!Path::new("/proc").join(pid).exists());
+        assert!(matches!(result, Err(CredsCallError::TimedOut)), "{mode}");
+        assert!(elapsed < Duration::from_millis(1500), "{mode}: {elapsed:?}");
+    }
+
+    #[test]
+    fn creds_deadline_includes_an_unread_input_pipe() {
+        check_creds_deadline("unread");
+    }
+
+    #[test]
+    fn creds_deadline_includes_a_slow_reader() {
+        check_creds_deadline("slow");
+    }
+
+    #[test]
+    fn creds_deadline_reaps_a_helper_that_never_ends() {
+        check_creds_deadline("stuck");
+    }
+
+    #[test]
+    fn creds_deadline_is_shared_by_option_retries() {
+        let (tmp, _) = test_paths();
+        let bin = tmp.path().join("helper");
+        write_test_script(
+            &bin,
+            r#"#!/usr/bin/python3 -I
+import sys, time
+time.sleep(0.35)
+if "--no-ask-password" in sys.argv:
+    sys.exit("unknown option --no-ask-password")
+sys.stdout.buffer.write(sys.stdin.buffer.read())
+"#,
+        );
+        let run = |ms| {
+            systemd_creds_encrypt_with_timeout(
+                &bin,
+                "name",
+                b"example",
+                Instant::now() + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(
+            run(2500).unwrap_or_else(|e| panic!("{}", e.reason())),
+            b"example"
+        );
+        assert!(matches!(run(550), Err(CredsCallError::TimedOut)));
+    }
+
+    #[test]
+    fn creds_preparation_leaves_the_store_free_and_rechecks_pinning() {
+        let (tmp, paths) = test_paths();
+        let (dir, _) = ensure_secrets_dir(&paths).unwrap();
+        let bin = tmp.path().join("helper");
+        // Stand in for a concurrent writer pinning the store while this helper finds no --user.
+        write_test_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+exec 3<"{0}"
+flock -n 3 || exit 2
+umask 077
+echo systemd-creds-user >"{0}/.backend"
+echo "unknown option --user" >&2
+exit 1
+"#,
+                dir.display()
+            ),
+        );
+        let save = || store_secret_with_creds_bin(&paths, "example", b"made up", &bin);
+        let err = save().unwrap_err();
+        assert_eq!(err.kind, RefusalKind::MissingProtection);
+        assert!(err.message.contains("pinned"), "{err}");
+        assert!(dir.join(".backend").is_file());
+        assert!(!dir.join("example").exists());
+        write_test_script(
+            &bin,
+            &format!("#!/bin/sh\nexec flock -n \"{}\" cat\n", dir.display()),
+        );
+        assert_eq!(save().unwrap(), StorageMode::SystemdCredsUser);
+    }
+
+    #[test]
+    fn the_helper_deadline_includes_writing_its_input() {
+        let input = vec![b'x'; 128 * 1024];
+        let cat = Path::new("/usr/bin/cat");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let echoed = run_creds_subprocess(cat, &[], &input, deadline)
+            .unwrap_or_else(|e| panic!("{}", e.reason()));
+        assert_eq!(echoed.len(), input.len());
+        let start = Instant::now();
+        let result = run_creds_subprocess(
+            Path::new("/usr/bin/sleep"),
+            &["0.5"],
+            &input,
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(matches!(result, Err(CredsCallError::TimedOut)));
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
     #[test]
     fn early_child_exit_reports_exit_status_and_stderr_instead_of_broken_pipe() {
         let (tmp, paths) = test_paths();
         let sock_path = tmp.path().join("io.systemd.Credentials");
         let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
 
-        // Payload larger than the 64 KiB Linux pipe buffer guarantees `stdin.write_all` blocks
-        // until the child closes stdin on exit and therefore receives `Broken pipe` every time.
+        // More than a pipeful, so the early exit leaves a write that gets Broken pipe.
         let oversized_for_pipe = vec![b's'; 128 * 1024];
 
         let fail_bin = tmp.path().join("creds-epipe-fail");
@@ -2342,7 +2872,7 @@ mod tests {
             &fail_bin,
             &["encrypt"],
             &oversized_for_pipe,
-            SYSTEMD_CREDS_TIMEOUT,
+            Instant::now() + SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::Failed(msg)) => assert!(
                 msg.contains("exited with status 1: Failed to encrypt: io.systemd.System"),
@@ -2370,7 +2900,7 @@ mod tests {
             &unsupported_bin,
             &["--user"],
             &oversized_for_pipe,
-            SYSTEMD_CREDS_TIMEOUT,
+            Instant::now() + SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::UnsupportedUserOption) => (),
             Err(CredsCallError::UnsupportedOption(opt)) => {
@@ -2426,7 +2956,7 @@ mod tests {
             &early_zero_bin,
             &["encrypt"],
             &oversized_for_pipe,
-            SYSTEMD_CREDS_TIMEOUT,
+            Instant::now() + SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::Failed(msg)) => assert!(
                 msg.contains("stdin write failed"),
@@ -2609,7 +3139,7 @@ else:
             &null_enc_bin,
             "api-key.nullenc",
             b"must-not-store-null-key",
-            SYSTEMD_CREDS_TIMEOUT,
+            Instant::now() + SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::NullKeyRefused) => (),
             Ok(_) => panic!("systemd_creds_encrypt_with_timeout must refuse Base64 null-key"),
@@ -2625,7 +3155,7 @@ else:
             &null_enc_raw_bin,
             "api-key.nullenc-raw",
             b"must-not-store-null-key-raw",
-            SYSTEMD_CREDS_TIMEOUT,
+            Instant::now() + SYSTEMD_CREDS_TIMEOUT,
         ) {
             Err(CredsCallError::NullKeyRefused) => (),
             Ok(_) => panic!("systemd_creds_encrypt_with_timeout must refuse raw null-key"),
@@ -2744,5 +3274,38 @@ else:
             .unwrap_err();
         assert_eq!(err.kind, RefusalKind::MissingProtection, "{err}");
         assert!(err.message.contains("--newline=no"), "{err}");
+    }
+
+    #[test]
+    fn no_replace_commit_refusal_never_deletes_preexisting_slot() {
+        let (_tmp, paths) = test_paths();
+        let no_creds = Path::new("/nonexistent/systemd-creds");
+        let first = prepare_scoped_secret(
+            &paths,
+            SecretScope::ModelServer,
+            "srv.0123456789abcdef0123456789abcdef",
+            b"original-secret",
+            no_creds,
+        )
+        .unwrap();
+        commit_prepared_scoped_secret(&paths, &first, false).unwrap();
+
+        let second = prepare_scoped_secret(
+            &paths,
+            SecretScope::ModelServer,
+            "srv.0123456789abcdef0123456789abcdef",
+            b"colliding-secret",
+            no_creds,
+        )
+        .unwrap();
+        assert!(commit_prepared_scoped_secret(&paths, &second, false).is_err());
+        let kept = read_scoped_with_creds_bin(
+            &paths,
+            SecretScope::ModelServer,
+            "srv.0123456789abcdef0123456789abcdef",
+            no_creds,
+        )
+        .unwrap();
+        assert_eq!(kept.as_bytes(), b"original-secret");
     }
 }

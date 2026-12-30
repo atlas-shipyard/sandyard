@@ -5,7 +5,7 @@ mod helpers;
 
 use helpers::{
     failpoints::{self, git},
-    owner::{Owner, end, property, unit, wait, words},
+    owner::{LET_END, Owner, WAIT, end, property, unit, wait, words},
     terminal::Window,
 };
 use sandyard::{log::read_run_log, types::*};
@@ -32,8 +32,6 @@ static BEFORE_MAIN: extern "C" fn() = {
 };
 
 const PYTHON: &str = "/usr/bin/python3";
-/// The agent of these tests: it says that it runs, and waits for the file `done` in its folder.
-const WAIT: &str = "echo ready; while [ ! -e done ]; do sleep 0.05; done";
 const STOPPED: &str = "sandyard: refused: yard-stopped\n";
 
 /// A run of the owner that goes on while the test sends second programs into its yard.
@@ -78,7 +76,7 @@ impl Running {
     /// Lets the agent end by itself, and looks at the record of its run.
     #[track_caller]
     fn ends(mut self, owner: &Owner) {
-        let (code, _, err) = ran(owner, &["/usr/bin/touch", "done"]);
+        let (code, _, err) = ran(owner, &LET_END);
         assert_eq!(code, Some(0), "{err}");
         let out = wait(self.child.take().unwrap());
         assert_eq!(out.status.code(), Some(0));
@@ -240,6 +238,54 @@ fn exec_starts_the_words_as_they_are_with_only_the_listed_variables() {
     run.ends(&owner);
 }
 
+/// An input that cannot be read is no end of input. The command that waits for the end of its
+/// input to replace a file is stopped, and the file stays. The control is an empty file, whose end
+/// is a real one.
+#[test]
+fn a_broken_input_does_not_end_the_input_of_exec() {
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    let (code, out, err) = ran(&owner, &["/bin/sh", "-c", "printf planted > draft"]);
+    assert_eq!((code, &*out, &*err), (Some(0), "", ""));
+    let replace = ["/bin/sh", "-c", "cat > draft.new && mv draft.new draft"];
+    let folder = owner.base.join("input-folder");
+    fs::create_dir(&folder).unwrap();
+    // The control outside: a read of a folder fails.
+    let refused = std::io::Read::read(&mut File::open(&folder).unwrap(), &mut [0; 8]);
+    assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EISDIR));
+    let mut broken = exec(&owner, &replace);
+    broken.stdin(File::open(&folder).unwrap());
+    let (code, out, err) = end(&mut broken);
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(
+        err.contains("Could not read the input of the command"),
+        "{err}"
+    );
+    assert!(err.contains("Is a directory"), "{err}");
+    let (code, out, err) = ran(&owner, &["/bin/cat", "draft"]);
+    assert_eq!((code, &*out, &*err), (Some(0), "planted", ""));
+
+    // GNU `nohup` gives an input that is open only for writing. A read gives `EBADF`, so there is
+    // nothing to read, and the command runs to its end with its own code.
+    let write_only = || File::options().write(true).open("/dev/null").unwrap();
+    let refused = std::io::Read::read(&mut write_only(), &mut [0; 8]);
+    assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    let mut nohup = exec(&owner, &["/bin/sh", "-c", "cat; exit 3"]);
+    nohup.stdin(write_only());
+    let (code, out, err) = end(&mut nohup);
+    assert_eq!((code, &*out, &*err), (Some(3), "", ""));
+
+    let empty = owner.base.join("empty");
+    fs::write(&empty, "").unwrap();
+    let mut ended = exec(&owner, &replace);
+    ended.stdin(File::open(&empty).unwrap());
+    let (code, out, err) = end(&mut ended);
+    assert_eq!((code, &*out, &*err), (Some(0), "", ""));
+    let (code, out, err) = ran(&owner, &["/bin/cat", "draft"]);
+    assert_eq!((code, &*out, &*err), (Some(0), "", ""));
+    run.ends(&owner);
+}
+
 /// These files stay open in the program that is started.
 fn keep_open(command: &mut Command, files: Vec<RawFd>) {
     let keep = move || {
@@ -384,7 +430,7 @@ def seen():
 def keyring():
     libc = ctypes.CDLL(None, use_errno=True)
     # keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, 1)
-    if libc.syscall(250, 0, -2, 1) < 0:
+    if libc.syscall(SYS_KEYCTL, 0, -2, 1) < 0:
         raise OSError(ctypes.get_errno(), 'keyctl')
 
 attempt('home', lambda: open(planted).read() and None)
@@ -408,7 +454,11 @@ for name in ('shop.example', 'unlisted.example'):
 #[test]
 fn exec_and_shell_have_the_walls_of_the_yard() {
     let Some(owner) = Owner::new() else { return };
-    commit(&owner, "attempts.py", ATTEMPTS);
+    let attempts = ATTEMPTS.replace(
+        "SYS_KEYCTL",
+        &sandyard::calls::CURRENT.native.keyctl.to_string(),
+    );
+    commit(&owner, "attempts.py", &attempts);
     commit(&owner, "names.py", &format!("{}{NAMES}", failpoints::ASK));
     owner.rules("allowed_servers = [\"shop.example\"]\n");
 
@@ -421,7 +471,8 @@ fn exec_and_shell_have_the_walls_of_the_yard() {
     program.args(["-c", "import time; time.sleep(100)", &marker]);
     let _program = helpers::terminal::Guard(program.spawn().unwrap());
     let window = Window::new(24, 80);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Not a number that nono's proxy can get in the yard: it would answer there in its place.
+    let listener = helpers::servers::bind_non_ephemeral_loopback_excluding(&[]);
     let port = listener.local_addr().unwrap().port().to_string();
     let terminal = window.path();
     let words = [
@@ -720,18 +771,90 @@ fn a_command_ends_with_its_exec_and_no_other_does() {
     assert_eq!(ends, [None, None, None, Some(0), Some(0)]);
 }
 
-/// More `exec` wait for the starter than it can take in one look, as when a script starts many of
-/// them on a busy computer. Each one runs and has its own code, and the yard goes on.
+/// Reads its first line, says so, waits for the end of its input and only then replaces the draft.
+const REPLACES: &str = "import os, sys
+first = sys.stdin.readline()
+print('here', flush=True)
+rest = sys.stdin.read()
+with open('draft.new', 'w') as file:
+    file.write(first + rest)
+os.rename('draft.new', 'draft')";
+
+/// Ctrl-C ends an `exec` whose command has got a part of its input. The starter in the yard stands
+/// still, so the order to end the command comes late. Until then the command waits and does not
+/// take the part for the whole. The control is an input that really ends.
 #[test]
-fn many_waiting_execs_all_run_and_the_yard_goes_on() {
+fn a_cancelled_exec_does_not_end_the_input_of_its_command() {
     let Some(owner) = Owner::new() else { return };
     let run = Running::start(&owner);
-    let all = failpoints::processes(&unit(&owner.runs()[0]));
+    let (code, _, err) = ran(&owner, &["/bin/sh", "-c", "printf planted > draft"]);
+    assert_eq!(code, Some(0), "{err}");
+    let marker = format!("replaces-{}", std::process::id());
+    let started = || {
+        let mut command = exec(&owner, &[PYTHON, "-c", REPLACES, &marker]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut launcher = helpers::terminal::Guard(command.spawn().unwrap());
+        let mut input = launcher.0.stdin.take().unwrap();
+        input.write_all(b"first\n").unwrap();
+        let mut said = String::new();
+        BufReader::new(launcher.0.stdout.as_mut().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said, "here\n");
+        (launcher, input)
+    };
+    let draft = || ran(&owner, &["/bin/cat", "draft"]).1;
+
+    let (mut launcher, _input) = started();
+    let service = unit(&owner.runs()[0]);
+    let all = failpoints::processes(&service);
     let is_starter = |line: &str| line.split(' ').nth(1) == Some("internal-starter");
     let starters: Vec<_> = (all.iter().filter(|(_, line)| is_starter(line))).collect();
     let [(starter, _)] = starters[..] else {
         panic!("{all:?}");
     };
+    failpoints::signal(*starter, libc::SIGSTOP);
+    launcher.signal(libc::SIGINT);
+    assert!(!launcher.end().success());
+    std::thread::sleep(Duration::from_secs(2));
+    let waits = processes(&marker).len() == 1;
+    failpoints::signal(*starter, libc::SIGCONT);
+    failpoints::until("the command is gone", failpoints::GONE, || {
+        processes(&marker).is_empty()
+    });
+    assert_eq!((waits, draft().as_str()), (true, "planted"));
+
+    let (mut launcher, mut input) = started();
+    input.write_all(b"second\n").unwrap();
+    drop(input);
+    assert!(launcher.end().success());
+    assert_eq!(draft(), "first\nsecond\n");
+    run.ends(&owner);
+}
+
+/// More `exec` wait for the starter than it can take in one look, as when a script starts many of
+/// them on a busy computer. Then more wait for the supervisor than it lets in at once. Each one
+/// runs and has its own code, and the yard goes on.
+#[test]
+fn many_waiting_execs_all_run_and_the_yard_goes_on() {
+    let Some(owner) = Owner::new() else { return };
+    let run = Running::start(&owner);
+    let service = unit(&owner.runs()[0]);
+    let all = failpoints::processes(&service);
+    let is_starter = |line: &str| line.split(' ').nth(1) == Some("internal-starter");
+    let starters: Vec<_> = (all.iter().filter(|(_, line)| is_starter(line))).collect();
+    let [(starter, _)] = starters[..] else {
+        panic!("{all:?}");
+    };
+    let supervisor = property(&service, "MainPID");
+    let pipes = || {
+        let files = fs::read_dir(format!("/proc/{supervisor}/fd")).unwrap();
+        files
+            .filter_map(|file| fs::read_link(file.ok()?.path()).ok())
+            .filter(|name| name.to_string_lossy().starts_with("pipe:"))
+            .count()
+    };
+    let before = pipes();
     failpoints::signal(*starter, libc::SIGSTOP);
     let begin = Instant::now();
     let started = |code: i32| {
@@ -739,24 +862,53 @@ fn many_waiting_execs_all_run_and_the_yard_goes_on() {
             &owner,
             &["/bin/sh", "-c", &format!("echo {code}; exit {code}")],
         );
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        (code, command.spawn().unwrap())
+        // With an input that stays open, the supervisor keeps its end of all three pipes.
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        (code, command.stderr(Stdio::piped()).spawn().unwrap())
     };
     let mut waiting: Vec<_> = (1..=14).map(started).collect();
-    // The supervisor hands them on at once. An `exec` that is not open after 6 seconds is given up.
-    std::thread::sleep(Duration::from_secs(3));
+    // The supervisor hands them on at once. More than 10 are too many for one look. An `exec` that
+    // is not open after 6 seconds is given up.
+    failpoints::until("all are handed on", Duration::from_secs(4), || {
+        pipes() >= before + 3 * waiting.len()
+    });
     for (code, launcher) in &mut waiting {
         assert_eq!(launcher.try_wait().unwrap(), None, "the control: {code}");
     }
     failpoints::signal(*starter, libc::SIGCONT);
     assert!(begin.elapsed() < Duration::from_secs(5), "too slow to tell");
-    for (code, launcher) in waiting {
-        let (found, out, err) = words(wait(launcher));
-        assert_eq!(
-            (found, &*out, &*err),
-            (Some(code), &*format!("{code}\n"), "")
-        );
+    let all_run = |waiting: Vec<(i32, Child)>| {
+        for (code, launcher) in waiting {
+            let (found, out, err) = words(wait(launcher));
+            assert_eq!(
+                (found, &*out, &*err),
+                (Some(code), &*format!("{code}\n"), "")
+            );
+        }
+    };
+    all_run(waiting);
+
+    // Now the supervisor stands still while more come than it lets in at once.
+    let supervisor: i32 = supervisor.parse().unwrap();
+    let door = format!("/{}.sock", owner.runs()[0]);
+    let at_the_door = || {
+        let all = fs::read_to_string("/proc/net/unix").unwrap();
+        all.lines().filter(|line| line.ends_with(&door)).count()
+    };
+    let before = at_the_door();
+    failpoints::signal(supervisor, libc::SIGSTOP);
+    let mut waiting: Vec<_> = (21..=40).map(started).collect();
+    failpoints::until("all have come", Duration::from_secs(20), || {
+        at_the_door() >= before + waiting.len()
+    });
+    // Each sends its request right after it has come.
+    std::thread::sleep(Duration::from_millis(500));
+    for (code, launcher) in &mut waiting {
+        assert_eq!(launcher.try_wait().unwrap(), None, "the control: {code}");
     }
+    failpoints::signal(supervisor, libc::SIGCONT);
+    all_run(waiting);
+
     // The supervisor waits 5 seconds before it ends a yard whose starter has let go of the link.
     std::thread::sleep(Duration::from_secs(7));
     let (code, out, err) = ran(&owner, &["/bin/echo", "still"]);
@@ -906,6 +1058,26 @@ fn a_command_that_exits_as_the_yard_ends_keeps_its_code() {
         "{:?}",
         begin.elapsed()
     );
+    let out = wait(run.child.take().unwrap());
+    assert_eq!(out.status.code(), Some(0));
+    intact(&owner);
+    owner.nothing_is_left();
+}
+
+/// The command lets the agent end and runs on, so the end of the yard ends it and no code exists. Its
+/// owner hears that, although the run still holds the yard at that moment.
+#[test]
+fn a_command_that_the_end_of_the_yard_ends_says_so() {
+    let Some(owner) = Owner::new() else { return };
+    let at_sight = "echo ready; while [ ! -e done ]; do sleep 0.05; done";
+    let mut run = Running::of(&mut owner.script(at_sight));
+    let (code, out, err) = ran(&owner, &["/bin/sh", "-c", "touch done; exec sleep 60"]);
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert!(
+        err.contains("the yard has ended, and this command with it"),
+        "{err}"
+    );
+    assert!(!err.contains("let go"), "{err}");
     let out = wait(run.child.take().unwrap());
     assert_eq!(out.status.code(), Some(0));
     intact(&owner);
@@ -1361,12 +1533,11 @@ fn yard_cannot_reach_own_or_other_run_socket_while_owner_outside_can() {
     // Start two concurrent running yards under the same owner (`yard-1` and `yard-2`).
     // `yard-1`'s own run command waits for `~/probe_targets`, runs the same `inside` probe from
     // the primary agent position (not just `exec` / `shell`), writes `~/run_probe.out`, and then
-    // waits for `done`.
+    // waits as `WAIT` does.
     let run1_cmd = format!(
         "echo ready; while [ ! -e \"$HOME/probe_targets\" ]; do sleep 0.02; done; \
          {PYTHON} run_sock_probe.py inside $(cat \"$HOME/probe_targets\") > \"$HOME/run_probe.tmp\" && \
-         mv \"$HOME/run_probe.tmp\" \"$HOME/run_probe.out\"; \
-         while [ ! -e done ]; do sleep 0.05; done"
+         mv \"$HOME/run_probe.tmp\" \"$HOME/run_probe.out\"; {{ {WAIT}; }} > /dev/null"
     );
     let run1 = Running::of(&mut owner.run(&["--yard", "yard-1", "--", "/bin/sh", "-c", &run1_cmd]));
     let run2 = Running::of(&mut owner.run(&["--yard", "yard-2", "--", "/bin/sh", "-c", WAIT]));
@@ -1523,11 +1694,12 @@ fn yard_cannot_reach_own_or_other_run_socket_while_owner_outside_can() {
 
     // Cleanly end both yards.
     for yard in ["yard-1", "yard-2"] {
-        let mut touch = owner.sandyard();
-        touch
-            .args(["exec", "--yard", yard, "--", "/usr/bin/touch", "done"])
+        let mut finish = owner.sandyard();
+        finish
+            .args(["exec", "--yard", yard, "--"])
+            .args(LET_END)
             .stdin(Stdio::null());
-        let (code, _, err) = end(&mut touch);
+        let (code, _, err) = end(&mut finish);
         assert_eq!(code, Some(0), "finish {yard}: {err}");
     }
     for mut r in [run1, run2] {
@@ -1721,7 +1893,7 @@ fn what_a_run_or_an_exec_leaves_behind_ends_with_the_yard() {
         assert_eq!(session, left[0] as i32, "a session of its own");
     }
 
-    let (code, _, err) = ran(&owner, &["/usr/bin/touch", "done"]);
+    let (code, _, err) = ran(&owner, &LET_END);
     assert_eq!(code, Some(0), "{err}");
     let out = wait(run.child.take().unwrap());
     assert_eq!(out.status.code(), Some(0));

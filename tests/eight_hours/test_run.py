@@ -294,33 +294,37 @@ class TheMeasures(Case):
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, 0.05)
 
-    def sample(self, unread=()):
+    def test_open_files_are_a_whole_sum_or_nothing(self):
         """Two real processes with the names of keepers, and one of a filter, in a folder like a control group."""
         group, children = self.path("group"), []
-        os.makedirs(group, exist_ok=True)
+        os.mkdir(group)
+        # Wait for the script itself as well as its arguments in /proc.
+        program = "import sys\nprint('ready', flush=True)\nsys.stdin.read()\n"
+        write(self.top, {"run": program, "internal-filter": program})
         for words in (["nono", "run"], ["bwrap", "run"], ["/proc/self/exe", "internal-filter"]):
-            # Python takes the second word for a script. This one only waits.
-            with open(self.path(words[1]), "w", encoding="ascii") as file:
-                file.write("import sys\nsys.stdin.read()\n")
-            child = subprocess.Popen(words, executable=sys.executable, stdin=subprocess.PIPE, cwd=self.path())
+            child = subprocess.Popen(words, executable=sys.executable, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, cwd=self.path())
             self.addCleanup(child.wait)
             self.addCleanup(child.stdin.close)
-            self.wait_for_words(child, words)
+            with child.stdout:
+                self.wait_for_words(child, words)
+                self.assertEqual(child.stdout.readline(), b"ready\n", words)
             children.append(child)
         with open(os.path.join(group, "cgroup.procs"), "w", encoding="ascii") as file:
             file.write("".join(f"{child.pid}\n" for child in children))
         files = {child.pid: number for child, number in zip(children, (21, 5, 9))}
-        with mock.patch.object(third, "group_of", return_value=group), \
-                mock.patch.object(watch, "_proc_stats", side_effect=lambda pid: (
-                    1 << 20, None if files[pid] in unread else files[pid], 1)):
-            return watch.sample_yard(self.home("night"), "run-1")
 
-    def test_open_files_are_a_whole_sum_or_nothing(self):
-        self.assertEqual(self.sample()["keepers"], {"rss": 2 << 20, "fds": 26, "threads": 2})
+        def sample(unread=()):
+            with mock.patch.object(third, "group_of", return_value=group), \
+                    mock.patch.object(watch, "_proc_stats", side_effect=lambda pid: (
+                        1 << 20, None if files[pid] in unread else files[pid], 1)):
+                return watch.sample_yard(self.home("night"), "run-1")
+
+        self.assertEqual(sample()["keepers"], {"rss": 2 << 20, "fds": 26, "threads": 2})
         for unread in (21, 5):
-            self.assertEqual(self.sample([unread])["keepers"], {"rss": 2 << 20, "fds": None, "threads": 2})
-        self.assertEqual(self.sample()["filter"], {"rss": 1 << 20, "fds": 9, "threads": 1})
-        self.assertEqual(self.sample()["supervisor"], {"rss": 0, "fds": None, "threads": 0})
+            self.assertEqual(sample([unread])["keepers"], {"rss": 2 << 20, "fds": None, "threads": 2})
+        self.assertEqual(sample()["filter"], {"rss": 1 << 20, "fds": 9, "threads": 1})
+        self.assertEqual(sample()["supervisor"], {"rss": 0, "fds": None, "threads": 0})
 
     def request(self, status=b"200 Connection established", key="key-of-the-yard"):
         """The companion gets the order of a minute, behind a stand-in for nono: it refuses everybody without the key,

@@ -271,13 +271,18 @@ fn program_selection_does_not_run_shims_or_node() {
     )
     .unwrap();
     let package = npm.join("lib/node_modules/@openai/codex/node_modules/@openai");
-    let native = package.join("codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin");
+    #[cfg(target_arch = "aarch64")]
+    let (codex_pkg, codex_triple) = ("codex-linux-arm64", "aarch64-unknown-linux-musl");
+    #[cfg(not(target_arch = "aarch64"))]
+    let (codex_pkg, codex_triple) = ("codex-linux-x64", "x86_64-unknown-linux-musl");
+    let native = package.join(format!("{codex_pkg}/vendor/{codex_triple}/bin"));
     plant(&native.join("codex"), "native");
     let bin = npm.join("bin");
     let search = Some(bin.as_os_str());
     let note = passed_over(&p, &[], &owner, search, &single).unwrap();
+    let expected_vendor = format!("vendor/{codex_triple}/bin");
     assert!(
-        note.contains("Node launcher") && note.contains("vendor/x86_64-unknown-linux-musl/bin"),
+        note.contains("Node launcher") && note.contains(&expected_vendor),
         "{note}"
     );
     let tools = [yard::open(&bin).unwrap(), yard::open(&native).unwrap()];
@@ -316,6 +321,9 @@ struct Native {
     release: std::path::PathBuf,
 }
 
+#[cfg(target_arch = "aarch64")]
+const RELEASE: &str = "0.177.3-aarch64-unknown-linux-musl";
+#[cfg(not(target_arch = "aarch64"))]
 const RELEASE: &str = "0.177.3-x86_64-unknown-linux-musl";
 
 impl Native {
@@ -706,6 +714,7 @@ fn a_start_and_a_preview_know_codex_from_its_own_installer() {
     let (code, shown, err) = sandyard(&["run", "--dry-run", "codex"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(shown.contains(&line), "{shown}");
+    assert!(!shown.contains("Read-only folders: none"), "{shown}");
     let (_, other, _) = sandyard(&["run", "--dry-run", "claude"]);
     assert!(
         other.starts_with("Preview") && !other.contains(".codex"),

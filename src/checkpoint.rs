@@ -15,8 +15,8 @@
 //! **Old copies that Sandyard keeps.** When the owner has changed or rewritten the branch, a start puts
 //! a new copy in the place of the old one ([`crate::update`]). An old copy that holds something of
 //! its own comes here by a rename, with a [`Holds`] in its note. At most [`MAX_KEPT`] of those without
-//! work stay for each copy. One that can hold work, by the question that stops `delete`, does not count
-//! there, and Sandyard never deletes it by itself: a start says once that it is there. `undo` takes an
+//! work stay for each copy, plus one extra until the next start if a landing is missing.
+//! A copy with work of its own stays until the owner acts. A start says once that it is there. `undo` takes an
 //! old copy only on the branch that it is from, and it is the agent's copy again then, so it does not
 //! stay here. A checkpoint without [`Holds`] is one of the owner. Nothing but the deletion of the yard
 //! removes it.
@@ -51,7 +51,7 @@ use crate::nono::KeptNono;
 use crate::offline;
 use crate::presets;
 use crate::printed::{here, start_first};
-use crate::reserve;
+use crate::reserve::{self, FREE_ENTRIES};
 use crate::rules;
 use crate::safe_git::SafeGit;
 use crate::service;
@@ -64,7 +64,7 @@ use crate::update::{
     BACK, KEPT, MERGED, exchange_copies, finish_exchange, leaves, next_copy, remove_unfinished,
     waiting,
 };
-use crate::work::{Eye, Look, count, work_lines};
+use crate::work::{Eye, Look, count, delivery_advice, work_lines};
 use crate::yards::{self, YardLock};
 
 pub(crate) const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -73,7 +73,6 @@ pub(crate) const CHECKPOINTS_DIR: &str = "checkpoints";
 pub(crate) const LAST_NUMBER: &str = "checkpoint-number";
 const SCRATCH_DIR: &str = ".scratch";
 const MAX_NOTE_BYTES: u64 = 256 << 10;
-const FREE_ENTRIES: u64 = 4096;
 /// Keeps open directory descriptors well below `RLIMIT_NOFILE` during [`walk_usage`].
 const MAX_WALK_DEPTH: usize = 512;
 /// So many old copies without work stay for each copy. The next one takes the place of the oldest.
@@ -109,6 +108,17 @@ struct CheckpointNote {
     /// A start has said that it is there and holds work, see [`tell_of_work`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     told: bool,
+    /// A start has named this copy for rotation. Older notes get another warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Notice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Notice {
+    /// A start has named the next candidate and its undo command.
+    Next,
+    /// A start has also named its missing landing and the command to save it.
+    Extra,
 }
 
 /// What an old copy has that is no work, and that would be gone with it. The names come from the agent,
@@ -270,56 +280,36 @@ impl Kept {
     }
 
     fn about(&self) -> String {
+        // These words were saved by `undo`. Even a count of commits described
+        // as "not landed" by an older version belongs to that moment.
+        let when = if self.holds.work.is_empty() {
+            ""
+        } else {
+            " when it was kept"
+        };
         format!(
-            "from the branch {}, with {}",
+            "from the branch {}, with {}{when}",
             quoted(&self.branch),
             self.holds.text()
         )
     }
 }
 
-/// Which of the other old copies, the oldest first, go now that a `new` one is kept, and which one goes
-/// next. One that can hold work never does.
-fn rotation<'a>(new: &Holds, others: &'a [Kept]) -> (Vec<&'a Kept>, Option<&'a Kept>) {
-    let without = others.iter().filter(|kept| !kept.holds.may_be_work());
-    let mut gone: Vec<_> = without.collect();
-    let counts = !new.may_be_work();
-    let left = gone.split_off(gone.len().saturating_sub(MAX_KEPT - usize::from(counts)));
-    // Beside a new one that does not count, nothing changes for the others.
-    let next = left.first().copied().filter(|_| counts);
-    (gone, next)
-}
-
-/// What the owner hears about the other old copies when a `new` one is kept now. `way` goes on after "To
-/// get that one back first, ". An old copy goes only after the owner has read this about it.
-pub(crate) fn about_others(new: &Holds, others: &[Kept], way: &dyn Fn(&Kept) -> String) -> String {
-    let mut text = String::new();
-    let (gone, next) = rotation(new, others);
-    for gone in gone {
-        text += &format!(" The oldest one goes now: {}.", gone.about());
-    }
-    if let Some(next) = next {
-        text += &format!(
-            " Sandyard keeps at most {MAX_KEPT} old copies that hold no work, so the next one takes the \
-             place of the one {}. To get that one back first, {}.",
-            next.about(),
-            way(next)
-        );
-    }
-    text
-}
-
 /// What `undo` has done.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Undone {
     id: String,
+    /// Advice about the previous copy and notices of removed copies, never part of a checkpoint note. An older
+    /// service did not check for deliveries when restoring a checkpoint.
+    #[serde(default)]
+    deliveries: Option<Vec<String>>,
     /// It was an old copy that was kept for this branch.
     old_copy: Option<String>,
     /// A landing that it has finished first.
     finished: Option<LandResult>,
     /// The copy that was there, if it is kept.
     kept: Option<Kept>,
-    /// The old copies beside it, the oldest first. Those that are too many go now.
+    /// The other old copies still there, the oldest first.
     others: Vec<Kept>,
     /// The branch of the owner.
     present: Option<String>,
@@ -339,22 +329,31 @@ impl Undone {
             here("sandyard land"),
         );
         let present = self.present.as_deref();
-        let mut named = vec![];
+        match &self.deliveries {
+            Some(lines) => {
+                for line in lines {
+                    text += &format!(
+                        "{}.\n",
+                        crate::escape::escape_already_escaped(line, usize::MAX)
+                    );
+                }
+            }
+            None => text += "Sandyard could not check the previous copy for earlier deliveries.\n",
+        }
         if let Some(kept) = &self.kept {
             text += &format!(
-                "The copy that was there is kept, because it holds {}. To get it back, {}.{}\n",
+                "The copy that was there is kept, because it holds {}. To get it back, {}.\n",
                 kept.holds.text(),
                 kept.way_back(present),
-                about_others(&kept.holds, &self.others, &|other| other.way_back(present))
             );
-            let (gone, next) = rotation(&kept.holds, &self.others);
-            named = gone.into_iter().chain(next).map(|kept| &*kept.id).collect();
         }
-        let others = self.others.iter();
-        let rest = others.filter(|other| !named.contains(&&*other.id));
-        for other in rest.filter(|other| present == Some(&*other.branch)) {
+        for other in self
+            .others
+            .iter()
+            .filter(|other| present == Some(&*other.branch))
+        {
             text += &format!(
-                "An old copy {}, is kept too. To get it back, {}.\n",
+                "There is also an old copy {}. To get it back, {}.\n",
                 other.about(),
                 other.way_back(present)
             );
@@ -370,9 +369,9 @@ pub(crate) struct Saved {
     pub(crate) all: u64,
     /// The checkpoints of the owner, and the old copies with commits or other work.
     pub(crate) may_be_work: u64,
-    /// The newest one of these: the owner's folder that it is from, and what it is, if it is an old
-    /// copy.
-    pub(crate) newest: Option<(PathBuf, Option<Kept>)>,
+    /// The newest one of these: the owner's folder that it is from, its number, and what it is, if
+    /// it is an old copy.
+    pub(crate) newest: Option<(PathBuf, String, Option<Kept>)>,
     /// The old copies that hold no work.
     pub(crate) no_work: Vec<Kept>,
     /// The old copies that can hold work.
@@ -395,21 +394,23 @@ pub fn run_checkpoint_command(
     let project = yards::identify_project(project.unwrap_or(Path::new(".")))?;
     let (layout, lock) = yards::lock_existing_yard(paths, &project, None, yard)?;
     cleanup_interrupted(&layout, &lock)?;
-    let (copy_dir, _) = inspect_copy_for_checkpoint(&layout, &project)?;
+    let (copy_dir, meta) = inspect_copy_for_checkpoint(&layout, &project)?;
     let disk_reserve = load_disk_reserve(paths, &layout)?;
     let usage = walk_usage(&copy_dir)?;
     let explained = |refusal| with_old_copies(refusal, &layout, None);
     check_space_for_duplicate(&layout.yard_dir, disk_reserve, usage, Action::Checkpoint)
         .map_err(explained)?;
+    warn_about_old_lock(&copy_dir, &meta.branch);
     drop((copy_dir, lock));
 
     let id =
         offline::checkpoint(paths, &layout.yard_id, &project.worktree_root).map_err(explained)?;
-    say(&format!(
-        "Saved checkpoint {id} of yard {}.\n",
-        layout.yard_id
-    ));
+    say(&saved_checkpoint(&id, &layout.yard_id));
     Ok(())
+}
+
+fn saved_checkpoint(id: &str, yard: &YardId) -> String {
+    format!("Saved checkpoint {id} of yard {yard}.\n")
 }
 
 /// Brings a checkpoint of a stopped yard back, exactly, and clears any earlier `diff` review state. It
@@ -447,6 +448,7 @@ fn run_undo_with(
     let explained = |refusal| with_old_copies(refusal, &layout, Some(seq));
     check_space_for_duplicate(&layout.yard_dir, disk_reserve, usage, Action::Undo)
         .map_err(explained)?;
+    warn_about_old_lock(&chosen.dir, &chosen.note.meta.branch);
     drop((chosen, lock));
 
     let undone = run_offline(paths, &layout.yard_id, &project.worktree_root, Some(seq))
@@ -520,8 +522,12 @@ pub(crate) fn checkpoint_locked(
             kept: None,
             aside: false,
             told: false,
+            notice: None,
         };
         let note_bytes = serde_json::to_vec(&note).map_err(refuse)?;
+        if note_bytes.len() as u64 > MAX_NOTE_BYTES {
+            return Err(refuse("Checkpoint metadata is too large."));
+        }
         let tmp_note_name = format!(".tmp-{id}.json");
         write_private_file(
             &checkpoints_fd,
@@ -542,15 +548,8 @@ pub(crate) fn checkpoint_locked(
         Ok(id.clone())
     };
 
-    let result = work();
-    let clean = cleanup_interrupted(layout, lock);
-    match result {
-        Ok(saved_id) => {
-            clean?;
-            Ok(saved_id)
-        }
-        Err(err) => Err(err),
-    }
+    let yard = &layout.yard_id;
+    clean_after(layout, lock, work(), |id| saved_checkpoint(id, yard))
 }
 
 /// Called inside `internal-offline` while holding `lock` and inside the verified service cgroup.
@@ -614,7 +613,8 @@ fn exchange_with_saved(
 
     let work = || {
         ensure_private_dir(&scratch_path)?;
-        let holds = what_it_holds(layout, &current_meta, limits, binary, &scratch_path)?;
+        let (holds, mut deliveries) =
+            what_it_holds(layout, &current_meta, limits, binary, &scratch_path)?;
         mkdir(&yard_fd, Path::new(&stage_name))
             .map_err(error)
             .map_err(at(&stage_path))?;
@@ -653,6 +653,16 @@ fn exchange_with_saved(
             }
         };
         others.retain(|other| other.id != id);
+        if note.admitted != current_admitted {
+            // Only the saved record can say which files of the restored copy may be replaced.
+            let history = merge_admissions(&current_admitted, &note.admitted);
+            admit::remember(&yard_fd, layout, &history)?;
+            let pending = waiting(layout, &stage_path, "admitted")?;
+            let name = pending.file_name().and_then(|name| name.to_str());
+            let name = name.ok_or_else(|| refuse("No name."))?;
+            let bytes = serde_json::to_vec(&note.admitted).map_err(refuse)?;
+            write_private_file(&yard_fd, name, &bytes, &layout.yard_dir)?;
+        }
         let restored_meta = restored_note(note.meta, current_meta);
         yards::write_copy_metadata(&waiting(layout, &stage_path, MERGED)?, &restored_meta)?;
 
@@ -664,15 +674,22 @@ fn exchange_with_saved(
         exchange_copies(layout, &stage_path)?;
         after(Step::Exchanged)?;
 
-        let merged_admitted = merge_admissions(&current_admitted, &note.admitted);
-        write_admissions(&yard_fd, layout, copy_name, &merged_admitted)?;
         finish_exchange(layout)?;
         after(Step::Noted)?;
         sync_dir(&yard_fd)?;
         invalidate_review_repo(paths, layout, lock)?;
-        drop_oldest_kept(layout);
+        if kept.as_ref().is_some_and(|copy| !copy.holds.may_be_work())
+            && let Some(lines) = &mut deliveries
+        {
+            // Only a start can give a warning or use up the extra turn.
+            let deleted = rotate(layout, None, &mut |line| {
+                lines.push(line.trim_end_matches('.').into())
+            });
+            others.retain(|other| !deleted.contains(&other.id));
+        }
         Ok(Undone {
             id,
+            deliveries,
             old_copy,
             finished,
             kept,
@@ -681,11 +698,23 @@ fn exchange_with_saved(
         })
     };
 
-    let result = work();
+    clean_after(layout, lock, work(), |undone| undone.text(&layout.yard_id))
+}
+
+/// Always try cleanup. Its failure must not hide either the original error or the completed work.
+fn clean_after<T>(
+    layout: &YardLayout,
+    lock: &YardLock,
+    result: SandyardResult<T>,
+    done: impl FnOnce(&T) -> String,
+) -> SandyardResult<T> {
     let clean = cleanup_interrupted(layout, lock);
-    let undone = result?;
-    clean?;
-    Ok(undone)
+    let value = result?;
+    clean.map_err(|mut e| {
+        e.message = format!("{}Cleanup failed. {}", done(&value), e.message);
+        e.with_hint("Sandyard tries cleanup again before the next checkpoint or undo.")
+    })?;
+    Ok(value)
 }
 
 /// What would be gone with the present copy. `undo` never refuses because of it, so whatever cannot be
@@ -696,7 +725,7 @@ fn what_it_holds(
     limits: &YardLimits,
     binary: &KeptNono,
     scratch: &Path,
-) -> SandyardResult<Holds> {
+) -> SandyardResult<(Holds, Option<Vec<String>>)> {
     // The agent can have the owner's present commit already, and that is no work.
     let head = branch_and_commit(&meta.place).ok().map(|(_, head)| head);
     let eye = Eye {
@@ -711,8 +740,10 @@ fn what_it_holds(
         landed: None,
     };
     let mut holds = Holds::default();
-    match eye.look(&mut { 0 }) {
+    let mut deliveries = None;
+    match eye.look(&mut 0) {
         Ok(look) => {
+            deliveries = Some(delivery_advice(&look.deliveries));
             holds.commits = look.unnamed;
             holds.work = work_lines(&Look {
                 // These two have words of their own here.
@@ -726,10 +757,16 @@ fn what_it_holds(
         Err(_) => holds.unclear = true,
     }
     if let Some(gone) = land::landed_gone(meta) {
-        holds.work.push(match gone.commits {
-            Some(n) => format!("{} that had landed", count(n, "commit", "commits")),
-            None => "commits that had landed".into(),
-        });
+        if let Some(lines) = &mut deliveries {
+            lines.push(gone.advice());
+        }
+        match eye.landed_here(meta, &gone) {
+            Ok(0) => (),
+            Ok(n) => holds
+                .work
+                .push(format!("{} that had landed", count(n, "commit", "commits"))),
+            Err(_) => holds.unclear = true,
+        }
     }
     let preset = yards::preset_of(layout)?.map(presets::get_preset);
     let preset = preset.transpose()?;
@@ -740,15 +777,39 @@ fn what_it_holds(
         }
         Err(_) => holds.unclear = true,
     }
-    Ok(holds)
+    Ok((holds, deliveries))
 }
 
-/// The note of the checkpoint, with what the present one knows about the owner's project. The
-/// checkpoint is too old for that.
-pub(crate) fn restored_note(mut saved: CopyMetadata, current: CopyMetadata) -> CopyMetadata {
+/// The note of the checkpoint, with what the present one knows about the owner's project and
+/// copy history. Undo restores files, not run history.
+pub(crate) fn restored_note(mut saved: CopyMetadata, mut current: CopyMetadata) -> CopyMetadata {
+    // The restored copy still has its saved base. A later landing can speak for
+    // both tips only when a branch made at its tip also recovers the saved one.
+    // An old copy put aside by undo already has its own, unmodified note.
+    if let (Some(then), Some(now)) = (&saved.landed, &current.landed)
+        && !land::is_nothing(then)
+        && !land::is_nothing(now)
+        && then.to != now.to
+        && land::check_note(&saved).is_ok()
+        && land::check_note(&current).is_ok()
+        && !SafeGit::owner(&current.place)
+            .args([
+                "rev-list",
+                "--max-count=1",
+                &then.to,
+                "--not",
+                &now.to,
+                "--",
+            ])
+            .read()
+            .is_ok_and(|out| out.is_empty())
+    {
+        current.landed = None;
+    }
     saved.invalidate_review();
     saved.landing_started = current.landing_started;
     saved.landing_unsure = current.landing_unsure;
+    saved.last_run = current.last_run;
     // What has landed since then can be nowhere else one day, although this copy does not have it.
     // Nothing is between two same ends, so such a note does not hide the one of the checkpoint.
     let (landing, none) = match current.landed {
@@ -759,8 +820,79 @@ pub(crate) fn restored_note(mut saved: CopyMetadata, current: CopyMetadata) -> C
     saved
 }
 
-/// Everything that is saved in a yard, for all its copies, if there is anything.
-pub(crate) fn checkpoint_summary(layout: &YardLayout) -> SandyardResult<Option<Saved>> {
+/// A rewrite can leave every file of the landing on a branch. Only for old copies,
+/// and only after the ordinary check for the commits themselves found them missing.
+/// A tag at a different commit or the same tree on an unrelated branch is no proof.
+pub(crate) fn tree_arrived(meta: &CopyMetadata) -> bool {
+    let Some(landed) = &meta.landed else {
+        return false;
+    };
+    if land::check_note(meta).is_err() {
+        return false;
+    }
+    let tip = format!("{}^{{tree}}", landed.to);
+    let git = || SafeGit::owner(&meta.place);
+    let Ok(tree) = git().args(["rev-parse", "--verify", &tip]).read() else {
+        return false;
+    };
+    let tree = tree.trim_ascii();
+    // rev-list writes a "commit …" header and then just the tree number on its own line.
+    tree.len() == 40
+        && tree.iter().all(u8::is_ascii_hexdigit)
+        && git()
+            .args([
+                "rev-list",
+                "--format=%T",
+                "--ancestry-path",
+                "--branches",
+                "--not",
+                &landed.from,
+                "--",
+            ])
+            .read()
+            .is_ok_and(|output| output.split(|b| *b == b'\n').any(|line| line == tree))
+}
+
+/// The files have not changed since the old copy was kept, but the owner's branches
+/// and tags can have moved. Ask once per worktree, then count only missing landings.
+/// The answer belongs to this look only. Never write it into the old note.
+fn lost_landings(entries: &[StoredCheckpoint]) -> BTreeMap<String, land::Gone> {
+    let mut groups = BTreeMap::new();
+    for entry in entries {
+        let meta = &entry.note.meta;
+        if let Some(landed) = &meta.landed
+            && !land::is_nothing(landed)
+        {
+            let place = &meta.place;
+            let key = (&place.worktree, &place.git_dir, &place.common_dir);
+            groups
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((entry, landed.to.as_str()));
+        }
+    }
+    let mut lost = BTreeMap::new();
+    for group in groups.values() {
+        let missing = land::unkept(&group[0].0.note.meta, group.iter().map(|&(_, tip)| tip));
+        for &(entry, tip) in group {
+            let meta = &entry.note.meta;
+            if (missing.contains_key(tip) || land::check_note(meta).is_err())
+                && !(entry.note.kept.is_some() && tree_arrived(meta))
+                && let Some(gone) = land::landed_gone(meta)
+            {
+                lost.insert(entry.id.clone(), gone);
+            }
+        }
+    }
+    lost
+}
+
+/// Everything that is saved in a yard. Report lost landings separately so that
+/// neither a newer checkpoint nor a limit on the number of names can hide one.
+pub(crate) fn checkpoint_summary(
+    layout: &YardLayout,
+    advice: &mut String,
+) -> SandyardResult<Option<Saved>> {
     let yard_fd = anchor(&layout.yard_dir)?;
     private(&yard_fd).map_err(at(&layout.yard_dir))?;
     let Some(checkpoints_fd) = yards::optional(&yard_fd, CHECKPOINTS_DIR)? else {
@@ -775,15 +907,36 @@ pub(crate) fn checkpoint_summary(layout: &YardLayout) -> SandyardResult<Option<S
         no_work: vec![],
         old_work: vec![],
     };
-    for StoredCheckpoint { id, note } in list_checkpoints(&checkpoints_fd, &checkpoints_path)? {
+    let entries = list_checkpoints(&checkpoints_fd, &checkpoints_path)?;
+    let lost = lost_landings(&entries);
+    for StoredCheckpoint { id, mut note } in entries {
         saved.all += 1;
-        match Kept::of(id, &note) {
+        // As for the live copy, the owner can delete a yard after removing its
+        // project. A failed lookup for any other reason still counts as work.
+        if let Some(gone) = lost.get(&id)
+            && !(note.kept.is_some()
+                && note
+                    .meta
+                    .place
+                    .worktree
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        {
+            let kind = if let Some(holds) = &mut note.kept {
+                holds.work.push("a landing to check".into());
+                "Old copy"
+            } else {
+                "Checkpoint"
+            };
+            *advice += &format!(" {kind} {id} records {}.", gone.advice());
+        }
+        match Kept::of(id.clone(), &note) {
             // Such files do not stop the deletion of the agent's present copy either.
             Some(kept) if !kept.holds.may_be_work() => saved.no_work.push(kept),
             kept => {
                 saved.may_be_work += 1;
                 saved.old_work.extend(kept.clone());
-                saved.newest = Some((note.meta.place.worktree, kept));
+                saved.newest = Some((note.meta.place.worktree, id, kept));
             }
         }
     }
@@ -828,8 +981,13 @@ pub(crate) fn cleanup_interrupted(layout: &YardLayout, lock: &YardLock) -> Sandy
     let names = yards::names(&checkpoints_fd)?;
     // The folder goes before the name that tells what it is.
     for name in &names {
-        if is_unfinished(&checkpoints_fd, &checkpoints_path, name)
-            .map_err(at(&checkpoints_path.join(name)))?
+        // The names are sorted under the yard lock. Only an unmatched
+        // temporary note calls for another look before deleting a folder.
+        if parse_id(name).is_some()
+            && names.binary_search(&format!(".tmp-{name}.json")).is_ok()
+            && names.binary_search(&format!("{name}.json")).is_err()
+            && is_unfinished(&checkpoints_fd, &checkpoints_path, name)
+                .map_err(at(&checkpoints_path.join(name)))?
         {
             remove_child(&checkpoints_fd, Path::new(name))
                 .map_err(at(&checkpoints_path.join(name)))?;
@@ -860,15 +1018,21 @@ pub(crate) fn cleanup_interrupted(layout: &YardLayout, lock: &YardLock) -> Sandy
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NOTE_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether the folder `id` is from a `checkpoint` that ended before its last step: its note is still at
-/// the first name. An old copy has such a file too while [`mark_told`] writes, but that one says what it is.
+/// the first name. An old copy has such a file too while [`mark_notice`] writes, but that one says what it is.
 /// When the file cannot be read, nobody knows, and it must stay for the next look.
 fn is_unfinished(store: &File, path: &Path, id: &str) -> SandyardResult<bool> {
     let (first, last) = (format!(".tmp-{id}.json"), format!("{id}.json"));
-    if parse_id(id).is_none()
-        || yards::optional(store, &last)?.is_some()
-        || yards::optional(store, &first)?.is_none()
-    {
+    #[cfg(test)]
+    if id == "000001" && FAIL_NOTE_LOOKUP.replace(false) {
+        return Err(error(std::io::Error::from_raw_os_error(libc::EIO)));
+    }
+    if yards::optional(store, &last)?.is_some() || yards::optional(store, &first)?.is_none() {
         return Ok(false);
     }
     let note = read_note(store, &first, &path.join(&first)).map_err(|mut e| {
@@ -951,11 +1115,27 @@ fn parse_id(raw: &str) -> Option<u64> {
     (format_id(seq) == raw).then_some(seq)
 }
 
-/// Zero in a yard that never had a saved state, or that is from before this file.
+/// The last number of all yards of this user, in the folder above them. A deleted yard takes its own
+/// last number with it, and a new yard of the same name must never give it again: an old message
+/// names a checkpoint by its number, and a printed line by its path.
+pub(crate) const ALL_NUMBERS: &str = ".checkpoint-number";
+
+/// Zero in a yard that never had a saved state, or that is from before this file. Also above the
+/// last number of every yard before it, see [`ALL_NUMBERS`].
 fn last_number(layout: &YardLayout) -> SandyardResult<u64> {
-    let yard = anchor(&layout.yard_dir)?;
+    let own = number_in(&layout.yard_dir, LAST_NUMBER)?;
+    Ok(own.max(number_in(&above_all_yards(&layout.yard_dir)?, ALL_NUMBERS)?))
+}
+
+fn above_all_yards(yard_dir: &Path) -> SandyardResult<PathBuf> {
+    let above = yard_dir.parent().and_then(Path::parent).map(Path::to_owned);
+    above.ok_or_else(|| refuse("No folder above the yards."))
+}
+
+fn number_in(dir: &Path, name: &str) -> SandyardResult<u64> {
+    let yard = anchor(dir)?;
     let read = || {
-        let file = match child(&yard, Path::new(LAST_NUMBER)) {
+        let file = match child(&yard, Path::new(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             file => file.map_err(error)?,
         };
@@ -964,9 +1144,39 @@ fn last_number(layout: &YardLayout) -> SandyardResult<u64> {
         File::open(pinned(&file))
             .and_then(|file| file.take(100).read_to_string(&mut text))
             .map_err(error)?;
-        parse_id(&text).ok_or_else(|| refuse("The last number of a checkpoint is not readable."))
+        let damaged = refuse("The last number of a checkpoint is not readable.");
+        let damaged = damaged.with_hint(format!(
+            "{:?}: write the highest checkpoint number that Sandyard has given into this file, as \
+             six digits such as 000042, or a higher one, and run the command again.",
+            dir.join(name)
+        ));
+        parse_id(&text).ok_or(damaged)
     };
-    read().map_err(at(&layout.yard_dir.join(LAST_NUMBER)))
+    read().map_err(at(&dir.join(name)))
+}
+
+/// Raises the last number of all yards to the one of this yard, under the lock of all yards.
+fn raise_all_numbers(yard_dir: &Path) -> SandyardResult<()> {
+    raise_all_numbers_to(yard_dir, number_in(yard_dir, LAST_NUMBER)?)
+}
+
+fn raise_all_numbers_to(yard_dir: &Path, own: u64) -> SandyardResult<()> {
+    let yards = yard_dir.parent();
+    let yards = yards.ok_or_else(|| refuse("No folder of all yards."))?;
+    let above = above_all_yards(yard_dir)?;
+    yards::under_the_lock_of_all_yards(yards, |_| {
+        if own <= number_in(&above, ALL_NUMBERS)? {
+            return Ok(());
+        }
+        let dir = anchor(&above)?;
+        let new = format!("{ALL_NUMBERS}.new");
+        write_private_file(&dir, &new, format_id(own).as_bytes(), &above)?;
+        let place = above.join(ALL_NUMBERS);
+        fs::rename(pinned(&dir).join(&new), pinned(&dir).join(ALL_NUMBERS))
+            .and_then(|()| File::open(pinned(&dir))?.sync_all())
+            .map_err(error)
+            .map_err(at(&place))
+    })
 }
 
 /// The number of a new checkpoint is taken before anybody can see it. 0.4 does not know the file with the
@@ -985,8 +1195,14 @@ fn take_new_number(layout: &YardLayout, store: &File, id: &str) -> SandyardResul
     sync_dir(&yard)
 }
 
-/// Moves a written number to its place, over the one before it.
+/// Moves a written number to its place, over the one before it, and raises the one of all yards.
 fn take_number(from: &File, name: &str, yard: &File, yard_dir: &Path) -> SandyardResult<()> {
+    move_number(from, name, yard, yard_dir)?;
+    raise_all_numbers(yard_dir)
+}
+
+/// The same without the number of all yards, which needs its lock and a new file.
+fn move_number(from: &File, name: &str, yard: &File, yard_dir: &Path) -> SandyardResult<()> {
     match fs::rename(pinned(from).join(name), pinned(yard).join(LAST_NUMBER)) {
         // It is there already, when an earlier command has ended after this step.
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -1156,6 +1372,7 @@ fn choose(
     // It becomes the note of the copy.
     land::check_note(&chosen.note.meta)
         .map_err(|e| broken_saved(e, &checkpoints_path, &chosen.id, sound.as_deref()))?;
+    land::check_note(present)?;
     Ok(Chosen {
         dir: open_checked_dir(&checkpoints_path, Path::new(&chosen.id))?,
         id: chosen.id,
@@ -1195,8 +1412,8 @@ const NUMBER: &str = "number";
 const SAVED: &str = "saved";
 
 /// Writes the note of an old copy as `waiting`, a file in the yard, before the new copy takes its
-/// place. The note counts only once [`finish_keeping`] is done. Returns this one, and those that
-/// are kept for the same copy already, the oldest first.
+/// place. The note counts only once [`finish_keeping`] is done. For undo, also return
+/// the others that are kept for this copy, the oldest first.
 pub(crate) fn prepare_keeping(
     layout: &YardLayout,
     waiting: &Path,
@@ -1222,6 +1439,7 @@ pub(crate) fn prepare_keeping(
         kept: Some(holds),
         aside,
         told: false,
+        notice: None,
     };
     let kept = Kept::of(format_id(note.seq), &note).ok_or_else(|| refuse("No old copy."))?;
     let bytes = serde_json::to_vec(&note).map_err(refuse)?;
@@ -1229,6 +1447,9 @@ pub(crate) fn prepare_keeping(
     if bytes.len() as u64 > MAX_NOTE_BYTES {
         return Err(refuse("The note of the old copy is too large."));
     }
+    // Before the exchange, as everything that needs a lock or room: a number that is not used
+    // then does no harm.
+    raise_all_numbers_to(&layout.yard_dir, note.seq)?;
     let yard = anchor(&layout.yard_dir)?;
     // The others wait like the note, so that nothing after the exchange needs room on the disk. The note
     // is the last one, because it says that there is something to finish.
@@ -1241,7 +1462,15 @@ pub(crate) fn prepare_keeping(
         let name = name.ok_or_else(|| refuse("The note of the old copy has no name."))?;
         write_private_file(&yard, name, bytes, &layout.yard_dir)?;
     }
-    Ok((kept, kept_copies(layout)?))
+    // A start looks at the others after the exchange, when it knows what was kept.
+    Ok((
+        kept,
+        if aside {
+            kept_copies(layout)?
+        } else {
+            Vec::new()
+        },
+    ))
 }
 
 /// `undo` has made an old copy the agent's copy again, and `waiting` has its number. After a sudden end
@@ -1250,13 +1479,18 @@ pub(crate) fn finish_taking_back(layout: &YardLayout, waiting: &Path) -> Sandyar
     let id = fs::read_to_string(waiting)
         .map_err(error)
         .map_err(at(waiting))?;
-    if let Some(store) = store_of(layout)
-        && parse_id(&id).is_some()
-    {
+    let seq = parse_id(&id).ok_or_else(|| refuse("The restored copy has no valid number."))?;
+    if let Some(store) = yards::optional(&anchor(&layout.yard_dir)?, CHECKPOINTS_DIR)? {
         finish_dropping_in(&store);
         // 0.4 does not know the last number, so by now it can have given this one to a checkpoint.
-        if kept_copies(layout)?.iter().any(|kept| kept.id == id) {
-            drop_kept(&store, &id);
+        // An unreadable note or a failed rename must leave the marker for the next lock.
+        if yards::optional(&store, &id)?.is_some() {
+            let name = format!("{id}.json");
+            let path = layout.yard_dir.join(CHECKPOINTS_DIR).join(&name);
+            let note = read_note(&store, &name, &path)?;
+            if note.seq == seq && note.copy == copy_dir_name(layout)? && note.kept.is_some() {
+                drop_kept(&store, &id)?;
+            }
         }
         sync_dir(&store)?;
     }
@@ -1284,7 +1518,8 @@ pub(crate) fn finish_keeping(
     let (note_name, old_name) = (name(waiting)?, name(old)?);
     let note = read_note(&yard, &note_name, waiting)?;
     let number = name(&waiting.with_extension(NUMBER))?;
-    take_number(&yard, &number, &yard, &layout.yard_dir)?;
+    // prepare_keeping has raised the number of all yards already.
+    move_number(&yard, &number, &yard, &layout.yard_dir)?;
     let id = format_id(note.seq);
     let store_path = layout.yard_dir.join(CHECKPOINTS_DIR);
     let store = File::from(ensure_private_dir(&store_path)?.into_fd());
@@ -1385,14 +1620,21 @@ fn ends_here(_: &str) -> SandyardResult<()> {
 /// The old copies that are kept for this copy, the oldest first. An entry that cannot be read is none of
 /// them, so nothing here ever removes it.
 pub(crate) fn kept_copies(layout: &YardLayout) -> SandyardResult<Vec<Kept>> {
-    let copy = copy_dir_name(layout)?;
-    let all = all_kept(layout)?;
-    let ours = all.into_iter().filter(|(of, _)| of == copy);
-    Ok(ours.map(|(_, kept)| kept).collect())
+    Ok(our_old_copies(layout)?
+        .into_iter()
+        .filter_map(|entry| Kept::of(entry.id, &entry.note))
+        .collect())
 }
 
-/// The same for every copy of the yard, with the name of the copy.
-fn all_kept(layout: &YardLayout) -> SandyardResult<Vec<(String, Kept)>> {
+fn our_old_copies(layout: &YardLayout) -> SandyardResult<Vec<StoredCheckpoint>> {
+    let copy = copy_dir_name(layout)?;
+    let mut all = all_kept(layout)?;
+    all.retain(|entry| entry.note.copy == copy);
+    Ok(all)
+}
+
+/// The old copies of every worktree in the yard, the oldest first.
+fn all_kept(layout: &YardLayout) -> SandyardResult<Vec<StoredCheckpoint>> {
     let yard = anchor(&layout.yard_dir)?;
     let Some(store) = yards::optional(&yard, CHECKPOINTS_DIR)? else {
         return Ok(vec![]);
@@ -1408,9 +1650,9 @@ fn all_kept(layout: &YardLayout) -> SandyardResult<Vec<(String, Kept)>> {
         let path = layout.yard_dir.join(CHECKPOINTS_DIR).join(&name);
         if let Ok(note) = read_note(&store, &name, &path)
             && note.seq == seq
-            && let Some(kept) = Kept::of(id, &note)
+            && note.kept.is_some()
         {
-            all.push((note.copy, kept));
+            all.push(StoredCheckpoint { id, note });
         }
     }
     Ok(all)
@@ -1430,28 +1672,138 @@ fn store_of(layout: &YardLayout) -> Option<File> {
     yards::optional(&yard, CHECKPOINTS_DIR).ok()?
 }
 
-/// Deletes the oldest of the old copies without work when there are more than [`MAX_KEPT`]. A failure is
-/// no reason to stop a start: the next one tries again.
-pub(crate) fn drop_oldest_kept(layout: &YardLayout) {
+/// The copies beyond the limit, and the one that reaches it next. A missing landing
+/// changes what happens at the limit, never which copy reaches it.
+fn rotation(
+    all: &mut Vec<StoredCheckpoint>,
+) -> (&mut [StoredCheckpoint], Option<&mut StoredCheckpoint>) {
+    all.retain(|entry| {
+        entry
+            .note
+            .kept
+            .as_ref()
+            .is_some_and(|holds| !holds.may_be_work())
+    });
+    let excess = all.len().saturating_sub(MAX_KEPT);
+    let (over, last) = all.split_at_mut(excess);
+    let next = if last.len() == MAX_KEPT {
+        last.first_mut()
+    } else {
+        None
+    };
+    (over, next)
+}
+
+pub(crate) fn rotate_on_start(
+    layout: &YardLayout,
+    way: &dyn Fn(&Kept) -> String,
+    tell: &mut dyn FnMut(&str),
+) {
+    rotate(layout, Some(way), tell);
+}
+
+/// Decide once, after the exchange. Say that a copy went only after its name
+/// has gone. A failed mark or deletion leaves it for the next start. An undo
+/// can displace an ordinary copy a start has named, never use up a warning.
+fn rotate(
+    layout: &YardLayout,
+    start: Option<&dyn Fn(&Kept) -> String>,
+    tell: &mut dyn FnMut(&str),
+) -> Vec<String> {
+    let mut deleted = Vec::new();
     let Some(store) = store_of(layout) else {
-        return;
+        return deleted;
     };
     finish_dropping_in(&store);
-    let mut kept = kept_copies(layout).unwrap_or_default();
-    kept.retain(|kept| !kept.holds.may_be_work());
-    for old in &kept[..kept.len().saturating_sub(MAX_KEPT)] {
-        drop_kept(&store, &old.id);
+    let mut all = our_old_copies(layout).unwrap_or_default();
+    let (over, next) = rotation(&mut all);
+    let lost = lost_landings(over);
+    let path = layout.yard_dir.join(CHECKPOINTS_DIR);
+    let mut messages = Vec::new();
+    let mut marks = Vec::new();
+    for entry in over {
+        let Some(copy) = Kept::of(entry.id.clone(), &entry.note) else {
+            continue;
+        };
+        let extra = entry.note.notice == Some(Notice::Extra);
+        if let Some(gone) = lost.get(&copy.id)
+            && (!extra || gone.state != land::GoneState::InGit)
+        {
+            let Some(way) = start else { continue };
+            let mut text = format!("Old copy {} records {}.", copy.id, gone.advice());
+            if gone.state == land::GoneState::InGit {
+                text += " Sandyard kept one extra copy. The next start may delete it.";
+                marks.push((entry, Notice::Extra));
+            }
+            messages.push(format!("{text} To get the copy back, {}.", way(&copy)));
+            continue;
+        }
+        if entry.note.notice.is_none() {
+            // A previous start could have ended just after the exchange.
+            if let Some(way) = start {
+                messages.push(format!(
+                    "The next start may delete old copy {}. To get it back, {}.",
+                    copy.id,
+                    way(&copy)
+                ));
+                marks.push((entry, Notice::Next));
+            }
+            continue;
+        }
+        if extra && start.is_none() {
+            continue;
+        }
+        if drop_kept(&store, &copy.id).is_err() {
+            messages.push(format!(
+                "Sandyard could not delete old copy {}. It will try again at the next start.",
+                copy.id
+            ));
+            break;
+        }
+        messages.push(if extra {
+            format!("Sandyard deleted old copy {} {}.", copy.id, copy.about())
+        } else {
+            format!("The oldest one goes now: {}.", copy.about())
+        });
+        deleted.push(copy.id);
     }
-    // Only an empty one goes, for example that of a start that has failed before it kept anything.
-    let _ = fs::remove_dir(layout.yard_dir.join(CHECKPOINTS_DIR));
+    if let (Some(way), Some(entry)) = (start, next)
+        && entry.note.notice.is_none()
+        && let Some(copy) = Kept::of(entry.id.clone(), &entry.note)
+    {
+        let lead = if entry.note.meta.landed.is_some() {
+            format!("The older of the last {MAX_KEPT} old copies is the one")
+        } else {
+            format!(
+                "Sandyard keeps at most {MAX_KEPT} old copies that hold no work, so the next one takes the place of the one"
+            )
+        };
+        messages.push(format!(
+            "{lead} {}. To get that one back first, {}.",
+            copy.about(),
+            way(&copy)
+        ));
+        marks.push((entry, Notice::Next));
+    }
+    if !messages.is_empty() {
+        tell(&messages.join(" "));
+        // Never consume a warning if this start ended before it could give it.
+        for (entry, notice) in marks {
+            entry.note.notice = Some(notice);
+            let _ = mark_notice(&store, &path, &format!("{}.json", entry.id), &entry.note);
+        }
+    }
+    // Only an empty one goes, for example that of a start that failed before it kept anything.
+    let _ = fs::remove_dir(path);
+    deleted
 }
 
 /// Without its name the folder is no checkpoint any more. Whatever a sudden end leaves of it, the next
 /// command that takes the lock removes.
-fn drop_kept(store: &File, id: &str) {
-    if rename_new(store, id, store, &format!("{GOING}{id}")).is_ok() {
-        finish_dropping_in(store);
-    }
+fn drop_kept(store: &File, id: &str) -> SandyardResult<()> {
+    rename_new(store, id, store, &format!("{GOING}{id}"))?;
+    finish_dropping_in(store);
+    Ok(())
 }
 
 fn finish_dropping_in(store: &File) {
@@ -1496,7 +1848,7 @@ impl Counting {
         self.entries = self.entries.saturating_sub(usage.entries);
         Some(match is_all {
             true => format!("{} MiB", usage.bytes.div_ceil(1 << 20)),
-            false => format!("more than {} MiB", usage.bytes >> 20),
+            false => format!("at least {} MiB", usage.bytes >> 20),
         })
     }
 }
@@ -1545,19 +1897,18 @@ pub(crate) fn tell_of_work(
         return;
     };
     let path = layout.yard_dir.join(CHECKPOINTS_DIR);
-    let mut new = vec![];
-    for kept in kept_copies(layout).unwrap_or_default() {
-        let name = format!("{}.json", kept.id);
-        if kept.holds.may_be_work()
-            && let Ok(note) = read_note(&store, &name, &path.join(&name))
-            && !note.told
-        {
-            new.push((kept, name, note));
-        }
-    }
+    let mut new = our_old_copies(layout).unwrap_or_default();
+    new.retain(|entry| {
+        !entry.note.told && entry.note.kept.as_ref().is_some_and(Holds::may_be_work)
+    });
+    let lost = lost_landings(&new);
     let mut counting = Counting::new(COUNTED, COUNT_TIME);
     let all = new.len();
-    for (n, (kept, name, note)) in new.into_iter().enumerate() {
+    for (n, StoredCheckpoint { id, mut note }) in new.into_iter().enumerate() {
+        let Some(kept) = Kept::of(id, &note) else {
+            continue;
+        };
+        let name = format!("{}.json", kept.id);
         let size = counting.size(&path, &kept.id, all - n);
         tell(&format!(
             "The yard keeps an old copy {}. Its work may be nowhere else, so Sandyard does not delete this \
@@ -1567,13 +1918,17 @@ pub(crate) fn tell_of_work(
             way(&kept),
             give_up(&path, &kept.id)
         ));
+        if let Some(gone) = lost.get(&kept.id) {
+            tell(&format!("Old copy {} records {}.", kept.id, gone.advice()));
+        }
         // Without the mark the next start says it once more, and nothing else is wrong.
-        let _ = mark_told(&store, &path, &name, note);
+        note.told = true;
+        let _ = mark_notice(&store, &path, &name, &note);
     }
 }
 
-fn mark_told(store: &File, path: &Path, name: &str, note: CheckpointNote) -> SandyardResult<()> {
-    let bytes = serde_json::to_vec(&CheckpointNote { told: true, ..note }).map_err(refuse)?;
+fn mark_notice(store: &File, path: &Path, name: &str, note: &CheckpointNote) -> SandyardResult<()> {
+    let bytes = serde_json::to_vec(note).map_err(refuse)?;
     // Nobody could read a longer one.
     if bytes.len() as u64 > MAX_NOTE_BYTES {
         return Err(refuse("The note of the old copy is too large."));
@@ -1611,17 +1966,26 @@ fn name_kept_within(
     let mut counting = Counting::new(entries, time);
     let (mut others, mut work) = (String::new(), String::new());
     let mut all = all_kept(layout).unwrap_or_default();
-    all.retain(|(_, kept)| but.is_none() || parse_id(&kept.id) != but);
-    for (n, (_, kept)) in all.iter().enumerate() {
+    all.retain(|entry| Some(entry.note.seq) != but);
+    let lost = lost_landings(&all);
+    for (n, entry) in all.iter().enumerate() {
+        let Some(kept) = Kept::of(entry.id.clone(), &entry.note) else {
+            continue;
+        };
         let size = counting.size(&store, &kept.id, all.len() - n);
         let size = size.as_deref().unwrap_or("of unknown size");
-        let lines = match kept.holds.may_be_work() {
+        let gone = lost.get(&kept.id);
+        let lines = match kept.holds.may_be_work() || gone.is_some() {
             true => &mut work,
             false => &mut others,
         };
         *lines += &format!(
-            "\n  {size}, {}:\n    {}",
+            "\n  {size}, {}{}:\n    {}",
             kept.about(),
+            gone.map_or_else(String::new, |gone| format!(
+                ". This copy records {}",
+                gone.advice()
+            )),
             give_up(&store, &kept.id)
         );
     }
@@ -1721,7 +2085,7 @@ fn walk_usage_within(
     let mut stack: Vec<(File, Vec<OsString>)> = vec![(start, first_subdirs)];
 
     loop {
-        // An exact number at the limit counts as more, which is as good here.
+        // The limit may coincide with the final entry, so this is a lower bound.
         if entries >= most || end.is_some_and(|end| Instant::now() >= end) {
             is_all = false;
             break;
@@ -1801,25 +2165,53 @@ fn check_space_for_duplicate(
     // SAFETY: `fstatvfs` returned 0 and initialized `stat`.
     let stat = unsafe { stat.assume_init() };
     let avail_bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
+    space_for_duplicate(
+        reserve_bytes,
+        usage,
+        action,
+        avail_bytes,
+        stat.f_files,
+        stat.f_favail,
+    )
+}
+
+fn space_for_duplicate(
+    reserve_bytes: u64,
+    usage: DiskUsage,
+    action: Action,
+    avail_bytes: u64,
+    entries: u64,
+    free: u64,
+) -> SandyardResult<()> {
     let required_bytes = reserve_bytes.saturating_add(usage.bytes);
     let required_entries = FREE_ENTRIES.saturating_add(usage.entries);
 
-    if avail_bytes < required_bytes || (stat.f_files != 0 && stat.f_favail < required_entries) {
+    let short_entries = entries != 0 && free < required_entries;
+    if avail_bytes < required_bytes || short_entries {
         let needed_mib = usage.bytes.div_ceil(1 << 20);
         let reserve_mib = reserve_bytes.div_ceil(1 << 20);
         let avail_mib = avail_bytes >> 20;
+        let (reserve, hint) = if short_entries {
+            (format!("{FREE_ENTRIES} entries"), reserve::FREE_FILES)
+        } else {
+            (format!("{reserve_mib} MiB"), reserve::MAKE_ROOM)
+        };
+        let available = if entries == 0 {
+            format!("{avail_mib} MiB")
+        } else {
+            format!("{avail_mib} MiB and {free} free entries")
+        };
         let message = match action {
             Action::Checkpoint => format!(
                 "Saving a checkpoint needs up to {needed_mib} MiB and {} entries, which would \
-                 cross the disk reserve of {reserve_mib} MiB (the yard disk has {avail_mib} MiB \
-                 and {} free entries).",
-                usage.entries, stat.f_favail
+                 cross the disk reserve of {reserve} (the yard disk has {available}).",
+                usage.entries
             ),
             Action::Undo => format!(
                 "Restoring the checkpoint needs room for a fresh copy of up to {needed_mib} MiB \
                  and {} entries before replacing the old one, which would cross the disk reserve \
-                 of {reserve_mib} MiB (the yard disk has {avail_mib} MiB and {} free entries).",
-                usage.entries, stat.f_favail
+                 of {reserve} (the yard disk has {available}).",
+                usage.entries
             ),
         };
         let unchanged = match action {
@@ -1827,10 +2219,38 @@ fn check_space_for_duplicate(
             Action::Undo => "The agent's copy is as it was.",
         };
         return Err(Refusal::new(RefusalKind::DiskReserveLow, message)
-            .with_hint(format!("{}\n{unchanged}", reserve::MAKE_ROOM)));
+            .with_hint(format!("{hint}\n{unchanged}")));
     }
     Ok(())
 }
+
+/// An older checkpoint may already have lost the file numbers in its import journal.
+/// Leave such locks (and replacements) alone. Only the owner can tell whose they are.
+fn warn_about_old_lock(source: &CheckedDir, branch: &str) {
+    let Ok(fd) = source.as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let source = File::from(fd);
+    if child(&source, Path::new(".git/sandyard-import")).is_err() {
+        return;
+    }
+    let known = crate::starter::import_locks(&source);
+    let reference = format!(".git/{}{branch}.lock", crate::sync::DELIVERY_REF_PREFIX);
+    for path in [Path::new(&reference), Path::new(".git/shallow.lock")] {
+        if !known.iter().any(|p| p == path) && child(&source, path).is_ok() {
+            say(&format!(
+                "Sandyard cannot tell who made {path:?} and will keep it. If sync stays busy after undo, \
+                 ask the agent to check that no Git command still uses this lock, then move it \
+                 aside in the copy and retry sync.\n"
+            ));
+        }
+    }
+}
+
+/// Only this exact line is forwarded from the offline service. The lock name comes from the copy.
+pub(crate) const LOCK_KEPT: &str = "Sandyard could not remove an import lock from the duplicate. \
+    If sync stays busy after undo, ask the agent to check for a stale Git lock. Move it aside only \
+    when no Git command is using it.";
 
 #[allow(clippy::too_many_arguments)]
 fn duplicate_with_reserve(
@@ -1850,6 +2270,10 @@ fn duplicate_with_reserve(
         return tests::duplicate(&source, &dest);
     }
     let nono_checked = binary.for_a_wall()?;
+    // Only the idle source still has the file numbers in the import journal. A kept copy
+    // reached its checkpoint by rename, so this works on the way back from it too.
+    let original = File::from(source.as_fd().try_clone_to_owned().map_err(error)?);
+    let locks = crate::starter::import_locks(&original);
     // Open from the beginning, because `syncfs` reports only the write errors since then.
     let written = File::open(pinned(&dest.as_fd())).map_err(error)?;
     let trouble: Arc<Mutex<Option<Refusal>>> = Arc::new(Mutex::new(None));
@@ -1905,6 +2329,30 @@ fn duplicate_with_reserve(
              chmod -R u+rwX {}",
             shell_name(source_path.as_os_str().as_bytes())
         )));
+    }
+    // The owner can still be working on a stopped copy. Do not unlink the duplicate of
+    // a replacement that appeared while the offline copy was running.
+    if !locks.is_empty() && crate::starter::import_locks(&original) != locks {
+        let why = refuse("The interrupted import changed while the copy was being made.")
+            .with_hint("Wait for changes to the copy to finish and try again.");
+        return Err(with_unchanged_hint(why, action));
+    }
+    // Only change the unpublished duplicate. Never follow a link or remove a folder.
+    // A lock we cannot clear must not keep the owner from saving or restoring work.
+    let mut kept_lock = false;
+    for lock in locks {
+        let remove = || {
+            let parent = child(&written, lock.parent().unwrap())?;
+            fs::remove_file(pinned(&parent).join(lock.file_name().unwrap()))
+        };
+        if let Err(e) = remove()
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            kept_lock = true;
+        }
+    }
+    if kept_lock {
+        let _ = writeln!(io::stderr(), "{LOCK_KEPT}");
     }
     // A checkpoint gets its name after this, and `undo` deletes the old copy. So the files must be
     // on the disk, and not only their names. The offline yard has ended by now. This is one call for
@@ -1974,6 +2422,10 @@ fn write_private_file(
 
 /// Never replaces anything.
 fn rename_new(from_dir: &File, from: &str, to_dir: &File, to: &str) -> SandyardResult<()> {
+    #[cfg(test)]
+    if crate::update::tests::BROKEN.get() == Some(to) {
+        return Err(error(io::Error::from_raw_os_error(libc::EIO)));
+    }
     let from_c = CString::new(from).map_err(refuse)?;
     let to_c = CString::new(to).map_err(refuse)?;
     // SAFETY: both descriptors are live open directories, and `from_c` / `to_c` are NUL-terminated
@@ -2001,9 +2453,8 @@ fn sync_dir(dir_fd: &File) -> SandyardResult<()> {
         .map_err(error)
 }
 
-/// Preserves every SHA-256 digest ever admitted to this copy across `undo` (capping each file's
-/// digest list at 2 entries as `admit::read_admissions` requires), so `sandyard diff` still warns
-/// if an admitted secret copied into `/home/yard` before `undo` is later committed.
+/// For warnings only. Keep all the outgoing digests and as many saved ones as fit in this
+/// record. The complete saved list goes with the restored copy.
 fn merge_admissions(
     current: &BTreeMap<String, Vec<String>>,
     saved: &BTreeMap<String, Vec<String>>,
@@ -2018,31 +2469,6 @@ fn merge_admissions(
         }
     }
     merged
-}
-
-fn write_admissions(
-    yard_fd: &File,
-    layout: &YardLayout,
-    copy_name: &str,
-    records: &BTreeMap<String, Vec<String>>,
-) -> SandyardResult<()> {
-    let record_name = format!("{copy_name}.admitted");
-    if records.is_empty() {
-        match fs::remove_file(pinned(yard_fd).join(&record_name)) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(at(&layout.yard_dir.join(&record_name))(error(e))),
-        }
-    }
-    let tmp_name = format!(".{record_name}.new");
-    let bytes = serde_json::to_vec(records).map_err(refuse)?;
-    write_private_file(yard_fd, &tmp_name, &bytes, &layout.yard_dir)?;
-    fs::rename(
-        pinned(yard_fd).join(&tmp_name),
-        pinned(yard_fd).join(&record_name),
-    )
-    .map_err(error)
-    .map_err(at(&layout.yard_dir.join(&record_name)))
 }
 
 /// Removes the yard's `diff` receiving repository unless another worktree's copy in the same yard
@@ -2098,6 +2524,38 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::os::unix::fs::symlink;
 
+    #[test]
+    fn a_duplicate_short_of_entries_does_not_advise_lowering_the_byte_reserve() {
+        for action in [Action::Undo, Action::Checkpoint] {
+            let usage = DiskUsage {
+                bytes: 1 << 20,
+                entries: 1,
+            };
+            let check = |bytes, entries, free| {
+                space_for_duplicate(1 << 20, usage, action, bytes, entries, free)
+            };
+            check(2 << 20, 0, 0).unwrap();
+            let low = check(1 << 20, 0, 0).unwrap_err();
+            assert_eq!(low.kind, RefusalKind::DiskReserveLow);
+            assert!(!low.message.contains("free entries"), "{low}");
+            assert!(
+                check(1 << 20, 8192, 0)
+                    .unwrap_err()
+                    .message
+                    .contains("0 free entries")
+            );
+            check(2 << 20, 8192, 4097).unwrap();
+            let err = check(2 << 20, 8192, 4096).unwrap_err();
+            assert_eq!(err.kind, RefusalKind::DiskReserveLow);
+            assert!(err.message.contains("reserve of 4096 entries"), "{err}");
+            let hint = err.hint.unwrap();
+            assert!(hint.contains("Free file entries"), "{hint}");
+            assert!(!hint.contains("lower disk_reserve"), "{hint}");
+            let err = check(1 << 20, 8192, 4097).unwrap_err();
+            assert!(err.hint.unwrap().starts_with(reserve::MAKE_ROOM));
+        }
+    }
+
     thread_local! {
         /// After so many changes [`finish_keeping`] ends. Without a number it goes to its end.
         pub(super) static CHANGES_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
@@ -2137,11 +2595,13 @@ pub(crate) mod tests {
             given: vec![],
             taken_over: vec![],
             told: vec![],
+            finished_review: None,
             uncommitted_excluded: vec![],
             secret_warnings: vec![],
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         }
     }
 
@@ -2224,6 +2684,7 @@ pub(crate) mod tests {
 
     #[test]
     fn walk_usage_enforces_max_walk_depth_of_512() {
+        let _alone = crate::work::tests::one_deep_test();
         let tmp = tempfile::tempdir().unwrap();
         let copy = tmp.path().join("deep");
         ensure_private_dir(&copy).unwrap();
@@ -2294,6 +2755,7 @@ pub(crate) mod tests {
             kept: None,
             aside: false,
             told: false,
+            notice: None,
         };
         write_private_file(
             &cp_fd,
@@ -2317,7 +2779,13 @@ pub(crate) mod tests {
 
         cleanup_interrupted(&layout, &lock).unwrap();
 
-        assert_eq!(checkpoint_summary(&layout).unwrap().unwrap().all, 1);
+        assert_eq!(
+            checkpoint_summary(&layout, &mut String::new())
+                .unwrap()
+                .unwrap()
+                .all,
+            1
+        );
         assert!(cp.join("000001/file.txt").exists());
         assert!(cp.join("000001.json").exists());
         assert!(!cp.join(".tmp-000002").exists());
@@ -2385,7 +2853,7 @@ pub(crate) mod tests {
             let mine = fs::read_to_string(store.join("000002/mine")).unwrap();
             assert_eq!(mine, "000002", "{text:?}");
             assert!(!first.exists(), "{text:?}");
-            let refusal = checkpoint_summary(layout).unwrap_err();
+            let refusal = checkpoint_summary(layout, &mut String::new()).unwrap_err();
             let what = "Checkpoint metadata file is missing.";
             assert!(refusal.message.contains(what), "{refusal}");
             let hint = refusal.hint.unwrap();
@@ -2395,10 +2863,22 @@ pub(crate) mod tests {
             // Both ways of the hint work: the note back, and the folder away.
             fs::write(&note, &good).unwrap();
             fs::set_permissions(&note, Permissions::from_mode(0o600)).unwrap();
-            assert_eq!(checkpoint_summary(layout).unwrap().unwrap().all, 2);
+            assert_eq!(
+                checkpoint_summary(layout, &mut String::new())
+                    .unwrap()
+                    .unwrap()
+                    .all,
+                2
+            );
             fs::remove_file(&note).unwrap();
             fs::remove_dir_all(store.join("000002")).unwrap();
-            assert_eq!(checkpoint_summary(layout).unwrap().unwrap().all, 1);
+            assert_eq!(
+                checkpoint_summary(layout, &mut String::new())
+                    .unwrap()
+                    .unwrap()
+                    .all,
+                1
+            );
         }
     }
 
@@ -2549,7 +3029,7 @@ pub(crate) mod tests {
 
         // What `undo` has brought back does not stay here. Its place is free for another one.
         let store = File::from(ensure_private_dir(&case.store()).unwrap().into_fd());
-        drop_kept(&store, "000002");
+        drop_kept(&store, "000002").unwrap();
         let left = ["000001", "000001.json", "000003", "000003.json"];
         assert_eq!(Case::names(&case.store()), left);
     }
@@ -2643,7 +3123,7 @@ pub(crate) mod tests {
         let refusal = name_kept_within(low, layout, None, 200, Duration::from_secs(600));
         let hint = refusal.hint.unwrap();
         assert!(
-            hint.contains("\n  more than 0 MiB, from the branch \"main\""),
+            hint.contains("\n  at least 0 MiB, from the branch \"main\""),
             "{hint}"
         );
         assert!(
@@ -2679,14 +3159,14 @@ pub(crate) mod tests {
             refusal.hint.unwrap()
         };
         let long = Duration::from_secs(600);
-        assert!(!said(u64::MAX, long).contains("more than"));
+        assert!(!said(u64::MAX, long).contains("at least"));
         let short = said(20, long);
         assert!(
-            short.contains("\n  more than 0 MiB, from the branch"),
+            short.contains("\n  at least 0 MiB, from the branch"),
             "{short}"
         );
         assert!(short.contains("000001.json"), "{short}");
-        assert!(said(u64::MAX, Duration::ZERO).contains("\n  more than 0 MiB"));
+        assert!(said(u64::MAX, Duration::ZERO).contains("\n  at least 0 MiB"));
         // It really stops there.
         let folder = open_checked_dir(&case.store(), Path::new("000001")).unwrap();
         let (usage, is_all) = walk_usage_within(&folder, 20, None).unwrap();
@@ -2758,6 +3238,605 @@ pub(crate) mod tests {
         let mut names = Case::names(&case.store());
         names.retain(|name| !name.ends_with(".json"));
         names
+    }
+
+    fn land_copy(case: &Case, name: &str) -> String {
+        use crate::update::tests::git;
+        let layout = &case.spec.layout;
+        let owner = &case.spec.project.worktree_root;
+        let tip = make(case.copy(), name, "new\n");
+        git(
+            owner,
+            &["fetch", "-q", case.copy().to_str().unwrap(), "HEAD"],
+        );
+        git(owner, &["merge", "-q", "--ff-only", &tip]);
+        let mut note = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        note.reviewed_commit = Some(tip.clone());
+        note.reviewed_base = Some(note.base_commit.clone());
+        note.reviewed_branch = Some(note.branch.clone());
+        yards::write_copy_metadata(&layout.copy_meta_file, &note).unwrap();
+        assert_eq!(
+            land::finish_locked(layout, &case.lock)
+                .unwrap()
+                .unwrap()
+                .landed_commit,
+            tip
+        );
+        tip
+    }
+
+    fn recovery_command(tip: &str) -> String {
+        crate::printed::git_here(&format!("branch taken-back-{} {tip}", &tip[..12]))
+    }
+
+    fn rewritten_landing(case: &Case, n: usize, rewrite: &str) -> (String, String) {
+        use crate::update::tests::git;
+        let owner = &case.spec.project.worktree_root;
+        let file = format!("file-{n}");
+        if rewrite == "squash" {
+            make(case.copy(), &format!("first-{n}"), "also new\n");
+        }
+        let tip = land_copy(case, &file);
+        case.leave(What::Ignored);
+        match rewrite {
+            "change" => {
+                fs::write(owner.join(&file), "different\n").unwrap();
+                git(owner, &["commit", "-qam", "Changed", "--amend"]);
+            }
+            "squash" => {
+                git(owner, &["reset", "--soft", "HEAD~2"]);
+                git(owner, &["commit", "-qm", "Together"]);
+            }
+            "reword" => case.change(Change::Rewrite("New words")),
+            _ => unreachable!(),
+        }
+        assert_ne!(git(owner, &["rev-parse", "HEAD"]), tip);
+        let live = land::read_note(&case.spec.layout.copy_meta_file).unwrap();
+        assert_eq!(land::landed_gone(&live).unwrap().last, tip);
+        (tip, case.start())
+    }
+
+    #[test]
+    fn six_changed_amends_warn_before_rotation_and_name_each_actual_deletion() {
+        let case = Case::new();
+        let mut tips = vec![];
+        let mut warned = vec![];
+        for n in 1..=6 {
+            let (tip, news) = rewritten_landing(&case, n, "change");
+            assert!(news.contains(&recovery_command(&tip)), "{news}");
+            tips.push(tip);
+            assert!(
+                !news.contains("does not delete this copy by itself"),
+                "{news}"
+            );
+            assert!(
+                !news.contains("there and 1 entry") && !news.contains("The oldest one goes now"),
+                "{news}"
+            );
+            let left = ids(&case);
+            let last_three: Vec<_> = (n.saturating_sub(MAX_KEPT).max(1)..=n)
+                .map(|i| format!("{i:06}"))
+                .collect();
+            assert_eq!(left, last_three, "{news}");
+            if n > MAX_KEPT + 1 {
+                let id = warned.last().unwrap();
+                assert!(
+                    news.contains(&format!("Sandyard deleted old copy {id}")),
+                    "{news}"
+                );
+                assert!(!case.store().join(id).exists());
+            }
+            if n > MAX_KEPT {
+                let id = &left[0];
+                let lost = &tips[n - MAX_KEPT - 1];
+                assert!(news.contains(&format!("Old copy {id} records")), "{news}");
+                assert!(news.contains(&recovery_command(lost)), "{news}");
+                assert!(
+                    news.contains(&format!("sandyard undo --checkpoint {id}")),
+                    "{news}"
+                );
+                assert!(news.contains("The next start may delete it"), "{news}");
+                warned.push(id.clone());
+            }
+            let mut advice = String::new();
+            let saved = checkpoint_summary(&case.spec.layout, &mut advice)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.may_be_work, left.len() as u64, "{advice}");
+            for tip in tips.iter().rev().take(left.len()) {
+                assert!(advice.contains(tip), "{advice}");
+            }
+        }
+        let news = case.start();
+        assert!(news.contains("Sandyard deleted old copy 000004"), "{news}");
+        assert_eq!(ids(&case), ["000005", "000006"]);
+        assert!(case.start().is_empty());
+    }
+
+    #[test]
+    fn saving_every_landing_does_not_silence_the_next_deletion() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let owner = &case.spec.project.worktree_root;
+        let mut tips = vec![];
+        for n in 1..=4 {
+            let (tip, news) = rewritten_landing(&case, n, "change");
+            if n == 4 {
+                assert!(news.contains("Old copy 000002 records"), "{news}");
+            }
+            tips.push(tip);
+        }
+        for tip in tips {
+            git(
+                owner,
+                &["branch", &format!("taken-back-{}", &tip[..12]), &tip],
+            );
+        }
+        let news = case.start();
+        assert!(news.contains("Sandyard deleted old copy 000002"), "{news}");
+        assert!(!news.contains("taken-back-"), "{news}");
+        assert_eq!(ids(&case), ["000003", "000004"]);
+        assert!(case.start().is_empty());
+    }
+
+    #[test]
+    fn a_new_lost_landing_counts_towards_the_same_limit_the_start_announces() {
+        let case = Case::new();
+        for other in ["b", "c"] {
+            case.leave(What::Ignored);
+            case.change(Change::Branch(other));
+            case.start();
+        }
+        assert_eq!(ids(&case), ["000001", "000002"]);
+        let (tip, news) = rewritten_landing(&case, 3, "change");
+        assert!(
+            news.contains("The oldest one goes now") && news.contains(&tip),
+            "{news}"
+        );
+        assert_eq!(ids(&case), ["000002", "000003"], "{news}");
+        assert!(case.start().is_empty());
+    }
+
+    #[test]
+    fn a_failed_rotation_never_claims_to_have_removed_the_copy() {
+        let case = Case::new();
+        for branch in ["b", "c"] {
+            case.leave(What::Ignored);
+            case.change(Change::Branch(branch));
+            case.start();
+        }
+        case.leave(What::Ignored);
+        case.change(Change::Branch("d"));
+        BROKEN.set(Some(".gone-000001"));
+        let news = case.start();
+        BROKEN.set(None);
+        assert!(
+            !news.contains("goes now") && !news.contains("deleted old copy"),
+            "{news}"
+        );
+        assert_eq!(ids(&case), ["000001", "000002", "000003"]);
+        let news = case.start();
+        assert!(news.contains("The oldest one goes now"), "{news}");
+        assert_eq!(ids(&case), ["000002", "000003"]);
+    }
+
+    #[test]
+    fn an_older_notice_about_work_is_not_a_warning_before_deletion() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let (tip, _) = rewritten_landing(&case, 1, "change");
+        for branch in ["b", "c"] {
+            case.leave(What::Ignored);
+            case.change(Change::Branch(branch));
+            case.start();
+        }
+        // As written by an earlier version, before the owner saved the landing.
+        let path = case.store().join("000001.json");
+        let mut note: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        note.as_object_mut().unwrap().remove("notice");
+        note["told"] = true.into();
+        fs::write(path, serde_json::to_vec(&note).unwrap()).unwrap();
+        git(&case.spec.project.worktree_root, &["branch", "saved", &tip]);
+        let news = case.start();
+        assert!(news.contains("sandyard undo --checkpoint 000001"), "{news}");
+        assert_eq!(ids(&case), ["000001", "000002", "000003"]);
+        let news = case.start();
+        assert!(news.contains("The oldest one goes now"), "{news}");
+        assert_eq!(ids(&case), ["000002", "000003"]);
+    }
+
+    #[test]
+    fn undo_can_displace_an_announced_copy_but_cannot_spend_a_landings_extra_start() {
+        for missing in [false, true] {
+            let case = Case::new();
+            if missing {
+                rewritten_landing(&case, 1, "change");
+            } else {
+                case.leave(What::Ignored);
+                case.change(Change::Branch("b"));
+                case.start();
+            }
+            case.leave(What::Ignored);
+            case.change(Change::Branch("c"));
+            let news = case.start();
+            assert!(news.contains("undo --checkpoint 000001"), "{news}");
+            save(&case, "000003");
+            case.leave(What::Ignored);
+            let (_, news) = undo(&case, Some(3));
+            assert_eq!(news.contains("goes now"), !missing, "{news}");
+            assert_eq!(case.store().join("000001").exists(), missing);
+            if missing {
+                let news = case.start();
+                assert!(
+                    news.contains("Old copy 000001 records") && news.contains("taken-back-"),
+                    "{news}"
+                );
+                assert!(case.store().join("000001").exists());
+                let news = case.start();
+                assert!(news.contains("Sandyard deleted old copy 000001"), "{news}");
+            }
+            assert_eq!(ids(&case), ["000002", "000003", "000004"]);
+        }
+    }
+
+    #[test]
+    fn six_squashes_and_six_reworded_amends_leave_no_lost_landing_in_old_copies() {
+        for rewrite in ["squash", "reword"] {
+            let case = Case::new();
+            for n in 1..=6 {
+                let (tip, news) = rewritten_landing(&case, n, rewrite);
+                assert!(
+                    !news.contains("taken-back-") && !news.contains(&tip),
+                    "{rewrite} {n}: {news}"
+                );
+                assert_eq!(ids(&case).len(), n.min(MAX_KEPT));
+                let mut advice = String::new();
+                let saved = checkpoint_summary(&case.spec.layout, &mut advice)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.may_be_work, 0, "{rewrite} {n}: {advice}");
+                assert!(advice.is_empty(), "{advice}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_branch_since_the_base_can_hold_an_old_landings_tree() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let owner = &case.spec.project.worktree_root;
+        let base = git(owner, &["rev-parse", "HEAD"]);
+        let (tip, _) = rewritten_landing(&case, 1, "change");
+        let tree = git(owner, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let lost = || {
+            let mut advice = String::new();
+            let saved = checkpoint_summary(&case.spec.layout, &mut advice)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.may_be_work,
+                u64::from(advice.contains(&tip)),
+                "{advice}"
+            );
+            !advice.is_empty()
+        };
+        assert!(lost());
+        let unrelated = git(owner, &["commit-tree", &tree, "-m", "Orphan"]);
+        git(owner, &["branch", "unrelated", &unrelated]);
+        assert!(lost());
+        let same = git(
+            owner,
+            &["commit-tree", &tree, "-p", &base, "-m", "New words"],
+        );
+        git(owner, &["tag", "same", &same]);
+        assert!(lost());
+        git(owner, &["branch", "other", &same]);
+        assert!(!lost());
+        git(owner, &["branch", "-D", "other"]);
+        assert!(lost());
+        git(owner, &["tag", "original", &tip]);
+        assert!(!lost());
+    }
+
+    #[test]
+    fn a_missing_project_does_not_turn_an_old_landing_alone_into_work() {
+        let case = Case::new();
+        let (tip, _) = rewritten_landing(&case, 1, "change");
+        let owner = &case.spec.project.worktree_root;
+        let moved = owner.with_file_name("moved");
+        fs::rename(owner, &moved).unwrap();
+        let mut advice = String::new();
+        let saved = checkpoint_summary(&case.spec.layout, &mut advice)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.may_be_work, 0, "{advice}");
+        assert_eq!(saved.no_work[0].id(), "000001");
+        assert!(advice.is_empty(), "{advice}");
+        fs::rename(&moved, owner).unwrap();
+        let saved = checkpoint_summary(&case.spec.layout, &mut advice)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.may_be_work, 1);
+        assert!(advice.contains(&tip), "{advice}");
+    }
+
+    #[test]
+    fn ten_old_copies_share_one_look_at_the_owners_branches() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let owner = &case.spec.project.worktree_root;
+        let layout = &case.spec.layout;
+        let base = git(owner, &["rev-parse", "HEAD"]);
+        let mut tips = vec![];
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            tips.push(land_copy(&case, name));
+            case.leave(What::Commit);
+            case.change(Change::Branch(name));
+            case.start();
+        }
+        assert_eq!(ids(&case).len(), 10);
+        case.start(); // Tell the owner about the last copy too.
+        land::DELIVERY_QUERIES.set(0);
+        assert!(case.start().is_empty());
+        assert_eq!(land::DELIVERY_QUERIES.get(), 0);
+        let mut advice = String::new();
+        let saved = checkpoint_summary(layout, &mut advice).unwrap().unwrap();
+        assert_eq!(saved.old_work.len(), 10);
+        assert_eq!(land::DELIVERY_QUERIES.get(), 1);
+        assert!(advice.is_empty(), "{advice}");
+
+        // Even the copies beyond the first five have their own recovery command.
+        git(owner, &["reset", "-q", "--hard", &base]);
+        for name in ["main", "a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            git(owner, &["branch", "-D", name]);
+        }
+        checkpoint_summary(layout, &mut advice).unwrap();
+        for tip in tips {
+            assert!(advice.contains(&recovery_command(&tip)), "{advice}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_its_own_recovery_command_and_a_bad_landing_is_never_safe() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let layout = &case.spec.layout;
+        let owner = &case.spec.project.worktree_root;
+        let tip = land_copy(&case, "one");
+        save(&case, "000001");
+        case.leave(What::Ignored);
+        case.change(Change::Branch("side"));
+        case.start();
+        git(owner, &["branch", "-D", "main"]);
+        git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+        let mut advice = String::new();
+        let saved = checkpoint_summary(layout, &mut advice).unwrap().unwrap();
+        assert_eq!(saved.may_be_work, 2);
+        assert!(advice.contains("Checkpoint 000001") && advice.contains("Old copy 000002"));
+        assert!(advice.contains(&recovery_command(&tip)));
+
+        // Nothing can be counted for the damaged note. No Git command may use its text.
+        git(owner, &["tag", "kept", &tip]);
+        let file = case.store().join("000002.json");
+        let mut note: CheckpointNote = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        note.meta.landed.as_mut().unwrap().to = "--all".into();
+        fs::write(file, serde_json::to_vec(&note).unwrap()).unwrap();
+        let mut advice = String::new();
+        let saved = checkpoint_summary(layout, &mut advice).unwrap().unwrap();
+        assert_eq!(saved.old_work[0].id(), "000002");
+        assert!(
+            advice.contains("Nobody can tell")
+                && !advice.contains(&crate::printed::git_here("branch")),
+            "{advice}"
+        );
+        assert!(!advice.contains("000001"));
+    }
+
+    #[test]
+    fn a_reset_protects_the_old_copy_until_a_branch_holds_its_landing() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        let owner = &case.spec.project.worktree_root;
+        let layout = &case.spec.layout;
+        git(owner, &["branch", "side"]);
+        let first = land_copy(&case, "one");
+        case.leave(What::Ignored);
+        git(owner, &["switch", "-q", "side"]);
+        case.start();
+        land_copy(&case, "two");
+        git(owner, &["switch", "-q", "main"]);
+        let summary = || {
+            checkpoint_summary(layout, &mut String::new())
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(summary().may_be_work, 0);
+        git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+        assert_eq!(
+            git(&case.store().join("000001"), &["rev-parse", "HEAD"]),
+            first
+        );
+        assert_eq!(summary().may_be_work, 1);
+        let command = recovery_command(&first);
+        let mut advice = String::new();
+        checkpoint_summary(layout, &mut advice).unwrap();
+        assert!(advice.contains(&command), "{advice}");
+
+        // The two newest old copies would normally displace the first.
+        git(owner, &["switch", "-q", "side"]);
+        for other in ["next", "another"] {
+            case.leave(What::Ignored);
+            case.change(Change::Branch(other));
+            case.start();
+        }
+        assert_eq!(ids(&case), ["000001", "000002", "000003"]);
+        git(
+            owner,
+            &command.split_whitespace().skip(1).collect::<Vec<_>>(),
+        );
+        assert_eq!(summary().may_be_work, 0);
+        let news = case.start();
+        assert!(news.contains("Sandyard deleted old copy 000001"), "{news}");
+        assert_eq!(ids(&case), ["000002", "000003"]);
+    }
+
+    #[test]
+    fn repeated_undo_does_not_keep_a_copy_without_the_missing_landing() {
+        use crate::update::tests::git;
+        for still_in_copy in [false, true] {
+            let case = Case::new();
+            save(&case, "000001");
+            let tip = land_copy(&case, "one");
+            if !still_in_copy {
+                undo(&case, None);
+                assert_eq!(ids(&case), ["000001"]);
+            }
+            let owner = &case.spec.project.worktree_root;
+            git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+            let (_, text) = undo(&case, None);
+            assert_eq!(
+                text.contains("holds 1 commit that had landed"),
+                still_in_copy
+            );
+            assert!(
+                text.contains(&format!("branch taken-back-{} {tip}", &tip[..12])),
+                "{text}"
+            );
+            undo(&case, None);
+            if still_in_copy {
+                assert_eq!(ids(&case), ["000001", "000002"]);
+                assert!(case.store().join("000002/one").exists());
+            } else {
+                assert_eq!(ids(&case), ["000001"]);
+            }
+            let note = land::read_note(&case.spec.layout.copy_meta_file).unwrap();
+            assert_eq!(land::landed_gone(&note).unwrap().last, tip);
+        }
+    }
+
+    fn check_recovery(case: &Case, tip: &str) {
+        use crate::update::tests::git;
+        let note = land::read_note(&case.spec.layout.copy_meta_file).unwrap();
+        assert_eq!(note.landed.as_ref().unwrap().to, tip);
+        let lost = land::landed_gone(&note).unwrap();
+        let command = recovery_command(tip);
+        assert_eq!(lost.way_back().as_deref(), Some(command.as_str()));
+        git(
+            &case.spec.project.worktree_root,
+            &command.split_whitespace().skip(1).collect::<Vec<_>>(),
+        );
+        assert_eq!(land::landed_gone(&note), None);
+    }
+
+    #[test]
+    fn undo_across_an_owner_commit_keeps_the_later_landing() {
+        use crate::update::tests::git;
+        for after_start in [false, true] {
+            let case = Case::new();
+            let owner = &case.spec.project.worktree_root;
+            let base = git(owner, &["rev-parse", "HEAD"]);
+            let first = land_copy(&case, "one");
+            if !after_start {
+                save(&case, "000001");
+            }
+            let mine = make(owner, "mine", "mine\n");
+            case.start();
+            if after_start {
+                save(&case, "000001");
+            }
+            let last = land_copy(&case, "two");
+            assert_eq!(undo(&case, None).0, "000001");
+            assert_eq!(
+                git(case.copy(), &["rev-parse", "HEAD"]),
+                if after_start { mine } else { first }
+            );
+            git(owner, &["reset", "-q", "--hard", &base]);
+            check_recovery(&case, &last);
+        }
+    }
+
+    #[test]
+    fn undo_after_a_partial_reset_or_amend_recovers_the_saved_landing() {
+        use crate::update::tests::git;
+        for amend in [false, true] {
+            let case = Case::new();
+            let owner = &case.spec.project.worktree_root;
+            make(case.copy(), "one", "one\n");
+            land_copy(&case, "two");
+            let last = land_copy(&case, "three");
+            save(&case, "000001");
+            if amend {
+                git(owner, &["commit", "-q", "--amend", "-m", "amended"]);
+            } else {
+                git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+            }
+            // A start can put the missing commit back into the copy for the agent.
+            let scratch = owner.with_file_name("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            crate::update::update_copy(&case.spec, &scratch, &mut |_| Ok(()), &mut |_| {}).unwrap();
+            if amend {
+                land_copy(&case, "four");
+            }
+            assert_eq!(undo(&case, Some(1)).0, "000001");
+            assert_eq!(git(case.copy(), &["rev-parse", "HEAD"]), last);
+            check_recovery(&case, &last);
+        }
+    }
+
+    #[test]
+    fn undo_as_printed_on_a_branch_switch_keeps_the_right_landing() {
+        use crate::update::tests::git;
+        for (independent, aside) in [(true, false), (true, true), (false, false)] {
+            let case = Case::new();
+            let owner = &case.spec.project.worktree_root;
+            if independent {
+                git(owner, &["branch", "side"]);
+            }
+            let first = land_copy(&case, "one");
+            case.leave(What::Ignored);
+            if independent {
+                git(owner, &["switch", "-q", "side"]);
+            } else {
+                git(owner, &["switch", "-qc", "side"]);
+                make(owner, "mine", "mine\n");
+            }
+            let news = case.start();
+            assert!(news.contains("sandyard undo --checkpoint 000001"), "{news}");
+            let second = land_copy(&case, "two");
+            if aside {
+                case.leave(What::Ignored);
+            }
+            git(owner, &["switch", "-q", "main"]);
+            assert_eq!(undo(&case, Some(1)).0, "000001");
+            assert_eq!(git(case.copy(), &["rev-parse", "HEAD"]), first);
+            assert!(!case.store().join("000001").exists());
+            git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+            git(owner, &["branch", "-D", "side"]);
+            check_recovery(&case, if independent { &first } else { &second });
+            if aside {
+                let file = case.store().join("000002.json");
+                let note: CheckpointNote =
+                    serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                assert!(note.aside);
+                assert_eq!(note.meta.landed.as_ref().unwrap().to, second);
+                let gone = land::landed_gone(&note.meta).unwrap();
+                assert_eq!(gone.way_back().unwrap(), recovery_command(&second));
+            } else {
+                assert!(ids(&case).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn undo_keeps_a_later_landing_on_the_same_line_of_history() {
+        let case = Case::new();
+        land_copy(&case, "one");
+        save(&case, "000001");
+        let tip = land_copy(&case, "two");
+        undo(&case, None);
+        let note = yards::read_copy_metadata(&case.spec.layout.copy_meta_file).unwrap();
+        assert_eq!(note.landed.unwrap().to, tip);
     }
 
     /// 0.4 notes a landing without a word about the disk. One wait is enough for it, in `undo` and in a
@@ -2879,6 +3958,68 @@ pub(crate) mod tests {
         assert_eq!(names, ["000001", "000001.json", "000002", "000002.json"]);
     }
 
+    #[test]
+    fn a_cleanup_error_names_the_finished_undo_and_the_copy_kept() {
+        let case = Case::new();
+        save(&case, "000001");
+        let saved = files(case.copy());
+        fs::write(case.copy().join("draft"), "new work").unwrap();
+        let present = files(case.copy());
+        let note = case.store().join("000001.json");
+        let first = case.store().join(".tmp-000001.json");
+        let e = undo_until(&case, None, &mut |step| {
+            if matches!(step, Step::Noted) {
+                fs::rename(&note, &first).unwrap();
+                FAIL_NOTE_LOOKUP.set(true);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(e.message.contains("Input/output error"), "{e}");
+        assert_eq!(files(case.copy()), saved);
+        assert_eq!(files(&case.store().join("000002")), present);
+        assert!(first.is_file());
+        assert!(e.message.starts_with("Restored checkpoint 000001"), "{e}");
+        assert!(e.message.contains("undo --checkpoint 000002"), "{e}");
+        assert!(e.message.contains("Cleanup failed"), "{e}");
+    }
+
+    #[test]
+    fn a_finished_undo_does_not_look_up_another_complete_checkpoint_again() {
+        let case = Case::new();
+        save(&case, "000001");
+        case.leave(What::Ignored);
+        let old = files(case.copy());
+        case.change(Change::Rewrite("Again"));
+        case.start();
+        assert_eq!(ids(&case), ["000001", "000002"]);
+
+        let undone = undo_until(&case, None, &mut |step| {
+            if matches!(step, Step::Noted) {
+                FAIL_NOTE_LOOKUP.set(true);
+            }
+            Ok(())
+        });
+        assert_eq!(files(case.copy()), old);
+        let undone = undone.unwrap();
+        assert_eq!(undone.id, "000002");
+        assert!(
+            undone
+                .text(&case.spec.layout.yard_id)
+                .starts_with("Restored ")
+        );
+        assert_eq!(ids(&case), ["000001"]);
+
+        // The same lookup is needed for an interrupted save, and its failure must be reported.
+        let note = case.store().join("000001.json");
+        let first = case.store().join(".tmp-000001.json");
+        fs::rename(&note, &first).unwrap();
+        let e = cleanup_interrupted(&case.spec.layout, &case.lock).unwrap_err();
+        assert!(e.message.contains("Input/output error"), "{e}");
+        assert!(first.exists() && case.store().join("000001").exists());
+        fs::rename(first, note).unwrap();
+    }
+
     /// The start has told the owner to run `undo`, and in the same run the agent has made a commit.
     #[test]
     fn undo_of_an_old_copy_deletes_nothing_of_the_present_one() {
@@ -2896,11 +4037,13 @@ pub(crate) mod tests {
         assert_eq!(files(case.copy()), old);
         assert_eq!(ids(&case), ["000002"]);
         assert_eq!(files(&case.store().join("000002")), present);
-        let kept = "The copy that was there is kept, because it holds 1 commit not landed and 1 file new \
+        let kept = "The copy that was there is kept, because it holds 1 commit since the saved base and 1 file new \
                     and not committed. To get it back, run `sandyard undo --checkpoint 000002`.\n";
         assert!(text.ends_with(kept), "{text}");
         // It can be somebody's work, so `delete` asks.
-        let saved = checkpoint_summary(&case.spec.layout).unwrap().unwrap();
+        let saved = checkpoint_summary(&case.spec.layout, &mut String::new())
+            .unwrap()
+            .unwrap();
         assert_eq!((saved.all, saved.may_be_work), (1, 1));
 
         // Without the number nothing comes back, and the message gives it. With it the two change again.
@@ -2924,6 +4067,24 @@ pub(crate) mod tests {
         let (_, text) = undo(&case, None);
         assert!(!text.contains("kept, because"), "{text}");
         assert!(ids(&case).is_empty());
+    }
+
+    #[test]
+    fn another_undo_dates_the_work_count_saved_by_an_older_version() {
+        let case = Case::new();
+        save(&case, "000001");
+        make(case.copy(), "work", "of the agent\n");
+        undo(&case, None);
+        // Older notes stored these words, which a later landing can make untrue.
+        let name = case.store().join("000002.json");
+        let note = fs::read_to_string(&name).unwrap();
+        assert!(note.contains("1 commit since the saved base"));
+        fs::write(&name, note.replace("since the saved base", "not landed")).unwrap();
+        let (_, text) = undo(&case, None);
+        assert!(
+            text.contains("1 commit not landed when it was kept"),
+            "{text}"
+        );
     }
 
     /// A checkpoint of the owner stays what `undo` takes, however often. Each copy that it takes away is
@@ -2955,8 +4116,8 @@ pub(crate) mod tests {
             assert!(!text.contains("goes now"), "{text}");
             for older in 0..round {
                 let way = format!(
-                    "An old copy from the branch \"main\", with 1 file new and not committed, is kept \
-                     too. To get it back, run `sandyard undo --checkpoint {:06}`.\n",
+                    "There is also an old copy from the branch \"main\", with 1 file new and not committed \
+                     when it was kept. To get it back, run `sandyard undo --checkpoint {:06}`.\n",
                     older + 2
                 );
                 assert!(text.contains(&way), "{text}");
@@ -3042,8 +4203,8 @@ pub(crate) mod tests {
         save(&case, "000002");
         let (id, text) = undo(&case, None);
         assert_eq!(id, "000002");
-        let way = "An old copy from the branch \"main\", with 1 commit that no branch names, is kept \
-                   too. To get it back, run `sandyard undo --checkpoint 000001`.\n";
+        let way = "There is also an old copy from the branch \"main\", with 1 commit that no branch \
+                   names. To get it back, run `sandyard undo --checkpoint 000001`.\n";
         assert!(text.ends_with(way), "{text}");
         case.leave(What::Ignored);
         case.change(Change::Rewrite("Third"));
@@ -3070,8 +4231,8 @@ pub(crate) mod tests {
         fs::write(case.copy().join("draft"), "not committed\n").unwrap();
         let present = files(case.copy());
         undo(&case, None);
-        let holds =
-            "from the branch \"main\", with 1 commit not landed and 1 file new and not committed";
+        let holds = "from the branch \"main\", with 1 commit since the saved base and 1 file new and \
+                     not committed when it was kept";
         let place = case.store().join("000002");
         let said = |way: &str| {
             format!(
@@ -3097,7 +4258,9 @@ pub(crate) mod tests {
         }
         assert_eq!(ids(&case), ["000001", "000002", "000005", "000006"]);
         assert_eq!(files(&place), present);
-        let saved = checkpoint_summary(layout).unwrap().unwrap();
+        let saved = checkpoint_summary(layout, &mut String::new())
+            .unwrap()
+            .unwrap();
         let named: Vec<_> = saved.old_work.iter().map(Kept::named).collect();
         assert_eq!(named, [format!("000002, an old copy {holds}")]);
 
@@ -3105,7 +4268,10 @@ pub(crate) mod tests {
         let name = case.store().join("000002.json");
         let note = fs::read_to_string(&name).unwrap();
         fs::write(&name, note.replace(",\"told\":true", "")).unwrap();
-        assert_eq!(case.start(), said("run `git switch main` and then "));
+        assert_eq!(
+            case.start(),
+            said("run `git switch --no-overwrite-ignore main` and then ")
+        );
         assert_eq!(fs::read_to_string(&name).unwrap(), note);
         case.change(Change::Branch("main"));
         let (id, _) = undo(&case, Some(2));
@@ -3129,7 +4295,13 @@ pub(crate) mod tests {
         // The control: what each lock of the yard does, and what `delete` reads.
         finish_exchange(layout).unwrap();
         assert_eq!(kept_copies(layout).unwrap().len(), 1);
-        assert_eq!(checkpoint_summary(layout).unwrap().unwrap().may_be_work, 1);
+        assert_eq!(
+            checkpoint_summary(layout, &mut String::new())
+                .unwrap()
+                .unwrap()
+                .may_be_work,
+            1
+        );
         assert_eq!(now(), before);
 
         let undo_it = || drop(undo(&case, Some(2)));
@@ -3172,11 +4344,16 @@ pub(crate) mod tests {
             }
         }
         let long = Duration::from_secs(600);
+        // Even a walk that reached its limit on the very last entry is partial.
+        let mut exact = Counting::new(201, long);
+        let partial = exact.size(dir.path(), "000001", 1).unwrap();
+        assert!(partial.starts_with("at least "), "{partial}");
+        assert_eq!(exact.entries, 0);
         let mut counting = Counting::new(300, long);
         let mut left = vec![];
         for (id, more) in [("000001", 2), ("000002", 1)] {
             let size = counting.size(dir.path(), id, more).unwrap();
-            assert!(size.starts_with("more than "), "{size}");
+            assert!(size.starts_with("at least "), "{size}");
             left.push(counting.entries);
         }
         assert_eq!(left, [150, 0]);
@@ -3184,7 +4361,7 @@ pub(crate) mod tests {
         let mut counting = Counting::new(1000, long);
         for (id, more) in [("000001", 2), ("000002", 1)] {
             let size = counting.size(dir.path(), id, more).unwrap();
-            assert!(!size.contains("more than"), "{size}");
+            assert!(!size.contains("at least"), "{size}");
         }
         assert_eq!(counting.entries, 1000 - 2 * 201);
     }
@@ -3192,21 +4369,28 @@ pub(crate) mod tests {
     /// A new old copy with work does not count, so it pushes none of the two others out and none is next.
     #[test]
     fn an_old_copy_with_work_takes_no_place() {
-        let kept = |id: &str, commits| Kept {
-            id: id.into(),
-            branch: "main".into(),
-            base: String::new(),
-            holds: Holds::new(commits, &[b"x".to_vec()], &[]),
-            aside: false,
+        let case = Case::new();
+        let keep = |branch, what| {
+            case.leave(what);
+            case.change(Change::Branch(branch));
+            case.start()
         };
-        let others = [kept("000001", 0), kept("000002", 1), kept("000003", 0)];
-        let ids = |new: u64| {
-            let (gone, next) = rotation(&kept("000004", new).holds, &others);
-            let gone: Vec<_> = gone.into_iter().map(Kept::id).collect();
-            (gone, next.map(Kept::id))
-        };
-        assert_eq!(ids(1), (vec![], None));
-        assert_eq!(ids(0), (vec!["000001"], Some("000003")));
+        keep("b", What::Ignored);
+        keep("c", What::Commit);
+        let news = keep("d", What::Ignored);
+        assert!(news.contains("undo --checkpoint 000001"), "{news}");
+        let news = keep("e", What::Commit);
+        assert!(
+            !news.contains("goes now") && !news.contains("takes the place"),
+            "{news}"
+        );
+        assert_eq!(ids(&case), ["000001", "000002", "000003", "000004"]);
+        let news = keep("f", What::Ignored);
+        assert!(
+            news.contains("goes now") && news.contains("undo --checkpoint 000003"),
+            "{news}"
+        );
+        assert_eq!(ids(&case), ["000002", "000003", "000004", "000005"]);
     }
 
     /// Of several new ones each is told, and the start goes on when the note cannot be marked.
@@ -3266,6 +4450,59 @@ pub(crate) mod tests {
         assert_eq!(ids(&case), ["000001"]);
     }
 
+    #[test]
+    fn an_interrupted_undo_restores_the_admissions_of_the_copy_in_place() {
+        use sha2::{Digest, Sha256};
+        let digest = |text: &str| format!("{:x}", Sha256::digest(text));
+        let mut restored = None;
+        for step in [Step::Noted, Step::Duplicated, Step::Exchanged] {
+            let case = Case::new();
+            let layout = &case.spec.layout;
+            fs::write(case.copy().join("sample"), "A").unwrap();
+            save(&case, "000001");
+            let path = case.store().join("000001.json");
+            let mut note: CheckpointNote =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            note.admitted.insert("sample".into(), vec![digest("A")]);
+            fs::write(path, serde_json::to_vec(&note).unwrap()).unwrap();
+            fs::write(case.copy().join("sample"), "B").unwrap();
+            let record = serde_json::json!({"sample": [digest("B")]});
+            let path = case.copy().with_extension("admitted");
+            fs::write(&path, record.to_string()).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+            let ends = std::panic::AssertUnwindSafe(|| {
+                undo_until(&case, None, &mut |at| match at == step {
+                    true => std::panic::resume_unwind(Box::new("killed")),
+                    false => Ok(()),
+                })
+            });
+            assert!(std::panic::catch_unwind(ends).is_err());
+            if step == Step::Exchanged {
+                BROKEN.set(Some("admitted"));
+                let cleanup = cleanup_interrupted(layout, &case.lock);
+                BROKEN.set(None);
+                let refusal = cleanup.unwrap_err();
+                assert!(
+                    refusal.message.contains("Input/output error"),
+                    "{refusal:?}"
+                );
+                let before = admit::read_admissions(layout).unwrap();
+                assert_eq!(before["sample"], [digest("B")]);
+            }
+            cleanup_interrupted(layout, &case.lock).unwrap();
+            let expected = if step == Step::Duplicated { "B" } else { "A" };
+            let sample = fs::read_to_string(case.copy().join("sample")).unwrap();
+            assert_eq!(sample, expected);
+            let records = admit::read_admissions(layout).unwrap();
+            assert!(records["sample"].contains(&digest(expected)), "{step:?}");
+            if step == Step::Noted {
+                restored = Some(records);
+            } else if step == Step::Exchanged {
+                assert_eq!(Some(records), restored);
+            }
+        }
+    }
+
     /// `undo` ends at each step, as after a kill. Then the next lock finishes it: each of the two copies is
     /// there once, and whole.
     #[test]
@@ -3307,14 +4544,18 @@ pub(crate) mod tests {
         make(case.copy(), "work", "of the agent\n");
         fs::write(case.copy().join("draft"), "not committed\n").unwrap();
         let taken = files(case.copy());
+        kill_after_exchange(&case, None);
+        (case, taken)
+    }
+
+    fn kill_after_exchange(case: &Case, asked: Option<u64>) {
         let ends = std::panic::AssertUnwindSafe(|| {
-            undo_until(&case, None, &mut |at| match at {
+            undo_until(case, asked, &mut |at| match at {
                 Step::Exchanged => std::panic::resume_unwind(Box::new("killed")),
                 _ => Ok(()),
             })
         });
         assert!(std::panic::catch_unwind(ends).is_err());
-        (case, taken)
     }
 
     /// Every lock does this first. Here it ends after so many changes on the disk. Returns whether it did.
@@ -3516,14 +4757,14 @@ pub(crate) mod tests {
             assert_eq!(files(&next), taken);
 
             let Case { spec, lock, .. } = case;
-            drop(lock);
+            yards::tests::release(lock);
             let id = Some(&spec.layout.yard_id);
             let lock = || yards::lock_existing_yard(&spec.paths, &spec.project, None, id);
             assert_eq!(lock().map(|_| ()).unwrap_err().message, text);
             assert_eq!(files(&next), taken);
             // The control: when nothing is in the way, the same lock finishes it.
             fs::remove_dir(&strange).unwrap();
-            lock().unwrap();
+            yards::tests::once_free(lock);
             assert!(!next.exists() && store.join("000002.json").exists());
             assert_eq!(files(&strange), taken);
         }
@@ -3561,10 +4802,86 @@ pub(crate) mod tests {
                     "{refusal:?}"
                 );
             }
-            case.lock = start().unwrap().1;
+            case.lock = yards::tests::once_free(start).1;
             assert!(!mark.exists());
             is_kept_once(&case, &taken);
         }
+    }
+
+    #[test]
+    fn a_failed_removal_of_the_restored_copy_is_retried_before_rotation() {
+        let case = Case::new();
+        for branch in ["b", "c"] {
+            case.leave(What::Ignored);
+            case.change(Change::Branch(branch));
+            case.start();
+        }
+        case.leave(What::Ignored);
+        case.change(Change::Branch("b"));
+        kill_after_exchange(&case, Some(2));
+        let layout = &case.spec.layout;
+        let back = waiting(layout, &layout.copy_dir, BACK).unwrap();
+        BROKEN.set(Some(".gone-000002"));
+        let failed = finish_exchange(layout);
+        BROKEN.set(None);
+        assert!(failed.unwrap_err().message.contains("Input/output error"));
+        assert_eq!(fs::read_to_string(&back).unwrap(), "000002");
+
+        let path = case.store().join("000002.json");
+        let note = fs::read(&path).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(finish_exchange(layout).unwrap_err().message.contains("EOF"));
+        assert_eq!(fs::read_to_string(&back).unwrap(), "000002");
+        fs::write(&path, note).unwrap();
+        cleanup_interrupted(layout, &case.lock).unwrap();
+        case.start();
+        assert!(!back.exists());
+        assert_eq!(ids(&case), ["000001", "000003"]);
+    }
+
+    /// Taking a kept copy back leaves a BACK note as well as the work that it displaced.
+    #[test]
+    fn an_error_looking_up_back_keeps_the_displaced_copy_once() {
+        let (mut case, restored) = killed_undo();
+        is_kept_once(&case, &restored);
+        fs::write(case.copy().join("later"), "another draft").unwrap();
+        let displaced = files(case.copy());
+        kill_after_exchange(&case, Some(2));
+
+        let layout = case.spec.layout.clone();
+        let back = waiting(&layout, &layout.copy_dir, BACK).unwrap();
+        let store = case.store();
+        let whole = || {
+            assert_eq!(files(&layout.copy_dir), restored);
+            let places = [next_copy(&layout), store.join("000003")];
+            let copies = places.iter().filter(|p| p.exists()).map(|p| files(p));
+            assert_eq!(copies.collect::<Vec<_>>(), std::slice::from_ref(&displaced));
+        };
+        assert_eq!(fs::read_to_string(&back).unwrap(), "000002");
+        whole();
+        BROKEN.set(Some(BACK));
+        let cleaned = cleanup_interrupted(&layout, &case.lock);
+        whole();
+        yards::tests::release(case.lock);
+        let id = Some(&layout.yard_id);
+        let start = || yards::acquire_yard(&case.spec.paths, &case.spec.project, None, id);
+        let started = start().map(|_| ());
+        BROKEN.set(None);
+        for refusal in [cleaned.unwrap_err(), started.unwrap_err()] {
+            assert!(
+                refusal.message.contains("Input/output error"),
+                "{refusal:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&back).unwrap(), "000002");
+        assert_eq!(files(&store.join("000002")), restored);
+        whole();
+        case.lock = yards::tests::once_free(start).1;
+        cleanup_interrupted(&layout, &case.lock).unwrap();
+        assert!(!back.exists());
+        assert_eq!(ids(&case), ["000001", "000003"]);
+        assert_eq!(kept_copies(&layout).unwrap().len(), 1);
+        whole();
     }
 
     /// The note of the new copy waits under both names, and 0.4 itself leaves it under the former one.
@@ -3635,6 +4952,63 @@ pub(crate) mod tests {
         }
         fs::remove_dir_all(&strange).unwrap();
         is_kept_once(&case, &taken);
+    }
+
+    /// A yard that is deleted takes its last number with it. A new yard of the same name goes on
+    /// above it, so that a command from an old message never meets another checkpoint.
+    #[test]
+    fn a_new_yard_of_the_same_name_never_gives_a_number_again() {
+        let case = Case::new();
+        let layout = &case.spec.layout;
+        let store = File::from(ensure_private_dir(&case.store()).unwrap().into_fd());
+        let before = last_number(layout).unwrap();
+        let id = format_id(before + 3);
+        take_new_number(layout, &store, &id).unwrap();
+        let all = above_all_yards(&layout.yard_dir).unwrap().join(ALL_NUMBERS);
+        assert_eq!(fs::read_to_string(&all).unwrap(), id);
+        // The yard is gone with its own number, and its name is free again.
+        fs::remove_file(layout.yard_dir.join(LAST_NUMBER)).unwrap();
+        assert_eq!(last_number(layout).unwrap(), before + 3);
+        // A lower number of another yard does not take it back.
+        take_new_number(layout, &store, &format_id(1)).unwrap();
+        assert_eq!(fs::read_to_string(&all).unwrap(), id);
+        // The control: without the last number of all yards it would begin anew.
+        fs::remove_file(&all).unwrap();
+        fs::remove_file(layout.yard_dir.join(LAST_NUMBER)).unwrap();
+        assert_eq!(last_number(layout).unwrap(), 0);
+    }
+
+    /// After the exchange nothing needs the lock of all yards: another command that holds it does
+    /// not stop the old copy from taking its place. The number of all yards was raised before.
+    #[test]
+    fn the_old_copy_takes_its_place_while_another_command_holds_all_yards() {
+        let (case, taken) = killed_undo();
+        let layout = &case.spec.layout;
+        let yards = layout.yard_dir.parent().unwrap();
+        let done = yards::under_the_lock_of_all_yards(yards, |_| finish_exchange(layout));
+        done.unwrap();
+        is_kept_once(&case, &taken);
+        let all = above_all_yards(&layout.yard_dir).unwrap().join(ALL_NUMBERS);
+        assert_eq!(fs::read_to_string(&all).unwrap(), "000002");
+        // The control: a step that raises the number waits for the same lock, and is refused.
+        let raise = |_: &File| raise_all_numbers_to(&layout.yard_dir, 3);
+        let refused = yards::under_the_lock_of_all_yards(yards, raise);
+        let refused = refused.unwrap_err();
+        let busy = crate::types::RefusalKind::YardBusy;
+        assert_eq!(refused.kind, busy, "{refused}");
+    }
+
+    /// A damaged last number says what to do.
+    #[test]
+    fn a_damaged_last_number_says_what_to_do() {
+        let case = Case::new();
+        let layout = &case.spec.layout;
+        let all = above_all_yards(&layout.yard_dir).unwrap().join(ALL_NUMBERS);
+        fs::write(&all, "not a number").unwrap();
+        fs::set_permissions(&all, Permissions::from_mode(0o600)).unwrap();
+        let refusal = last_number(layout).unwrap_err();
+        let hint = refusal.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("six digits"), "{refusal:?}");
     }
 
     /// Neither the copies change places nor a number is taken while 0.4 would still go on. Here the
@@ -3763,6 +5137,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_prints_the_whole_command_for_a_delivery_in_a_quoted_project() {
+        use crate::update::tests::git;
+        let case = Case::new();
+        save(&case, "000001");
+        let owner = &case.spec.project.worktree_root;
+        let tip = make(owner, "draft", "first\n");
+        git(case.copy(), &["fetch", "-q", owner.to_str().unwrap(), &tip]);
+        let path = &case.spec.layout.copy_meta_file;
+        let mut note = land::read_note(path).unwrap();
+        note.offers.push(tip.clone());
+        yards::write_copy_metadata(path, &note).unwrap();
+        git(owner, &["reset", "-q", "--hard", "HEAD^"]);
+        let other = owner.with_file_name(format!("a's {}", "x".repeat(210)));
+        symlink(owner, &other).unwrap();
+        crate::printed::in_project_path(&other, || {
+            let branch = format!("delivered-{}", &tip[..12]);
+            let command = crate::printed::git_here(&format!("branch {branch} {tip}"));
+            let (_, text) = undo(&case, None);
+            assert!(text.contains(&format!("`{command}`")), "{text}");
+        });
+    }
+
+    #[test]
+    fn undo_delivery_advice_is_bounded_escaped_and_unknown_in_an_older_reply() {
+        let yard = YardId::new("one").unwrap();
+        let lines = vec!["advice\n\u{1b}after".to_owned(); crate::work::MAX_PLACES + 1];
+        let answer = Undone {
+            id: "000001".into(),
+            deliveries: Some(delivery_advice(&lines)),
+            old_copy: None,
+            finished: None,
+            kept: None,
+            others: vec![],
+            present: None,
+        };
+        let text = answer.text(&yard);
+        assert_eq!(text.matches("advice").count(), crate::work::MAX_PLACES);
+        assert!(text.contains("1 more delivery not shown"), "{text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains("advice\n"),
+            "{text}"
+        );
+        let mut old = serde_json::to_value(answer).unwrap();
+        old.as_object_mut().unwrap().remove("deliveries").unwrap();
+        let old: Undone = serde_json::from_value(old).unwrap();
+        assert!(
+            old.text(&yard)
+                .contains("could not check the previous copy")
+        );
+    }
+
+    #[test]
     fn undo_without_number_pins_chosen_checkpoint_before_waiting() {
         let case = Case::new();
         save(&case, "000001");
@@ -3792,6 +5218,7 @@ pub(crate) mod tests {
                 let chosen = choose(&layout, copy_name, &meta, seq)?;
                 Ok(Undone {
                     id: chosen.id,
+                    deliveries: Some(vec![]),
                     old_copy: None,
                     finished: None,
                     kept: None,

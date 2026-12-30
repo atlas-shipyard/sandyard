@@ -11,9 +11,12 @@ use helpers::locks::wait_until_lock_free;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -24,17 +27,42 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use sandyard::conda::{PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION};
-use sandyard::nono::{NONO_BINARY_SHA256, NONO_REQUIRED_VERSION};
+use sandyard::check::check_supported_system;
+use sandyard::conda::{
+    PIXI_AARCH64_BINARY_SHA256, PIXI_ARCHIVE_NAME, PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION,
+    PIXI_X86_64_BINARY_SHA256,
+};
+use sandyard::nono::{
+    NONO_AARCH64_BINARY_SHA256, NONO_ARCHIVE_NAME, NONO_BINARY_SHA256, NONO_REQUIRED_VERSION,
+    NONO_X86_64_BINARY_SHA256,
+};
+use sandyard::types::ProbeStatus;
 use sandyard::wall::open_root_dir;
 use tempfile::TempDir;
 
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 const ARCHIVE: &str = "sandyard-x86_64-linux.tar.gz";
+#[cfg(target_arch = "aarch64")]
+const HOST_ARCH: &str = "aarch64";
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_ARCH: &str = "x86_64";
+#[cfg(target_arch = "aarch64")]
+const RELEASE_ARCHIVE: &str = "sandyard-aarch64-linux.tar.gz";
+#[cfg(not(target_arch = "aarch64"))]
+const RELEASE_ARCHIVE: &str = "sandyard-x86_64-linux.tar.gz";
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 fn script(name: &str) -> PathBuf {
     Path::new(SOURCE).join("packaging").join(name)
+}
+
+/// Returns the installer script for this run: `SANDYARD_TEST_INSTALLER` when set (used by the
+/// Arm64 trial runner to pass the verified trial installer), otherwise `packaging/install.sh`.
+fn installer_script() -> PathBuf {
+    std::env::var_os("SANDYARD_TEST_INSTALLER")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| script("install.sh"))
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -128,7 +156,7 @@ impl Home {
 
     fn installer(&self) -> Command {
         let mut command = self.command("/bin/sh");
-        command.arg(script("install.sh"));
+        command.arg(installer_script());
         command
     }
     fn fake_nono(&self) -> PathBuf {
@@ -292,14 +320,108 @@ fn programs(folder: &Path, version: &str) -> PathBuf {
     programs
 }
 
-fn pack(out: &Path, programs: &Path) -> PathBuf {
+fn pack_pc(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
     ok(Command::new("/bin/sh")
         .arg(script("archive.sh"))
         .args([out, programs])
-        .env("SOURCE_DATE_EPOCH", "1700000000")
+        .env("SOURCE_DATE_EPOCH", epoch)
         .output()
         .unwrap());
     out.join(ARCHIVE)
+}
+
+/// Packs an Arm64 test archive directly in the test (without loosening `archive.sh`, which forbids
+/// prebuilt `--arm64-trial` programs and rejects Arm64 binaries in PC mode).
+fn pack_arm64_archive_in_test(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
+    fs::create_dir_all(out).unwrap();
+    let stage = tempfile::tempdir_in(out).unwrap();
+    let stage_path = stage.path();
+    let source = Path::new(SOURCE);
+    fs::copy(source.join("LICENSE"), stage_path.join("LICENSE")).unwrap();
+    fs::copy(source.join("README.md"), stage_path.join("README.md")).unwrap();
+    ok(Command::new("/usr/bin/python3")
+        .arg(script("licences.py"))
+        .arg(stage_path.join("THIRD-PARTY-LICENSES.txt"))
+        .arg(source)
+        .args(["--target", "aarch64-unknown-linux-gnu"])
+        .output()
+        .unwrap());
+    fs::write(
+        stage_path.join("nono-needed"),
+        format!("{NONO_REQUIRED_VERSION} {NONO_AARCH64_BINARY_SHA256}\n"),
+    )
+    .unwrap();
+    fs::write(
+        stage_path.join("pixi-needed"),
+        format!("{PIXI_REQUIRED_VERSION} {PIXI_AARCH64_BINARY_SHA256}\n"),
+    )
+    .unwrap();
+    for name in ["sandyard", "sandyard-wall"] {
+        fs::copy(programs.join(name), stage_path.join(name)).unwrap();
+        fs::set_permissions(stage_path.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for name in [
+        "LICENSE",
+        "README.md",
+        "THIRD-PARTY-LICENSES.txt",
+        "nono-needed",
+        "pixi-needed",
+    ] {
+        fs::set_permissions(stage_path.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let archive_name = "sandyard-aarch64-linux.tar.gz";
+    let tar_path = stage_path.join("archive.tar");
+    ok(Command::new("/usr/bin/tar")
+        .current_dir(stage_path)
+        .args([
+            "--format=gnu",
+            "--owner=0",
+            "--group=0",
+            "--numeric-owner",
+            &format!("--mtime=@{epoch}"),
+            "-cf",
+        ])
+        .arg(&tar_path)
+        .args([
+            "LICENSE",
+            "README.md",
+            "THIRD-PARTY-LICENSES.txt",
+            "nono-needed",
+            "pixi-needed",
+            "sandyard",
+            "sandyard-wall",
+        ])
+        .output()
+        .unwrap());
+    let gzipped = Command::new("/usr/bin/gzip")
+        .args(["-n", "-9", "-c"])
+        .arg(&tar_path)
+        .output()
+        .unwrap();
+    assert!(gzipped.status.success(), "{gzipped:?}");
+    let archive = out.join(archive_name);
+    fs::write(&archive, gzipped.stdout).unwrap();
+    fs::write(
+        checksum_file(&archive),
+        format!("{}  {archive_name}\n", sha256(&archive)),
+    )
+    .unwrap();
+    archive
+}
+
+fn pack_at(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
+    #[cfg(target_arch = "aarch64")]
+    {
+        pack_arm64_archive_in_test(out, programs, epoch)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pack_pc(out, programs, epoch)
+    }
+}
+
+fn pack(out: &Path, programs: &Path) -> PathBuf {
+    pack_at(out, programs, "1700000000")
 }
 
 fn pack_tool_archive(archive: &Path, tool_bin: &Path, tool_name: &str, member: &str) {
@@ -414,7 +536,7 @@ fn the_same_commit_gives_the_same_archive() {
     let home = Home::new();
     let base = home.base();
     let programs_a = programs(&base, "a");
-    let first = fs::read(pack(&base.join("one"), &programs_a)).unwrap();
+    let first = fs::read(pack_pc(&base.join("one"), &programs_a, "1700000000")).unwrap();
     // Other times and another umask.
     for name in ["sandyard", "sandyard-wall"] {
         let file = File::options()
@@ -434,7 +556,7 @@ fn the_same_commit_gives_the_same_archive() {
     let second = base.join("two").join(ARCHIVE);
     assert_eq!(first, fs::read(&second).unwrap());
     // The comparison can see a difference.
-    let other = pack(&base.join("three"), &programs(&base, "b"));
+    let other = pack_pc(&base.join("three"), &programs(&base, "b"), "1700000000");
     assert_ne!(first, fs::read(other).unwrap());
 
     let listed = ok(Command::new("/usr/bin/tar")
@@ -471,7 +593,7 @@ fn the_same_commit_gives_the_same_archive() {
         .unwrap());
     assert_eq!(
         needed,
-        format!("{NONO_REQUIRED_VERSION} {NONO_BINARY_SHA256}\n")
+        format!("{NONO_REQUIRED_VERSION} {NONO_X86_64_BINARY_SHA256}\n")
     );
     let pixi_needed = ok(Command::new("/usr/bin/tar")
         .arg("-xzOf")
@@ -481,7 +603,7 @@ fn the_same_commit_gives_the_same_archive() {
         .unwrap());
     assert_eq!(
         pixi_needed,
-        format!("{PIXI_REQUIRED_VERSION} {PIXI_BINARY_SHA256}\n")
+        format!("{PIXI_REQUIRED_VERSION} {PIXI_X86_64_BINARY_SHA256}\n")
     );
     // The checksum file names the archive and not a folder of this computer.
     let sum = fs::read_to_string(checksum_file(&second)).unwrap();
@@ -705,9 +827,7 @@ fn installs_for_one_user_with_the_real_programs() {
         .output()
         .unwrap());
     let nono_bytes = fs::read(&nono_archive).unwrap();
-    let nono_path = format!(
-        "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-    );
+    let nono_path = format!("/v{NONO_REQUIRED_VERSION}/{NONO_ARCHIVE_NAME}");
     let pixi_stage = home.base().join("pixi-upstream");
     fs::create_dir(&pixi_stage).unwrap();
     fs::copy(&real_pixi, pixi_stage.join("pixi")).unwrap();
@@ -720,7 +840,7 @@ fn installs_for_one_user_with_the_real_programs() {
         .output()
         .unwrap());
     let pixi_bytes = fs::read(&pixi_archive).unwrap();
-    let pixi_path = format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz");
+    let pixi_path = format!("/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}");
     let mirror = Mirror::new(
         &home,
         vec![entry(nono_path, &nono_bytes), entry(pixi_path, &pixi_bytes)],
@@ -741,11 +861,11 @@ fn installs_for_one_user_with_the_real_programs() {
     assert_eq!(asked.lines().count(), 2, "{asked}");
     let expected_url = format!(
         "https://github.com/nolabs-ai/nono/releases/download/v{NONO_REQUIRED_VERSION}/\
-         nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+         {NONO_ARCHIVE_NAME}"
     );
     let expected_pixi_url = format!(
         "https://github.com/prefix-dev/pixi/releases/download/v{PIXI_REQUIRED_VERSION}/\
-         pixi-x86_64-unknown-linux-musl.tar.gz"
+         {PIXI_ARCHIVE_NAME}"
     );
     assert!(asked.contains(&expected_url), "{asked}");
     assert!(asked.contains(&expected_pixi_url), "{asked}");
@@ -993,6 +1113,133 @@ fn ubuntu() -> bool {
         .unwrap()
         .lines()
         .any(|line| line == "ID=ubuntu")
+}
+
+/// The installer and the quick starts send to `sandyard setup` on every Ubuntu that Sandyard
+/// accepts, however its os-release quotes the name, and on no other system.
+#[test]
+fn every_spelling_of_ubuntu_is_sent_to_setup() {
+    let found = |file: &str| -> String {
+        let text = fs::read_to_string(Path::new(SOURCE).join(file)).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("/etc/os-release; then"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{file}: {lines:?}");
+        lines[0].to_owned()
+    };
+    // The test of each place, between `if` and `; then`.
+    let test = |line: &str| -> String {
+        let line = line.strip_prefix("if ").unwrap_or_else(|| panic!("{line}"));
+        line.split_once("; then").unwrap().0.to_owned()
+    };
+    let literal = found("packaging/release.py");
+    let release = ok(Command::new("python3")
+        .args([
+            "-c",
+            "import ast, sys; print(ast.literal_eval(sys.argv[1]))",
+        ])
+        .arg(literal.strip_suffix(',').unwrap())
+        .output()
+        .unwrap());
+    let page = found("docs/index.html");
+    let page = page
+        .strip_prefix("<b>")
+        .unwrap()
+        .strip_suffix("</b>")
+        .unwrap();
+    let condition = test(page);
+    assert_eq!(test(release.trim_end()), condition, "{release}");
+    // `docs/install.md` calls `sandyard setup` directly (a no-op outside Ubuntu), and
+    // `packaging/install.sh` checks the parsed `os_id` via `parse_os_release`.
+    let install_doc = fs::read_to_string(Path::new(SOURCE).join("docs/install.md")).unwrap();
+    assert!(
+        install_doc
+            .lines()
+            .any(|line| line.trim() == "sandyard setup")
+    );
+    let install_sh = fs::read_to_string(Path::new(SOURCE).join("packaging/install.sh")).unwrap();
+    assert!(
+        install_sh
+            .lines()
+            .any(|line| line.trim() == r#"if [ "$os_id" = ubuntu ]; then"#)
+    );
+
+    let shared = Home::new();
+    let shared_archive = self::release(&shared, "ubuntu");
+    let shared_nono = shared.fake_nono();
+    let shared_pixi = shared.fake_pixi();
+    let uname_pc =
+        "#!/bin/sh\nif [ \"$1\" = -m ]; then echo x86_64; else exec /usr/bin/uname \"$@\"; fi\n";
+    let getconf_pc = "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; esac\n";
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let os_release = dir.path().join("os-release");
+    for text in [
+        "ID=ubuntu\nVERSION_ID=24.04",
+        "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"",
+        "ID='ubuntu'\nVERSION_ID='26.04'",
+        "ID=debian\nVERSION_ID=13",
+        "ID=pop\nID_LIKE=ubuntu\nVERSION_ID=24.04",
+        "ID=arch",
+        "ID=ubuntu\nVERSION_ID=22.04",
+    ] {
+        fs::write(&os_release, text).unwrap();
+        let (supported, accepted) = match check_supported_system(&os_release).status {
+            ProbeStatus::Pass { detail } => (true, detail.starts_with("ubuntu ")),
+            _ => (false, false),
+        };
+        let sent = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(condition.replace("/etc/os-release", "\"$1\""))
+            .arg("sh")
+            .arg(&os_release)
+            .status()
+            .unwrap();
+        // The pages send every Ubuntu to setup. The installer also looks at the version.
+        if !text.ends_with("22.04") {
+            assert_eq!(sent.code(), Some(if accepted { 0 } else { 1 }), "{text}");
+        }
+
+        // Exercise the actual installer advice on the same os-release input.
+        let home = Home::new();
+        let os_file = home.base().join("os-release");
+        fs::write(&os_file, text).unwrap();
+        let wsl_rel = home.base().join("kernel-osrelease");
+        let wsl_ver = home.base().join("proc-version");
+        fs::write(&wsl_rel, "6.8.0-51-generic\n").unwrap();
+        fs::write(&wsl_ver, "Linux version 6.8.0-51-generic\n").unwrap();
+        let patched = patch_installer(&install_sh, &os_file, &wsl_rel, &wsl_ver, false);
+        let test_script = home.base().join("install.sh");
+        fs::write(&test_script, patched).unwrap();
+        let bin = home.base().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("uname"), uname_pc);
+        executable(&bin.join("getconf"), getconf_pc);
+        let path = format!("{}:{SYSTEM_PATH}", bin.display());
+        let out = home
+            .command("/bin/sh")
+            .arg(&test_script)
+            .args([&shared_archive, &shared_nono, &shared_pixi])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let said = ok(out);
+        let ready = said.contains("says whether this computer is ready.");
+        assert_eq!(ready, supported, "{text}:\n{said}");
+        let refused = said.contains("This system is not supported, so no yard starts here.");
+        assert_eq!(refused, !supported, "{text}:\n{said}");
+        let told_setup = said.contains("setup', also after every update.")
+            || said.contains("setup, also after every update.");
+        assert_eq!(told_setup, accepted, "{text}:\n{said}");
+        if !accepted {
+            assert!(
+                !said.contains("also after every update."),
+                "{text}:\n{said}"
+            );
+        }
+    }
 }
 
 fn assert_printed_command_runs(home: &Home, said: &str, cmd: &str) {
@@ -1324,15 +1571,15 @@ fn your_nono_stays_only_while_it_is_the_right_one() {
         &home,
         vec![
             entry(
-                "/v9.9.9/nono-v9.9.9-x86_64-unknown-linux-gnu.tar.gz",
+                format!("/v9.9.9/nono-v9.9.9-{HOST_ARCH}-unknown-linux-gnu.tar.gz"),
                 &bytes_one,
             ),
             entry(
-                "/v9.9.10/nono-v9.9.10-x86_64-unknown-linux-gnu.tar.gz",
+                format!("/v9.9.10/nono-v9.9.10-{HOST_ARCH}-unknown-linux-gnu.tar.gz"),
                 &bytes_two,
             ),
             entry(
-                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                format!("/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}"),
                 &pixi_bytes,
             ),
         ],
@@ -1961,13 +2208,19 @@ fn after_a_kill_or_a_failed_command_the_old_or_the_new_version_is_whole() {
             let home = Home::new();
             if update {
                 ok(home.install(&old));
+                // An older version, which goes once the new one stands.
+                let older = home.lib().join("v.00000000");
+                fs::create_dir(&older).unwrap();
+                for name in [".sandyard", "sandyard"] {
+                    fs::write(older.join(name), "").unwrap();
+                }
             }
             let steps = home.base().join("steps");
             // The shell gives its own number to the script, so that only the script is killed.
             let mut command = home.command("/bin/sh");
             command
                 .args(["-c", "SCRIPT=$$; export SCRIPT; exec /bin/sh \"$@\"", "sh"])
-                .arg(script("install.sh"))
+                .arg(installer_script())
                 .arg(&new);
             if !update {
                 command.arg(releases.fake_nono()).arg(releases.fake_pixi());
@@ -1986,7 +2239,11 @@ fn after_a_kill_or_a_failed_command_the_old_or_the_new_version_is_whole() {
                 assert_eq!(version.as_deref(), Some("new"), "{case}");
                 break;
             }
-            assert!(!output.status.success(), "{case}");
+            // After the exchange nothing that fails is a failure of the installation.
+            let stands = how == "fail" && version.as_deref() == Some("new");
+            assert_eq!(output.status.success(), stands, "{case}");
+            let warned = text(&output.stderr).contains("v.00000000 could not be deleted.");
+            assert_eq!(warned, stands, "{case}");
             match version.as_deref() {
                 Some("new") => (),
                 Some("old") => assert!(update, "{case}"),
@@ -2005,8 +2262,9 @@ fn after_a_kill_or_a_failed_command_the_old_or_the_new_version_is_whole() {
             assert!(!home.lib().join("next").exists(), "{case}");
             ok(home.command(home.link()).output().unwrap());
         }
-        // Some of the kills came before the exchange and some after it.
-        assert!(seen.len() == 2, "{how}: {seen:?}");
+        // Some of them came before the exchange and some after it. A first installation has nothing
+        // to clear away after it.
+        assert_eq!(seen.len(), 1 + usize::from(update), "{how}: {seen:?}");
     }
 }
 
@@ -2066,13 +2324,14 @@ fn nothing_changes_while_a_yard_runs() {
     assert_eq!(home.version().as_deref(), Some("old"));
 
     // A run holds the lock of its yard. An unfinished first start has a dot in its name.
-    for yard in ["claude-1", ".tmp-codex-1"] {
+    for yard in ["claude-1", ".tmp-codex-1", "-demo"] {
         let folder = home.data().join("yards").join(yard);
         fs::create_dir_all(&folder).unwrap();
         let lock = File::create(folder.join(".lock")).unwrap();
         lock.lock().unwrap();
+        let name = yard.strip_prefix(".tmp-").unwrap_or(yard);
         let reason = format!(
-            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop --yard={name}' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
             folder.display()
         );
         refused(home.remove(), &reason);
@@ -2161,7 +2420,7 @@ fn a_relative_xdg_data_home_counts_as_not_set() {
         command.output().unwrap()
     };
     let reason = format!(
-        "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+        "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop --yard=claude-1' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
         folder.display()
     );
     for value in [
@@ -2234,7 +2493,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
     let timed_install = || {
         home.command("/usr/bin/timeout")
             .args(["5", "/bin/sh"])
-            .arg(script("install.sh"))
+            .arg(installer_script())
             .arg(&new)
             .arg(&fake_nono)
             .output()
@@ -2243,7 +2502,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
     let timed_remove = || {
         home.command("/usr/bin/timeout")
             .args(["5", "/bin/sh"])
-            .arg(script("install.sh"))
+            .arg(installer_script())
             .args(["--remove", "--yes"])
             .output()
             .unwrap()
@@ -2314,7 +2573,7 @@ fn non_ordinary_locks_and_control_codes_in_yard_names_are_refused() {
         let locked = File::create(&bad_lock).unwrap();
         locked.lock().unwrap();
         let expected_busy = format!(
-            "A yard is running or in use: a folder in {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+            "A yard is running or in use: a folder in {}. If a run is going, end it with 'sandyard stop --yard=NAME' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
             yards.display()
         );
         for out in [timed_install(), timed_remove()] {
@@ -2405,7 +2664,7 @@ fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
     refused(
         run_update(),
         &format!(
-            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
+            "A yard is running or in use: {}. If a run is going, end it with 'sandyard stop --yard=claude-1' in the folder of its project, or with 'sandyard stop --run NAME' from the first message of a first start. If another Sandyard command is using the yard, wait until it ends. Then run this again.",
             yard.display()
         ),
     );
@@ -2424,7 +2683,7 @@ fn a_yard_that_starts_during_an_update_download_stops_the_swap() {
 const ANSWERS: &str = r#"
 (IFS="|"; echo "$*") >>"$HOME/asked"
 case $4 in
-claude-1) echo 'sandyard: refused: unlanded-commits' >&2; echo '2 commits not landed' >&2; exit 1 ;;
+claude-1) echo 'sandyard: refused: unlanded-commits' >&2; echo '2 commits since the saved base' >&2; exit 1 ;;
 codex-1) echo 'sandyard: refused: uncommitted-work' >&2; exit 1 ;;
 odd-1) echo 'sandyard: refused: work-unknown' >&2; exit 1 ;;
 slow-1) echo $$ >"$HOME/slow"; exec sleep 60 ;;
@@ -2451,7 +2710,7 @@ fn remove_in_a_terminal(home: &Home, answer: &str) -> Output {
             "exec /bin/sh \"$INSTALLER\" --remove",
             "/dev/null",
         ])
-        .env("INSTALLER", script("install.sh"))
+        .env("INSTALLER", installer_script())
         .env("SANDYARD_LOOK_SECONDS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2526,7 +2785,7 @@ fn removing_shows_the_work_in_each_yard_and_asks_first() {
         about(&said, "claude-1")[1..],
         [
             "  sandyard: refused: unlanded-commits",
-            "  2 commits not landed"
+            "  2 commits since the saved base"
         ]
     );
     assert_eq!(
@@ -2641,6 +2900,282 @@ fn without_yards_removing_asks_nothing() {
     assert!(rest.exists() && home.link().exists());
 }
 
+/// A removal that found no installation leaves alone the one that a first installation makes beside
+/// it.
+#[test]
+fn a_removal_that_found_nothing_leaves_a_first_installation_beside_it() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    let archive = release(&home, "new");
+    // The removal waits at its first `rm` until the installation has ended.
+    let go = home.base().join("go");
+    ok(Command::new("/usr/bin/mkfifo").arg(&go).output().unwrap());
+    let path = home.stand_in(
+        "rm",
+        "if /usr/bin/mkdir \"$GO.once\" 2>/dev/null; then echo paused >&2; read -r _ <\"$GO\"; fi\n\
+         exec /usr/bin/rm \"$@\"",
+    );
+    let mut remover = home
+        .installer()
+        .arg("--remove")
+        .env("PATH", &path)
+        .env("GO", &go)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(remover.stderr.take().unwrap());
+    let mut first = String::new();
+    said.read_line(&mut first).unwrap();
+    ok(home.install(&archive));
+    if first == "paused\n" {
+        fs::write(&go, "\n").unwrap();
+    }
+    let output = remover.wait_with_output().unwrap();
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert!(output.status.success(), "{output:?} {first}{rest}");
+    assert!(fs::metadata(home.link()).unwrap().is_file());
+    assert_eq!(home.version().as_deref(), Some("new"));
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "Sandyard is not installed in {}, so nothing of it was removed.\n",
+            home.lib().display()
+        )
+    );
+    // The control: now the removal finds it, and removes it.
+    let said = ok(home.remove());
+    assert!(said.contains("Sandyard is removed"), "{said}");
+    assert!(!home.lib().exists() && home.link().symlink_metadata().is_err());
+}
+
+/// A removal that has opened the folder of the installation, and gets the lock only after another
+/// removal and a first installation, holds the lock of a folder that is gone. It changes nothing.
+#[test]
+fn a_lock_of_a_folder_that_was_replaced_counts_for_nothing() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    let archive = release(&home, "new");
+    ok(home.install(&archive));
+    // The removal waits between the opening and the lock until the test lets it go on.
+    let go = home.base().join("go");
+    ok(Command::new("/usr/bin/mkfifo").arg(&go).output().unwrap());
+    let path = home.stand_in(
+        "flock",
+        "if [ \"$*\" = '-n 9' ] && /usr/bin/mkdir \"$GO.once\" 2>/dev/null; then\n\
+         echo paused >&2; read -r _ <\"$GO\"; fi\n\
+         exec /usr/bin/flock \"$@\"",
+    );
+    let mut remover = home
+        .installer()
+        .args(["--remove", "--yes"])
+        .env("PATH", &path)
+        .env("GO", &go)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(remover.stderr.take().unwrap());
+    let mut first = String::new();
+    said.read_line(&mut first).unwrap();
+    assert_eq!(first, "paused\n");
+    // Meanwhile another removal and a first installation, which still holds its own lock.
+    ok(home.remove());
+    assert!(!home.lib().exists());
+    ok(home.install(&archive));
+    let lock = File::open(home.lib()).unwrap();
+    lock.lock().unwrap();
+    fs::write(&go, "\n").unwrap();
+    let output = remover.wait_with_output().unwrap();
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?} {rest}");
+    let reason = format!(
+        "sandyard: refused: {} was replaced while this script started. Run this again.\n",
+        home.lib().display()
+    );
+    assert_eq!(rest, reason);
+    assert!(fs::metadata(home.link()).unwrap().is_file());
+    assert_eq!(home.version().as_deref(), Some("new"));
+    // The control: with the lock of the folder that is there, a removal waits for nobody else.
+    refused(home.remove(), "Another installation or removal is running.");
+    drop(lock);
+    ok(home.remove());
+    assert!(!home.lib().exists() && home.link().symlink_metadata().is_err());
+}
+
+/// A yard that gets its name, or comes, while the removal looks is not left unshown.
+#[test]
+fn yards_that_change_while_the_removal_looks_are_looked_at_again() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    home.upgraded();
+    ok(home.install(release(&home, "new")));
+    let yards = home.data().join("yards");
+    fs::create_dir_all(yards.join("a-1")).unwrap();
+    fs::create_dir_all(yards.join(".tmp-b-1")).unwrap();
+    File::create(yards.join(".tmp-b-1/entered")).unwrap();
+    // While the script looks into a-1, another command gives .tmp-b-1 its name.
+    fs::write(
+        home.home().join("answers"),
+        "(IFS=\"|\"; echo \"$*\") >>\"$HOME/asked\"\n\
+         [ \"$4\" != a-1 ] || /usr/bin/mv \"$XDG_DATA_HOME/sandyard/yards/.tmp-b-1\" \
+         \"$XDG_DATA_HOME/sandyard/yards/b-1\" 2>/dev/null || :\n\
+         echo '`sandyard delete` would delete the yard'\n",
+    )
+    .unwrap();
+    let changed = "The yards changed while this script looked into them. Run this again.";
+    let answers = home.home().join("answers");
+    let renames = fs::read_to_string(&answers).unwrap();
+    let untouched = || {
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+        assert_eq!(home.version().as_deref(), Some("new"));
+    };
+    let mut installer = home.installer();
+    installer.args(["--remove", "--yes"]);
+    refused(installer.output().unwrap(), changed);
+    untouched();
+    assert!(yards.join("b-1").is_dir());
+    let asked = fs::read_to_string(home.home().join("asked")).unwrap();
+    assert_eq!(asked, "delete|--dry-run|--yard|a-1\n");
+
+    // While the script looks into a-1, a new yard comes, which it has not listed.
+    let comes = renames.replace(
+        "/usr/bin/mv \"$XDG_DATA_HOME/sandyard/yards/.tmp-b-1\"",
+        "/usr/bin/mkdir",
+    );
+    assert_ne!(comes, renames);
+    fs::write(&answers, comes.replace("/b-1", "/late-1")).unwrap();
+    let mut installer = home.installer();
+    let output = installer.args(["--remove", "--yes"]).output().unwrap();
+    assert!(!text(&output.stdout).contains("late-1"), "{output:?}");
+    refused(output, changed);
+    untouched();
+    fs::remove_dir(yards.join("late-1")).unwrap();
+    // A look that gives a first run its name, as the program does, is no change.
+    fs::create_dir(yards.join(".tmp-d-1")).unwrap();
+    File::create(yards.join(".tmp-d-1/entered")).unwrap();
+    let named = renames.replace("a-1", "d-1").replace("b-1", "d-1");
+    fs::write(&answers, named).unwrap();
+
+    // A yard that comes after the look, while `current` is taken away.
+    let path = home.stand_in(
+        "rm",
+        "case \"$*\" in */current) /usr/bin/mkdir \"$XDG_DATA_HOME/sandyard/yards/c-1\" ;; esac\n\
+         exec /usr/bin/rm \"$@\"",
+    );
+    let mut installer = home.installer();
+    installer.args(["--remove", "--yes"]).env("PATH", &path);
+    refused(installer.output().unwrap(), changed);
+    untouched();
+
+    // A run can finish during confirmation. The name stays the same and
+    // the lock is free again. Replacing the yard also invalidates the look.
+    let lock = yards.join("a-1/.lock");
+    File::create(&lock)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    for change in [
+        "echo finished >\"$yard/.lock\"",
+        "mv \"$yard\" \"$HOME/old-yard\" && mkdir \"$yard\" && mv \"$HOME/old-yard/.lock\" \"$yard/\"",
+    ] {
+        let path = home.stand_in("rm", &format!(
+            "case \"$*\" in */current) yard=\"$XDG_DATA_HOME/sandyard/yards/a-1\"; {change} || exit 1 ;; esac\n\
+             exec /usr/bin/rm \"$@\""));
+        let output = home
+            .installer()
+            .args(["--remove", "--yes"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        refused(output, changed);
+        untouched();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "finished\n");
+    }
+
+    // The control: when nothing changes, every yard is looked into and the removal goes through.
+    let mut installer = home.installer();
+    let said = ok(installer.args(["--remove", "--yes"]).output().unwrap());
+    assert!(yards.join("d-1").is_dir());
+    for name in ["a-1", "b-1", "c-1", "d-1"] {
+        assert_eq!(about(&said, name).len(), 2, "{name}: {said}");
+    }
+    assert!(!home.lib().exists());
+}
+
+/// The first copy of a run that ended before its yard got its name can hold work. The removal
+/// looks into it as into a yard.
+#[test]
+fn a_first_run_that_ended_suddenly_is_looked_into() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    home.upgraded();
+    ok(home.install(release(&home, "new")));
+    fs::write(home.home().join("answers"), ANSWERS).unwrap();
+    let yards = home.data().join("yards");
+    for (rest, entered) in [
+        (".tmp-codex-1", true),
+        (".tmp-old-1", false),
+        (".tmp--demo", true),
+        (".tmp--old", false),
+    ] {
+        let work = yards.join(rest).join("copy-abc/work.txt");
+        fs::create_dir_all(work.parent().unwrap()).unwrap();
+        fs::write(&work, "not landed yet").unwrap();
+        if entered {
+            File::create(yards.join(rest).join("entered")).unwrap();
+        }
+    }
+    let output = home
+        .installer()
+        .arg("--remove")
+        .stdin(Stdio::null())
+        .env("SANDYARD_LOOK_SECONDS", "1")
+        .output()
+        .unwrap();
+    let said = text(&output.stdout);
+    refused(output, "Nothing was removed. Without a terminal");
+    assert_eq!(
+        about(&said, "codex-1")[1..],
+        ["  sandyard: refused: uncommitted-work"]
+    );
+    let asked = fs::read_to_string(home.home().join("asked")).unwrap();
+    assert_eq!(
+        asked,
+        "delete|--dry-run|--yard=-demo\ndelete|--dry-run|--yard|codex-1\n"
+    );
+    assert!(
+        said.contains("'sandyard delete --yard=-old' deletes it."),
+        "{said}"
+    );
+    // The control: a rest that no command has entered is only named.
+    assert!(
+        said.contains("old-1: a rest of a yard, from a command that did not finish."),
+        "{said}"
+    );
+    assert!(!said.contains("codex-1: a rest"), "{said}");
+}
+
 #[test]
 fn only_what_the_script_made_is_deleted() {
     let _guard = without_setup();
@@ -2753,17 +3288,48 @@ fn the_command_works_also_when_bin_is_a_link_elsewhere() {
             fs::canonicalize(home.lib().join("current/sandyard")).unwrap()
         );
     }
-    // The script looks whether the command leads to the new program. Here its link is not made.
+    // A command that cannot be made refuses the update before the exchange, however often it is
+    // tried: in a folder that you cannot write, and with an `ln` that makes nothing.
     fs::remove_file(home.link()).unwrap();
+    let before = names(&home.lib());
     let path = home.stand_in(
         "ln",
         "case \"$*\" in */.local/bin/sandyard) exit 0 ;; esac\nexec /usr/bin/ln \"$@\"",
     );
     let archive = release(&home, "third");
+    let unchanged = |output: Output| {
+        refused(output, "Cannot make the link ");
+        assert_eq!(names(&home.lib()), before);
+        assert_eq!(home.folders(), 2);
+        assert_eq!(home.version().as_deref(), Some("new"));
+        assert!(names(&dotfiles).is_empty());
+    };
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o555)).unwrap();
+    let tries = [(); 3].map(|()| (home.install(&archive), home.folders()));
+    assert_eq!(tries.each_ref().map(|(_, folders)| *folders), [2, 2, 2]);
+    for (output, _) in tries {
+        unchanged(output);
+    }
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o755)).unwrap();
     let output = home.installer().arg(&archive).env("PATH", path).output();
-    refused(output.unwrap(), "does not lead to the new program");
+    unchanged(output.unwrap());
 
+    // Somebody else puts it back right before the script's own `ln`, which then fails. It stays.
+    let path = home.stand_in(
+        "ln",
+        "case \"$*\" in */.local/bin/sandyard) /usr/bin/ln \"$@\" ;; esac\n\
+         exec /usr/bin/ln \"$@\"",
+    );
+    let output = home.installer().arg(&archive).env("PATH", path).output();
+    refused(output.unwrap(), "Cannot make the link ");
+    assert!(fs::metadata(home.link()).unwrap().is_file());
+    assert_eq!(names(&home.lib()), before);
+    fs::remove_file(home.link()).unwrap();
+
+    // The control: once it can be made, the same archive installs.
     ok(home.install(&archive));
+    assert_eq!(home.version().as_deref(), Some("third"));
+    assert!(fs::metadata(home.link()).unwrap().is_file());
     if has_administrator_part() {
         println!("SKIPPED: the removal, because `sandyard setup` has run on this computer");
         return;
@@ -2826,7 +3392,7 @@ fn nobody_else_can_write_into_the_installation() {
     ok(home
         .command("/bin/sh")
         .args(["-c", "umask 000; exec /bin/sh \"$@\"", "sh"])
-        .arg(script("install.sh"))
+        .arg(installer_script())
         .arg(&archive)
         .arg(home.fake_nono())
         .arg(home.fake_pixi())
@@ -2950,6 +3516,238 @@ fn a_clearing_up_that_is_broken_off_can_be_finished() {
     assert_eq!(home.folders(), 1);
 }
 
+/// A `current` that cannot be read can be the version that counts, so nothing deletes it.
+#[test]
+fn a_link_that_cannot_be_read_keeps_its_version() {
+    let _guard = without_setup();
+    let home = Home::new();
+    let archive = release(&home, "new");
+    let wrong = home.base().join(ARCHIVE);
+    fs::copy(&archive, &wrong).unwrap();
+    fs::write(checksum_file(&wrong), "0".repeat(64)).unwrap();
+    // This `readlink` of `current` fails while the link leads to `$OLD` (`before`), or once it
+    // leads elsewhere (`after`).
+    let path = home.stand_in(
+        "readlink",
+        "for last; do :; done\n\
+         case $last in */current)\n\
+         to=$(/usr/bin/readlink \"$last\") || exit 1\n\
+         if [ \"$to\" = \"$OLD\" ]; then [ \"$WHEN\" != before ] || exit 1\n\
+         else [ \"$WHEN\" != after ] || exit 1; fi ;;\n\
+         esac\n\
+         exec /usr/bin/readlink \"$@\"",
+    );
+    let counting = || fs::read_link(home.lib().join("current")).unwrap();
+    let whole = |version: &str| {
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+        assert_eq!(home.version().as_deref(), Some(version));
+    };
+    let run = |from: &Path, when: &str| {
+        let mut installer = home.installer();
+        installer.arg(from).env("PATH", &path);
+        installer.env("OLD", counting()).env("WHEN", when);
+        installer.output().unwrap()
+    };
+
+    // Before the exchange: a download that is refused leaves the old version whole.
+    ok(home.install(release(&home, "old")));
+    refused(run(&wrong, "before"), "does not have the checksum");
+    whole("old");
+    // The control: the same link that can be read is no reason to keep anything.
+    ok(home.install(&archive));
+    whole("new");
+    assert_eq!(home.folders(), 2);
+
+    // After the exchange: the new version stays.
+    ok(home.install(release(&home, "old")));
+    ok(run(&archive, "after"));
+    whole("new");
+    ok(home.install(&archive));
+    whole("new");
+
+    // Once the new version stands, it is not certain which one was in use. So all stay, by name.
+    let older: Vec<_> = names(&home.lib())
+        .into_iter()
+        .filter(|name| name.starts_with("v."))
+        .collect();
+    assert_eq!(older.len(), 2);
+    let said = ok(run(&archive, "before"));
+    whole("new");
+    assert_eq!(home.folders(), 3);
+    let line = format!("until the next update: {}\n", older.join(" "));
+    assert!(said.contains(&line), "{line:?}: {said}");
+    // The next refusal says that there are more than needed, and the next update clears them away.
+    let output = home.installer().arg(&wrong).output().unwrap();
+    assert!(
+        text(&output.stderr).contains("holds 3 versions."),
+        "{output:?}"
+    );
+    refused(output, "does not have the checksum");
+    assert_eq!(home.folders(), 3);
+    assert!(!ok(home.install(&archive)).contains("until the next update"));
+    assert_eq!(home.folders(), 2);
+
+    // A link that leads to the same folder by another name is the same version.
+    let name = counting();
+    let next = home.lib().join("next");
+    symlink(Path::new(".").join(&name), &next).unwrap();
+    fs::rename(&next, home.lib().join("current")).unwrap();
+    let output = home.installer().arg(&wrong).output().unwrap();
+    refused(output, "does not have the checksum");
+    whole("new");
+    assert_eq!(counting(), Path::new(".").join(&name));
+    // A link that leads through another folder: neither goes before a new link stands.
+    ok(home.install(&archive));
+    let name = counting();
+    assert_eq!(home.folders(), 2);
+    let other = fs::read_dir(home.lib())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .find(|n| n.to_string_lossy().starts_with("v.") && Path::new(n) != name.as_path())
+        .unwrap();
+    symlink(Path::new(&other).join("..").join(&name), &next).unwrap();
+    fs::rename(&next, home.lib().join("current")).unwrap();
+    let output = home.installer().arg(&wrong).output().unwrap();
+    refused(output, "does not have the checksum");
+    whole("new");
+    // Only the folder of the refused download has gone.
+    assert_eq!(home.folders(), 2);
+    ok(home.install(&archive));
+    whole("new");
+    let link = fs::read_link(home.lib().join("current")).unwrap();
+    assert_eq!(link.components().count(), 1, "{link:?}");
+    // Behind a plain link again, the next run clears away what is not used.
+    ok(home.install(&archive));
+    assert_eq!(home.folders(), 2);
+    if has_administrator_part() {
+        println!("SKIPPED: the removal, because `sandyard setup` has run on this computer");
+        return;
+    }
+
+    // A removal cannot put back what it could not read, so it refuses before it takes anything.
+    let mut installer = home.installer();
+    installer.args(["--remove", "--yes"]).env("PATH", &path);
+    let output = installer
+        .env("OLD", counting())
+        .env("WHEN", "before")
+        .output();
+    refused(output.unwrap(), "Cannot read the link ");
+    whole("new");
+    ok(home.remove());
+    assert!(!home.lib().exists());
+}
+
+/// `lead` changes `current`, which leads to the version folder it gets. A refused update then
+/// deletes no older version and leaves none of its own, and the next good one installs.
+fn refused_updates_change_no_version(lead: impl Fn(&Path, &Path)) {
+    let home = Home::new();
+    let archive = release(&home, "new");
+    let wrong = home.base().join(ARCHIVE);
+    fs::copy(&archive, &wrong).unwrap();
+    fs::write(checksum_file(&wrong), "0".repeat(64)).unwrap();
+    ok(home.install(release(&home, "old")));
+    let current = home.lib().join("current");
+    let version = fs::canonicalize(&current).unwrap();
+    fs::remove_file(&current).unwrap();
+    lead(&current, &version);
+    let before = (fs::read_link(&current).unwrap(), names(&home.lib()));
+    let unchanged = || {
+        let after = (fs::read_link(&current).unwrap(), names(&home.lib()));
+        assert_eq!(after, before);
+        assert_eq!(home.version().as_deref(), Some("old"));
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+    };
+    // A refusal before the script makes anything, and one after the download.
+    let yard = home.data().join("yards/claude-1");
+    fs::create_dir_all(&yard).unwrap();
+    let lock = File::create(yard.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    for _ in 0..3 {
+        refused(home.install(&archive), "A yard is running or in use: ");
+        unchanged();
+    }
+    lock.unlock().unwrap();
+    wait_until_lock_free(&yard.join(".lock"));
+    fs::remove_dir_all(home.data()).unwrap();
+    for _ in 0..3 {
+        refused(home.install(&wrong), "does not have the checksum");
+        unchanged();
+    }
+    // The control: the right archive installs, and the version before is known and stays.
+    let said = ok(home.install(&archive));
+    assert!(!said.contains("It is not certain"), "{said}");
+    assert_eq!(home.version().as_deref(), Some("new"));
+    assert!(version.join("sandyard").is_file());
+    assert_eq!(home.folders(), 2);
+}
+
+#[test]
+fn a_refused_update_keeps_the_version_behind_a_chain_of_links() {
+    // Older installers used the name `next`. This one leaves it to you.
+    for name in ["next", "stable"] {
+        refused_updates_change_no_version(|current, version| {
+            let between = current.with_file_name(name);
+            symlink(version.file_name().unwrap(), between).unwrap();
+            symlink(name, current).unwrap();
+        });
+    }
+}
+
+#[test]
+fn refused_updates_behind_an_absolute_link_leave_no_copies() {
+    refused_updates_change_no_version(|current, version| symlink(version, current).unwrap());
+}
+
+/// An exchange that fails leaves no copy behind, however often it is tried, and no command.
+#[test]
+fn an_exchange_that_fails_leaves_no_copy() {
+    let home = Home::new();
+    ok(home.install(release(&home, "old")));
+    let archive = release(&home, "new");
+    let (nono, pixi) = (home.fake_nono(), home.fake_pixi());
+    let path = home.stand_in("mv", "echo 'mv: cannot move' >&2; exit 1");
+    let before = names(&home.lib());
+    let fails = |home: &Home| {
+        let mut installer = home.installer();
+        installer.arg(&archive).args([&nono, &pixi]);
+        let output = installer.env("PATH", &path).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("mv: cannot move"),
+            "{output:?}"
+        );
+    };
+    for _ in 0..3 {
+        fails(&home);
+        assert_eq!(names(&home.lib()), before);
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+    }
+    // The command goes again if this run made it.
+    fs::remove_file(home.link()).unwrap();
+    fails(&home);
+    assert!(home.link().symlink_metadata().is_err());
+    let fresh = Home::new();
+    fails(&fresh);
+    assert!(!fresh.home().join(".local").exists());
+    // A folder at `current`, as after a copy that follows links, is refused before the download.
+    let current = home.lib().join("current");
+    let version = fs::canonicalize(&current).unwrap();
+    fs::remove_file(&current).unwrap();
+    ok(Command::new("/usr/bin/cp")
+        .arg("-a")
+        .arg(&version)
+        .arg(&current)
+        .output()
+        .unwrap());
+    let nowhere = home.base().join("nowhere.tar.gz");
+    refused(home.install(nowhere), "is not a link. Move it away first.");
+    assert_eq!(names(&home.lib()), before);
+    // The control: once it is moved away, the installation goes through.
+    fs::rename(&current, home.base().join("moved")).unwrap();
+    ok(home.install(&archive));
+    assert_eq!(home.version().as_deref(), Some("new"));
+}
+
 /// Runs a removal whose `rm` sends the script a signal after it has deleted what `at` matches.
 fn remove_with_a_signal(home: &Home, at: &str, signal: &str) -> Output {
     let path = home.stand_in(
@@ -2961,7 +3759,7 @@ fn remove_with_a_signal(home: &Home, at: &str, signal: &str) -> Output {
     );
     home.command("/bin/sh")
         .args(["-c", "SCRIPT=$$; export SCRIPT; exec /bin/sh \"$@\"", "sh"])
-        .arg(script("install.sh"))
+        .arg(installer_script())
         .arg("--remove")
         .env("PATH", path)
         .output()
@@ -3105,7 +3903,7 @@ fn a_signal_during_the_look_stops_its_service() {
         let child = home
             .command("/usr/bin/env")
             .args(["--default-signal=INT", "/bin/sh"])
-            .arg(script("install.sh"))
+            .arg(installer_script())
             .args(["--remove", "--yes"])
             .env("PATH", &path)
             .stdout(Stdio::piped())
@@ -3439,16 +4237,14 @@ fn a_tampered_nono_download_is_refused_and_changes_nothing() {
     let mirror = Mirror::new(
         &scratch,
         vec![
-            entry("/sandyard-x86_64-linux.tar.gz", &new_archive_bytes),
-            entry("/sandyard-x86_64-linux.tar.gz.sha256", &new_archive_sum),
+            entry(format!("/{RELEASE_ARCHIVE}"), &new_archive_bytes),
+            entry(format!("/{RELEASE_ARCHIVE}.sha256"), &new_archive_sum),
             entry(
-                format!(
-                    "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-                ),
+                format!("/v{NONO_REQUIRED_VERSION}/{NONO_ARCHIVE_NAME}"),
                 &valid_tar_bytes,
             ),
             entry(
-                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                format!("/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}"),
                 &valid_pixi_tar_bytes,
             ),
             entry("/alt.tar.gz", &alt_tar_bytes),
@@ -4198,6 +4994,164 @@ with gzip.open(sys.argv[1], "wb", compresslevel=6) as gz:
 
 const USER: &str = "sandyard-fresh";
 
+/// On Ubuntu nothing of your own installation changes before the files of `sandyard setup` are
+/// gone, and those go only after the last check of a removal. So a refusal, or a stop at the
+/// password question, leaves both halves as they were.
+#[test]
+fn a_late_refusal_keeps_the_files_of_setup_and_your_own() {
+    if !disposable() {
+        return;
+    }
+    let _alone = ADMINISTRATOR
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(!has_administrator_part(), "this machine is not fresh");
+    struct Planted;
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            sudo(&["/usr/bin/rm", "-rf", "/usr/lib/sandyard"]);
+        }
+    }
+    let home = Home::new();
+    home.upgraded();
+    // A program whose setup takes the planted folder away, as the real one does with the password.
+    // With HOW=stop the script ends at the password question, and with HOW=keep setup is refused.
+    let programs = programs(&home.base(), "setup");
+    executable(
+        &programs.join("sandyard"),
+        "#!/bin/sh\necho \"$*\" >>\"$HOME/started\"\n\
+         [ \"$1\" != delete ] || . \"$HOME/answers\"\n\
+         [ \"$*\" = 'setup --remove' ] || exit 0\n\
+         case ${HOW-} in\n\
+         stop) kill -KILL \"$SCRIPT\"; exit 1 ;;\n\
+         keep) exit 1 ;;\n\
+         wait) \"$HOME/.local/lib/sandyard/current/launcher\" run -- /usr/bin/true &\n\
+               pid=$!\n\
+               timeout 5 sh -c 'until readlink /proc/\"$1\"/fd/* | grep -Fxq \"$XDG_DATA_HOME/sandyard/upgrade/lock\"; do sleep .05; done' sh \"$pid\" || exit 1 ;;\n\
+         esac\n\
+         exec /usr/bin/sudo -n /usr/bin/rm -r /usr/lib/sandyard\n# GLIBC_2.34\n",
+    );
+    let archive = pack(&home.base().join("release-setup"), &programs);
+    rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, &home.fake_nono_sha256());
+    rewrite_pixi_needed(&archive, PIXI_REQUIRED_VERSION, &home.fake_pixi_sha256());
+    ok(home.install(&archive));
+    ok(sudo(&["/usr/bin/mkdir", "/usr/lib/sandyard"]));
+    let _planted = Planted;
+    fs::create_dir_all(home.data().join("yards/yard-1")).unwrap();
+    let lock = home.data().join("upgrade/lock");
+    File::create(&lock).unwrap();
+    let counting = fs::read_link(home.lib().join("current")).unwrap();
+    let both_halves = || {
+        assert!(Path::new("/usr/lib/sandyard").is_dir());
+        assert_eq!(fs::read_link(home.lib().join("current")).unwrap(), counting);
+        assert!(fs::metadata(home.link()).unwrap().is_file());
+    };
+    let started = || fs::read_to_string(home.home().join("started")).unwrap_or_default();
+    let remove = |how: &str| {
+        home.command("/bin/sh")
+            .args(["-c", "SCRIPT=$$; export SCRIPT; exec /bin/sh \"$@\"", "sh"])
+            .arg(script("install.sh"))
+            .args(["--remove", "--yes"])
+            .env("HOW", how)
+            .output()
+            .unwrap()
+    };
+    let answer = |more: &str| {
+        let text = format!("{more}echo '`sandyard delete` would delete the yard'\n");
+        fs::write(home.home().join("answers"), text).unwrap();
+    };
+
+    // What leads to the version cannot be read, so it could not be put back. The script says so
+    // before it starts anything: as an unreadable link, and as a folder that a backup made of it.
+    answer("");
+    let unreadable = "Cannot read the link ";
+    let path = home.stand_in(
+        "readlink",
+        "for last; do :; done\n\
+         case $last in */current) exit 1 ;; esac\n\
+         exec /usr/bin/readlink \"$@\"",
+    );
+    let output = home
+        .installer()
+        .args(["--remove", "--yes"])
+        .env("PATH", path)
+        .output();
+    refused(output.unwrap(), unreadable);
+    both_halves();
+    assert_eq!(started(), "");
+    let current = home.lib().join("current");
+    fs::remove_file(&current).unwrap();
+    ok(Command::new("/usr/bin/cp")
+        .arg("-a")
+        .arg(home.lib().join(&counting))
+        .arg(&current)
+        .output()
+        .unwrap());
+    refused(remove(""), unreadable);
+    assert!(Path::new("/usr/lib/sandyard").is_dir());
+    assert!(current.join("sandyard").is_file());
+    assert_eq!(started(), "");
+    fs::remove_dir_all(&current).unwrap();
+    symlink(&counting, &current).unwrap();
+
+    // Another command takes the stores while the script looks into the yard, after its first check.
+    answer(
+        "exec 8<\"$XDG_DATA_HOME/sandyard/upgrade/lock\"\n\
+         flock 8\n\
+         sleep 60 >/dev/null 2>&1 9<&- &\n\
+         echo $! >\"$HOME/holder\"\n\
+         exec 8<&-\n",
+    );
+    let output = remove("");
+    let holder = fs::read_to_string(home.home().join("holder")).unwrap();
+    let stopped = Command::new("/usr/bin/kill").arg(holder.trim()).status();
+    assert!(stopped.unwrap().success());
+    refused(
+        output,
+        "Sandyard is running. End the open sandyard command, then run this again.",
+    );
+    both_halves();
+    assert!(!started().contains("setup"), "{}", started());
+    wait_until_lock_free(&lock);
+    answer("");
+
+    // The script ends at the password question, without a chance to put anything back.
+    let output = remove("stop");
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
+    both_halves();
+    assert!(started().ends_with("setup --remove\n"), "{}", started());
+
+    // A setup that takes nothing away leaves your own, too.
+    fs::remove_file(home.home().join("started")).unwrap();
+    refused(remove("keep"), "nothing of yours was removed");
+    both_halves();
+    assert!(started().ends_with("setup --remove\n"), "{}", started());
+
+    // The control: without either, both halves go.
+    ok(remove(""));
+    assert!(!Path::new("/usr/lib/sandyard").exists());
+    assert!(!home.lib().exists() && home.link().symlink_metadata().is_err());
+
+    // While setup asks for the password, an actual launcher starts and waits on
+    // the store lock. It must not leave just the owner's half installed.
+    ok(home.install(&archive));
+    ok(sudo(&["/usr/bin/mkdir", "/usr/lib/sandyard"]));
+    fs::copy(env!("CARGO_BIN_EXE_sandyard"), current.join("launcher")).unwrap();
+    fs::set_permissions(lock.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    for file in [lock.clone(), lock.with_file_name("state")] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let output = remove("wait");
+    let refusal = text(&output.stderr);
+    ok(output);
+    assert!(
+        refusal.contains("The stores of Sandyard are in use"),
+        "{refusal}"
+    );
+    assert!(!has_administrator_part());
+    assert!(!home.lib().exists() && home.link().symlink_metadata().is_err());
+}
+
 /// A new account, gone again at the end.
 struct Account {
     uid: String,
@@ -4319,16 +5273,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     )
     .unwrap();
     let archive_v1 = pack(&built.base().join("out-v1"), &folder);
-    let archive_v2 = {
-        let out_v2 = built.base().join("out-v2");
-        ok(Command::new("/bin/sh")
-            .arg(script("archive.sh"))
-            .args([&out_v2, &folder])
-            .env("SOURCE_DATE_EPOCH", "1700000100")
-            .output()
-            .unwrap());
-        out_v2.join(ARCHIVE)
-    };
+    let archive_v2 = pack_at(&built.base().join("out-v2"), &folder, "1700000100");
     assert_ne!(sha256(&archive_v1), sha256(&archive_v2));
 
     let real_nono = real_nono_binary();
@@ -4359,7 +5304,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     let bad_pixi_tar = built.base().join("bad-pixi.tar.gz");
     pack_pixi_archive(&bad_pixi_tar, &bad_pixi_bin, "pixi");
 
-    let installer_bytes = fs::read(script("install.sh")).unwrap();
+    let installer_bytes = fs::read(installer_script()).unwrap();
     let v1_bytes = fs::read(&archive_v1).unwrap();
     let v1_sum = fs::read(checksum_file(&archive_v1)).unwrap();
     let v2_bytes = fs::read(&archive_v2).unwrap();
@@ -4373,32 +5318,26 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
         &user.share,
         vec![
             entry("/install.sh", &installer_bytes),
-            entry("/v1/sandyard-x86_64-linux.tar.gz", &v1_bytes),
-            entry("/v1/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
-            entry("/v2/sandyard-x86_64-linux.tar.gz", &v2_bytes),
-            entry("/v2/sandyard-x86_64-linux.tar.gz.sha256", &v2_sum),
-            entry("/bad-arc/sandyard-x86_64-linux.tar.gz", &bad_archive_bytes),
-            entry("/bad-arc/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
+            entry(format!("/v1/{RELEASE_ARCHIVE}"), &v1_bytes),
+            entry(format!("/v1/{RELEASE_ARCHIVE}.sha256"), &v1_sum),
+            entry(format!("/v2/{RELEASE_ARCHIVE}"), &v2_bytes),
+            entry(format!("/v2/{RELEASE_ARCHIVE}.sha256"), &v2_sum),
+            entry(format!("/bad-arc/{RELEASE_ARCHIVE}"), &bad_archive_bytes),
+            entry(format!("/bad-arc/{RELEASE_ARCHIVE}.sha256"), &v1_sum),
             entry(
-                format!(
-                    "/nono-good/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-                ),
+                format!("/nono-good/v{NONO_REQUIRED_VERSION}/{NONO_ARCHIVE_NAME}"),
                 &nono_tar_bytes,
             ),
             entry(
-                format!(
-                    "/nono-bad/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-                ),
+                format!("/nono-bad/v{NONO_REQUIRED_VERSION}/{NONO_ARCHIVE_NAME}"),
                 &bad_nono_tar_bytes,
             ),
             entry(
-                format!(
-                    "/pixi-good/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"
-                ),
+                format!("/pixi-good/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}"),
                 &pixi_tar_bytes,
             ),
             entry(
-                format!("/pixi-bad/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                format!("/pixi-bad/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}"),
                 &bad_pixi_tar_bytes,
             ),
         ],
@@ -4412,7 +5351,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     ok(user.run("command -v bwrap && command -v git && command -v curl"));
 
     let shared_installer = user.share.join("install.sh");
-    helpers::install(&script("install.sh"), &shared_installer);
+    helpers::install(&installer_script(), &shared_installer);
     fs::set_permissions(&shared_installer, fs::Permissions::from_mode(0o755)).unwrap();
     refused(
         sudo(&["/bin/sh", shared_installer.to_str().unwrap(), "--remove"]),
@@ -4629,7 +5568,10 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
         yard_info.contains("sandyard: refused: unlanded-commits"),
         "{said}"
     );
-    assert!(yard_info.contains("1 commit not landed"), "{said}");
+    assert!(
+        yard_info.contains("1 commit since the saved base"),
+        "{said}"
+    );
     assert!(!said.contains("Could not find out"), "{said}");
     ok(user.run(everything));
     // From a terminal, where the look with the real program runs beside the script.
@@ -4639,7 +5581,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
             .stdout,
     );
     for part in [
-        "1 commit not landed",
+        "1 commit since the saved base",
         "keep these yards? [y/N]",
         "Nothing was removed.",
     ] {
@@ -4685,7 +5627,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     // With it, everything of the programs goes and the yard stays.
     user.may_administer(true);
     let said = ok(user.run(&yes));
-    assert!(said.contains("1 commit not landed"), "{said}");
+    assert!(said.contains("1 commit since the saved base"), "{said}");
     assert!(said.contains("Your yards stay in "), "{said}");
     ok(user.run(
         "test ! -e ~/.local/lib/sandyard -a ! -e ~/.local/bin/sandyard \
@@ -4713,7 +5655,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     ok(user.run("sandyard setup"));
     refused(
         user.run("cd ~/shop && sandyard delete --dry-run"),
-        "1 commit not landed",
+        "1 commit since the saved base",
     );
     ok(user.run("cd ~/shop && sandyard delete --force"));
     let said = ok(user.run(remove));
@@ -4765,16 +5707,11 @@ fn empty_home_without_rust_installs_checks_and_runs_a_yard(ids: &[&str], system:
     )
     .unwrap();
     let archive_v1 = pack(&home.base().join("out-v1"), &built);
-    let archive_v2 = {
-        let out_v2 = home.base().join("out-v2");
-        ok(Command::new("/bin/sh")
-            .arg(script("archive.sh"))
-            .args([&out_v2, &folder_copy(&built, &home.base().join("built2"))])
-            .env("SOURCE_DATE_EPOCH", "1700000100")
-            .output()
-            .unwrap());
-        out_v2.join(ARCHIVE)
-    };
+    let archive_v2 = pack_at(
+        &home.base().join("out-v2"),
+        &folder_copy(&built, &home.base().join("built2")),
+        "1700000100",
+    );
 
     let real_nono = real_nono_binary();
     let nono_tar = home.base().join("nono.tar.gz");
@@ -4783,7 +5720,7 @@ fn empty_home_without_rust_installs_checks_and_runs_a_yard(ids: &[&str], system:
     let pixi_tar = home.base().join("pixi.tar.gz");
     pack_pixi_archive(&pixi_tar, &real_pixi, "pixi");
 
-    let installer_bytes = fs::read(script("install.sh")).unwrap();
+    let installer_bytes = fs::read(installer_script()).unwrap();
     let v1_bytes = fs::read(&archive_v1).unwrap();
     let v1_sum = fs::read(checksum_file(&archive_v1)).unwrap();
     let v2_bytes = fs::read(&archive_v2).unwrap();
@@ -4795,18 +5732,16 @@ fn empty_home_without_rust_installs_checks_and_runs_a_yard(ids: &[&str], system:
         &home,
         vec![
             entry("/install.sh", &installer_bytes),
-            entry("/v1/sandyard-x86_64-linux.tar.gz", &v1_bytes),
-            entry("/v1/sandyard-x86_64-linux.tar.gz.sha256", &v1_sum),
-            entry("/v2/sandyard-x86_64-linux.tar.gz", &v2_bytes),
-            entry("/v2/sandyard-x86_64-linux.tar.gz.sha256", &v2_sum),
+            entry(format!("/v1/{RELEASE_ARCHIVE}"), &v1_bytes),
+            entry(format!("/v1/{RELEASE_ARCHIVE}.sha256"), &v1_sum),
+            entry(format!("/v2/{RELEASE_ARCHIVE}"), &v2_bytes),
+            entry(format!("/v2/{RELEASE_ARCHIVE}.sha256"), &v2_sum),
             entry(
-                format!(
-                    "/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-                ),
+                format!("/v{NONO_REQUIRED_VERSION}/{NONO_ARCHIVE_NAME}"),
                 &nono_tar_bytes,
             ),
             entry(
-                format!("/v{PIXI_REQUIRED_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz"),
+                format!("/v{PIXI_REQUIRED_VERSION}/{PIXI_ARCHIVE_NAME}"),
                 &pixi_tar_bytes,
             ),
         ],
@@ -4972,8 +5907,18 @@ fn an_update_from_an_older_version_waits_for_its_end() {
     ] {
         let ended = "Id=sandyard-a.service\nLoadState=loaded\nActiveState=failed\nJob=\n\n";
         fs::write(&units, format!("{ended}{unit}{now}\n")).unwrap();
-        refused(update(), "The service sandyard-run.service runs or starts.");
+        refused(
+            update(),
+            "The service sandyard-run.service runs or starts. For a run, use 'sandyard stop --run NAME' with the run name from its first message.",
+        );
     }
+    let run = "20261226T121200-100-abcdef01";
+    fs::write(
+        &units,
+        format!("Id=sandyard-{run}.service\nLoadState=loaded\nActiveState=active\nJob=\n"),
+    )
+    .unwrap();
+    refused(update(), &format!("'sandyard stop --run {run}'"));
     fs::write(&units, format!("{unit}ActiveState=inactive\n")).unwrap();
     refused(update(), "is not complete");
 
@@ -5026,4 +5971,741 @@ fn the_lock_of_the_stores_is_kept_until_the_new_version_is_in_place() {
         .args(["-c", &free])
         .output()
         .unwrap());
+}
+
+fn kernel_signs(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "normal" => (
+            "6.8.0-51-generic\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02)\n",
+        ),
+        "cloud" => (
+            "5.4.0-microsoft-cloud\n",
+            "Linux version 5.4.0-microsoft-cloud (buildd@cloud)\n",
+        ),
+        "wsl_mismatch" => (
+            "6.6.87.2-microsoft-standard-WSL2\n",
+            "Linux version 6.8.0-51-generic (buildd@lcy02)\n",
+        ),
+        "wsl2" => (
+            "6.6.87.2-microsoft-standard-WSL2\n",
+            "Linux version 6.6.87.2-microsoft-standard-WSL2 (oe-user@oe-host)\n",
+        ),
+        other => panic!("unexpected kernel kind {other:?}"),
+    }
+}
+
+fn patch_installer(
+    original_script: &str,
+    os_file: &Path,
+    wsl_rel: &Path,
+    wsl_ver: &Path,
+    arm64_supported: bool,
+) -> String {
+    let patched = original_script
+        .replacen(
+            "\nos_release=/etc/os-release\n",
+            &format!("\nos_release='{}'\n", os_file.display()),
+            1,
+        )
+        .replacen(
+            "\nwsl_osrelease=/proc/sys/kernel/osrelease\n",
+            &format!("\nwsl_osrelease='{}'\n", wsl_rel.display()),
+            1,
+        )
+        .replacen(
+            "\nwsl_version=/proc/version\n",
+            &format!("\nwsl_version='{}'\n", wsl_ver.display()),
+            1,
+        );
+    assert_ne!(patched, original_script, "installer paths missing");
+    if arm64_supported {
+        let with_arm = patched.replacen("\narm64_supported=0\n", "\narm64_supported=1\n", 1);
+        assert_ne!(with_arm, patched, "arm64_supported line missing");
+        with_arm
+    } else {
+        patched
+    }
+}
+
+#[test]
+fn pack_arm64_archive_in_test_builds_valid_arm64_layout() {
+    let home = Home::new();
+    let progs = home.base().join("arm-progs");
+    fs::create_dir(&progs).unwrap();
+    let mut arm_elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1];
+    arm_elf.extend_from_slice(&[0u8; 11]);
+    arm_elf.extend_from_slice(&183u16.to_le_bytes());
+    arm_elf.extend_from_slice(&[0u8; 44]);
+    arm_elf.extend_from_slice(b"GLIBC_2.39\0SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\0");
+    for name in ["sandyard", "sandyard-wall"] {
+        fs::write(progs.join(name), &arm_elf).unwrap();
+        fs::set_permissions(progs.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let archive = pack_arm64_archive_in_test(&home.base().join("out"), &progs, "1700000000");
+    assert_eq!(
+        archive.file_name().unwrap(),
+        "sandyard-aarch64-linux.tar.gz"
+    );
+    let listed = ok(Command::new("/usr/bin/tar")
+        .args(["-tzf"])
+        .arg(&archive)
+        .output()
+        .unwrap());
+    let names: Vec<_> = listed.lines().collect();
+    assert_eq!(
+        names,
+        [
+            "LICENSE",
+            "README.md",
+            "THIRD-PARTY-LICENSES.txt",
+            "nono-needed",
+            "pixi-needed",
+            "sandyard",
+            "sandyard-wall",
+        ]
+    );
+    let nono_needed = ok(Command::new("/usr/bin/tar")
+        .arg("-xzOf")
+        .arg(&archive)
+        .arg("nono-needed")
+        .output()
+        .unwrap());
+    assert_eq!(
+        nono_needed,
+        format!("{NONO_REQUIRED_VERSION} {NONO_AARCH64_BINARY_SHA256}\n")
+    );
+    let pixi_needed = ok(Command::new("/usr/bin/tar")
+        .arg("-xzOf")
+        .arg(&archive)
+        .arg("pixi-needed")
+        .output()
+        .unwrap());
+    assert_eq!(
+        pixi_needed,
+        format!("{PIXI_REQUIRED_VERSION} {PIXI_AARCH64_BINARY_SHA256}\n")
+    );
+    let sum = fs::read_to_string(checksum_file(&archive)).unwrap();
+    assert_eq!(
+        sum,
+        format!("{}  sandyard-aarch64-linux.tar.gz\n", sha256(&archive))
+    );
+}
+
+#[test]
+fn installer_matches_all_twenty_systems_and_keeps_arm64_off_by_default() {
+    let cases_path = Path::new(SOURCE).join("tests/systems.tsv");
+    let cases_text = fs::read_to_string(&cases_path).unwrap();
+    let cases: Vec<Vec<&str>> = cases_text
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(cases.len(), 28, "expected 28 cases in tests/systems.tsv");
+
+    let original_script = fs::read_to_string(script("install.sh")).unwrap();
+    assert!(
+        original_script.contains("\narm64_supported=0\n"),
+        "install.sh must keep arm64_supported=0 by default"
+    );
+
+    // Pack one archive once so all cases (28 x arm64 off/on) run quickly.
+    let shared = Home::new();
+    let shared_archive = release(&shared, "sys");
+    let shared_nono = shared.fake_nono();
+    let shared_pixi = shared.fake_pixi();
+
+    for arm64_supported in [false, true] {
+        let hint = sandyard::check::system_hint(arm64_supported);
+        for cols in &cases {
+            assert_eq!(cols.len(), 11);
+            let case_name = cols[0];
+            let os_release = cols[1].replace("\\n", "\n").replace("\\t", "\t");
+            let machine = cols[2];
+            let page_size = cols[3];
+            let is_32bit = cols[4] == "1";
+            let long_bit = if is_32bit { "32" } else { "64" };
+            let mode = match (arm64_supported, cols[8]) {
+                (true, "pass") => "pass",
+                (true, "refuse_wsl") => "refuse_wsl",
+                _ => cols[7],
+            };
+            let found = cols[9];
+            let kernel = cols[10];
+
+            let home = Home::new();
+            let os_file = home.base().join("os-release");
+            fs::write(&os_file, &os_release).unwrap();
+            let (k_rel, k_ver) = kernel_signs(kernel);
+            let wsl_rel = home.base().join("kernel-osrelease");
+            let wsl_ver = home.base().join("proc-version");
+            fs::write(&wsl_rel, k_rel).unwrap();
+            fs::write(&wsl_ver, k_ver).unwrap();
+
+            let patched = patch_installer(
+                &original_script,
+                &os_file,
+                &wsl_rel,
+                &wsl_ver,
+                arm64_supported,
+            );
+            let test_script = home.base().join("install.sh");
+            fs::write(&test_script, &patched).unwrap();
+
+            let bin = home.base().join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            executable(
+                &bin.join("uname"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = -m ]; then printf '%s\\n' '{machine}'; else exec /usr/bin/uname \"$@\"; fi\n"
+                ),
+            );
+            executable(
+                &bin.join("getconf"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\nLONG_BIT) printf '%s\\n' '{long_bit}' ;;\nPAGESIZE) printf '%s\\n' '{page_size}' ;;\n*) exec /usr/bin/getconf \"$@\" ;;\nesac\n"
+                ),
+            );
+            let path = format!("{}:{SYSTEM_PATH}", bin.display());
+
+            let out = home
+                .command("/bin/sh")
+                .arg(&test_script)
+                .args([&shared_archive, &shared_nono, &shared_pixi])
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+
+            match mode {
+                "pass" => {
+                    let said = ok(out);
+                    assert_eq!(
+                        home.version().as_deref(),
+                        Some("sys"),
+                        "{case_name} (arm64={arm64_supported})"
+                    );
+                    if case_name == "arm64-ubuntu-2404-quoted-id" {
+                        assert!(
+                            said.contains("setup', also after every update."),
+                            "quoted ID=\"ubuntu\" must still print setup advice: {said}"
+                        );
+                    }
+                }
+                "refuse_pc_only" => {
+                    if arm64_supported {
+                        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                        refused(
+                            out,
+                            &format!(
+                                "Sandyard does not run on 32-bit PCs ({machine}). Use a 64-bit PC (x86_64) or 64-bit Arm64 (aarch64)."
+                            ),
+                        );
+                        assert!(
+                            !err.contains("only on 64-bit PCs"),
+                            "enabled i686 refusal must not claim PC-only: {err}"
+                        );
+                    } else {
+                        refused(out, "Sandyard runs only on 64-bit PCs (x86_64).");
+                    }
+                    assert!(
+                        !home.home().join(".local").exists(),
+                        "{case_name} (arm64={arm64_supported}): installer created ~/.local despite refusal"
+                    );
+                }
+                "refuse_wsl" => {
+                    refused(
+                        out,
+                        &format!("Sandyard does not support Linux inside Windows (WSL 2). {hint}"),
+                    );
+                    assert!(
+                        !home.home().join(".local").exists(),
+                        "{case_name} (arm64={arm64_supported}): installer created ~/.local despite WSL 2 refusal"
+                    );
+                }
+                "early_refuse" => {
+                    let want = if !arm64_supported && machine == "aarch64" {
+                        format!(
+                            "Unsupported system {found}. Arm64 Linux is not supported in this build. {hint}"
+                        )
+                    } else {
+                        format!("Unsupported system {found}. {hint}")
+                    };
+                    refused(out, &want);
+                    assert!(
+                        !home.home().join(".local").exists(),
+                        "{case_name} (arm64={arm64_supported}): installer created ~/.local despite refusal"
+                    );
+                }
+                other => panic!("unexpected install mode {other:?}"),
+            }
+        }
+    }
+
+    // With arm64_supported=1 on Ubuntu 24.04 aarch64 (4 KiB), verify install.sh asks for the
+    // aarch64 nono and pixi archives when they are not passed explicitly.
+    let home = Home::new();
+    let os_file = home.base().join("os-release");
+    fs::write(&os_file, "ID=ubuntu\nVERSION_ID=\"24.04\"\n").unwrap();
+    let wsl_rel = home.base().join("kernel-osrelease");
+    let wsl_ver = home.base().join("proc-version");
+    fs::write(&wsl_rel, "6.8.0-51-generic\n").unwrap();
+    fs::write(&wsl_ver, "Linux version 6.8.0-51-generic\n").unwrap();
+    let patched = patch_installer(&original_script, &os_file, &wsl_rel, &wsl_ver, true);
+    let test_script = home.base().join("install.sh");
+    fs::write(&test_script, patched).unwrap();
+    let bin = home.base().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    executable(
+        &bin.join("uname"),
+        "#!/bin/sh\nif [ \"$1\" = -m ]; then echo aarch64; else exec /usr/bin/uname \"$@\"; fi\n",
+    );
+    executable(
+        &bin.join("getconf"),
+        "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; *) exec /usr/bin/getconf \"$@\" ;; esac\n",
+    );
+    executable(
+        &bin.join("curl"),
+        "#!/bin/sh\necho \"$*\" >>\"$HOME/curl-args\"\nexit 22\n",
+    );
+    let path = format!("{}:{SYSTEM_PATH}", bin.display());
+    let out = home
+        .command("/bin/sh")
+        .arg(&test_script)
+        .arg(&shared_archive)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    refused(
+        out,
+        &format!("nono-v{NONO_REQUIRED_VERSION}-aarch64-unknown-linux-gnu.tar.gz"),
+    );
+    let curl_args = fs::read_to_string(home.home().join("curl-args")).unwrap();
+    assert!(
+        curl_args.contains(&format!(
+            "https://github.com/nolabs-ai/nono/releases/download/v{NONO_REQUIRED_VERSION}/nono-v{NONO_REQUIRED_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+        )),
+        "{curl_args}"
+    );
+
+    fs::remove_file(home.home().join("curl-args")).unwrap();
+    let out = home
+        .command("/bin/sh")
+        .arg(&test_script)
+        .args([&shared_archive, &shared_nono])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    refused(out, "pixi-aarch64-unknown-linux-musl.tar.gz");
+    let curl_args = fs::read_to_string(home.home().join("curl-args")).unwrap();
+    assert!(
+        curl_args.contains(&format!(
+            "https://github.com/prefix-dev/pixi/releases/download/v{PIXI_REQUIRED_VERSION}/pixi-aarch64-unknown-linux-musl.tar.gz"
+        )),
+        "{curl_args}"
+    );
+}
+
+/// The archive for the other processor stops before the exchange, on a new computer and on one with
+/// an older version. Nothing of it stays, and nothing is started.
+#[test]
+fn an_archive_for_another_processor_is_refused() {
+    let shared = Home::new();
+    let good = shared.base().join("good");
+    fs::create_dir(&good).unwrap();
+    ok(Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(release(&shared, "new"))
+        .arg("-C")
+        .arg(&good)
+        .output()
+        .unwrap());
+    // Each archive has programs with the ELF header for one processor, and a mark after it.
+    let make = |label: &str, sandyard: u16, wall: u16| -> PathBuf {
+        for (name, machine) in [("sandyard", sandyard), ("sandyard-wall", wall)] {
+            let mut program = b"\x7fELF\x02\x01\x01".to_vec();
+            program.extend_from_slice(&[0; 9]);
+            program.extend_from_slice(&3u16.to_le_bytes());
+            program.extend_from_slice(&machine.to_le_bytes());
+            program.extend_from_slice(&[0; 44]);
+            program.extend_from_slice(label.as_bytes());
+            fs::write(good.join(name), program).unwrap();
+        }
+        let archive = shared.base().join(format!("{label}.tar.gz"));
+        ok(Command::new("/usr/bin/tar")
+            .current_dir(&good)
+            .arg("-czf")
+            .arg(&archive)
+            .args(names(&good))
+            .output()
+            .unwrap());
+        fs::write(checksum_file(&archive), sha256(&archive)).unwrap();
+        archive
+    };
+    const PC: u16 = 62;
+    const ARM64: u16 = 183;
+    const RISCV: u16 = 243;
+    let pc = make("pc", PC, PC);
+    let arm64 = make("arm64", ARM64, ARM64);
+    let old = release(&shared, "old");
+    let (nono, pixi) = (shared.fake_nono(), shared.fake_pixi());
+
+    let original_script = fs::read_to_string(script("install.sh")).unwrap();
+    for (machine, right, wrong) in [
+        (
+            "x86_64",
+            &pc,
+            [
+                (
+                    &arm64,
+                    "This archive is for 64-bit Arm64 (aarch64), and this computer is x86_64. It needs sandyard-x86_64-linux.tar.gz. Nothing was changed.",
+                ),
+                (
+                    &make("pc-mixed", PC, ARM64),
+                    "This archive is for 64-bit Arm64 (aarch64), and this computer is x86_64.",
+                ),
+                (
+                    &make("pc-riscv", RISCV, PC),
+                    "The programs in this archive are for another processor than x86_64. Nothing was changed.",
+                ),
+            ],
+        ),
+        (
+            "aarch64",
+            &arm64,
+            [
+                (
+                    &pc,
+                    "This archive is for 64-bit PCs (x86_64), and this computer is aarch64. It needs sandyard-aarch64-linux.tar.gz. Nothing was changed.",
+                ),
+                (
+                    &make("arm64-mixed", ARM64, PC),
+                    "This archive is for 64-bit PCs (x86_64), and this computer is aarch64.",
+                ),
+                (
+                    &make("arm64-riscv", ARM64, RISCV),
+                    "The programs in this archive are for another processor than aarch64. Nothing was changed.",
+                ),
+            ],
+        ),
+    ] {
+        let home = Home::new();
+        let os_file = home.base().join("os-release");
+        fs::write(&os_file, "ID=ubuntu\nVERSION_ID=\"24.04\"\n").unwrap();
+        let wsl_rel = home.base().join("kernel-osrelease");
+        let wsl_ver = home.base().join("proc-version");
+        fs::write(&wsl_rel, "6.8.0-51-generic\n").unwrap();
+        fs::write(&wsl_ver, "Linux version 6.8.0-51-generic\n").unwrap();
+        let test_script = home.base().join("install.sh");
+        let patched = patch_installer(&original_script, &os_file, &wsl_rel, &wsl_ver, true);
+        fs::write(&test_script, patched).unwrap();
+        let bin = home.base().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        executable(
+            &bin.join("uname"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = -m ]; then echo {machine}; else exec /usr/bin/uname \"$@\"; fi\n"
+            ),
+        );
+        executable(
+            &bin.join("getconf"),
+            "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; *) exec /usr/bin/getconf \"$@\" ;; esac\n",
+        );
+        let path = format!("{}:{SYSTEM_PATH}", bin.display());
+        let install = |archive: &Path| {
+            home.command("/bin/sh")
+                .arg(&test_script)
+                .args([archive, &nono, &pixi])
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+
+        for (archive, reason) in &wrong {
+            refused(install(archive), reason);
+            assert_eq!(home.version(), None, "{machine}: {reason}");
+            assert!(!home.link().exists(), "{machine}: {reason}");
+        }
+        ok(install(&old));
+        let before = (
+            fs::read_link(home.lib().join("current")).unwrap(),
+            names(&home.lib()),
+        );
+        for (archive, reason) in &wrong {
+            refused(install(archive), reason);
+            let after = (
+                fs::read_link(home.lib().join("current")).unwrap(),
+                names(&home.lib()),
+            );
+            assert_eq!(after, before, "{machine}: {reason}");
+            assert_eq!(home.version().as_deref(), Some("old"));
+        }
+        assert!(!home.home().join("started").exists(), "{machine}");
+        // The right one of the two goes in.
+        ok(install(right));
+        let installed = fs::read(home.lib().join("current/sandyard")).unwrap();
+        assert!(installed.ends_with(if machine == "x86_64" { b"pc" } else { b"arm64" }));
+    }
+}
+
+#[test]
+fn installer_refuses_bad_uname_getconf_and_uses_parsed_ubuntu_id() {
+    let original_script = fs::read_to_string(script("install.sh")).unwrap();
+    let shared = Home::new();
+    let shared_archive = release(&shared, "sys");
+    let shared_nono = shared.fake_nono();
+    let shared_pixi = shared.fake_pixi();
+
+    let run_case = |os_text: &str,
+                    arm64: bool,
+                    uname_sh: &str,
+                    getconf_sh: &str|
+     -> (Home, std::process::Output) {
+        let home = Home::new();
+        let os_file = home.base().join("os-release");
+        fs::write(&os_file, os_text).unwrap();
+        let wsl_rel = home.base().join("kernel-osrelease");
+        let wsl_ver = home.base().join("proc-version");
+        fs::write(&wsl_rel, "6.8.0-51-generic\n").unwrap();
+        fs::write(&wsl_ver, "Linux version 6.8.0-51-generic\n").unwrap();
+        let patched = patch_installer(&original_script, &os_file, &wsl_rel, &wsl_ver, arm64);
+        let test_script = home.base().join("install.sh");
+        fs::write(&test_script, patched).unwrap();
+        let bin = home.base().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("uname"), uname_sh);
+        executable(&bin.join("getconf"), getconf_sh);
+        let path = format!("{}:{SYSTEM_PATH}", bin.display());
+        let out = home
+            .command("/bin/sh")
+            .arg(&test_script)
+            .args([&shared_archive, &shared_nono, &shared_pixi])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (home, out)
+    };
+
+    let uname_arm64 =
+        "#!/bin/sh\nif [ \"$1\" = -m ]; then echo aarch64; else exec /usr/bin/uname \"$@\"; fi\n";
+    let ubuntu_2404 = "ID=ubuntu\nVERSION_ID=\"24.04\"\n";
+
+    // 1. Empty / failing `getconf LONG_BIT` reports "unknown word size", never "0-bit", in both modes.
+    for arm64 in [false, true] {
+        let (home, out) = run_case(
+            ubuntu_2404,
+            arm64,
+            uname_arm64,
+            "#!/bin/sh\ncase \"$1\" in LONG_BIT) exit 1 ;; PAGESIZE) echo 4096 ;; esac\n",
+        );
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        refused(out, "unknown word size");
+        assert!(!err.contains("0-bit"), "must never report 0-bit: {err}");
+        assert!(!home.home().join(".local").exists());
+    }
+
+    // 2. Numeric `getconf LONG_BIT` or `PAGESIZE` with nonzero exit status is refused (never trusted).
+    let (home, out) = run_case(
+        ubuntu_2404,
+        true,
+        uname_arm64,
+        "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64; exit 1 ;; PAGESIZE) echo 4096 ;; esac\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    refused(out, "unknown word size");
+    assert!(!err.contains("0-bit"), "{err}");
+    assert!(!home.home().join(".local").exists());
+
+    let (home, out) = run_case(
+        ubuntu_2404,
+        true,
+        uname_arm64,
+        "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096; exit 1 ;; esac\n",
+    );
+    refused(out, "unknown page size");
+    assert!(!home.home().join(".local").exists());
+
+    // 3. Multi-line / empty `getconf` output is refused as unknown.
+    let (home, out) = run_case(
+        ubuntu_2404,
+        true,
+        uname_arm64,
+        "#!/bin/sh\ncase \"$1\" in LONG_BIT) printf '64\\n64\\n' ;; PAGESIZE) echo '' ;; esac\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    refused(out, "unknown word size, unknown page size");
+    assert!(!err.contains("0-bit"), "{err}");
+    assert!(!home.home().join(".local").exists());
+
+    // 4. Failed or empty `uname -m` prints a clear refusal and installs nothing.
+    for uname_bad in [
+        "#!/bin/sh\nexit 1\n",
+        "#!/bin/sh\nprintf '\\n'\n",
+        "#!/bin/sh\nprintf 'x86_64\\nextra\\n'\n",
+    ] {
+        let (home, out) = run_case(
+            ubuntu_2404,
+            true,
+            uname_bad,
+            "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; esac\n",
+        );
+        refused(out, "Cannot determine this computer's architecture");
+        assert!(!home.home().join(".local").exists());
+    }
+
+    // 5. Tab embedded inside `ID="ubuntu\t24.04"` cannot smuggle `24.04` into `os_ver`.
+    let (home, out) = run_case(
+        "ID=\"ubuntu\t24.04\"\n",
+        true,
+        uname_arm64,
+        "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; esac\n",
+    );
+    refused(out, "Unsupported system unknown (aarch64).");
+    assert!(!home.home().join(".local").exists());
+
+    // 6. Quoted `ID="ubuntu"` and `ID='ubuntu'` on x86_64 emit setup advice; Debian does not.
+    let uname_pc =
+        "#!/bin/sh\nif [ \"$1\" = -m ]; then echo x86_64; else exec /usr/bin/uname \"$@\"; fi\n";
+    let getconf_pc = "#!/bin/sh\ncase \"$1\" in LONG_BIT) echo 64 ;; PAGESIZE) echo 4096 ;; esac\n";
+    for ubuntu_os in [
+        "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"\n",
+        "ID='ubuntu'\nVERSION_ID='26.04'\n",
+    ] {
+        let (_home, out) = run_case(ubuntu_os, false, uname_pc, getconf_pc);
+        let said = ok(out);
+        assert!(
+            said.contains("setup', also after every update."),
+            "quoted Ubuntu ID missed setup advice: {said}"
+        );
+    }
+    let (_home, out) = run_case(
+        "ID=\"debian\"\nVERSION_ID=\"13\"\n",
+        false,
+        uname_pc,
+        getconf_pc,
+    );
+    let said = ok(out);
+    assert!(
+        !said.contains("setup', also after every update."),
+        "Debian unexpectedly printed Ubuntu setup advice: {said}"
+    );
+
+    // 7. Escaped quotes in an unrelated field (`VARIANT="Lab \"A\""`) do not reject os-release
+    //    or drop Ubuntu setup advice on PC or Arm64, while unclosed escaped quotes still fail.
+    let escaped_ubuntu = "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"\nVARIANT=\"Lab \\\"A\\\"\"\n";
+    let (_home, out) = run_case(escaped_ubuntu, false, uname_pc, getconf_pc);
+    let said = ok(out);
+    assert!(
+        said.contains("setup', also after every update."),
+        "escaped quote in VARIANT dropped PC Ubuntu setup advice: {said}"
+    );
+    let (_home, out) = run_case(escaped_ubuntu, true, uname_arm64, getconf_pc);
+    let said = ok(out);
+    assert!(
+        said.contains("setup', also after every update."),
+        "escaped quote in VARIANT failed Arm64 Ubuntu 24.04: {said}"
+    );
+    let (home, out) = run_case(
+        "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"\nVARIANT=\"unclosed\\\"\n",
+        true,
+        uname_arm64,
+        getconf_pc,
+    );
+    refused(out, "Unclear line in os-release");
+    assert!(!home.home().join(".local").exists());
+
+    // 8. Indeterminate WSL check on Arm64 (grep error > 1, or empty/failing wc) refuses before
+    //    changing anything; on a PC nothing changes.
+    let run_with_tools = |arm64: bool,
+                          uname_sh: &str,
+                          wsl_rel_text: &str,
+                          wsl_ver_text: &str,
+                          extra_tools: &[(&str, &str)]|
+     -> (Home, std::process::Output) {
+        let home = Home::new();
+        let os_file = home.base().join("os-release");
+        fs::write(&os_file, ubuntu_2404).unwrap();
+        let wsl_rel = home.base().join("kernel-osrelease");
+        let wsl_ver = home.base().join("proc-version");
+        fs::write(&wsl_rel, wsl_rel_text).unwrap();
+        fs::write(&wsl_ver, wsl_ver_text).unwrap();
+        let patched = patch_installer(&original_script, &os_file, &wsl_rel, &wsl_ver, arm64);
+        let test_script = home.base().join("install.sh");
+        fs::write(&test_script, patched).unwrap();
+        let bin = home.base().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("uname"), uname_sh);
+        executable(&bin.join("getconf"), getconf_pc);
+        for (name, body) in extra_tools {
+            executable(&bin.join(name), body);
+        }
+        let path = format!("{}:{SYSTEM_PATH}", bin.display());
+        let out = home
+            .command("/bin/sh")
+            .arg(&test_script)
+            .args([&shared_archive, &shared_nono, &shared_pixi])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (home, out)
+    };
+    let wsl2_rel = "6.6.87.2-microsoft-standard-WSL2\n";
+    let wsl2_ver = "Linux version 6.6.87.2-microsoft-standard-WSL2 (oe-user@oe-host)\n";
+
+    // 8a. Second grep fails with status 2 (after first file matched WSL): Arm64 stops cleanly.
+    let (home, out) = run_with_tools(
+        true,
+        uname_arm64,
+        wsl2_rel,
+        wsl2_ver,
+        &[(
+            "grep",
+            "#!/bin/sh\ncase \"$*\" in *proc-version*) exit 2 ;; *) exec /usr/bin/grep \"$@\" ;; esac\n",
+        )],
+    );
+    refused(
+        out,
+        "Cannot tell whether this computer is Linux inside Windows (WSL 2).",
+    );
+    assert!(!home.home().join(".local").exists());
+
+    // 8b. `wc -c` returns empty on the WSL kernel sign (while succeeding on os-release): Arm64 stops.
+    let (home, out) = run_with_tools(
+        true,
+        uname_arm64,
+        wsl2_rel,
+        wsl2_ver,
+        &[(
+            "wc",
+            "#!/bin/sh\nc=\"${0%/*}/wc-n\"\nn=$(cat \"$c\" 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" >\"$c\"\nif [ \"$n\" -eq 1 ]; then exec /usr/bin/wc \"$@\"; fi\nprintf '\\n'\n",
+        )],
+    );
+    refused(
+        out,
+        "Cannot tell whether this computer is Linux inside Windows (WSL 2).",
+    );
+    assert!(!home.home().join(".local").exists());
+
+    // 8c. `wc -c` returns empty on os-release itself: Arm64 stops with "Cannot read os-release."
+    let (home, out) = run_with_tools(
+        true,
+        uname_arm64,
+        "6.8.0-51-generic\n",
+        "Linux version 6.8.0-51-generic\n",
+        &[("wc", "#!/bin/sh\nprintf '\\n'\n")],
+    );
+    refused(out, "Cannot read os-release.");
+    assert!(!home.home().join(".local").exists());
+
+    // 8d. On a PC (x86_64), broken grep on the WSL kernel signs does not change PC installation.
+    let (_home, out) = run_with_tools(
+        false,
+        uname_pc,
+        wsl2_rel,
+        wsl2_ver,
+        &[(
+            "grep",
+            "#!/bin/sh\ncase \"$*\" in *kernel-osrelease*|*proc-version*) exit 2 ;; *) exec /usr/bin/grep \"$@\" ;; esac\n",
+        )],
+    );
+    ok(out);
 }

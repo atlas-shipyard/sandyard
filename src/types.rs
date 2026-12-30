@@ -27,6 +27,8 @@ pub const DEFAULT_RUNTIME_LIMIT_SECS: u64 = 12 * 60 * 60;
 pub const DEFAULT_TMPFS_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_DISK_RESERVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_SHARED_MEMORY_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+/// The yards act together above this share of their limit, before the kernel does.
+pub(crate) const LINE_PERCENT: u64 = 90;
 /// A yard is guaranteed one part of the shared limit, and never more than this.
 pub const GUARANTEED_PARTS: u64 = 10;
 pub const MAX_GUARANTEED_MEMORY_BYTES: u64 = 768 * 1024 * 1024;
@@ -630,6 +632,11 @@ impl SandyardPaths {
             .join(format!("{}.spec.json", run_id.as_str()))
     }
 
+    /// This empty file says that the program that waited for the run is dead. The supervisor makes it.
+    pub(crate) fn run_alone_path(&self, run_id: &RunId) -> PathBuf {
+        self.runtime_dir.join(format!("{}.alone", run_id.as_str()))
+    }
+
     /// Small runtime file holding the slice and yard `oom` counters seen during this run.
     pub fn run_look_path(&self, run_id: &RunId) -> PathBuf {
         self.runtime_dir.join(format!("{}.look", run_id.as_str()))
@@ -669,10 +676,26 @@ pub(crate) fn shared_memory(host: u64) -> u64 {
     (host / 2).min(DEFAULT_SHARED_MEMORY_CAP_BYTES)
 }
 
+/// Above this much of the shared limit, the watch over the memory ends a yard.
+pub(crate) fn line_of(shared: u64) -> u64 {
+    (u128::from(shared) * u128::from(LINE_PERCENT) / 100) as u64
+}
+
+/// What one yard can use of the shared limit without a guarantee: whole MiB, just below the line of the
+/// watch. With a higher limit, a yard would end at that line also when it runs alone, and its end would
+/// speak of other yards. Of less than about 285 MiB this is still the least that a yard may have.
+pub(crate) fn most_of_one_yard(shared: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let below = (line_of(shared) / MIB).saturating_sub(1) * MIB;
+    below.max(crate::rules::MIN_MEMORY_BYTES).min(shared)
+}
+
 /// Linux often reports only 15 to 15.6 GiB on a computer sold with 16 GB.
 pub(crate) fn usual_memory_bytes(host: u64, shared: Option<u64>) -> u64 {
     let yard = if host >= 15 << 30 { 6 << 30 } else { 3 << 30 };
-    yard.min(shared.unwrap_or_else(|| shared_memory(host)))
+    yard.min(most_of_one_yard(
+        shared.unwrap_or_else(|| shared_memory(host)),
+    ))
 }
 
 impl Default for YardLimits {
@@ -814,6 +837,19 @@ pub struct RunOverrides {
 pub enum RunMode {
     Interactive,
     Unattended,
+    /// A program waits for the end, see [`crate::task`]. When it says stop, the yard ends. When it is
+    /// gone without a word, the run goes on, as an unattended one does.
+    WaitedFor,
+}
+
+impl RunMode {
+    /// Whether the run goes on when its launcher is gone.
+    pub fn goes_on_alone(self) -> bool {
+        match self {
+            Self::Interactive => false,
+            Self::Unattended | Self::WaitedFor => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
@@ -837,6 +873,12 @@ pub struct RunOptions {
     /// Guarantee this yard all the memory that it may use. Fewer yards fit beside it.
     #[arg(long)]
     pub guarantee_memory: bool,
+    /// Reach this named model server (from `sandyard model ls`) for this one run only.
+    #[arg(long, value_name = "NAME")]
+    pub model_server: Option<String>,
+    /// Choose one model ID from `--model-server`. Needed for an agent when the server names more than one.
+    #[arg(long, value_name = "ID", requires = "model_server")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,6 +926,21 @@ pub struct ToldRoutes {
     /// The names of all variables of the routes, in their order.
     pub variables: Vec<String>,
     pub push: Option<ToldPush>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ToldModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldModel {
+    pub server: String,
+    /// The server program, as the owner named it.
+    pub program: crate::model::ModelProgram,
+    pub address: String,
+    pub certificate_sha256: String,
+    pub models: Vec<String>,
+    /// Preset cloud and sign-in servers that stay closed whenever this run uses a model server.
+    #[serde(default)]
+    pub closed_servers: Vec<AllowedServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -913,6 +970,10 @@ pub struct StartAccess {
     pub routes: ToldRoutes,
     pub publish: Vec<PublishSpec>,
     pub rm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1406,6 +1467,10 @@ pub struct CopyMetadata {
     /// on to name what it finds of them.
     #[serde(default)]
     pub told: Vec<String>,
+    /// What the last finished `diff` of this copy has shown, only for `ls`. `land` does not look at it, so
+    /// it also stays when the review counts no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_review: Option<FinishedReview>,
     /// Lines that are ready to show: escaped, a whole folder as one line, and not too many.
     pub uncommitted_excluded: Vec<String>,
     /// The same for committed files with the typical name of a secret.
@@ -1416,6 +1481,10 @@ pub struct CopyMetadata {
     pub has_git_lfs: bool,
     /// The owner's settings have no name or no address for commits.
     pub neutral_author: bool,
+    /// The run that last began with this copy, written before its command starts. A note of 0.5
+    /// does not have it, and 0.5 passes over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<RunId>,
 }
 
 /// 0.4 does not know what 0.5 keeps in a yard, and could delete work there. It expects yes or no in the
@@ -1483,12 +1552,35 @@ pub struct Landed {
     pub on_disk: bool,
 }
 
+/// A yard has one folder with the commits of its last `diff`, but can have several copies. This says whose
+/// commits they are. It does not say whether they have landed: `ls` looks at the branches for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedReview {
+    /// The name of the copy in the folder of its yard, `copy-KEY`.
+    pub copy: String,
+    pub branch: String,
+    /// The last commit that it has shown.
+    pub end: String,
+    /// [`HandoverSummary::folder_mark`]. Only a `diff` that has shown everything writes it here, and the
+    /// commits alone do not say whose they are. Empty for a `diff` of an older Sandyard.
+    pub mark: String,
+}
+
 impl CopyMetadata {
+    /// [`Self::finished_review`] stays: it does not let anything land. An older Sandyard has not written
+    /// one, so what it has shown is kept there, with a mark that fits no folder.
     pub fn invalidate_review(&mut self) {
         self.review = None;
-        self.reviewed_commit = None;
+        let (end, branch) = (self.reviewed_commit.take(), self.reviewed_branch.take());
+        if let (None, Some(end)) = (&self.finished_review, end) {
+            self.finished_review = Some(FinishedReview {
+                copy: String::new(),
+                branch: branch.unwrap_or_else(|| self.branch.clone()),
+                end,
+                mark: String::new(),
+            });
+        }
         self.reviewed_base = None;
-        self.reviewed_branch = None;
         self.places_left_behind = 0;
     }
 }
@@ -1611,6 +1703,13 @@ pub enum EndReason {
     /// Only in the log: the start was refused, so the command never began. The detail of
     /// [`LogEvent::End::nono_audit`] is then the code of the [`Refusal`].
     StartRefused,
+}
+
+/// How much memory a yard held when Sandyard ended it, beside the limit of all yards together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHeld {
+    pub held_bytes: u64,
+    pub shared_bytes: u64,
 }
 
 /// Why a run ended with [`EndReason::MemoryLimitExceeded`].
@@ -1747,6 +1846,34 @@ pub enum LogEvent {
         path: String,
         reason: Option<String>,
     },
+    /// The second line about a request whose `KeyUsed` line is allowed: it was sent, and no answer
+    /// came that says what the server did with it. It is no further use of the key. The same key,
+    /// server and path as that line; `reason` is why the outcome is not known.
+    KeyOutcomeUnknown {
+        time: Timestamp,
+        key: String,
+        host: String,
+        path: String,
+        reason: String,
+    },
+    /// A request on the model route: it was sent to the server `server` of the owner's list, or
+    /// refused, or it was sent and the answer broke off, which is a second line about the same
+    /// request. The line for a sent request is written before the sending begins, because nothing
+    /// goes out without it. `path` is that of a line of our own table, and `place` a shape and a
+    /// field of it. Nothing here is a word of the agent.
+    ModelUsed {
+        time: Timestamp,
+        server: String,
+        path: String,
+        outcome: ModelOutcome,
+        /// The size of the request as it is sent, without the head. 0 for a refused request.
+        body_bytes: u64,
+        reason: Option<String>,
+        place: Option<String>,
+    },
+    /// `model off`, once nothing of the run reaches the model server `server` any more. It stays so
+    /// until the run ends, so a run has at most one such line.
+    ModelOff { time: Timestamp, server: String },
     /// A push through the Git route. It has the commits, never the pack. The commits and
     /// the reference come from the yard, so they are escaped like any other name. `forced` is
     /// for an allowed update that is not a fast-forward. `reason` is only for a refusal.
@@ -1810,6 +1937,9 @@ pub struct RunEnd {
     pub reason: EndReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_cause: Option<MemoryCause>,
+    /// What the yard held when Sandyard ended it for the memory, if its watch knew. Not in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_held: Option<MemoryHeld>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub nono_audit: NonoAuditStatus,
@@ -2016,6 +2146,9 @@ pub struct HandoverSummary {
     pub admitted: BTreeMap<String, Vec<String>>,
     /// Size of the files that a landing writes: those that differ between the base and the head.
     pub unpacked_bytes: u64,
+    /// The random mark in the folder `review_repo_dir`. It has it from the beginning and never another
+    /// one, so nobody takes the folder of another `diff` with the same commits for this one.
+    pub folder_mark: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2153,6 +2286,15 @@ pub struct FilterRoleArgs {
     pub event_fd: i32,
 }
 
+/// What became of a request on the model route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelOutcome {
+    Sent,
+    Refused,
+    BrokenOff,
+}
+
 /// What `internal-route` gets, as `internal-filter` gets its arguments. The route process never
 /// has a secret in its arguments or its environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2213,6 +2355,8 @@ impl std::str::FromStr for PublishSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StarterRoleArgs {
     pub expected_env: Vec<String>,
+    /// The start decided for [`crate::socket_wall::SocketWall::OwnOnly`].
+    pub own_sockets: bool,
     pub command: Vec<OsString>,
 }
 
@@ -2394,25 +2538,40 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_line_rounds_down_only_after_taking_ninety_percent() {
+        let shared = 7680 << 20;
+        assert_eq!(line_of(shared), 6912 << 20);
+        assert!(usual_memory_bytes(15 << 30, Some(shared)) < line_of(shared));
+        assert_eq!(line_of(101), 90);
+        assert_eq!(line_of(u64::MAX), 16_602_069_666_338_596_453);
+    }
+
+    #[test]
     fn usual_yard_memory_fits_the_shared_limit_without_changing_the_guarantee() {
         for (host, yard, shared, part_mib) in [
-            (4, 2, 2048, 204),
-            (8, 3, 4096, 409),
-            (12, 3, 6144, 614),
-            (15, 6, 7680, 768),
-            (16, 6, 8192, 768),
-            (32, 6, 12288, 768),
-            (64, 6, 12288, 768),
+            // 90% of 2048 MiB are 1843.2 MiB.
+            (4, 1842, 2048, 204),
+            (6, 2763, 3072, 307),
+            (7, 3072, 3584, 358),
+            (8, 3072, 4096, 409),
+            (12, 3072, 6144, 614),
+            (15, 6144, 7680, 768),
+            (16, 6144, 8192, 768),
+            (32, 6144, 12288, 768),
+            (64, 6144, 12288, 768),
         ] {
             let bytes = usual_memory_bytes(host << 30, None);
             let all = SharedLimits::from_host_capacity(host << 30, 8, None, None).unwrap();
-            assert_eq!(bytes, yard << 30, "{host}");
+            assert_eq!(bytes, yard << 20, "{host}");
+            assert!(bytes < line_of(all.max_memory_bytes), "{host}");
             assert_eq!(all.max_memory_bytes, shared << 20, "{host}");
             assert_eq!(all.part_of(bytes) >> 20, part_mib, "{host}");
             assert!(10 * all.part_of(bytes) <= all.max_memory_bytes);
         }
         assert_eq!(usual_memory_bytes((15 << 30) - 1024, None), 3 << 30);
-        assert_eq!(usual_memory_bytes(16 << 30, Some(1 << 30)), 1 << 30);
+        assert_eq!(usual_memory_bytes(16 << 30, Some(1 << 30)), 920 << 20);
+        assert_eq!(usual_memory_bytes(16 << 30, Some(6 << 30)), 5528 << 20);
+        assert_eq!(usual_memory_bytes(16 << 30, Some(7 << 30)), 6 << 30);
         assert_eq!(usual_memory_bytes(4 << 30, Some(4 << 30)), 3 << 30);
     }
 
@@ -2473,11 +2632,13 @@ mod tests {
             given: vec![],
             taken_over: vec![],
             told: vec![],
+            finished_review: None,
             uncommitted_excluded: vec![],
             secret_warnings: vec![],
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         };
         meta.invalidate_review();
         assert_eq!(meta.offers, ["ccc"]);
@@ -2486,6 +2647,18 @@ mod tests {
         assert!(meta.reviewed_base.is_none());
         assert!(meta.reviewed_branch.is_none());
         assert_eq!(meta.places_left_behind, 0);
+        // Only `ls` still knows what an older Sandyard has shown.
+        let shown = meta.finished_review.clone().unwrap();
+        assert_eq!(
+            (&*shown.branch, &*shown.end, &*shown.mark),
+            ("main", "bbb", "")
+        );
+
+        // A newer `diff` counts more than that, and a second time changes nothing.
+        meta.reviewed_commit = Some("ddd".into());
+        meta.invalidate_review();
+        assert_eq!(meta.finished_review, Some(shown));
+        assert!(meta.reviewed_commit.is_none());
     }
 
     #[test]

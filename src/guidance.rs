@@ -139,6 +139,13 @@ pub struct Inventory {
     pub last_sync_time: Option<Timestamp>,
     pub push: bool,
     pub pull_requests: bool,
+    pub model: bool,
+    /// Whether this run lets programs inside the yard use socket files of their own.
+    pub socket_files: bool,
+    /// True when socket files are blocked specifically because of the agent (OMP), rather than the
+    /// host system or kernel.
+    #[serde(skip)]
+    pub sockets_blocked_by_agent: bool,
     pub limits: YardLimits,
     pub disk_reserve_bytes: u64,
 }
@@ -154,7 +161,7 @@ struct Guide<'a> {
     delivery: &'static str,
     restrictions: &'static str,
     workarounds: &'static str,
-    pixi: &'static str,
+    pixi: String,
 }
 
 pub struct GuideFiles {
@@ -197,6 +204,24 @@ impl Inventory {
         )
     }
 
+    fn until_stop(&self, named: bool) -> String {
+        let count = self.until_stop_servers.len();
+        let header = match count {
+            0 => return String::new(),
+            1 => "1 server closes when this run stops.\n".to_owned(),
+            _ => format!("{count} servers close when this run stops.\n"),
+        };
+        if !named {
+            return format!("{header}See until_stop_servers in yard.json.\n");
+        }
+        let list: Vec<_> = self
+            .until_stop_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        format!("{header}Closes at stop: {}.\n", list.join(", "))
+    }
+
     /// Render both complete files before publishing either one.
     pub fn render(&self, generation: u64) -> io::Result<GuideFiles> {
         if self
@@ -210,6 +235,132 @@ impl Inventory {
                 "invalid server name",
             ));
         }
+        let restrictions = if self.socket_files {
+            "No root access, Docker or writable Git hooks. Socket files work in yards here for \
+             programs inside this yard, while sockets made outside the yard stay blocked. An \
+             existing .sandyard.toml is read-only. Ask the owner to change it outside the yard."
+        } else if self.sockets_blocked_by_agent {
+            "No root access, Docker, named Unix sockets (blocked for OMP on every system) or \
+             writable Git hooks. An existing .sandyard.toml is read-only. Ask the owner to change \
+             it outside the yard."
+        } else {
+            "No root access, Docker, named Unix sockets or writable Git hooks. An existing \
+             .sandyard.toml is read-only. Ask the owner to change it outside the yard."
+        };
+        let workarounds = if self.socket_files {
+            "Gradle does not work in a yard. Stop trying and tell the owner. Socket files work \
+             in yards here, so tools that use their own local Unix sockets work without socket \
+             workarounds."
+        } else if self.sockets_blocked_by_agent {
+            concat!(
+                "Gradle does not work in a yard. Stop trying and tell the owner. ",
+                "They are blocked here because this yard runs OMP, which keeps the strict socket \
+                 filter on every system. ",
+                "Use single-process or non-daemon mode where available. ",
+                "The tsx 4.23.16 command failed in yards. node --import tsx FILE.ts worked for a \
+                 single file across Node 18.19.1, 22.22.1, 22.23.5, 24.24.0 and 26.15.1, and for \
+                 multiple files with tsconfig.json paths on Node 24.24.0 (Ubuntu 24.04). ",
+                "Compiling a single file with tsc 7.1.2 or esbuild 0.28.2 worked in yards; \
+                 multiple files and tsconfig.json with tsc or esbuild were tried only outside a \
+                 yard. ",
+                "Node 22.23.5, 24.24.0 and 26.15.1 ran a single file with erasable types \
+                 directly, but plain Node failed on enum. ",
+                "On Python 3.14.4, 3.14.10 and 3.14.11, multiprocessing.Pool and \
+                 ProcessPoolExecutor failed by default. Calling \
+                 multiprocessing.set_start_method(\"spawn\") once under the main guard before \
+                 either pool worked, and threads worked; do not commit a yard-only start-method \
+                 change without telling the owner. We did not try get_context(\"spawn\") in a \
+                 yard. ",
+                "Tried on Ubuntu 24.04 with Python 3.14.11 and Node 24.24.0 (other systems not \
+                 tried for these tools): ",
+                "PostgreSQL over Unix sockets does not work (19.0 fails with could not create any \
+                 Unix-domain sockets); for loopback TCP, run postgres -D FOLDER -k '' -h \
+                 127.0.0.1 and psql -h 127.0.0.1 -d postgres in the same yard, or set \
+                 PGHOST=127.0.0.1 (client host only). ",
+                "MariaDB 10.11.14 with --no-defaults aborts when creating a Unix socket and \
+                 answers over TCP with --socket= (connect with mariadb --no-defaults \
+                 --protocol=tcp -h 127.0.0.1 -P PORT); MariaDB with a project config file and \
+                 MySQL were not tried. ",
+                "Black 26.12.0 works on multiple files with --workers 1 --check (or --workers 1 \
+                 to format) or BLACK_NUM_WORKERS=1, but --diff on multiple files still fails \
+                 (single-file --diff works). ",
+                "autoflake 2.4.0 defaults to --jobs 0 and fails on recursive or multi-file runs; \
+                 use --jobs 1. ",
+                "isort 9.0.2 works without --jobs or with --jobs 0, while --jobs 1, --jobs 2 and \
+                 bare --jobs failed. ",
+                "Django 6.1.4 tests work without --parallel, with --parallel=1, or with \
+                 DJANGO_TEST_PROCESSES=1 only with --parallel without a number (--parallel=2 \
+                 still fails). ",
+                "Use plain mypy 2.5.0 instead of dmypy. No known workaround for tmux 3.4. ",
+                "Nx 24.2.1 in a minimal workspace: without agent variables, nx run and \
+                 NX_DAEMON=false alone failed on plugin worker sockets, while NX_DAEMON=false \
+                 NX_ISOLATE_PLUGINS=false worked together. With only CLAUDECODE=1 or \
+                 CODEX_THREAD_ID=t1 set by hand, Nx caught the refused plugin socket, warned \
+                 \"Running plugins in the main process instead\", and ran without extra settings \
+                 (also with NX_DAEMON=false). Running plugins in the main Nx process shares \
+                 plugin state, memory and errors with Nx; leave that choice to the project. Real \
+                 Claude Code or Codex sessions, other agents' variables, third-party Nx plugins \
+                 and other commands were not tried and can still need sockets. ",
+                "Opt-in variables (set on your own command, or ask the owner to pass individually \
+                 with -e): -e BLACK_NUM_WORKERS=1, -e DJANGO_TEST_PROCESSES=1, -e \
+                 NX_DAEMON=false, -e NX_ISOLATE_PLUGINS=false, -e PGHOST=127.0.0.1.",
+            )
+        } else {
+            concat!(
+                "Gradle does not work in a yard. Stop trying and tell the owner. ",
+                "They are blocked here: named Unix sockets are refused. ",
+                "Use single-process or non-daemon mode where available. ",
+                "The tsx 4.23.16 command failed in yards. node --import tsx FILE.ts worked for a \
+                 single file across Node 18.19.1, 22.22.1, 22.23.5, 24.24.0 and 26.15.1, and for \
+                 multiple files with tsconfig.json paths on Node 24.24.0 (Ubuntu 24.04). ",
+                "Compiling a single file with tsc 7.1.2 or esbuild 0.28.2 worked in yards; \
+                 multiple files and tsconfig.json with tsc or esbuild were tried only outside a \
+                 yard. ",
+                "Node 22.23.5, 24.24.0 and 26.15.1 ran a single file with erasable types \
+                 directly, but plain Node failed on enum. ",
+                "On Python 3.14.4, 3.14.10 and 3.14.11, multiprocessing.Pool and \
+                 ProcessPoolExecutor failed by default. Calling \
+                 multiprocessing.set_start_method(\"spawn\") once under the main guard before \
+                 either pool worked, and threads worked; do not commit a yard-only start-method \
+                 change without telling the owner. We did not try get_context(\"spawn\") in a \
+                 yard. ",
+                "Tried on Ubuntu 24.04 with Python 3.14.11 and Node 24.24.0 (other systems not \
+                 tried for these tools): ",
+                "PostgreSQL over Unix sockets does not work (19.0 fails with could not create any \
+                 Unix-domain sockets); for loopback TCP, run postgres -D FOLDER -k '' -h \
+                 127.0.0.1 and psql -h 127.0.0.1 -d postgres in the same yard, or set \
+                 PGHOST=127.0.0.1 (client host only). ",
+                "MariaDB 10.11.14 with --no-defaults aborts when creating a Unix socket and \
+                 answers over TCP with --socket= (connect with mariadb --no-defaults \
+                 --protocol=tcp -h 127.0.0.1 -P PORT); MariaDB with a project config file and \
+                 MySQL were not tried. ",
+                "Black 26.12.0 works on multiple files with --workers 1 --check (or --workers 1 \
+                 to format) or BLACK_NUM_WORKERS=1, but --diff on multiple files still fails \
+                 (single-file --diff works). ",
+                "autoflake 2.4.0 defaults to --jobs 0 and fails on recursive or multi-file runs; \
+                 use --jobs 1. ",
+                "isort 9.0.2 works without --jobs or with --jobs 0, while --jobs 1, --jobs 2 and \
+                 bare --jobs failed. ",
+                "Django 6.1.4 tests work without --parallel, with --parallel=1, or with \
+                 DJANGO_TEST_PROCESSES=1 only with --parallel without a number (--parallel=2 \
+                 still fails). ",
+                "Use plain mypy 2.5.0 instead of dmypy. No known workaround for tmux 3.4. ",
+                "Nx 24.2.1 in a minimal workspace: without agent variables, nx run and \
+                 NX_DAEMON=false alone failed on plugin worker sockets, while NX_DAEMON=false \
+                 NX_ISOLATE_PLUGINS=false worked together. With only CLAUDECODE=1 or \
+                 CODEX_THREAD_ID=t1 set by hand, Nx caught the refused plugin socket, warned \
+                 \"Running plugins in the main process instead\", and ran without extra settings \
+                 (also with NX_DAEMON=false). Running plugins in the main Nx process shares \
+                 plugin state, memory and errors with Nx; leave that choice to the project. Real \
+                 Claude Code or Codex sessions, other agents' variables, third-party Nx plugins \
+                 and other commands were not tried and can still need sockets. ",
+                "Opt-in variables (set on your own command, or ask the owner to pass individually \
+                 with -e): -e BLACK_NUM_WORKERS=1, -e DJANGO_TEST_PROCESSES=1, -e \
+                 NX_DAEMON=false, -e NX_ISOLATE_PLUGINS=false, -e PGHOST=127.0.0.1.",
+            )
+        };
+        // Name the yard as in the owner's messages, without the host project path.
+        let allow = crate::printed::in_that_folder("sandyard allow conda.anaconda.org");
         let guide = Guide {
             schema_version: 1,
             generation,
@@ -217,20 +368,34 @@ impl Inventory {
             blocked: BLOCKED,
             handover: HANDOVER,
             delivery: DELIVERY,
-            restrictions: "No root access, Docker, named Unix sockets or writable Git hooks. An existing .sandyard.toml is read-only. Ask the owner to change it outside the yard.",
-            workarounds: "Gradle does not work in a yard. Stop trying and tell the owner. Named Unix sockets are blocked, so the tsx command fails: run node --import tsx FILE.ts, or compile with tsc and run the output with node. On Python 3.14, multiprocessing.Pool and ProcessPoolExecutor fail: first call multiprocessing.set_start_method(\"spawn\") under the main guard, or use threads. Use single-process mode where available. tmux and PostgreSQL over Unix sockets do not work.",
-            pixi: "If conda.anaconda.org is blocked, ask the owner to run sandyard allow conda.anaconda.org. This takes effect at the next start or within two seconds in a --live yard. With access, run pixi global install jq for a tool from conda-forge.",
+            restrictions,
+            workarounds,
+            pixi: format!(
+                "If conda.anaconda.org is blocked, ask the owner to run `{allow}` in the project \
+                 folder. This takes effect at the next start or within two seconds in a --live yard. \
+                 With access, run pixi global install jq for a tool from conda-forge."
+            ),
         };
-        let until_stop = match self.until_stop_servers.len() {
-            0 => String::new(),
-            1 => "1 server closes when this run stops.\n".to_owned(),
-            count => format!("{count} servers close when this run stops.\n"),
-        };
-        let text = |delivery: &str| {
+        let render_text = |named_until_stop: bool, named_delivery: bool, full_workarounds: bool| {
+            let until_stop = self.until_stop(named_until_stop);
+            let delivery = self.last_delivery(named_delivery);
+            let workarounds = if self.socket_files {
+                "Socket files work in yards here (only sockets made inside this yard)."
+            } else if self.sockets_blocked_by_agent {
+                if full_workarounds {
+                    "Socket files: They are blocked here because this yard runs OMP. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx."
+                } else {
+                    "Socket files: They are blocked here (OMP). See yard.json for workarounds."
+                }
+            } else if full_workarounds {
+                "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx."
+            } else {
+                "Socket files: They are blocked here. See yard.json for workarounds."
+            };
             format!(
-                "Generation {generation}\nLive mode: {}. Servers: {}. Published ports: {}. Key routes: {}. Push: {}. Pull requests: {}. Changes pending for next start: {}.\n\
+                "Generation {generation}\nLive mode: {}. Servers: {}. Published ports: {}. Key routes: {}. Push: {}. Pull requests: {}. Model: {}. Changes pending for next start: {}.\n\
              {until_stop}Read {BLOCKED} for blocked servers. Read /run/sandyard/yard.json for the full inventory.\n\
-             Named Unix sockets are blocked. Run TypeScript with node --import tsx, not tsx. Python 3.14 pools need set_start_method(\"spawn\").\n\
+             {workarounds}\n\
              Reopen yard.txt and yard.json on each use. Retry if generations differ. Trust yard.json for that generation.\n\
              {HANDOVER}\n{delivery}",
                 self.live,
@@ -239,19 +404,23 @@ impl Inventory {
                 self.routes.len(),
                 self.push,
                 self.pull_requests,
+                self.model,
                 self.next_start_pending,
             )
         };
-        // A long name of a branch has its place in yard.json.
-        let text = Some(text(&self.last_delivery(true)))
-            .filter(|text| text.len() <= TEXT_LIMIT)
-            .unwrap_or_else(|| text(&self.last_delivery(false)));
-        if text.len() > TEXT_LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "yard.txt exceeds 1024 bytes",
-            ));
-        }
+        // Long lists of temporary servers or long branch names have their place in yard.json.
+        let text = [
+            (true, true, true),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+            (true, false, false),
+            (false, false, false),
+        ]
+        .into_iter()
+        .map(|(until_stop, delivery, workarounds)| render_text(until_stop, delivery, workarounds))
+        .find(|text| text.len() <= TEXT_LIMIT)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "yard.txt exceeds 1024 bytes"))?;
         let json = serde_json::to_string(&guide)?;
         Ok(GuideFiles { text, json })
     }

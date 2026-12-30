@@ -687,6 +687,27 @@ class InPlace(unittest.TestCase):
                 self.assertFalse(bench.in_place(), name)
                 (top / name).write_text(good)
 
+    def test_bench_install_uses_installer_for_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder)
+            current = top / ".local/lib/sandyard/current"
+            current.mkdir(parents=True)
+            for name in ("sandyard", "sandyard-wall", "nono", "pixi"):
+                (current / name).write_text(name)
+            trial_inst = top / "trial/install.sh"
+            archive = top / "trial/sandyard-aarch64-linux.tar.gz"
+            run = mock.Mock()
+            run.installer_for_archive.return_value = trial_inst
+            bench = object.__new__(measure.Bench)
+            bench.run, bench.os_id, bench.installed = run, "arch", None
+            bench.versions = {"new": ("a" * 40, archive)}
+            bench.programs = {"sandyard": top / "bin/sandyard", "sandyard-wall": top / "bin/sandyard-wall"}
+            with (mock.patch.object(Path, "home", return_value=top),
+                  mock.patch.object(measure, "ROOT", top)):
+                bench.install("new")
+            run.installer_for_archive.assert_called_once_with(archive)
+            run.run.assert_called_once_with(["sh", str(trial_inst), str(archive)])
+
 
 class OfflineSlice(unittest.TestCase):
     """The offline service has a slice of its own in a measurement, whatever name a version gives it."""
@@ -755,9 +776,12 @@ class Outputs(unittest.TestCase):
 
     def test_systems(self) -> None:
         for args, name in ((("debian", "13", False), "debian-13-server"), (("debian", "13", True), "debian-13-desktop"),
-                           (("ubuntu", "26.04", True), "ubuntu-26.04"), (("omarchy", "", True), "arch")):
+                           (("ubuntu", "26.04", True), "ubuntu-26.04"), (("omarchy", "", True), "arch"),
+                           (("ubuntu", "24.04", False, "aarch64"), "ubuntu-24.04")):
             self.assertEqual(measure.system_name(*args), name)
-        for args in (("debian", "12", False), ("ubuntu", "25.10", False), ("fedora", "43", True)):
+        for args in (("debian", "12", False), ("ubuntu", "25.10", False), ("fedora", "43", True),
+                     ("debian", "13", False, "aarch64"), ("ubuntu", "26.04", False, "aarch64"),
+                     ("ubuntu", "24.04", False, "riscv64")):
             with self.assertRaises(SystemExit):
                 measure.system_name(*args)
 
@@ -792,10 +816,11 @@ class Files(unittest.TestCase):
         root.start()
         self.addCleanup(root.stop)
 
-    def pack(self, name: str, when: int, readme: bytes) -> Path:
+    def pack(self, name: str, when: int, readme: bytes,
+             sandyard: bytes = b"program", wall: bytes = b"wall") -> Path:
         path = self.top / name
         with tarfile.open(path, "w:gz") as tar:
-            for member, data in (("README.md", readme), ("sandyard", b"program"), ("sandyard-wall", b"wall")):
+            for member, data in (("README.md", readme), ("sandyard", sandyard), ("sandyard-wall", wall)):
                 info = tarfile.TarInfo(member)
                 info.size, info.mtime = len(data), when
                 tar.addfile(info, io.BytesIO(data))
@@ -803,7 +828,7 @@ class Files(unittest.TestCase):
 
     def judge(self, *words: str, change=lambda records: records, lines=lambda lines: lines, archive: Path | None = None,
               watches: tuple = (), both: bool = False, old: tuple[str, Path] | None = None,
-              system: str | None = None) -> tuple[int, str]:
+              system: str | None = None, arch: str | None = None) -> tuple[int, str]:
         """The judge on a good measurement. change gets its blocks, lines gets all that the runs print."""
         versions = {"new": (self.commit, archive or self.archive)}
         if both:
@@ -811,8 +836,13 @@ class Files(unittest.TestCase):
         wanted = {**(UBUNTU if both else DEBIAN), "source_tree": self.tree,
                   "versions": {name: {"commit": c, **measure.archive_identity(a)} for name, (c, a) in versions.items()}}
         wanted["system"] = system or wanted["system"]
+        if arch is not None:
+            wanted["arch"] = arch
         start, memory = ({name: list(good) for name in wanted["versions"]} for good in (GOOD_START, GOOD_MEMORY))
-        records = change(whole("start", wanted, **start) + whole("memory", wanted, **memory))
+        records = whole("start", wanted, **start) + whole("memory", wanted, **memory)
+        if arch is not None:
+            records = [{**one, "arch": arch} for one in records]
+        records = change(records)
         log = self.top / "log"
         log.write_text("begin\n" + "\n".join(one if isinstance(one, str) else measure.to_line(one)
                                              for one in lines(logged(records))) + "\n")
@@ -822,6 +852,8 @@ class Files(unittest.TestCase):
             words = ("--watch", str(file), *words)
         if both:
             words = ("--old-commit", versions["old"][0], "--old-archive", str(versions["old"][1]), *words)
+        if arch is not None:
+            words = ("--arch", arch, *words)
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             code = measure.main(["judge", "--system", wanted["system"], "--commit", self.commit, "--archive",
@@ -1325,6 +1357,63 @@ class Damaged(Files):
             records[3]["series"][0]["planted"] = "systemd-run --user"
             return records
         self.no_result(change=planted, says="a foreign program was planted")
+
+    def test_judge_knows_both_processors_and_refuses_numbers_of_the_other(self) -> None:
+        def fake_elf(machine: int) -> bytes:
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44
+
+        arm_archive = self.pack("arm.tar.gz", 1_700_000_000, b"one\n", fake_elf(183), fake_elf(183))
+        x86_archive = self.pack("x86.tar.gz", 1_700_000_000, b"one\n", fake_elf(62), fake_elf(62))
+
+        # Positive controls: each processor passes with its own records and archive.
+        code, said = self.judge(system="ubuntu-24.04", arch="x86_64", archive=x86_archive)
+        self.assertEqual(code, 0, said)
+        self.assertIn("System: ubuntu-24.04 (x86_64)", said)
+        code, said = self.judge(system="ubuntu-24.04", arch="aarch64", archive=arm_archive)
+        self.assertEqual(code, 0, said)
+        self.assertIn("System: ubuntu-24.04 (aarch64)", said)
+
+        # Red checks: each processor refuses numbers from the other processor.
+        self.no_result(
+            system="ubuntu-24.04",
+            arch="x86_64",
+            archive=x86_archive,
+            change=lambda records: [{**one, "arch": "aarch64"} for one in records],
+            says="the processor is of the kind aarch64, not x86_64",
+        )
+        self.no_result(
+            system="ubuntu-24.04",
+            arch="aarch64",
+            archive=arm_archive,
+            change=lambda records: [{**one, "arch": "x86_64"} for one in records],
+            says="the processor is of the kind x86_64, not aarch64",
+        )
+        # Mixed blocks from both processors are refused as different computers and wrong processor.
+        self.no_result(
+            system="ubuntu-24.04",
+            arch="aarch64",
+            archive=arm_archive,
+            change=lambda records: [{**one, "arch": "x86_64"} if i == 0 else one for i, one in enumerate(records)],
+            says="the processor is of the kind x86_64, not aarch64",
+        )
+        # ELF binary for the wrong processor inside the archive is also refused.
+        self.no_result(
+            system="ubuntu-24.04",
+            arch="aarch64",
+            archive=x86_archive,
+            says="the archive binary sandyard is not built for aarch64",
+        )
+        self.no_result(
+            system="ubuntu-24.04",
+            arch="x86_64",
+            archive=arm_archive,
+            says="the archive binary sandyard is not built for x86_64",
+        )
+        # Unknown processor is refused on the command line.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            measure.main(["judge", "--system", "ubuntu-24.04", "--arch", "riscv64",
+                          "--commit", self.commit, "--archive", str(x86_archive), "log"])
+        self.assertEqual(stop.exception.code, 2)
 
     def test_blocks_of_different_computers(self) -> None:
         for name, other in (("memory_bytes", 64 << 30), ("virtual", "none"), ("pretty", "B"), ("kernel", "6.2"), ("kvm", True)):

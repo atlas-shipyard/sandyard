@@ -2,6 +2,7 @@
 mod helpers;
 use helpers::{
     failpoints::*,
+    memory::{everything_is_written, outside_leaves},
     owner::{Owner, end, shared_cpu_max, unit},
     terminal::Guard,
 };
@@ -225,6 +226,37 @@ fn a_slice_of_somebody_else_is_never_stopped() {
     gone();
 }
 
+/// A start that was killed leaves a small service for some seconds. When the slice had just ended before,
+/// that service stands in a new one without limits. The next start waits for it and refuses nothing.
+#[test]
+fn a_start_waits_for_what_a_killed_start_has_left_in_the_slice() {
+    let Some((_alone, _lab)) = alone() else {
+        return;
+    };
+    gone();
+    let unit = format!("sandyard-probe:hold-{}-0.service", std::process::id());
+    let started = Command::new("/usr/bin/systemd-run")
+        .args(["--user", "--collect", "--slice=sandyard.slice"])
+        .args(["-p", "MemoryMax=16M", "--unit", &unit])
+        // As long as the service of a real start.
+        .args(["/usr/bin/sleep", "10"])
+        .status();
+    assert!(started.unwrap().success());
+    let shown = ctl(&["show", "sandyard.slice", "-p", "Transient,MemoryMax"]);
+    let report = sandyard::budget::probe(&Rules::default());
+    if !report.is_passed() {
+        for unit in [&*unit, "sandyard.slice"] {
+            let stop = ["--user", "stop", unit];
+            let _ = Command::new("systemctl").args(stop).status();
+        }
+    }
+    // The control: this really was a slice without limits.
+    assert!(shown.contains("Transient=no"), "{shown}");
+    assert!(shown.contains("MemoryMax=infinity"), "{shown}");
+    assert!(report.is_passed(), "{report:?}");
+    gone();
+}
+
 /// Where systemd keeps the settings that a program has made for the slice until the last logout.
 fn kept_settings() -> PathBuf {
     // SAFETY: takes nothing and cannot fail.
@@ -391,6 +423,18 @@ fn two_yards_share_one_limit_and_a_third_one_does_not_start() {
     let refused = "sandyard: refused: shared-limit-exceeded\n";
     assert!(err.contains(refused), "{err}");
     assert!(err.contains("Running yards have 1024 MiB"), "{err}");
+    // A program that waits for its yard hears the same: nothing has started, and why.
+    let mut task = owner.sandyard();
+    task.args(["task", "--memory", "512M", "--time-limit", "60s"]);
+    task.args(["--guarantee-memory", "--yard", "yard-3", "--", "/bin/echo"]);
+    let (code, out, err) = end(task.stdin(Stdio::null()));
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["end"], "not-started", "{out}{err}");
+    assert_eq!((code, &report["run"]), (Some(12), &serde_json::Value::Null));
+    // The start can wait for the checks of another one first.
+    let wait = "Sandyard waits for another start or check to finish, for up to 30 seconds.\n";
+    let said = err.strip_prefix(wait).unwrap_or(&err);
+    assert!(said.starts_with(refused), "{err}");
 
     let ends = |(name, mut launcher): (&str, Guard)| {
         fs::write(owner.home(name).join("done"), "").unwrap();
@@ -715,6 +759,43 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     );
     let (code, out, err) = start();
     drop(cache);
+    assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    owner.nothing_is_left();
+    gone();
+}
+
+/// Programs outside leave more than the guaranteed part of a yard, but less than the watch wants for the
+/// computer. A yard that started there could be the reason why another one ends.
+#[test]
+fn a_yard_does_not_start_where_the_watch_would_soon_end_one() {
+    let Some(_alone) = turn() else { return };
+    let Some(owner) = Owner::new() else { return };
+    // The part of each yard is 102 MiB.
+    owner.rules("[shared]\nmemory = \"1GiB\"\n");
+    let text = fs::read_to_string("/proc/meminfo").unwrap();
+    let all = text.lines().find_map(|l| l.strip_prefix("MemTotal:"));
+    let all = all.unwrap().trim().strip_suffix(" kB").unwrap();
+    // A sixteenth, at least 512 MiB and at most 1 GiB, as in docs/settings.md.
+    let line = all
+        .parse::<u64>()
+        .unwrap()
+        .div_ceil(16 << 10)
+        .clamp(512, 1024);
+    let start = || end(&mut yard(&owner, "late", &[], "echo > ~/started; echo in"));
+    everything_is_written();
+    let outside = outside_leaves(line - 64);
+    let refused = start();
+    drop(outside);
+    let (code, out, err) = refused;
+    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    assert!(err.contains("refused: shared-limit-exceeded"), "{err}");
+    let words =
+        format!("a start needs {line} MiB. With less, Sandyard may soon have to end a yard.");
+    assert!(err.contains(&words), "{words}\n{err}");
+    assert!(err.contains("Close programs that use much memory"), "{err}");
+    assert!(!owner.home("late").join("started").exists());
+    // The control: with that memory back, the same yard starts.
+    let (code, out, err) = start();
     assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
     owner.nothing_is_left();
     gone();

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "with_commits": [
+    {
+      "yard": "one", "ended_at": "2026-12-01T14:00:00.000Z", "worktree": "/project",
+      "branch": "main", "branch_moved": false, "commits": 2, "uncommitted": 0,
+      "shared": [{"yard": "two", "files": ["main.rs"], "more": 0, "reason": null}],
+      "comparison_error": null, "next": "sandyard diff --project /project --yard one"
+    }
+  ],
+  "uncommitted_only": [
+    {
+      "yard": "two", "ended_at": "2026-12-01T13:00:00.000Z", "worktree": "/project",
+      "branch": "main", "branch_moved": true, "commits": 0, "uncommitted": 1,
+      "shared": [{"yard": "one", "files": ["main.rs"], "more": 0, "reason": null}],
+      "comparison_error": null, "next": "sandyard run --resolve --project /project --yard two claude"
+    }
+  ],
+  "not_checked": [
+    {
+      "yard": "three", "ended_at": null, "worktree": null,
+      "reason": "no recorded end of a run", "next": "sandyard ls"
+    }
+  ]
+}

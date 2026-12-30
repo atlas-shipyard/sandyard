@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "data": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "servers"
+      ],
+      "properties": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "state",
+              "program",
+              "address",
+              "place",
+              "models",
+              "certificate_sha256",
+              "certificate_expires_at",
+              "certificate_expired",
+              "has_key"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "ready",
+                  "missing-key",
+                  "not-encrypted",
+                  "orphan-key",
+                  "damaged"
+                ]
+              },
+              "program": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "llama-server",
+                  "vllm",
+                  null
+                ]
+              },
+              "address": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "place": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "this-computer",
+                  "private-network",
+                  "tailscale",
+                  null
+                ]
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "certificate_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "certificate_expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "certificate_expired": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "has_key": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "data": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "error": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

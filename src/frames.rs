@@ -985,7 +985,7 @@ impl Drop for PortChannel {
     }
 }
 
-fn set_nonblocking_fd(fd: RawFd) -> SandyardResult<()> {
+pub(crate) fn set_nonblocking_fd(fd: RawFd) -> SandyardResult<()> {
     // SAFETY: `F_GETFL` and `F_SETFL` take plain integer flags on an open file descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {

@@ -33,6 +33,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::push::github::{
@@ -156,6 +157,8 @@ pub struct GitState {
 struct NotRevoked {
     count: u64,
     logged: Option<Instant>,
+    /// A connection waits for the end of the rest, to write the line of those that came in it.
+    waiting: bool,
 }
 
 impl NotRevoked {
@@ -176,6 +179,27 @@ impl NotRevoked {
                  They never were in the yard, and each ends by itself within the hour."
             ),
         })
+    }
+
+    /// How long the caller waits to write the line of failures that [`Self::message`] held back
+    /// at `now`, when nobody waits for them yet. Without it they would wait for the next Git
+    /// request, which may never come.
+    fn wait_for_rest(&mut self, now: Instant) -> Option<Duration> {
+        let logged = self.logged?;
+        if self.count == 0 || self.waiting {
+            return None;
+        }
+        self.waiting = true;
+        Some((logged + NOT_REVOKED_REST).saturating_duration_since(now))
+    }
+
+    /// The end of the wait of [`Self::wait_for_rest`] at `now`: the line to write, if any, and how
+    /// long to wait again. Another connection can have written the line just before, and a
+    /// failure after that found this connection still waiting.
+    fn rest_ended(&mut self, now: Instant) -> (Option<String>, Option<Duration>) {
+        self.waiting = false;
+        let message = self.message(now);
+        (message, self.wait_for_rest(now))
     }
 }
 
@@ -377,6 +401,23 @@ pub fn serve(connection: UnixStream, state: &GitState, log: Log) -> SandyardResu
         log(&LogEvent::Problem { time, message });
     }
     Ok(())
+}
+
+/// After [`serve`] has ended and its connection has given back its place: when failed
+/// revocations wait for the end of a minute and no other connection waits for them, waits until
+/// then and writes their line. Without it they would wait for the next Git request, which may
+/// never come.
+pub fn log_held_back(state: &GitState, log: Log) {
+    let mut wait = state.not_revoked().wait_for_rest(Instant::now());
+    while let Some(rest) = wait {
+        thread::sleep(rest);
+        let message;
+        (message, wait) = state.not_revoked().rest_ended(Instant::now());
+        if let Some(message) = message {
+            let time = Timestamp::now();
+            log(&LogEvent::Problem { time, message });
+        }
+    }
 }
 
 /// Why a request is refused: a short code for the log and the answer.
@@ -2249,6 +2290,59 @@ mod tests {
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
 
+    #[test]
+    fn generated_push_lines_keep_refs_and_stop_before_the_pack() {
+        let mut inputs = crate::generated::Inputs::new();
+        for i in 0..256 {
+            let old = inputs.oid();
+            let new = inputs.oid();
+            let name = format!("refs/heads/agent/yard-{i}/work-{}", inputs.number());
+            inputs.case(&name);
+            assert!(is_safe_ref(&name));
+            let bad = format!(
+                "{name}{}",
+                inputs.pick(&[".", ".lock", "/.x", "//x", "..", " "])
+            );
+            inputs.case(&bad);
+            assert!(!is_safe_ref(&bad));
+
+            let line = format!("{old} {new} {name}\0report-status  atomic\n");
+            let wire = push_body(&[&line]);
+            inputs.case(&line);
+            let mut reader = wire.as_slice();
+            let commands = read_commands(&mut reader).unwrap();
+            assert_eq!(reader, b"PACK");
+            assert_eq!(commands.raw, wire[..wire.len() - 4]);
+            assert_eq!(commands.capabilities, ["report-status", "atomic"]);
+            assert_eq!(
+                commands.commands,
+                [Command {
+                    old,
+                    new,
+                    reference: name
+                }]
+            );
+
+            let cut = inputs.below(wire.len() - 4);
+            inputs.case((&line, cut));
+            let code = read_commands(&mut &wire[..cut]).unwrap_err();
+            assert_eq!(code, NOT_UNDERSTOOD);
+            assert!(explain(code, &route()).split_whitespace().count() >= 2);
+
+            let target = format!("/r{i}/info/refs");
+            let text = format!("GET {target}?service=git-upload-pack HTTP/1.1\r\nX-Number: \t{i} ");
+            inputs.case(&text);
+            let head = parse_head_text(&text).unwrap();
+            assert_eq!(head.path, target);
+            assert_eq!(head.query.as_deref(), Some("service=git-upload-pack"));
+            assert_eq!(head.header("x-number"), Some(i.to_string().as_str()));
+        }
+        for bad in [b"0001", b"0002", b"0003", b"0004", b"000g"] {
+            inputs.case(bad);
+            assert_eq!(read_pkt(&mut &bad[..]).unwrap_err(), NOT_UNDERSTOOD);
+        }
+    }
+
     fn push_body(lines: &[&str]) -> Vec<u8> {
         let mut body = Vec::new();
         for line in lines {
@@ -2699,5 +2793,58 @@ mod tests {
         let next = failed.message(at(60)).unwrap();
         assert!(next.contains("did not revoke 59 push tokens"), "{next}");
         assert_eq!(failed.message(at(200)), None, "all are in the log");
+    }
+
+    /// A failure in the rest of a minute is not left for a next request that may never come: one
+    /// connection waits until the end of the rest, and the others do not.
+    #[test]
+    fn a_failure_held_back_has_one_connection_that_waits_for_it() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut failed = NotRevoked::default();
+        assert_eq!(failed.wait_for_rest(at(0)), None, "nothing has failed");
+        failed.count += 1;
+        assert!(failed.message(at(0)).is_some());
+        assert_eq!(failed.wait_for_rest(at(0)), None, "all are in the log");
+        failed.count += 1;
+        assert_eq!(failed.message(at(10)), None);
+        assert_eq!(failed.wait_for_rest(at(10)), Some(Duration::from_secs(50)));
+        failed.count += 1;
+        assert_eq!(failed.wait_for_rest(at(20)), None, "one waits already");
+        failed.waiting = false;
+        let late = failed.message(at(60)).unwrap();
+        assert!(late.contains("did not revoke 2 push tokens"), "{late}");
+        assert_eq!(failed.wait_for_rest(at(60)), None, "all are in the log");
+    }
+
+    /// At the edge of the minute another connection can write the line while one still waits, and
+    /// a failure after that line finds it waiting. The waiting one looks again, and waits for it.
+    #[test]
+    fn a_failure_at_the_edge_of_the_minute_still_has_a_connection_that_waits() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut failed = NotRevoked::default();
+        failed.count += 1;
+        assert!(failed.message(at(0)).is_some());
+        failed.count += 1;
+        assert_eq!(
+            failed.wait_for_rest(at(10_000)),
+            Some(Duration::from_secs(50))
+        );
+        // The control: without another line, the end of the wait writes it, and nothing waits.
+        let mut alone = NotRevoked { ..failed };
+        let (line, again) = alone.rest_ended(at(60_000));
+        assert!(line.unwrap().contains("did not revoke a push token"));
+        assert_eq!(again, None);
+        // The next request writes the line at 60.001 s, a failure follows at 60.002 s.
+        assert!(failed.message(at(60_001)).is_some());
+        failed.count += 1;
+        assert_eq!(failed.wait_for_rest(at(60_002)), None, "one waits already");
+        let (line, again) = failed.rest_ended(at(60_003));
+        assert_eq!(line, None);
+        assert_eq!(again, Some(Duration::from_millis(59_998)));
+        let (line, again) = failed.rest_ended(at(120_001));
+        assert!(line.unwrap().contains("did not revoke a push token"));
+        assert_eq!(again, None);
     }
 }

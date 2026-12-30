@@ -17,9 +17,47 @@ Whichever agent you start, the yard also locks `.sandyard.toml` in the copy of y
 
 Each yard has a sign-in of its own, which no other yard can read. A yard that you keep stays signed in: stop it, start it again the next day with `--yard NAME`, and the sign-in is still there, until you delete the yard or the maker of the agent ends the sign-in.
 
-With an API key that is stored [outside the yards](keys.md), Claude Code, Codex, Grok Build and OMP need no sign-in. You grant the key to a project once, and it serves every yard of this project.
+With an API key that is stored [outside the yards](keys.md), Claude Code, Codex, Grok Build and OMP need no sign-in. One grant covers the project. A preset uses the key when its model server and header match [the binding](keys.md#use-with-agent-presets).
 
 Each yard needs a sign-in only the first time you use it. On a computer with 16 GB of memory, ten agents should fit if most are waiting or writing. With eight agents waiting, two runs of `vite build` on an ordinary TypeScript project can already take the yards above [90% of their shared limit](settings.md#how-yards-share-the-memory), where Sandyard can end a yard. On a computer with eight processors, even two large Rust builds can do the same. Stagger those builds or run fewer jobs in parallel.
+
+## Model servers of your own
+
+Use `--model-server NAME` to reach a server you named with [`sandyard model add`](commands.md#sandyard-model). For Claude Code and Codex, Sandyard closes the preset's own cloud and sign-in servers for that run. A plain command keeps its allowed servers, including any cloud servers you allowed.
+
+Sandyard starts only what has done a real task in our trial: it repaired a small program, ran its test and made a commit, and we checked all three from outside the yard. For a combination outside the table, `sandyard run` and `sandyard run --dry-run` name what you asked for. `sandyard task` gives the refusal code and points to the preview.
+
+| Agent | Model server | Place | Model in our trial |
+| --- | --- | --- | --- |
+| Claude Code 2.1.346 | `llama-server` b13368 | `this-computer` | Qwen3-4B, 4-bit, with thinking |
+| Claude Code 2.1.346 | `llama-server` b13368 | `private-network` | Qwen3-4B, 4-bit, with thinking |
+| Claude Code 2.1.346 | `llama-server` b13368 | `tailscale` | Qwen3-4B, 4-bit, with thinking |
+| Claude Code 2.1.346 | `vllm` 0.23.0+cpu | `this-computer` | Qwen3-4B, 4-bit, with thinking |
+| Codex 0.177.3 | `llama-server` b13368 | `this-computer` | Qwen3-30B-A3B, 4-bit, without thinking |
+| Codex 0.177.3 | `llama-server` b13368 | `private-network` | Qwen3-30B-A3B, 4-bit, without thinking |
+| Codex 0.177.3 | `llama-server` b13368 | `tailscale` | Qwen3-30B-A3B, 4-bit, without thinking |
+| A raw command | `llama-server` b13368 | `this-computer` | Qwen3-4B, 4-bit, with thinking |
+| A raw command | `llama-server` b13368 | `private-network` | Qwen3-4B, 4-bit, with thinking |
+| A raw command | `llama-server` b13368 | `tailscale` | Qwen3-4B, 4-bit, with thinking |
+| A raw command | `vllm` 0.23.0+cpu | `this-computer` | Qwen3-4B, 4-bit, with thinking |
+
+- The program is the one that you named with `--server`. Sandyard does not ask the server which program or version it is.
+- The place follows from the address. For `private-network` we used two throwaway machines that reached only each other.
+- For `tailscale` the way went over the program of Tailscale (1.106.6), tried with our own coordination server (Headscale), once from machine to machine and once over our own relay. No server of Tailscale and no account there took part.
+- Sandyard does not check the version of the server or the model. Another one may work better or worse than ours.
+- Sandyard cannot see whether the model thinks before it answers. You switch that on yourself, where you start the server: for Qwen3 leave out `--reasoning off` with `llama-server`, and give vLLM `--default-chat-template-kwargs '{"enable_thinking": true}'`. With Claude Code and vLLM the model thought also when it was switched off there.
+- Not each try was a success. The connection held in all of these, and the model made the mistake:
+  - A raw command with vLLM did the task on its second try with thinking (815 seconds, in our trial build). On the first one the model committed a wrong repair and said that it was done. Without thinking it did not finish in three tries.
+  - Claude Code with vLLM did it on its second try in the ordinary build. On the first one the model did not commit its repair, and a try in the trial build reached our limit of 30 minutes. With `llama-server` and without thinking, the model began other work instead.
+  - Claude Code over Tailscale did it on its third try from machine to machine, and on its second one over the relay. Before that the model reached our limit of 30 minutes twice, and once it did not commit its repair. With the ordinary build, from machine to machine, it needed two tries, and the first one reached the limit too.
+  - Codex did not finish the task with `llama-server` and Qwen3-4B in five tries, with and without thinking: the model gave up or repeated a wrong command.
+  - Codex in a private network did it on its second try in our trial build. On the first one the model repeated a command that changed nothing and stopped.
+  - Codex over Tailscale did it on its second try over the relay. From machine to machine it did not finish in three tries: the model repeated a command that changed nothing, or did not commit.
+  - Codex with vLLM did not finish it in three tries without thinking, so it cannot start.
+- With the ordinary build, Codex did the whole task in the private network, on its first try. On the same computer and over Tailscale it did it only in our trial build, which also starts what is not in the table.
+- vLLM was tried only on the same computer.
+- Each trial ran on ordinary processors, without a graphics card. There a task took between 2 and 22 minutes.
+- Grok Build and OMP cannot use a model server of your own.
 
 ## Claude Code
 
@@ -36,6 +74,8 @@ Start `sandyard run claude` in a terminal. Claude Code prints a sign-in link. Op
 
 If you store an API key bound to `api.anthropic.com` with header `x-api-key` or `Authorization` (see [keys](keys.md)), `sandyard run claude` automatically routes Claude Code through that key route with a per-run placeholder instead of any stored subscription sign-in. Sandyard pins both `ANTHROPIC_BASE_URL` and the matching credential variable (`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) in the environment and in `--settings`, closes direct connections to `api.anthropic.com`, keeps `platform.claude.com` on the list, allows non-interactive runs without `.claude/.credentials.json`, and names the active key in the start message.
 
+With `--model-server NAME`, Sandyard closes both `api.anthropic.com` and `platform.claude.com` (even with a stored sign-in, a granted cloud key, or a rule that names them), routes Claude Code through `http://model.sandyard.internal` with a per-run stand-in key, passes `--model ID` and binds `ANTHROPIC_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and the default Haiku/Sonnet/Opus model variables to that model, and sets `API_TIMEOUT_MS=1800000` (30 minutes, matching the route's first-byte wait) only for that run. Sandyard does not set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` because it does not know your server's context window.
+
 ### Locked
 
 These files, all below `.claude/`, cannot be changed by the agent:
@@ -46,6 +86,7 @@ These files, all below `.claude/`, cannot be changed by the agent:
 - `.claude/CLAUDE.md`
 - `.claude/remote-settings.json`
 - `.claude/policy-limits.json`
+- `.claude/state/hybrid-settings.json`
 
 These folders, all below `.claude/`, cannot be changed by the agent:
 
@@ -78,7 +119,8 @@ These folders, all below `.claude/`, cannot be changed by the agent:
 - The files where Claude Code keeps its account and its ordinary state — `.claude.json`, `.claude/.config.json`, and `.claude/.claude.json` — are never locked. Only certain keys in them are taken out before each start. Members with the names `__proto__`, `constructor` and `prototype` go too, at every depth, so an MCP server with such a name is lost from the copy of the yard. A file with more than 128 levels refuses the start, as one that is no JSON does.
 - The key `hasClaudeMdExternalIncludesApproved` stays in them. With it, the `CLAUDE.md` of the project loads files from the home of the yard without a question, and `sandyard diff` does not show those. The agent could write the same text into `CLAUDE.md` itself.
 - `.config/anthropic` in the home is not locked either. While the yard has no sign-in, a profile that an earlier run has left there decides where `claude -p` sends its requests and with which key, among the servers the yard allows. A lock could break the `/login` sign-in with a Console account that makes such a profile, and nobody has tried that lock yet.
-- Auto memory stays on, because it belongs to the yard.
+- `CLAUDE.md` and `CLAUDE.local.md` in the copy of your project stay writable as project files; Claude Code sends both to the model on the next start.
+- Auto memory stays on, because it belongs to the yard. Claude Code's runtime folders and state probes (`.claude/state`, `.claude/themes`, `.claude/cache`, `.claude/plans`, `.claude/backups`, `.claude/debug`, `.claude/sessions`—where a key file per open session was seen in socket-enabled yards on Arch—and `.claude/policy-limits.json.stamp.json`) also stay writable in the yard home.
 - The preset was checked with Claude Code 2.1.346. Another version can read settings from other places.
 
 ## Codex
@@ -95,6 +137,8 @@ These folders, all below `.claude/`, cannot be changed by the agent:
 Enable **Sign in with Device Code** in your ChatGPT security settings, then start `sandyard run codex` in a terminal and choose Device Code on the welcome screen (or run `sandyard run codex -- login --device-auth`). Only Device Code works inside a yard. The sign-in file is `.codex/auth.json` in the home of the yard. It stays in the yard, and nothing is taken from your own home.
 
 If you store an API key bound to `api.openai.com` (see [keys](keys.md)), `sandyard run codex` automatically activates that key route without a separate `sandyard allow api.openai.com`. Sandyard configures a custom `sandyard` model provider pointing at the key route with a per-run placeholder instead of `.codex/auth.json`, keeps direct connections to `api.openai.com` closed even if allowed in rules, keeps `chatgpt.com` and `auth.openai.com` on the list, allows non-interactive runs without `.codex/auth.json`, and names the active key in the start message.
+
+With `--model-server NAME`, Sandyard closes `chatgpt.com`, `auth.openai.com`, and `api.openai.com` (even with a stored sign-in, a granted cloud key, or a rule that names them), points the custom `sandyard` provider at `http://model.sandyard.internal/v1` with a per-run stand-in key (`SANDYARD_MODEL_KEY`), selects `model=<ID>`, and sets `web_search="disabled"` and `features.multi_agent=false` so requests match the checked request table. A raw command after `--` receives `SANDYARD_MODEL_URL=http://model.sandyard.internal`.
 
 ### Codex from its own installer
 
@@ -151,6 +195,8 @@ These folders cannot be changed by the agent:
 
 - `.codex/models_cache.json` can be changed during a run. Sandyard puts it back before each start.
 - `.codex/skills` stays writable so Codex can unpack its skills. An earlier run can leave a skill there for the next start in the same yard.
+- Codex's SQLite state, log, queue, goal, and memory databases under `.codex/` (`state_5.sqlite`, `logs_2.sqlite`, `queue_1.sqlite`, `goals_1.sqlite`, `memories_1.sqlite`) stay writable in the yard home.
+- If your computer has no `lsb_release`, as on an ordinary Arch, Codex starts a program of that name from `/home/yard/env/bin` at each start, when an earlier run in this yard has left one there. We planted one: it had the same rights, servers and locked files as a command of the agent. But it runs before you or the model have asked for anything.
 - The preset was checked with Codex 0.177.3. Another version can read settings from other places.
 
 ## Grok Build
@@ -288,7 +334,8 @@ The `[...]` settings are in `.grok/config.toml`.
 - Cross-session memory (`.grok/memory-v2`) and the sessions stay writable, because they belong to the yard. Memory is off in Grok Build 1.0.112 unless a variable, a setting or a remote setting turns it on. With memory on, an earlier run can leave a note there that the next session reads.
 - In the terminal screen (`sandyard run grok` without `-p`), Grok asks "Do you trust the contents of this directory?" in a project that has its own hooks, MCP servers or agent settings, for example `.grok/hooks/`, a `.grok/config.toml` with an MCP server, `.mcp.json`, `.cursor/mcp.json` or `.claude/settings.json`, and the start waits at that question. If you answer `y`, the project's hooks and MCP servers run in that session. The locked, empty `.grok/trusted_folders.toml` only makes Grok ask again at the next start. With `-p`, Grok asks nothing and trusts no folder.
 - `.claude.json` in the home stays writable, because every yard treats it as the state file of Claude Code. Grok reads no MCP servers from it, because Sandyard turns that off.
-- Some state of Grok stays writable, because Grok writes it during a run and it adds nothing to the next start: the open sessions (`.grok/active_sessions.json`), the logs, and the machine's id (`.grok/agent_id`), which only places it in experiments, and those are off. `.grok/team_hooks.json` stays writable too: team hooks apply only beside a team policy signed by xAI, and the file of that signature is locked and empty.
+- Some state of Grok stays writable, because Grok writes it during a run and it adds nothing to the next start: the open sessions (`.grok/active_sessions.json`), the logs, memory traces (`.grok/memtrace`), exit markers (`.grok/exit_still_running.json`, `.grok/exit_timer_fired.json`), home metadata (`.grok/.metadata_version`), staged settings probes (`.grok/staged/settings`, with managed settings disabled), project session permission files (`permission.toml`, `permission_grok-shell.toml`, where a yard already runs without prompts), and the machine's id (`.grok/agent_id`), which only places it in experiments, and those are off. `.grok/team_hooks.json` stays writable too: team hooks apply only beside a team policy signed by xAI, and the file of that signature is locked and empty.
+- On a computer without `xdg-settings` or `x-www-browser` in the system path, Grok starts programs of those names in its terminal if an earlier run placed them in `/home/yard/env/bin` (the yard's `pixi` folder at the end of `PATH`, always inside the same yard).
 - The start looks at no more than 200,000 files and folders below `.grok` for links, not counting those inside Grok's worktrees. A home with more refuses to start; delete old sessions from outside the yard.
 - `.grok/auth.json` stays writable for the sign-in and its renewals. If the agent signs in during a run that has a key route, the next start refuses until you keep one of the two.
 - The preset was checked with Grok Build 1.0.112. Another version can read settings from other places.
@@ -317,7 +364,8 @@ In the yard home:
 - `.env`
 - `.omp/.env`
 - `.omp/agent/.env`
-- `.local/bin/pi_natives.linux-x64.node`
+- `.local/bin/pi_natives.linux-x64.node` (on x86-64)
+- `.local/bin/pi_natives.linux-arm64.node` (on Arm64)
 - `.omp/marketplaces.json`
 - `.omp/plugins/installed_plugins.json`
 - `.omp/agent/PERSONALITY.md`
@@ -390,8 +438,12 @@ In the project copy, including shared locks:
 - `.codex`
 - `.opencode`
 
-OMP starts at the read-only root and switches to the project with `--cwd`. If you pass `--cwd`, use an absolute path such as `/work/shop/sub` because relative paths start at `/`. The project can still write its dotenv files. Interactive `/restart` runs from the project and can load unset variables from those files, so exit and start a new yard run to avoid them. OMP unpacks native libraries and grammars into the yard’s disk-backed temporary folder, which Sandyard recreates before each start.
+OMP starts at the read-only root and switches to the project with `--cwd`. If you pass `--cwd`, use an absolute path such as `/work/shop/sub` because relative paths start at `/`.
+
+Before each start, Sandyard writes its blocked-server hint into a locked file and passes `--append-system-prompt /home/yard/.omp/agent/APPEND_SYSTEM.md`. This keeps OMP from using the project's `.omp/APPEND_SYSTEM.md`. If you pass your own `--append-system-prompt` after `--`, it replaces Sandyard’s hint for that run. OMP first tries to read the value of `--append-system-prompt` or `--system-prompt` as a file name. A relative name can select a file in the project copy even when you meant to give OMP plain text.
+
+The project can still write its dotenv files. Interactive `/restart` runs from the project and can load unset variables from those files, so exit and start a new yard run to avoid them. OMP unpacks native libraries and grammars into the yard’s disk-backed temporary folder, which Sandyard recreates before each start.
 
 ### Known limits
 
-The preset targets Oh My Pi 19.6.1. Even in offline mode this version refreshes a shared model catalog. Sandyard disables the providers that trigger that refresh, including Anthropic, Google and xAI, and disables automatic local model discovery. OpenAI is enabled only with a key route and gets its list from that route. The separate Codex subscription provider stays available. The yard blocks the worker daemon's socket. Shared MCP, language servers, browser control and binary analysis are unavailable. Sandyard clears the model cache and its SQLite side files before every start. Sessions, logs and credentials stay writable. Sandyard refuses links under `.omp` and refuses to start with more than 200,000 entries.
+The preset targets Oh My Pi 19.6.1. Even in offline mode this version refreshes a shared model catalog. Sandyard disables the providers that trigger that refresh, including Anthropic, Google and xAI, and disables automatic local model discovery. OpenAI is enabled only with a key route and gets its list from that route. The separate Codex subscription provider stays available. A yard with OMP has no named Unix sockets on any system, also not [on Arch](limits.md#sockets-on-arch), and the start message of `sandyard run` says so. OMP would otherwise start a background process (its worker daemon) that reads files which an earlier run in the yard could have written, and this version has no setting to run without it. So shared MCP, language servers, browser control and binary analysis are unavailable, and other programs in this yard cannot use named sockets either. This holds for `sandyard run omp`; starting OMP as a plain command (`sandyard run -- omp`) on Arch runs a plain-command yard, which gets sockets and so OMP can start its worker daemon there. Sandyard clears the model cache and its SQLite side files before every start. Sessions, logs, credentials, and runtime state (`.omp/agent/secret-placeholder.key`, `.omp/agent/themes/`, `.omp/agent/session-pins.json`, `.omp/agent/history.db`, `.omp/agent/cache/composer.db`, `.omp/agent/last-changelog-version`, `.omp/stats.db`, `.omp/run/daemon/token`, `.omp/python-env/`) stay writable; AWS provider discovery and the advisor (`WATCHDOG.md`, `WATCHDOG.yml`, `WATCHDOG.yaml` in the copy) are disabled in the locked config. In a terminal start, OMP starts `env/bin/gh` at each start if the computer has no system `gh`, and on its first terminal start in a yard it starts `.venv/bin/python` in the project copy (or, if absent, system Python, which loads `.pth` files from the folder of its version, such as `.local/lib/python3.12/site-packages` or `.local/lib/python3.14/site-packages`), always inside the same yard. Sandyard refuses links under `.omp` and refuses to start with more than 200,000 entries.

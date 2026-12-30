@@ -27,7 +27,6 @@ use crate::delete::retention::{
 use crate::escape::{escape_already_escaped, escape_untrusted};
 use crate::folders::{at, child, error, optional_anchor, pinned, private};
 use crate::ls::{CountMode, LsLimits, compute_disk_bytes_with_limits};
-use crate::printed::yard_option;
 use crate::types::{
     REFUSAL_EXIT_CODE, Refusal, RefusalKind, SandyardPaths, SandyardResult, Timestamp, YardId,
     escape_control_chars,
@@ -359,6 +358,10 @@ fn asked(
         Some(Err(e)) if e.kind != RefusalKind::HandoverInvalid => {
             Chosen::kept(token, Some(yard), Rechecked::failed(&e))
         }
+        // No service was started, so whatever is gone now was removed by another command.
+        Some(Err(e)) if e.code == crate::offline::NOT_STARTED => {
+            still_there(token, yard, Some(Err(e)), *stopped)
+        }
         // The service ended without an answer that says what it has done.
         answer => after_no_answer(paths, token, yard, answer, *stopped),
     }
@@ -383,7 +386,9 @@ fn confirmed_as(token: &ReviewToken, yard: &YardId, confirmed: Confirmed) -> Cho
 fn partly(token: &ReviewToken, yard: &YardId, left: String, next: Option<String>) -> Chosen {
     Chosen {
         left: Some(left),
-        next: Some(next.unwrap_or_else(|| format!("sandyard delete {}", yard_option(yard)))),
+        next: Some(next.unwrap_or_else(|| {
+            "Look inside what is left before deciding whether to remove it.".to_owned()
+        })),
         ..Chosen::new(token, Some(yard), Outcome::PartlyRemoved)
     }
 }
@@ -426,7 +431,11 @@ fn after_no_answer(
             "The yard {yard} is gone, but its removal stopped half-way. Still there: {}",
             escape_untrusted(aside.as_os_str().as_bytes(), MAX_TEXT_CHARS)
         );
-        return partly(token, yard, left, None);
+        let next = optional_anchor(&aside)
+            .ok()
+            .flatten()
+            .and_then(|dir| yards::rest_deletion(&dir, yard, Some(token.instance())));
+        return partly(token, yard, left, next);
     }
     // The review storage goes first in a removal, and it is the one part that the rights of a
     // folder can keep from going, so it may be all that is left.
@@ -480,8 +489,8 @@ fn review_left(token: &ReviewToken, yard: &YardId, review: &Path, there: bool) -
              {shown}"
         ),
         Some(format!(
-            "It holds the commits that `sandyard diff` has shown. Look at the rights of the \
-             folder above it, and then run: rm -rf --one-file-system -- {path}"
+            "It holds the commits that `sandyard diff` has shown. Look inside {path} before \
+             deciding whether to remove it."
         )),
     )
 }
@@ -547,7 +556,22 @@ fn chosen_text(chosen: &Chosen) -> String {
             format!("Removed {yard} with its home. Its logs stay{log}\n")
         }
         Outcome::Kept => {
-            let why = chosen.reason.map_or("", reason_text);
+            let why = match chosen.reason {
+                Some(Recheck::ChangedFiles)
+                    if chosen.keep.iter().any(|why| {
+                        matches!(
+                            why.kind,
+                            KeepKind::Delivery
+                                | KeepKind::Unlanded
+                                | KeepKind::ReviewNotLanded
+                                | KeepKind::Unreadable
+                        ) || why.kind == KeepKind::ChangedMeanwhile && why.detail.is_some()
+                    }) =>
+                {
+                    "the conditions for removal changed since the list"
+                }
+                other => other.map_or("", reason_text),
+            };
             let mut text = format!("Kept {yard}: {why}. Nothing of it was removed.\n");
             for reason in &chosen.keep {
                 text.push_str(&format!("  - {}\n", shown_line(reason.to_string())));
@@ -568,13 +592,20 @@ fn chosen_text(chosen: &Chosen) -> String {
 }
 
 fn summary_text(all: &[Chosen]) -> String {
-    let removed = all.iter().filter(|c| c.outcome == Outcome::Removed).count();
-    let mut text = format!("Removed {removed} of {} chosen yards.\n", all.len());
-    if !all_removed(all) {
-        text.push_str(
-            "Every yard that was not removed stays as it was. Nothing goes on by itself: a new \
-             `sandyard prune` lists them again with new tokens.\n",
-        );
+    let number = |outcome| all.iter().filter(|c| c.outcome == outcome).count();
+    let removed = number(Outcome::Removed);
+    let partial = number(Outcome::PartlyRemoved);
+    let mut text = if partial == 0 {
+        format!("Removed {removed} of {} chosen yards.\n", all.len())
+    } else {
+        let chosen = crate::types::count(all.len() as u64, "chosen yard", "chosen yards");
+        format!(
+            "Of {chosen}, Sandyard removed {removed} completely and {partial} only in part.\n\
+             For each partial removal, follow the step under \"To finish it\" above.\n"
+        )
+    };
+    if removed + partial < all.len() {
+        text.push_str("Run `sandyard prune` to see which yards can go now.\n");
     }
     text
 }
@@ -883,8 +914,10 @@ fn collect_staging(
         Ok(Some(_)) => entry.keep.push(unreadable(
             "the first start of this yard did not finish, so it has no name yet",
         )),
+        // A first start that was cut off before its command ran leaves the same folder.
         Ok(None) => entry.keep.push(unreadable(
-            "only the rest of a yard that was being deleted is there",
+            "only the rest of a yard that was being deleted is there, or of a first start that \
+             was cut off before its command ran",
         )),
         Err(e) => entry.keep.push(from_refusal(&e)),
     }
@@ -1175,7 +1208,10 @@ fn yard_line(yard: &PruneEntry) -> String {
     let size = if yard.bytes_complete {
         crate::ls::format_bytes(yard.bytes)
     } else {
-        format!("at least {}", crate::ls::format_bytes(yard.bytes))
+        format!(
+            "at least {}",
+            crate::ls::format_bytes_lower_bound(yard.bytes)
+        )
     };
     format!(
         "- {} — project: {project}, id: {id}, last run: {last_run}, stopped {stopped}, {size}\n",
@@ -1841,12 +1877,11 @@ mod tests {
         assert_eq!(entry.yard, ".tmp-yard-2");
         assert!(!entry.removable);
         assert_eq!(entry.keep.len(), 1);
+        let detail = entry.keep[0].detail.as_deref().unwrap();
+        assert!(detail.contains("being deleted"), "{detail}");
         assert!(
-            entry.keep[0]
-                .detail
-                .as_deref()
-                .unwrap()
-                .contains("being deleted")
+            detail.contains("a first start that was cut off before its command ran"),
+            "{detail}"
         );
     }
 
@@ -2464,6 +2499,13 @@ mod tests {
             assert!(text.contains(said), "{said}\n{text}");
         }
 
+        let summary = summary_text(&all);
+        assert!(
+            summary.contains("1 completely and 1 only in part"),
+            "{summary}"
+        );
+        assert!(!summary.contains("stays as it was"), "{summary}");
+
         // Ctrl-C during the first yard: nothing after it is looked at.
         asked.borrow_mut().clear();
         let stopped = |_: &SandyardPaths, yard: &YardId, _: &Path, _: &ReviewToken| {
@@ -2501,13 +2543,20 @@ mod tests {
             )))
         };
         const OUT: &str = crate::offline::OUT_OF_TIME;
+        let not_started = || {
+            Some(Err(Refusal::with_code(
+                RefusalKind::HandoverInvalid,
+                crate::offline::NOT_STARTED,
+                "Interrupted while waiting for an offline command.",
+            )))
+        };
         let review = paths.review_repo_dir(&YardId::new("yard-a").unwrap());
         // The next step that `sandyard delete` names for review storage that stays, see
         // `delete::review_left`.
         let next_step = |review: &Path| {
             format!(
-                "It holds the commits that `sandyard diff` has shown. Look at the rights of the \
-                 folder above it, and then run: rm -rf --one-file-system -- {}",
+                "It holds the commits that `sandyard diff` has shown. Look inside {} before \
+                 deciding whether to remove it.",
                 crate::escape::shell_name(review.as_os_str().as_bytes())
             )
         };
@@ -2518,6 +2567,8 @@ mod tests {
             Nothing,
             /// The yard lost its name, and its temporary folder is still there.
             Aside,
+            /// The temporary folder belongs to a different instance.
+            Other,
             /// Only the review storage of the yard is there (true), or it cannot be looked at,
             /// because something else than a folder stands in the place of its catalog.
             Review(bool),
@@ -2557,6 +2608,17 @@ mod tests {
                 left: Left::Aside,
             },
             Case {
+                what: "another removal has left a rest",
+                change: |yard, _| {
+                    with_instance(yard, "yard-a", ID_B);
+                    fs::rename(yard, yard.with_file_name(".tmp-yard-a")).unwrap();
+                },
+                asked: (None, true),
+                outcome: Outcome::PartlyRemoved,
+                reason: None,
+                left: Left::Other,
+            },
+            Case {
                 what: "the ID cannot be read",
                 change: |yard, _| fs::write(yard.join("instance"), "{").unwrap(),
                 asked: (failed(), false),
@@ -2570,6 +2632,23 @@ mod tests {
                 asked: (failed(), false),
                 outcome: Outcome::Removed,
                 reason: None,
+                left: Left::Nothing,
+            },
+            // Ctrl-C in the wait for an offline place, while another command deleted the yard.
+            Case {
+                what: "deleted by another command before the service started",
+                change: |yard, _| fs::remove_dir_all(yard).unwrap(),
+                asked: (not_started(), true),
+                outcome: Outcome::Kept,
+                reason: Some(Recheck::Stopped),
+                left: Left::Nothing,
+            },
+            Case {
+                what: "deleted by another command when systemd-run could not start",
+                change: |yard, _| fs::remove_dir_all(yard).unwrap(),
+                asked: (not_started(), false),
+                outcome: Outcome::Kept,
+                reason: Some(Recheck::Unreadable),
                 left: Left::Nothing,
             },
             // As `yards::remove_rest` leaves it when the review storage cannot be deleted: the
@@ -2628,15 +2707,19 @@ mod tests {
                     assert!(chosen.left.is_none() && chosen.next.is_none(), "{what}")
                 }
                 Left::Aside => {
-                    assert_eq!(
-                        chosen.next.as_deref(),
-                        Some("sandyard delete --yard yard-a"),
-                        "{what}"
+                    let line = format!(
+                        "sandyard delete --project /projects/alpha --yard yard-a --instance {ID_A}"
                     );
+                    assert_eq!(chosen.next.as_deref(), Some(line.as_str()), "{what}");
                     assert!(
                         chosen.left.as_deref().unwrap().contains(".tmp-yard-a"),
                         "{what}"
                     );
+                }
+                Left::Other => {
+                    assert!(chosen.left.as_deref().unwrap().contains(".tmp-yard-a"));
+                    let next = chosen.next.as_deref().unwrap();
+                    assert!(next.contains("Look inside") && !next.contains("sandyard delete"));
                 }
                 Left::Review(there) => {
                     let text = chosen.left.as_deref().unwrap();
@@ -2824,35 +2907,72 @@ mod tests {
     }
 
     #[test]
+    fn one_command_accepts_the_tokens_of_the_removal_example() {
+        let golden = include_str!("../docs/schema/prune.golden.json");
+        let line: Value = serde_json::from_str(golden.lines().nth(1).unwrap()).unwrap();
+        let chosen = line["data"]["chosen"].as_array().unwrap();
+        let tokens: Vec<_> = chosen
+            .iter()
+            .map(|c| c["token"].as_str().unwrap().to_owned())
+            .collect();
+        let parsed = request(false, true, false, &tokens).unwrap().unwrap();
+        for (token, entry) in parsed.iter().zip(chosen) {
+            assert_eq!(entry["id"], token.instance());
+        }
+    }
+
+    #[test]
+    fn a_delivery_can_keep_a_yard_without_a_change_to_its_files() {
+        let mut chosen = Chosen {
+            reason: Some(Recheck::ChangedFiles),
+            keep: vec![reason(
+                KeepKind::Delivery,
+                Some("no branch holds this delivery"),
+            )],
+            ..Chosen::new(&token_for(ID_A), None, Outcome::Kept)
+        };
+        let text = chosen_text(&chosen);
+        assert!(
+            text.contains("conditions for removal changed")
+                && text.contains("no branch holds this delivery"),
+            "{text}"
+        );
+        assert!(!text.contains("files in it"), "{text}");
+        chosen.keep.clear();
+        assert!(chosen_text(&chosen).contains("files in it"));
+    }
+
+    #[test]
     fn what_was_removed_matches_the_schema() {
-        let done = |outcome, reason: Option<Recheck>, keep: Vec<KeepReason>| Chosen {
-            reason,
-            keep,
-            last_run: Some("run-1".into()),
+        let done = |n, id, outcome| Chosen {
+            last_run: Some(format!("run-{n}")),
             ..Chosen::new(
-                &GOLDEN_TOKEN.parse().unwrap(),
-                YardId::new("yard-1").ok().as_ref(),
+                &token_for(id),
+                YardId::new(format!("yard-{n}")).ok().as_ref(),
                 outcome,
             )
         };
         let chosen = vec![
-            done(Outcome::Removed, None, vec![]),
-            done(
-                Outcome::Kept,
-                Some(Recheck::ChangedFiles),
-                vec![reason(KeepKind::ChangedMeanwhile, None)],
-            ),
+            done(1, CLEAN_ID, Outcome::Removed),
+            Chosen {
+                reason: Some(Recheck::ChangedFiles),
+                keep: vec![reason(KeepKind::ChangedMeanwhile, None)],
+                ..done(2, ID_A, Outcome::Kept)
+            },
             Chosen {
                 left: Some("Still there: /x".into()),
-                next: Some("sandyard delete --yard yard-1".into()),
-                ..done(Outcome::PartlyRemoved, None, vec![])
+                next: Some(format!(
+                    "sandyard delete --project /x --yard yard-3 --instance {ID_B}"
+                )),
+                ..done(3, ID_B, Outcome::PartlyRemoved)
             },
-            Chosen {
-                yard: None,
-                ..done(Outcome::NotLookedAt, None, vec![])
-            },
+            Chosen::new(&token_for(ID_C), None, Outcome::NotLookedAt),
         ];
-        let error = json!({"code": "not-all-removed", "message": "m", "hint": "h"});
+        let error = json!({
+            "code": "not-all-removed",
+            "message": "Not every chosen yard was removed by this command.",
+            "hint": "Each entry of `chosen` says what became of its yard. For a yard removed only in part, `left` says what remains and `next` says how to finish removing it.",
+        });
         let line = to_line(&json!({"data": {"chosen": chosen}, "error": error})).unwrap();
         let value: Value = serde_json::from_str(&line).unwrap();
         assert!(
@@ -3079,5 +3199,31 @@ mod tests {
         // With queue wait credit, yard-b is still inspected within budget.
         let credited = run(true);
         assert!(!timed_out(&credited.yards[1]), "{:?}", credited.yards[1]);
+    }
+
+    #[test]
+    fn partial_prune_size_rounds_down_while_exact_size_keeps_nearest_rounding() {
+        let gib_plus_64_mib = (1_u64 << 30) + (64_u64 << 20);
+        let make = |bytes: u64, bytes_complete: bool| PruneEntry {
+            yard: "yard-1".into(),
+            id: Some("12345678".into()),
+            project: Some("/tmp/shop".into()),
+            last_run: None,
+            stopped_at: None,
+            stopped_for_seconds: None,
+            bytes,
+            bytes_complete,
+            removable: false,
+            token: None,
+            keep: vec![],
+        };
+        let partial = yard_line(&make(gib_plus_64_mib, false));
+        assert!(partial.contains("at least 1.0 GiB"), "{partial}");
+        assert!(!partial.contains("1.1 GiB"), "{partial}");
+        let exact = yard_line(&make(gib_plus_64_mib, true));
+        assert!(exact.contains("1.1 GiB"), "{exact}");
+        assert!(!exact.contains("at least"), "{exact}");
+        let equal = yard_line(&make(8192, false));
+        assert!(equal.contains("at least 8.0 KiB"), "{equal}");
     }
 }

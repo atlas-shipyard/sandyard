@@ -18,6 +18,7 @@
 //!   port cannot exhaust descriptors, spin `poll(2)`, starve another published port, or stall the
 //!   agent's terminal.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{
@@ -29,6 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::folders::{
@@ -42,7 +44,7 @@ use crate::types::{
     LogEvent, PublishSpec, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp,
     YardId, YardLayout,
 };
-use crate::yards::{find_existing_yard, identify_project, stopped_or_in_use};
+use crate::yards::{check_same_yard, find_open_yard, identify_project, stopped_or_in_use};
 
 /// Maximum concurrent published listeners in one running yard.
 pub(crate) const MAX_PUBLISHED_LISTENERS: usize = 32;
@@ -57,8 +59,9 @@ pub(crate) const MAX_PUBLISHED_CONNECTIONS: usize = 128;
 /// Maximum TCP connections accepted across published listeners in one supervisor `poll` iteration,
 /// keeping the event loop fair to terminal I/O, starter frames, and control commands under a flood.
 const MAX_ACCEPTS_PER_TICK: usize = 8;
-/// Maximum ephemeral loopback candidates tried when `[::1]` on an OS-picked IPv4 port is busy.
-const MAX_AUTO_PORT_ATTEMPTS: usize = 64;
+/// Maximum ephemeral loopback candidates tried when `[::1]` on an OS-picked IPv4 port is busy
+/// or when an OS-picked port is reserved for a named model server on this computer.
+const MAX_AUTO_PORT_ATTEMPTS: usize = 256;
 /// Timeout for a `publish` request over `RUN.sock`.
 const PUBLISH_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for an `unpublish` request over `RUN.sock` (kept below F85's two-second cut budget).
@@ -240,15 +243,140 @@ pub struct StartupPorts {
     pub events: Vec<LogEvent>,
 }
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn ephemeral_port_range() -> (u16, u16) {
+    if let Ok(text) = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
+        let mut parts = text.split_whitespace();
+        if let (Some(lo), Some(hi)) = (parts.next(), parts.next())
+            && let (Ok(lo), Ok(hi)) = (lo.parse::<u16>(), hi.parse::<u16>())
+            && lo >= 1024
+            && lo < hi
+        {
+            return (lo, hi);
+        }
+    }
+    (32768, 60999)
+}
+
+fn auto_port_candidates(limit: usize) -> Vec<u16> {
+    let (lo, hi) = ephemeral_port_range();
+    let span = usize::from(hi - lo) + 1;
+    let count = limit.min(span);
+    let mut seed_bytes = [0u8; 8];
+    if SystemRandom::new().fill(&mut seed_bytes).is_err() {
+        seed_bytes = (std::process::id() as u64).to_le_bytes();
+    }
+    let seed = u64::from_le_bytes(seed_bytes);
+    let start = (seed as usize) % span;
+    let mut stride = ((seed.rotate_right(17) as usize) % span).max(1);
+    while gcd(stride, span) != 1 {
+        stride = (stride % span) + 1;
+    }
+    (0..count)
+        .map(|i| lo + ((start + i.wrapping_mul(stride)) % span) as u16)
+        .collect()
+}
+
+fn reserved_from_servers(servers: &[crate::model::ModelServer]) -> BTreeMap<u16, String> {
+    let mut reserved = BTreeMap::new();
+    for server in servers {
+        if server.place() == crate::model::ModelPlace::ThisComputer {
+            reserved
+                .entry(server.address().port())
+                .or_insert_with(|| server.name().to_owned());
+        }
+    }
+    reserved
+}
+
+/// Runs `f` with every port reserved by a named model server on this computer while holding the
+/// shared read lock on `models/`. Fails closed if the owner's model store cannot be read.
+fn with_reserved_model_ports<T>(
+    paths: &SandyardPaths,
+    create_dir: bool,
+    f: impl FnOnce(&BTreeMap<u16, String>) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    crate::model::with_model_servers_read_locked(paths, create_dir, |servers| {
+        let reserved = reserved_from_servers(servers);
+        f(&reserved)
+    })
+}
+
+/// Returns every port reserved by a named model server on this computer (`127.0.0.0/8` or `::1`),
+/// even when that server is not running. Fails closed if the owner's model store cannot be read.
+pub(crate) fn reserved_model_ports(paths: &SandyardPaths) -> SandyardResult<BTreeMap<u16, String>> {
+    with_reserved_model_ports(paths, false, |reserved| Ok(reserved.clone()))
+}
+
+pub(crate) const RESERVED_MODEL_PORT_HINT: &str = "Choose another free host port with \
+    `HOST_PORT:PORT`, or omit `HOST_PORT:` to pick a free port automatically (reserved model \
+    server ports are never published).";
+
+fn reserved_port_refusal(host_port: u16, server_name: &str) -> Refusal {
+    Refusal::new(
+        RefusalKind::InvalidCommand,
+        format!(
+            "Host port 127.0.0.1:{host_port} is reserved for model server `{server_name}` on this \
+             computer and cannot be published by any yard."
+        ),
+    )
+    .with_hint(RESERVED_MODEL_PORT_HINT)
+}
+
 pub fn bind_startup(ports: &[PublishSpec]) -> SandyardResult<StartupPorts> {
-    bind_startup_with(ports, |port| {
+    bind_startup_with_reserved(ports, &BTreeMap::new(), |port| {
         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
     })
 }
 
-/// What a start refuses about its port list before it binds anything: too many listeners, or
-/// one fixed host port twice. A preview and a real start ask the same.
-pub(crate) fn check_startup_ports(ports: &[PublishSpec]) -> SandyardResult<()> {
+/// Binds startup ports for a real yard, holding the model-list read lock across the check and
+/// binds so a concurrently added local model server cannot race with binding. Returns early
+/// without reading the model store when `ports` is empty.
+pub fn bind_startup_for(
+    paths: &SandyardPaths,
+    ports: &[PublishSpec],
+) -> SandyardResult<StartupPorts> {
+    if ports.is_empty() {
+        return Ok(StartupPorts {
+            listeners: PublishedListeners::default(),
+            mappings: Vec::new(),
+            events: Vec::new(),
+        });
+    }
+    with_reserved_model_ports(paths, true, |reserved| {
+        bind_startup_with_reserved(ports, reserved, |port| {
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        })
+    })
+}
+
+/// What a start refuses about its port list before it binds anything: too many listeners, one
+/// fixed host port twice, or a host port reserved for a named model server on this computer. A
+/// preview and a real start ask the same. Skips reading the model store when `ports` is empty.
+pub(crate) fn check_startup_ports(
+    paths: &SandyardPaths,
+    ports: &[PublishSpec],
+) -> SandyardResult<()> {
+    if ports.is_empty() {
+        return Ok(());
+    }
+    with_reserved_model_ports(paths, false, |reserved| {
+        check_startup_ports_with_reserved(ports, reserved)
+    })
+}
+
+fn check_startup_ports_with_reserved(
+    ports: &[PublishSpec],
+    reserved: &BTreeMap<u16, String>,
+) -> SandyardResult<()> {
     if ports.len() > MAX_PUBLISHED_LISTENERS {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
@@ -266,29 +394,41 @@ pub(crate) fn check_startup_ports(ports: &[PublishSpec]) -> SandyardResult<()> {
             let message = "Published ports must be between 1 and 65535.";
             return Err(Refusal::new(RefusalKind::InvalidCommand, message));
         }
-        if let Some(host_port) = spec.host_port
-            && let Some(first) = ports[..idx].iter().find(|p| p.host_port == Some(host_port))
-        {
-            return Err(Refusal::new(
-                RefusalKind::InvalidCommand,
-                format!(
-                    "This start asks twice for the host port 127.0.0.1:{host_port} (for the yard ports {} and {}).",
-                    first.yard_port, spec.yard_port
-                ),
-            )
-            .with_hint(
-                "Choose another free host port with `HOST_PORT:PORT`, or omit `HOST_PORT:` to pick a free port automatically.",
-            ));
+        if let Some(host_port) = spec.host_port {
+            if let Some(server_name) = reserved.get(&host_port) {
+                return Err(reserved_port_refusal(host_port, server_name));
+            }
+            if let Some(first) = ports[..idx].iter().find(|p| p.host_port == Some(host_port)) {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    format!(
+                        "This start asks twice for the host port 127.0.0.1:{host_port} (for the yard ports {} and {}).",
+                        first.yard_port, spec.yard_port
+                    ),
+                )
+                .with_hint(
+                    "Choose another free host port with `HOST_PORT:PORT`, or omit `HOST_PORT:` to pick a free port automatically.",
+                ));
+            }
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn bind_startup_with(
     ports: &[PublishSpec],
+    bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
+) -> SandyardResult<StartupPorts> {
+    bind_startup_with_reserved(ports, &BTreeMap::new(), bind_v4)
+}
+
+fn bind_startup_with_reserved(
+    ports: &[PublishSpec],
+    reserved: &BTreeMap<u16, String>,
     mut bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
 ) -> SandyardResult<StartupPorts> {
-    check_startup_ports(ports)?;
+    check_startup_ports_with_reserved(ports, reserved)?;
 
     // Bind fixed host ports first, then automatic ones, preserving the owner's order within
     // each group. An automatic bind must not take a number that a later entry names.
@@ -301,7 +441,7 @@ fn bind_startup_with(
     for &idx in &bind_order {
         // On error, returning here drops `listeners`, closing every port opened so far on
         // both loopback addresses. No partial set is ever handed back.
-        let outcome = listeners.publish_with(ports[idx], &mut bind_v4)?;
+        let outcome = listeners.publish_with_reserved(ports[idx], reserved, &mut bind_v4)?;
         results[idx] = Some(outcome);
     }
 
@@ -478,18 +618,62 @@ impl PublishedListeners {
     /// Binds `127.0.0.1` (and `[::1]` when IPv6 loopback is available) on `spec.host_port` (or an
     /// OS-assigned free loopback port when `None`) and registers forwarding to
     /// `127.0.0.1:(spec.yard_port)` inside the yard.
+    #[cfg(test)]
     pub(crate) fn publish(
         &mut self,
         spec: PublishSpec,
     ) -> SandyardResult<(PublishedPort, LogEvent)> {
-        self.publish_with(spec, |port| {
+        self.publish_with_reserved(spec, &BTreeMap::new(), |port| {
             TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         })
     }
 
+    /// Same as [`Self::publish`], also holding the model-list read lock across the check and bind
+    /// so a concurrently added local model server cannot race with binding. Waiting for that lock can
+    /// take longer than the command of the owner waits. It has said by then that nothing is
+    /// confirmed, and may ask again, so a request without its caller opens nothing.
+    pub(crate) fn publish_for(
+        &mut self,
+        paths: &SandyardPaths,
+        spec: PublishSpec,
+        caller: &UnixStream,
+    ) -> SandyardResult<(PublishedPort, LogEvent)> {
+        with_reserved_model_ports(paths, true, |reserved| {
+            if !crate::terminal::still_waits(caller) {
+                return Err(Refusal::new(
+                    RefusalKind::YardBusy,
+                    "The command that asked for the port has ended, so no port was opened.",
+                ));
+            }
+            self.publish_with_reserved(spec, reserved, |port| {
+                TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            })
+        })
+    }
+
+    #[cfg(test)]
     fn publish_with(
         &mut self,
         spec: PublishSpec,
+        bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
+    ) -> SandyardResult<(PublishedPort, LogEvent)> {
+        self.publish_with_candidates(spec, &BTreeMap::new(), None, bind_v4)
+    }
+
+    fn publish_with_reserved(
+        &mut self,
+        spec: PublishSpec,
+        reserved: &BTreeMap<u16, String>,
+        bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
+    ) -> SandyardResult<(PublishedPort, LogEvent)> {
+        self.publish_with_candidates(spec, reserved, None, bind_v4)
+    }
+
+    fn publish_with_candidates(
+        &mut self,
+        spec: PublishSpec,
+        reserved: &BTreeMap<u16, String>,
+        candidates: Option<&[u16]>,
         mut bind_v4: impl FnMut(u16) -> io::Result<TcpListener>,
     ) -> SandyardResult<(PublishedPort, LogEvent)> {
         if spec.yard_port == 0 || spec.host_port == Some(0) {
@@ -498,16 +682,19 @@ impl PublishedListeners {
                 "Published ports must be between 1 and 65535.",
             ));
         }
-        if let Some(host_port) = spec.host_port
-            && let Some(existing) = self.entries.iter().find(|e| e.host_port == host_port)
-        {
-            return Err(Refusal::new(
-                RefusalKind::InvalidCommand,
-                format!(
-                    "Host port 127.0.0.1:{host_port} is already published by this yard (for yard port {}).",
-                    existing.yard_port
-                ),
-            ));
+        if let Some(host_port) = spec.host_port {
+            if let Some(server_name) = reserved.get(&host_port) {
+                return Err(reserved_port_refusal(host_port, server_name));
+            }
+            if let Some(existing) = self.entries.iter().find(|e| e.host_port == host_port) {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    format!(
+                        "Host port 127.0.0.1:{host_port} is already published by this yard (for yard port {}).",
+                        existing.yard_port
+                    ),
+                ));
+            }
         }
         if self.entries.len() >= MAX_PUBLISHED_LISTENERS {
             return Err(Refusal::new(
@@ -538,6 +725,91 @@ impl PublishedListeners {
                     return Err(refusal);
                 }
             }
+        } else if !reserved.is_empty() || candidates.is_some() {
+            // Choose and exclude reserved ports BEFORE binding any socket so a stopped model
+            // server's port is never temporarily occupied during automatic selection.
+            let generated;
+            let pool: &[u16] = match candidates {
+                Some(pool) => pool,
+                None => {
+                    generated = auto_port_candidates(
+                        MAX_AUTO_PORT_ATTEMPTS + reserved.len() + self.entries.len(),
+                    );
+                    &generated
+                }
+            };
+            let mut chosen = None;
+            let mut attempts = 0usize;
+            for &candidate in pool {
+                if attempts >= MAX_AUTO_PORT_ATTEMPTS {
+                    break;
+                }
+                if candidate == 0
+                    || reserved.contains_key(&candidate)
+                    || self.entries.iter().any(|e| e.host_port == candidate)
+                {
+                    continue;
+                }
+                attempts += 1;
+                let v4 = match bind_v4(candidate) {
+                    Ok(listener) => listener,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::AddrInUse
+                                | ErrorKind::PermissionDenied
+                                | ErrorKind::AddrNotAvailable
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(Refusal::new(
+                            RefusalKind::InternalError,
+                            format!(
+                                "Could not bind loopback listener on 127.0.0.1:{candidate}: {e}."
+                            ),
+                        ));
+                    }
+                };
+                v4.set_nonblocking(true).map_err(|e| {
+                    Refusal::new(
+                        RefusalKind::InternalError,
+                        format!("Could not configure loopback listener: {e}."),
+                    )
+                })?;
+                let bound = v4.local_addr().map_err(|e| {
+                    Refusal::new(
+                        RefusalKind::InternalError,
+                        format!("Could not inspect bound loopback listener: {e}."),
+                    )
+                })?;
+                if bound.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || bound.port() != candidate {
+                    return Err(Refusal::new(
+                        RefusalKind::InternalError,
+                        "Published listener did not bind strictly to the chosen 127.0.0.1 port.",
+                    ));
+                }
+                match bind_v6_loopback(candidate) {
+                    Ok(v6) => {
+                        chosen = Some((wrap_bound_sockets(v4, v6), candidate));
+                        break;
+                    }
+                    Err(V6BindError::InUse(_)) => {
+                        drop(v4);
+                    }
+                    Err(V6BindError::Fatal(refusal)) => {
+                        drop(v4);
+                        return Err(refusal);
+                    }
+                }
+            }
+            chosen.ok_or_else(|| {
+                Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    "Could not find a free loopback port available on both 127.0.0.1 and [::1].",
+                )
+            })?
         } else {
             let mut skipped_v4 = Vec::new();
             let mut chosen = None;
@@ -694,7 +966,8 @@ impl PublishedListeners {
     }
 
     /// Anyone who has seen Unpublished in the log must also see the new list in `ls`.
-    /// If the write fails, remove the stale list so `ls` reports the ports as unknown.
+    /// If the write fails, remove the stale list so `ls` reports the ports as unknown. When the
+    /// folder lets neither happen, the list is emptied in place, which `ls` cannot read either.
     pub(crate) fn record_closed(
         &self,
         run_dir: &Path,
@@ -702,7 +975,17 @@ impl PublishedListeners {
         log: impl FnMut(LogEvent) -> SandyardResult<()>,
     ) -> SandyardResult<()> {
         if write_published_ports(run_dir, &self.published_ports()).is_err() {
-            let _ = fs::remove_file(run_dir.join(PORTS_FILE));
+            let list = run_dir.join(PORTS_FILE);
+            match fs::remove_file(&list) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    let _ = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&list);
+                }
+                _ => (),
+            }
         }
         events.into_iter().try_for_each(log)
     }
@@ -842,6 +1125,7 @@ fn resolve_running_yard(
     paths: &SandyardPaths,
     project: Option<&Path>,
     yard: Option<&YardId>,
+    running: impl Fn(&Path) -> SandyardResult<Option<RunId>>,
 ) -> SandyardResult<(YardLayout, RunId)> {
     let project_dir = match project {
         Some(p) => p.to_path_buf(),
@@ -853,8 +1137,8 @@ fn resolve_running_yard(
         })?,
     };
     let project = identify_project(&project_dir)?;
-    let layout = match find_existing_yard(paths, &project, None, yard) {
-        Ok(layout) => layout,
+    let (layout, folder) = match find_open_yard(paths, &project, None, yard) {
+        Ok(found) => found,
         Err(err)
             if err.kind == RefusalKind::InvalidCommand
                 && err.message.starts_with("There is no ") =>
@@ -868,6 +1152,9 @@ fn resolve_running_yard(
     let Some(run_id) = running(&layout.yard_dir)? else {
         return Err(stopped_refusal(&layout));
     };
+    // A new yard can have the same name. From here on the socket belongs to this run alone.
+    check_same_yard(paths, &layout.yard_id, &folder)?;
+    drop(folder);
     Ok((layout, run_id))
 }
 
@@ -950,13 +1237,29 @@ pub fn publish_port(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<(YardId, PublishedPort)> {
+    publish_port_with(paths, spec, project, yard, running)
+}
+
+fn publish_port_with(
+    paths: &SandyardPaths,
+    spec: PublishSpec,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    running: impl Fn(&Path) -> SandyardResult<Option<RunId>>,
+) -> SandyardResult<(YardId, PublishedPort)> {
     if spec.yard_port == 0 || spec.host_port == Some(0) {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
             "Published ports must be between 1 and 65535.",
         ));
     }
-    let (layout, run_id) = resolve_running_yard(paths, project, yard)?;
+    if let Some(host_port) = spec.host_port {
+        let reserved = reserved_model_ports(paths)?;
+        if let Some(server_name) = reserved.get(&host_port) {
+            return Err(reserved_port_refusal(host_port, server_name));
+        }
+    }
+    let (layout, run_id) = resolve_running_yard(paths, project, yard, running)?;
     let request = RunSocketRequest::Publish { spec };
     let raw = ask_run(paths, &layout, &run_id, &request, PUBLISH_RPC_TIMEOUT)?;
     match serde_json::from_slice::<PublishReply>(&raw) {
@@ -976,13 +1279,23 @@ pub fn unpublish_port(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<(YardId, Vec<UnpublishedPort>)> {
+    unpublish_port_with(paths, spec, project, yard, running)
+}
+
+fn unpublish_port_with(
+    paths: &SandyardPaths,
+    spec: PublishSpec,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    running: impl Fn(&Path) -> SandyardResult<Option<RunId>>,
+) -> SandyardResult<(YardId, Vec<UnpublishedPort>)> {
     if spec.yard_port == 0 || spec.host_port == Some(0) {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
             "Published ports must be between 1 and 65535.",
         ));
     }
-    let (layout, run_id) = resolve_running_yard(paths, project, yard)?;
+    let (layout, run_id) = resolve_running_yard(paths, project, yard, running)?;
     let request = RunSocketRequest::Unpublish { spec };
     let raw = ask_run(paths, &layout, &run_id, &request, UNPUBLISH_RPC_TIMEOUT)?;
     match serde_json::from_slice::<PublishReply>(&raw) {
@@ -994,8 +1307,18 @@ pub fn unpublish_port(
     }
 }
 
-fn say(text: &str) {
-    let _ = io::stdout().lock().write_all(text.as_bytes());
+fn say(text: &str) -> SandyardResult<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            Refusal::new(
+                RefusalKind::OutputFailed,
+                format!(
+                    "The ports changed, but the confirmation could not be written: {e}.\n{text}"
+                ),
+            )
+        })
 }
 
 /// Opens the port of the spec for the running yard of the place.
@@ -1006,8 +1329,7 @@ pub fn run_publish_command(
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
     let (yard_id, published) = publish_port(paths, spec, project, yard)?;
-    say(&format!("{}\n", published_line(&published, &yard_id)));
-    Ok(())
+    say(&format!("{}\n", published_line(&published, &yard_id)))
 }
 
 /// Closes it again, and cuts the open connections.
@@ -1018,18 +1340,19 @@ pub fn run_unpublish_command(
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
     let (yard_id, removed) = unpublish_port(paths, spec, project, yard)?;
+    let mut confirmation = String::new();
     for entry in removed {
         let noun = if entry.cut == 1 {
             "connection"
         } else {
             "connections"
         };
-        say(&format!(
+        confirmation.push_str(&format!(
             "Unpublished: 127.0.0.1:{} (port {} of yard {yard_id}; {} open {noun} ended).\n",
             entry.host_port, entry.yard_port, entry.cut
         ));
     }
-    Ok(())
+    say(&confirmation)
 }
 
 #[cfg(test)]
@@ -1039,6 +1362,119 @@ mod tests {
     use crate::terminal::{wait, wait_in_time};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn publish_and_unpublish_cannot_follow_a_reused_yard_name() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
+        let spec = PublishSpec {
+            host_port: None,
+            yard_port: 3000,
+        };
+        for unpublish in [false, true] {
+            for named in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let paths = SandyardPaths::with_base(root.path());
+                let project_a = root.path().join("project-a");
+                let project_b = root.path().join("project-b");
+                for project in [&project_a, &project_b] {
+                    fs::create_dir_all(project.join(".git/objects")).unwrap();
+                    fs::create_dir_all(project.join(".git/refs")).unwrap();
+                    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+                }
+                let id_a = identify_project(&project_a).unwrap();
+                let id_b = identify_project(&project_b).unwrap();
+                let demo = YardId::new("demo").unwrap();
+                let (stage_a, lock_a) =
+                    crate::yards::acquire_yard(&paths, &id_a, None, Some(&demo)).unwrap();
+                let layout = crate::yards::finalize_staging_yard(&stage_a).unwrap();
+                crate::yards::tests::release(lock_a);
+                crate::folders::ensure_private_dir(&paths.runtime_dir).unwrap();
+
+                let run_a = RunId::new("run-a").unwrap();
+                let run_b = RunId::new("run-b").unwrap();
+                let yard = named.then_some(&layout.yard_id);
+
+                let call = |lookup: &dyn Fn(&Path) -> SandyardResult<Option<RunId>>| {
+                    if unpublish {
+                        unpublish_port_with(&paths, spec, Some(&project_a), yard, lookup)
+                            .unwrap_err()
+                    } else {
+                        publish_port_with(&paths, spec, Some(&project_a), yard, lookup).unwrap_err()
+                    }
+                };
+
+                // Positive control: unchanged folder reaches run_a's socket.
+                let socket_a = paths.run_socket_path(&run_a);
+                let original = crate::yards::tests::with_closing_door(&socket_a, || {
+                    call(&|dir| {
+                        assert_eq!(dir, layout.yard_dir);
+                        Ok(Some(run_a.clone()))
+                    })
+                });
+                assert_eq!(original.kind, RefusalKind::YardStopped);
+
+                // Replacement case: swap project A's yard out for project B's yard of the same
+                // name during lookup and verify the command refuses without touching B's socket.
+                let socket_b = paths.run_socket_path(&run_b);
+                let door_b = UnixListener::bind(&socket_b).unwrap();
+                fs::set_permissions(&socket_b, fs::Permissions::from_mode(0o600)).unwrap();
+                door_b.set_nonblocking(true).unwrap();
+                let stop_b = Arc::new(AtomicBool::new(false));
+                let touched_b = Arc::new(AtomicBool::new(false));
+                let stop_flag = Arc::clone(&stop_b);
+                let touched_flag = Arc::clone(&touched_b);
+                let watch_b = std::thread::spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match door_b.accept() {
+                            Ok((mut stream, _)) => {
+                                touched_flag.store(true, Ordering::SeqCst);
+                                let mut buf = [0u8; 1024];
+                                let _ = stream.read(&mut buf);
+                                crate::terminal::write_refusal_best_effort(
+                                    &stream.into(),
+                                    Refusal::new(
+                                        RefusalKind::YardStopped,
+                                        "The yard is no longer running.",
+                                    ),
+                                );
+                                break;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let refusal = call(&|dir| {
+                    assert_eq!(dir, layout.yard_dir);
+                    fs::rename(dir, root.path().join("old-a")).unwrap();
+                    let (stage_b, lock_b) =
+                        crate::yards::acquire_yard(&paths, &id_b, None, Some(&demo)).unwrap();
+                    let _ = crate::yards::finalize_staging_yard(&stage_b).unwrap();
+                    crate::yards::tests::release(lock_b);
+                    Ok(Some(run_b.clone()))
+                });
+                stop_b.store(true, Ordering::Relaxed);
+                watch_b.join().unwrap();
+                let _ = fs::remove_file(&socket_b);
+
+                assert!(!touched_b.load(Ordering::SeqCst), "project B was touched");
+                assert_eq!(refusal.kind, RefusalKind::InvalidCommand, "{refusal}");
+                assert!(
+                    refusal
+                        .message
+                        .contains("was deleted while this command ran"),
+                    "{refusal}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_run_that_has_closed_its_door_gives_a_next_step() {
@@ -1833,8 +2269,8 @@ mod tests {
     #[test]
     fn v6_post_bind_check_refuses_a_listener_bound_to_wildcard_instead_of_v6_loopback() {
         // The check after the `[::1]` bind is the only guard on a computer with
-        // `net.ipv6.bindv6only=1`, where a `[::]` bind would not clash with the IPv4 listener
-        // (PR #125 review). Inject a bind that hands back a `[::]` listener: the check must refuse
+        // `net.ipv6.bindv6only=1`, where a `[::]` bind would not clash with the IPv4
+        // listener. Inject a bind that hands back a `[::]` listener: the check must refuse
         // it, and removing the check alone must turn this test red.
         //
         // The wildcard listener is bound once on a number the system picks and kept to the end.
@@ -2220,6 +2656,51 @@ mod tests {
         assert_eq!(logged, 1);
     }
 
+    /// The new list can be neither written nor put in place of the old one, and the old one
+    /// cannot be removed either: `ls` must still not name the closed port as open.
+    #[test]
+    fn a_closed_port_is_not_listed_when_its_folder_cannot_change() {
+        // SAFETY: takes no argument and only reads the process's effective user ID.
+        let uid = unsafe { libc::geteuid() };
+        assert_ne!(uid, 0, "root ignores the rights of the folder");
+        let (_dir, paths, run_id) = ports_run_dir();
+        let run_dir = paths.runtime_dir.join(run_id.as_str());
+        let mut startup = bind_startup(&[PublishSpec {
+            host_port: None,
+            yard_port: 3000,
+        }])
+        .unwrap();
+        let port = startup.mappings[0].host_port;
+        write_published_ports(&run_dir, &startup.mappings).unwrap();
+        // The control: in this folder a write is refused, and an unlink with it.
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = fs::remove_file(run_dir.join(PORTS_FILE)).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EACCES));
+        assert!(write_published_ports(&run_dir, &[]).is_err());
+
+        let closed = startup.listeners.close_unused();
+        let mut logged = 0;
+        startup
+            .listeners
+            .record_closed(&run_dir, closed, |_| {
+                // `read_published_ports` wants the folder private, as it is in a run.
+                fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                let listed = read_published_ports(&paths, &run_id);
+                assert!(
+                    listed
+                        .as_ref()
+                        .is_none_or(|l| l.iter().all(|p| p.host_port != port)),
+                    "{listed:?}"
+                );
+                logged += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(logged, 1);
+        let refused = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+    }
+
     #[test]
     fn published_ports_write_and_read_back_and_second_write_replaces_first() {
         let (_dir, paths, run_id) = ports_run_dir();
@@ -2338,5 +2819,283 @@ mod tests {
         write_raw_ports(&run_dir, r#"[{"host_port":8080,"yard_port":3000}]"#);
         fs::hard_link(run_dir.join(PORTS_FILE), run_dir.join("ports-copy.json")).unwrap();
         assert_eq!(read_published_ports(&paths, &run_id), None);
+    }
+
+    #[test]
+    fn automatic_publish_skips_reserved_model_port_200_times_and_takes_neighbour() {
+        // Reserve three concrete free ports on both 127.0.0.1 and [::1], then release them so they
+        // act as a tiny pool where one belongs to a down model server and two are free neighbours.
+        let mut pool = Vec::new();
+        for _ in 0..3 {
+            let Some(kept) = keep_port() else {
+                return;
+            };
+            pool.push(kept);
+        }
+        let ports: Vec<u16> = pool.iter().map(|k| k.port).collect();
+        for kept in pool {
+            let_go(kept.v6);
+            if let Some(v4) = kept.v4 {
+                let_go(v4);
+            }
+        }
+        let reserved_port = ports[0];
+        let neighbour_a = ports[1];
+        let neighbour_b = ports[2];
+        let mut reserved = BTreeMap::new();
+        reserved.insert(reserved_port, "local-model".to_owned());
+
+        // Explicit host port is refused at check, startup, and live publish.
+        let explicit = PublishSpec {
+            host_port: Some(reserved_port),
+            yard_port: 3000,
+        };
+        let err = check_startup_ports_with_reserved(&[explicit], &reserved).unwrap_err();
+        assert!(err.message.contains("reserved for model server"), "{err}");
+        let err = startup_refusal(bind_startup_with_reserved(&[explicit], &reserved, |port| {
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        }));
+        assert!(err.message.contains("reserved for model server"), "{err}");
+        let mut live = PublishedListeners::default();
+        let err = live
+            .publish_with_reserved(explicit, &reserved, |port| {
+                TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            })
+            .unwrap_err();
+        assert!(err.message.contains("reserved for model server"), "{err}");
+
+        // Control: the neighbouring port succeeds explicitly.
+        let (pub_neighbour, _) = live
+            .publish_with_reserved(
+                PublishSpec {
+                    host_port: Some(neighbour_a),
+                    yard_port: 3000,
+                },
+                &reserved,
+                |port| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            )
+            .unwrap();
+        assert_eq!(pub_neighbour.host_port, neighbour_a);
+        drop(live);
+
+        // 200 automatic picks from a tiny 3-port pool where `reserved_port` is offered first:
+        // must never even attempt to bind `reserved_port`, must leave `reserved_port` free
+        // throughout selection so a stopped model server can bind it at any instant, and must
+        // always land on a neighbour.
+        for round in 0..200 {
+            let rotated = [
+                ports[round % 3],
+                ports[(round + 1) % 3],
+                ports[(round + 2) % 3],
+            ];
+            let mut listeners = PublishedListeners::default();
+            let (published, _) = listeners
+                .publish_with_candidates(
+                    PublishSpec {
+                        host_port: None,
+                        yard_port: 3000,
+                    },
+                    &reserved,
+                    Some(&rotated),
+                    |port| {
+                        assert_ne!(
+                            port, reserved_port,
+                            "automatic publish must exclude reserved model port before binding"
+                        );
+                        // Prove the reserved model port stays free throughout selection (never
+                        // temporarily occupied on 127.0.0.1).
+                        let probe = TcpListener::bind(SocketAddrV4::new(
+                            Ipv4Addr::LOCALHOST,
+                            reserved_port,
+                        ))
+                        .expect(
+                            "reserved model port must stay free throughout automatic \
+                                     selection",
+                        );
+                        drop(probe);
+                        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                    },
+                )
+                .unwrap();
+            assert_ne!(published.host_port, reserved_port);
+            assert!(
+                published.host_port == neighbour_a || published.host_port == neighbour_b,
+                "unexpected port {}",
+                published.host_port
+            );
+        }
+    }
+
+    #[test]
+    fn empty_publish_list_ignores_damaged_model_store_while_requested_port_fails_closed() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let data_dir = paths.yards_dir.parent().unwrap();
+        let models = data_dir.join("models");
+        fs::create_dir_all(&models).unwrap();
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&models, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(models.join("broken.json"), b"{not json").unwrap();
+
+        // Empty publish list never reads `models/`: preview and startup stay unchanged.
+        check_startup_ports(&paths, &[]).unwrap();
+        let startup = bind_startup_for(&paths, &[]).unwrap();
+        assert!(startup.mappings.is_empty());
+
+        // Requesting a published port still fails closed on the damaged model store.
+        let spec = PublishSpec {
+            host_port: Some(45_001),
+            yard_port: 3000,
+        };
+        assert!(check_startup_ports(&paths, &[spec]).is_err());
+        assert!(bind_startup_for(&paths, &[spec]).is_err());
+    }
+
+    #[test]
+    fn bind_startup_for_holds_model_lock_across_bind_including_first_record() {
+        let Some(kept) = keep_port() else {
+            return;
+        };
+        let port = kept.port;
+        let_go(kept.v6);
+        if let Some(v4) = kept.v4 {
+            let_go(v4);
+        }
+
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let data_dir = paths.yards_dir.parent().unwrap();
+        fs::create_dir_all(data_dir).unwrap();
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // `models/` does not exist yet: `bind_startup_for` (via `with_reserved_model_ports(true)`)
+        // creates it and holds the shared lock across the bind so a concurrent first `model add`
+        // (which needs the exclusive lock) cannot race between check and bind.
+        let models = data_dir.join("models");
+        assert!(!models.exists());
+
+        let mut saw_locked_during_bind = false;
+        let startup = with_reserved_model_ports(&paths, true, |reserved| {
+            bind_startup_with_reserved(
+                &[PublishSpec {
+                    host_port: Some(port),
+                    yard_port: 3000,
+                }],
+                reserved,
+                |p| {
+                    let dir_file = File::open(&models).unwrap();
+                    assert!(
+                        matches!(dir_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                        "models/ shared lock must be held across bind so concurrent model add \
+                         cannot commit a conflicting reservation mid-bind"
+                    );
+                    saw_locked_during_bind = true;
+                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p))
+                },
+            )
+        })
+        .unwrap();
+        assert!(saw_locked_during_bind);
+        assert_eq!(startup.mappings[0].host_port, port);
+
+        // Once binding returns, the shared lock is released so `model add` can acquire it; while
+        // the exclusive lock is held, both `bind_startup_for` and `publish_for` block until the
+        // concurrent model-list update finishes.
+        drop(startup);
+        let dir_file = File::open(&models).unwrap();
+        dir_file
+            .try_lock()
+            .expect("models/ lock must be released after bind completes");
+        let paths_startup = paths.clone();
+        let startup_waiter = std::thread::spawn(move || {
+            bind_startup_for(
+                &paths_startup,
+                &[PublishSpec {
+                    host_port: Some(port),
+                    yard_port: 3000,
+                }],
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !startup_waiter.is_finished(),
+            "bind_startup_for must block while models/ exclusive lock is held"
+        );
+        drop(dir_file);
+        let bound = startup_waiter.join().unwrap().unwrap();
+        assert_eq!(bound.mappings[0].host_port, port);
+        drop(bound);
+
+        let dir_file = File::open(&models).unwrap();
+        dir_file.try_lock().unwrap();
+        let paths_live = paths.clone();
+        let live_waiter = std::thread::spawn(move || {
+            let mut live = PublishedListeners::default();
+            let (stream, _caller) = waiting_caller();
+            live.publish_for(
+                &paths_live,
+                PublishSpec {
+                    host_port: Some(port),
+                    yard_port: 3000,
+                },
+                &stream,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !live_waiter.is_finished(),
+            "publish_for must block while models/ exclusive lock is held"
+        );
+        drop(dir_file);
+        let (published, _) = live_waiter.join().unwrap().unwrap();
+        assert_eq!(published.host_port, port);
+    }
+
+    /// The end of the yard and the end of the command, as for a request that the yard has taken.
+    fn waiting_caller() -> (UnixStream, UnixStream) {
+        let (stream, caller) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        (stream, caller)
+    }
+
+    /// Another command holds the list of model servers for longer than `publish` waits. By the time
+    /// the yard gets on, the owner has read that nothing is confirmed and may have asked again. The
+    /// control is a command that still waits.
+    #[test]
+    fn a_port_does_not_open_after_its_caller_has_gone_during_the_wait_for_the_model_list() {
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
+        for waits in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = SandyardPaths::with_base(root.path());
+            let spec = PublishSpec {
+                host_port: None,
+                yard_port: 3000,
+            };
+            let mut live = PublishedListeners::default();
+            // This makes the folder that is locked below.
+            crate::model::with_model_servers_read_locked(&paths, true, |_| Ok(())).unwrap();
+            let models = paths.yards_dir.with_file_name("models");
+            let held = File::open(models).unwrap();
+            held.try_lock().unwrap();
+            let (stream, caller) = waiting_caller();
+            let mut caller = Some(caller);
+            let answer = std::thread::scope(|scope| {
+                let taken = scope.spawn(|| live.publish_for(&paths, spec, &stream));
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(!taken.is_finished(), "it must wait for the list");
+                if !waits {
+                    drop(caller.take());
+                }
+                held.unlock().unwrap();
+                taken.join().unwrap()
+            });
+            assert_eq!(answer.is_ok(), waits, "{answer:?}");
+            assert_eq!(live.published_ports().len(), usize::from(waits));
+            if let Err(e) = answer {
+                assert!(e.message.contains("no port was opened"), "{e}");
+            }
+        }
     }
 }

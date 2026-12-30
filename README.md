@@ -6,7 +6,7 @@ Sandyard has ready settings for Claude Code, Codex, Grok Build, and OMP, and `--
 
 ## Status
 
-**Version 0.5.0.** Earlier versions were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before this version are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
+**Version 0.6.0.** Versions before 0.5.0 were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before this version are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
 
 ## Who it is for
 
@@ -20,7 +20,7 @@ Developers on Linux desktops or servers who run coding agents with permission pr
 - **No inspection inside allowed servers.** The server list does not mean "only these sites"; some servers host many sites (including `conda.anaconda.org`), and data can leave through any allowed server.
 - **A key or login can still be misused.** Any credential or key route given to a yard can do everything its binding or account permits, including deleting remote data.
 - **Limited, GitHub-only agent pushing.** With `sandyard push on`, an agent can push (including force-push) only its own `agent/YARD/...` branches and open pull requests; your protected branch stays put only when GitHub's active ruleset restricts updates and the App cannot bypass it. Pushing was tried against the real GitHub with one private test repository; [what was tried, and what was not](docs/limits.md#11-pushing-to-github-and-repository-rules).
-- **No Docker, local sockets, or root installs.** Ordinary yards block local Unix sockets (including for tools installed with `pixi`), and do not run Docker. `pixi` installs no root or system packages, only tools and libraries from `conda-forge` (and other channels on `conda.anaconda.org` when that host is allowed).
+- **No Docker or root installs, and local sockets stay blocked on most systems.** Ordinary yards do not run Docker, and `pixi` installs no root or system packages—only tools and libraries from `conda-forge` (and other channels on `conda.anaconda.org` when that host is allowed). Local Unix sockets stay blocked in yards (including for tools installed with `pixi`) except in non-OMP yards on Arch `x86_64` with a tried standard kernel (7.1, 7.2 or 7.3), where programs inside a yard can use sockets of their own while outside sockets stay refused; see [Sockets on Arch](docs/limits.md#sockets-on-arch).
 
 See [Limits](docs/limits.md) for the full list.
 

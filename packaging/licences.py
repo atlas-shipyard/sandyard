@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Collect third-party licence texts for the x86_64 Linux release binaries."""
+"""Collect third-party licence texts for the Linux release binaries."""
 
+import argparse
 from collections import defaultdict
 from html.parser import HTMLParser
 import json
@@ -10,6 +11,10 @@ import subprocess
 import sys
 
 TARGET = "x86_64-unknown-linux-gnu"
+SUPPORTED_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+)
 RULE = (
     "Where a library offers a plain choice of licences (such as \"MIT OR Apache-2.0\",\n"
     "\"MIT/Apache-2.0\", or \"Unlicense OR MIT\"), this release chooses MIT.\n"
@@ -203,11 +208,11 @@ def rust_std_entries():
     return out, sorted(set(without_text))
 
 
-def crate_entries(source):
+def crate_entries(source, target=TARGET):
     locked = ["--locked"] if (source / "Cargo.lock").is_file() else []
     tree = run(
         "cargo", "tree", "--offline", *locked,
-        "-e", "normal,no-proc-macro", "--target", TARGET,
+        "-e", "normal,no-proc-macro", "--target", target,
         "--prefix", "none", "--format", "{p}",
         cwd=source,
     )
@@ -219,7 +224,7 @@ def crate_entries(source):
 
     meta = json.loads(run(
         "cargo", "metadata", "--offline", *locked,
-        "--filter-platform", TARGET, "--format-version", "1",
+        "--filter-platform", target, "--format-version", "1",
         cwd=source,
     ))
     workspace = set(meta.get("workspace_members", []))
@@ -243,16 +248,15 @@ def crate_entries(source):
     return out
 
 
-def main():
-    args = sys.argv[1:]
-    if len(args) not in (1, 2):
-        sys.exit("Usage: python3 packaging/licences.py OUT [SOURCE]")
-    out_path = Path(args[0])
-    source = Path(args[1]).resolve() if len(args) == 2 else Path(__file__).resolve().parent.parent
+def generate(out_path, source, target=TARGET):
+    if target not in SUPPORTED_TARGETS:
+        sys.exit(
+            f"unsupported target {target!r}; expected one of {', '.join(SUPPORTED_TARGETS)}"
+        )
 
     std_entries, without_text = rust_std_entries()
     groups = defaultdict(set)
-    for label, text in crate_entries(source) + std_entries:
+    for label, text in crate_entries(source, target=target) + std_entries:
         groups[text].add(label)
 
     ordered = sorted(
@@ -262,7 +266,7 @@ def main():
 
     sep = "=" * 72 + "\n"
     parts = [
-        "Third-party licences for Sandyard (x86_64-unknown-linux-gnu)\n\n",
+        f"Third-party licences for Sandyard ({target})\n\n",
         RULE,
     ]
     for labels, text in ordered:
@@ -277,6 +281,24 @@ def main():
         parts.extend(f"{label}\n" for label in without_text)
 
     out_path.write_text("".join(parts), encoding="utf-8")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="packaging/licences.py",
+        usage="python3 packaging/licences.py OUT [SOURCE] [--target TARGET]",
+    )
+    ap.add_argument("out", type=Path, help="Output THIRD-PARTY-LICENSES.txt path.")
+    ap.add_argument("source", nargs="?", type=Path, default=None, help="Repository root.")
+    ap.add_argument(
+        "--target",
+        choices=SUPPORTED_TARGETS,
+        default=TARGET,
+        help=f"Rust target triple (default: {TARGET}).",
+    )
+    args = ap.parse_args(argv)
+    source = args.source.resolve() if args.source is not None else Path(__file__).resolve().parent.parent
+    generate(args.out, source, target=args.target)
 
 
 if __name__ == "__main__":

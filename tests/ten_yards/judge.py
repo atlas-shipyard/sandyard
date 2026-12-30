@@ -1029,6 +1029,27 @@ def _entry_unit(entry: dict[str, object], msg: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _yard_parent_notice(entry: dict[str, object], unit: str | None, msg: str, now: int | None,
+                        victims: list[tuple[int | None, str | None]]) -> bool:
+    """systemd can repeat a child's OOM notice for its ancestors. A unit failure is a different event."""
+    if (now is None or entry.get("SYSLOG_IDENTIFIER") != "systemd" or entry.get("UNIT_RESULT")
+            or msg != f"{unit}: A process of this unit has been killed by the OOM killer."):
+        return False
+    # Only the kernel's named victim counts. Keep an unpaired or ambiguous notice in the verdict.
+    recent = {path for when, path in victims if when is not None and 0 <= now - when <= 250_000_000}
+    if len(recent) != 1 or not (path := recent.pop()):
+        return False
+    yard = YARD_CGROUP_RE.search(path)
+    if not yard or path[yard.end():yard.end() + 1] not in ("", "/"):
+        return False
+    user = re.fullmatch(r"/user\.slice/user-(\d+)\.slice/(user@\1\.service)", path[:yard.start()])
+    if not user:
+        return False
+    if unit == user[2]:
+        return entry.get("UNIT") == unit
+    return unit == "sandyard.slice" and entry.get("USER_UNIT") == unit and entry.get("_UID") == user[1]
+
+
 def judge_journal(path: Path) -> dict[str, object]:
     """Parse and validate journal.jsonl for yard terminations and outside stops."""
     unknown: list[dict[str, str]] = []
@@ -1099,6 +1120,7 @@ def judge_journal(path: Path) -> dict[str, object]:
     last_oom_memcg: tuple[int | None, str] | None = None
     # Which processes that line covers: the one it names, or all after the kernel said that it ends the whole group.
     last_oom_pid: int | None = None
+    victims: list[tuple[int | None, str | None]] = []
 
     def add_yard_event(unit: str, kind: str, mono_ns: int | None, detail: str) -> None:
         yard_events.setdefault(unit, []).append({"kind": kind, "mono_ns": mono_ns, "detail": detail})
@@ -1135,6 +1157,7 @@ def judge_journal(path: Path) -> dict[str, object]:
             m_ev = KERNEL_OOM_EVENT_RE.search(msg)
             if m_ev:
                 cg_path = m_ev.group(1)
+                victims.append((mono_ns, cg_path))
                 last_oom_memcg = (mono_ns, cg_path)
                 named = KERNEL_OOM_TASK_RE.search(msg)
                 last_oom_pid = int(named.group(2)) if named else -1
@@ -1176,6 +1199,7 @@ def judge_journal(path: Path) -> dict[str, object]:
                     continue
                 if cg_path is None:
                     # Standalone "Out of memory: Killed process ..." with no yard cgroup -> outside kill.
+                    victims.append((mono_ns, None))
                     outside_stopped.append(
                         {
                             "source": "outside-kernel-oom",
@@ -1217,6 +1241,8 @@ def judge_journal(path: Path) -> dict[str, object]:
                     add_yard_event(unit, "deactivated", mono_ns, msg)
         else:
             if unit_result == "oom-kill" or "Failed with result 'oom-kill'" in msg or "killed by the OOM killer" in msg:
+                if _yard_parent_notice(entry, unit, msg, mono_ns, victims):
+                    continue
                 outside_stopped.append(
                     {
                         "source": "outside-unit-oom",

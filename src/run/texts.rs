@@ -10,12 +10,12 @@ use crate::hints::{MAX_HINTS, format_owner_hint};
 use crate::presets::accepted_for_the_owner;
 use crate::printed::{here, here_for, in_project, start_again};
 use crate::project_settings::{SETTINGS_FILE_NAME, format_cpus};
-use crate::routes::{PresetKeyRoute, SkippedKey};
+use crate::routes::{PresetKeyRoute, PresetModelRoute, SkippedKey};
 use crate::terminal::{LAST_OUTPUT, LET_GO_SECS};
 use crate::types::{
-    AllowedServer, CopyMetadata, EndReason, MemoryCause, NonoAuditStatus, PresetSpec,
-    ProjectIdentity, Refusal, RefusalKind, Rules, RunEnd, RunId, RunMode, SharedLimits, YardId,
-    YardLimits, duration, escape_control_chars, shown_bytes,
+    AllowedServer, CopyMetadata, EndReason, LogEvent, MemoryCause, MemoryHeld, NonoAuditStatus,
+    PresetSpec, ProjectIdentity, Refusal, RefusalKind, Rules, RunEnd, RunId, RunMode, SharedLimits,
+    YardId, YardLimits, duration, escape_control_chars, shown_bytes,
 };
 
 /// Every start says this.
@@ -29,25 +29,44 @@ pub const LIMITS_OF_A_YARD: [&str; 3] = [
     "Flaws in Linux. The yard is no separate computer, and a flaw in the kernel can open it.",
 ];
 
-/// The start of a yard started with `--live` says this, so that the owner knows that one check
-/// on names is gone.
+/// The start of a yard started with `--live` says this when sockets are blocked, so that the owner
+/// knows that one check on names is gone.
 pub const LIVE_YARD: &str = "This yard runs with --live: only Sandyard's filter checks the names \
     of servers, and `allow` opens a name at once. nono's list is open here, so nono does not check \
     them a second time; it still keeps its walls around files, programs and local sockets, and \
     its record.\n";
+/// The start of a yard started with `--live` when the starter's Landlock layer handles socket
+/// files instead of `nono`.
+pub const LIVE_YARD_OWN_SOCKETS: &str = "This yard runs with --live: only Sandyard's filter checks \
+    the names of servers, and `allow` opens a name at once. nono's list is open here, so nono does \
+    not check them a second time; it still keeps its walls around files and programs, and its \
+    record, while the starter's Landlock layer keeps outside sockets out.\n";
 /// Every other start.
 pub const ORDINARY_YARD: &str = "Both nono and Sandyard's filter check each name, and nono reads \
     its list only at the start, so `allow` works from the next start. To add names while a yard \
     runs, start it with --live; then only the filter checks them.\n";
 
+/// Returns the `--live` start text matching whether the starter's Landlock layer handles sockets.
+pub fn live_yard(own_sockets: bool) -> &'static str {
+    if own_sockets {
+        LIVE_YARD_OWN_SOCKETS
+    } else {
+        LIVE_YARD
+    }
+}
+
 pub fn warning(message: &str) -> String {
     format!("sandyard: warning: {message}\n")
 }
 
-pub fn memory_capped(requested: u64, shared: u64) -> String {
+/// The last part of the shared limit is there for a yard only with a guarantee, see
+/// [`crate::types::most_of_one_yard`].
+pub fn memory_capped(requested: u64, shared: u64, most: u64) -> String {
     format!(
-        "You asked for {} of memory. The shared limit (`memory` under `[shared]`) caps this yard at {}.",
+        "You asked for {} of memory. This yard gets {}, because all yards together may use {} (`memory` \
+         under `[shared]`), and Sandyard ends a yard when they need more than 90% of it.",
         shown_bytes(requested),
+        shown_bytes(most),
         shown_bytes(shared)
     )
 }
@@ -196,6 +215,10 @@ pub struct Start<'a> {
     pub has_sign_in: bool,
     /// A stored key route serving this preset's model API host, if one is active.
     pub preset_key: Option<&'a PresetKeyRoute>,
+    /// The active `--model-server` route for this run, if any.
+    pub model_route: Option<&'a PresetModelRoute>,
+    /// True if `sandyard model off` already switched off the model server before `Ready`.
+    pub model_turned_off: bool,
     /// All active key routes `(key_name, target_server)` for this run.
     pub key_routes: &'a [(String, AllowedServer)],
     /// Whether the GitHub push route (`sandyard push on`) is active for this run.
@@ -207,17 +230,19 @@ pub struct Start<'a> {
     pub mode: RunMode,
     /// `--live`: only Sandyard's filter checks names, and `allow` works while the yard runs.
     pub live: bool,
+    /// The socket-file wall this start actually confirmed.
+    pub sockets: crate::socket_wall::SocketWall,
     /// The listed servers that the owner's exclusions took off this list, as one line. The start
     /// says it, so that the owner sees what the yard does not reach.
     pub excluded_notice: Option<&'a str>,
 }
 
-pub fn start(start: &Start) -> String {
-    start_on(&crate::budget::release(), start)
+pub fn start(start: &Start, rm: bool) -> String {
+    start_on(&crate::budget::release(), start, rm)
 }
 
 /// `release` is the version of the running Linux.
-fn start_on(release: &str, start: &Start) -> String {
+fn start_on(release: &str, start: &Start, rm: bool) -> String {
     let Start {
         run, yard, rules, ..
     } = start;
@@ -244,7 +269,7 @@ fn start_on(release: &str, start: &Start) -> String {
     };
     let servers: Vec<_> = start.allowed_servers.iter().map(name).collect();
     text += &match &servers[..] {
-        [] if start.key_routes.is_empty() && !start.push_route => {
+        [] if start.key_routes.is_empty() && !start.push_route && start.model_route.is_none() => {
             "No server is on the list, so the yard reaches none.".to_owned()
         }
         [] => "No server is open for direct connections.".to_owned(),
@@ -259,7 +284,12 @@ fn start_on(release: &str, start: &Start) -> String {
     if let Some(line) = start.excluded_notice {
         let _ = writeln!(text, "{line}");
     }
-    text += if start.live { LIVE_YARD } else { ORDINARY_YARD };
+    text += if start.live {
+        live_yard(start.sockets.is_own_only())
+    } else {
+        ORDINARY_YARD
+    };
+    let _ = writeln!(text, "{}", crate::socket_wall::start_line(start.sockets));
     let github = |s: &AllowedServer| s.host == "github.com" || s.host.ends_with(".github.com");
     if start.push_route
         || start.allowed_servers.iter().any(github)
@@ -315,6 +345,40 @@ fn start_on(release: &str, start: &Start) -> String {
         text += "Push route serves github.com for pushing and pull requests; \
                  direct Git over SSH stays closed.\n";
     }
+    if let Some(model) = start.model_route {
+        let server = escape_control_chars(&model.server, false);
+        let address = escape_control_chars(&model.address, false);
+        if start.model_turned_off {
+            let _ = writeln!(
+                text,
+                "Model server \"{server}\" ({address}, {}) was switched off during the start; \
+                 requests to it are refused for this run.",
+                model.place,
+            );
+        } else {
+            let models = escape_control_chars(&model.models.join(", "), false);
+            let program = model.program;
+            let trial = match model.passed_with {
+                None => " (trial build; combination not yet passed)".to_owned(),
+                Some(version) => format!(" (tried with {program} {version})"),
+            };
+            let off = crate::printed::model_off_run(run);
+            let _ = writeln!(
+                text,
+                "Model server \"{server}\" ({address}, {}, {program} as you named it) serves {models} (max request {} \
+                 bytes){trial}. To switch it off during this run: {off}",
+                model.place, model.max_request_bytes,
+            );
+        }
+        if !model.closed_servers.is_empty() {
+            let closed: Vec<_> = model
+                .closed_servers
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let _ = writeln!(text, "Preset servers closed: {}.", closed.join(", "));
+        }
+    }
     let limits = &rules.limits;
     let _ = writeln!(
         text,
@@ -341,6 +405,7 @@ fn start_on(release: &str, start: &Start) -> String {
         && preset.kind != crate::types::PresetKind::Omp
         && !start.has_sign_in
         && start.preset_key.is_none()
+        && start.model_route.is_none()
     {
         text += "This yard has no sign-in yet. ";
         if preset.kind == crate::types::PresetKind::Codex {
@@ -353,8 +418,13 @@ fn start_on(release: &str, start: &Start) -> String {
         let _ = writeln!(
             text,
             "{} shows a link, which you can open on any computer. \
-             The agent can read this sign-in. The yard keeps it for the next time.",
-            preset.display_name
+             The agent can read this sign-in. {}",
+            preset.display_name,
+            if rm {
+                "Deleting this yard also deletes this sign-in."
+            } else {
+                "The yard keeps it for the next time."
+            }
         );
     }
     if start.mode == RunMode::Unattended {
@@ -423,14 +493,20 @@ pub fn end(
         (EndReason::FilterDied, _) => because("the filter of its network had ended"),
         (EndReason::WallDied, _) => because("bubblewrap had ended"),
         (EndReason::NonoDied, _) => because("nono had ended"),
-        (EndReason::TerminalClosed, _) if mode == RunMode::Unattended => {
+        (EndReason::TerminalClosed, _) if mode.goes_on_alone() => {
             return format!(
                 "Nothing more is shown here, and the run goes on. To end it: sandyard stop --run \
                  {run}\n"
             );
         }
         (EndReason::TerminalClosed, _) => because("the terminal was closed"),
-        (EndReason::SupervisorError, _) => because("of an error in Sandyard"),
+        // The command had ended by itself, and the error came while the last lines were written, for
+        // example on a full disk.
+        (EndReason::SupervisorError, Some(code)) => format!(
+            "The command has ended with the exit code {code}, but then there was an error in \
+             Sandyard, so the log may not be complete."
+        ),
+        (EndReason::SupervisorError, None) => because("of an error in Sandyard"),
         (EndReason::StartRefused, _) => "The start was refused.".to_owned(),
     };
     let mut text = format!("\n{reason}\n");
@@ -439,7 +515,7 @@ pub fn end(
         let _ = writeln!(
             text,
             "{} {WORK_STAYS}",
-            memory_cause_sentence_for(end.memory_cause, limits, shared)
+            memory_cause_sentence_for(end.memory_cause, limits, shared, end.memory_held)
         );
     }
     // nono finishes its record only when it ends by itself.
@@ -509,6 +585,19 @@ pub const OUTPUT_DROPPED: &str = "Nobody took the output of the command any more
 /// The same at the end of the run.
 pub const REST_DROPPED: &str =
     "Nobody took the rest of the output in time at the end of the run, so it was dropped.";
+
+/// The log of a run that went on alone says this when its launcher had not sent the end of the input.
+/// The command cannot know it, so the end and `sandyard result` say it too.
+pub const INPUT_CUT: &str = "The input of the command was cut off, because the program that gave it \
+    was gone or hung before the end. The command got only what had come until then, and the run \
+    went on.";
+
+/// Whether the log of a run has [`INPUT_CUT`].
+pub(crate) fn input_was_cut(events: &[LogEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, LogEvent::Problem { message, .. } if message == INPUT_CUT))
+}
 
 /// Said while the last writes of a run take long, and only after its wall has ended.
 pub(crate) const END_IS_BEING_WRITTEN: &str = "\nThe yard has stopped, and nothing in it runs any \
@@ -604,10 +693,22 @@ pub fn project_settings(digest: &str) -> String {
 }
 
 /// `is_explicit` says whether the owner has named the yard.
-pub fn no_sign_in(preset: &PresetSpec, yard: &YardId, is_explicit: bool) -> Refusal {
+pub fn no_sign_in(
+    preset: &PresetSpec,
+    yard: &YardId,
+    is_explicit: bool,
+    skipped: &[(String, SkippedKey)],
+) -> Refusal {
     let mut command = in_project(&format!("sandyard run {}", preset.kind.as_str()));
     if is_explicit {
-        command += &format!(" --yard {yard}");
+        command += &format!(" {}", crate::printed::yard_option(yard));
+    }
+    for (name, _) in skipped {
+        let _ = write!(
+            command,
+            " {}",
+            crate::printed::name_option("--skip-key", name)
+        );
     }
     let mut hint = format!(
         "Run this once in a terminal, in the folder of the project, and sign in: {command}\n\
@@ -632,24 +733,26 @@ pub const TRY_AGAIN: &str =
     "Try again. `sandyard check` says whether every protection works on this computer.";
 const WORK_STAYS: &str = "Its copy, commits and files stay.";
 
-/// A suggestion for the next run must fit both the computer and the owner's shared limit.
+/// The most that a next run can have. It must fit both the computer and the owner's shared limit.
 pub(crate) fn advice_limit(rules: &Rules) -> Option<u64> {
     let host = crate::budget::host_memory().ok()?;
-    Some(
-        rules
-            .shared_memory_limit_bytes
-            .unwrap_or_else(|| crate::types::shared_memory(host))
-            .min(host),
-    )
+    let shared = rules
+        .shared_memory_limit_bytes
+        .unwrap_or_else(|| crate::types::shared_memory(host));
+    Some(crate::types::most_of_one_yard(shared).min(host))
 }
 
 /// One sentence for each cause of a memory end, telling the owner what happened and what helps,
 /// without suggesting a `--memory` value at or below the yard's current limit or `--guarantee-memory`
 /// when the yard already had its full limit guaranteed.
+///
+/// `held` is what the yard held when Sandyard ended it. When that was half of what all yards share
+/// or more, the yard itself was the big one, and fewer yards would not have helped.
 pub(crate) fn memory_cause_sentence_for(
     cause: Option<MemoryCause>,
     limits: Option<&YardLimits>,
     shared: Option<u64>,
+    held: Option<MemoryHeld>,
 ) -> String {
     const SIX_GIB: u64 = 6 * 1024 * 1024 * 1024;
     let already_guaranteed = limits.is_some_and(|l| l.guaranteed_part_mib().is_none());
@@ -664,6 +767,18 @@ pub(crate) fn memory_cause_sentence_for(
         Some(MemoryCause::OwnLimit) => format!(
             "This yard reached its own memory limit. If this yard alone needs more, {mem_advice}"
         ),
+        Some(MemoryCause::ForOtherYards)
+            if let Some(held) = held.filter(|h| {
+                h.shared_bytes > 0 && h.held_bytes.saturating_mul(2) >= h.shared_bytes
+            }) =>
+        {
+            format!(
+                "All yards together had too little memory, and this yard alone held {} of the {} \
+                 that all yards share. Look at what it ran last.",
+                crate::ls::format_bytes(held.held_bytes),
+                crate::ls::format_bytes(held.shared_bytes)
+            )
+        }
         Some(MemoryCause::ForOtherYards) => {
             if already_guaranteed {
                 "All yards together had too little memory, and this one used more than its \
@@ -737,7 +852,8 @@ pub(crate) fn memory_cause_sentence_for(
     }
 }
 
-pub const MORE_TIME: &str = "Give the run more time, for example with --time-limit 2h.";
+pub const MORE_TIME: &str =
+    "Give the run a longer limit with `--time-limit` (or `time_limit` in settings).";
 
 /// Said after a start that was never confirmed, when the new yard is gone.
 const NEW_YARD_GONE: &str = " A new yard is not kept in this case.";
@@ -755,7 +871,7 @@ pub fn ended_before_the_start(
     let (cause, hint) = match reason {
         MemoryLimitExceeded => (
             "Memory ran out",
-            memory_cause_sentence_for(memory_cause, limits, shared),
+            memory_cause_sentence_for(memory_cause, limits, shared, None),
         ),
         TimeLimitExceeded => ("The time of the run was over", MORE_TIME.to_owned()),
         // systemd does not know these.
@@ -780,6 +896,12 @@ pub fn lost_before_the_start(refusal: &mut Refusal, new_yard_deleted: bool) {
     }
 }
 
+/// The input of `sandyard run` or `sandyard attach` broke. What becomes of the command is not known here:
+/// it may have ended already, or belong to another terminal by now.
+pub fn input_failed(e: &std::io::Error) -> String {
+    format!("\nThis program could not read its input and sent no end of it to the command: {e}.\n")
+}
+
 pub fn not_ended(run: &RunId, why: &str) -> String {
     format!("The run {run} may not have ended. {why} To end it: sandyard stop --run {run}")
 }
@@ -796,6 +918,27 @@ pub fn allowed(server: &AllowedServer) -> String {
     format!("Allowed from the next start: {server}\n")
 }
 
+/// For the owner of a `--live` run whose shown list was made before that `allow`.
+pub fn allowed_during_start(server: &AllowedServer) -> String {
+    format!("{server} was allowed while this run started, and is open in this run too.")
+}
+
+/// The same when the run keeps it closed. `why` is a whole sentence.
+pub fn closed_during_start(server: &AllowedServer, why: &str) -> String {
+    format!("{server} was allowed while this run started, but this run does not open it. {why}")
+}
+
+/// Instead of one line for each when there are very many.
+pub fn more_allowed_during_start(count: usize) -> String {
+    let what = match count {
+        1 => "1 more server was".to_owned(),
+        _ => format!("{count} more servers were"),
+    };
+    format!(
+        "{what} allowed while this run started. The log of the run names each one that it opened."
+    )
+}
+
 /// What the running yards have done with one `allow`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AllowedNow {
@@ -806,16 +949,20 @@ pub struct AllowedNow {
     /// Running yards without `--live`. Whether the yard already reaches the name is not known
     /// here.
     pub next_start: usize,
-    /// Running `--live` yards with a list of their own, which `--global` does not change.
+    /// Running `--live` yards whose current lists do not include the name.
     pub own_list: usize,
     /// Running yards where a key route or pushing closes the direct way for the whole run.
     pub only_route: usize,
+    /// Running yards where a model server keeps this preset's cloud or sign-in server closed.
+    pub model_closed: usize,
+    /// Yards that somebody holds, but in which no run could be asked. One that is just starting is
+    /// held before its run is seen, and then only the start itself knows about `--live`.
+    pub held: usize,
     /// What the `allow` wrote when "Allowed" would be wrong for at least one yard. The first line
     /// says this then, and the yards where the name stays closed are in
     /// [`AllowedNow::stays_closed`].
     pub written: Option<Written>,
-    /// Every yard where the name stays closed after the `allow`, each with the command that opens
-    /// it there.
+    /// Yards where the saved lists alone leave the name closed, with the command to add it.
     pub stays_closed: Vec<(YardId, String)>,
 }
 
@@ -828,7 +975,7 @@ pub enum Written {
         now: Vec<YardId>,
         later: Vec<YardId>,
     },
-    /// `allow --global NAME` put the name on the global list, and the name stays closed in a yard.
+    /// `allow --global NAME` put the name on the global list. A yard can have its own list.
     GlobalList,
 }
 
@@ -862,17 +1009,28 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
                 later,
             } => {
                 let mut where_open = Vec::new();
-                if !open_now.is_empty() {
-                    where_open.push(format!("now in {}", joined(&yards_named(open_now))));
+                let (also_later, this_run): (Vec<_>, Vec<_>) =
+                    open_now.iter().partition(|yard| later.contains(yard));
+                if !also_later.is_empty() {
+                    where_open.push(format!("now in {}", joined(&yards_named(also_later))));
                 }
+                if !this_run.is_empty() {
+                    let until = if this_run.len() == 1 {
+                        "until this run ends"
+                    } else {
+                        "until these runs end"
+                    };
+                    where_open.push(format!("now in {} {until}", joined(&yards_named(this_run))));
+                }
+                let later = yards_named(later.iter().filter(|yard| !open_now.contains(yard)));
                 if !later.is_empty() {
-                    where_open.push(format!(
-                        "from the next start in {}",
-                        joined(&yards_named(later))
-                    ));
+                    where_open.push(format!("from the next start in {}", joined(&later)));
                 }
                 if where_open.is_empty() {
-                    let no_list = if confirmed && now.stays_closed.is_empty() && now.only_route == 0
+                    let no_list = if confirmed
+                        && now.stays_closed.is_empty()
+                        && now.only_route == 0
+                        && now.model_closed == 0
                     {
                         " No list names it yet."
                     } else {
@@ -899,8 +1057,8 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
              later starts.\n",
             yards(now.open)
         ),
-        // "Allowed" would promise a direct way that the route keeps closed, as long as it is there.
-        (Some(yard), 0) if now.only_route > 0 || !confirmed => {
+        // "Allowed" would promise a direct way that the route or model server keeps closed.
+        (Some(yard), 0) if now.only_route > 0 || now.model_closed > 0 || !confirmed => {
             format!("{server} is on the list of yard {yard}.\n")
         }
         (_, 0) => allowed(server),
@@ -920,6 +1078,21 @@ fn stays_closed(now: &AllowedNow) -> String {
             .map(|(_, command)| format!("`{command}`"))
             .collect::<Vec<_>>(),
     );
+    // A running yard can already reach the server through a preset, a temporary
+    // allowance or another worktree's settings, independently of these lists.
+    if (now.open > 0 || now.next_start > 0 || now.own_list > 0)
+        && matches!(now.written, Some(Written::GlobalList))
+    {
+        return format!(
+            "For later starts, the global list alone does not open it in {names}. \
+             To add it there, run {commands}.\n"
+        );
+    }
+    if now.own_list > 0 || now.next_start > 0 {
+        return format!(
+            "For later starts, the saved lists alone do not open it in {names}. To add it there, run {commands}.\n"
+        );
+    }
     format!("It stays closed in {names}: to open it there, run {commands}.\n")
 }
 
@@ -963,10 +1136,16 @@ fn append_allow_details(text: &mut String, server: &AllowedServer, now: &Allowed
             );
         }
     }
-    if now.own_list > 0 {
+    if now.own_list > 0 && matches!(now.written, Some(Written::Project { .. })) {
         let _ = writeln!(
             text,
-            "{} with --live {} a list of {} own, so {server} stays closed there.",
+            "In {} with --live this change did not add {server} to the current list.",
+            yards(now.own_list)
+        );
+    } else if now.own_list > 0 {
+        let _ = writeln!(
+            text,
+            "{} with --live {} a list of {} own. This change did not add {server} there.",
             yards(now.own_list),
             if now.own_list == 1 { "has" } else { "have" },
             if now.own_list == 1 { "its" } else { "their" },
@@ -983,6 +1162,35 @@ fn append_allow_details(text: &mut String, server: &AllowedServer, now: &Allowed
             } else {
                 "they run"
             },
+        );
+    }
+    if now.model_closed > 0 {
+        let _ = writeln!(
+            text,
+            "In {} {server} stays closed while {}, because {} a model server.",
+            yards(now.model_closed),
+            if now.model_closed == 1 {
+                "it runs"
+            } else {
+                "they run"
+            },
+            if now.model_closed == 1 {
+                "it uses"
+            } else {
+                "they use"
+            },
+        );
+    }
+    if now.held > 0 {
+        let (which, it) = match (&now.yard, now.held) {
+            (Some(yard), _) => (format!("Yard {yard} is"), "it"),
+            (None, 1) => ("1 yard is".to_owned(), "it"),
+            (None, n) => (format!("{n} yards are"), "each of them"),
+        };
+        let _ = writeln!(
+            text,
+            "{which} in use, but no run could be asked there yet. If {it} is just starting with \
+             --live, the start takes in {server} too, and says whether it is open."
         );
     }
     if server.host == crate::conda::CONDA_SERVER {
@@ -1020,7 +1228,11 @@ pub const STOPPED: &str = "The run has ended.\n";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{BlockedHint, Rules, YardLimits};
+    use crate::types::{BlockedHint, PresetKind, PresetSpec, Rules, YardLimits};
+
+    fn start(details: &Start) -> String {
+        super::start(details, false)
+    }
 
     fn start_text(memory_bytes: u64) -> String {
         text_of(Rules {
@@ -1033,6 +1245,18 @@ mod tests {
     }
 
     fn text_of(rules: Rules) -> String {
+        text_with(
+            rules,
+            None,
+            crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried),
+        )
+    }
+
+    fn text_with(
+        rules: Rules,
+        preset: Option<&PresetSpec>,
+        sockets: crate::socket_wall::SocketWall,
+    ) -> String {
         let project = ProjectIdentity {
             project_id: "p".into(),
             grant_id: String::new(),
@@ -1049,10 +1273,12 @@ mod tests {
             project: &project,
             copy: None,
             admitted: vec![],
-            preset: None,
+            preset: preset.map(|p| (p, p.display_name.as_str())),
             other_program: None,
             has_sign_in: false,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[],
             push_route: false,
             allowed_servers: &[],
@@ -1060,8 +1286,47 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets,
             excluded_notice: None,
         })
+    }
+
+    #[test]
+    fn only_the_start_of_omp_says_that_it_gets_no_sockets() {
+        use crate::socket_wall::{SocketWall, WhyBlocked};
+        let omp = crate::presets::get_preset(PresetKind::Omp).unwrap();
+        let claude = crate::presets::get_preset(PresetKind::Claude).unwrap();
+        let omp_text = text_with(
+            Rules::default(),
+            Some(&omp),
+            SocketWall::Blocked(WhyBlocked::Agent),
+        );
+        assert_eq!(omp_text.matches("Socket files:").count(), 1, "{omp_text}");
+        assert!(
+            omp_text.contains(
+                "Socket files: They are blocked here (OMP keeps the strict socket filter on \
+                 every system). See \"A package that needs a local socket\" in the Common \
+                 problems page of Sandyard's documentation."
+            ) && !omp_text.contains("`sandyard check` shows what helps."),
+            "{omp_text}"
+        );
+        assert!(
+            !omp_text.contains("Programs in a yard with OMP cannot use named Unix sockets"),
+            "{omp_text}"
+        );
+        for wall in [
+            SocketWall::OwnOnly,
+            SocketWall::Blocked(WhyBlocked::NotTried),
+        ] {
+            let claude_text = text_with(Rules::default(), Some(&claude), wall);
+            assert_eq!(
+                claude_text.matches("Socket files:").count(),
+                1,
+                "{claude_text}"
+            );
+            assert!(!claude_text.contains("OMP"), "{claude_text}");
+        }
+        assert!(!text_of(Rules::default()).contains("OMP"));
     }
 
     #[test]
@@ -1188,6 +1453,8 @@ mod tests {
             other_program: None,
             has_sign_in: false,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[],
             push_route: false,
             allowed_servers: &[],
@@ -1195,11 +1462,14 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         };
         // The limit of all yards is the smaller one, where there is one.
         for (release, percent) in [("7.0.0-48-generic", 50), ("6.8.0-163-generic", 150)] {
-            let text = start_on(release, &start);
+            let text = start_on(release, &start, false);
             let line = format!(" processes, {percent}% of a processor, ");
             assert!(text.contains(&line), "{text}");
         }
@@ -1209,6 +1479,7 @@ mod tests {
         RunEnd {
             reason,
             memory_cause: None,
+            memory_held: None,
             exit_code,
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -1265,6 +1536,17 @@ mod tests {
                  start this yard with --guarantee-memory. Its copy, commits and files stay.",
             ),
             (StoppedByOwner, None, "The run was stopped."),
+            (
+                SupervisorError,
+                None,
+                "The yard was ended because of an error in Sandyard.",
+            ),
+            (
+                SupervisorError,
+                Some(0),
+                "The command has ended with the exit code 0, but then there was an error in \
+                 Sandyard, so the log may not be complete.",
+            ),
             (
                 TerminalClosed,
                 None,
@@ -1326,9 +1608,14 @@ mod tests {
                     expected.to_owned()
                 };
                 assert_eq!(refusal.message, want, "{reason:?} {new_yard_deleted}");
-                assert!(refusal.hint.unwrap_or_default().contains(advice));
+                let hint = refusal.hint.unwrap_or_default();
+                assert!(hint.contains(advice), "{hint}");
+                if reason == EndReason::TimeLimitExceeded {
+                    assert!(!hint.contains("2h"), "{hint}");
+                }
             }
         }
+        assert!(MORE_TIME.contains("--time-limit") && !MORE_TIME.contains("2h"));
     }
 
     #[test]
@@ -1406,6 +1693,8 @@ mod tests {
                 other_program: None,
                 has_sign_in: true,
                 preset_key: None,
+                model_route: None,
+                model_turned_off: false,
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -1413,6 +1702,9 @@ mod tests {
                 variables: &[],
                 mode: RunMode::Interactive,
                 live,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
                 excluded_notice: None,
             })
         };
@@ -1435,6 +1727,94 @@ mod tests {
         assert!(ordinary.contains(ORDINARY_YARD), "{ordinary}");
         assert!(ordinary.contains("Both nono and Sandyard's filter check each name"));
         assert!(!ordinary.contains(LIVE_YARD), "{ordinary}");
+    }
+
+    #[test]
+    fn start_text_reports_confirmed_socket_wall_and_updates_live_wording() {
+        use crate::socket_wall::{
+            BLOCKED_HELP, ONLY_START_CONFIRMS, SOCKETS_BLOCKED, SOCKETS_WORK, SocketWall,
+            WhyBlocked,
+        };
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            grant_id: String::new(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let render = |live, sockets| {
+            start(&Start {
+                run: &RunId::new("run").unwrap(),
+                yard: &YardId::new("yard-1").unwrap(),
+                is_first: false,
+                project: &project,
+                copy: None,
+                admitted: vec![],
+                preset: None,
+                other_program: None,
+                has_sign_in: true,
+                preset_key: None,
+                model_route: None,
+                model_turned_off: false,
+                key_routes: &[],
+                push_route: false,
+                allowed_servers: &[],
+                rules: &Rules::default(),
+                variables: &[],
+                mode: RunMode::Interactive,
+                live,
+                sockets,
+                excluded_notice: None,
+            })
+        };
+        for live in [false, true] {
+            let own = render(live, SocketWall::OwnOnly);
+            assert!(
+                own.contains(&format!(
+                    "Socket files: {SOCKETS_WORK} (only sockets made inside this yard)."
+                )),
+                "{own}"
+            );
+            assert!(!own.contains(SOCKETS_BLOCKED), "{own}");
+            assert!(!own.contains(BLOCKED_HELP), "{own}");
+            assert!(!own.contains(ONLY_START_CONFIRMS), "{own}");
+            if live {
+                assert!(own.contains(LIVE_YARD_OWN_SOCKETS), "{own}");
+                assert!(!own.contains(LIVE_YARD), "{own}");
+            }
+            for why in [
+                WhyBlocked::Agent,
+                WhyBlocked::NotTried,
+                WhyBlocked::NoRight,
+                WhyBlocked::NotHeld,
+                WhyBlocked::NoStarter,
+            ] {
+                let blocked = render(live, SocketWall::Blocked(why));
+                if why == WhyBlocked::Agent {
+                    assert!(
+                        blocked.contains(&format!("Socket files: {SOCKETS_BLOCKED} (OMP "))
+                            && blocked.contains("A package that needs a local socket")
+                            && !blocked.contains("`sandyard check` shows what helps."),
+                        "{blocked}"
+                    );
+                } else {
+                    assert!(
+                        blocked.contains(&format!("Socket files: {SOCKETS_BLOCKED} ("))
+                            && blocked.contains("`sandyard check` shows what helps."),
+                        "{blocked}"
+                    );
+                }
+                assert!(!blocked.contains(BLOCKED_HELP), "{blocked}");
+                assert!(!blocked.contains(SOCKETS_WORK), "{blocked}");
+                assert!(!blocked.contains(ONLY_START_CONFIRMS), "{blocked}");
+                if live {
+                    assert!(blocked.contains(LIVE_YARD), "{blocked}");
+                    assert!(!blocked.contains(LIVE_YARD_OWN_SOCKETS), "{blocked}");
+                }
+            }
+        }
     }
 
     /// The start says in one line what the owner's exclusions took off its list, right after the
@@ -1462,6 +1842,8 @@ mod tests {
                 other_program: None,
                 has_sign_in: false,
                 preset_key: None,
+                model_route: None,
+                model_turned_off: false,
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -1469,6 +1851,9 @@ mod tests {
                 variables: &[],
                 mode: RunMode::Interactive,
                 live: false,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
                 excluded_notice,
             })
         };
@@ -1552,9 +1937,36 @@ mod tests {
         for part in [
             "It is open now in 2 running yards with --live",
             "This changes nothing in 1 running yard without --live while it runs: ",
-            "1 running yard with --live has a list of its own, so shop.example:443 stays closed",
+            "1 running yard with --live has a list of its own. This change did not add shop.example:443 there.",
         ] {
             assert!(global.contains(part), "{part}: {global}");
+        }
+        for written in [
+            Written::GlobalList,
+            Written::Project {
+                now: vec![],
+                later: vec![],
+            },
+        ] {
+            let reply = allowed_now(
+                &server,
+                &AllowedNow {
+                    written: Some(written),
+                    stays_closed: vec![(yard.clone().unwrap(), "COMMAND".to_owned())],
+                    ..now(&None, 0, 0, 1)
+                },
+            );
+            assert!(
+                reply.contains("1 running yard with --live")
+                    && reply.contains("did not add shop.example:443"),
+                "{reply}"
+            );
+            assert!(
+                reply.contains("For later starts")
+                    && reply.contains("COMMAND")
+                    && !reply.contains("closed"),
+                "{reply}"
+            );
         }
         for (running, keeps) in [
             (
@@ -1577,7 +1989,7 @@ mod tests {
             assert!(
                 own_list
                     .starts_with("shop.example:443 is on the global list from the next start.\n")
-                    && own_list.contains("It stays closed in yard yard-1: ")
+                    && own_list.contains("the global list alone does not open it in yard yard-1.")
                     && own_list.contains(keeps),
                 "{own_list}"
             );
@@ -1591,6 +2003,15 @@ mod tests {
             "shop.example:443 is on the list of yard yard-1.\nIn 1 running yard \
              shop.example:443 stays closed for direct connections while it runs, because of a \
              key route or pushing.\n"
+        );
+        let model_closed = AllowedNow {
+            model_closed: 1,
+            ..now(&yard, 0, 0, 0)
+        };
+        assert_eq!(
+            allowed_now(&server, &model_closed),
+            "shop.example:443 is on the list of yard yard-1.\nIn 1 running yard \
+             shop.example:443 stays closed while it runs, because it uses a model server.\n"
         );
         let several = allowed_now(&server, &only_route(&None, 1, 2));
         assert!(
@@ -1677,6 +2098,8 @@ mod tests {
                 other_program: None,
                 has_sign_in,
                 preset_key,
+                model_route: None,
+                model_turned_off: false,
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &allowed,
@@ -1684,6 +2107,9 @@ mod tests {
                 variables: &[],
                 mode: RunMode::Interactive,
                 live: false,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
                 excluded_notice: None,
             })
         };
@@ -1750,6 +2176,8 @@ mod tests {
             other_program: None,
             has_sign_in: false,
             preset_key: Some(&anthropic_key),
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[(
                 "anthropic".into(),
                 AllowedServer {
@@ -1763,6 +2191,9 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         });
         let claude_servers = claude_text
@@ -1817,6 +2248,8 @@ mod tests {
                 other_program: Some("Another\x1b[2J one.\nAdvice."),
                 has_sign_in: true,
                 preset_key: None,
+                model_route: None,
+                model_turned_off: false,
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &rules.allowed_servers,
@@ -1824,6 +2257,9 @@ mod tests {
                 variables: &["HOME".to_owned()],
                 mode: RunMode::Interactive,
                 live: false,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
                 excluded_notice: None,
             })
         };
@@ -1908,6 +2344,8 @@ mod tests {
             other_program: None,
             has_sign_in: true,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &routes,
             push_route: false,
             allowed_servers: &[],
@@ -1915,6 +2353,9 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         });
         assert!(
@@ -1967,6 +2408,8 @@ mod tests {
             other_program: None,
             has_sign_in: true,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[],
             push_route: true,
             allowed_servers: &[],
@@ -1974,6 +2417,9 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         });
         assert!(
@@ -2007,6 +2453,8 @@ mod tests {
             other_program: None,
             has_sign_in: true,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[],
             push_route: false,
             allowed_servers: &[
@@ -2023,6 +2471,9 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         });
         assert!(
@@ -2041,6 +2492,8 @@ mod tests {
             other_program: None,
             has_sign_in: true,
             preset_key: None,
+            model_route: None,
+            model_turned_off: false,
             key_routes: &[],
             push_route: false,
             allowed_servers: &[AllowedServer {
@@ -2051,6 +2504,9 @@ mod tests {
             variables: &[],
             mode: RunMode::Interactive,
             live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
             excluded_notice: None,
         });
         assert!(conda_text.contains(CONDA_CHANNEL_NOTE), "{conda_text}");
@@ -2106,7 +2562,8 @@ mod tests {
                     seen.insert(memory_cause_sentence_for(
                         cause,
                         Some(&default_yard),
-                        Some(8 << 30)
+                        Some(8 << 30),
+                        None
                     )),
                     "duplicate sentence for {cause:?}"
                 );
@@ -2135,20 +2592,21 @@ mod tests {
             ..YardLimits::default()
         };
         let own_large =
-            memory_cause_sentence_for(Some(OwnLimit), Some(&large_yard), Some(12 << 30));
+            memory_cause_sentence_for(Some(OwnLimit), Some(&large_yard), Some(12 << 30), None);
         assert!(own_large.contains("with --memory."), "{own_large}");
         assert!(!own_large.contains("--memory 6G"), "{own_large}");
         let unknown_large =
-            memory_cause_sentence_for(Some(Unknown), Some(&large_yard), Some(12 << 30));
+            memory_cause_sentence_for(Some(Unknown), Some(&large_yard), Some(12 << 30), None);
         assert!(!unknown_large.contains("--memory 6G"), "{unknown_large}");
         // Positive control: a 3 GiB yard still gets the concrete `--memory 6G` example.
         assert!(
-            memory_cause_sentence_for(Some(OwnLimit), Some(&default_yard), Some(6 << 30))
+            memory_cause_sentence_for(Some(OwnLimit), Some(&default_yard), Some(6 << 30), None)
                 .contains("--memory 6G")
         );
         for cause in [OwnLimit, Unknown] {
             for shared in [None, Some(4 << 30), Some((6 << 30) - 1)] {
-                let text = memory_cause_sentence_for(Some(cause), Some(&default_yard), shared);
+                let text =
+                    memory_cause_sentence_for(Some(cause), Some(&default_yard), shared, None);
                 assert!(text.contains("with --memory."), "{text}");
                 assert!(!text.contains("--memory 6G"), "{text}");
             }
@@ -2156,9 +2614,9 @@ mod tests {
                 memory_bytes: 6 << 30,
                 ..default_yard.clone()
             };
-            let text = memory_cause_sentence_for(Some(cause), Some(&six), Some(8 << 30));
+            let text = memory_cause_sentence_for(Some(cause), Some(&six), Some(8 << 30), None);
             assert!(!text.contains("--memory 6G"), "{text}");
-            let full = memory_cause_sentence_for(Some(cause), Some(&six), Some(6 << 30));
+            let full = memory_cause_sentence_for(Some(cause), Some(&six), Some(6 << 30), None);
             assert!(full.contains("fewer build jobs"), "{full}");
         }
 
@@ -2168,22 +2626,223 @@ mod tests {
             guaranteed_memory_bytes: Some(3 << 30),
             ..YardLimits::default()
         };
-        let shared_guaranteed =
-            memory_cause_sentence_for(Some(SharedLimit), Some(&guaranteed_yard), Some(8 << 30));
+        let shared_guaranteed = memory_cause_sentence_for(
+            Some(SharedLimit),
+            Some(&guaranteed_yard),
+            Some(8 << 30),
+            None,
+        );
         assert!(
             !shared_guaranteed.contains("--guarantee-memory"),
             "{shared_guaranteed}"
         );
         let unknown_guaranteed =
-            memory_cause_sentence_for(Some(Unknown), Some(&guaranteed_yard), Some(8 << 30));
+            memory_cause_sentence_for(Some(Unknown), Some(&guaranteed_yard), Some(8 << 30), None);
         assert!(
             !unknown_guaranteed.contains("--guarantee-memory"),
             "{unknown_guaranteed}"
         );
         // Positive control: a yard with a partial guarantee still gets `--guarantee-memory`.
         assert!(
-            memory_cause_sentence_for(Some(SharedLimit), Some(&default_yard), Some(8 << 30))
+            memory_cause_sentence_for(Some(SharedLimit), Some(&default_yard), Some(8 << 30), None)
                 .contains("--guarantee-memory")
+        );
+    }
+
+    /// A yard that held half of what all yards share or more was the big one itself: the end says
+    /// how much it held and to look at what it ran, and not to run fewer yards. The control: a yard
+    /// below the half, and one whose watch did not know, keep the old words.
+    #[test]
+    fn a_yard_that_held_most_of_the_memory_is_told_so() {
+        let end_with = |held: Option<MemoryHeld>| {
+            let mut run_end = ended(EndReason::MemoryLimitExceeded, None);
+            run_end.memory_cause = Some(MemoryCause::ForOtherYards);
+            run_end.memory_held = held;
+            said(RunMode::Interactive, &run_end)
+        };
+        let shared_bytes = 8 << 30;
+        let big = end_with(Some(MemoryHeld {
+            held_bytes: 5 << 30,
+            shared_bytes,
+        }));
+        assert!(
+            big.contains(
+                "this yard alone held 5.0 GiB of the 8.0 GiB that all yards share. Look at what it \
+                 ran last. Its copy, commits and files stay.\n"
+            ),
+            "{big}"
+        );
+        assert!(!big.contains("fewer yards"), "{big}");
+        let half = end_with(Some(MemoryHeld {
+            held_bytes: 4 << 30,
+            shared_bytes,
+        }));
+        // A number that nobody can have read says nothing.
+        let nothing = end_with(Some(MemoryHeld {
+            held_bytes: 0,
+            shared_bytes: 0,
+        }));
+        assert!(!nothing.contains("alone held"), "{nothing}");
+        assert!(half.contains("this yard alone held 4.0 GiB"), "{half}");
+        let small = end_with(Some(MemoryHeld {
+            held_bytes: (4 << 30) - 1,
+            shared_bytes,
+        }));
+        for text in [small, end_with(None)] {
+            assert!(text.contains("Run fewer yards at once"), "{text}");
+            assert!(!text.contains("alone held"), "{text}");
+        }
+    }
+
+    #[test]
+    fn start_message_model_off_command_parses_with_project_and_multiple_yards() {
+        use clap::Parser;
+        use std::path::Path;
+
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            grant_id: String::new(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let model = PresetModelRoute {
+            server: "home".into(),
+            program: crate::model::ModelProgram::LlamaServer,
+            address: "127.0.0.1:4430".into(),
+            place: crate::model::ModelPlace::ThisComputer,
+            certificate_sha256: "0".repeat(64),
+            models: vec!["qwen3-coder".into()],
+            selected_model: Some("qwen3-coder".into()),
+            max_request_bytes: 2_094_848,
+            passed_with: Some("b13368"),
+            url: "http://model.sandyard.internal".into(),
+            closed_servers: vec![AllowedServer {
+                host: "api.anthropic.com".into(),
+                port: 443,
+            }],
+        };
+        let run = RunId::new("20260401-120000-4c01b82d").unwrap();
+        let yard = YardId::new("yard-2").unwrap();
+
+        let text = crate::printed::in_place(crate::printed::Place::default(), || {
+            crate::printed::set_project(Some(Path::new("/tmp/shop-project")));
+            crate::printed::set_yard(Some(yard.clone()));
+            start(&Start {
+                run: &run,
+                yard: &yard,
+                is_first: false,
+                project: &project,
+                copy: None,
+                admitted: vec![],
+                preset: None,
+                other_program: None,
+                has_sign_in: true,
+                preset_key: None,
+                model_route: Some(&model),
+                model_turned_off: false,
+                key_routes: &[],
+                push_route: false,
+                allowed_servers: &[],
+                rules: &Rules::default(),
+                variables: &[],
+                mode: RunMode::Interactive,
+                live: false,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
+                excluded_notice: None,
+            })
+        });
+
+        assert!(
+            text.contains(
+                "(127.0.0.1:4430, this-computer, llama-server as you named it) serves qwen3-coder \
+                 (max request 2094848 bytes) (tried with llama-server b13368)."
+            ),
+            "{text}"
+        );
+        let first_line = text.lines().next().unwrap();
+        let first_line_run = first_line
+            .rsplit_once(", run ")
+            .and_then(|(_, rest)| rest.strip_suffix('.'))
+            .unwrap_or_else(|| panic!("missing run id on first line: {first_line}"));
+        assert_eq!(first_line_run, run.as_str());
+
+        let printed_cmd = text
+            .lines()
+            .find_map(|line| line.split_once("To switch it off during this run: "))
+            .map(|(_, cmd)| cmd)
+            .unwrap_or_else(|| panic!("missing model off command in start message:\n{text}"));
+        assert!(
+            !printed_cmd.contains("--project") && !printed_cmd.contains("--yard"),
+            "printed `--run` command must not include `--project` or `--yard`: {printed_cmd}"
+        );
+        let args: Vec<&str> = printed_cmd.split_whitespace().collect();
+        let parsed = crate::cli::Cli::try_parse_from(&args)
+            .unwrap_or_else(|e| panic!("printed command failed to parse ({printed_cmd}): {e}"));
+        match parsed.command {
+            crate::cli::Command::Model {
+                action:
+                    crate::cli::ModelAction::Off {
+                        place,
+                        run: parsed_run,
+                    },
+            } => {
+                assert!(
+                    place.project.is_none(),
+                    "unexpected --project in {printed_cmd}"
+                );
+                assert!(place.yard.is_none(), "unexpected --yard in {printed_cmd}");
+                assert_eq!(
+                    parsed_run.as_ref().map(RunId::as_str),
+                    Some(first_line_run),
+                    "printed run id must match first line"
+                );
+            }
+            other => panic!("unexpected parsed command for {printed_cmd}: {other:?}"),
+        }
+
+        // Control: when `model off` already ran before Ready, the start message reports the
+        // supervisor's state instead of claiming the server serves requests.
+        let off_text = start(&Start {
+            run: &run,
+            yard: &yard,
+            is_first: false,
+            project: &project,
+            copy: None,
+            admitted: vec![],
+            preset: None,
+            other_program: None,
+            has_sign_in: true,
+            preset_key: None,
+            model_route: Some(&model),
+            model_turned_off: true,
+            key_routes: &[],
+            push_route: false,
+            allowed_servers: &[],
+            rules: &Rules::default(),
+            variables: &[],
+            mode: RunMode::Interactive,
+            live: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
+            excluded_notice: None,
+        });
+        assert!(
+            off_text.contains("was switched off during the start"),
+            "{off_text}"
+        );
+        assert!(
+            !off_text.contains("serves qwen3-coder"),
+            "start message must not claim server serves after early off:\n{off_text}"
+        );
+        assert!(
+            off_text.contains("Preset servers closed: api.anthropic.com:443."),
+            "{off_text}"
         );
     }
 }

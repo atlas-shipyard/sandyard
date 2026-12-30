@@ -374,7 +374,8 @@ fn assert_nothing_remains(
                     || (name.starts_with("copy-")
                         && name.contains('.')
                         && !name.ends_with(".json")
-                        && !name.ends_with(".admitted"))
+                        && !name.ends_with(".admitted")
+                        && !name.ends_with(".looked"))
             })
             .collect();
         assert_eq!(

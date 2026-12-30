@@ -86,7 +86,7 @@ fn log_summary_json(owner: &Owner, run: &str) -> Value {
     value
 }
 
-fn result_json(owner: &Owner, yard: &str) -> (Value, String) {
+fn result_json_only(owner: &Owner, yard: &str) -> Value {
     let (code, out, err) = end(owner.sandyard().args(["result", "--json", "--yard", yard]));
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     let value: Value = serde_json::from_str(out.trim_end()).unwrap();
@@ -97,6 +97,11 @@ fn result_json(owner: &Owner, yard: &str) -> (Value, String) {
         "result --json failed schema: {:?}\n{value}",
         validator.iter_errors(&value).collect::<Vec<_>>()
     );
+    value
+}
+
+fn result_json(owner: &Owner, yard: &str) -> (Value, String) {
+    let value = result_json_only(owner, yard);
     let (code, text, err) = end(owner.sandyard().args(["result", "--yard", yard]));
     assert_eq!((code, err.as_str()), (Some(0), ""), "{text}");
     (value, text)
@@ -305,10 +310,43 @@ fn usual_yard_memory_explains_a_request_above_the_shared_limit() {
     let (code, _, start) = end(owner.sandyard().args(["run", "--", "/usr/bin/true"]));
     assert_eq!(code, Some(0), "{start}");
     owner.nothing_is_left();
-    let notice = "You asked for 2 GiB of memory. The shared limit (`memory` under `[shared]`) caps this yard at 1 GiB.";
+    let notice = "You asked for 2 GiB of memory. This yard gets 920 MiB, because all yards together may use 1 GiB (`memory` under `[shared]`), and Sandyard ends a yard when they need more than 90% of it.";
     for text in [preview, start] {
         assert_eq!(text.matches(notice).count(), 1, "{text}");
     }
+}
+
+/// Without any setting for the yard, it may use nearly all that the yards share. When it needs more, its
+/// end speaks of its own limit, and not of other yards that do not run.
+#[test]
+fn a_yard_that_is_alone_ends_at_its_own_limit_and_not_for_others() {
+    let Some((_turn, owner)) = alone() else {
+        return;
+    };
+    owner.rules("[shared]\nmemory = \"1000MiB\"\n");
+    let grows = "import time\nx = []\nwhile True:\n    x.append(bytearray(b'1') * (1 << 20))\n    time.sleep(0.005)";
+    let before = slice_oom_count();
+    let words = [
+        "run",
+        "--yard",
+        "alone",
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        grows,
+    ];
+    let (code, _, err) = end(owner.sandyard().args(words).stdin(Stdio::null()));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(
+        err.contains("This yard reached its own memory limit. If this yard alone needs more, run fewer build jobs at once."),
+        "{err}"
+    );
+    assert!(!err.contains("All yards together"), "{err}");
+    assert!(err.contains("Limits: 899 MiB of memory,"), "{err}");
+    let log = log_summary_json(&owner, &owner.runs().pop().unwrap());
+    assert_eq!(log["data"]["memory_cause"], "own-limit");
+    assert_eq!(slice_oom_count(), before);
+    owner.nothing_is_left();
 }
 
 #[test]
@@ -357,7 +395,7 @@ fn memory_causes_reach_launcher_attach_log_and_result() {
     };
 
     // Give the 6G retry example room even where the usual shared limit is smaller.
-    owner.rules("[shared]\nmemory = \"6GiB\"\n");
+    owner.rules("[shared]\nmemory = \"7GiB\"\n");
     // 1. Control: ordinary exit has NO `memory_cause` anywhere.
     let (code, _, err) = end(&mut owner.run(&["--yard", "yard-ctrl", "--", "/usr/bin/true"]));
     assert_eq!(code, Some(0), "{err}");
@@ -664,6 +702,307 @@ for n in range(8):
     threading.Thread(target=reads, args=(seed * 100 + n,)).start()
 '"#;
 
+#[cfg(debug_assertions)]
+const NOT_SHOWN_OOMD_ACTIVE: &str =
+    "unguarded turn skipped because systemd-oomd is active for this user";
+#[cfg(debug_assertions)]
+const NOT_SHOWN_OOMD_UNKNOWN: &str =
+    "unguarded turn skipped because systemd-oomd state could not be read";
+
+/// System-manager ancestor units of `slice` (e.g. `-.slice`, `user.slice`, `user-1000.slice`,
+/// `user@1000.service`), in order from root to the user manager.
+#[cfg(debug_assertions)]
+fn system_ancestor_units(slice: &Path) -> Vec<String> {
+    let mut units = vec!["-.slice".to_owned()];
+    let rel = slice.strip_prefix("/sys/fs/cgroup").unwrap_or(slice);
+    for comp in rel.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if name == "sandyard.slice" {
+            break;
+        }
+        if name.ends_with(".slice") || name.ends_with(".service") {
+            units.push(name.to_owned());
+        }
+    }
+    units
+}
+
+#[cfg(debug_assertions)]
+fn oomd_pressure_args(units: &[String]) -> Vec<&str> {
+    let mut args = vec![
+        "/usr/bin/systemctl",
+        "show",
+        "-p",
+        "ManagedOOMMemoryPressure",
+        "--value",
+        "--",
+    ];
+    args.extend(units.iter().map(String::as_str));
+    args
+}
+
+/// Returns `None` only when `systemd-oomd` is proven inactive or proven not to guard `slice`.
+/// Any active `ManagedOOMMemoryPressure=kill` or unreadable answer returns the `NOT SHOWN` reason.
+#[cfg(debug_assertions)]
+fn oomd_skip_reason(
+    active_state: Option<&str>,
+    system_pressure: Option<&str>,
+    user_pressure: Option<&str>,
+) -> Option<&'static str> {
+    let state = active_state.map(str::trim).unwrap_or("");
+    if state.is_empty() {
+        return Some(NOT_SHOWN_OOMD_UNKNOWN);
+    }
+    if matches!(state, "inactive" | "failed") {
+        return None;
+    }
+    let has_kill =
+        |raw: Option<&str>| raw.is_some_and(|text| text.lines().any(|line| line.trim() == "kill"));
+    if has_kill(system_pressure) || has_kill(user_pressure) {
+        return Some(NOT_SHOWN_OOMD_ACTIVE);
+    }
+    let all_auto = |raw: Option<&str>| {
+        let Some(text) = raw else {
+            return false;
+        };
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let Some(first) = lines.next() else {
+            return false;
+        };
+        first == "auto" && lines.all(|line| line == "auto")
+    };
+    if all_auto(system_pressure) && all_auto(user_pressure) {
+        None
+    } else {
+        Some(NOT_SHOWN_OOMD_UNKNOWN)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn real_oomd_skip_reason(slice: &Path) -> Option<&'static str> {
+    let ask = |words: &[&str]| {
+        let out = Command::new("/usr/bin/timeout")
+            .args(["-s", "KILL", "5"])
+            .args(words)
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).ok())
+            .flatten()
+    };
+    let state = ask(&[
+        "/usr/bin/systemctl",
+        "show",
+        "-p",
+        "ActiveState",
+        "--value",
+        "systemd-oomd.service",
+    ]);
+    if state
+        .as_deref()
+        .is_some_and(|s| matches!(s.trim(), "inactive" | "failed"))
+    {
+        return None;
+    }
+    if state.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Some(NOT_SHOWN_OOMD_UNKNOWN);
+    }
+    let units = system_ancestor_units(slice);
+    let args = oomd_pressure_args(&units);
+    let system_pressure = ask(&args);
+    let user_pressure = ask(&[
+        "/usr/bin/systemctl",
+        "--user",
+        "show",
+        "-p",
+        "ManagedOOMMemoryPressure",
+        "--value",
+        "--",
+        "sandyard.slice",
+    ]);
+    oomd_skip_reason(
+        state.as_deref(),
+        system_pressure.as_deref(),
+        user_pressure.as_deref(),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn snapshot_yard_history(yard_dir: &Path) -> String {
+    let history = File::open(yard_dir).map(|dir| sandyard::yards::history(&dir));
+    let record = fs::read_to_string(yard_dir.join(sandyard::yards::RECORD));
+    let draft_new = fs::metadata(yard_dir.join(".instance.new")).map(|m| m.len());
+    let draft_retry = fs::metadata(yard_dir.join(".instance.retry")).map(|m| m.len());
+    let lock_meta =
+        fs::metadata(yard_dir.join(".lock")).map(|m| (m.len(), m.ctime(), m.ctime_nsec()));
+    let lock_text = fs::read_to_string(yard_dir.join(".lock"));
+    format!(
+        "history={history:?}\n\
+         record={record:?}\n\
+         draft_new_len={draft_new:?}\n\
+         draft_retry_len={draft_retry:?}\n\
+         lock_meta={lock_meta:?}\n\
+         lock_text={lock_text:?}"
+    )
+}
+
+#[cfg(debug_assertions)]
+struct Mismatch<'a> {
+    what: &'a str,
+    yard: &'a str,
+    run: &'a str,
+    wait_took: Duration,
+    after_finish: Duration,
+    launcher_code: Option<i32>,
+    launcher_err: &'a str,
+    log: &'a Value,
+    result: &'a Value,
+    snapshot: &'a str,
+    plain_result: &'a str,
+}
+
+#[cfg(debug_assertions)]
+fn format_mismatch(m: &Mismatch<'_>) -> String {
+    format!(
+        "{} for {} (run {}):\n\
+         wait_took={:?} after_finish={:?}\n\
+         launcher_code={:?} launcher_err={:?}\n\
+         log={}\n\
+         result={}\n\
+         {}\n\
+         plain_result={}",
+        m.what,
+        m.yard,
+        m.run,
+        m.wait_took,
+        m.after_finish,
+        m.launcher_code,
+        m.launcher_err,
+        m.log,
+        m.result,
+        m.snapshot,
+        m.plain_result,
+    )
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn oomd_guard_detection_matches_only_active_user_cgroup() {
+    let slice =
+        Path::new("/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/sandyard.slice");
+    let units = system_ancestor_units(slice);
+    assert_eq!(
+        units,
+        vec![
+            "-.slice",
+            "user.slice",
+            "user-1001.slice",
+            "user@1001.service",
+        ]
+    );
+    // `--` must precede `-.slice` so `systemctl show` does not parse `-.slice` as an option.
+    assert_eq!(
+        oomd_pressure_args(&units),
+        vec![
+            "/usr/bin/systemctl",
+            "show",
+            "-p",
+            "ManagedOOMMemoryPressure",
+            "--value",
+            "--",
+            "-.slice",
+            "user.slice",
+            "user-1001.slice",
+            "user@1001.service",
+        ]
+    );
+
+    let active = Some("active");
+    let auto = Some("auto\n");
+    // Inactive/failed service: safe to run the unguarded turn.
+    assert_eq!(oomd_skip_reason(Some("inactive\n"), None, None), None);
+    assert_eq!(oomd_skip_reason(Some("failed\n"), None, None), None);
+    // Active service with every ancestor and user slice explicitly `auto`: safe to run.
+    assert_eq!(oomd_skip_reason(active, Some("auto\nauto\n"), auto), None);
+
+    // Active service with `kill` on a system ancestor or on `sandyard.slice`: skip as active.
+    let kill_parent = Some("auto\nauto\nauto\nkill\n");
+    assert_eq!(
+        oomd_skip_reason(active, kill_parent, auto),
+        Some(NOT_SHOWN_OOMD_ACTIVE)
+    );
+    assert_eq!(
+        oomd_skip_reason(active, auto, Some("kill\n")),
+        Some(NOT_SHOWN_OOMD_ACTIVE)
+    );
+    assert_eq!(
+        oomd_skip_reason(active, Some("kill\n"), None),
+        Some(NOT_SHOWN_OOMD_ACTIVE)
+    );
+
+    // Any unreadable, empty, or unexpected answer never counts as "no guard".
+    for (state, sys, user) in [
+        (None, None, None),
+        (Some(""), None, None),
+        (active, None, auto),
+        (active, auto, None),
+        (active, Some(""), auto),
+        (active, Some("auto\nweird\n"), auto),
+    ] {
+        assert_eq!(
+            oomd_skip_reason(state, sys, user),
+            Some(NOT_SHOWN_OOMD_UNKNOWN)
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mismatch_diagnostic_includes_result_and_history_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let yard_dir = dir.path();
+    fs::write(yard_dir.join(".lock"), "run-1").unwrap();
+    let raw_record = r#"{"version":1,"instance":"deadbeef","project_id":"p"}"#;
+    fs::write(yard_dir.join(sandyard::yards::RECORD), raw_record).unwrap();
+    fs::write(yard_dir.join(".instance.retry"), "draft").unwrap();
+    let log = serde_json::json!({"data": {"memory_cause": "before-memory-guard"}});
+    let result = serde_json::json!({"data": {"run": null, "note": "missing-run"}});
+    let snapshot = snapshot_yard_history(yard_dir);
+    let text = format_mismatch(&Mismatch {
+        what: "result run id mismatch",
+        yard: "yard-waits-true",
+        run: "run-1",
+        wait_took: Duration::from_secs(9),
+        after_finish: Duration::from_millis(42),
+        launcher_code: Some(1),
+        launcher_err: "waited too long for memory",
+        log: &log,
+        result: &result,
+        snapshot: &snapshot,
+        plain_result: "The last run of this yard is not known",
+    });
+    for expected in [
+        "result run id mismatch",
+        "yard-waits-true",
+        "run-1",
+        "missing-run",
+        "before-memory-guard",
+        "history=",
+        "deadbeef",
+        "draft_new_len=Err(",
+        "draft_retry_len=Ok(5)",
+        "lock_meta=Ok(",
+        "lock_text=Ok(\"run-1\")",
+        "The last run of this yard is not known",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+}
+
 /// When programs wait too long for memory, the guard of the system (`systemd-oomd`) can end the whole
 /// desktop. Before that, exactly the yard that waits ends, and says why. The guard here is only
 /// planned, so nothing else can end: the watch believes that it looks at the shared slice.
@@ -708,13 +1047,51 @@ fn the_yard_that_waits_for_memory_ends_before_the_guard_and_no_other_one() {
             assert!(took > Duration::from_secs(5), "{took:?}");
             assert!(took < Duration::from_secs(18), "{took:?}");
             let (code, err) = finish_stderr(&mut waits);
+            let after_finish = Instant::now();
             assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
             assert!(err.contains("waited too long for memory"), "{err}");
             let log = log_summary_json(&owner, &waits.run);
             assert_eq!(log["data"]["reason"], "memory-limit-exceeded");
             assert_eq!(log["data"]["memory_cause"], "before-memory-guard");
-            let (result, _) = result_json(&owner, &name);
-            assert_eq!(result["data"]["run"]["memory_cause"], "before-memory-guard");
+            let result = result_json_only(&owner, &name);
+            let run_id_ok = result["data"]["run"]["id"] == waits.run;
+            let cause_ok = result["data"]["run"]["memory_cause"] == "before-memory-guard";
+            if !run_id_ok || !cause_ok {
+                let what = if !run_id_ok {
+                    "result run id mismatch"
+                } else {
+                    "result memory_cause mismatch"
+                };
+                let elapsed_after_finish = after_finish.elapsed();
+                let yard_dir = owner.paths().yards_dir.join(&name);
+                let snapshot = snapshot_yard_history(&yard_dir);
+                let (plain_code, plain_out, plain_err) =
+                    end(owner.sandyard().args(["result", "--yard", &name]));
+                let plain = format!("code={plain_code:?} out={plain_out:?} err={plain_err:?}");
+                panic!(
+                    "{}",
+                    format_mismatch(&Mismatch {
+                        what,
+                        yard: &name,
+                        run: &waits.run,
+                        wait_took: took,
+                        after_finish: elapsed_after_finish,
+                        launcher_code: code,
+                        launcher_err: &err,
+                        log: &log,
+                        result: &result,
+                        snapshot: &snapshot,
+                        plain_result: &plain,
+                    })
+                );
+            }
+            let (plain_code, plain_out, plain_err) =
+                end(owner.sandyard().args(["result", "--yard", &name]));
+            assert_eq!(
+                (plain_code, plain_err.as_str()),
+                (Some(0), ""),
+                "{plain_out}"
+            );
         } else {
             assert!(lives(&waits), "ended after {took:?} without a guard");
             assert!(full(&slice) > 50.0, "the programs wait no more");
@@ -724,6 +1101,10 @@ fn the_yard_that_waits_for_memory_ends_before_the_guard_and_no_other_one() {
         }
         finish_clean(&owner, vec![quiet]);
         owner.nothing_is_left();
+        if guard && let Some(reason) = real_oomd_skip_reason(&slice) {
+            println!("\nNOT SHOWN: {reason}");
+            break;
+        }
     }
 }
 
@@ -839,7 +1220,11 @@ fn judge(pairs: &[Pair], may_miss: bool) -> Result<Option<String>, String> {
     if gap <= Duration::from_millis(100) {
         Ok(None)
     } else if may_miss {
-        let ms = gap.as_millis();
+        let mut ms = gap.as_millis().to_string();
+        let ns = gap.subsec_nanos() % 1_000_000;
+        if ns != 0 {
+            ms.push_str(format!(".{ns:06}").trim_end_matches('0'));
+        }
         Ok(Some(format!(
             "NOT SHOWN: same tenth not reached, smallest gap {ms} ms"
         )))
@@ -863,6 +1248,14 @@ fn a_missed_tenth_passes_only_with_the_switch_and_right_causes() {
     assert!(judge(&missed, false).is_err());
     let line = "NOT SHOWN: same tenth not reached, smallest gap 173 ms";
     assert_eq!(judge(&missed, true), Ok(Some(line.to_owned())));
+    assert_eq!(judge(&[right(100)], true), Ok(None));
+    for (ns, ms) in [(500_000, "100.5"), (1, "100.000001")] {
+        let mut pair = right(100);
+        pair.gap += Duration::from_nanos(ns);
+        let missed = [right(173), pair];
+        assert!(judge(&missed, false).is_err());
+        assert_eq!(judge(&missed, true), Ok(Some(line.replace("173", ms))));
+    }
     assert_eq!(judge(&[right(504), right(40)], false), Ok(None));
     // A wrong or a missing cause stays red, also with the switch and also within the tenth.
     for (own, shared) in [

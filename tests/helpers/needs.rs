@@ -6,7 +6,7 @@
 //! look like a computer that cannot run the test.
 //!
 //! In `ci.yml` (`GITHUB_ACTIONS`) nothing is skipped here. Its steps make what the tests need, so
-//! there a refusal is a failure.
+//! there a refusal is a failure. The one exception is [`skip_until_the_rule`].
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -35,6 +35,22 @@ pub enum Installed {
     /// The installed wall helper is the file that this build made.
     ThisBuild,
     OtherBuild,
+}
+
+/// Whether the programs of a yard can use sockets of their own here: Arch on a PC with its standard
+/// kernel of a version that was tried. Everywhere else a yard has no socket files at all. This does
+/// not ask Sandyard, so a wrong decision there turns the tests red.
+pub fn own_sockets() -> bool {
+    let read = |path| fs::read_to_string(path).unwrap_or_default();
+    let release = read("/proc/sys/kernel/osrelease");
+    std::env::consts::ARCH == "x86_64"
+        && read("/etc/os-release")
+            .lines()
+            .any(|line| line == "ID=arch")
+        && ["7.1.", "7.2.", "7.3."]
+            .iter()
+            .any(|v| release.starts_with(v))
+        && release.contains("-arch")
 }
 
 /// What this computer has.
@@ -172,6 +188,50 @@ pub fn skip_part(part: &str, needs: &[Need]) -> bool {
     // Past `cargo test`, which hides what a passing test prints. One write, so that lines of
     // tests beside each other do not mix.
     let line = format!("SKIPPED {test}{part}: cannot run here: {reason}. To run it: {remedy}.\n");
+    std::io::stdout().write_all(line.as_bytes()).unwrap();
+    true
+}
+
+/// What a test with the installed walls does in a step of `ci.yml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithTheRule {
+    Runs,
+    /// The step says that a later one runs it.
+    Skips,
+    /// Nobody has said anything, so a green run would hide that the test did not run.
+    Fails,
+}
+
+/// `ready` is `SANDYARD_HANDOVER_TRIAL`: the step has the AppArmor rule. `later` is
+/// `SANDYARD_HANDOVER_LATER`: a step that comes later has it, and runs these tests.
+pub fn with_the_rule(ci: bool, ready: bool, later: bool) -> WithTheRule {
+    match (ci, ready, later) {
+        (false, ..) | (_, true, _) => WithTheRule::Runs,
+        (true, false, true) => WithTheRule::Skips,
+        (true, false, false) => WithTheRule::Fails,
+    }
+}
+
+/// `true` after one `SKIPPED` line, in a step of `ci.yml` that leaves this test to a later step.
+/// A run on such a machine that says neither fails here, so that nobody reads it as green.
+#[track_caller]
+pub fn skip_until_the_rule() -> bool {
+    let set = |name| std::env::var_os(name).is_some();
+    let what = with_the_rule(
+        set("GITHUB_ACTIONS"),
+        set("SANDYARD_HANDOVER_TRIAL"),
+        set("SANDYARD_HANDOVER_LATER"),
+    );
+    match what {
+        WithTheRule::Runs => return false,
+        WithTheRule::Skips => (),
+        WithTheRule::Fails => panic!(
+            "This test needs the AppArmor rule of Sandyard and did not run. With the rule loaded, \
+             set SANDYARD_HANDOVER_TRIAL=1, as the last steps of ci.yml do. If another step runs \
+             it, set SANDYARD_HANDOVER_LATER=1, and it says SKIPPED."
+        ),
+    }
+    let line = "SKIPPED here. A later step of ci.yml installs the AppArmor rule.\n";
     std::io::stdout().write_all(line.as_bytes()).unwrap();
     true
 }

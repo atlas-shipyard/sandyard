@@ -19,8 +19,14 @@ use std::{
 
 // Keep entry space for logs and cleanup even when every new file is empty.
 // Some filesystems (including btrfs) have no fixed inode pool.
-pub(crate) const MAKE_ROOM: &str = "Free space on this disk, or lower disk_reserve in your rules.";
-const FREE_ENTRIES: u64 = 4096;
+pub(crate) const MAKE_ROOM: &str = "Free space on this disk. For a shortage of bytes you can also \
+    lower disk_reserve in your rules. For a shortage of file entries, remove unneeded files.";
+pub(crate) const FREE_FILES: &str =
+    "Free file entries on this disk by removing files you no longer need.";
+pub(crate) const FREE_ENTRIES: u64 = 4096;
+// Without a fixed pool the free count has no meaning. Keep that reading
+// separate from a real zero on a disk with a fixed pool.
+const NO_FIXED_LIMIT: u64 = u64::MAX;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
@@ -56,6 +62,14 @@ pub enum Trouble {
 impl Trouble {
     pub fn refusal(self) -> Refusal {
         match self {
+            Trouble::Low { bytes, entries: NO_FIXED_LIMIT, reserve } => Refusal::new(
+                RefusalKind::DiskReserveLow,
+                format!(
+                    "The yard disk has {} MiB free. Keep at least {} MiB free.",
+                    bytes >> 20,
+                    reserve.div_ceil(1 << 20),
+                ),
+            ).with_hint(MAKE_ROOM),
             Trouble::Low {
                 bytes,
                 entries,
@@ -68,7 +82,11 @@ impl Trouble {
                     reserve.div_ceil(1 << 20),
                 ),
             )
-            .with_hint(MAKE_ROOM),
+            .with_hint(if bytes < reserve {
+                MAKE_ROOM
+            } else {
+                FREE_FILES
+            }),
             Trouble::Unreadable(errno) => unavailable(io::Error::from_raw_os_error(errno)),
             Trouble::NoReserve => Refusal::new(
                 RefusalKind::InvalidRules,
@@ -119,7 +137,7 @@ fn enough(bytes: u64, reserve: u64, entries: u64, free: u64) -> Result<(), Troub
     if bytes < reserve || (entries != 0 && free < FREE_ENTRIES) {
         return Err(Trouble::Low {
             bytes,
-            entries: free,
+            entries: if entries == 0 { NO_FIXED_LIMIT } else { free },
             reserve,
         });
     }
@@ -308,9 +326,22 @@ mod tests {
     fn entries_are_independent_of_bytes() {
         enough(10, 10, 8192, FREE_ENTRIES).unwrap();
         enough(10, 10, 0, 0).unwrap();
-        for (bytes, free) in [(10, FREE_ENTRIES - 1), (9, FREE_ENTRIES)] {
+        let low = |entries| enough(9, 10, entries, 0).unwrap_err().refusal();
+        let no_pool = low(0);
+        assert_eq!(no_pool.kind, RefusalKind::DiskReserveLow);
+        assert_eq!(no_pool.hint.as_deref(), Some(MAKE_ROOM));
+        assert!(!no_pool.message.contains("free entries"), "{no_pool}");
+        assert!(low(8192).message.contains("0 free entries"));
+        for (bytes, free) in [(10 << 30, FREE_ENTRIES - 1), (9, FREE_ENTRIES)] {
             let trouble = enough(bytes, 10, 8192, free).unwrap_err();
             assert_eq!(trouble.refusal().kind, RefusalKind::DiskReserveLow);
+            let hint = trouble.refusal().hint.unwrap();
+            if free < FREE_ENTRIES {
+                assert!(hint.contains("Free file entries"), "{hint}");
+                assert!(!hint.contains("lower disk_reserve"), "{hint}");
+            } else {
+                assert_eq!(hint, MAKE_ROOM);
+            }
         }
     }
 

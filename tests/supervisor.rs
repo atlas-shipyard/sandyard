@@ -642,6 +642,84 @@ fn the_owners_window_shows_a_whole_run_and_is_given_back() {
     assert_eq!(window.modes(), before);
 }
 
+/// A program that has the terminal of the owner as its own, or as an open file, could read there what the
+/// owner types.
+#[test]
+fn no_process_of_a_yard_has_the_terminal_of_the_owner() {
+    let Some(lab) = Lab::new() else { return };
+    let mut window = Window::new(30, 100);
+    let mut plan = lab.plan("sleep 600 & echo ready; read -r line");
+    (plan.mode, plan.has_tty) = (RunMode::Interactive, true);
+    let mut launcher = window.start(&mut lab.command(&plan));
+    window.read_to("ready\r\n");
+    // The number of the terminal of a process, and 0 without one.
+    let terminal = |pid: i32| {
+        let line = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name of the program can hold spaces and brackets.
+        let (_, rest) = line.rsplit_once(") ")?;
+        rest.split(' ').nth(4)?.parse::<u64>().ok()
+    };
+    // How often a process has this very terminal open. A yard has terminals of its own, and one of
+    // those can have the same number.
+    let of_the_owner = fs::metadata(window.path()).unwrap();
+    let open = |pid: i32| {
+        let files = fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten();
+        let files = files.filter_map(|file| fs::metadata(file.path()).ok());
+        let is_it = |file: &fs::Metadata| {
+            (file.dev(), file.rdev()) == (of_the_owner.dev(), of_the_owner.rdev())
+        };
+        Some(files.filter(is_it).count())
+    };
+    let owner = of_the_owner.rdev();
+    let launcher_id = launcher.0.id() as i32;
+    assert_eq!(terminal(launcher_id), Some(owner), "the control");
+    assert!(open(launcher_id) > Some(0), "the control");
+    let all = processes(&format!("sandyard-{}.service", plan.run));
+    let all = all
+        .into_iter()
+        .filter_map(|(pid, line)| Some((terminal(pid)?, open(pid), line)));
+    let all: Vec<_> = all.collect();
+    println!("the terminal of the owner is {owner}: {all:#?}");
+    for (part, is_readable) in [
+        ("internal-supervisor", true),
+        ("internal-filter", false),
+        ("bwrap", true),
+        ("nono", false),
+        ("sleep 600", true),
+    ] {
+        let found = all.iter().find(|(.., line)| line.contains(part));
+        let found = found.unwrap_or_else(|| panic!("no {part}"));
+        // Linux shows the open files of some of them to nobody but root. Each of those gets its files
+        // from the supervisor or from the bwrap above it, and gives its own to the command.
+        assert_eq!(found.1, is_readable.then_some(0), "{found:?}");
+    }
+    // The command has one, but that is the one of its yard.
+    let command = all.iter().find(|(.., line)| line.starts_with("sleep 600"));
+    assert_ne!(command.unwrap().0, 0);
+    assert!(all.iter().all(|(terminal, ..)| *terminal != owner));
+    assert!(all.iter().all(|(_, open, _)| open.unwrap_or(0) == 0));
+    window.type_in("\r");
+    assert!(launcher.end().code().is_some());
+}
+
+/// Through a socket in a folder that it sees, a command could speak with a program outside. The only
+/// other one is the socket that nono makes in the `/tmp` of the yard, and it takes nobody.
+#[test]
+fn a_command_sees_no_socket() {
+    let Some(lab) = Lab::new() else { return };
+    let mut plan = lab.plan("");
+    let script = include_str!("helpers/sockets.py");
+    plan.command = ["/usr/bin/python3", "-I", "-c", script]
+        .map(str::to_owned)
+        .into();
+    let mut run = lab.start(&plan);
+    assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+    println!("{}", run.out());
+    let found = "sockets: /tmp/nono-url-sock-X/supervisor.sock /tmp/planted\nconnected:\n\
+                 a socket of its own: make: ";
+    assert!(run.out().starts_with(found), "{}", run.out());
+}
+
 // ---------------------------------------------------------------------------
 // The first cause of an end
 // ---------------------------------------------------------------------------
@@ -1340,6 +1418,10 @@ import sys,json,pathlib,time
 args=sys.argv[1:]
 flag={flag:?}
 instruction=next(v for k,v in zip(args,args[1:]) if k==flag and (k!='-c' or v.startswith('developer_instructions=')))
+if {bin_name:?} == "omp":
+    assert args.count(flag)==1
+    assert instruction=='/home/yard/.omp/agent/APPEND_SYSTEM.md'
+    instruction=pathlib.Path(instruction).read_text()
 assert '/run/sandyard/blocked' in instruction and '/run/sandyard/yard.txt' in instruction
 root=pathlib.Path('/run/sandyard')
 j=json.loads((root/'yard.json').read_bytes())

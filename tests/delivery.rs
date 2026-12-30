@@ -11,7 +11,7 @@ use sandyard::{
     frames::{Frame, FrameLink},
     starter::StarterLink,
     supervisor::delivery::{Delivery, End, Next, Source, begin, stopped},
-    terminal::SyncNews,
+    terminal::{SyncNews, SyncOffer},
     types::*,
     yards::{identify_project, read_copy_metadata},
 };
@@ -57,6 +57,7 @@ struct Desk {
     received: Vec<u8>,
     /// The `bundle_bytes` of the offer, from the last `sent`.
     bundle_bytes: usize,
+    last_offer: Option<SyncOffer>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -76,6 +77,7 @@ impl Desk {
             yard: FrameLink::new(theirs).unwrap(),
             received: Vec::new(),
             bundle_bytes: 0,
+            last_offer: None,
             _serial: serial,
         };
         git(
@@ -245,7 +247,9 @@ impl Desk {
         // `opened` can already take bundle bytes, so clear before it, not after.
         self.received.clear();
         let (mut delivery, channel) = self.opened(delivery);
-        let size = owner.offered().bundle_bytes as usize;
+        let offer = owner.offered();
+        let size = offer.bundle_bytes as usize;
+        self.last_offer = Some(offer);
         self.bundle_bytes = size;
         let end = Instant::now() + PATIENCE;
         while self.received.len() < size {
@@ -452,6 +456,46 @@ fn after_the_go_ahead_a_missing_or_wrong_answer_is_unknown() {
         assert_eq!(end.status, DeliveryStatus::Unknown, "{lie}");
         end.tell();
         assert_eq!(owner.status().1, DeliveryStatus::Unknown, "{lie}");
+    }
+}
+
+#[test]
+fn an_unknown_delivery_warns_on_a_rewrite_of_either_possible_tip() {
+    use sandyard::sync::OfferRewrite;
+
+    let transfer = |desk: &mut Desk, reply: &[u8], status| {
+        let (delivery, owner, channel) = desk.confirmed();
+        let offer = desk.last_offer.take().unwrap();
+        desk.says(channel, reply);
+        ended(delivery.tend(&mut desk.starter)).tell();
+        assert_eq!(owner.status(), (offer.tip_commit.clone(), status));
+        assert_eq!(desk.frames(), [close(channel)]);
+        desk.yard.enqueue(Frame::Close { channel }).unwrap();
+        offer
+    };
+    for rollback in [false, true] {
+        let mut desk = Desk::new();
+        let first = transfer(&mut desk, b"n", DeliveryStatus::Reported).tip_commit;
+
+        if rollback {
+            git(&desk.project(), &["reset", "--hard", "HEAD^"]);
+        } else {
+            desk.commit("third");
+        }
+        let second = transfer(&mut desk, b"?", DeliveryStatus::Unknown).tip_commit;
+
+        // Both possibilities are real. In each case offer the older commit again.
+        let newer = if rollback {
+            first
+        } else {
+            git(&desk.project(), &["reset", "--hard", &first]);
+            second
+        };
+        let offer = transfer(&mut desk, b"n", DeliveryStatus::Reported);
+        assert_eq!(offer.rewrite, Some(OfferRewrite::Rollback), "{offer:?}");
+        assert_eq!(offer.previous_commit, newer);
+        let again = transfer(&mut desk, b"=", DeliveryStatus::Reported);
+        assert_eq!(again.rewrite, None);
     }
 }
 

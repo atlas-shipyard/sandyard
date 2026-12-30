@@ -311,6 +311,98 @@ fn text_and_json_give_the_same_facts() {
 }
 
 #[test]
+fn admission_history_alone_allows_pruning_a_fresh_copy_before_and_after_land() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let run = |text: &str| {
+        let (code, _, err) = end(&mut owner.script(text));
+        assert_eq!(code, Some(0), "{err}");
+        err
+    };
+    let listed = || {
+        let value = prune_json(&owner, &["prune", "--json"]);
+        yard_json(&value, "yard-1").clone()
+    };
+    run("true");
+    fs::write(project.join("sample.txt"), "first").unwrap();
+    let (code, out, err) = end(owner.sandyard().args(["admit", "sample.txt"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let current = listed();
+    assert!(keep_kinds(&current).contains(&"admitted"), "{current}");
+    assert!(current["token"].is_null());
+    helpers::failpoints::git(&project, &["switch", "-qc", "other"]);
+    run("test ! -e sample.txt");
+    let fresh = listed();
+    assert_eq!(fresh["removable"], true, "{fresh}");
+    assert!(fresh["token"].is_string());
+    // A former admission still warns by content, even under a new name. Its old
+    // name alone says nothing about an unrelated file in the fresh copy.
+    let short = run(
+        "echo work > sample.txt && printf first > new && git add new sample.txt && git commit -qm work",
+    );
+    assert!(
+        short.contains(r#""new" (same content as "sample.txt", 1 commit)"#),
+        "{short}"
+    );
+    assert!(!short.contains(r#""sample.txt" (1 commit)"#), "{short}");
+    let (code, out, err) = end(owner.sandyard().args(["diff", "--json"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    let admitted = report["admitted"].as_array().unwrap();
+    assert!(
+        admitted
+            .iter()
+            .any(|file| file["path"] == "new" && file["same_as"][0] == "sample.txt"),
+        "{out}"
+    );
+    assert_eq!(admitted.len(), 1, "{out}");
+    fs::remove_file(project.join("sample.txt")).unwrap();
+    for action in ["diff", "land"] {
+        let (code, out, err) = end(owner.sandyard().arg(action));
+        assert_eq!(code, Some(0), "{action}: {out}{err}");
+    }
+    let landed = listed();
+    assert_eq!(landed["removable"], true, "{landed}");
+    let token = landed["token"].as_str().unwrap();
+    let (code, out, err) = prune(&owner, &["prune", "--yes", token]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(owner.yards().is_empty());
+    owner.nothing_is_left();
+}
+
+#[test]
+fn admitting_the_same_name_again_restores_the_warning_even_after_an_edit() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    for bytes in ["first", "second"] {
+        let (code, _, err) = end(&mut owner.script("test ! -e sample.txt"));
+        assert_eq!(code, Some(0), "{err}");
+        fs::write(project.join("sample.txt"), bytes).unwrap();
+        let (code, out, err) = end(owner.sandyard().args(["admit", "sample.txt"]));
+        assert_eq!(code, Some(0), "{out}{err}");
+        if bytes == "first" {
+            helpers::failpoints::git(&project, &["switch", "-qc", "other"]);
+        }
+    }
+    let script = "echo edited > sample.txt && git add sample.txt && git commit -qm edit";
+    let (code, _, short) = end(&mut owner.script(script));
+    assert_eq!(code, Some(0), "{short}");
+    assert!(short.contains(r#""sample.txt" (1 commit)"#), "{short}");
+    let (code, out, err) = end(owner.sandyard().args(["diff", "--json"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["admitted"],
+        json!([{"path": "sample.txt", "same_as": [], "commit_count": 1}]),
+        "{out}"
+    );
+    let list = prune_json(&owner, &["prune", "--json"]);
+    let current = yard_json(&list, "yard-1");
+    assert!(keep_kinds(current).contains(&"admitted"), "{current}");
+    owner.nothing_is_left();
+}
+
+#[test]
 fn a_clean_stopped_yard_is_removable_and_a_running_or_dirty_one_is_not() {
     let Some(owner) = Owner::new() else { return };
     let (code, _, err) = script(&owner, "clean-1", "true");
@@ -341,6 +433,62 @@ fn a_clean_stopped_yard_is_removable_and_a_running_or_dirty_one_is_not() {
     fs::write(owner.home("running-1").join("done"), "").unwrap();
     let output = wait(launcher);
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn stop_advice_in_every_prune_list_works_outside_git() {
+    let Some(owner) = Owner::new() else { return };
+    let outside = tempfile::tempdir().unwrap();
+    stopped(&owner, "newer", "true");
+    let identity = owner.paths().yards_dir.join("newer/identity");
+    let mut record: Value = serde_json::from_slice(&fs::read(&identity).unwrap()).unwrap();
+    record["needs"] = json!(1002);
+    fs::write(identity, record.to_string()).unwrap();
+
+    let launcher = owner
+        .run(&["--yard", "one", "--", "/bin/sh", "-c", WAITS])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the run has begun", PATIENCE, || {
+        owner.yards().contains(&"one".to_owned()) && owner.runs().len() == 2
+    });
+    let run = owner.runs().pop().unwrap();
+    let stop = format!("sandyard stop --run {run}");
+    let project = owner.base.join("project");
+    let folder = sandyard::escape::shell_name(project.as_os_str().as_encoded_bytes());
+    let newer = format!("sandyard stop --project {folder} --yard newer");
+    for args in [
+        &["prune"][..],
+        &["prune", "--dry-run"],
+        &["prune", "--json"],
+        &["prune", "--dry-run", "--json"],
+    ] {
+        let (code, out, err) = end(owner.sandyard().current_dir(outside.path()).args(args));
+        assert_eq!(code, Some(0), "{out}{err}");
+        let json = args
+            .contains(&"--json")
+            .then(|| serde_json::from_str(&out).unwrap());
+        for (yard, command) in [("one", &stop), ("newer", &newer)] {
+            let text = match &json {
+                Some(list) => yard_json(list, yard)["keep"][0]["detail"].as_str().unwrap(),
+                None => &out,
+            };
+            assert!(text.contains(&format!("`{command}`")), "{args:?}: {out}");
+        }
+        assert!(!out.contains("sandyard stop --yard"), "{args:?}: {out}");
+    }
+    let (code, out, err) = end(owner
+        .sandyard()
+        .current_dir(outside.path())
+        .args(stop.split_whitespace().skip(1)));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        wait(launcher).status.code(),
+        Some(sandyard::types::REFUSAL_EXIT_CODE)
+    );
+    owner.nothing_is_left_soon();
 }
 
 #[test]
@@ -377,6 +525,33 @@ fn prune_lists_an_ignored_build_folder_in_text_and_json() {
         "{text}"
     );
     assert_eq!(snapshot(&owner.paths()), before);
+
+    let store = owner.paths().yards_dir.join("yard-1/checkpoints");
+    let copy = store.join("000001");
+    let folder = copy.display();
+    let command = format!("chmod -R u+rwX {folder} && rm -rf {folder} {folder}.json");
+    assert!(detail.ends_with(&command), "{detail}");
+    assert!(
+        Command::new("/bin/sh")
+            .args(["-c", &command])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let list = prune_json(&owner, &["prune", "--json"]);
+    let yard = yard_json(&list, "yard-1");
+    assert_eq!(yard["token"], Value::Null);
+    let advice = yard["keep"][0]["detail"].as_str().unwrap();
+    assert!(
+        advice.contains("sandyard delete --dry-run --yard yard-1"),
+        "{advice}"
+    );
+    assert!(store.is_dir());
+    let (code, out, err) = prune(&owner, &["delete", "--dry-run", "--yard", "yard-1"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!store.exists());
+    let list = prune_json(&owner, &["prune", "--json"]);
+    assert!(yard_json(&list, "yard-1")["token"].is_string(), "{list}");
 }
 
 #[test]
@@ -443,7 +618,10 @@ fn log_stays(owner: &Owner, run: &str) {
 fn confirm_json(owner: &Owner, tokens: &[&str]) -> (Option<i32>, Vec<Value>) {
     let mut args = vec!["prune", "--yes", "--json"];
     args.extend(tokens);
-    let (code, out, err) = prune(owner, &args);
+    confirmation(prune(owner, &args))
+}
+
+fn confirmation((code, out, err): (Option<i32>, String, String)) -> (Option<i32>, Vec<Value>) {
     let value: Value =
         serde_json::from_str(out.trim_end()).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
     assert!(
@@ -452,6 +630,13 @@ fn confirm_json(owner: &Owner, tokens: &[&str]) -> (Option<i32>, Vec<Value>) {
         validator().iter_errors(&value).collect::<Vec<_>>()
     );
     assert_eq!(value["error"].is_null(), code == Some(0), "{value}");
+    if code == Some(1) {
+        let hint = value["error"]["hint"].as_str().unwrap();
+        assert!(!hint.contains("new tokens"), "{hint}");
+        if out.contains("partly_removed") {
+            assert!(hint.contains("`next`"), "{hint}");
+        }
+    }
     (code, value["data"]["chosen"].as_array().unwrap().clone())
 }
 
@@ -783,18 +968,36 @@ fn a_removal_that_stops_half_way_is_told_apart() {
         fs::set_permissions(&paths.reviews_dir, mode).unwrap();
     };
     rights(0o500);
-    let (code, chosen) = confirm_json(&owner, &[&token]);
+    let answer = prune(&owner, &["prune", "--yes", "--json", &token]);
     rights(0o700);
+    let (code, chosen) = confirmation(answer);
     assert_eq!(code, Some(1));
     outcome_is(&chosen[0], "partly_removed", None);
     let left = chosen[0]["left"].as_str().unwrap();
     assert!(left.contains("not all"), "{left}");
     let next = chosen[0]["next"].as_str().unwrap();
     assert!(
-        next.contains(&format!("rm -rf --one-file-system -- {}", review.display())),
+        next.contains(&format!("Look inside {}", review.display())) && !next.contains("rm -rf"),
         "{next}"
     );
     // Its contents are gone, but the folder of the review storage cannot leave its catalog.
+    assert_eq!(owner.yards(), [""; 0]);
+    assert!(review.exists());
+    log_stays(&owner, &run);
+
+    // The text summary points back to the cleanup step. This yard cannot be listed again.
+    stopped(&owner, "half-2", "true");
+    let review = paths.reviews_dir.join("half-2");
+    sandyard::folders::ensure_private_dir(&review).unwrap();
+    let (token, run) = reviewed(&owner, "half-2");
+    rights(0o500);
+    let (code, out, err) = prune(&owner, &["prune", "--yes", &token]);
+    rights(0o700);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.contains("To finish it:"), "{out}");
+    assert!(out.contains("0 completely and 1 only in part"), "{out}");
+    assert!(!out.contains("stays as it was"), "{out}");
+    assert!(!out.contains("new tokens"), "{out}");
     assert_eq!(owner.yards(), [""; 0]);
     assert!(review.exists());
     log_stays(&owner, &run);
@@ -808,5 +1011,72 @@ fn a_removal_that_stops_half_way_is_told_apart() {
     assert_eq!(code, Some(0));
     outcome_is(&chosen[0], "removed", None);
     assert!(!whole.exists());
+    owner.nothing_is_left_soon();
+}
+
+#[test]
+fn a_yard_whose_last_run_was_a_task_is_pruned_while_an_unknown_file_keeps_it() {
+    let Some(owner) = Owner::new() else { return };
+    let yards_dir = owner.paths().yards_dir;
+    for name in ["task-1", "task-2"] {
+        let mut command = owner.sandyard();
+        command
+            .args([
+                "task",
+                "--memory",
+                "512M",
+                "--max-processes",
+                "128",
+                "--cpus",
+                "1.5",
+                "--time-limit",
+                "5m",
+                "--yard",
+                name,
+                "--",
+                "/bin/sh",
+                "-c",
+                "true",
+            ])
+            .stdin(Stdio::null());
+        let (code, out, err) = end(&mut command);
+        assert_eq!(code, Some(10), "{name}: {out}{err}");
+        assert!(
+            yards_dir
+                .join(name)
+                .join(sandyard::yards::TASK_STOP)
+                .is_file(),
+            "task must write {}",
+            sandyard::yards::TASK_STOP
+        );
+    }
+
+    // Half-written `.task-stop.new` beside `task-stop` must also allow pruning.
+    let tmp_stop = yards_dir
+        .join("task-1")
+        .join(sandyard::yards::TASK_STOP_TMP);
+    fs::write(&tmp_stop, "{\"run\":\"half\"").unwrap();
+    // An unknown file in the yard still keeps it from being pruned.
+    fs::write(yards_dir.join("task-2").join("stray-note"), "keep").unwrap();
+
+    let list = prune_json(&owner, &["prune", "--json"]);
+    let first = yard_json(&list, "task-1");
+    assert_eq!(first["removable"], json!(true), "{first}");
+    assert_eq!(keep_kinds(first), Vec::<&str>::new(), "{first}");
+
+    let second = yard_json(&list, "task-2");
+    assert_eq!(second["removable"], json!(false), "{second}");
+    assert_eq!(keep_kinds(second), vec!["unknown_entry"], "{second}");
+    assert!(
+        second["keep"].to_string().contains("stray-note"),
+        "{second}"
+    );
+
+    let token = first["token"].as_str().unwrap().to_owned();
+    let (code, chosen) = confirm_json(&owner, &[&token]);
+    assert_eq!(code, Some(0), "{chosen:?}");
+    outcome_is(&chosen[0], "removed", None);
+    assert_eq!(owner.yards(), ["task-2"]);
+    assert!(!yards_dir.join("task-1").exists());
     owner.nothing_is_left_soon();
 }

@@ -12,19 +12,23 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use crate::printed;
-use crate::run::{Dropped, Viewer, nobody_knows_the_end, search_end, texts, wait_for_the_end};
+use crate::run::{
+    Dropped, Viewer, add_last_line, nobody_knows_the_end, search_end, texts, wait_for_the_end,
+};
 use crate::service::{forget_yard_service, run_cleanup_role, service_is_active, service_result};
 use crate::supervisor::running;
 use crate::terminal::{
-    ChannelOutcome, OutputFilter, ReplayTap, connect_launcher_channel_detachable,
+    AfterBrokenInput, ChannelOutcome, OutputFilter, ReplayTap, connect_launcher_channel_detachable,
     open_attach_session,
 };
 use crate::types::{
     EndReason, ProjectIdentity, REFUSAL_EXIT_CODE, Refusal, RefusalKind, RunEnd, RunId, RunMode,
-    RunOutcome, SandyardPaths, SandyardResult, YardId, escape_control_chars,
+    RunOutcome, SandyardPaths, SandyardResult, YardId, YardLayout, escape_control_chars,
 };
 use crate::unattended::logout_warning_for_detached;
-use crate::yards::{find_existing_yard, identify_project, name_in_commands, stopped_or_in_use};
+use crate::yards::{
+    check_same_yard, find_open_yard, identify_project, name_in_commands, stopped_or_in_use,
+};
 
 /// Maximum raw output retained by the supervisor for replay on `sandyard attach` (256 KiB, F83).
 pub const REPLAY_CAPACITY: usize = 256 * 1024;
@@ -261,7 +265,7 @@ impl DetachKeys {
 }
 
 fn parse_key_token(token: &str) -> Option<u8> {
-    if token.is_empty() {
+    if token.is_empty() || !token.is_ascii() {
         return None;
     }
     let ctrl_arg = if token.len() == 6 && token[..5].eq_ignore_ascii_case("ctrl-") {
@@ -312,6 +316,10 @@ impl DetachDetector {
 
     pub fn has_pending(&self) -> bool {
         self.matched > 0
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.matched
     }
 
     /// Consumes input bytes read from the owner's terminal. Returns `(bytes_to_forward, detached)`.
@@ -370,10 +378,20 @@ pub fn run_attach_command(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<i32> {
+    attach_with(paths, detach_keys, project, yard, running)
+}
+
+fn attach_with(
+    paths: &SandyardPaths,
+    detach_keys: Option<&str>,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    running: impl Fn(&Path) -> SandyardResult<Option<RunId>>,
+) -> SandyardResult<i32> {
     let keys = DetachKeys::parse_or_default(detach_keys)?;
     let project_dir = project.unwrap_or(Path::new("."));
     let project_id = identify_project(project_dir)?;
-    let layout = find_existing_yard(paths, &project_id, None, yard)?;
+    let (layout, folder) = find_open_yard(paths, &project_id, None, yard)?;
     name_in_commands(paths, &project_id, &layout.yard_id);
     let not_running = || {
         let stopped = Refusal::new(
@@ -387,6 +405,9 @@ pub fn run_attach_command(
         stopped_or_in_use(&layout, stopped)
     };
     let run_id = running(&layout.yard_dir)?.ok_or_else(not_running)?;
+    // A new yard can have the same name. From here on the socket belongs to this run alone.
+    check_same_yard(paths, &layout.yard_id, &folder)?;
+    drop(folder);
 
     let has_tty =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
@@ -398,7 +419,21 @@ pub fn run_attach_command(
                 false => refusal,
             }
         })?;
-    match connect_launcher_channel_detachable(channel, &keys, || {})? {
+    let mut input_failed = false;
+    let connected = connect_launcher_channel_detachable(
+        channel,
+        &keys,
+        |_| {},
+        |e| {
+            input_failed = true;
+            // The run does not belong to this program, and another terminal can bring the rest.
+            Ok(AfterBrokenInput {
+                words: texts::input_failed(e),
+                tell_supervisor: false,
+            })
+        },
+    )?;
+    match connected {
         ChannelOutcome::Detached => {
             tell(&detached_message(&run_id));
             if let Some(warning) = logout_warning_for_detached() {
@@ -415,7 +450,12 @@ pub fn run_attach_command(
         }
         ChannelOutcome::Outcome(RunOutcome::Refused(refusal)) => Err(refusal),
         ChannelOutcome::Outcome(RunOutcome::Finished(end)) => {
-            finish_attached(paths, &project_id, &layout.yard_id, &run_id, end)
+            let code = finish_attached(paths, &project_id, &layout, &run_id, end)?;
+            // A script that saw a 0 would take the work on a part of its input for the whole work.
+            Ok(match input_failed && code == 0 {
+                true => REFUSAL_EXIT_CODE,
+                false => code,
+            })
         }
     }
 }
@@ -423,7 +463,7 @@ pub fn run_attach_command(
 fn finish_attached(
     paths: &SandyardPaths,
     project: &ProjectIdentity,
-    yard: &YardId,
+    layout: &YardLayout,
     run_id: &RunId,
     mut end: RunEnd,
 ) -> SandyardResult<i32> {
@@ -465,10 +505,12 @@ fn finish_attached(
 
     let service = wait_for_the_end(run_id);
     let unit_reason = service.as_ref().ok().copied().flatten();
-    if end.log_path.is_none()
-        && let Some((reason, memory_cause)) =
-            unit_reason.or_else(|| crate::service::logged_memory_death(paths, run_id))
-    {
+    // Only for an end that the supervisor has not told with its log.
+    let reason = match end.log_path {
+        None => unit_reason.or_else(|| crate::service::logged_memory_death(paths, run_id)),
+        Some(_) => None,
+    };
+    if let Some((reason, memory_cause)) = reason {
         end.reason = reason;
         end.memory_cause = memory_cause;
     }
@@ -480,6 +522,11 @@ fn finish_attached(
         }
         Err(e) => tell(&texts::warning(&texts::not_ended(run_id, &e.message))),
         Ok(_) => {
+            // The run may have no launcher any more that would do this, and once the service is
+            // forgotten nobody can ask for the reason.
+            if end.log_path.is_none() {
+                add_last_line(paths, run_id, reason);
+            }
             for done in [forget_yard_service(run_id), run_cleanup_role(run_id)] {
                 if let Err(e) = done {
                     tell(&texts::warning(&e.message));
@@ -489,6 +536,10 @@ fn finish_attached(
     }
     if let Some(cut) = &cut {
         tell(cut);
+    }
+    let log = crate::log::read_run_log(&paths.run_log_path(run_id));
+    if log.is_ok_and(|log| texts::input_was_cut(&log.events)) {
+        tell(&format!("\n{}\n", texts::INPUT_CUT));
     }
     let limits = (end.reason == EndReason::MemoryLimitExceeded)
         .then(|| {
@@ -519,7 +570,13 @@ fn finish_attached(
         EndReason::StartRefused | EndReason::CommandNotStarted | EndReason::TerminalClosed
     );
     if !nothing_to_show {
-        crate::run::short_report(paths, project, yard);
+        match crate::yards::check_run_copy(layout, Some(run_id)) {
+            Ok(()) => crate::run::short_report(paths, project, &layout.yard_id),
+            Err(e) if e.kind == RefusalKind::UnsupportedProject => {
+                tell(&format!("{}\n", e.message))
+            }
+            Err(_) => tell("Sandyard cannot tell which worktree the run used.\n"),
+        }
     }
     // A script that saw a 0 would take the shortened output for the whole one.
     if cut.is_some() {
@@ -533,6 +590,111 @@ fn finish_attached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_cannot_follow_a_reused_yard_name() {
+        use std::fs;
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
+        for named in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = SandyardPaths::with_base(root.path());
+            let project_a = root.path().join("project-a");
+            let project_b = root.path().join("project-b");
+            for project in [&project_a, &project_b] {
+                fs::create_dir_all(project.join(".git/objects")).unwrap();
+                fs::create_dir_all(project.join(".git/refs")).unwrap();
+                fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            let id_a = identify_project(&project_a).unwrap();
+            let id_b = identify_project(&project_b).unwrap();
+            let demo = YardId::new("demo").unwrap();
+            let (stage_a, lock_a) =
+                crate::yards::acquire_yard(&paths, &id_a, None, Some(&demo)).unwrap();
+            let layout = crate::yards::finalize_staging_yard(&stage_a).unwrap();
+            crate::yards::tests::release(lock_a);
+            crate::folders::ensure_private_dir(&paths.runtime_dir).unwrap();
+
+            let run_a = RunId::new("run-a").unwrap();
+            let run_b = RunId::new("run-b").unwrap();
+
+            // Positive control: with the original folder unchanged, attach reaches run_a's socket.
+            let socket_a = paths.run_socket_path(&run_a);
+            let yard = named.then_some(&layout.yard_id);
+            let original = crate::yards::tests::with_closing_door(&socket_a, || {
+                attach_with(&paths, None, Some(&project_a), yard, |dir| {
+                    assert_eq!(dir, layout.yard_dir);
+                    Ok(Some(run_a.clone()))
+                })
+                .unwrap_err()
+            });
+            assert_eq!(original.kind, RefusalKind::YardStopped);
+
+            // Replacement case: bind a live listener for project B's run, swap project A's yard
+            // out for project B's yard of the same name during lookup, and verify attach refuses
+            // without touching project B's socket.
+            let socket_b = paths.run_socket_path(&run_b);
+            let door_b = UnixListener::bind(&socket_b).unwrap();
+            fs::set_permissions(&socket_b, fs::Permissions::from_mode(0o600)).unwrap();
+            door_b.set_nonblocking(true).unwrap();
+            let stop_b = Arc::new(AtomicBool::new(false));
+            let touched_b = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop_b);
+            let touched_flag = Arc::clone(&touched_b);
+            let watch_b = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match door_b.accept() {
+                        Ok((mut stream, _)) => {
+                            touched_flag.store(true, Ordering::SeqCst);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            crate::terminal::write_refusal_best_effort(
+                                &stream.into(),
+                                Refusal::new(
+                                    RefusalKind::YardStopped,
+                                    "The yard is no longer running.",
+                                ),
+                            );
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let refusal = attach_with(&paths, None, Some(&project_a), yard, |dir| {
+                assert_eq!(dir, layout.yard_dir);
+                fs::rename(dir, root.path().join("old-a")).unwrap();
+                let (stage_b, lock_b) =
+                    crate::yards::acquire_yard(&paths, &id_b, None, Some(&demo)).unwrap();
+                let _ = crate::yards::finalize_staging_yard(&stage_b).unwrap();
+                crate::yards::tests::release(lock_b);
+                Ok(Some(run_b.clone()))
+            })
+            .unwrap_err();
+            stop_b.store(true, Ordering::Relaxed);
+            watch_b.join().unwrap();
+            let _ = fs::remove_file(&socket_b);
+
+            assert!(!touched_b.load(Ordering::SeqCst), "project B was touched");
+            assert_eq!(refusal.kind, RefusalKind::InvalidCommand, "{refusal}");
+            assert!(
+                refusal
+                    .message
+                    .contains("was deleted while this command ran"),
+                "{refusal}"
+            );
+        }
+    }
 
     #[test]
     fn default_detach_keys_and_custom_specs_parse_and_reject_invalid() {
@@ -572,6 +734,7 @@ mod tests {
             "ctrl-p,,d",
             "ctrl-1",
             "ctrl-ab",
+            "ctrlé",
             "alt-d",
             "\x1b[2J",
             "a,b,c,d,e,f,g,h,i",

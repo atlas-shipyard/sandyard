@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod needs;
 
-use needs::{Computer, Installed, Need, installed_at, lack};
+use needs::{Computer, Installed, Need, WithTheRule, installed_at, lack, with_the_rule};
 
 const ALL: [Need; 5] = [
     Need::Bubblewrap,
@@ -60,6 +60,27 @@ fn ci_yml_skips_nothing_here_whatever_the_computer_lacks() {
         }),
         []
     );
+}
+
+/// A run on a machine like that of `ci.yml` that has no rule, and does not say that a later step
+/// has it, is not green.
+#[test]
+fn a_test_with_the_rule_skips_only_where_a_later_step_runs_it() {
+    for (ci, ready, later, wanted) in [
+        (true, false, false, WithTheRule::Fails),
+        (true, false, true, WithTheRule::Skips),
+        (true, true, false, WithTheRule::Runs),
+        (true, true, true, WithTheRule::Runs),
+        // On another computer, `skip` looks at what it has.
+        (false, false, false, WithTheRule::Runs),
+        (false, false, true, WithTheRule::Runs),
+    ] {
+        assert_eq!(
+            with_the_rule(ci, ready, later),
+            wanted,
+            "{ci} {ready} {later}"
+        );
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ mod helpers;
 
 use helpers::{
     failpoints::until,
-    owner::{Owner, end, property, unit},
+    owner::{Owner, connected_input, end, go_on, pause, property, reset, service_has_ended, unit},
     terminal::{Guard, Window},
 };
 use sandyard::{
@@ -30,6 +30,81 @@ fn the_run(owner: &Owner) -> String {
     let runs = owner.runs();
     assert_eq!(runs.len(), 1, "{runs:?}");
     runs.into_iter().next().unwrap()
+}
+
+#[test]
+fn attach_and_result_from_another_worktree_must_not_report_another_copy() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let other = owner.base.join("other");
+    let elsewhere = other.to_str().unwrap();
+    helpers::failpoints::git(&project, &["worktree", "add", "-qb", "other", elsewhere]);
+    let (code, _, err) = end(&mut owner.run(&["--yard", "demo", "--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{err}");
+    let mut window = Window::new(24, 80);
+    let script = "set -e; while ! test -e /home/yard/finish; do echo READY; sleep 0.1; done
+                  echo work > work; git add work; git commit -qm Linked; exit 7";
+    let args = ["--yard", "demo", "--", "/bin/sh", "-c", script];
+    let mut run = window.start(owner.run(&args).current_dir(&other));
+    window.read_to("READY");
+    window.type_in("\x1cd");
+    assert_eq!(run.end().code(), Some(0));
+    let mut window = Window::new(24, 80);
+    let mut attached = window.start(owner.sandyard().args(["attach", "--yard", "demo"]));
+    window.read_to("READY");
+    fs::write(owner.home("demo").join("finish"), "go").unwrap();
+    assert_eq!(attached.end().code(), Some(7));
+    let text = read_all_window(&mut window);
+    let result = |dir: &Path| {
+        let args = ["result", "--yard", "demo", "--json"];
+        let (code, out, err) = end(owner.sandyard().current_dir(dir).args(args));
+        let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+        (code, reply, err)
+    };
+    let (code, there, err) = result(&other);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(there["data"]["commits"], 1, "{there}");
+    assert_eq!(there["data"]["run"]["exit_code"], 7, "{there}");
+    let refused = |dir: &Path| {
+        let (code, reply, err) = result(dir);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{reply} {err}");
+        assert_eq!(reply["error"]["code"], "unsupported-project", "{reply}");
+        assert!(reply["data"].is_null() && err.contains("another worktree"));
+    };
+    owner.nothing_is_left();
+    assert!(text.contains("another worktree"), "{text}");
+    assert!(!text.contains("No new commits"), "{text}");
+    refused(&project);
+
+    // Starting in a copy Sandyard already knows must move the report back to it.
+    let (code, _, err) = end(&mut owner.run(&["--yard", "demo", "--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{err}");
+    refused(&other);
+    let (code, here, err) = result(&project);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(here["data"]["commits"], 0, "{here}");
+
+    let yard = owner.paths().yards_dir.join("demo");
+    let partial = yard.join(".instance.new");
+    fs::write(&partial, "partial").unwrap();
+    for dir in [&project, &other] {
+        let (code, reply, err) = result(dir);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{reply} {err}");
+        assert_eq!(reply["error"]["code"], "unsupported-project", "{reply}");
+        assert!(reply["data"].is_null() && err.contains("cannot tell which worktree"));
+    }
+    fs::remove_file(partial).unwrap();
+
+    // An older record with several copies cannot say where the run started.
+    let file = yard.join(sandyard::yards::RECORD);
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["pending_copy"] = serde_json::Value::Null;
+    fs::write(file, serde_json::to_vec(&record).unwrap()).unwrap();
+    let (code, reply, err) = result(&project);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{reply} {err}");
+    assert_eq!(reply["error"]["code"], "unsupported-project", "{reply}");
+    assert!(reply["data"].is_null() && err.contains("cannot tell which worktree"));
+    owner.nothing_is_left();
 }
 
 fn my_name() -> String {
@@ -940,6 +1015,219 @@ sys.exit(17)
     owner.nothing_is_left();
 }
 
+#[test]
+fn attach_after_the_task_waiter_dies_returns_the_commands_exit_code() {
+    use std::os::unix::process::ExitStatusExt;
+    for code in [0, 7] {
+        let Some(owner) = Owner::new() else { return };
+        let script = format!(
+            "touch ~/ready; while ! test -e ~/done; do sleep 0.05; done; echo DONE; exit {code}"
+        );
+        let mut task = owner.sandyard();
+        task.args([
+            "task",
+            "--time-limit",
+            "120s",
+            "--memory",
+            "512M",
+            "--yard",
+            "demo",
+        ]);
+        task.args(["--", "/bin/sh", "-c", &script])
+            .stdin(Stdio::null());
+        let mut waiter = Guard(
+            task.stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let home = owner.home("demo");
+        until("task ready", PATIENCE, || home.join("ready").exists());
+        let run = the_run(&owner);
+        let (refused, _, err) = end(owner.sandyard().arg("attach"));
+        assert_eq!(refused, Some(REFUSAL_EXIT_CODE), "{err}");
+        assert!(err.contains("refused: waited-for"), "{err}");
+        waiter.signal(libc::SIGKILL);
+        assert_eq!(waiter.end().signal(), Some(libc::SIGKILL));
+        let alone = owner.paths().runtime_dir.join(format!("{run}.alone"));
+        until("nobody waits", PATIENCE, || alone.exists());
+
+        let mut window = Window::new(24, 80);
+        let mut viewer = window.start(owner.sandyard().arg("attach"));
+        until_attached(&owner, &run);
+        fs::write(home.join("done"), "go").unwrap();
+        window.read_to("DONE\r\n");
+        let status = viewer.end();
+        let text = read_all_window(&mut window);
+        owner.nothing_is_left();
+        assert_eq!(status.code(), Some(code), "{text}");
+        assert!(!text.contains("The connection to the run broke"), "{text}");
+    }
+}
+
+/// An `attach` whose input cannot be read tells the command no end of input. The run belongs to another
+/// program, so it goes on, and no exit code says that the whole input was taken.
+#[test]
+fn an_attach_with_a_broken_input_gives_the_command_no_end_of_it() {
+    let Some(owner) = Owner::new() else { return };
+    let script = "exec 3<&0; touch ~/ready; (cat <&3 > /dev/null; touch ~/input-ended) & \
+                  while ! [ -e ~/finish ]; do sleep 0.05; done";
+    let words = ["--unattended", "--", "/bin/sh", "-c", script];
+    let mut launcher = owner.run(&words);
+    launcher.stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut launcher = Guard(launcher.stderr(Stdio::null()).spawn().unwrap());
+    let _open = launcher.0.stdin.take().unwrap();
+    let home = owner.home("yard-1");
+    until("the command works", PATIENCE, || {
+        home.join("ready").exists()
+    });
+    let run = the_run(&owner);
+
+    let errors = owner.base.join("errors");
+    let mut attach = owner.sandyard();
+    attach
+        .arg("attach")
+        .stdin(fs::File::open(&owner.base).unwrap());
+    attach.stdout(Stdio::null());
+    let mut attach = Guard(
+        attach
+            .stderr(fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let said = "\nThis program could not read its input and sent no end of it to the command: Is a directory \
+                (os error 21).\n";
+    until("attach says it", PATIENCE, || {
+        fs::read_to_string(&errors).unwrap().contains(said)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!home.join("input-ended").exists());
+    assert!(attach.0.try_wait().unwrap().is_none());
+    fs::write(home.join("finish"), "").unwrap();
+    let code = attach.end().code();
+    let err = fs::read_to_string(&errors).unwrap();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert_eq!(err.matches(said).count(), 1, "{err}");
+    let end = owner.end_in_log(&run);
+    assert_eq!(end, (EndReason::CommandExited, Some(0)));
+    launcher.end();
+    owner.nothing_is_left();
+}
+
+/// The launcher stands still while another terminal takes over, and its input breaks after that. The run
+/// belongs to the new terminal, which goes on giving input, and nothing stops it.
+#[test]
+fn a_launcher_that_lost_the_session_cannot_stop_the_run() {
+    let Some(owner) = Owner::new() else { return };
+    let home = owner.home(&owner.default_claude(
+        "read -r one; echo \"$one\" >> ~/lines; read -r two; echo \"$two\" >> ~/lines; cat > /dev/null; \
+         touch ~/saved",
+    ));
+    let lines = || fs::read_to_string(home.join("lines")).unwrap_or_default();
+    let [old_errors, new_errors] = ["old", "new"].map(|name| owner.base.join(name));
+    // The control is an ordinary end of the old input.
+    for breaks in [true, false] {
+        let mut run = owner.run(&["--unattended", "claude"]);
+        let mut old_input = connected_input(&mut run);
+        run.stdout(Stdio::null())
+            .stderr(fs::File::create(&old_errors).unwrap());
+        let mut old = Guard(run.spawn().unwrap());
+        old_input.write_all(b"one\n").unwrap();
+        until("the first line arrives", PATIENCE, || lines() == "one\n");
+        let run = owner.runs().pop().unwrap();
+        let pid = old.0.id() as i32;
+        pause(pid);
+
+        let mut attach = owner.sandyard();
+        attach.arg("attach").stdin(Stdio::piped());
+        attach
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&new_errors).unwrap());
+        let mut new = Guard(attach.spawn().unwrap());
+        let mut new_input = new.0.stdin.take().unwrap();
+        new_input.write_all(b"two\n").unwrap();
+        until("the second line arrives", PATIENCE, || {
+            lines() == "one\ntwo\n"
+        });
+        match breaks {
+            true => reset(old_input),
+            false => drop(old_input),
+        }
+        go_on(pid);
+        assert_eq!(old.end().code(), Some(REFUSAL_EXIT_CODE), "{breaks}");
+        let err = fs::read_to_string(&old_errors).unwrap();
+        assert!(err.contains("This session was taken by another terminal."));
+        assert!(!err.contains("could not read"), "{err}");
+        // An order to stop would have come by now.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(new.0.try_wait().unwrap().is_none(), "{breaks}");
+
+        drop(new_input);
+        let code = new.end().code();
+        let err = fs::read_to_string(&new_errors).unwrap();
+        assert_eq!(code, Some(0), "breaks: {breaks}: {err}");
+        assert_eq!(
+            owner.end_in_log(&run),
+            (EndReason::CommandExited, Some(0)),
+            "{err}"
+        );
+        for mark in ["lines", "saved"] {
+            fs::remove_file(home.join(mark)).unwrap();
+        }
+        owner.nothing_is_left();
+    }
+}
+
+/// The same as for `sandyard run`: a command that had ended before the input broke keeps its own code.
+#[test]
+fn an_attach_whose_input_breaks_after_the_end_returns_the_code_of_the_command() {
+    let Some(owner) = Owner::new() else { return };
+    let home = owner.home("yard-1");
+    let errors = owner.base.join("errors");
+    for (code, breaks) in [(0, true), (17, true), (17, false)] {
+        let script = format!(
+            "touch ~/up; read -r one; touch ~/works; while ! [ -e ~/go ]; do sleep 0.05; done; \
+             rm ~/up ~/works ~/go; exit {code}"
+        );
+        let mut run = owner.run(&["--unattended", "--", "/bin/sh", "-c", &script]);
+        run.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut launcher = Guard(run.spawn().unwrap());
+        let _open = launcher.0.stdin.take().unwrap();
+        until("the command runs", PATIENCE, || home.join("up").exists());
+        let mut attach = owner.sandyard();
+        attach.arg("attach");
+        let mut giver = connected_input(&mut attach);
+        attach
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&errors).unwrap());
+        let mut attach = Guard(attach.spawn().unwrap());
+        giver.write_all(b"one\n").unwrap();
+        until("the command has the line", PATIENCE, || {
+            home.join("works").exists()
+        });
+        let run = owner.runs().pop().unwrap();
+        let pid = attach.0.id() as i32;
+        pause(pid);
+        fs::write(home.join("go"), "").unwrap();
+        until("the service has ended", PATIENCE, || {
+            service_has_ended(&run)
+        });
+        match breaks {
+            true => reset(giver),
+            false => drop(giver),
+        }
+        go_on(pid);
+        let found = attach.end().code();
+        let err = fs::read_to_string(&errors).unwrap();
+        assert_eq!(found, Some(code), "breaks: {breaks}: {err}");
+        assert!(!err.contains("could not read"), "{err}");
+        launcher.end();
+        owner.nothing_is_left();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UTF-8 letter split across detach/attach boundary must not silence later output
 // ---------------------------------------------------------------------------
@@ -1764,6 +2052,8 @@ for line in sys.stdin:
         "attach exit after the yard ended: {msg:?}"
     );
 
+    // No launcher is there any more, so only `attach` can write the last line.
+    assert_eq!(owner.end_in_log(&run), (EndReason::SupervisorError, None));
     owner.nothing_is_left();
 }
 
@@ -2377,6 +2667,52 @@ os.replace(home + "/overflow_got.new", home + "/overflow_got")
 // ---------------------------------------------------------------------------
 
 #[test]
+fn takeover_counts_a_held_prefix_and_keys_ready_with_the_notice() {
+    let Some(owner) = Owner::new() else { return };
+    let mut first = Window::new(24, 80);
+    // The count must stay on the screen, also when the program shows the second one.
+    let script = "printf '\\033[?1049h'; echo READY; read -r line; echo GOT-$line; read -r next; \
+                  echo NEXT-$next";
+    let mut run =
+        first.start(&mut owner.run(&["--detach-keys", "q,z", "--", "/bin/sh", "-c", script]));
+    first.read_to("READY\r\n");
+    first.type_in("ok\rq");
+    first.read_to("GOT-ok\r\n");
+    until("the prefix was read", PATIENCE, || {
+        first.waiting_input() == 0
+    });
+    let pid = run.0.id() as i32;
+    pause(pid);
+    let mut second = Window::new(24, 80);
+    let mut attached = second.start(owner.sandyard().arg("attach"));
+    second.read_to("GOT-ok\r\n");
+    // The first q joins abc in a frame. The last q stays with the detach detector.
+    first.type_in("abcq");
+    until("the four keys are waiting", PATIENCE, || {
+        first.waiting_input() == 4
+    });
+    go_on(pid);
+    assert_eq!(run.end().code(), Some(REFUSAL_EXIT_CODE));
+    let text = read_all_window(&mut first);
+    second.type_in("new\r");
+    second.read_to("NEXT-new\r\n");
+    assert_eq!(attached.end().code(), Some(0));
+    owner.nothing_is_left();
+    assert!(
+        text.contains("5 bytes of unread input were dropped"),
+        "{text}"
+    );
+    assert_eq!(text.matches("of unread input were dropped").count(), 1);
+    let back = text
+        .rfind("\x1b[?1049l")
+        .expect("back from the second screen");
+    assert!(
+        back < text.find("5 bytes of unread input").unwrap(),
+        "{text:?}"
+    );
+}
+
+#[test]
 fn takeover_with_buffered_input_announces_exact_dropped_count() {
     takeover_paste(false);
 }
@@ -2476,8 +2812,8 @@ sys.stdout.flush()
     );
     assert!(
         out1.contains("of unread input were dropped")
-            && out1.contains("the program had not read it"),
-        "takeover with buffered input must report dropped unread input in the same form as detach: {out1:?}"
+            && out1.contains("dropped because another terminal has taken over."),
+        "takeover with buffered input must report dropped unread input: {out1:?}"
     );
     assert_eq!(out1.matches("of unread input were dropped").count(), 1);
     let dropped: usize = out1

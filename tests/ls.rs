@@ -14,7 +14,8 @@ use sandyard::{
     log::read_run_log,
     ls::{LsOutput, YardEntry, YardKind, YardState, format_bytes},
     types::{
-        CopyMetadata, LogEvent, RecordedPlace, RunId, SandyardPaths, YardId, escape_control_chars,
+        CopyMetadata, FinishedReview, LogEvent, RecordedPlace, RunId, SandyardPaths, YardId,
+        escape_control_chars,
     },
     yards::write_copy_metadata,
 };
@@ -29,6 +30,8 @@ use std::{
 
 const LS_SCHEMA: &str = include_str!("../docs/schema/ls.json");
 const PATIENCE: Duration = Duration::from_secs(60);
+/// The mark of a finished `diff` in the folder with its commits.
+const MARK: &str = "sandyard-review";
 
 fn validator() -> jsonschema::Validator {
     let schema: Value = serde_json::from_str(LS_SCHEMA).unwrap();
@@ -69,6 +72,22 @@ fn sandyard_in(base: &Path) -> Command {
         .env("XDG_STATE_HOME", base.join("state"))
         .env("XDG_RUNTIME_DIR", base.join("runtime"));
     cmd
+}
+
+/// The folder for sockets of [`sandyard_in`] does not exist, so systemd gives no answer. The table
+/// says that once, and nothing else is on standard error.
+fn assert_only_systemd_is_missing(err: &str) {
+    let lines: Vec<_> = err.lines().collect();
+    let [why, hint] = lines[..] else {
+        panic!("{err}");
+    };
+    let start = "The list lacks what only systemd knows, such as the memory of a yard. User systemd \
+                 refused the operation or is unavailable. Failed to connect to ";
+    assert!(why.starts_with(start), "{err}");
+    assert_eq!(
+        hint,
+        "Start a new login session as this user, not with `su` or `sudo`."
+    );
 }
 
 fn init_repo(dir: &Path) {
@@ -132,11 +151,13 @@ fn make_yard_fixture(
             given: Vec::new(),
             taken_over: Vec::new(),
             told: Vec::new(),
+            finished_review: None,
             uncommitted_excluded: Vec::new(),
             secret_warnings: Vec::new(),
             has_submodules: false,
             has_git_lfs: false,
             neutral_author: false,
+            last_run: None,
         };
         write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
     }
@@ -145,8 +166,8 @@ fn make_yard_fixture(
 }
 
 /// Trap test: `sandyard ls` must NEVER run Git in a yard's copy, must count unlanded commits
-/// in the receiving repository only, and must report unknown (`null` / `-`) before the first diff
-/// or when Git fails on the receiving repository.
+/// in the receiving repository only, and must report unknown (`null` / `-`) before the first diff,
+/// after work that no `diff` has shown, and when Git fails on the receiving repository.
 #[test]
 fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -202,6 +223,7 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
         git(&copy_dir, &["commit", "-q", "-m", &format!("commit {n}")]);
     }
     let commit2_oid = git(&copy_dir, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let commit3_oid = git(&copy_dir, &["rev-parse", "HEAD"]).trim().to_owned();
 
     let meta_path = yard_dir.join("copy-main.json");
     let mut meta = CopyMetadata {
@@ -224,11 +246,13 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
         given: Vec::new(),
         taken_over: Vec::new(),
         told: Vec::new(),
+        finished_review: None,
         uncommitted_excluded: Vec::new(),
         secret_warnings: Vec::new(),
         has_submodules: false,
         has_git_lfs: false,
         neutral_author: false,
+        last_run: None,
     };
     write_copy_metadata(&meta_path, &meta).unwrap();
 
@@ -265,7 +289,8 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     assert_eq!(before_diff.yards[0].unlanded_commits, None);
 
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     assert!(!trap_marker.exists());
     let row = row_for(&table_out, "yard-1");
     assert_eq!(
@@ -296,10 +321,33 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     meta.reviewed_commit = Some(commit2_oid.clone());
     meta.reviewed_base = Some(base_oid.clone());
     meta.reviewed_branch = Some("main".into());
+    let mark = "0123456789abcdef".repeat(2);
+    helpers::write(&review_dir.join(MARK), &mark, 0o600);
+    meta.finished_review = Some(FinishedReview {
+        copy: "copy-main".into(),
+        branch: "main".into(),
+        end: commit2_oid.clone(),
+        mark,
+    });
     write_copy_metadata(&meta_path, &meta).unwrap();
 
-    // Now run `sandyard ls --json` and `sandyard ls`: trap must NOT fire, and count must be 2
-    // (from receiving repo), NOT 3 (from copy).
+    // The third commit came after that `diff`, so nobody has shown how many there are.
+    let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(!trap_marker.exists());
+    let (_, later_work) = validate_ls_json(&json_out);
+    assert_eq!(later_work.yards[0].unlanded_commits, None);
+
+    // A `diff` shows all three.
+    git(
+        &review_dir,
+        &["fetch", "-q", copy_dir.to_str().unwrap(), &commit3_oid],
+    );
+    meta.reviewed_commit = Some(commit3_oid.clone());
+    meta.finished_review.as_mut().unwrap().end = commit3_oid.clone();
+    write_copy_metadata(&meta_path, &meta).unwrap();
+
+    // Now run `sandyard ls --json` and `sandyard ls`: trap must NOT fire, and count must be 3.
     let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(
@@ -308,7 +356,7 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     );
     let (_, list) = validate_ls_json(&json_out);
     assert_eq!(list.yards.len(), 1);
-    assert_eq!(list.yards[0].unlanded_commits, Some(2));
+    assert_eq!(list.yards[0].unlanded_commits, Some(3));
     assert_eq!(
         list.yards[0].project.as_deref(),
         Some(project.to_string_lossy().as_ref())
@@ -319,34 +367,733 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
     );
 
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     assert!(
         !trap_marker.exists(),
         "sandyard ls executed Git inside the yard copy!"
     );
     assert!(table_out.contains("yard-1"), "{table_out}");
-    assert_eq!(unlanded_cell(&table_out, "yard-1"), "2", "{table_out}");
+    assert_eq!(unlanded_cell(&table_out, "yard-1"), "3", "{table_out}");
 
-    // Simulate landing: meta.base_commit advances to commit2_oid while receiving repo remains on
-    // disk. Unlanded commits must now drop to Some(0).
-    meta.base_commit = commit2_oid;
-    meta.invalidate_review();
-    write_copy_metadata(&meta_path, &meta).unwrap();
-
-    let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
-    assert!(!trap_marker.exists());
-    let (_, list) = validate_ls_json(&json_out);
-    assert_eq!(list.yards[0].unlanded_commits, Some(0));
-
-    // Corrupt the receiving repository so Git fails: unlanded_commits must become unknown (None),
-    // NOT 0.
-    fs::write(review_dir.join("refs/heads/review"), "not-a-commit\n").unwrap();
+    // The receiving repository cannot be read, so Git fails: unlanded_commits must become unknown
+    // (None), NOT 0.
+    let (objects, aside) = (review_dir.join("objects"), review_dir.join("aside"));
+    fs::rename(&objects, &aside).unwrap();
     let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(!trap_marker.exists());
     let (_, corrupted) = validate_ls_json(&json_out);
     assert_eq!(corrupted.yards[0].unlanded_commits, None);
+    fs::rename(&aside, &objects).unwrap();
+
+    // The commits arrive on the owner's branch, and no note says so. Unlanded commits must now drop to
+    // Some(0).
+    git(
+        &project,
+        &["fetch", "-q", review_dir.to_str().unwrap(), &commit3_oid],
+    );
+    git(&project, &["merge", "-q", "--ff-only", &commit3_oid]);
+    let (code, json_out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(!trap_marker.exists());
+    let (_, list) = validate_ls_json(&json_out);
+    assert_eq!(list.yards[0].unlanded_commits, Some(0));
+}
+
+/// One copy of a yard as `ls` finds it, with a branch of its own and the owner's worktree for it.
+struct Side {
+    note: CopyMetadata,
+    /// The files of its Git folder.
+    files: Vec<(&'static str, String)>,
+    /// Where the owner's branch is.
+    owner: String,
+}
+
+impl Side {
+    /// The agent's branch ends here.
+    fn ends_at(&mut self, commit: &str) {
+        let branch = match &*self.note.branch {
+            "main" => "refs/heads/main",
+            "side" => "refs/heads/side",
+            _ => "refs/heads/other",
+        };
+        self.files = vec![
+            ("HEAD", format!("ref: {branch}\n")),
+            (branch, format!("{commit}\n")),
+        ];
+    }
+
+    fn review(&mut self) -> &mut FinishedReview {
+        self.note.finished_review.as_mut().unwrap()
+    }
+}
+
+/// There is a number only when the branches as they are now, the notes and the folder of the last `diff`
+/// prove it together. In every other case there is none, and never a wrong one.
+#[test]
+fn f204_ls_gives_a_number_only_when_everything_proves_it() {
+    type Change<'a> = &'a dyn Fn(&mut [Side; 2]);
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let paths = SandyardPaths::with_base(&base);
+    let project = base.join("project");
+    init_repo(&project);
+    let words = project.to_str().unwrap();
+    let commit = |on: &str, message: &str| {
+        git(&project, &["switch", "-q", "--detach", on]);
+        git(&project, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(&project, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let start = git(&project, &["rev-parse", "HEAD"]).trim().to_owned();
+    let middle = commit(&start, "work");
+    let shown = commit(&middle, "more work");
+    let later = commit(&shown, "later work");
+    let owners = commit(&start, "the owner's");
+    git(&project, &["merge", "-q", "--no-edit", &shown]);
+    let merged = git(&project, &["rev-parse", "HEAD"]).trim().to_owned();
+    let beside = commit(&start, "beside");
+    git(&project, &["branch", "side", &start]);
+    git(&project, &["branch", "other", &start]);
+    let plain = ["rev-list", "--count", &shown, "--not", &start];
+    let plain: u64 = git(&project, &plain).trim().parse().unwrap();
+
+    let yard_dir = make_yard_fixture(&paths, "yard-1", words, Some(words), "");
+    let names = ["copy-main", "copy-side"];
+    let notes = names.map(|name| yard_dir.join(format!("{name}.json")));
+    let review_dir = paths.review_repo_dir(&YardId::new("yard-1").unwrap());
+    ensure_private_dir(&paths.reviews_dir).unwrap();
+    ensure_private_dir(&review_dir).unwrap();
+    git(&review_dir, &["init", "-q", "--bare", "--template="]);
+    helpers::write(
+        &review_dir.join("objects/info/alternates"),
+        format!("{}\n", project.join(".git/objects").display()),
+        0o600,
+    );
+
+    let mark = "0123456789abcdef".repeat(2);
+    let other_mark = "f".repeat(32);
+    let note = sandyard::yards::read_copy_metadata(&notes[0]).unwrap();
+    let review = |copy: &str, branch: &str, end: &str, mark: &str| {
+        Some(FinishedReview {
+            copy: copy.into(),
+            branch: branch.into(),
+            end: end.into(),
+            mark: mark.into(),
+        })
+    };
+    let put_mark = |text: &str| {
+        let _ = fs::remove_file(review_dir.join(MARK));
+        helpers::write(&review_dir.join(MARK), text, 0o600);
+    };
+    // The last `diff` was of the first copy. The second one has no work.
+    let count = |change: Change| {
+        let mut sides = ["main", "side"].map(|branch| Side {
+            note: CopyMetadata {
+                branch: branch.into(),
+                base_commit: start.clone(),
+                ..note.clone()
+            },
+            files: Vec::new(),
+            owner: start.clone(),
+        });
+        sides[0].note.finished_review = review("copy-main", "main", &shown, &mark);
+        sides[0].ends_at(&shown);
+        sides[1].ends_at(&start);
+        change(&mut sides);
+        for ((name, file), side) in names.iter().zip(&notes).zip(&sides) {
+            write_copy_metadata(file, &side.note).unwrap();
+            let folder = yard_dir.join(name).join(".git");
+            let _ = fs::remove_dir_all(&folder);
+            for (name, text) in &side.files {
+                let place = folder.join(name);
+                fs::create_dir_all(place.parent().unwrap()).unwrap();
+                match text.strip_prefix("-> ") {
+                    Some(target) => symlink(target, place).unwrap(),
+                    None if text == "pipe" => {
+                        let name = std::ffi::CString::new(place.to_str().unwrap()).unwrap();
+                        // SAFETY: the name is a live string that ends with a zero.
+                        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                    }
+                    None => fs::write(place, text).unwrap(),
+                }
+            }
+        }
+        for (branch, side) in ["main", "side"].iter().zip(&sides) {
+            let name = format!("refs/heads/{branch}");
+            match &*side.owner {
+                "gone" => git(&project, &["update-ref", "-d", &name]),
+                there => git(&project, &["update-ref", &name, there]),
+            };
+        }
+        let (code, out, err) = end(sandyard_in(&base).args(["ls", "--json"]));
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let (_, list) = validate_ls_json(&out);
+        assert_eq!(list.yards[0].state, YardState::Stopped, "{out}");
+        let (_, table, _) = end(sandyard_in(&base).arg("ls"));
+        let number = list.yards[0].unlanded_commits;
+        let cell = number.map_or("-".to_owned(), |number| number.to_string());
+        assert_eq!(unlanded_cell(&table, "yard-1"), cell, "{table}");
+        number
+    };
+    let control: Change = &|_| ();
+    put_mark(&mark);
+    git(&review_dir, &["update-ref", "refs/heads/base", &start]);
+    assert_eq!(plain, 2);
+    assert_eq!(count(control), Some(plain));
+
+    // A different review showed only the last commit. Moving main behind its
+    // base must never turn the owner's earlier work into a second agent commit.
+    git(&review_dir, &["update-ref", "refs/heads/base", &middle]);
+    let last_only = |there: &str| {
+        count(&|[main, _]| {
+            main.note.base_commit = middle.clone();
+            main.note.reviewed_base = Some(middle.clone());
+            main.note.reviewed_commit = Some(shown.clone());
+            main.owner = there.into();
+        })
+    };
+    // Check the actual Git questions instead of timing a long history. A
+    // reset behind this review must stop before walking the missing commits.
+    let questions = || {
+        let trace = base.join("questions");
+        let ls = sandyard_in(&base);
+        let (code, _, err) = end(Command::new("/usr/bin/strace")
+            .env_clear()
+            .envs(ls.get_envs().filter_map(|(key, value)| Some((key, value?))))
+            .args(["-f", "-qq", "-v", "-e", "trace=execve", "-o"])
+            .arg(&trace)
+            .arg(ls.get_program())
+            .args(["ls", "--json"]));
+        assert_eq!(code, Some(0), "{err}");
+        fs::read_to_string(trace).unwrap()
+    };
+    let count_command = r#""rev-list", "--count""#;
+    assert_eq!(last_only(&middle), Some(1));
+    assert!(questions().contains(count_command));
+    assert_eq!(last_only(&shown), Some(0));
+    git(&project, &["switch", "-q", "--detach", &middle]);
+    git(
+        &project,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--amend",
+            "-m",
+            "new message",
+        ],
+    );
+    let amended = git(&project, &["rev-parse", "HEAD"]);
+    assert_ne!(amended.trim(), middle);
+    assert_eq!(last_only(amended.trim()), None);
+    assert_eq!(last_only(&start), None);
+    let reset = questions();
+    assert!(reset.contains(r#""merge-base", "--is-ancestor""#));
+    assert!(
+        !reset.contains(count_command),
+        "the reset already rules out a positive count"
+    );
+    assert_eq!(last_only(&owners), None);
+    // The same graph counts both commits if the earlier one was the
+    // previous landing from this very copy, instead of the owner's work.
+    let taken_back = count(&|[main, _]| {
+        main.note.base_commit = middle.clone();
+        main.note.reviewed_base = Some(middle.clone());
+        main.note.reviewed_commit = Some(shown.clone());
+        main.note.landed = Some(sandyard::types::Landed {
+            from: start.clone(),
+            to: middle.clone(),
+            first: true,
+            on_disk: true,
+        });
+    });
+    assert_eq!(taken_back, Some(2));
+    // The receiving repository can still have a cut that the owner has since removed.
+    let shallow = review_dir.join("shallow");
+    fs::write(&shallow, format!("{middle}\n")).unwrap();
+    assert_eq!(last_only(&middle), Some(1));
+    assert_eq!(last_only(&start), None);
+    // The end itself can still prove zero even when a cut hides the base.
+    fs::write(&shallow, format!("{shown}\n")).unwrap();
+    assert_eq!(last_only(&later), Some(0));
+    assert!(!questions().contains(count_command));
+    fs::remove_file(shallow).unwrap();
+    git(&review_dir, &["update-ref", "refs/heads/base", &start]);
+
+    let packed = |commit: &str| {
+        let text = format!("# pack-refs with: peeled\n{start} refs/heads/a\n");
+        ("packed-refs", format!("{text}{commit} refs/heads/main\n"))
+    };
+    let cases: &[(&str, Change, Option<u64>)] = &[
+        // The branches of the owner and of the agent.
+        ("landed", &|[main, _]| main.owner = shown.clone(), Some(0)),
+        (
+            "landed, and the owner goes on",
+            &|[main, _]| main.owner = later.clone(),
+            Some(0),
+        ),
+        (
+            "the owner has a part of it",
+            &|[main, _]| main.owner = middle.clone(),
+            Some(1),
+        ),
+        (
+            "the owner has something else",
+            &|[main, _]| main.owner = owners.clone(),
+            Some(plain),
+        ),
+        (
+            "landed, and the owner has a new copy of the branch",
+            &|[main, _]| {
+                main.owner = later.clone();
+                main.ends_at(&later);
+            },
+            Some(0),
+        ),
+        (
+            "landed, taken back, and the agent has merged what came instead",
+            &|[main, _]| {
+                main.owner = owners.clone();
+                main.ends_at(&merged);
+            },
+            None,
+        ),
+        ("the agent goes on", &|[main, _]| main.ends_at(&later), None),
+        (
+            "landed, and the agent goes on",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.ends_at(&later);
+            },
+            None,
+        ),
+        (
+            "the agent has gone back, and what was shown still waits",
+            &|[main, _]| main.ends_at(&start),
+            None,
+        ),
+        (
+            "landed, and then another branch",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.note.branch = "other".into();
+                main.ends_at(&start);
+            },
+            Some(0),
+        ),
+        (
+            "not landed, and then another branch",
+            &|[main, _]| {
+                main.note.branch = "other".into();
+                main.ends_at(&start);
+            },
+            None,
+        ),
+        (
+            "landed, and the same end again for another branch",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.note.branch = "other".into();
+                main.ends_at(&shown);
+            },
+            None,
+        ),
+        (
+            "the owner's branch is gone",
+            &|[main, _]| main.owner = "gone".into(),
+            None,
+        ),
+        // The files of the copy, which the agent can change.
+        (
+            "all branches in one file",
+            &|[main, _]| main.files[1] = packed(&shown),
+            Some(plain),
+        ),
+        (
+            "an older end in that file",
+            &|[main, _]| main.files.push(packed(&start)),
+            Some(plain),
+        ),
+        ("no such branch", &|[main, _]| main.files.truncate(1), None),
+        (
+            "the agent is on another branch",
+            &|[main, _]| main.files[0].1 = "ref: refs/heads/mine\n".into(),
+            None,
+        ),
+        (
+            "the agent is on no branch",
+            &|[main, _]| main.files[0].1 = format!("{shown}\n"),
+            None,
+        ),
+        (
+            "a branch that is no commit",
+            &|[main, _]| main.files[1].1 = "ref: refs/heads/mine\n".into(),
+            None,
+        ),
+        (
+            "a branch that is an option",
+            &|[main, _]| main.files[1].1 = "--all\n".into(),
+            None,
+        ),
+        (
+            "a branch that leads elsewhere",
+            &|[main, _]| {
+                main.files.push(("refs/heads/there", format!("{shown}\n")));
+                main.files[1].1 = "-> there".into();
+            },
+            None,
+        ),
+        (
+            "a branch that is a pipe",
+            &|[main, _]| main.files[1].1 = "pipe".into(),
+            None,
+        ),
+        ("no copy", &|[main, _]| main.files.clear(), None),
+        // The note.
+        (
+            "the name of another copy",
+            &|[main, _]| main.review().copy = "copy-side".into(),
+            None,
+        ),
+        (
+            "a note of 0.5",
+            &|[main, _]| {
+                main.note.finished_review = None;
+                main.note.reviewed_commit = Some(shown.clone());
+            },
+            None,
+        ),
+        (
+            "a landing that has begun",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.note.landing_started = Some(shown.clone());
+            },
+            None,
+        ),
+        (
+            "a landing that is not sure",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.note.landing_unsure = Some(shown.clone());
+            },
+            None,
+        ),
+        (
+            "a shown end that is no commit",
+            &|[main, _]| main.review().end = "--all".into(),
+            None,
+        ),
+        // A copy of another worktree in the same yard.
+        (
+            "a neighbour that begins at the reviewed commit",
+            &|[_, side]| {
+                side.owner = shown.clone();
+                side.ends_at(&shown);
+            },
+            Some(plain),
+        ),
+        (
+            "a neighbour that waits",
+            &|[_, side]| {
+                side.ends_at(&beside);
+                side.note.finished_review = review("copy-side", "side", &beside, &other_mark);
+            },
+            None,
+        ),
+        (
+            "one that has landed beside a neighbour that waits",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.ends_at(&beside);
+                side.note.finished_review = review("copy-side", "side", &beside, &other_mark);
+            },
+            None,
+        ),
+        (
+            "one that has landed beside a neighbour with work that no `diff` has shown",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.ends_at(&beside);
+            },
+            None,
+        ),
+        (
+            "a neighbour that has landed",
+            &|[_, side]| {
+                side.owner = beside.clone();
+                side.ends_at(&beside);
+                side.note.finished_review = review("copy-side", "side", &beside, &other_mark);
+            },
+            Some(plain),
+        ),
+        (
+            "one that has landed beside a neighbour whose review of 0.5 waits",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.note.reviewed_commit = Some(beside.clone());
+            },
+            None,
+        ),
+        (
+            "the same after an update of the neighbour",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.note.reviewed_commit = Some(beside.clone());
+                side.note.invalidate_review();
+                assert_eq!(side.note.reviewed_commit, None);
+            },
+            None,
+        ),
+        (
+            "the same when the owner has that review too",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.owner = beside.clone();
+                side.note.reviewed_commit = Some(beside.clone());
+                side.note.invalidate_review();
+            },
+            Some(0),
+        ),
+        (
+            "landed, and the agent is on a branch whose name ends with a space that is no ASCII",
+            &|[main, _]| {
+                main.owner = shown.clone();
+                main.files[0].1 = "ref: refs/heads/main\u{a0}\n".into();
+            },
+            None,
+        ),
+        (
+            "both with the mark of the folder",
+            &|[main, side]| {
+                main.owner = shown.clone();
+                side.note.finished_review = review("copy-side", "side", &start, &mark);
+            },
+            None,
+        ),
+        (
+            "a neighbour without its branch",
+            &|[_, side]| side.owner = "gone".into(),
+            None,
+        ),
+        (
+            "a neighbour without a copy",
+            &|[_, side]| side.files.clear(),
+            None,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, change, expected) in cases {
+        let number = count(change);
+        if number != *expected {
+            wrong.push(format!("{what}: {number:?} and not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The same notes, and another folder.
+    let landed: Change = &|[main, _]| main.owner = shown.clone();
+    for text in ["", &mark[1..], &other_mark, &format!("{mark}\n")] {
+        put_mark(text);
+        assert_eq!((count(control), count(landed)), (None, None), "{text:?}");
+    }
+    fs::remove_file(review_dir.join(MARK)).unwrap();
+    assert_eq!((count(control), count(landed)), (None, None));
+    helpers::write(&base.join("elsewhere"), &mark, 0o600);
+    symlink(base.join("elsewhere"), review_dir.join(MARK)).unwrap();
+    assert_eq!((count(control), count(landed)), (None, None));
+    put_mark(&mark);
+    assert_eq!((count(control), count(landed)), (Some(plain), Some(0)));
+
+    // A copy without a note, and a note that waits for its copy.
+    for name in [
+        "copy-new",
+        "copy-main.swap-7.merged",
+        "copy-main.swap-7.fresh",
+    ] {
+        let place = yard_dir.join(name);
+        ensure_private_dir(&place).unwrap();
+        assert_eq!((count(control), count(landed)), (None, None), "{name}");
+        fs::remove_dir(&place).unwrap();
+        assert_eq!(count(control), Some(plain), "{name}");
+    }
+
+    // Nobody can say whether a review waits in the other copy.
+    helpers::write(&notes[1], "{", 0o600);
+    let (code, out, _) = end(sandyard_in(&base).args(["ls", "--json"]));
+    assert_eq!(code, Some(0));
+    let (_, list) = validate_ls_json(&out);
+    assert_eq!(list.yards[0].state, YardState::Broken, "{out}");
+    assert_eq!(list.yards[0].unlanded_commits, None, "{out}");
+}
+
+/// What plain Git says: the commits of the agent in this copy that this branch of the owner does not have.
+fn plain_count(owner: &Owner, copy: &Path, branch: &str) -> Option<u64> {
+    let project = owner.base.join("project");
+    let tip = git(copy, &["rev-parse", "HEAD"]).trim().to_owned();
+    let there = git(&project, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let out = helpers::git::git_command(copy)
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            project.join(".git/objects"),
+        )
+        .args(["rev-list", "--count", &tip, "--not", there.trim()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    Some(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    )
+}
+
+fn listed(owner: &Owner) -> Option<u64> {
+    let (code, out, err) = end(owner.sandyard().args(["ls", "--json"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (_, list) = validate_ls_json(&out);
+    find_entry(&list, "yard-1").unlanded_commits
+}
+
+/// The folder of the copy of this worktree.
+fn copy_of(owner: &Owner, worktree: &Path) -> PathBuf {
+    let yard = owner.paths().yard_dir(&YardId::new("yard-1").unwrap());
+    let copies = helpers::failpoints::names(&yard).into_iter();
+    let mut notes = copies.filter(|name| name.starts_with("copy-") && name.ends_with(".json"));
+    let is_it = |name: &String| {
+        let note = fs::read(yard.join(name)).unwrap();
+        let note: Value = serde_json::from_slice(&note).unwrap();
+        note["place"]["worktree"] == worktree.to_str().unwrap()
+    };
+    let name = notes.find(is_it).expect("no copy of this worktree");
+    yard.join(name.strip_suffix(".json").unwrap())
+}
+
+/// The same commit each time, down to its number.
+const SAME_COMMIT: &str = "echo work > work.txt && git add work.txt && \
+    GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000' \
+    git -c user.name=Agent -c user.email=agent@example.invalid commit -qm 'agent work'";
+
+fn good(command: &mut Command) -> String {
+    let (code, out, err) = end(command);
+    assert_eq!(code, Some(0), "{out}{err}");
+    out
+}
+
+/// A review lands, and the owner goes on with another branch. Then the agent has the same commit there.
+#[test]
+fn f204_ls_counts_for_the_branch_on_which_land_would_land() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let main = git(&project, &["branch", "--show-current"])
+        .trim()
+        .to_owned();
+    git(&project, &["branch", "other"]);
+    let head = |copy: &Path| git(copy, &["rev-parse", "HEAD"]);
+
+    good(&mut owner.script(SAME_COMMIT));
+    assert_eq!(listed(&owner), None);
+    // The second `diff` below shows it as text, and both must count.
+    good(owner.sandyard().args(["diff", "--json"]));
+    let copy = copy_of(&owner, &project);
+    let first = head(&copy);
+    assert_eq!(plain_count(&owner, &copy, &main), Some(1));
+    assert_eq!(listed(&owner), Some(1));
+    good(owner.sandyard().arg("land"));
+    assert_eq!(plain_count(&owner, &copy, &main), Some(0));
+    assert_eq!(listed(&owner), Some(0));
+
+    // Another branch without work.
+    git(&project, &["switch", "-q", "other"]);
+    good(&mut owner.run(&["--", "/usr/bin/true"]));
+    let copy = copy_of(&owner, &project);
+    assert_eq!(plain_count(&owner, &copy, "other"), Some(0));
+    assert_eq!(listed(&owner), Some(0));
+
+    // The same end once more, this time for the other branch.
+    good(&mut owner.script(SAME_COMMIT));
+    assert_eq!(head(&copy), first);
+    good(owner.sandyard().arg("diff"));
+    assert_eq!(plain_count(&owner, &copy, "other"), Some(1));
+    assert_eq!(listed(&owner), Some(1));
+    good(owner.sandyard().arg("land"));
+    assert_eq!(plain_count(&owner, &copy, "other"), Some(0));
+    assert_eq!(listed(&owner), Some(0));
+    owner.nothing_is_left();
+}
+
+/// A yard with a second copy, for a worktree that begins at the very commit that waits in the first one.
+#[test]
+fn f204_a_worktree_beside_it_does_not_hide_what_waits() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let main = git(&project, &["branch", "--show-current"])
+        .trim()
+        .to_owned();
+    good(&mut owner.script(SAME_COMMIT));
+    good(owner.sandyard().arg("diff"));
+    let copy = copy_of(&owner, &project);
+    assert_eq!(listed(&owner), Some(1));
+
+    let linked = owner.base.join("linked");
+    let received = owner
+        .paths()
+        .review_repo_dir(&YardId::new("yard-1").unwrap());
+    git(
+        &project,
+        &["fetch", "-q", received.to_str().unwrap(), "review:linked"],
+    );
+    git(
+        &project,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "linked"],
+    );
+    let start = ["--yard", "yard-1", "--", "/usr/bin/true"];
+    good(owner.run(&start).current_dir(&linked));
+    let beside = copy_of(&owner, &linked);
+    assert_ne!(beside, copy);
+    assert_eq!(
+        git(&beside, &["rev-parse", "HEAD"]),
+        git(&copy, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(plain_count(&owner, &beside, "linked"), Some(0));
+    assert_eq!(plain_count(&owner, &copy, &main), Some(1));
+    assert_eq!(listed(&owner), Some(1));
+    owner.nothing_is_left();
+}
+
+/// The second `diff` puts the same commits into a new folder, and then nobody reads them.
+#[test]
+fn f204_a_diff_that_fails_at_its_end_leaves_no_number() {
+    let Some(owner) = Owner::new() else { return };
+    good(&mut owner.script(SAME_COMMIT));
+    good(owner.sandyard().arg("diff"));
+    assert_eq!(listed(&owner), Some(1));
+    let received = owner
+        .paths()
+        .review_repo_dir(&YardId::new("yard-1").unwrap());
+    let commits = || git(&received, &["rev-parse", "base", "review"]);
+    let before = commits();
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut diff = owner.sandyard();
+    let failed = diff.arg("diff").stdout(writer).stderr(Stdio::piped());
+    let failed = failed.spawn().unwrap().wait_with_output().unwrap();
+    let err = String::from_utf8(failed.stderr).unwrap();
+    assert!(err.contains("refused: output-failed"), "{err}");
+    assert_eq!(commits(), before);
+    assert_eq!(listed(&owner), None);
+    let (_, table, _) = end(owner.sandyard().arg("ls"));
+    assert_eq!(unlanded_cell(&table, "yard-1"), "-", "{table}");
+
+    good(owner.sandyard().arg("diff"));
+    assert_eq!(commits(), before);
+    assert_eq!(listed(&owner), Some(1));
+    owner.nothing_is_left();
 }
 
 /// F90: empty CLI run + golden fixture schema validation, field-removal/retyping rejection, and
@@ -371,22 +1118,22 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
     // Golden fixture with running, stopped, stale, and broken yards validates against schema.
     let golden: Value = serde_json::from_str(concat!(
         r#"{"schema_version":1,"more_yards_fit":2,"yards":["#,
-        r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"#,
+        r#"{"agent":null,"blocked_connections":3,"blocked_connections_more":false,"disk_bytes":40960,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":16777216,"memory_guaranteed_bytes":805306368,"memory_limit_bytes":3221225472,"nobody_waits":false,"#,
         r#""ports":[{"host_port":8080,"yard_port":3000}],"project":"/projects/one","reason":null,"run":"run-1","started_at":"2026-12-15T01:00:00.000Z","#,
         r#""state":"running","unlanded_commits":1,"worktree":"/projects/one","#,
         r#""worktrees":["/projects/one"],"yard":"yard-1"},"#,
-        r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#"{"agent":"claude","blocked_connections":0,"blocked_connections_more":false,"disk_bytes":24576,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
         r#""ports":[],"project":"/projects/two","reason":null,"run":null,"started_at":null,"#,
         r#""state":"stopped","unlanded_commits":null,"worktree":"/projects/two-wt","#,
         r#""worktrees":["/projects/two-wt"],"yard":"claude-1"},"#,
-        r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#"{"agent":null,"blocked_connections":1,"blocked_connections_more":true,"disk_bytes":16384,"disk_bytes_more":true,"kind":"ordinary","memory_bytes":4194304,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
         r#""ports":null,"project":"/projects/three","reason":"stale service (active) does not hold the yard lock; stop with `sandyard stop --run run-9`","#,
         r#""run":"run-9","started_at":"2026-12-15T01:00:00.000Z","state":"stale","unlanded_commits":0,"#,
         r#""worktree":"/projects/three","worktrees":["/projects/three"],"yard":"stale-1"},"#,
-        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
         r#""ports":null,"project":null,"reason":"expected private directory (0700)","run":null,"started_at":null,"#,
         r#""state":"broken","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"broken-1"},"#,
-        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"#,
+        r#"{"agent":null,"blocked_connections":null,"blocked_connections_more":false,"disk_bytes":null,"disk_bytes_more":false,"kind":"ordinary","memory_bytes":null,"memory_guaranteed_bytes":null,"memory_limit_bytes":null,"nobody_waits":false,"#,
         r#""ports":null,"project":null,"reason":"overall time limit reached before this yard was inspected","run":null,"started_at":null,"#,
         r#""state":"unknown","unlanded_commits":null,"worktree":null,"worktrees":[],"yard":"unknown-1"}]}"#
     ))
@@ -435,6 +1182,42 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
     assert!(!v.is_valid(&wrong_version));
 
     // Cross-field rules reject semantically impossible combinations.
+    let starting_entry = |state: &str, nobody_waits: bool, run: Value| {
+        json!({
+            "schema_version": 1,
+            "more_yards_fit": 2,
+            "yards": [{
+                "agent": null,
+                "blocked_connections": null,
+                "blocked_connections_more": false,
+                "disk_bytes": 4096,
+                "disk_bytes_more": false,
+                "kind": "ordinary",
+                "memory_bytes": null,
+                "memory_guaranteed_bytes": null,
+                "memory_limit_bytes": null,
+                "nobody_waits": nobody_waits,
+                "ports": null,
+                "project": "/projects/one",
+                "reason": "its first start began 2026-12-15T01:00:00Z and still goes on",
+                "run": run,
+                "started_at": null,
+                "state": state,
+                "unlanded_commits": null,
+                "worktree": null,
+                "worktrees": [],
+                "yard": "yard-1"
+            }]
+        })
+    };
+    assert!(v.is_valid(&starting_entry("starting", true, json!("run-1"))));
+    assert!(v.is_valid(&starting_entry("starting", false, Value::Null)));
+    assert!(v.is_valid(&starting_entry("interrupted", false, Value::Null)));
+    assert!(!v.is_valid(&starting_entry("starting", true, Value::Null)));
+    assert!(!v.is_valid(&starting_entry("starting", false, json!("run-1"))));
+    assert!(!v.is_valid(&starting_entry("interrupted", false, json!("run-1"))));
+    assert!(!v.is_valid(&starting_entry("interrupted", true, json!("run-1"))));
+
     let mut running_without_run = golden.clone();
     running_without_run["yards"][0]["run"] = Value::Null;
     assert!(!v.is_valid(&running_without_run));
@@ -443,9 +1226,11 @@ fn ls_json_validates_against_committed_schema_and_golden_fixture() {
     stopped_with_mem["yards"][1]["memory_bytes"] = json!(1024);
     assert!(!v.is_valid(&stopped_with_mem));
 
-    let mut wt_mismatch = golden.clone();
-    wt_mismatch["yards"][0]["worktree"] = Value::Null;
-    assert!(!v.is_valid(&wt_mismatch));
+    let mut unknown_worktree = golden.clone();
+    unknown_worktree["yards"][0]["worktree"] = Value::Null;
+    assert!(v.is_valid(&unknown_worktree));
+    unknown_worktree["yards"][0]["worktree"] = json!(false);
+    assert!(!v.is_valid(&unknown_worktree));
 
     let mut unknown_without_reason = golden.clone();
     unknown_without_reason["yards"][4]["reason"] = Value::Null;
@@ -494,7 +1279,8 @@ fn ls_marks_disk_bytes_more_when_path_exceeds_path_max_through_binary() {
     );
 
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     let row = row_for(&table_out, "deep-yard");
     assert!(
         row.contains('>'),
@@ -638,12 +1424,16 @@ fn ls_isolates_broken_yards_and_never_reads_unsafe_folders() {
 
     // Run plain `sandyard ls` and verify exit 0, REASON column, escaped reasons, and no secret leak.
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     assert!(!table_out.contains("SECRET_0755_DO_NOT_READ"));
     assert!(!table_out.contains("SECRET_SYMLINK_DO_NOT_READ"));
     assert!(table_out.starts_with("YARD"), "{table_out}");
     assert!(table_out.lines().next().unwrap().contains("REASON"));
-    assert_eq!(table_out.lines().count(), 8, "{table_out}");
+    let rows = table_out
+        .strip_suffix("Sandyard cannot estimate how many more yards fit.\n")
+        .expect("the table must say when its estimate is unknown");
+    assert_eq!(rows.lines().count(), 8, "{table_out}");
     assert!(row_for(&table_out, "a-good").contains("stopped"));
     assert!(row_for(&table_out, "z-good").contains("stopped"));
     assert!(row_for(&table_out, "b-corrupt-copy").contains("broken"));
@@ -683,7 +1473,8 @@ fn ls_escapes_hostile_names_and_cuts_long_names_through_binary() {
     );
 
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     assert!(
         table_out.len() < 2_500,
         "5000-char name inflated table output to {} bytes",
@@ -735,7 +1526,8 @@ fn ls_hides_unseen_signs_in_a_copy_name_and_keeps_json() {
         fs::set_permissions(yard_dir.join(&file), fs::Permissions::from_mode(0o600)).unwrap();
 
         let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-        assert_eq!((code, err.as_str()), (Some(0), ""));
+        assert_eq!(code, Some(0), "{err}");
+        assert_only_systemd_is_missing(&err);
         assert!(
             !table_out.contains(sign),
             "leaked U+{:04X} in {table_out}",
@@ -788,16 +1580,19 @@ fn ls_json_of_a_worktree_with_a_break_escape_and_mark_is_unchanged() {
         given: Vec::new(),
         taken_over: Vec::new(),
         told: Vec::new(),
+        finished_review: None,
         uncommitted_excluded: Vec::new(),
         secret_warnings: Vec::new(),
         has_submodules: false,
         has_git_lfs: false,
         neutral_author: false,
+        last_run: None,
     };
     write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
 
     let (code, table_out, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     assert!(table_out.contains(r"/wt/n\n\x1b\u{202e}"), "{table_out}");
     for line in table_out.lines() {
         assert!(!line.contains('\u{1b}'), "{line:?}");
@@ -901,14 +1696,23 @@ fn ls_tells_a_cut_first_start_from_one_that_goes_on() {
     let reason = starting.reason.as_deref().unwrap();
     assert!(reason.starts_with("its first start began "), "{reason}");
     assert!(reason.ends_with(" and still goes on"), "{reason}");
+    // The marker comes before the reply, which can still be "command not found".
+    fs::write(going_on.join("entered"), "").unwrap();
+    let waiting = list();
+    let yard = find_entry(&waiting, "going-on");
+    assert_eq!(yard.state, YardState::Starting);
+    let reason = yard.reason.as_deref().unwrap();
+    assert!(reason.starts_with("its first start began "), "{reason}");
+    assert!(reason.ends_with(" and still goes on"), "{reason}");
     for (name, reason) in [
         (
             "entered",
             "its first start was cut off, and its command may have run",
         ),
+        // A deletion that stopped after the rename leaves the same folder.
         (
             "before",
-            "its first start was cut off before its command ran",
+            "its first start was cut off before its command ran, or its deletion stopped half-way",
         ),
     ] {
         let entry = find_entry(&listed, name);
@@ -922,7 +1726,8 @@ fn ls_tells_a_cut_first_start_from_one_that_goes_on() {
     assert_eq!(find_entry(&listed, "named").state, YardState::Stopped);
 
     let (code, table, err) = end(sandyard_in(&base).arg("ls"));
-    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert_only_systemd_is_missing(&err);
     for name in ["entered", "before"] {
         assert_row_matches_entry(&table, find_entry(&listed, name));
         assert!(row_for(&table, name).contains("interrupted"), "{table}");
@@ -1017,6 +1822,52 @@ fn wait_for_ready(child: &mut Child, ready_file: &Path, label: &str) {
         }
         false
     });
+}
+
+/// A refused port records a run before its worktree has a copy in this yard.
+#[test]
+fn ls_and_result_agree_after_a_port_refusal_in_another_worktree() {
+    let Some(owner) = Owner::new() else { return };
+    let main = owner.base.join("project");
+    let linked = owner.base.join("linked");
+    let path = linked.to_str().unwrap();
+    git(&main, &["worktree", "add", "-q", "-b", "linked", path]);
+    let listed = || {
+        let (code, out, err) = end(owner.sandyard().args(["ls", "--json"]));
+        assert_eq!(code, Some(0), "{err}");
+        let (_, list) = validate_ls_json(&out);
+        let entry = find_entry(&list, "demo");
+        assert_eq!(entry.state, YardState::Stopped);
+        assert_eq!(entry.worktrees, [main.to_str().unwrap()]);
+        entry.worktree.clone()
+    };
+    let (code, _, err) = end(&mut owner.run(&["--yard", "demo", "--", "/usr/bin/true"]));
+    assert_eq!(code, Some(0), "{err}");
+    owner.nothing_is_left();
+    assert_eq!(listed().as_deref(), main.to_str());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (code, _, err) = end(&mut owner.run(&[
+        "--yard",
+        "demo",
+        "--project",
+        path,
+        "-p",
+        &format!("{port}:3000"),
+        "--",
+        "/usr/bin/true",
+    ]));
+    drop(listener);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&format!("Could not listen on 127.0.0.1:{port}")),
+        "{err}"
+    );
+    owner.nothing_is_left();
+    let (code, _, err) = end(owner.sandyard().args(["result", "--yard", "demo"]));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("another worktree"), "{err}");
+    assert_eq!(listed(), None);
 }
 
 /// F47 + F90 end-to-end: two running yards (one with an unlanded commit and allocated memory, one

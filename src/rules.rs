@@ -35,6 +35,7 @@ pub const MIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Smallest allowed per-yard process/thread limit.
 pub const MIN_MAX_PROCESSES: u32 = 64;
 /// Largest allowed CPU quota percentage (1024 CPUs).
+pub const MIN_CPU_QUOTA_PERCENT: u32 = 10;
 pub const MAX_CPU_QUOTA_PERCENT: u32 = 102_400;
 
 const MAX_RULES_FILE_BYTES: u64 = 1024 * 1024;
@@ -138,7 +139,8 @@ pub(crate) fn start_notice(
         if excluded.iter().any(|entry| entry.server == *server) {
             line.push_str(&format!(
                 " This yard still reaches {server} through the key route of key {key}, until you \
-                 run `sandyard key rm {key}`."
+                 run `{}`.",
+                printed::key_rm(key)
             ));
         }
     }
@@ -235,7 +237,7 @@ pub fn load_rules_of_a_start(
     let active_key_servers = served.as_slice();
     let mode = ServerResolveMode::Launch { active_key_servers };
     let wait = DENIALS_LOCK_WAIT;
-    read_effective_rules(
+    let (rules, excluded, _) = read_effective_rules(
         paths,
         yard_rules_file,
         Some(&project.project_id),
@@ -244,8 +246,11 @@ pub fn load_rules_of_a_start(
         overrides,
         mode,
         wait,
-    )
-    .map(|(rules, excluded, _)| (rules, excluded))
+    )?;
+    for warning in kept_warnings(paths, yard_rules_file) {
+        let _ = writeln!(std::io::stderr(), "sandyard: warning: {warning}");
+    }
+    Ok((rules, excluded))
 }
 
 /// The rules of a yard that runs, read again, with the exclusions that stand for its yard. A
@@ -507,6 +512,8 @@ pub(crate) fn load_global_allowed_servers(
 /// Atomically removes `server` from a yard's `rules.toml` inside the opened yard folder `dir`,
 /// creating a narrower per-yard `allowed_servers` list when `inherited` contains `server`, and
 /// optionally persisting a per-yard exclusion in `denials.json` under the same directory lock.
+/// For an explicit yard, record what happened to its exclusion even if the list then fails.
+/// Until the old exclusions have been read, whether this one stands is unknown.
 /// Returns whether `denials.json` or `file` was created or modified.
 fn write_denied_yard_with_exclusion(
     yard: &YardId,
@@ -514,7 +521,7 @@ fn write_denied_yard_with_exclusion(
     file: &Path,
     server: &AllowedServer,
     inherited: &[AllowedServer],
-    persist_yard_exclusion: bool,
+    exclusion: Option<&mut Option<bool>>,
 ) -> SandyardResult<bool> {
     let locked_dir = File::open(pinned(dir)).map_err(error)?;
     locked_dir.lock().map_err(error)?;
@@ -522,13 +529,16 @@ fn write_denied_yard_with_exclusion(
     // Always verify any existing `denials.json` even on project/global deny so a damaged file
     // cannot go unnoticed.
     let mut current = read_yard_denials_locked(&locked_dir, yard_dir_path)?;
-    let denial_added = if persist_yard_exclusion && current.insert(server.clone()) {
-        let denials_path = yard_dir_path.join(YARD_DENIALS_FILE);
-        write_denial_set_locked(&locked_dir, &denials_path, &current, || Ok(()))?;
-        true
-    } else {
-        false
-    };
+    let mut denial_added = false;
+    if let Some(stored) = exclusion {
+        if current.insert(server.clone()) {
+            *stored = Some(false);
+            let denials_path = yard_dir_path.join(YARD_DENIALS_FILE);
+            write_denial_set_locked(&locked_dir, &denials_path, &current, || Ok(None))?;
+            denial_added = true;
+        }
+        *stored = Some(true);
+    }
     let rules_changed = write_denied_locked(
         &locked_dir,
         file,
@@ -550,7 +560,7 @@ fn write_denied_yard(
     server: &AllowedServer,
     inherited: &[AllowedServer],
 ) -> SandyardResult<bool> {
-    write_denied_yard_with_exclusion(yard, dir, file, server, inherited, false)
+    write_denied_yard_with_exclusion(yard, dir, file, server, inherited, None)
 }
 
 /// What `sandyard allow` has written, and the yards it must talk about.
@@ -627,18 +637,20 @@ pub(crate) fn write_allowed_server_full(
             bad!("--global cannot be combined with --yard or --project.");
         }
         let server = validate_listed_server(target)?;
+        let edit = lock_for_allow(paths, true)?;
         // `allow` only takes exclusions back, so it never makes the folder of the exclusions.
         let denials_lock = lock_denials_exclusive(paths, false)?;
         let store = read_denials_store(denials_lock.as_ref())?;
-        // The exclusion goes last: when the list cannot be changed, nothing is.
-        allow_server(&paths.config_file, target)?;
+        let list = || allow_server(&paths.config_file, target).map(|_| Some(&server));
         if let Some(lock) = &denials_lock
             && store.global.contains(&server)
         {
             let mut updated = store.global.clone();
             updated.remove(&server);
             let global_path = lock.dir_path.join(GLOBAL_DENIALS_FILE);
-            write_denial_set_locked(&lock.lock_file, &global_path, &updated, || Ok(()))?;
+            write_denial_set_locked(&lock.lock_file, &global_path, &updated, list)?;
+        } else {
+            list()?;
         }
         let remaining_projects = store
             .projects
@@ -647,13 +659,14 @@ pub(crate) fn write_allowed_server_full(
             .count();
         let unreadable = store.unreadable;
         drop(denials_lock);
+        drop(edit);
         // The lists are written, so a list of yards that cannot be read is a part of the answer and
         // not a refusal.
         let still_closed =
             crate::yards::edit_all_yards(paths, &std::collections::HashSet::new(), |_, _, _| {
                 Ok(false)
             })
-            .map(|yards| yards_still_closed(paths, &server, &yards, false));
+            .map(|yards| yards_still_closed(paths, &server, &yards, None));
         return Ok(AllowWriteResult {
             server,
             targets: AllowTargets::Global {
@@ -666,8 +679,10 @@ pub(crate) fn write_allowed_server_full(
 
     let server = validate_listed_server(target)?;
     let project = crate::yards::identify_project(project.unwrap_or(Path::new(".")))?;
-    let mut denials_lock = lock_denials_exclusive(paths, false)?;
-    let (global_denied, project_set) = if let Some(lock) = &denials_lock {
+    // Without the folder of Sandyard's data there is no yard to write into.
+    let _edit = lock_for_allow(paths, false)?;
+    let denials_lock = lock_denials_exclusive(paths, false)?;
+    let (global_denied, mut project_set) = if let Some(lock) = &denials_lock {
         let mut store = read_denials_store_locked(lock)?;
         store.check_readable(&project.project_id)?;
         let g = store.global.contains(&server);
@@ -725,28 +740,33 @@ pub(crate) fn write_allowed_server_full(
     load_file(&mut global_rules, &paths.config_file, false)?;
     let inherited = Some(&global_rules.allowed_servers[..]);
 
-    let clear_project_denial = |lock_opt: &mut Option<DenialsLock>,
-                                current_opt: Option<BTreeSet<AllowedServer>>|
-     -> SandyardResult<bool> {
-        let (Some(lock), Some(mut current)) = (lock_opt.as_mut(), current_opt) else {
-            return Ok(false);
+    let mut clear_project_denial = |one: Option<(&File, &YardLayout)>| -> SandyardResult<()> {
+        let list = || {
+            if let Some((dir, layout)) = one {
+                write_allowed_and_clear_yard_denial(dir, layout, &server, inherited)?;
+                Ok(Some(&server))
+            } else {
+                Ok(None)
+            }
         };
-        if !current.remove(&server) {
-            return Ok(false);
+        if let (Some(lock), Some(current)) = (&denials_lock, &mut project_set)
+            && current.remove(&server)
+        {
+            let (projects_path, projects_dir) = open_or_create_projects_denials_dir(lock)?;
+            let projects_lock = File::open(pinned(&projects_dir)).map_err(error)?;
+            let file_path = projects_path.join(format!("{}.json", project.project_id));
+            write_denial_set_locked(&projects_lock, &file_path, current, list)?;
+        } else {
+            list()?;
         }
-        let (projects_path, projects_dir) = open_or_create_projects_denials_dir(lock)?;
-        let projects_lock = File::open(pinned(&projects_dir)).map_err(error)?;
-        let file_path = projects_path.join(format!("{}.json", project.project_id));
-        write_denial_set_locked(&projects_lock, &file_path, &current, || Ok(()))?;
-        Ok(true)
+        Ok(())
     };
 
     match crate::yards::edit_existing_yard(paths, &project, None, |dir, layout| {
-        write_allowed_and_clear_yard_denial(dir, layout, &server, inherited)?;
+        clear_project_denial(Some((dir, layout)))?;
         Ok(layout.clone())
     }) {
         Ok(layout) => {
-            clear_project_denial(&mut denials_lock, project_set)?;
             drop(denials_lock);
             Ok(AllowWriteResult {
                 server,
@@ -758,11 +778,11 @@ pub(crate) fn write_allowed_server_full(
                 && err.kind == RefusalKind::InvalidCommand
                 && err.message.contains("There is no yard for the project") =>
         {
-            clear_project_denial(&mut denials_lock, project_set)?;
+            clear_project_denial(None)?;
             drop(denials_lock);
-            // The project has no yard, so nothing is open. A yard made later gets the name only
-            // when the global list has it.
-            let named = inherited.is_some_and(|list| list.contains(&server));
+            // Even the first start can add servers from the approved project settings.
+            let named = inherited.is_some_and(|list| list.contains(&server))
+                || approved_servers(paths, &project).contains(&server);
             Ok(AllowWriteResult {
                 server,
                 targets: AllowTargets::ProjectClearedNoYard { named },
@@ -773,7 +793,7 @@ pub(crate) fn write_allowed_server_full(
                 && err.kind == RefusalKind::InvalidCommand
                 && err.message.contains("This project has several yards:") =>
         {
-            clear_project_denial(&mut denials_lock, project_set)?;
+            clear_project_denial(None)?;
             let matched = crate::yards::edit_matching_yards(
                 paths,
                 &project,
@@ -783,7 +803,8 @@ pub(crate) fn write_allowed_server_full(
                 |_, _, _| Ok(false),
             )?;
             drop(denials_lock);
-            let still_closed = yards_still_closed(paths, &server, &matched, true);
+            let servers = approved_servers(paths, &project);
+            let still_closed = yards_still_closed(paths, &server, &matched, Some(&servers));
             Ok(AllowWriteResult {
                 server,
                 targets: AllowTargets::ProjectClearedManyYards {
@@ -843,7 +864,7 @@ pub(crate) fn persist_global_denial_and_edit_initial(
         let denial_added = store.global.insert(server.clone());
         if denial_added {
             let global_path = held.dir_path.join(GLOBAL_DENIALS_FILE);
-            write_denial_set_locked(&held.lock_file, &global_path, &store.global, || Ok(()))?;
+            write_denial_set_locked(&held.lock_file, &global_path, &store.global, || Ok(None))?;
         }
         (Some(held), store, denial_added)
     };
@@ -898,7 +919,7 @@ pub(crate) fn persist_project_denial_and_edit_initial(
             let (projects_path, projects_dir) = open_or_create_projects_denials_dir(&held)?;
             let projects_lock = File::open(pinned(&projects_dir)).map_err(error)?;
             let file_path = projects_path.join(format!("{}.json", project.project_id));
-            write_denial_set_locked(&projects_lock, &file_path, &project_set, || Ok(()))?;
+            write_denial_set_locked(&projects_lock, &file_path, &project_set, || Ok(None))?;
         }
         (Some(held), denial_added)
     };
@@ -929,7 +950,7 @@ pub(crate) fn persist_yard_denial_and_edit_initial(
     yard: &YardId,
     server: &AllowedServer,
     seen_yards: &std::collections::HashSet<YardId>,
-) -> SandyardResult<(Vec<AllowedServer>, Vec<MatchedYard>)> {
+) -> SandyardResult<(Option<bool>, Vec<AllowedServer>, Vec<MatchedYard>)> {
     // `deny --yard` stores nothing in the folder of the exclusions. It takes the lock of the
     // exclusions all the same, so that it never runs beside a start or another `allow` or `deny`,
     // and for that lock the folder is made. The yard has to be found first, so that the refusal
@@ -941,6 +962,7 @@ pub(crate) fn persist_yard_denial_and_edit_initial(
         .ok_or_else(|| internal("Could not open Sandyard denials directory."))?;
     read_denials_store_locked(&lock)?.check_readable(&project.project_id)?;
     let inherited = load_global_allowed_servers(paths)?;
+    let mut stored = None;
     let batch = crate::yards::edit_matching_yards(
         paths,
         project,
@@ -948,11 +970,18 @@ pub(crate) fn persist_yard_denial_and_edit_initial(
         seen_yards,
         true,
         |yard_id, dir, rules_file| {
-            write_denied_yard_with_exclusion(yard_id, dir, rules_file, server, &inherited, true)
+            write_denied_yard_with_exclusion(
+                yard_id,
+                dir,
+                rules_file,
+                server,
+                &inherited,
+                Some(&mut stored),
+            )
         },
     )?;
     drop(lock);
-    Ok((inherited, batch))
+    Ok((stored, inherited, batch))
 }
 
 /// Runs a follow-up global `deny` scan pass under the denials lock, stopping immediately if a
@@ -1009,7 +1038,7 @@ pub(crate) fn sync_project_denial_pass(
 }
 
 /// Computes the lowercase hex SHA-256 checksum over the effective rules.
-/// Equal rules have equal checksums, in whatever order and spelling they were written.
+/// Spelling and the order of sets do not count. The tool search order does.
 pub fn checksum_effective_rules(rules: &Rules) -> SandyardResult<String> {
     let mut rules = rules.clone();
     canonicalize(&mut rules);
@@ -1181,7 +1210,7 @@ pub fn set_limit(rules: &mut Rules, key: &str, value: &Value) -> SandyardResult<
     Ok(())
 }
 
-/// Gives equal rules one form: one spelling for each path, sorted lists, nothing twice.
+/// Gives equal rules one form, keeping the first occurrence of each tool directory.
 fn canonicalize(rules: &mut Rules) {
     for dir in &mut rules.tool_dirs {
         *dir = dir.components().collect();
@@ -1190,8 +1219,8 @@ fn canonicalize(rules: &mut Rules) {
     rules.allowed_servers.dedup();
     rules.own_addresses.sort();
     rules.own_addresses.dedup();
-    rules.tool_dirs.sort();
-    rules.tool_dirs.dedup();
+    let mut seen = BTreeSet::new();
+    rules.tool_dirs.retain(|dir| seen.insert(dir.clone()));
 }
 
 pub fn check_limits(rules: &Rules) -> SandyardResult<()> {
@@ -1203,14 +1232,17 @@ pub fn check_limits(rules: &Rules) -> SandyardResult<()> {
     if l.max_processes < MIN_MAX_PROCESSES {
         bad!("Process limit must be at least {MIN_MAX_PROCESSES}.");
     }
-    if !(1..=MAX_CPU_QUOTA_PERCENT).contains(&l.cpu_quota_percent) {
-        bad!("CPU quota must be 1..={MAX_CPU_QUOTA_PERCENT}%.");
+    if !(MIN_CPU_QUOTA_PERCENT..=MAX_CPU_QUOTA_PERCENT).contains(&l.cpu_quota_percent) {
+        bad!("CPU quota must be {MIN_CPU_QUOTA_PERCENT}..={MAX_CPU_QUOTA_PERCENT}%.");
     }
     if l.runtime_limit_secs == 0 || l.tmpfs_size_bytes == 0 || rules.disk_reserve_bytes == 0 {
         bad!("Time limit, tmp_size, and disk_reserve must be greater than zero.");
     }
     Ok(())
 }
+
+pub(crate) const GLOBAL_CPU_MINIMUM: &str = "Set cpus to at least 0.1 in config.toml.";
+pub(crate) const YARD_CPU_MINIMUM: &str = "Set cpus to at least 0.1 in the yard's rules.toml.";
 
 /// Puts the settings of `file` over `rules`. A file that does not exist changes nothing.
 fn load_file(rules: &mut Rules, file: &Path, is_yard: bool) -> SandyardResult<()> {
@@ -1221,7 +1253,9 @@ fn load_file(rules: &mut Rules, file: &Path, is_yard: bool) -> SandyardResult<()
     if let Some(text) = read().map_err(at(file))? {
         apply_toml(rules, &text, is_yard).map_err(|e| {
             let fix = format!("Correct {}, then run the command again.", shown_path(file));
-            let hint = match &e.hint {
+            let hint = match e.hint.as_deref() {
+                Some(crate::cli::CPU_MINIMUM) if is_yard => format!("{YARD_CPU_MINIMUM} {fix}"),
+                Some(crate::cli::CPU_MINIMUM) => format!("{GLOBAL_CPU_MINIMUM} {fix}"),
                 Some(existing) => format!("{existing} {fix}"),
                 None => fix,
             };
@@ -1586,7 +1620,7 @@ fn put_in_place(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     }
-    if contents(dir, temp).as_deref() == Some(old.as_bytes()) {
+    if contents(dir, temp, None).as_deref() == Some(old.as_bytes()) {
         return Ok(true);
     }
     #[cfg(test)]
@@ -1610,9 +1644,13 @@ fn put_in_place(
     // A second save between both exchanges is newer still, so that one goes back in place. Its
     // device and inode tell it apart, also when it is a link or cannot be read. An editor that
     // writes into the file itself keeps both, and then only the text tells.
+    #[cfg(test)]
+    if FAIL_STAGED_LOOK.replace(false) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
     let ours = staged.metadata().map(|m| (m.dev(), m.ino()))?;
     if fs::symlink_metadata(pinned(dir).join(temp)).is_ok_and(|m| {
-        (m.dev(), m.ino()) != ours || contents(dir, temp).as_deref() != Some(new.as_bytes())
+        (m.dev(), m.ino()) != ours || contents(dir, temp, None).as_deref() != Some(new.as_bytes())
     }) {
         #[cfg(test)]
         between();
@@ -1623,9 +1661,14 @@ fn put_in_place(
 
 /// The contents of what is at `name` now, only of an ordinary file of the owner. A link, a folder or a
 /// pipe there holds no saved text, also not an empty one.
-fn contents(dir: &File, name: &OsStr) -> Option<Vec<u8>> {
+fn contents(dir: &File, name: &OsStr, staged: Option<&File>) -> Option<Vec<u8>> {
     let found = child(dir, Path::new(name)).ok()?;
     let m = found.metadata().ok()?;
+    if let Some(staged) = staged
+        && crate::folders::inode(staged).ok()? != (m.dev(), m.ino())
+    {
+        return None;
+    }
     if !m.is_file() || m.uid() != crate::folders::euid() {
         return None;
     }
@@ -1640,8 +1683,14 @@ fn contents(dir: &File, name: &OsStr) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 thread_local! {
+    static FAIL_STAGED_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_DENIAL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_DENIAL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What a test does between the exchanges of [`put_in_place`]. It can put the next one here.
     static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What a test does when [`lock_denials_exclusive`] has found no folder of the exclusions.
+    static NO_EXCLUSIONS_YET: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1687,13 +1736,86 @@ fn kept_name(name: &OsStr) -> OsString {
     kept
 }
 
+/// Checks whether a rules file has a leftover `.kept` sibling without waiting, refusing, or
+/// failing the start. Takes a single non-blocking shared lock on the rules folder and rechecks;
+/// if the lock is held, emits no warning so contention never delays or misleads a start.
+fn kept_warning(file: &Path) -> Option<String> {
+    let name = file.file_name()?;
+    let place = file.with_file_name(kept_name(name));
+    match fs::symlink_metadata(&place) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("Sandyard could not check {place:?}: {e}.")),
+        Ok(_) => {}
+    }
+    let Some(parent) = file.parent() else {
+        return Some(format!(
+            "{place:?} was seen beside {file:?}, but its folder could not be checked for an \
+             active edit. Recheck after any rules edit finishes."
+        ));
+    };
+    let dir = match File::open(parent) {
+        Ok(dir) => dir,
+        Err(e) => {
+            return Some(format!(
+                "{place:?} was seen beside {file:?}, but Sandyard could not check its folder \
+                 lock ({e}). Recheck after any rules edit finishes."
+            ));
+        }
+    };
+    match dir.try_lock_shared() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Error(e)) => {
+            return Some(format!(
+                "{place:?} was seen beside {file:?}, but Sandyard could not check its folder \
+                 lock ({e}). Recheck after any rules edit finishes."
+            ));
+        }
+    }
+    let meta = match fs::symlink_metadata(&place) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("Sandyard could not check {place:?}: {e}.")),
+        Ok(rechecked) => rechecked,
+    };
+    if meta.is_file() {
+        Some(format!(
+            "{place:?} exists beside {file:?}. It may be a leftover version from an `allow` or \
+             `deny` that did not finish, and it can hold another edit. Compare it with {file:?}, \
+             if that file is there, put what you need into {file:?}, and move {place:?} away."
+        ))
+    } else {
+        let kind = if meta.is_dir() {
+            "directory"
+        } else if meta.file_type().is_symlink() {
+            "symbolic link"
+        } else {
+            "non-regular entry"
+        };
+        Some(format!(
+            "{place:?} exists beside {file:?} as a {kind}, not a regular rules file. Inspect it \
+             and move {place:?} away if it does not belong there."
+        ))
+    }
+}
+
+fn kept_warnings(paths: &SandyardPaths, yard_rules_file: Option<&Path>) -> Vec<String> {
+    std::iter::once(paths.config_file.as_path())
+        .chain(yard_rules_file)
+        .filter_map(kept_warning)
+        .collect()
+}
+
 /// An `allow` or `deny` that ended between its steps has left a version of `file`. Only the owner can say
 /// which of the two is the right one.
 fn refuse_kept(dir: &File, file: &Path) -> SandyardResult<()> {
     let name = kept_name(file.file_name().unwrap_or_default());
     match fs::symlink_metadata(pinned(dir).join(&name)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        _ => {
+        Err(e) => {
+            let place = file.with_file_name(name);
+            Err(refuse(format!("Sandyard could not check {place:?}: {e}.")))
+        }
+        Ok(_) => {
             let place = file.with_file_name(name);
             let what = format!(
                 "{place:?} is another version of {file:?}. It is from an `allow` or `deny` that did not \
@@ -1708,24 +1830,49 @@ fn refuse_kept(dir: &File, file: &Path) -> SandyardResult<()> {
 }
 
 /// What [`put_in_place`] has left at the other name goes only when it is exactly the text that belongs
-/// there: the one that the command read when the new file is in place, and otherwise the one that it
-/// wrote. Anything else can be a save of the owner, also what cannot be read. It stays and is named.
+/// there. After a rollback or an error, the owner's last save can have the same text as the
+/// draft. Only the draft itself may go then, so keep it open until this check.
 fn end_exchange(
     dir: &File,
     file: &Path,
     placed: std::io::Result<bool>,
     old: Option<&str>,
     new: &str,
+    staged: Option<&File>,
+) -> SandyardResult<()> {
+    end_exchange_with_remove(dir, file, placed, old, new, staged, |path| {
+        fs::remove_file(path)
+    })
+}
+
+fn end_exchange_with_remove(
+    dir: &File,
+    file: &Path,
+    placed: std::io::Result<bool>,
+    old: Option<&str>,
+    new: &str,
+    staged: Option<&File>,
+    remove_kept: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> SandyardResult<()> {
     let kept = kept_name(file.file_name().unwrap_or_default());
-    let ours = match placed {
-        Ok(true) => old,
-        _ => Some(new),
+    let remove = match placed {
+        Ok(true) => {
+            old.is_some_and(|s| contents(dir, &kept, None).as_deref() == Some(s.as_bytes()))
+        }
+        _ => staged.is_some() && contents(dir, &kept, staged).as_deref() == Some(new.as_bytes()),
     };
-    if ours.is_some_and(|ours| contents(dir, &kept).as_deref() == Some(ours.as_bytes())) {
-        let _ = fs::remove_file(pinned(dir).join(&kept));
+    let cleanup = remove.then(|| remove_kept(&pinned(dir).join(&kept)));
+    let mut left = refuse_kept(dir, file);
+    if let Some(Err(e)) = cleanup
+        && e.kind() != ErrorKind::NotFound
+    {
+        let place = file.with_file_name(kept);
+        let why = format!("Sandyard could not remove {place:?}: {e}.");
+        match &mut left {
+            Ok(()) => left = Err(refuse(why)),
+            Err(refusal) => refusal.message += &format!(" {why}"),
+        }
     }
-    let left = refuse_kept(dir, file);
     match placed {
         Ok(true) => left,
         Ok(false) => left.and_then(|()| Err(edited_meanwhile(file))),
@@ -1783,6 +1930,7 @@ fn write_allowed_locked(
             ))
         })?;
 
+    let mut staged = None;
     let replace = || {
         let mut options = OpenOptions::new();
         let mut f = options
@@ -1800,11 +1948,11 @@ fn write_allowed_locked(
         // Without a file there is nothing to displace, and the name stays the same.
         let from = old.as_ref().map_or(temp_name.clone(), |_| kept_name(name));
         fs::rename(&temp, pinned(dir).join(&from))?;
-        put_in_place(dir, &from, name, old.as_deref(), &new, &f)
+        put_in_place(dir, &from, name, old.as_deref(), &new, staged.insert(f))
     };
     let placed = replace();
     let _ = fs::remove_file(&temp);
-    end_exchange(dir, file, placed, old.as_deref(), &new)?;
+    end_exchange(dir, file, placed, old.as_deref(), &new, staged.as_ref())?;
     if let Err(e) = dir.sync_all() {
         eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
     }
@@ -1866,6 +2014,7 @@ fn write_denied_locked(
         return Ok(false);
     }
 
+    let mut staged = None;
     let replace = || {
         let mut options = OpenOptions::new();
         let mut f = options
@@ -1882,11 +2031,11 @@ fn write_denied_locked(
         // Without a file there is nothing to displace, and the name stays the same.
         let from = old.as_ref().map_or(temp_name.clone(), |_| kept_name(name));
         fs::rename(&temp, pinned(dir).join(&from))?;
-        put_in_place(dir, &from, name, old.as_deref(), &new, &f)
+        put_in_place(dir, &from, name, old.as_deref(), &new, staged.insert(f))
     };
     let placed = replace();
     let _ = fs::remove_file(&temp);
-    end_exchange(dir, file, placed, old.as_deref(), &new)?;
+    end_exchange(dir, file, placed, old.as_deref(), &new, staged.as_ref())?;
     if let Err(e) = dir.sync_all() {
         eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
     }
@@ -1997,7 +2146,9 @@ pub(crate) fn allow_cmd_for_scope(
         DenialScope::Global => format!("sandyard allow --global {arg}"),
         DenialScope::Project => printed::in_project(&format!("sandyard allow {arg}")),
         DenialScope::Yard => match yard_id {
-            Some(y) => printed::in_project(&format!("sandyard allow --yard {y} {arg}")),
+            Some(y) => {
+                printed::in_project(&format!("sandyard allow {} {arg}", printed::yard_option(y)))
+            }
             None => printed::in_project(&format!("sandyard allow {arg}")),
         },
     }
@@ -2032,7 +2183,8 @@ fn refuse_wider_exclusion_for_yard(
     Refusal::new(
         RefusalKind::InvalidRules,
         format!(
-            "{server} is excluded {where_excluded}, so `--yard {yard}` alone cannot open it. Nothing was changed."
+            "{server} is excluded {where_excluded}, so `{}` alone cannot open it. Nothing was changed.",
+            printed::yard_option(yard)
         ),
     )
     .with_hint(hint)
@@ -2125,9 +2277,9 @@ fn inspect_yard_context_for_rules(
         // Without the identity file the project of the yard is not known, so no exclusion of the
         // project could be checked. That is a refusal, and never "nothing excluded".
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let named = yard_id
-                .as_ref()
-                .map_or("`--yard NAME`".to_owned(), |id| format!("`--yard {id}`"));
+            let named = yard_id.as_ref().map_or("`--yard NAME`".to_owned(), |id| {
+                format!("`{}`", printed::yard_option(id))
+            });
             return Err(at(&id_path)(
                 Refusal::new(
                     RefusalKind::UnsafeFolder,
@@ -2148,20 +2300,20 @@ fn inspect_yard_context_for_rules(
 /// The yards of `yards` where `server` is not on the list that the yard reads at its next start,
 /// in the order of the list. The resolver of a start answers. A yard whose files cannot be read
 /// counts as closed, because nothing can say that it is open, except a yard whose exclusions of
-/// its project cannot be read: the command that asks says that itself. With `project_counts`, a
-/// yard that the exclusion of its project keeps closed counts as closed too. Without it, that
-/// yard is left out, because that exclusion has its own command.
-pub(crate) fn yards_still_closed(
+/// its project cannot be read: the command that asks says that itself. A project answer uses
+/// the settings of the selected worktree for every yard. A global answer has no such worktree
+/// and leaves out project exclusions, which have their own command.
+fn yards_still_closed(
     paths: &SandyardPaths,
     server: &AllowedServer,
     yards: &[MatchedYard],
-    project_counts: bool,
+    selected: Option<&[AllowedServer]>,
 ) -> Vec<YardId> {
     let mut closed = Vec::new();
     let mut project_servers = BTreeMap::new();
     for (at, matched) in yards.iter().enumerate() {
-        match opens_at_next_start(paths, matched, server, project_counts, &mut project_servers) {
-            Ok(NextStart::Open | NextStart::NotKnown) => (),
+        match opens_at_next_start(paths, matched, server, selected, &mut project_servers) {
+            Ok(NextStart::Open | NextStart::ProjectDenied | NextStart::NotKnown) => (),
             Ok(NextStart::Closed) => closed.push(matched.yard_id.clone()),
             // Another command holds the exclusions: no yard can be checked, so each counts as
             // closed, and none is waited for again.
@@ -2179,6 +2331,8 @@ pub(crate) fn yards_still_closed(
 enum NextStart {
     Open,
     Closed,
+    /// A global answer gives the project command first. A yard command would refuse.
+    ProjectDenied,
     /// The file with the exclusions of the yard's project cannot be read. Which exclusion keeps
     /// the yard closed cannot be known then, and no command could open it.
     NotKnown,
@@ -2188,7 +2342,7 @@ fn opens_at_next_start(
     paths: &SandyardPaths,
     matched: &MatchedYard,
     server: &AllowedServer,
-    project_counts: bool,
+    selected: Option<&[AllowedServer]>,
     project_servers: &mut BTreeMap<PathBuf, Vec<AllowedServer>>,
 ) -> SandyardResult<NextStart> {
     let rules_file = &matched.active_dir.join("rules.toml");
@@ -2200,25 +2354,36 @@ fn opens_at_next_start(
         if store.unreadable.iter().any(|file| file.project_id == *id) {
             return Ok(NextStart::NotKnown);
         }
+        // A denial can have removed the server from the yard's own list. Then the
+        // resolver has nothing to subtract, but the project denial still stands.
+        if selected.is_none()
+            && store
+                .projects
+                .get(id)
+                .is_some_and(|set| set.contains(server))
+        {
+            return Ok(NextStart::ProjectDenied);
+        }
     }
     // A start with the yard's preset adds the servers of the preset, so they count here too.
     // It also adds the servers of the approved settings of the project, when those can be had.
     let preset = matched.preset.map(crate::presets::get_preset).transpose()?;
-    let servers = yard_id
-        .as_ref()
-        .map(|yard| servers_of_the_next_start(paths, yard, project_servers))
-        .unwrap_or_default();
+    let servers = match (selected, &yard_id) {
+        (Some(servers), _) => servers,
+        (None, Some(yard)) => servers_of_the_next_start(paths, yard, project_servers),
+        (None, None) => &[],
+    };
     let resolved = resolve_servers(&ServerResolutionInput {
         paths,
         project_id: project_id.as_deref(),
         yard_id: yard_id.as_ref(),
         yard_rules_file: Some(rules_file),
-        project_servers: &servers,
+        project_servers: servers,
         preset: preset.as_ref(),
         mode: ServerResolveMode::Reload,
     })?;
     let opens = resolved.allowed_servers.contains(server)
-        || (!project_counts
+        || (selected.is_none()
             && resolved.excluded.iter().any(|entry| {
                 entry.server == *server && entry.scopes.contains(&DenialScope::Project)
             }));
@@ -2229,42 +2394,29 @@ fn opens_at_next_start(
     })
 }
 
-/// The servers that the approved settings of the yard's project add to its next start. Empty
-/// when those settings cannot be had: they can only add servers, so a name the lists already
-/// open stays open. The same project is read once for all of its yards.
-fn servers_of_the_next_start(
-    paths: &SandyardPaths,
-    yard: &YardId,
-    cache: &mut BTreeMap<PathBuf, Vec<AllowedServer>>,
-) -> Vec<AllowedServer> {
-    let Some(root) = crate::yards::recorded_root(paths, yard) else {
-        return Vec::new();
-    };
-    if let Some(servers) = cache.get(&root) {
-        return servers.clone();
-    }
-    let servers = crate::yards::identify_project(&root)
-        .and_then(|project| crate::project_settings::capture(paths, &project))
+/// The settings can only add servers. When they cannot be read, count only the other lists.
+fn approved_servers(paths: &SandyardPaths, project: &ProjectIdentity) -> Vec<AllowedServer> {
+    crate::project_settings::capture(paths, project)
         .ok()
         .flatten()
         .map(|approved| approved.settings.allowed_servers)
-        .unwrap_or_default();
-    cache.insert(root, servers.clone());
-    servers
+        .unwrap_or_default()
 }
 
-/// Whether the exclusion of `server` stands in the yard now, as the next start of the yard reads
-/// it. False when the file of the yard cannot be read.
-pub(crate) fn yard_exclusion_stands(
+/// For a global answer, read the recorded project once for all its yards.
+fn servers_of_the_next_start<'a>(
     paths: &SandyardPaths,
     yard: &YardId,
-    server: &AllowedServer,
-) -> bool {
-    open_denials_yard_dir_optional(paths, yard)
-        .ok()
-        .flatten()
-        .and_then(|(path, fd)| read_yard_denials_locked(&fd, &path).ok())
-        .is_some_and(|set| set.contains(server))
+    cache: &'a mut BTreeMap<PathBuf, Vec<AllowedServer>>,
+) -> &'a [AllowedServer] {
+    let Some(root) = crate::yards::recorded_root(paths, yard) else {
+        return &[];
+    };
+    cache.entry(root).or_insert_with_key(|root| {
+        crate::yards::identify_project(root)
+            .map(|project| approved_servers(paths, &project))
+            .unwrap_or_default()
+    })
 }
 
 /// Resolves and verifies `<data_base>/denials` (`0700`, no symlinks below the XDG data prefix).
@@ -2274,6 +2426,37 @@ fn open_denials_root(
     paths: &SandyardPaths,
     create: bool,
 ) -> SandyardResult<Option<(PathBuf, File)>> {
+    let Some((real_sandyard, sandyard_fd)) = open_data_root(paths, create)? else {
+        return Ok(None);
+    };
+    let denials_path = real_sandyard.join(DENIALS_DIR_NAME);
+    let denials_fd = match child(&sandyard_fd, Path::new(DENIALS_DIR_NAME)) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            ensure_private_dir(&denials_path)?;
+            child(&sandyard_fd, Path::new(DENIALS_DIR_NAME))
+                .map_err(error)
+                .map_err(at(&denials_path))?
+        }
+        Err(e) => return Err(at(&denials_path)(error(e))),
+    };
+    let dm = denials_fd
+        .metadata()
+        .map_err(error)
+        .map_err(at(&denials_path))?;
+    if !dm.is_dir() {
+        return Err(at(&denials_path)(refuse("expected directory")));
+    }
+    private(&denials_fd).map_err(at(&denials_path))?;
+    Ok(Some((denials_path, denials_fd)))
+}
+
+/// The other part of [`open_denials_root`]: the folder of Sandyard's data, which holds the folders
+/// of the yards and of the exclusions.
+fn open_data_root(paths: &SandyardPaths, create: bool) -> SandyardResult<Option<(PathBuf, File)>> {
     let Some(sandyard_data) = paths
         .yards_dir
         .parent()
@@ -2346,30 +2529,7 @@ fn open_denials_root(
             "others can write to the folder {real_sandyard:?}"
         ))));
     }
-
-    let denials_path = real_sandyard.join(DENIALS_DIR_NAME);
-    let denials_fd = match child(&sandyard_fd, Path::new(DENIALS_DIR_NAME)) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            ensure_private_dir(&denials_path)?;
-            child(&sandyard_fd, Path::new(DENIALS_DIR_NAME))
-                .map_err(error)
-                .map_err(at(&denials_path))?
-        }
-        Err(e) => return Err(at(&denials_path)(error(e))),
-    };
-    let dm = denials_fd
-        .metadata()
-        .map_err(error)
-        .map_err(at(&denials_path))?;
-    if !dm.is_dir() {
-        return Err(at(&denials_path)(refuse("expected directory")));
-    }
-    private(&denials_fd).map_err(at(&denials_path))?;
-    Ok(Some((denials_path, denials_fd)))
+    Ok(Some((real_sandyard, sandyard_fd)))
 }
 
 /// The store of the exclusions as `lock` holds it. Without a lock there is no store: the folder of
@@ -2386,6 +2546,10 @@ fn lock_denials_exclusive(
     create: bool,
 ) -> SandyardResult<Option<DenialsLock>> {
     let Some((dir_path, dir_fd)) = open_denials_root(paths, create)? else {
+        #[cfg(test)]
+        if let Some(hook) = NO_EXCLUSIONS_YET.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
         return Ok(None);
     };
     lock_denials(dir_path, dir_fd, false, DENIALS_LOCK_WAIT).map(Some)
@@ -2461,6 +2625,59 @@ fn lock_denials(
         dir_path,
         lock_file,
     })
+}
+
+/// What `allow` and `deny` hold while they change lists and exclusions. The lock of the exclusions
+/// is not enough: its folder is made only by the first exclusion, so before it there is nothing to
+/// lock. This one is on the folder of Sandyard's data, which is there before.
+#[must_use]
+pub(crate) enum RulesEdit {
+    Held(#[allow(dead_code)] File),
+    /// There is no folder of Sandyard's data, so there is no yard and no exclusion either.
+    NoData,
+    /// Another `allow` or `deny` still holds it.
+    Busy,
+}
+
+/// How long `deny` waits for another `allow` or `deny`. The owner may need the server closed now,
+/// so after that it goes on without the lock.
+pub(crate) const DENY_EDIT_WAIT: Duration = Duration::from_secs(3);
+
+/// Takes the lock of [`RulesEdit`] within `wait`. With `create`, a missing folder of Sandyard's data
+/// is made.
+pub(crate) fn lock_rules_edit(
+    paths: &SandyardPaths,
+    create: bool,
+    wait: Duration,
+) -> SandyardResult<RulesEdit> {
+    let Some((path, dir)) = open_data_root(paths, create)? else {
+        return Ok(RulesEdit::NoData);
+    };
+    let lock = File::open(pinned(&dir)).map_err(error).map_err(at(&path))?;
+    let until = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(RulesEdit::Held(lock)),
+            Err(TryLockError::Error(e)) => return Err(at(&path)(error(e))),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(RulesEdit::Busy),
+        }
+    }
+}
+
+/// `allow` is not urgent: it waits as for the exclusions, and refuses when the other command takes
+/// longer.
+fn lock_for_allow(paths: &SandyardPaths, create: bool) -> SandyardResult<RulesEdit> {
+    match lock_rules_edit(paths, create, DENIALS_LOCK_WAIT)? {
+        RulesEdit::Busy => Err(Refusal::new(
+            RefusalKind::YardBusy,
+            "Another `sandyard allow` or `sandyard deny` still changes the rules.",
+        )
+        .with_hint("Try again in a moment, or stop the other command of Sandyard.")),
+        edit => Ok(edit),
+    }
 }
 
 fn open_or_create_projects_denials_dir(lock: &DenialsLock) -> SandyardResult<(PathBuf, File)> {
@@ -2673,11 +2890,13 @@ fn read_yard_denials_locked(
     )
 }
 
-fn write_denial_set_locked(
+/// Prepare the exclusion file before changing a list, but publish it only after
+/// the list. With a full disk the yard can then keep inheriting the global list.
+fn write_denial_set_locked<'a>(
     locked_dir: &File,
     file: &Path,
     servers: &BTreeSet<AllowedServer>,
-    after_half: impl FnOnce() -> std::io::Result<()>,
+    write_list: impl FnOnce() -> SandyardResult<Option<&'a AllowedServer>>,
 ) -> SandyardResult<()> {
     let name = file
         .file_name()
@@ -2696,8 +2915,14 @@ fn write_denial_set_locked(
     };
     let mut bytes = serde_json::to_vec(&payload).map_err(internal)?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_RULES_FILE_BYTES {
+        return Err(at(file)(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("Exclusions would exceed {MAX_RULES_FILE_BYTES} bytes. The file is unchanged."),
+        )));
+    }
 
-    let replace = || {
+    let stage = || {
         let mut options = OpenOptions::new();
         let mut f = options
             .write(true)
@@ -2707,14 +2932,33 @@ fn write_denial_set_locked(
         f.set_permissions(Permissions::from_mode(0o600))?;
         let (first, second) = bytes.split_at(bytes.len() / 2);
         f.write_all(first)?;
-        after_half()?;
+        #[cfg(test)]
+        if FAIL_DENIAL_WRITE.replace(false) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         f.write_all(second)?;
-        f.sync_all()?;
-        fs::rename(&temp, pinned(locked_dir).join(name))
+        f.sync_all()
     };
-    if let Err(e) = replace() {
+    let unchanged = |e| internal(format!("{file:?} is unchanged: {e}"));
+    let written = stage().map_err(unchanged).and_then(|()| write_list());
+    let written = written.inspect_err(|_| {
         let _ = fs::remove_file(&temp);
-        return Err(internal(format!("{file:?} is unchanged: {e}")));
+    })?;
+    #[cfg(test)]
+    if FAIL_DENIAL_RENAME.replace(false) {
+        fs::remove_file(&temp).unwrap();
+    }
+    if let Err(e) = fs::rename(&temp, pinned(locked_dir).join(name)) {
+        let _ = fs::remove_file(&temp);
+        let mut refusal = unchanged(e);
+        if let Some(server) = written {
+            refusal.message = format!(
+                "{server} is on the list, but the exclusion still stands. {}",
+                refusal.message
+            );
+            refusal = refusal.with_hint("Correct the problem and run the same `allow` again.");
+        }
+        return Err(refusal);
     }
     if let Err(e) = locked_dir.sync_all() {
         eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
@@ -2732,18 +2976,22 @@ fn write_allowed_and_clear_yard_denial(
     locked_dir.lock().map_err(error)?;
     let yard_dir_path = layout.yard_rules_file.parent().unwrap_or(&layout.yard_dir);
     let mut yard_denials = read_yard_denials_locked(&locked_dir, yard_dir_path)?;
-    // The exclusion goes last: when the list cannot be changed, nothing is.
-    write_allowed_locked(
-        &locked_dir,
-        &layout.yard_rules_file,
-        server,
-        inherited,
-        Some(&layout.yard_id),
-        || Ok(()),
-    )?;
+    let list = || {
+        write_allowed_locked(
+            &locked_dir,
+            &layout.yard_rules_file,
+            server,
+            inherited,
+            Some(&layout.yard_id),
+            || Ok(()),
+        )?;
+        Ok(Some(server))
+    };
     if yard_denials.remove(server) {
         let denials_path = yard_dir_path.join(YARD_DENIALS_FILE);
-        write_denial_set_locked(&locked_dir, &denials_path, &yard_denials, || Ok(()))?;
+        write_denial_set_locked(&locked_dir, &denials_path, &yard_denials, list)?;
+    } else {
+        list()?;
     }
     Ok(())
 }
@@ -2969,6 +3217,47 @@ mod unit_tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
 
+    #[test]
+    fn generated_server_edits_round_trip_comments_and_limits() {
+        let mut inputs = crate::generated::Inputs::new();
+        for _ in 0..128 {
+            let n = inputs.number();
+            let newline = inputs.pick(&["\n", "\r\n"]);
+            let list = inputs.pick(&[
+                "['old.example']",
+                "['old.example',]",
+                "[\n  'old.example', # keep, ]\n]",
+                "[\n    'old.example' # keep, ]\n]",
+                "[]",
+            ]);
+            let text = format!("# 界 {n}\nallowed_servers = {list}\n[limits]\nmemory = '512M'\n")
+                .replace('\n', newline);
+            inputs.case(&text);
+            let old = parse_rules_toml(&text).unwrap();
+            let port = inputs.pick(&[1, 79, 81, 443, 8443, 65535]);
+            inputs.case((&text, port));
+            let server = validate_listed_server(&format!("new{n}.example:{port}")).unwrap();
+            let (added, new_list) = add_server(&text, &server, None).unwrap();
+            assert!(!new_list);
+            let mut expected = old.clone();
+            expected.allowed_servers.push(server.clone());
+            expected.allowed_servers.sort();
+            assert_eq!(parse_rules_toml(&added).unwrap(), expected);
+            assert_eq!(
+                add_server(&added, &server, None).unwrap(),
+                (added.clone(), false)
+            );
+            let (removed, changed, _) = remove_server(&added, &server, None).unwrap();
+            assert!(changed);
+            assert_eq!(parse_rules_toml(&removed).unwrap(), old);
+            for line in text.lines() {
+                if let Some((_, comment)) = line.split_once('#') {
+                    assert!(removed.contains(&format!("#{comment}")), "{removed:?}");
+                }
+            }
+        }
+    }
+
     const HELPER_ENV_FILE: &str = "SANDYARD_TEST_MIDWRITE_RULES_FILE";
     const HELPER_ENV_TARGET: &str = "SANDYARD_TEST_MIDWRITE_TARGET";
 
@@ -3143,6 +3432,397 @@ mod unit_tests {
         }
     }
 
+    #[test]
+    fn a_failed_exclusion_write_leaves_the_inherited_list_alone() {
+        for scope in [DenialScope::Yard, DenialScope::Project, DenialScope::Global] {
+            let tmp =
+                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let paths = SandyardPaths::with_base(tmp.path());
+            let project = tmp.path().join("project");
+            fs::create_dir_all(project.join(".git/objects")).unwrap();
+            fs::create_dir_all(project.join(".git/refs")).unwrap();
+            fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            let id = crate::yards::identify_project(&project).unwrap();
+            let (stage, lock) = crate::yards::acquire_yard(&paths, &id, None, None).unwrap();
+            let yard = crate::yards::finalize_staging_yard(&stage).unwrap();
+            crate::yards::tests::release(lock);
+            let global = scope == DenialScope::Global;
+            let place = (!global).then_some(project.as_path());
+            let name = (scope == DenialScope::Yard).then_some(&yard.yard_id);
+            let host = "shop.example";
+            let allow = || run_allow_command(&paths, host, place, name, global);
+            let listed = || {
+                let file = if global {
+                    &paths.config_file
+                } else {
+                    &yard.yard_rules_file
+                };
+                fs::read_to_string(file).unwrap().contains(host)
+            };
+            let open = || {
+                let rules = Some(yard.yard_rules_file.as_path());
+                let eff =
+                    load_effective_rules(&paths, rules, None, &RunOverrides::default()).unwrap();
+                eff.rules
+                    .allowed_servers
+                    .contains(&validate_server_target(host).unwrap())
+            };
+            crate::control::run_deny_command(&paths, host, global, place, name).unwrap();
+            assert!(!yard.yard_rules_file.exists() && !paths.config_file.exists());
+
+            FAIL_DENIAL_WRITE.set(true);
+            let e = allow().unwrap_err();
+            assert!(
+                e.message.contains("No space left on device"),
+                "{scope:?}: {e}"
+            );
+            assert!(
+                !yard.yard_rules_file.exists() && !paths.config_file.exists(),
+                "{scope:?}"
+            );
+
+            // The second time the server is already on the list.
+            for _ in 0..2 {
+                FAIL_DENIAL_RENAME.set(true);
+                let e = allow().unwrap_err();
+                assert!(
+                    e.message.contains("No such file or directory"),
+                    "{scope:?}: {e}"
+                );
+                assert!(
+                    e.message.contains("shop.example:443 is on the list"),
+                    "{scope:?}: {e}"
+                );
+                assert!(
+                    e.message.contains("exclusion still stands"),
+                    "{scope:?}: {e}"
+                );
+                assert!(e.hint.unwrap().contains("run the same"), "{scope:?}");
+                assert!(listed() && !open(), "{scope:?}");
+            }
+            allow().unwrap();
+            assert!(listed() && open(), "{scope:?}");
+        }
+    }
+
+    /// `allow` and `deny` of the same server, of the same or of another width, where the second
+    /// begins while the first runs. That is also so when the first `deny` ever makes the folder of
+    /// the exclusions, and the first command stops there a moment. The second one waits, and the
+    /// end is what the second one says: a `deny` that answered is never undone, and a refused
+    /// `allow` writes nothing. Nowhere is the server listed while an exclusion keeps it closed.
+    #[test]
+    fn allow_and_deny_at_the_same_time_end_as_the_second_one_says() {
+        type Step = fn(&SandyardPaths, &Path) -> SandyardResult<()>;
+        const HOST: &str = "race.example";
+        let y1 = || YardId::new("y1").unwrap();
+        let allow_global: Step = |p, _| run_allow_command(p, HOST, None, None, true).map(drop);
+        let allow_project: Step =
+            |p, project| run_allow_command(p, HOST, Some(project), None, false).map(drop);
+        let allow_yard: Step = |p, project| {
+            let yard = YardId::new("y1").unwrap();
+            run_allow_command(p, HOST, Some(project), Some(&yard), false).map(drop)
+        };
+        let deny_global: Step = |p, _| crate::control::run_deny_command(p, HOST, true, None, None);
+        let deny_project: Step =
+            |p, project| crate::control::run_deny_command(p, HOST, false, Some(project), None);
+        // The first, the second, whether the server is open for the yard at the end, whether the
+        // second is refused, and whether the global list may still name it.
+        let cases: [(&str, Step, Step, bool, bool, bool); 8] = [
+            (
+                "allow --global, deny --global",
+                allow_global,
+                deny_global,
+                false,
+                false,
+                false,
+            ),
+            (
+                "deny --global, allow --global",
+                deny_global,
+                allow_global,
+                true,
+                false,
+                true,
+            ),
+            (
+                "allow --yard, deny --global",
+                allow_yard,
+                deny_global,
+                false,
+                false,
+                false,
+            ),
+            (
+                "deny --global, allow --yard",
+                deny_global,
+                allow_yard,
+                false,
+                true,
+                false,
+            ),
+            (
+                "allow --yard, deny",
+                allow_yard,
+                deny_project,
+                false,
+                false,
+                false,
+            ),
+            (
+                "deny, allow --yard",
+                deny_project,
+                allow_yard,
+                false,
+                true,
+                false,
+            ),
+            (
+                "allow, deny --global",
+                allow_project,
+                deny_global,
+                false,
+                false,
+                false,
+            ),
+            (
+                "allow --global, deny",
+                allow_global,
+                deny_project,
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (what, first, second, open, refused, global_may_list) in cases {
+            let tmp =
+                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let paths = SandyardPaths::with_base(tmp.path());
+            let project = tmp.path().join("project");
+            fs::create_dir_all(project.join(".git/objects")).unwrap();
+            fs::create_dir_all(project.join(".git/refs")).unwrap();
+            fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.config_file,
+                "allowed_servers = [\"steady.example\"]\n",
+            )
+            .unwrap();
+            fs::set_permissions(&paths.config_file, Permissions::from_mode(0o600)).unwrap();
+            let id = crate::yards::identify_project(&project).unwrap();
+            let (stage, lock) = crate::yards::acquire_yard(&paths, &id, None, Some(&y1())).unwrap();
+            let yard = crate::yards::finalize_staging_yard(&stage).unwrap();
+            drop(lock);
+            assert!(
+                open_denials_root(&paths, false).unwrap().is_none(),
+                "{what}"
+            );
+
+            let later = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (to_later, place, base) = (later.clone(), project.clone(), paths.clone());
+            NO_EXCLUSIONS_YET.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let run = std::thread::spawn(move || second(&base, &place));
+                    *to_later.lock().unwrap() = Some(run);
+                    // Without a lock the second one would be through by now.
+                    std::thread::sleep(Duration::from_millis(200));
+                }));
+            });
+            first(&paths, &project).unwrap_or_else(|e| panic!("{what}: {e}"));
+            NO_EXCLUSIONS_YET.with(|hook| hook.borrow_mut().take());
+            let run = later.lock().unwrap().take();
+            let answer = run
+                .unwrap_or_else(|| panic!("{what}: the second did not run"))
+                .join();
+            let answer = answer.unwrap();
+            assert_eq!(answer.is_err(), refused, "{what}: {answer:?}");
+
+            let server = validate_server_target(HOST).unwrap();
+            let names = |file: &Path| {
+                let text = fs::read_to_string(file).unwrap_or_default();
+                parse_rules_toml(&text)
+                    .unwrap()
+                    .allowed_servers
+                    .contains(&server)
+            };
+            let rules = Some(&*yard.yard_rules_file);
+            let eff = load_effective_rules(&paths, rules, None, &RunOverrides::default()).unwrap();
+            assert_eq!(eff.rules.allowed_servers.contains(&server), open, "{what}");
+            if !open {
+                assert!(!names(&yard.yard_rules_file), "{what}: listed in the yard");
+                if !global_may_list {
+                    assert!(!names(&paths.config_file), "{what}: listed for all");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dash_commands_in_the_wider_exclusion_refusal() {
+        let server = validate_server_target("shop.example").unwrap();
+        let yard = YardId::new("-demo").unwrap();
+        let err = refuse_wider_exclusion_for_yard(&server, &yard, true, false);
+        printed::check_dash_commands(&err.message, 1);
+    }
+
+    /// A `deny` waits only a moment for another command that holds the lock, and then closes the
+    /// server all the same.
+    #[test]
+    fn deny_closes_the_server_also_when_another_command_holds_the_rules() {
+        let tmp =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        fs::write(&paths.config_file, "allowed_servers = [\"held.example\"]\n").unwrap();
+        fs::set_permissions(&paths.config_file, Permissions::from_mode(0o600)).unwrap();
+        let RulesEdit::Held(held) = lock_rules_edit(&paths, true, Duration::ZERO).unwrap() else {
+            panic!("nobody else has this folder");
+        };
+        assert!(matches!(
+            lock_rules_edit(&paths, true, Duration::ZERO).unwrap(),
+            RulesEdit::Busy
+        ));
+        let began = Instant::now();
+        crate::control::run_deny_command(&paths, "held.example", true, None, None).unwrap();
+        assert!(began.elapsed() >= DENY_EDIT_WAIT, "{:?}", began.elapsed());
+        let text = fs::read_to_string(&paths.config_file).unwrap();
+        let server = validate_server_target("held.example").unwrap();
+        assert!(
+            !parse_rules_toml(&text)
+                .unwrap()
+                .allowed_servers
+                .contains(&server)
+        );
+        let lock = lock_denials_exclusive(&paths, false).unwrap();
+        assert!(
+            read_denials_store(lock.as_ref())
+                .unwrap()
+                .global
+                .contains(&server)
+        );
+        // Closing the file is not enough: a program that another test starts at this moment has a
+        // copy of it until it runs, and the lock stays as long. Here a copy is always there.
+        let copy = held.try_clone().unwrap();
+        held.unlock().unwrap();
+        assert!(matches!(
+            lock_rules_edit(&paths, false, Duration::ZERO).unwrap(),
+            RulesEdit::Held(_)
+        ));
+        drop(copy);
+    }
+
+    /// While another command holds the rules, `deny` first closes the server in the running yards
+    /// and then waits. They hear it once more after the exclusion is stored, because the other
+    /// command could have opened it again. The control: that second time comes after the wait.
+    #[test]
+    fn deny_closes_the_server_in_running_yards_before_it_waits_for_the_rules() {
+        use crate::control::{ControlListener, ControlRequest, ControlResponse};
+        let tmp =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        fs::write(&paths.config_file, "allowed_servers = [\"held.example\"]\n").unwrap();
+        fs::set_permissions(&paths.config_file, Permissions::from_mode(0o600)).unwrap();
+        let run = crate::types::RunId::new("run-1").unwrap();
+        let mut listener = ControlListener::bind(&paths, &run).unwrap();
+        let held = lock_rules_edit(&paths, true, Duration::ZERO).unwrap();
+        assert!(matches!(held, RulesEdit::Held(_)));
+        let server = validate_server_target("held.example").unwrap();
+        let stored = || {
+            let lock = lock_denials_exclusive(&paths, false).unwrap();
+            read_denials_store(lock.as_ref())
+                .unwrap()
+                .global
+                .contains(&server)
+        };
+        let began = Instant::now();
+        let deny_paths = paths.clone();
+        let deny = std::thread::spawn(move || {
+            crate::control::run_deny_command(&deny_paths, "held.example", true, None, None)
+        });
+        let mut heard = Vec::new();
+        loop {
+            if let Some((client, request)) = listener.try_accept().unwrap() {
+                let deny = ControlRequest::Deny {
+                    server: server.clone(),
+                };
+                assert_eq!(request, deny);
+                heard.push((began.elapsed(), stored()));
+                client.reply(&ControlResponse::Ok { cut: 1 });
+            } else if deny.is_finished() {
+                break;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        deny.join().unwrap().unwrap();
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(heard[0].0 < DENY_EDIT_WAIT / 2 && !heard[0].1, "{heard:?}");
+        assert!(heard[1].0 >= DENY_EDIT_WAIT && heard[1].1, "{heard:?}");
+        assert!(stored());
+        drop(held);
+    }
+
+    /// A run that answers `deny` before the wait and has ended by the second time keeps its
+    /// answer: a run that could not write the line to its full log is named, with
+    /// `yard-not-confirmed`. The control: a run that cut a connection lets `deny` succeed. Both
+    /// times the exclusion is stored.
+    #[test]
+    fn deny_keeps_what_a_run_answered_before_it_waited_for_the_rules() {
+        use crate::control::{ControlListener, ControlResponse};
+        for refused in [true, false] {
+            let tmp =
+                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let paths = SandyardPaths::with_base(tmp.path());
+            ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+            fs::write(&paths.config_file, "allowed_servers = [\"held.example\"]\n").unwrap();
+            fs::set_permissions(&paths.config_file, Permissions::from_mode(0o600)).unwrap();
+            let run = crate::types::RunId::new("run-1").unwrap();
+            let mut listener = ControlListener::bind(&paths, &run).unwrap();
+            let held = lock_rules_edit(&paths, true, Duration::ZERO).unwrap();
+            assert!(matches!(held, RulesEdit::Held(_)));
+            let deny_paths = paths.clone();
+            let deny = std::thread::spawn(move || {
+                crate::control::run_deny_command(&deny_paths, "held.example", true, None, None)
+            });
+            let end = Instant::now() + DENY_EDIT_WAIT / 2;
+            let client = loop {
+                if let Some((client, _)) = listener.try_accept().unwrap() {
+                    break client;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "the run did not hear the deny before the wait"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            client.reply(&match refused {
+                true => ControlResponse::Refused {
+                    refusal: internal("The log is full."),
+                },
+                false => ControlResponse::Ok { cut: 1 },
+            });
+            // The run ends, and its socket goes with it, before the lock is free.
+            drop(listener);
+            drop(held);
+            let answer = deny.join().unwrap();
+            if refused {
+                let e = answer.unwrap_err();
+                assert_eq!(e.code, "yard-not-confirmed", "{e:?}");
+                assert!(e.message.contains("run run-1 (The log is full)"), "{e:?}");
+            } else {
+                answer.unwrap();
+            }
+            let server = validate_server_target("held.example").unwrap();
+            let lock = lock_denials_exclusive(&paths, false).unwrap();
+            assert!(
+                read_denials_store(lock.as_ref())
+                    .unwrap()
+                    .global
+                    .contains(&server)
+            );
+        }
+    }
+
     /// What the owner does between both exchanges is newer than the edit that is going back, so
     /// it stays: a removal, a link, or a file that cannot be read. The command asks to be run
     /// again.
@@ -3293,14 +3973,23 @@ mod unit_tests {
     /// cannot be read and one whose file has been removed stay at the other name, and are named.
     #[test]
     fn no_save_between_the_exchanges_is_deleted() {
-        let text = |n: u32| format!("allowed_servers = [\"old.example\"]\n# save {n}\n");
         let added = validate_server_target("new.example").unwrap();
         let listed = validate_server_target("old.example").unwrap();
-        for (is_allow, case) in [true, false]
-            .into_iter()
-            .flat_map(|is_allow| ["last", "unreadable", "removed"].map(|case| (is_allow, case)))
-        {
+        for (is_allow, case) in [true, false].into_iter().flat_map(|is_allow| {
+            ["last", "unreadable", "removed", "equal", "metadata"].map(|case| (is_allow, case))
+        }) {
             let what = format!("allow: {is_allow}, {case}");
+            let text = move |n: u32| {
+                if (case, n) == ("equal", 3) || (case, n) == ("metadata", 2) {
+                    let servers = if is_allow {
+                        "\"old.example\", \"new.example\""
+                    } else {
+                        ""
+                    };
+                    return format!("allowed_servers = [{servers}]\n# save 0\n");
+                }
+                format!("allowed_servers = [\"old.example\"]\n# save {n}\n")
+            };
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("config.toml");
             let kept = tmp.path().join(".config.toml.kept");
@@ -3330,8 +4019,16 @@ mod unit_tests {
                     if case == "removed" {
                         return fs::remove_file(&at).unwrap();
                     }
+                    if case == "equal" || case == "metadata" {
+                        let last = if case == "equal" { 3 } else { 2 };
+                        assert_eq!(fs::read_to_string(&at).unwrap(), text(last));
+                    }
                     again(2, 0o600);
-                    let mode = if case == "last" { 0o600 } else { 0o000 };
+                    if case == "metadata" {
+                        FAIL_STAGED_LOOK.set(true);
+                        return;
+                    }
+                    let mode = if case == "unreadable" { 0o000 } else { 0o600 };
                     BETWEEN.with(|hook| {
                         *hook.borrow_mut() = Some(Box::new(move || again(3, mode)));
                     });
@@ -3345,6 +4042,7 @@ mod unit_tests {
             fs::set_permissions(&kept, Permissions::from_mode(0o600)).unwrap();
             let (live, aside) = match case {
                 "removed" => (None, text(1)),
+                "metadata" => (Some(text(1)), text(2)),
                 _ => (Some(text(2)), text(3)),
             };
             assert_eq!(fs::read_to_string(&path).ok(), live, "{what}");
@@ -3355,6 +4053,182 @@ mod unit_tests {
                 assert!(refusal.message.starts_with(&named), "{what}: {refusal}");
             }
         }
+    }
+
+    #[test]
+    fn a_failed_lookup_does_not_claim_a_saved_version_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let kept = tmp.path().join(".config.toml.kept");
+        let dir = File::open(tmp.path()).unwrap();
+        let rights = |mode| dir.set_permissions(Permissions::from_mode(mode)).unwrap();
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
+        refuse_kept(&dir, &file).unwrap();
+        rights(0o600);
+        let result = refuse_kept(&dir, &file);
+        rights(0o700);
+        let e = result.unwrap_err();
+        assert_eq!(e.kind, RefusalKind::UnsafeFolder);
+        assert!(e.message.contains(&format!("{kept:?}")), "{e}");
+        assert!(e.message.contains(&denied), "{e}");
+        assert!(!e.message.contains("another version"), "{e}");
+        assert!(e.hint.is_none(), "{e}");
+        assert!(!kept.try_exists().unwrap());
+        refuse_kept(&dir, &file).unwrap();
+    }
+
+    #[test]
+    fn launch_kept_warnings_cover_global_yard_both_neither_and_lookup_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        let yard_dir = paths.yards_dir.join("yard-1");
+        fs::create_dir_all(&yard_dir).unwrap();
+        let yard_rules = yard_dir.join("rules.toml");
+        let global_kept = paths.config_file.with_file_name(".config.toml.kept");
+        let yard_kept = yard_rules.with_file_name(".rules.toml.kept");
+
+        // Neither path has a `.kept` file.
+        assert!(kept_warnings(&paths, Some(&yard_rules)).is_empty());
+
+        // Global `.kept` only.
+        fs::write(&global_kept, "allowed_servers = []\n").unwrap();
+        let warnings = kept_warnings(&paths, Some(&yard_rules));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!("{global_kept:?}")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains(&format!("{:?}", paths.config_file)),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("Compare it with"), "{warnings:?}");
+        assert!(warnings[0].contains("move "), "{warnings:?}");
+
+        // Both global and yard `.kept`.
+        fs::write(&yard_kept, "allowed_servers = []\n").unwrap();
+        let warnings = kept_warnings(&paths, Some(&yard_rules));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!("{global_kept:?}")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains(&format!("{yard_kept:?}")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains(&format!("{yard_rules:?}")),
+            "{warnings:?}"
+        );
+
+        // Yard `.kept` only.
+        fs::remove_file(&global_kept).unwrap();
+        let warnings = kept_warnings(&paths, Some(&yard_rules));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!("{yard_kept:?}")),
+            "{warnings:?}"
+        );
+        fs::remove_file(&yard_kept).unwrap();
+
+        // Lookup error (unsearchable directory) is distinguished from an existing `.kept` file.
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
+        let config_dir = paths.config_file.parent().unwrap();
+        fs::set_permissions(config_dir, Permissions::from_mode(0o600)).unwrap();
+        let warnings = kept_warnings(&paths, Some(&yard_rules));
+        fs::set_permissions(config_dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!("{global_kept:?}")),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains(&denied), "{warnings:?}");
+        assert!(!warnings[0].contains("another version"), "{warnings:?}");
+        assert!(!warnings[0].contains("Compare it with"), "{warnings:?}");
+
+        // A directory at `.kept` is described as a directory, not another version of the rules.
+        fs::create_dir(&global_kept).unwrap();
+        let warnings = kept_warnings(&paths, Some(&yard_rules));
+        fs::remove_dir(&global_kept).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("directory"), "{warnings:?}");
+        assert!(!warnings[0].contains("another version"), "{warnings:?}");
+        assert!(!warnings[0].contains("Compare it with"), "{warnings:?}");
+    }
+
+    #[test]
+    fn kept_warning_does_not_wait_on_held_lock_or_advise_moving_on_open_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        let config_dir = paths.config_file.parent().unwrap();
+        fs::create_dir_all(config_dir).unwrap();
+        let global_kept = paths.config_file.with_file_name(".config.toml.kept");
+        fs::write(&global_kept, "allowed_servers = []\n").unwrap();
+
+        // When the folder lock is held, emit no warning and do not wait at all.
+        let held = File::open(config_dir).unwrap();
+        held.lock().unwrap();
+        let began = Instant::now();
+        let warnings = kept_warnings(&paths, None);
+        let elapsed = began.elapsed();
+        drop(held);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "kept_warnings waited {elapsed:?} while lock was held"
+        );
+
+        // When `.kept` is visible via search permission (0o100) but the folder cannot be opened to
+        // check the lock, advise rechecking rather than moving the file.
+        fs::set_permissions(config_dir, Permissions::from_mode(0o100)).unwrap();
+        let warnings = kept_warnings(&paths, None);
+        fs::set_permissions(config_dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Recheck after any rules edit finishes"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("move "), "{warnings:?}");
+        assert!(!warnings[0].contains("Compare it with"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_failed_cleanup_names_the_saved_version_and_the_system_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let kept = tmp.path().join(".config.toml.kept");
+        let dir = File::open(tmp.path()).unwrap();
+        fs::write(&kept, "old").unwrap();
+        let finish = || end_exchange(&dir, &file, Ok(true), Some("old"), "new", None);
+        dir.set_permissions(Permissions::from_mode(0o500)).unwrap();
+        let result = finish();
+        dir.set_permissions(Permissions::from_mode(0o700)).unwrap();
+        let e = result.unwrap_err();
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
+        let named = format!("{kept:?} is another version");
+        assert!(e.message.contains(&named), "{e}");
+        assert!(e.message.contains(&denied), "{e}");
+        assert!(e.hint.unwrap().contains("Compare it with"));
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "old");
+        finish().unwrap();
+        assert!(!kept.try_exists().unwrap());
+    }
+
+    #[test]
+    fn a_kept_file_already_removed_counts_as_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let kept = tmp.path().join(".config.toml.kept");
+        let dir = File::open(tmp.path()).unwrap();
+        fs::write(&kept, "old").unwrap();
+        end_exchange_with_remove(&dir, &file, Ok(true), Some("old"), "new", None, |path| {
+            fs::remove_file(path).unwrap();
+            fs::remove_file(path)
+        })
+        .unwrap();
+        assert!(!kept.try_exists().unwrap());
     }
 
     /// After each end of the exchange only one text may go from the other name. A folder in which
@@ -3374,7 +4248,8 @@ mod unit_tests {
         for (what, placed, ours) in ends {
             for text in ["old", "new", "of the owner", ""] {
                 fs::write(&kept, text).unwrap();
-                let end = end_exchange(&dir, &path, placed(), Some("old"), "new");
+                let staged = File::open(&kept).unwrap();
+                let end = end_exchange(&dir, &path, placed(), Some("old"), "new", Some(&staged));
                 assert_eq!(kept.exists(), text != ours, "{what}: {text:?}");
                 let kind = end.err().map(|refusal| refusal.kind);
                 let expected = match (text == ours, what) {

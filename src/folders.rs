@@ -68,6 +68,16 @@ fn check_owner(m: &Metadata, uid: u32) -> SandyardResult<()> {
     Ok(())
 }
 
+/// The data folder itself has to belong to this user, even when root owns its parent.
+pub(crate) fn owned_folder(dir: &Path, m: &Metadata) -> SandyardResult<()> {
+    owned(m).map_err(|_| Untrusted::Owner(m.uid()).refusal(dir))
+}
+
+/// The same check as in `trusted`, for a folder we already have open.
+pub(crate) fn trusted_parent(dir: &Path, m: &Metadata, next: Option<u32>) -> SandyardResult<()> {
+    settled(euid(), m.uid(), m.gid(), m.mode(), next).map_err(|why| why.refusal(dir))
+}
+
 pub(crate) fn pinned(fd: &impl AsRawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
@@ -284,10 +294,32 @@ pub(crate) fn open_in_root(root: &File, path: &Path) -> io::Result<File> {
 /// Decides whether only the owner and root can write to a file or folder. In a folder it is
 /// enough if others cannot exchange the next part of the path, which belongs to `next`.
 pub(crate) fn only_ours(m: &Metadata, next: Option<u32>) -> bool {
-    settled(euid(), m.uid(), m.gid(), m.mode(), next)
+    settled(euid(), m.uid(), m.gid(), m.mode(), next).is_ok()
 }
 
-fn settled(uid: u32, owner: u32, group: u32, mode: u32, next: Option<u32>) -> bool {
+enum Untrusted {
+    Writable,
+    Owner(u32),
+}
+
+impl Untrusted {
+    fn refusal(self, dir: &Path) -> Refusal {
+        match self {
+            Self::Writable => refuse(format!("others can write to the folder {dir:?}")),
+            Self::Owner(owner) => refuse(format!(
+                "the owner {owner} can change the permissions of the folder {dir:?}"
+            )),
+        }
+    }
+}
+
+fn settled(
+    uid: u32,
+    owner: u32,
+    group: u32,
+    mode: u32,
+    next: Option<u32>,
+) -> Result<(), Untrusted> {
     let ours = |id| id == 0 || id == uid;
     // Ubuntu and Arch make a private group with the same number for each user, and Ubuntu's
     // folders are often writable for it. Whoever an administrator adds there has this access
@@ -295,7 +327,13 @@ fn settled(uid: u32, owner: u32, group: u32, mode: u32, next: Option<u32>) -> bo
     // owner or an administrator can add. Any other group counts as others.
     let others = if group == uid { 0o002 } else { 0o022 };
     let sticky = mode & 0o1000 != 0 && next.is_some_and(ours);
-    ours(owner) && (mode & others == 0 || sticky)
+    if mode & others != 0 && !sticky {
+        Err(Untrusted::Writable)
+    } else if !ours(owner) {
+        Err(Untrusted::Owner(owner))
+    } else {
+        Ok(())
+    }
 }
 
 /// Resolves the links of a path that lies outside the reach of an agent. Checks every folder
@@ -305,10 +343,7 @@ pub(crate) fn trusted(path: &Path) -> SandyardResult<PathBuf> {
     fs::canonicalize(path).map_err(error)?;
     let check = |dir: &Path, next: Option<u32>| {
         let m = dir.metadata().map_err(error)?;
-        if !only_ours(&m, next) {
-            return Err(refuse(format!("others can write to the folder {dir:?}")));
-        }
-        Ok(())
+        settled(euid(), m.uid(), m.gid(), m.mode(), next).map_err(|why| why.refusal(dir))
     };
     let parts = |p: &Path| -> Vec<_> { p.iter().rev().map(OsStr::to_owned).collect() };
     let mut rest = parts(&std::path::absolute(path).map_err(error)?);
@@ -512,9 +547,8 @@ fn writable(f: &File, m: &Metadata) -> SandyardResult<()> {
     {
         if e.raw_os_error() == Some(libc::EROFS) && m.ino() == 256 && m.mode() & 0o400 == 0 {
             let path = fs::read_link(pinned(f)).map_err(error)?;
-            let quoted = crate::escape::shell_name(path.as_os_str().as_bytes());
             return Err(refuse(format!(
-                "Unreadable read-only subvolume {path:?}. After checking the path, remove it with sudo btrfs subvolume delete -- {quoted}"
+                "Unreadable read-only subvolume {path:?}. Ask the administrator to look inside it before removing it."
             )));
         }
         return Err(error(e));
@@ -709,6 +743,26 @@ fn may_write(f: &File) -> io::Result<()> {
     }
 }
 
+/// Whether this process may run the file behind `path`, as the system decides: by owner, group,
+/// access list and the mount.
+pub(crate) fn may_run(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the NUL-terminated path is live for this call, which only answers.
+    let answer =
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) };
+    match answer {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether Linux would start this file, as Git asks it before a hook.
+pub(crate) fn may_start(path: &Path) -> io::Result<bool> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the NUL-terminated path is live for this call, which only answers.
+    Ok(unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+}
+
 /// Whether [`remove_child`] would work. This changes nothing. It cannot see what is in a folder that
 /// nobody may read.
 pub(crate) fn check_removal(parent: &File, name: &Path) -> SandyardResult<()> {
@@ -797,6 +851,17 @@ pub(crate) mod tests {
     thread_local! {
         /// The disks that this thread would have waited for.
         pub(crate) static NOTED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    #[test]
+    fn a_file_without_the_right_to_run_cannot_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("hook");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        for (mode, expected) in [(0o600, false), (0o700, true)] {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            assert_eq!(may_start(&path).unwrap(), expected, "{mode:o}");
+        }
     }
 
     #[test]
@@ -973,8 +1038,26 @@ pub(crate) mod tests {
             (false, root, root, 0o1777, None),
         ] {
             let case = format!("{owner}:{group} {mode:o} {next:?}");
-            assert_eq!(settled(me, owner, group, mode, next), ok, "{case}");
+            assert_eq!(settled(me, owner, group, mode, next).is_ok(), ok, "{case}");
         }
+    }
+
+    #[test]
+    fn trusted_owner_only_refusal_names_the_owner() {
+        let message = |group, mode, next| {
+            let why = settled(1000, 1001, group, mode, next).unwrap_err();
+            let refusal = why.refusal(Path::new("/some/folder"));
+            assert_eq!(refusal.kind, RefusalKind::UnsafeFolder);
+            refusal.message
+        };
+        let owner = "the owner 1001 can change the permissions of the folder \"/some/folder\"";
+        let writable = "others can write to the folder \"/some/folder\"";
+        assert_eq!(message(1001, 0o755, Some(1000)), owner);
+        assert_eq!(message(1001, 0o777, Some(1000)), writable);
+        assert_eq!(message(1000, 0o775, None), owner);
+        assert_eq!(message(1001, 0o775, None), writable);
+        assert_eq!(message(1001, 0o1777, Some(1000)), owner);
+        assert_eq!(message(1001, 0o1777, Some(1001)), writable);
     }
 
     #[test]

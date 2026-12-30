@@ -476,6 +476,110 @@
         "schema_version",
         "event",
         "time",
+        "key",
+        "host",
+        "path",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "key_outcome_unknown"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "key": {
+          "$ref": "#/$defs/other_text"
+        },
+        "host": {
+          "$ref": "#/$defs/name_text"
+        },
+        "path": {
+          "$ref": "#/$defs/other_text"
+        },
+        "reason": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "server",
+        "path",
+        "outcome",
+        "body_bytes",
+        "reason",
+        "place"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "model_used"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "server": {
+          "$ref": "#/$defs/other_text"
+        },
+        "path": {
+          "$ref": "#/$defs/other_text"
+        },
+        "outcome": {
+          "enum": ["sent", "refused", "broken-off"]
+        },
+        "body_bytes": {
+          "$ref": "#/$defs/u64"
+        },
+        "reason": {
+          "$ref": "#/$defs/nullable_other_text"
+        },
+        "place": {
+          "$ref": "#/$defs/nullable_other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
+        "server"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event": {
+          "const": "model_off"
+        },
+        "time": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "server": {
+          "$ref": "#/$defs/other_text"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event",
+        "time",
         "decision",
         "repository",
         "reference",

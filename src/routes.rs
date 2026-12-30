@@ -17,6 +17,9 @@
 //! this run and this key, and the project's grant and the binding of the key as they are stored
 //! now. It sends the request over HTTPS that it has verified itself, and nothing else.
 //!
+//! The model route, `model.sandyard.internal`, is served by [`crate::model::serve`] in a process of
+//! its own, which has no other route.
+//!
 //! What a run has is its plan ([`RoutePlan`]): the routes, the variables that tell the agent
 //! about them, and the servers that only a key route may reach. The plan is made in the same way
 //! by the launcher, which prints the variables, and by the supervisor, which starts the yard
@@ -41,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::escape::escape_untrusted;
 use crate::keys;
+use crate::model::serve::{ModelRoute, Service};
 use crate::presets;
 use crate::push;
 use crate::push::guard::{GitRoute, GitState};
@@ -48,7 +52,8 @@ use crate::terminal::{receive_files, send_files};
 use crate::types::{
     AllowedServer, ConnectionDecision, EventSource, KeyBinding, LogEvent, PresetKind,
     ProjectIdentity, Refusal, RefusalKind, RouteRoleArgs, Rules, RunId, SandyardPaths,
-    SandyardResult, StartAccess, StoredKey, Timestamp, ToldKey, ToldPush, ToldRoutes, YardId,
+    SandyardResult, StartAccess, StoredKey, Timestamp, ToldKey, ToldModel, ToldPush, ToldRoutes,
+    YardId,
 };
 
 /// The ending of every route name. `.internal` is reserved for private use and never exists on
@@ -60,6 +65,19 @@ pub const ROUTE_PORT: u16 = 80;
 pub const GIT_ROUTE: &str = "git.sandyard.internal";
 /// The pull-request route of a yard with pushing (Part 4).
 pub const PULLS_ROUTE: &str = "pulls.sandyard.internal";
+/// The route to the model server of the owner.
+pub const MODEL_ROUTE: &str = "model.sandyard.internal";
+/// Environment variable given to a raw command when `--model-server` is active.
+pub const MODEL_URL_ENV: &str = "SANDYARD_MODEL_URL";
+/// Refusal hint prefix when a yard's guaranteed memory is too small for a model server.
+pub(crate) const MODEL_MEMORY_HINT_PREFIX: &str =
+    "Raise `memory` under `[shared]` in `~/.config/sandyard/config.toml`";
+/// Dedicated hint when a named model server lists multiple models and `--model` was omitted, so
+/// preview can preserve this refusal without substring matching on error messages.
+pub(crate) const MODEL_AMBIGUOUS_HINT: &str = "Pass `--model ID` to pick one model for this run.";
+/// Dedicated hint prefix when `--model` names an ID not listed on the chosen model server.
+pub(crate) const MODEL_UNKNOWN_HINT_PREFIX: &str =
+    "Choose one of the listed models with `--model ID`";
 /// The ending of every key route (Part 3): `NAME.key.sandyard.internal`.
 pub const KEY_ROUTE_DOMAIN: &str = "key.sandyard.internal";
 /// The beginning of the two variables of a key route: `SANDYARD_KEY_NAME` holds the placeholder,
@@ -142,6 +160,8 @@ pub enum RouteKind {
         /// of them, nor one of the addresses that the computer has itself.
         own_addresses: Vec<IpAddr>,
     },
+    /// `model.sandyard.internal`, served by [`crate::model::serve`]. It is alone in its process.
+    Model(ModelRoute),
     /// Only in a test build: answers every request with a fixed text, and holds nothing.
     #[cfg(any(test, debug_assertions))]
     Text { text: String },
@@ -169,6 +189,26 @@ pub struct PresetKeyRoute {
     pub header: String,
 }
 
+/// Non-secret metadata for an active `--model-server` route.
+/// Never stores any real server key or the run's placeholder value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetModelRoute {
+    pub server: String,
+    /// The server program, as the owner named it.
+    pub program: crate::model::ModelProgram,
+    pub address: String,
+    pub place: crate::model::ModelPlace,
+    pub certificate_sha256: String,
+    pub models: Vec<String>,
+    pub selected_model: Option<String>,
+    pub max_request_bytes: usize,
+    /// The version of the server with which this combination passed the real-task trial. None in a
+    /// private trial build that tries another combination.
+    pub passed_with: Option<&'static str>,
+    pub url: String,
+    pub closed_servers: Vec<AllowedServer>,
+}
+
 /// The routes of one run, and what follows from them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutePlan {
@@ -176,13 +216,18 @@ pub struct RoutePlan {
     /// The variables that the agent gets for its routes. They are part of the list that the
     /// starter expects, and nothing else may be there.
     pub variables: Vec<(String, String)>,
-    /// Servers that this run reaches only through a key route (F69). They are taken out of the
-    /// list of nono and of the filter, whatever the rules say.
+    /// Servers that this run reaches only through a key route (F69), or that stay closed for
+    /// pushing (F78) or a model server (F182). They are taken out of the list of nono and of the
+    /// filter, whatever the rules say.
     pub bound_servers: Vec<AllowedServer>,
     /// The resolved pushing target (including its GitHub App ID and repository/installation IDs).
     pub pushing_target: Option<push::github::PushTarget>,
     /// The key route serving the run's preset model API host, if one is bound.
     pub preset_key: Option<PresetKeyRoute>,
+    /// The active `--model-server` route, if this run was started with `--model-server`.
+    pub preset_model: Option<PresetModelRoute>,
+    /// Per-run stand-in key given to a preset using `--model-server` (never the real server key).
+    pub model_placeholder: Option<Placeholder>,
     /// What each name of `--skip-key` does in this run.
     pub skipped: Vec<(String, SkippedKey)>,
     /// The header of each key route, in the order of the key routes.
@@ -204,6 +249,16 @@ impl RoutePlan {
     /// The key route serving the run's preset model API host, if one is bound.
     pub fn preset_key(&self) -> Option<&PresetKeyRoute> {
         self.preset_key.as_ref()
+    }
+
+    /// The active `--model-server` route metadata, if any.
+    pub fn model_route(&self) -> Option<&PresetModelRoute> {
+        self.preset_model.as_ref()
+    }
+
+    /// The run's ephemeral stand-in key for [`Self::model_route`], if a preset uses it.
+    pub fn model_placeholder(&self) -> Option<&str> {
+        self.model_placeholder.as_ref().map(Placeholder::as_str)
     }
 
     /// The run's ephemeral placeholder for [`Self::preset_key`], if active.
@@ -260,13 +315,27 @@ impl RoutePlan {
                 app_id: target.app_id,
                 generation: target.generation,
             }),
+            model: self.preset_model.as_ref().map(|model| ToldModel {
+                server: model.server.clone(),
+                program: model.program,
+                address: model.address.clone(),
+                certificate_sha256: model.certificate_sha256.clone(),
+                models: model.models.clone(),
+                closed_servers: model.closed_servers.clone(),
+            }),
         }
     }
 
     /// Refuses when this plan of the supervisor is not the one that the owner was told.
     pub fn check_told(&self, told: &ToldRoutes) -> SandyardResult<()> {
-        if self.told() == *told {
+        let ours = self.told();
+        if ours == *told {
             return Ok(());
+        }
+        if let Some(model) = &told.model
+            && ours.model.as_ref() != Some(model)
+        {
+            return Err(crate::model::changed_while_starting(&model.server));
         }
         Err(Refusal::new(
             RefusalKind::YardBusy,
@@ -322,7 +391,12 @@ impl ToldRoutes {
         let of_pushing = |s: &AllowedServer| {
             self.push.is_some() && PUSHING_CLOSED.contains(&(s.host.as_str(), s.port))
         };
-        let bound = |s: &&AllowedServer| of_a_key(s) || of_pushing(s);
+        let of_model = |s: &AllowedServer| {
+            self.model
+                .as_ref()
+                .is_some_and(|model| model.closed_servers.contains(s))
+        };
+        let bound = |s: &&AllowedServer| of_a_key(s) || of_pushing(s) || of_model(s);
         servers.iter().filter(|s| !bound(s)).cloned().collect()
     }
 }
@@ -397,11 +471,14 @@ pub fn plan_project_routes(
     preset: Option<PresetKind>,
     skip_keys: &[String],
 ) -> SandyardResult<RoutePlan> {
-    plan_routes_of_start(paths, project, yard, rules, preset, skip_keys, false)
+    plan_routes_of_start(
+        paths, project, yard, rules, preset, skip_keys, false, None, None,
+    )
 }
 
 /// The same for a yard that may be a new one, which takes no pushing over from an earlier yard with
-/// its name.
+/// its name, and optionally attaches a per-run `--model-server` route.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_routes_of_start(
     paths: &SandyardPaths,
     project: &ProjectIdentity,
@@ -410,10 +487,25 @@ pub(crate) fn plan_routes_of_start(
     preset: Option<PresetKind>,
     skip_keys: &[String],
     is_new: bool,
+    model_server: Option<&str>,
+    model: Option<&str>,
 ) -> SandyardResult<RoutePlan> {
     let mut plan = RoutePlan::default();
     let grant_id = &project.grant_id;
-    let run_keys = keys_of_run(paths, grant_id, rules, preset, skip_keys, &mut plan.skipped)?;
+    let closed_preset_servers = match (model_server, preset) {
+        (Some(_), Some(kind)) => presets::model_server_closed_servers(kind)?,
+        _ => Vec::new(),
+    };
+    let key_preset = model_server.is_none().then_some(preset).flatten();
+    let run_keys = keys_of_run(
+        paths,
+        grant_id,
+        rules,
+        key_preset,
+        skip_keys,
+        &closed_preset_servers,
+        &mut plan.skipped,
+    )?;
     for binding in &run_keys {
         if rules.allowed_servers.contains(&server_of(binding)) {
             add_key_route(paths, grant_id, yard, rules, binding, &mut plan)?;
@@ -423,8 +515,23 @@ pub(crate) fn plan_routes_of_start(
         attach_push_routes(&mut plan, paths, &project.project_id, yard, target)?;
     }
     #[cfg(any(test, debug_assertions))]
-    test_routes(paths, &mut plan)?;
-    if let Some(kind) = preset {
+    {
+        test_routes(paths, &mut plan)?;
+        if model_server.is_none() {
+            test_model(paths, rules, &mut plan)?;
+        }
+    }
+    if let Some(server_name) = model_server {
+        attach_model_route(
+            paths,
+            rules,
+            preset,
+            server_name,
+            model,
+            closed_preset_servers,
+            &mut plan,
+        )?;
+    } else if let Some(kind) = preset {
         attach_preset_key_route(paths, grant_id, yard, rules, kind, &run_keys, &mut plan)?;
     }
     Ok(plan)
@@ -440,9 +547,194 @@ pub fn plan_told_routes(
     preset: Option<PresetKind>,
     access: &StartAccess,
 ) -> SandyardResult<RoutePlan> {
-    let plan = plan_project_routes(paths, project, yard, rules, preset, &access.skip_keys)?;
+    let plan = plan_routes_of_start(
+        paths,
+        project,
+        yard,
+        rules,
+        preset,
+        &access.skip_keys,
+        false,
+        access.model_server.as_deref(),
+        access.model.as_deref(),
+    )?;
     plan.check_told(&access.routes)?;
     Ok(plan)
+}
+
+fn model_lines_for_preset(preset: Option<PresetKind>) -> Vec<String> {
+    let mut lines: Vec<String> = match preset {
+        Some(PresetKind::Claude) => crate::model::tables::PAIRS
+            .iter()
+            .filter(|pair| pair.line.contains("/v1/messages"))
+            .map(|pair| pair.line.to_owned())
+            .collect(),
+        Some(PresetKind::Codex) => crate::model::tables::PAIRS
+            .iter()
+            .filter(|pair| pair.line.contains("/v1/responses"))
+            .map(|pair| pair.line.to_owned())
+            .collect(),
+        _ => crate::model::tables::lines(),
+    };
+    lines.dedup();
+    lines
+}
+
+fn unknown_model_hint(server_name: &str) -> String {
+    if crate::model::validate_new_model_name(server_name).is_ok() {
+        format!(
+            "{MODEL_UNKNOWN_HINT_PREFIX}, or update the server with \
+             `sandyard model add {server_name} ... --model ID`."
+        )
+    } else {
+        format!(
+            "{MODEL_UNKNOWN_HINT_PREFIX}. {}",
+            crate::printed::model_add_hint(server_name, String::new())
+        )
+    }
+}
+
+/// Attaches the `--model-server` route for this one run, closing all cloud and sign-in servers of
+/// `preset`, verifying the model selection, passed-combination gate, and guaranteed memory limit.
+fn attach_model_route(
+    paths: &SandyardPaths,
+    rules: &Rules,
+    preset: Option<PresetKind>,
+    server_name: &str,
+    requested_model: Option<&str>,
+    closed_servers: Vec<AllowedServer>,
+    plan: &mut RoutePlan,
+) -> SandyardResult<()> {
+    let server = crate::model::load_model_server_checked(paths, server_name)?;
+    let (selected_models, selected_model) = match requested_model {
+        Some(id) => {
+            crate::model::validate_model_id(id)?;
+            if !server.models().iter().any(|m| m == id) {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidRules,
+                    format!(
+                        "Model `{}` is not listed on model server `{}` (available: {}).",
+                        escape_untrusted(id.as_bytes(), 64),
+                        server.name(),
+                        server.models().join(", "),
+                    ),
+                )
+                .with_hint(unknown_model_hint(server.name())));
+            }
+            (vec![id.to_owned()], Some(id.to_owned()))
+        }
+        None => {
+            if preset.is_some() && server.models().len() != 1 {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    format!(
+                        "Model server `{}` lists more than one model ({}), so Sandyard cannot \
+                         choose one for this agent.",
+                        server.name(),
+                        server.models().join(", "),
+                    ),
+                )
+                .with_hint(MODEL_AMBIGUOUS_HINT));
+            }
+            let sole = (server.models().len() == 1).then(|| server.models()[0].clone());
+            (server.models().to_vec(), sole)
+        }
+    };
+    let status = presets::check_model_combination(paths, preset, &server, &selected_models)?;
+    let guaranteed = rules.limits.guaranteed();
+    let store = crate::model::serve::store(guaranteed);
+    let route = ModelRoute {
+        paths: paths.clone(),
+        server: server.name().to_owned(),
+        program: server.program(),
+        address: server.address(),
+        certificate_sha256: server.certificate_sha256().to_owned(),
+        models: selected_models.clone(),
+        max_tokens: 32_000,
+        lines: model_lines_for_preset(preset),
+        store,
+        times: crate::model::serve::Times::default(),
+    };
+    let limits = route.limits().map_err(|_| {
+        let min_guaranteed = crate::model::serve::min_guaranteed_bytes();
+        let min_guaranteed_mib = min_guaranteed.div_ceil(1024 * 1024);
+        let min_shared_mib =
+            (min_guaranteed * crate::types::GUARANTEED_PARTS).div_ceil(1024 * 1024);
+        Refusal::new(
+            RefusalKind::LimitsNotEnforced,
+            format!(
+                "This yard has only {} MiB of guaranteed memory, which leaves {} MiB for \
+                 model-server requests; a yard with a model server needs at least \
+                 {min_guaranteed_mib} MiB of guaranteed memory (by default at least \
+                 {min_shared_mib}MiB of shared memory for all yards together).",
+                guaranteed >> 20,
+                store >> 20,
+            ),
+        )
+        .with_hint(format!(
+            "{MODEL_MEMORY_HINT_PREFIX} (for example 1280MiB), or start this yard with \
+             `--guarantee-memory`."
+        ))
+    })?;
+
+    for closed in &closed_servers {
+        if !plan.bound_servers.contains(closed) {
+            plan.bound_servers.push(closed.clone());
+        }
+    }
+    let url = format!("http://{MODEL_ROUTE}");
+    let mut placeholder = None;
+    if let Some(kind) = preset {
+        let model_id = selected_model.as_deref().ok_or_else(|| {
+            internal("A preset model route was planned without a model ID.".to_owned())
+        })?;
+        let token = Placeholder::new(MODEL_ROUTE)?;
+        let extra_vars = presets::model_route_env(kind, &url, model_id, token.as_str())?;
+        for (var_name, var_value) in extra_vars {
+            if plan.variables.iter().any(|(other, _)| other == &var_name) {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidRules,
+                    format!(
+                        "The model server route gives the variable {var_name} twice. Remove the \
+                         conflicting route or key."
+                    ),
+                ));
+            }
+            plan.variables.push((var_name, var_value));
+        }
+        placeholder = Some(token);
+    } else {
+        if plan
+            .variables
+            .iter()
+            .any(|(other, _)| other == MODEL_URL_ENV)
+        {
+            return Err(Refusal::new(
+                RefusalKind::InvalidRules,
+                format!("The model server route gives the variable {MODEL_URL_ENV} twice."),
+            ));
+        }
+        plan.variables.push((MODEL_URL_ENV.to_owned(), url.clone()));
+    }
+    plan.add(MODEL_ROUTE, RouteKind::Model(route))?;
+    plan.model_placeholder = placeholder;
+    plan.preset_model = Some(PresetModelRoute {
+        server: server.name().to_owned(),
+        program: server.program(),
+        address: server.address().to_string(),
+        place: server.place(),
+        certificate_sha256: server.certificate_sha256().to_owned(),
+        models: selected_models,
+        selected_model,
+        max_request_bytes: limits.bytes,
+        passed_with: match status {
+            presets::ModelCombinationStatus::Passed(version) => Some(version),
+            presets::ModelCombinationStatus::TrialBuild => None,
+        },
+        url,
+        closed_servers,
+    });
+    Ok(())
 }
 
 /// Only in a test build: the routes of the file `test-routes` beside the owner's `config.toml`.
@@ -490,6 +782,44 @@ fn test_routes(paths: &SandyardPaths, plan: &mut RoutePlan) -> SandyardResult<()
         )?;
     }
     Ok(())
+}
+
+/// Only in a test build: the model route of the file `test-model` beside the owner's `config.toml`.
+/// Its one line is `SERVER MODEL...`: a server of the owner's list, and the models that the run may
+/// use. The agent gets `SANDYARD_TEST_MODEL_URL`. A test build is not optimized, so a very large
+/// request gets more time. A release build never reads this file.
+#[cfg(any(test, debug_assertions))]
+fn test_model(paths: &SandyardPaths, rules: &Rules, plan: &mut RoutePlan) -> SandyardResult<()> {
+    let file = paths.config_file.with_file_name("test-model");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(internal(format!("The test model cannot be read: {e}."))),
+    };
+    let mut words = text.split_whitespace().map(str::to_owned);
+    let name = words.next().unwrap_or_default();
+    let server = crate::model::load_model_server(paths, &name)?;
+    let route = ModelRoute {
+        paths: paths.clone(),
+        server: name,
+        program: server.program(),
+        address: server.address(),
+        certificate_sha256: server.certificate_sha256().to_owned(),
+        models: words.collect(),
+        max_tokens: 32_000,
+        lines: crate::model::tables::lines(),
+        store: crate::model::serve::store(rules.limits.guaranteed()),
+        times: crate::model::serve::Times {
+            check: Duration::from_secs(300),
+            place: Duration::from_secs(300),
+            ..Default::default()
+        },
+    };
+    plan.variables.push((
+        "SANDYARD_TEST_MODEL_URL".to_owned(),
+        format!("http://{MODEL_ROUTE}"),
+    ));
+    plan.add(MODEL_ROUTE, RouteKind::Model(route))
 }
 
 // ---------------------------------------------------------------------------
@@ -580,11 +910,14 @@ pub fn spawn_route_process(
         .stdout(OwnedFd::from(routes_end))
         .stderr(Stdio::null())
         .process_group(0);
-    // The Git, pull-request, and key routes read a secret at each use.
+    // The Git, pull-request, key, and model routes read a secret at each use.
     let reads_secrets = |r: &Route| {
         matches!(
             r.kind,
-            RouteKind::Git { .. } | RouteKind::Pulls(..) | RouteKind::Key { .. }
+            RouteKind::Git { .. }
+                | RouteKind::Pulls(..)
+                | RouteKind::Key { .. }
+                | RouteKind::Model(..)
         )
     };
     if spec.routes.iter().any(reads_secrets) {
@@ -685,7 +1018,8 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
     );
     let prepared = prepare(args).and_then(|(spec, link, events)| {
         let guard = route_guard(&spec)?;
-        Ok((spec, link, events, guard))
+        let model = model_service(&spec)?;
+        Ok((spec, link, events, guard, model))
     });
     let line = match &prepared {
         Ok(_) => READY.to_vec(),
@@ -697,9 +1031,56 @@ pub fn run_route_role(args: &RouteRoleArgs) -> SandyardResult<()> {
     };
     let _ = told.write_all(&line);
     drop(told);
-    let (spec, link, events, _guard) = prepared?;
-    serve_link(&spec, &link, events);
+    let (spec, link, events, _guard, model) = prepared?;
+    match model {
+        Some(model) => serve_model_link(&model, &link, events),
+        None => serve_link(&spec, &link, events),
+    }
     Ok(())
+}
+
+/// The model route of a process that has nothing else.
+fn model_service(spec: &RouteSpec) -> SandyardResult<Option<Arc<Service>>> {
+    let is_model = |route: &Route| matches!(route.kind, RouteKind::Model(_));
+    match spec.routes.as_slice() {
+        [
+            Route {
+                name,
+                kind: RouteKind::Model(route),
+            },
+        ] if name == MODEL_ROUTE => Ok(Some(Arc::new(Service::new(route)?))),
+        routes if routes.iter().any(is_model) => Err(internal(
+            "The model route needs a process of its own.".to_owned(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// [`serve_link`] for the process of the model route.
+fn serve_model_link(model: &Arc<Service>, link: &UnixStream, events: File) {
+    let events = Arc::new(Mutex::new(events));
+    let mut name = [0u8; MAX_NAME];
+    loop {
+        let (size, [connection]) = match receive_files::<1>(link, &mut name) {
+            Ok(received) => received,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if &name[..size] != MODEL_ROUTE.as_bytes() {
+            continue;
+        }
+        let (log, busy) = (Arc::clone(&events), Arc::clone(&events));
+        let served = model.take(
+            UnixStream::from(connection),
+            move |event| write_event(&log, event),
+            move || {
+                write_event(&busy, &busy_event(MODEL_ROUTE));
+            },
+        );
+        if !served {
+            write_event(&events, &busy_event(MODEL_ROUTE));
+        }
+    }
 }
 
 /// Serves the connections that come over `link`, until its other end is closed.
@@ -753,6 +1134,11 @@ fn serve_link(spec: &RouteSpec, link: &UnixStream, events: File) {
             .spawn(move || {
                 serve(&route, git.as_deref(), connection, &for_lines);
                 done.fetch_sub(1, Ordering::SeqCst);
+                // Its place is free again, so a line that waits for the end of a minute holds
+                // none of them.
+                if let (RouteKind::Git { .. }, Some(git)) = (&route.kind, git.as_deref()) {
+                    push::guard::log_held_back(git, &|event| write_event(&for_lines, event));
+                }
             });
         // The service has no room for another thread just now, for example because the agent
         // has all its processes: this one connection ends unanswered, and the next may be served.
@@ -789,6 +1175,7 @@ fn route_guard(spec: &RouteSpec) -> SandyardResult<Option<crate::upgrade::Guard>
         let paths = match &route.kind {
             RouteKind::Git { paths, .. } | RouteKind::Key { paths, .. } => paths,
             RouteKind::Pulls(pr) => &pr.paths,
+            RouteKind::Model(model) => &model.paths,
             #[cfg(any(test, debug_assertions))]
             RouteKind::Text { .. } => continue,
         };
@@ -822,7 +1209,7 @@ fn prepare(args: &RouteRoleArgs) -> SandyardResult<(RouteSpec, UnixStream, File)
             RouteKind::Pulls(pr) => {
                 push::github::parse_repository_slug(&pr.repository)?;
             }
-            RouteKind::Key { .. } => {}
+            RouteKind::Key { .. } | RouteKind::Model(_) => {}
             #[cfg(any(test, debug_assertions))]
             RouteKind::Text { .. } => {}
         }
@@ -875,6 +1262,8 @@ fn serve(route: &Route, git: Option<&GitState>, connection: UnixStream, events: 
             serve_key(route, connection, events);
             Ok(())
         }
+        // Its process never comes here, see `run_route_role`.
+        (RouteKind::Model(_), _) => Err(internal("The model route is elsewhere.".to_owned())),
         #[cfg(any(test, debug_assertions))]
         (RouteKind::Text { text }, _) => answer_text(connection, text),
     };
@@ -902,7 +1291,7 @@ fn serve(route: &Route, git: Option<&GitState>, connection: UnixStream, events: 
             number: None,
             reason,
         }),
-        RouteKind::Key { .. } => None,
+        RouteKind::Key { .. } | RouteKind::Model(_) => None,
         #[cfg(any(test, debug_assertions))]
         RouteKind::Text { .. } => None,
     };
@@ -977,10 +1366,19 @@ fn wait_for_room(pipe: &File) -> bool {
 /// [`HEAD_TIME`]. Returns its first line.
 fn read_head(connection: &mut UnixStream) -> io::Result<String> {
     connection.set_read_timeout(Some(HEAD_TIME))?;
+    head_from(connection)
+}
+
+/// The end of a neighbour's child or another signal can interrupt a read with a time limit. That is no
+/// end of the request: without the rest of it, the yard would get a reset and not the refusal.
+fn head_from(connection: &mut impl Read) -> io::Result<String> {
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0u8; 4096];
     while head.len() < MAX_HEAD && !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let size = connection.read(&mut buffer)?;
+        let size = match connection.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
         if size == 0 {
             break;
         }
@@ -1082,7 +1480,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// The label of the route of the key `name`: `name` in small letters, with `-` for `_` and `.`.
 /// A name that gives no DNS label has no route.
-fn key_label(name: &str) -> SandyardResult<String> {
+pub(crate) fn key_label(name: &str) -> SandyardResult<String> {
     let label: String = name
         .chars()
         .map(|c| match c {
@@ -1110,7 +1508,7 @@ fn key_label(name: &str) -> SandyardResult<String> {
 
 /// The variable of the key `name`: `SANDYARD_KEY_` and the name in capitals, with `_` for `-` and
 /// `.`.
-fn key_variable(name: &str) -> String {
+pub(crate) fn key_variable(name: &str) -> String {
     let upper: String = name
         .chars()
         .map(|c| match c {
@@ -1184,6 +1582,7 @@ fn keys_of_run(
     rules: &Rules,
     preset: Option<PresetKind>,
     skip_keys: &[String],
+    closed_servers: &[AllowedServer],
     skipped: &mut Vec<(String, SkippedKey)>,
 ) -> SandyardResult<Vec<KeyBinding>> {
     let stored = keys::list_stored_keys(paths)?;
@@ -1205,8 +1604,8 @@ fn keys_of_run(
     let (mut found, mut left_out) = (Vec::new(), Vec::new());
     for key in stored {
         let server = server_of(&key.binding);
-        let matches =
-            rules.allowed_servers.contains(&server) || preset_server.as_ref() == Some(&server);
+        let matches = !closed_servers.contains(&server)
+            && (rules.allowed_servers.contains(&server) || preset_server.as_ref() == Some(&server));
         match key_use(&key, matches, grant_id, skip_keys) {
             KeyUse::None => (),
             KeyUse::Skipped => left_out.push(key.binding),
@@ -1295,7 +1694,8 @@ fn unassigned(paths: &SandyardPaths, name: &str) -> Refusal {
     let refusal = keys::unassigned_key_refusal(name);
     match keys::load_stored_key(paths, name).map_err(|stopped| stopped.hint) {
         Err(Some(finish)) => refusal.with_hint(format!(
-            "Its last update was interrupted. {finish} Or pass `--skip-key {name}` for one run."
+            "Its last update was interrupted. {finish} Or pass `{}` for one run.",
+            crate::printed::name_option("--skip-key", name)
         )),
         _ => refusal,
     }
@@ -1312,7 +1712,15 @@ pub(crate) fn server_of_preset_key(
     // Without a listed server, only the keys for the preset's server are left.
     let (no_list, skipped) = (Rules::default(), &mut Vec::new());
     let grant_id = &project.grant_id;
-    let keys = keys_of_run(paths, grant_id, &no_list, Some(preset), skip_keys, skipped)?;
+    let keys = keys_of_run(
+        paths,
+        grant_id,
+        &no_list,
+        Some(preset),
+        skip_keys,
+        &[],
+        skipped,
+    )?;
     Ok(match &*keys {
         [key] => Some(server_of(key)),
         _ => None,
@@ -1413,7 +1821,7 @@ fn check_planned_key(
 /// Why a key route did not put the key in. The code stands in the log and in the answer to the
 /// yard; nothing of the request or the server's answer does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyRefusal {
+pub(crate) enum KeyRefusal {
     /// The request is no plain HTTP/1.1 request that the route understands.
     Request,
     /// Its `Host` is not the route, or it names another server.
@@ -1441,6 +1849,9 @@ enum KeyRefusal {
     Redirect,
     /// The server's answer cannot be checked for the key (it is compressed) or not understood.
     Answer,
+    /// The request went out, wholly or in part, and no answer came that says what the server did
+    /// with it: the connection broke, or the server closed or waited too long before its answer.
+    Sent,
     /// The route itself failed.
     Internal,
 }
@@ -1461,13 +1872,16 @@ impl KeyRefusal {
             Self::Tls => "key-tls",
             Self::Redirect => "key-redirect",
             Self::Answer => "key-answer",
+            Self::Sent => "key-sent-unknown",
             Self::Internal => "key-internal",
         }
     }
 
     fn status(self) -> &'static str {
         match self {
-            Self::Server | Self::Tls | Self::Redirect | Self::Answer => "502 Bad Gateway",
+            Self::Server | Self::Tls | Self::Redirect | Self::Answer | Self::Sent => {
+                "502 Bad Gateway"
+            }
             Self::Internal | Self::Missing => "503 Service Unavailable",
             _ => "403 Forbidden",
         }
@@ -1517,12 +1931,26 @@ fn serve_key(route: &Route, mut connection: UnixStream, events: &Mutex<File>) {
             answer_refusal(connection, why);
         }
     };
+    // After the request went out the server may have done it, so nothing is refused any more.
+    // Its use is in the log already; this line only says what became of it.
+    let unknown = |connection: &mut UnixStream, path: &str, why: KeyRefusal| {
+        let event = LogEvent::KeyOutcomeUnknown {
+            time: Timestamp::now(),
+            key: key.clone(),
+            host: host.clone(),
+            path: path.to_owned(),
+            reason: why.code().to_owned(),
+        };
+        if write_event(events, &event) {
+            answer_unknown(connection, why);
+        }
+    };
     let request = match read_key_request(&mut connection) {
         Ok(request) => request,
         Err(why) => {
             refuse(&mut connection, NO_PATH, why);
             // The rest of a refused request may still come, a body that is too long for example.
-            return drain(&mut connection);
+            return drain(&connection, MAX_KEY_DRAIN, KEY_DRAIN_TIME);
         }
     };
     // First without the key: a request that is refused costs no connection.
@@ -1550,12 +1978,12 @@ fn serve_key(route: &Route, mut connection: UnixStream, events: &Mutex<File>) {
     let sent = server.write_all(&wire.0).and_then(|()| server.flush());
     drop(wire);
     if sent.is_err() {
-        return refuse(&mut connection, &prepared.path, KeyRefusal::Server);
+        return unknown(&mut connection, &prepared.path, KeyRefusal::Sent);
     }
     let masks = Masks::of(prepared.secret.as_bytes());
     drop(prepared.secret);
     if let Err(why) = pass_answer(&mut server, &mut connection, &masks, &request.method) {
-        refuse(&mut connection, &prepared.path, why);
+        unknown(&mut connection, &prepared.path, why);
     }
     let _ = connection.shutdown(std::net::Shutdown::Both);
 }
@@ -1574,13 +2002,13 @@ const KEY_DRAIN_TIME: Duration = Duration::from_secs(5);
 /// and what it still sends is read and thrown away, up to a bound. Otherwise the yard's unread
 /// bytes would turn the end of the connection into a reset, and the yard would never read the
 /// refusal.
-fn drain(connection: &mut UnixStream) {
+pub(crate) fn drain(mut connection: &UnixStream, most: usize, time: Duration) {
     let _ = connection.shutdown(std::net::Shutdown::Write);
     let started = Instant::now();
     let _ = connection.set_read_timeout(Some(Duration::from_secs(1)));
     let mut buffer = vec![0u8; 64 * 1024];
-    let mut left = MAX_KEY_DRAIN;
-    while left > 0 && started.elapsed() < KEY_DRAIN_TIME {
+    let mut left = most;
+    while left > 0 && started.elapsed() < time {
         let size = left.min(buffer.len());
         match connection.read(&mut buffer[..size]) {
             Ok(0) => break,
@@ -1592,7 +2020,7 @@ fn drain(connection: &mut UnixStream) {
 }
 
 /// Bytes that hold the key. They are overwritten when they are dropped, on every way out.
-struct KeyBytes(Vec<u8>);
+pub(crate) struct KeyBytes(pub(crate) Vec<u8>);
 
 impl Drop for KeyBytes {
     fn drop(&mut self) {
@@ -2171,6 +2599,8 @@ fn read_key_request(connection: &mut UnixStream) -> Result<KeyRequest, KeyRefusa
 struct Buffered<R> {
     inner: R,
     held: Vec<u8>,
+    /// The other side has ended its stream as it should. After an error it has not.
+    ended: bool,
 }
 
 impl<R: Read> Buffered<R> {
@@ -2178,15 +2608,19 @@ impl<R: Read> Buffered<R> {
         Self {
             inner,
             held: Vec::new(),
+            ended: false,
         }
     }
 
-    /// Reads more. `false` at the end or on an error.
+    /// Reads more. `false` at the end or on an error, and only the end sets `ended`.
     fn more(&mut self) -> bool {
         let mut buffer = [0u8; 16 * 1024];
         loop {
             match self.inner.read(&mut buffer) {
-                Ok(0) => return false,
+                Ok(0) => {
+                    self.ended = true;
+                    return false;
+                }
                 Ok(size) => {
                     self.held.extend_from_slice(&buffer[..size]);
                     return true;
@@ -2403,12 +2837,12 @@ fn key_tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
 /// Every form in which an answer could carry the key: the key itself, and its base64 and
 /// base64url forms at each of the three positions in a longer text. Each is masked with `*` of
 /// the same length, so that every length in the answer stays right.
-struct Masks {
+pub(crate) struct Masks {
     forms: Vec<Vec<u8>>,
 }
 
 impl Masks {
-    fn of(secret: &[u8]) -> Self {
+    pub(crate) fn of(secret: &[u8]) -> Self {
         let mut forms = vec![secret.to_vec()];
         for alphabet in [BASE64, BASE64_URL] {
             for offset in 0..3 {
@@ -2432,6 +2866,15 @@ impl Masks {
         }
         forms.retain(|form| !form.is_empty());
         Self { forms }
+    }
+
+    /// Whether `text` holds a form, in small or capital letters.
+    fn held_in_any_case(&self, text: &[u8]) -> bool {
+        let text = text.to_ascii_lowercase();
+        self.forms.iter().any(|form| {
+            let form = form.to_ascii_lowercase();
+            text.windows(form.len()).any(|part| part == form)
+        })
     }
 
     /// Masks each whole form in `text`.
@@ -2553,19 +2996,80 @@ enum Framing {
     UntilClose,
 }
 
+/// Names of headers that HTTP itself gives an answer (RFC 9110, 9111 and 9112, and those that
+/// every server sends), in small letters.
+const PROTOCOL_HEADERS: &[&str] = &[
+    "accept-ranges",
+    "age",
+    "allow",
+    "alt-svc",
+    "cache-control",
+    "connection",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-range",
+    "content-type",
+    "date",
+    "etag",
+    "expires",
+    "keep-alive",
+    "last-modified",
+    "location",
+    "pragma",
+    "proxy-authenticate",
+    "retry-after",
+    "server",
+    "set-cookie",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "vary",
+    "via",
+    "www-authenticate",
+];
+
+/// Whether the name of a header in an answer holds the key. A name is passed on in small letters,
+/// so it is checked in any case and never masked. A name of HTTP itself, whole, is none that a
+/// server made of the key: a very short key would otherwise refuse every answer.
+fn name_holds_key(masks: &Masks, name: &str) -> bool {
+    let of_http = PROTOCOL_HEADERS
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name));
+    !of_http && masks.held_in_any_case(name.as_bytes())
+}
+
+/// What became of an answer after its head was passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Passed {
+    Whole,
+    /// The server stopped before the end that it had named.
+    Cut,
+    /// The yard takes nothing more.
+    YardGone,
+}
+
 /// Reads the server's answer and passes it on to the yard, scrubbed of the key. A redirection,
 /// a change of protocol, or a compressed answer is refused before any of it is passed on.
 /// Returns a refusal only while nothing has been written to the yard.
-fn pass_answer(
-    server: &mut KeyServer,
-    yard: &mut UnixStream,
+pub(crate) fn pass_answer<Y: Write>(
+    server: &mut impl Read,
+    yard: &mut Y,
     masks: &Masks,
     method: &str,
-) -> Result<(), KeyRefusal> {
+) -> Result<Passed, KeyRefusal> {
     let mut reader = Buffered::new(server);
     let mut informational = 0;
     let (status, head) = loop {
-        let head = reader.head(MAX_HEAD).ok_or(KeyRefusal::Answer)?;
+        // A head that is too long, or whose first line is no status, is an answer that the route
+        // does not understand; a head that never ends is none.
+        let head = match reader.head(MAX_HEAD) {
+            Some(head) => head,
+            None if reader.held.len() > MAX_HEAD => return Err(KeyRefusal::Answer),
+            None => return Err(KeyRefusal::Sent),
+        };
         let status = answer_status(&head).ok_or(KeyRefusal::Answer)?;
         if status == 101 {
             return Err(KeyRefusal::Answer);
@@ -2590,6 +3094,9 @@ fn pass_answer(
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(KeyRefusal::Answer)?;
         if name.is_empty() || !name.bytes().all(is_token_byte) || line.contains(['\r', '\n']) {
+            return Err(KeyRefusal::Answer);
+        }
+        if name_holds_key(masks, name) {
             return Err(KeyRefusal::Answer);
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
@@ -2657,7 +3164,11 @@ fn pass_answer(
         Framing::Length(length) => {
             out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes())
         }
-        Framing::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+        // Where only the end of the connection ends the answer, the yard could not tell a broken
+        // answer from a whole one. In chunks it can: only a whole one gets the last chunk.
+        Framing::Chunked | Framing::UntilClose => {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n")
+        }
         Framing::None if no_body && method != "HEAD" => {
             out.extend_from_slice(b"Content-Length: 0\r\n")
         }
@@ -2666,11 +3177,11 @@ fn pass_answer(
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     // From here on the yard has an answer, and nothing more is refused: a cut answer ends.
     if yard.write_all(&out).is_err() {
-        return Ok(());
+        return Ok(Passed::YardGone);
     }
     let mut scrubber = Scrubber::new(masks);
-    let chunked = framing == Framing::Chunked;
-    let send = |yard: &mut UnixStream, data: Vec<u8>| -> bool {
+    let chunked = matches!(framing, Framing::Chunked | Framing::UntilClose);
+    let send = |yard: &mut Y, data: Vec<u8>| -> bool {
         if data.is_empty() {
             return true;
         }
@@ -2700,7 +3211,7 @@ fn pass_answer(
             let part: Vec<u8> = reader.held.drain(..take).collect();
             left -= take as u64;
             if !send(yard, scrubber.push(&part)) {
-                return Ok(());
+                return Ok(Passed::YardGone);
             }
         },
         Framing::Chunked => loop {
@@ -2721,7 +3232,7 @@ fn pass_answer(
                 let part: Vec<u8> = reader.held.drain(..take).collect();
                 left -= take;
                 if !send(yard, scrubber.push(&part)) {
-                    return Ok(());
+                    return Ok(Passed::YardGone);
                 }
             }
             if !ok || reader.exactly(2).as_deref() != Some(b"\r\n") {
@@ -2730,22 +3241,66 @@ fn pass_answer(
         },
         Framing::UntilClose => loop {
             if reader.held.is_empty() && !reader.more() {
-                break true;
+                break reader.ended;
             }
             let part = std::mem::take(&mut reader.held);
             if !send(yard, scrubber.push(&part)) {
-                return Ok(());
+                return Ok(Passed::YardGone);
             }
         },
     };
     // Scrub first, then cut: the held end is masked before the answer ends, whole or not.
     if !send(yard, scrubber.finish()) {
-        return Ok(());
+        return Ok(Passed::YardGone);
     }
-    if chunked && whole {
-        let _ = yard.write_all(b"0\r\n\r\n");
+    if !whole {
+        return Ok(Passed::Cut);
+    }
+    if chunked && yard.write_all(b"0\r\n\r\n").is_err() {
+        return Ok(Passed::YardGone);
+    }
+    Ok(Passed::Whole)
+}
+
+/// Limits what the kernel keeps for each direction of this connection. By itself it goes up to some
+/// MiB.
+pub(crate) fn set_buffers(socket: &TcpStream, bytes: usize) -> io::Result<()> {
+    let bytes = bytes as libc::c_int;
+    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        // SAFETY: the socket is open, and `bytes` is the one number that these options take.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const bytes).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+/// Whether this beginning of what a server says has more than informational answers
+/// (`100 Continue` and the like), so that [`pass_answer`] can decide about it. While it can still be
+/// one of those, it is none. Too much of them counts as an answer, which is refused then.
+pub(crate) fn answered(held: &[u8]) -> bool {
+    let mut rest = held;
+    while let Some(end) = rest.windows(4).position(|w| w == b"\r\n\r\n") {
+        match answer_status(&rest[..end]) {
+            Some(status) if (100..200).contains(&status) && status != 101 => {
+                rest = &rest[end + 4..];
+            }
+            _ => return true,
+        }
+    }
+    let informational = [b"HTTP/1.1 1", b"HTTP/1.0 1"]
+        .iter()
+        .any(|start| start.iter().zip(rest).all(|(a, b)| a == b));
+    !informational || held.len() > MAX_HEAD
 }
 
 /// The status of an answer's first line `HTTP/1.x NNN ...`.
@@ -2777,6 +3332,20 @@ fn answer_refusal(connection: &mut UnixStream, why: KeyRefusal) {
     let _ = connection.flush();
 }
 
+/// The answer to the yard after its request went out to the server: the route does not know what
+/// the server did with it.
+fn answer_unknown(connection: &mut UnixStream, why: KeyRefusal) {
+    let body = format!("sandyard: sent, outcome not known: {}\n", why.code());
+    let _ = write!(
+        connection,
+        "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        why.status(),
+        body.len()
+    );
+    let _ = connection.flush();
+}
+
 fn internal(message: String) -> Refusal {
     Refusal::new(RefusalKind::InternalError, message)
 }
@@ -2796,6 +3365,76 @@ fn route_test_project(dir: &std::path::Path) -> crate::types::ProjectIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dash_commands_for_an_interrupted_key_route() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let keys = keys::keys_dir_path(&paths).unwrap();
+        crate::folders::ensure_private_dir(&keys).unwrap();
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(keys.join(".pending.-demo"))
+            .unwrap();
+        let text = unassigned(&paths, "-demo").hint.unwrap();
+        assert!(text.contains("last update was interrupted"), "{text}");
+        crate::printed::check_dash_commands(&text, 3);
+    }
+
+    #[test]
+    fn generated_routes_keep_public_parameters_and_decode_names_once() {
+        use crate::generated::{Inputs, refused};
+
+        let mut inputs = Inputs::new();
+        for _ in 0..256 {
+            let n = inputs.number();
+            let key = format!("Box{}a{n}", inputs.pick(&['.', '-', '_']));
+            inputs.case(&key);
+            assert_eq!(key_label(&key).unwrap(), format!("box-a{n}"));
+            assert_eq!(key_variable(&key), format!("SANDYARD_KEY_BOX_A{n}"));
+            let bad = format!("{key}.");
+            inputs.case(&bad);
+            refused(
+                key_label(&bad).unwrap_err(),
+                RefusalKind::InvalidRules,
+                "has no route",
+            );
+
+            let byte = inputs.pick(b"ABCxyz019-_~");
+            let path = format!("/v1/%{byte:02X}{n}");
+            let keep = format!("page={n}");
+            let sep = inputs.pick(&[';', '&']);
+            let name = inputs.pick(&["KEY", "%61pi_key", "Token", "session"]);
+            let target = format!("{path}?{keep}{sep}{name}=made-up{sep}size=2");
+            inputs.case(&target);
+            assert_eq!(
+                decoded_path(&target).unwrap(),
+                format!("/v1/{}{n}", char::from(byte))
+            );
+            assert_eq!(
+                without_credentials(&target).unwrap(),
+                format!("{path}?{keep}{sep}size=2")
+            );
+            let request = format!("GET {target} HTTP/1.1");
+            let wire = format!("{request}\r\nX-Number: {n}\r\n\r\n");
+            inputs.case(&request);
+            assert_eq!(head_from(&mut wire.as_bytes()).unwrap(), request);
+            let header = format!("X-Number-{n}");
+            inputs.case(&header);
+            assert!(!dropped_request_header(&header, &[]));
+            assert!(dropped_request_header(
+                &header,
+                &[header.to_ascii_lowercase()]
+            ));
+
+            let bad = format!("/v1/{n}/{}", inputs.pick(&["%", "%0", "%zz", "a b", ".."]));
+            inputs.case(&bad);
+            assert!(decoded_path(&bad).is_none());
+        }
+    }
 
     const SECRET: &[u8] = b"sk-made-up-0123456789abcdefghijklmnopqrstuvwxyz-KEY";
 
@@ -2946,6 +3585,26 @@ mod tests {
     }
 
     #[test]
+    fn an_informational_answer_is_no_answer_yet() {
+        let go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+        let hints = "HTTP/1.0 103 Early Hints\r\nLink: </a>\r\n\r\n";
+        let whole = [go_on, hints, go_on].concat();
+        for end in 0..=whole.len() {
+            assert!(!answered(&whole.as_bytes()[..end]), "{end}");
+        }
+        for answer in ["HTTP/1.1 2", "HTTP/1.1 413 No\r\n\r\n", "HTTP/2", "no HTTP"] {
+            assert!(answered(answer.as_bytes()), "{answer}");
+            assert!(answered([&whole, answer].concat().as_bytes()), "{answer}");
+        }
+        // Another protocol is never spoken here.
+        assert!(answered(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"));
+        // Neither many of them nor one without an end can go on for ever.
+        assert!(answered(go_on.repeat(MAX_HEAD / 20).as_bytes()));
+        let endless = [b"HTTP/1.1 100 ", &[b'a'; MAX_HEAD][..]].concat();
+        assert!(answered(&endless));
+    }
+
+    #[test]
     fn every_header_that_can_carry_a_credential_is_dropped() {
         for name in [
             "Authorization",
@@ -2993,6 +3652,44 @@ mod tests {
         assert!(a.is(a.as_str().as_bytes()));
         assert!(!a.is(b.as_str().as_bytes()));
         assert!(!a.is(&a.as_str().as_bytes()[1..]));
+    }
+
+    /// Names that RFC 9110, 9111 and 9112 do not have count as holding a key, as any other.
+    #[test]
+    fn old_names_that_http_no_longer_has_are_checked_like_any_other() {
+        for name in ["Proxy-Connection", "Set-Cookie2", "Warning"] {
+            let masks = Masks::of(name.to_ascii_lowercase().as_bytes());
+            assert!(name_holds_key(&masks, name), "{name}");
+        }
+        // The control: a name of HTTP itself.
+        assert!(!name_holds_key(&Masks::of(b"date"), "Date"));
+    }
+
+    /// A name of HTTP itself, whole and in any case, does not count as holding a short key.
+    /// Every other name still does, also one that holds the name of HTTP with more around it.
+    #[test]
+    fn a_name_of_http_itself_holds_no_key() {
+        for key in [&b"date"[..], b"Connection", b"length", b"a"] {
+            let masks = Masks::of(key);
+            for name in [
+                "Date",
+                "DATE",
+                "connection",
+                "Content-Length",
+                "Server",
+                "Age",
+            ] {
+                assert!(!name_holds_key(&masks, name), "{name} {key:?}");
+            }
+        }
+        let masks = Masks::of(b"date");
+        for name in ["X-Date", "x-DATE-1", "Datex", "Update", "Dates"] {
+            assert!(name_holds_key(&masks, name), "{name}");
+        }
+        // The control: a long key in a name of its own is found in any case.
+        let masks = Masks::of(b"made-up-key-of-a-test-0123456789");
+        assert!(name_holds_key(&masks, "X-MADE-UP-KEY-OF-A-TEST-0123456789"));
+        assert!(!name_holds_key(&masks, "X-Request-Id"));
     }
 
     #[test]
@@ -3311,6 +4008,31 @@ mod tests {
     }
 
     #[test]
+    fn a_request_goes_on_after_an_interrupted_read() {
+        struct Pieces(Vec<io::Result<&'static [u8]>>);
+        impl Read for Pieces {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let mut piece = self.0.remove(0)?;
+                piece.read(buffer)
+            }
+        }
+        let interrupted = || Err(io::ErrorKind::Interrupted.into());
+        let mut request = Pieces(vec![
+            interrupted(),
+            Ok(b"GET / HT"),
+            interrupted(),
+            Ok(b"TP/1.1\r\n\r\n"),
+            Ok(b"never read"),
+        ]);
+        assert_eq!(head_from(&mut request).unwrap(), "GET / HTTP/1.1");
+        assert_eq!(request.0.len(), 1);
+        // The control: the end of the time is still an error.
+        let mut late = Pieces(vec![Ok(b"GET"), Err(io::ErrorKind::WouldBlock.into())]);
+        let error = head_from(&mut late).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn a_plan_takes_each_route_name_once_and_only_below_sandyard_internal() {
         let mut plan = RoutePlan::default();
         let git = || RouteKind::Git {
@@ -3437,5 +4159,22 @@ mod tests {
         drop(held);
         filter_end.shutdown(std::net::Shutdown::Both).unwrap();
         serving.join().unwrap();
+    }
+
+    #[test]
+    fn unknown_model_hint_asks_for_a_new_name_for_dash_server() {
+        let normal = unknown_model_hint("home");
+        assert!(normal.starts_with(MODEL_UNKNOWN_HINT_PREFIX), "{normal}");
+        assert!(
+            normal.contains("`sandyard model add home ... --model ID`"),
+            "{normal}"
+        );
+
+        let dash = unknown_model_hint("-demo");
+        assert!(dash.starts_with(MODEL_UNKNOWN_HINT_PREFIX), "{dash}");
+        assert!(!dash.contains("model add -demo"), "{dash}");
+        assert!(dash.contains("Choose a new name."), "{dash}");
+        assert!(dash.contains("`sandyard model rm -- -demo`"), "{dash}");
+        crate::printed::check_dash_commands(&dash, 2);
     }
 }

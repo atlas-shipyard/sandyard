@@ -8,11 +8,18 @@
 #   locked   the protected places.
 #   again    only for `again`: where the landing ended, and the agent's commits of it, each after its
 #            parents.
+#   locks    how many locks an interrupted delivery left behind, then their names.
 # and then the start of every Git command. Ends with 10 and the list of files at a conflict, with 11
 # when files are in the way, with 13 when the branch is open in another worktree, and with 14 when it is
 # not certain that only the agent's own changes come back, or when they do not fit.
 how=$1 new=$2 ref=$3 ours=$4 locked=$5 again=$6
-shift 6
+locks=$7
+shift 7
+while [ "$locks" -gt 0 ]; do
+    rm -f -- "$1" || exit 12
+    shift
+    locks=$((locks - 1))
+done
 git="$*"
 # The same Git with another list of files. The words begin with a clean environment.
 own="/usr/bin/env -i GIT_INDEX_FILE=/tmp/index ${git#/usr/bin/env -i }"

@@ -32,7 +32,7 @@ pub fn detect_run_mode(unattended_flag: bool, has_terminal: bool) -> RunMode {
 pub(crate) fn logout_warning(mode: RunMode) -> Option<String> {
     match mode {
         RunMode::Interactive => None,
-        RunMode::Unattended => warning_for(euid(), ask(LOGINCTL, euid())),
+        RunMode::Unattended | RunMode::WaitedFor => warning_for(euid(), ask(LOGINCTL, euid())),
     }
 }
 

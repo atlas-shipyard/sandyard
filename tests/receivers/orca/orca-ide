@@ -1,0 +1,201 @@
+#!/usr/bin/python3 -IB
+"""A stand-in for the command of Orca 1.4.316, for the tests of tools/orca/yard-task. It has the few commands that the script uses, with
+the answers that the real one gave in a throwaway machine, and it keeps everything in ~/orca:
+
+  state.json   the tasks, the terminals, and the mail of the coordinator
+  calls        each command that it got, one JSON line each
+  fault        written by a test: how it answers, one kind on each line, with how many times (see `fault`)
+
+The script sends no report. `send` is here to show that Orca refuses one from another terminal."""
+import contextlib, fcntl, json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+PLACE = Path(os.environ["HOME"]) / "orca"
+
+
+def reply(result):
+    print(json.dumps({"ok": True, "result": result}))
+    sys.exit(0)
+
+
+def refuse(code, message="refused by the stand-in"):
+    print(json.dumps({"ok": False, "error": {"code": code, "message": message}}))
+    sys.exit(1)
+
+
+def read(name):
+    try:
+        return (PLACE / name).read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def fault(about_a_task=False):
+    """How an Orca looks that starts anew, hangs or has lost the task. Some kinds are only for a question about a task, and wait for one."""
+    first, *later = read("fault").splitlines() or [""]
+    kind, _, times = first.partition(" ")
+    if not about_a_task and (kind in ("none", "not-found") or kind.startswith("status=")):
+        return None
+    if times:                           # only so many times
+        left = int(times) - 1
+        later = [f"{kind} {left}", *later] if left else later
+        (PLACE / "fault.new").write_text("\n".join(later))
+        (PLACE / "fault.new").replace(PLACE / "fault") if later else (PLACE / "fault").unlink()
+    if kind == "down":
+        refuse("runtime_unavailable")
+    if kind == "hang":
+        time.sleep(600)
+    if kind == "garbage":
+        print("Segmentation fault")
+        sys.exit(139 - 128)
+    if kind == "silent":
+        sys.exit(1)
+    if kind == "strange":
+        reply({"something": "else"})
+    if kind == "none":
+        reply({"dispatch": None})
+    if kind == "not-found":
+        refuse("task_not_found")
+    return kind
+
+
+class State:
+    """Read, changed and written by one of these at a time."""
+
+    def __enter__(self):
+        self.lock = open(PLACE / "lock", "w")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        try:
+            self.all = json.loads((PLACE / "state.json").read_text())
+        except FileNotFoundError:
+            self.all = {"tasks": {}, "dispatches": {}, "mail": [], "terminals": 0}
+        return self.all
+
+    def __exit__(self, kind, *_):
+        # Also when it ends with an answer, but not when it broke.
+        if kind in (None, SystemExit):
+            new = PLACE / "state.new"
+            new.write_text(json.dumps(self.all, indent=1))
+            new.replace(PLACE / "state.json")
+        self.lock.close()
+
+
+def terminal_create(given):
+    """A shell in a session of its own, which lives until somebody closes it. What is typed comes through a pipe with a name."""
+    with State() as state:
+        state["terminals"] += 1
+        handle = f"term_{state['terminals']}"
+    typed = PLACE / f"{handle}.typed"
+    os.mkfifo(typed)
+    with open(PLACE / f"{handle}.txt", "w") as out, open(typed, "r+b", buffering=0) as keys:
+        shell = subprocess.Popen(["/bin/sh"], cwd=given["worktree"].removeprefix("path:"), stdin=keys, stdout=out, stderr=out, start_new_session=True,
+                                 env={**os.environ, "ORCA_TERMINAL_HANDLE": handle})
+        keys.write(given.get("command", "").encode() + b"\n")
+    (PLACE / f"{handle}.pid").write_text(str(shell.pid))
+    reply({"terminal": {"handle": handle}})
+
+
+def terminal_send(given):
+    with open(PLACE / f"{given['terminal']}.typed", "r+b", buffering=0) as keys:
+        keys.write(given["text"].encode() + b"\n")
+    reply({})
+
+
+def terminal_read(given):
+    reply({"terminal": {"tail": read(f"{given['terminal']}.txt").splitlines()}})
+
+
+def terminal_close(given):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(int(read(f"{given['terminal']}.pid")), signal.SIGHUP)
+    reply({})
+
+
+def check(_):
+    with State() as state:
+        new = [mail for mail in state["mail"] if not mail.get("read")]
+        for mail in new:
+            mail["read"] = True
+        reply({"messages": new})
+
+
+def dispatch(given):
+    with State() as state:
+        old = [one for one in state["dispatches"].values() if one["task_id"] == given["task"]]
+        one = {"id": f"ctx_{len(state['dispatches']) + 1:04}", "task_id": given["task"], "status": "dispatched", "assignee_handle": given["to"],
+               "assignee_pane_key": None, "number": len(old)}
+        state["dispatches"][one["id"]] = one
+        reply({"dispatch": one})
+
+
+def dispatch_show(given):
+    kind = fault(about_a_task=True)
+    with State() as state:
+        found = [one for one in state["dispatches"].values() if one["task_id"] == given["task"]]
+        if kind.startswith("status="):  # the right dispatch, with this word
+            reply({"dispatch": {**max(found, key=lambda one: one["number"]), "status": kind.removeprefix("status=")}})
+        reply({"dispatch": max(found, key=lambda one: one["number"]) if found else None})
+
+
+def worker_stop(given):
+    with State() as state:
+        one = state["dispatches"][given["dispatch"]]
+        if one["status"] == "dispatched":
+            one["status"] = "failed"
+        reply({"processAction": "none", "status": one["status"]})
+
+
+def taken(given, body, me):
+    """What a report does. (ok, result or error code)"""
+    with State() as state:
+        one = state["dispatches"][given["dispatch-id"]]
+        mail = {"type": given["type"], "subject": given["subject"], "body": body, "dispatch": one["id"], "late": one["status"] != "dispatched"}
+        if one["status"] == "dispatched" and me != one["assignee_handle"]:
+            answer = False, "worker_identity_changed"
+            mail.update(type="status", subject="Rejected worker_done", body=f"Rejected worker_done. Original body: {body}")
+        else:
+            answer = True, {"messageId": f"msg_{len(state['mail']) + 1}"}
+            if one["status"] == "dispatched":
+                one["status"] = "completed" if given["outcome"] == "succeeded" else "failed"
+        state["mail"].append(mail)
+        return answer
+
+
+def send(given):
+    fault()
+    me = os.environ.get("ORCA_TERMINAL_HANDLE")
+    if not me:
+        refuse("no_active_sender_terminal")
+    body = Path(given["body-file"]).read_text()
+    ok, answer = taken(given, body, me)
+    reply(answer) if ok else refuse(answer)
+
+
+def main(words):
+    PLACE.mkdir(exist_ok=True)
+    with open(PLACE / "calls", "a") as file:
+        file.write(json.dumps({"at": time.time(), "words": words}) + "\n")
+    if words[-1:] == ["--json"]:
+        words = words[:-1]
+    group, command, rest = words[0], words[1], [word for word in words[2:] if word not in ("--keep-open", "--enter")]
+    given = {name.removeprefix("--"): value for name, value in zip(rest[::2], rest[1::2], strict=True)}
+    if command == "run-create":
+        with State() as state:
+            state["run"] = True
+            reply({"runId": "run_1"})
+    if command == "task-create":
+        with State() as state:
+            if not state.get("run"):
+                refuse("run_required")
+            task = f"task_{len(state['tasks']) + 1:04}"
+            state["tasks"][task] = given["spec"]
+            reply({"taskId": task})
+    if (group, command) == ("repo", "add"):
+        reply({})
+    commands = {("terminal", "create"): terminal_create, ("terminal", "send"): terminal_send, ("terminal", "read"): terminal_read,
+                ("terminal", "close"): terminal_close, ("orchestration", "check"): check, ("orchestration", "dispatch"): dispatch, ("orchestration", "dispatch-show"): dispatch_show,
+                ("orchestration", "worker-stop"): worker_stop, ("orchestration", "send"): send}
+    commands[group, command](given)
+
+
+main(sys.argv[1:])

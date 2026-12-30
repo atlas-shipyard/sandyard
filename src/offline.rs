@@ -9,8 +9,11 @@ use crate::{
     printed, service, terminal,
     types::*,
     wall,
+    work::{Part, Wait},
 };
 use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     env,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, Read, Write},
@@ -18,6 +21,7 @@ use std::{
     os::{
         fd::AsFd,
         unix::{
+            ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
             process::CommandExt,
         },
@@ -34,6 +38,9 @@ use std::{
 
 /// The code of the error of a look or removal whose service has reached its time limit.
 pub(crate) const OUT_OF_TIME: &str = "out-of-time";
+/// The code of the error of a removal whose service was never started, for example after Ctrl-C
+/// in the wait for a place: this command has removed nothing.
+pub(crate) const NOT_STARTED: &str = "not-started";
 
 pub(crate) fn invalid(reason: impl ToString) -> Refusal {
     Refusal::new(RefusalKind::HandoverInvalid, reason.to_string())
@@ -94,6 +101,22 @@ fn limit(end: Instant, limit: Duration) -> impl Fn() -> SandyardResult<()> {
     }
 }
 
+/// Ends what a question to the copy needs, at its time limit and when a start must stop.
+pub(crate) fn until(time_limit: Duration) -> impl Fn() -> SandyardResult<()> {
+    limit(Instant::now() + time_limit, time_limit)
+}
+
+/// Asks at the first call, and then once in a while, because to ask costs more than an entry of a folder.
+pub(crate) fn seldom(
+    until: &dyn Fn() -> SandyardResult<()>,
+) -> impl Fn() -> SandyardResult<()> + '_ {
+    let seen = Cell::new(0_u32);
+    move || match seen.replace(seen.get().wrapping_add(1)) % 256 {
+        0 => until(),
+        _ => Ok(()),
+    }
+}
+
 /// Caller holds the yard lock. /work/shop is the folder of work, and the plan says what the yard can
 /// do there. Nothing else of the owner can be written.
 pub fn run_in_offline_yard(spec: OfflineYardSpec) -> SandyardResult<SafeGitOutput> {
@@ -112,7 +135,17 @@ pub(crate) fn run(
     scratch: &Path,
     read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
 ) -> SandyardResult<SafeGitOutput> {
-    run_watched(spec, binary, scratch, || Ok(()), read)
+    run_watched_with_input(spec, binary, scratch, None, || Ok(()), read)
+}
+
+pub(crate) fn run_with_input(
+    spec: OfflineYardSpec,
+    binary: &CheckedFile,
+    scratch: &Path,
+    input: File,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
+    run_watched_with_input(spec, binary, scratch, Some(input), || Ok(()), read)
 }
 
 pub(crate) fn run_watched(
@@ -122,7 +155,22 @@ pub(crate) fn run_watched(
     check: impl Fn() -> SandyardResult<()>,
     read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
 ) -> SandyardResult<SafeGitOutput> {
+    run_watched_with_input(spec, binary, scratch, None, check, read)
+}
+
+fn run_watched_with_input(
+    spec: OfflineYardSpec,
+    binary: &CheckedFile,
+    scratch: &Path,
+    input: Option<File>,
+    check: impl Fn() -> SandyardResult<()>,
+    read: impl FnOnce(&mut dyn Read) -> SandyardResult<Vec<u8>>,
+) -> SandyardResult<SafeGitOutput> {
     service::verify_active_cgroup_limits(&spec.limits)?;
+    if !matches!(spec.plan, OfflinePlan::Duplicate(_)) {
+        // Who asks about the files of the agent has looked at these before.
+        nothing_keeps_git_waiting(&spec.work_dir, Part::Records, &until(spec.time_limit))?;
+    }
     let programs = doorway::programs_dir()?;
     let root = wall::open_root_dir(&programs.join("root"))?;
     folders::ensure_private_dir(scratch)?;
@@ -173,8 +221,9 @@ pub(crate) fn run_watched(
     };
     cmd.env_clear()
         .current_dir("/")
-        .stdin(match &spec.plan {
-            OfflinePlan::Merge(input) => input.try_clone().map_err(invalid)?.into(),
+        .stdin(match (&spec.plan, input) {
+            (OfflinePlan::Merge(file), _) => file.try_clone().map_err(invalid)?.into(),
+            (_, Some(file)) => Stdio::from(file),
             _ => Stdio::null(),
         })
         .arg(kind);
@@ -262,6 +311,79 @@ pub(crate) fn run_watched(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     run_child(cmd, spec.time_limit, check, read)
+}
+
+/// So many looks are kept. A command goes from one copy to the next, and a start needs two copies with two
+/// parts each.
+const KEPT_LOOKS: usize = 8;
+
+thread_local! {
+    /// The last places where this thread has found nothing that Git waits for. A process answers one command
+    /// in one thread, so each part of a copy is looked at once for each command. An open folder keeps its
+    /// number, so no later one can have it. What is no longer here is looked at again.
+    static FINE: RefCell<VecDeque<(File, Part)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn is_fine(copy: &CheckedDir, part: Part) -> bool {
+    FINE.with_borrow(|fine| {
+        fine.iter().any(|(folder, seen)| {
+            let same = |info: fs::Metadata| (info.dev(), info.ino()) == (copy.dev(), copy.ino());
+            *seen == part && folder.metadata().is_ok_and(same)
+        })
+    })
+}
+
+/// Notes that nothing in this part of the copy holds Git up.
+pub(crate) fn nothing_waits(copy: &CheckedDir, part: Part) -> SandyardResult<()> {
+    if is_fine(copy, part) {
+        return Ok(());
+    }
+    let copy = File::from(copy.as_fd().try_clone_to_owned().map_err(invalid)?);
+    FINE.with_borrow_mut(|fine| {
+        fine.truncate(KEPT_LOOKS - 1);
+        fine.push_front((copy, part));
+    });
+    Ok(())
+}
+
+/// Refuses a copy with a pipe or the like at a place in this part that Git opens, because Git would wait
+/// there until the time limit. What becomes a pipe later, or lies behind a link, can still hold Git up
+/// until then.
+pub(crate) fn nothing_keeps_git_waiting(
+    copy: &CheckedDir,
+    part: Part,
+    until: &dyn Fn() -> SandyardResult<()>,
+) -> SandyardResult<()> {
+    if is_fine(copy, part) {
+        return Ok(());
+    }
+    let opened = File::from(copy.as_fd().try_clone_to_owned().map_err(invalid)?);
+    match crate::work::keeps_git_waiting(&opened, part, &seldom(until))? {
+        Some(wait) => Err(waits(copy.path(), &wait)),
+        None => nothing_waits(copy, part),
+    }
+}
+
+/// The refusal of a copy with such a place.
+pub(crate) fn waits(copy: &Path, (path, what): &Wait) -> Refusal {
+    let place = crate::escape::shell_name(copy.join(path).as_os_str().as_bytes());
+    let path = crate::escape::escape_untrusted(path.as_os_str().as_bytes(), 300);
+    invalid(format!(
+        "In the agent's copy, \"{path}\" is {what} and no file, and Git could not go on there."
+    ))
+    .with_hint(if *what == crate::work::A_SOCKET {
+        // Where a yard can use sockets, this happens without any bad will.
+        format!(
+            "A program that was killed can leave its socket behind, and a socket holds no data. \
+             Look at {place} in the agent's copy and check that it is still {what}. Remove it when \
+             the yard does not run, and then try again."
+        )
+    } else {
+        format!(
+            "No Git makes such an entry. Look at {place} in the agent's copy and check that it is \
+             still {what} before removing it."
+        )
+    })
 }
 
 /// True when a debug test asked the duplicate to hang in the way a leftover bubblewrap child can.
@@ -355,6 +477,8 @@ fn run_child(
 }
 
 const MESSAGE: u64 = 65536;
+/// A task request can carry up to [`MAX_TASK_TIPS`] commit hashes.
+const REQUEST: u64 = 1 << 20;
 /// The text of a report can name many files with long paths.
 const REPLY: u64 = 4 << 20;
 /// The hidden word for [`role`]. It is also how a start recognizes the process.
@@ -378,6 +502,14 @@ enum Job {
     Report,
     /// Only the facts about it for `sandyard result`. It records nothing either.
     Result,
+    /// Read a stopped copy once, without finishing an exchange or preparing a review.
+    Waiting {
+        caller: u32,
+        serial: u64,
+        seconds: u64,
+    },
+    /// Only the facts about one task run for `sandyard task`, counted from its start commit.
+    TaskFacts,
     /// Only counts what every copy of the yard holds, for `sandyard delete`.
     Look { seconds: u64 },
     /// Duplicates one copy of the yard into a new checkpoint folder.
@@ -398,8 +530,16 @@ enum Job {
 impl Job {
     fn limits(self) -> YardLimits {
         match self {
-            Self::Handover | Self::Result | Self::Checkpoint | Self::Undo { .. } => LIMITS,
+            Self::Handover
+            | Self::Result
+            | Self::TaskFacts
+            | Self::Checkpoint
+            | Self::Undo { .. } => LIMITS,
             Self::Report => Self::Look { seconds: 120 }.limits(),
+            Self::Waiting { seconds, .. } => Self::Look {
+                seconds: seconds.clamp(1, 4),
+            }
+            .limits(),
             // The owner waits for the end of the command. Without an answer the yard stays.
             Self::AfterRun | Self::Inspect | Self::Recheck | Self::Confirm => {
                 Self::Look { seconds: 300 }.limits()
@@ -422,11 +562,146 @@ impl Job {
             Self::Handover
             | Self::Report
             | Self::Result
+            | Self::Waiting { .. }
+            | Self::TaskFacts
             | Self::Look { .. }
             | Self::Checkpoint
             | Self::Undo { .. } => 1..=slots,
         }
     }
+}
+
+/// Maximum number of distinct commit tips recorded in [`TaskStartTips`] and inspected at task end.
+pub(crate) const MAX_TASK_TIPS: usize = 8192;
+
+/// Maximum bytes read from `for-each-ref` or `log -g` when collecting copy tips.
+pub(crate) const MAX_TASK_REFS_BYTES: u64 = 2 << 20;
+
+/// Format passed to `git for-each-ref` to collect every commit-bearing ref in the copy and detect
+/// whether `refs/stash` exists (marked with a trailing ` S`) without emitting long ref names.
+pub(crate) const ALL_REFS_FORMAT: &str = "%(objecttype) %(objectname) %(*objecttype) %(*objectname)%(if:equals=refs/stash)%(refname)%(then) S%(end)";
+
+/// Parses output of `git for-each-ref --format=ALL_REFS_FORMAT`, peeling tag objects to commits
+/// and skipping refs that point to blobs or trees. Returns `(commit_oids, has_stash)` or `None`
+/// if any line is malformed.
+pub(crate) fn parse_all_ref_tips(output: &[u8]) -> Option<(Vec<String>, bool)> {
+    let text = std::str::from_utf8(output).ok()?;
+    let mut oids = Vec::new();
+    let mut has_stash = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = match trimmed.strip_suffix(" S") {
+            Some(rest) => {
+                has_stash = true;
+                rest
+            }
+            None => trimmed,
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            ["commit", oid] => {
+                let oid = oid.to_ascii_lowercase();
+                if !TaskStartTips::is_hex_commit(&oid) {
+                    return None;
+                }
+                oids.push(oid);
+            }
+            ["tag", _, "commit", peeled] => {
+                let peeled = peeled.to_ascii_lowercase();
+                if !TaskStartTips::is_hex_commit(&peeled) {
+                    return None;
+                }
+                oids.push(peeled);
+            }
+            ["blob", _] | ["tree", _] | ["tag", _, "blob", _] | ["tag", _, "tree", _] => {}
+            _ => return None,
+        }
+    }
+    Some((oids, has_stash))
+}
+
+/// Parses output of `git worktree list --porcelain -z`, collecting every non-unborn worktree
+/// `HEAD` commit OID. Returns `None` if any `HEAD ` record carries a malformed commit ID.
+pub(crate) fn parse_worktree_heads(output: &[u8]) -> Option<Vec<String>> {
+    let mut oids = Vec::new();
+    for record in output.split(|&b| b == 0) {
+        let Some(rest) = record.strip_prefix(b"HEAD ") else {
+            continue;
+        };
+        let oid = std::str::from_utf8(rest).ok()?.trim().to_ascii_lowercase();
+        if !TaskStartTips::is_hex_commit(&oid) {
+            return None;
+        }
+        // Unborn worktrees (`git worktree add --orphan`) report an all-zero HEAD.
+        if oid.bytes().all(|b| b == b'0') {
+            continue;
+        }
+        oids.push(oid);
+    }
+    Some(oids)
+}
+
+/// Copy tips recorded by the supervisor under lock before a task's command begins:
+/// `head` is `HEAD^{commit}`, and `tips` holds `head` together with every commit-bearing ref of
+/// the copy (branches, tags, stashes and their reflog, remote refs, `refs/sandyard`, etc.) and
+/// the `HEAD` of every worktree of the copy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TaskStartTips {
+    pub(crate) head: String,
+    pub(crate) tips: Vec<String>,
+}
+
+impl TaskStartTips {
+    pub(crate) fn is_hex_commit(id: &str) -> bool {
+        matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        let mut out = String::from(self.head.as_str());
+        for tip in &self.tips {
+            if tip != &self.head {
+                out.push('\n');
+                out.push_str(tip);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn parse(payload: &str) -> Option<Self> {
+        let mut lines = payload.lines();
+        let head = lines.next()?.trim().to_ascii_lowercase();
+        if !Self::is_hex_commit(&head) {
+            return None;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(head.clone());
+        let mut tips = vec![head.clone()];
+        for raw in lines {
+            let tip = raw.trim().to_ascii_lowercase();
+            if !Self::is_hex_commit(&tip) {
+                return None;
+            }
+            if seen.insert(tip.clone()) {
+                if tips.len() >= MAX_TASK_TIPS {
+                    return None;
+                }
+                tips.push(tip);
+            }
+        }
+        Some(Self { head, tips })
+    }
+}
+
+/// Parameters for [`Job::TaskFacts`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TaskQuery {
+    pub(crate) run_id: RunId,
+    pub(crate) start_tips: Option<TaskStartTips>,
+    pub(crate) start_facts: Option<crate::siblings::Facts>,
+    pub(crate) stop_facts: Option<crate::siblings::Facts>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -445,6 +720,9 @@ struct Request {
     /// Only for [`Job::Recheck`] and [`Job::Confirm`], and read again here.
     #[serde(default)]
     token: Option<String>,
+    /// Only for [`Job::TaskFacts`].
+    #[serde(default)]
+    task: Option<TaskQuery>,
 }
 
 fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> {
@@ -456,7 +734,8 @@ fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> 
 }
 
 /// What the service writes back: the value of its job, or its refusal. [`read_reply`] reads it.
-/// No older form is ever read: each caller starts the service from its own program file.
+/// The caller gives systemd its own executable path. An update can replace the file
+/// before the service starts, so allow missing and extra fields in replies.
 fn reply(answer: &SandyardResult<serde_json::Value>) -> SandyardResult<Vec<u8>> {
     encode(answer, REPLY)
 }
@@ -477,7 +756,7 @@ pub fn role() -> SandyardResult<()> {
         let mut line = vec![];
         (io::stdin()
             .lock()
-            .take(MESSAGE + 1)
+            .take(REQUEST + 1)
             .read_until(b'\n', &mut line))
         .map_err(invalid)?;
         std::thread::spawn(|| {
@@ -493,7 +772,7 @@ pub fn role() -> SandyardResult<()> {
         let nono = nono::KeptNono::at(&request.nono);
         nono.for_a_wall()?;
         let project = match request.job {
-            Job::Handover | Job::Report | Job::Result => {
+            Job::Handover | Job::Report | Job::Result | Job::Waiting { .. } | Job::TaskFacts => {
                 crate::yards::identify_project_to_use(&request.paths, &request.project)?
             }
             Job::Checkpoint | Job::Undo { .. } => crate::yards::identify_project(&request.project)?,
@@ -506,6 +785,9 @@ pub fn role() -> SandyardResult<()> {
             }
         };
         let (layout, lock) = match request.job {
+            Job::Waiting { .. } => {
+                crate::yards::try_lock_yard_as_it_is(&request.paths, &project, &request.yard)?
+            }
             // Repairs nothing, and finishes nothing that another command has begun.
             Job::Inspect | Job::Recheck | Job::Confirm => {
                 crate::yards::lock_yard_as_it_is(&request.paths, &project, &request.yard)?
@@ -552,13 +834,13 @@ pub fn role() -> SandyardResult<()> {
                     &token,
                 ))
             }
-            Job::Handover => serde_json::to_value(crate::handover::handover_locked(
+            Job::Handover => serde_json::to_value(crate::handover::handover_outcome_locked(
                 &layout, &lock, &limits, &nono,
             )?),
             Job::Report => serde_json::to_value(crate::report::after_a_run_locked(
                 &layout, &lock, &limits, &nono,
             )?),
-            Job::Result => serde_json::to_value(crate::result::facts_locked(
+            Job::Result => serde_json::to_value(crate::result::facts_locked_with_look(
                 &request.paths,
                 &project,
                 &layout,
@@ -566,6 +848,26 @@ pub fn role() -> SandyardResult<()> {
                 &limits,
                 &nono,
             )?),
+            Job::Waiting { caller, serial, .. } => {
+                let stage = waiting_stage(&request.paths, caller, serial);
+                let _using_stage = hold_stage(&stage)?;
+                #[cfg(debug_assertions)]
+                if let Some(step) = crate::ls::WAITING_STEP.get() {
+                    step("locked");
+                }
+                serde_json::to_value(crate::handover::waiting_locked(
+                    &layout, &lock, &limits, &nono, &stage,
+                )?)
+            }
+            Job::TaskFacts => {
+                let query = request
+                    .task
+                    .as_ref()
+                    .ok_or_else(|| invalid("A task look without a run."))?;
+                serde_json::to_value(crate::task::report::facts_locked(
+                    &layout, &lock, &limits, &nono, query,
+                )?)
+            }
             Job::Look { .. } => {
                 serde_json::to_value(crate::delete::look_locked(&layout, &lock, &limits, &nono)?)
             }
@@ -605,12 +907,53 @@ pub fn role() -> SandyardResult<()> {
     io::stdout().write_all(&reply(&work())?).map_err(invalid)
 }
 
+/// The commits for `diff`. The first Ctrl-C waits for the service to end and for the cleanup
+/// attempt. A second one ends the command at once. Afterwards Ctrl-C is as before.
 pub(crate) fn start(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
 ) -> SandyardResult<HandoverSummary> {
-    call(Job::Handover, paths, yard, project)
+    match start_outcome(paths, yard, project)? {
+        crate::handover::HandoverOutcome::Ready(summary) => Ok(summary),
+        crate::handover::HandoverOutcome::BranchMoved { refusal, .. } => Err(refusal),
+    }
+}
+
+/// Like [`start`], returning [`crate::handover::HandoverOutcome`] so `diff` receives the exact
+/// copy identity and facts seen under the service lock on a `branch-moved` refusal.
+pub(crate) fn start_outcome(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+) -> SandyardResult<crate::handover::HandoverOutcome> {
+    let late = terminal::LateEnd::hold();
+    let answer = in_a_thread(Job::Handover, paths, yard, project);
+    let (answer, _) = stop_when(&answer, || terminal::asked_to_end().is_err());
+    drop(late);
+    terminal::end_if_asked();
+    answer.unwrap_or_else(no_answer)
+}
+
+/// Asks while the caller looks for a Ctrl-C.
+fn in_a_thread<T: serde::de::DeserializeOwned + Send + 'static>(
+    job: Job,
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+) -> Receiver<SandyardResult<T>> {
+    let (send, answer) = std::sync::mpsc::channel();
+    let (paths, yard, project) = (paths.clone(), yard.clone(), project.to_owned());
+    let place = printed::place();
+    std::thread::spawn(move || {
+        printed::set(place);
+        let _ = send.send(call(job, &paths, &yard, &project));
+    });
+    answer
+}
+
+fn no_answer<T>() -> SandyardResult<T> {
+    Err(invalid("The offline yard gave no result."))
 }
 
 /// The text for [`crate::report::after_a_run`].
@@ -622,26 +965,152 @@ pub(crate) fn report(
     call(Job::Report, paths, yard, project)
 }
 
-/// The facts for [`crate::result`]. Ctrl-C ends the command, but only after the service has ended and
-/// its unfinished folder is gone.
+/// The facts for [`crate::result`]. Ctrl-C waits for cleanup as for `diff`.
 pub(crate) fn result(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
-) -> SandyardResult<crate::result::YardResult> {
-    terminal::hold_interrupts();
-    let (send, answer) = std::sync::mpsc::channel();
-    let (paths, yard, project) = (paths.clone(), yard.clone(), project.to_owned());
-    let place = printed::place();
-    std::thread::spawn(move || {
-        printed::set(place);
-        let _ = send.send(call(Job::Result, &paths, &yard, &project));
-    });
-    let (answer, was_interrupted) = wait_or_stop(&answer);
-    if was_interrupted {
-        terminal::end_by_interrupt();
+) -> SandyardResult<crate::result::LookedResult> {
+    // Like diff, restore the caller's signal handling before comparing yards.
+    let late = terminal::LateEnd::hold();
+    let answer = in_a_thread(Job::Result, paths, yard, project);
+    let (answer, _) = stop_when(&answer, || terminal::asked_to_end().is_err());
+    drop(late);
+    terminal::end_if_asked();
+    answer.unwrap_or_else(no_answer)
+}
+
+fn waiting_stage(paths: &SandyardPaths, caller: u32, serial: u64) -> PathBuf {
+    paths
+        .reviews_dir
+        .join(format!(".waiting-{caller}-{serial}"))
+}
+
+// Each process holds its own shared lock. A process number alone cannot
+// identify the caller after a kill, let alone after the next boot.
+fn hold_stage(path: &Path) -> SandyardResult<File> {
+    let dir = folders::anchor(path)?;
+    folders::private(&dir)?;
+    let lock = File::open(folders::pinned(&dir)).map_err(folders::error)?;
+    lock.try_lock_shared()
+        .map_err(|e| folders::error(e.into()))?;
+    if folders::inode(&lock)? != folders::inode(&folders::anchor(path)?)? {
+        return Err(invalid("The folder for the look changed."));
     }
-    answer.unwrap_or_else(|| Err(invalid("The offline yard gave no result.")))
+    Ok(lock)
+}
+
+/// A killed list cannot remove its scratch folder. Only reap exact private
+/// stage names, and only after the service and all its children are gone.
+/// If systemd cannot answer, leave them for another command.
+pub(crate) fn cleanup_waiting(paths: &SandyardPaths) -> SandyardResult<()> {
+    let Some(root) = folders::optional_anchor(&paths.reviews_dir)? else {
+        return Ok(());
+    };
+    folders::private(&root)?;
+    let mut abandoned = Vec::new();
+    for name in crate::yards::names(&root)? {
+        let Some(pair) = name.strip_prefix(".waiting-") else {
+            continue;
+        };
+        let Some((pid, serial)) = pair.split_once('-') else {
+            continue;
+        };
+        let (Ok(pid), Ok(serial)) = (pid.parse::<u32>(), serial.parse::<u64>()) else {
+            continue;
+        };
+        if pid == 0 || pair != format!("{pid}-{serial}") {
+            continue;
+        }
+        if let Ok(dir) = folders::child(&root, Path::new(&name))
+            && folders::private(&dir).is_ok()
+            && let Ok(lock) = File::open(folders::pinned(&dir))
+            && lock.try_lock().is_ok()
+        {
+            abandoned.push((format!("sandyard-offline-{pair}.service"), name, lock));
+        }
+    }
+    if abandoned.is_empty() {
+        return Ok(());
+    }
+    // A dying service can still have Git children after it releases its lock.
+    let units = service::manager(
+        "/usr/bin/systemctl",
+        &[
+            "show",
+            "--all",
+            "--property=Id",
+            "--value",
+            "sandyard-offline-*.service",
+        ],
+    )?;
+    for (unit, name, lock) in abandoned {
+        let name = Path::new(&name);
+        if !units.lines().any(|line| line == unit)
+            && let Ok(dir) = folders::child(&root, name)
+            && folders::inode(&dir)? == folders::inode(&lock)?
+        {
+            folders::remove_child(&root, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Only the service holds the lock. A start recognises its internal-offline role throughout.
+/// The caller waits for the whole unit, including its Git children, before removing its own
+/// scratch folder. Even a hard service timeout needs no second yard lock for cleanup.
+pub(crate) fn waiting(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    deadline: Instant,
+) -> SandyardResult<crate::siblings::Note> {
+    use std::os::unix::fs::DirBuilderExt;
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let caller = std::process::id();
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
+    if seconds == 0 {
+        return Err(Refusal::with_code(
+            RefusalKind::GitFailed,
+            OUT_OF_TIME,
+            "Time is up.",
+        ));
+    }
+    let stage = waiting_stage(paths, caller, serial);
+    folders::ensure_private_dir(&paths.reviews_dir)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(folders::error)?;
+    let _using_stage = hold_stage(&stage)?;
+    let job = Job::Waiting {
+        caller,
+        serial,
+        seconds,
+    };
+    let answer = call(job, paths, yard, project);
+    folders::remove_dir_no_follow(&stage)?;
+    answer
+}
+
+/// The work facts for [`crate::task::report`], counted from `query.start_commit` for `query.run_id`.
+/// Prints nothing to stderr.
+pub(crate) fn task_facts(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    query: TaskQuery,
+) -> SandyardResult<crate::task::report::TaskWorkFacts> {
+    call_about(
+        Job::TaskFacts,
+        paths,
+        yard,
+        project,
+        None,
+        None,
+        Some(query),
+    )
 }
 
 /// Looks into every copy of the yard, and ends after this time. Nothing is changed.
@@ -682,7 +1151,7 @@ pub(crate) fn remove_after_run(
     project: &Path,
     after: AfterRun,
 ) -> SandyardResult<Retention> {
-    call_about(Job::AfterRun, paths, yard, project, Some(after), None)
+    call_about(Job::AfterRun, paths, yard, project, Some(after), None, None)
 }
 
 /// Finds every reason to keep a stopped yard in its own offline service, under the lock of the yard.
@@ -701,7 +1170,7 @@ pub(crate) fn recheck(
     token: &ReviewToken,
 ) -> SandyardResult<Rechecked> {
     let token = Some(token.to_string());
-    call_about(Job::Recheck, paths, yard, project, None, token)
+    call_about(Job::Recheck, paths, yard, project, None, token, None)
 }
 
 /// Removes the yard if it is still exactly what the review token stands for, see
@@ -713,10 +1182,10 @@ pub(crate) fn confirm(
     token: &ReviewToken,
 ) -> SandyardResult<Confirmed> {
     let token = Some(token.to_string());
-    call_about(Job::Confirm, paths, yard, project, None, token)
+    call_about(Job::Confirm, paths, yard, project, None, token, None)
 }
 
-/// Set by [`wait_or_stop`] when Ctrl-C arrives while a worker thread is waiting for an offline
+/// Set by [`stop_when`] when Ctrl-C arrives while a worker thread is waiting for an offline
 /// place, so the worker stops waiting at once instead of starting a service later.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -724,6 +1193,11 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// stops the service. This still waits for the end of it: only then is it certain what it has done, and
 /// only then are its name and the yard free. Also returns whether there was a Ctrl-C.
 pub(crate) fn wait_or_stop<T>(answer: &Receiver<T>) -> (Option<T>, bool) {
+    stop_when(answer, terminal::was_interrupted)
+}
+
+/// The same for a caller that hears of a Ctrl-C in its own way.
+fn stop_when<T>(answer: &Receiver<T>, was_interrupted: fn() -> bool) -> (Option<T>, bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -735,7 +1209,7 @@ pub(crate) fn wait_or_stop<T>(answer: &Receiver<T>) -> (Option<T>, bool) {
     loop {
         let answer = answer.recv_timeout(Duration::from_millis(20));
         // Also when the answer is there: the Ctrl-C can have come first.
-        if terminal::was_interrupted() {
+        if was_interrupted() {
             since.get_or_insert_with(Instant::now);
             STOPPING.store(true, Ordering::SeqCst);
         }
@@ -754,6 +1228,50 @@ pub(crate) fn wait_or_stop<T>(answer: &Receiver<T>) -> (Option<T>, bool) {
     }
 }
 
+fn handover_stage(paths: &SandyardPaths, yard: &YardId) -> PathBuf {
+    paths.reviews_dir.join(format!(".handover-{yard}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StageStamp {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn stage_stamp(path: &Path) -> Option<StageStamp> {
+    let info = fs::symlink_metadata(path).ok()?;
+    Some(StageStamp {
+        dev: info.dev(),
+        ino: info.ino(),
+        ctime: info.ctime(),
+        ctime_nsec: info.ctime_nsec(),
+    })
+}
+
+/// True when `.handover-<yard>` still exists and was not already that same pre-existing entry
+/// before this call started (or when `reviews_dir` cannot be inspected).
+fn stage_of_this_call_remains(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    before: Option<StageStamp>,
+) -> bool {
+    match fs::symlink_metadata(handover_stage(paths, yard)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Ok(info) => {
+            let now = StageStamp {
+                dev: info.dev(),
+                ino: info.ino(),
+                ctime: info.ctime(),
+                ctime_nsec: info.ctime_nsec(),
+            };
+            before != Some(now)
+        }
+        Err(_) => true,
+    }
+}
+
 /// What the service has written back, or `None` after an error of `systemd-run`. For systemd it is a
 /// success when somebody stops a service, for example after Ctrl-C, so only a whole answer shows that
 /// the service has come to its end and has cleaned up. Otherwise this does it.
@@ -762,21 +1280,48 @@ fn whole_answer<T: serde::de::DeserializeOwned>(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
+    before: Option<StageStamp>,
     is_success: bool,
     received: SandyardResult<Vec<u8>>,
+) -> Option<SandyardResult<T>> {
+    whole_answer_to(
+        job,
+        paths,
+        yard,
+        project,
+        before,
+        is_success,
+        received,
+        &mut io::stderr(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_answer_to<T: serde::de::DeserializeOwned>(
+    job: Job,
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    before: Option<StageStamp>,
+    is_success: bool,
+    received: SandyardResult<Vec<u8>>,
+    err_out: &mut impl Write,
 ) -> Option<SandyardResult<T>> {
     let answer = is_success.then(|| received.and_then(|bytes| read_reply(&bytes)));
     if !matches!(answer, Some(Ok(_))) {
         // The service was stopped in the middle, and what it has written can be large. A look
         // writes next to nothing, and it removes nothing.
-        if matches!(job, Job::Handover | Job::Report | Job::Result)
-            && let Ok(project) = crate::yards::identify_project(project)
-            && let Ok((layout, lock)) =
-                crate::yards::lock_existing_yard(paths, &project, None, Some(yard))
-            && let Err(e) = crate::handover::cleanup_handover(&layout, &lock)
+        if matches!(
+            job,
+            Job::Handover | Job::Report | Job::Result | Job::TaskFacts
+        ) && let Err(e) = crate::yards::identify_project(project)
+            .and_then(|project| crate::yards::lock_existing_yard(paths, &project, None, Some(yard)))
+            .and_then(|(layout, lock)| crate::handover::cleanup_handover(&layout, &lock))
+            && job != Job::TaskFacts
+            && stage_of_this_call_remains(paths, yard, before)
         {
             let _ = writeln!(
-                io::stderr(),
+                err_out,
                 "Sandyard could not delete the unfinished review: {}",
                 e.message
             );
@@ -788,7 +1333,7 @@ fn whole_answer<T: serde::de::DeserializeOwned>(
             && let Err(e) = crate::checkpoint::cleanup_interrupted(&layout, &lock)
         {
             let _ = writeln!(
-                io::stderr(),
+                err_out,
                 "Sandyard could not delete the unfinished checkpoint files: {}",
                 e.message
             );
@@ -808,11 +1353,11 @@ fn still_at_work(job: Job) -> &'static str {
             "Sandyard is still looking at the work in the yard. Ctrl-C ends only \
              this look, and nothing is lost."
         }
-        Job::Result => {
+        Job::Result | Job::TaskFacts => {
             "Sandyard is still looking at the work in the yard. Ctrl-C ends this \
              command, and nothing is lost."
         }
-        Job::Look { .. } => {
+        Job::Look { .. } | Job::Waiting { .. } => {
             "Sandyard is still looking for work in the yard. Ctrl-C ends this \
              command, and nothing is lost."
         }
@@ -1170,7 +1715,7 @@ fn call<T: serde::de::DeserializeOwned>(
     yard: &YardId,
     project: &Path,
 ) -> SandyardResult<T> {
-    call_about(job, paths, yard, project, None, None)
+    call_about(job, paths, yard, project, None, None, None)
 }
 
 struct QueueConfig<'a> {
@@ -1182,13 +1727,15 @@ struct QueueConfig<'a> {
 }
 
 /// Core lifecycle for an offline call: acquire a place before work starts, run the service, and
-/// drop the place before cleanup/finalization can acquire any yard lock.
+/// drop the place before cleanup/finalization can acquire any yard lock. `before` sees every error
+/// that comes before `run_service` has an answer of its own.
 fn call_about_in<R, T>(
     queue: QueueConfig<'_>,
     stop: impl Fn() -> SandyardResult<()>,
     tell: impl FnMut(),
     run_service: impl FnOnce() -> SandyardResult<R>,
     finish: impl FnOnce(R) -> SandyardResult<T>,
+    before: impl Fn(Refusal) -> Refusal,
 ) -> SandyardResult<T> {
     let remaining = queue.max_wait.saturating_sub(waited_from(queue.waited));
     let place = acquire_place_with(
@@ -1199,8 +1746,9 @@ fn call_about_in<R, T>(
         queue.waited,
         stop,
         tell,
-    )?;
-    let ran = run_service()?;
+    )
+    .map_err(&before)?;
+    let ran = run_service().map_err(&before)?;
     // Free the place before `finish` (`whole_answer`) takes a yard lock to clean up an interrupted
     // run.
     drop(place);
@@ -1221,6 +1769,11 @@ fn ask_service(
     job: Job,
     tell: &mut (dyn FnMut(&str) + Send),
 ) -> SandyardResult<Asked> {
+    if terminal::LateEnd::is_held() {
+        // The Ctrl-C of the terminal goes to the whole group. It must not end `systemd-run` before the
+        // service has ended, because nobody can clean up until then.
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1262,8 +1815,8 @@ fn ask_service(
     Ok((ended, received, log))
 }
 
-/// What a service says besides its answer is only for the case that it gives none. But when it waits for
-/// the disk of the project, that can take minutes, and the owner must hear it meanwhile.
+/// Forward only the exact notices about a slow disk or an import lock that stayed.
+/// Other output is only for the case where the service gives no answer.
 struct Heard<'a, R> {
     from: R,
     line: Vec<u8>,
@@ -1278,7 +1831,8 @@ impl<R: Read> Read for Heard<'_, R> {
                 self.line.push(byte);
                 continue;
             }
-            if crate::land::is_slow(&self.line) {
+            let kept_lock = self.line == crate::checkpoint::LOCK_KEPT.as_bytes();
+            if kept_lock || crate::land::is_slow(&self.line) {
                 (self.tell)(&String::from_utf8_lossy(&self.line));
             }
             self.line.clear();
@@ -1294,6 +1848,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
     project: &Path,
     after: Option<AfterRun>,
     token: Option<String>,
+    task: Option<TaskQuery>,
 ) -> SandyardResult<T> {
     // The same question as before a run, because an offline yard needs the same helper and rule.
     if let Some(problem) = crate::setup::installation_problem() {
@@ -1304,7 +1859,15 @@ fn call_about<T: serde::de::DeserializeOwned>(
     let exe = env::current_exe().map_err(invalid)?;
     let program = crate::service::executable(&exe)?;
     let (slots, max_wait) = queue_settings(paths);
+    let (unit, max_wait) = match job {
+        Job::Waiting { caller, serial, .. } => (
+            format!("sandyard-offline-{caller}-{serial}.service"),
+            Duration::ZERO,
+        ),
+        _ => (unit(), max_wait),
+    };
     let slots_folder = slots_dir()?;
+    let quiet = job == Job::TaskFacts;
     call_about_in(
         QueueConfig {
             dir_path: &slots_folder,
@@ -1314,7 +1877,11 @@ fn call_about<T: serde::de::DeserializeOwned>(
             waited: &WAITED_NANOS,
         },
         stop_waiting,
-        tell_waiting_once,
+        move || {
+            if !quiet {
+                tell_waiting_once();
+            }
+        },
         || {
             let limits = job.limits();
             let mut request = encode(
@@ -1328,20 +1895,27 @@ fn call_about<T: serde::de::DeserializeOwned>(
                     place: printed::place(),
                     after,
                     token,
+                    task,
                 },
-                MESSAGE,
+                REQUEST,
             )?;
             request.push(b'\n');
             stop_waiting()?;
-            let command = systemd_run_command(&unit(), &limits, &runtime_dir, program);
+            let before = matches!(job, Job::Handover | Job::Report | Job::Result)
+                .then(|| stage_stamp(&handover_stage(paths, yard)))
+                .flatten();
+            let command = systemd_run_command(&unit, &limits, &runtime_dir, program);
             ask_service(command, &request, job, &mut |line| {
-                // Nobody may hear it any more, and `eprintln!` would panic.
-                let _ = writeln!(io::stderr(), "{line}");
+                if !quiet {
+                    // Nobody may hear it any more, and `eprintln!` would panic.
+                    let _ = writeln!(io::stderr(), "{line}");
+                }
             })
+            .map(|res| (before, res))
         },
-        |(ended, received, log)| {
+        |(before, (ended, received, log))| {
             let ended = ended.map_err(invalid)?;
-            let answer = whole_answer(job, paths, yard, project, ended.success(), received);
+            let answer = whole_answer(job, paths, yard, project, before, ended.success(), received);
             answer.unwrap_or_else(|| {
                 let text = crate::escape::escape_untrusted(&log?, 2048);
                 let end = how_it_ended(&ended, &text);
@@ -1365,13 +1939,26 @@ fn call_about<T: serde::de::DeserializeOwned>(
                     }
                 });
                 // Only these answers tell a limit of time apart from an error.
-                if matches!(job, Job::Recheck | Job::Confirm) && ran_out_of_time(&text) {
+                if matches!(job, Job::Recheck | Job::Confirm | Job::Waiting { .. })
+                    && ran_out_of_time(&text)
+                {
                     refusal.code = OUT_OF_TIME.into();
                 }
                 Err(refusal)
             })
         },
+        |e| not_started(job, e),
     )
+}
+
+/// An error before the service has been started, or when `systemd-run` could not be started. Only
+/// a removal says so, because only there the caller must tell it apart from a service that may
+/// have removed the yard before its answer was lost.
+fn not_started(job: Job, mut e: Refusal) -> Refusal {
+    if job == Job::Confirm {
+        e.code = NOT_STARTED.into();
+    }
+    e
 }
 
 /// Whether `systemd-run` says that the service has reached its time limit.
@@ -1393,19 +1980,24 @@ fn how_it_ended(ended: &std::process::ExitStatus, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, how_it_ended, invalid, reply, still_at_work, wait_or_stop, whole_answer};
+    use super::{
+        FINE, Job, handover_stage, how_it_ended, invalid, nothing_keeps_git_waiting, reply,
+        stage_stamp, still_at_work, until, wait_or_stop, whole_answer, whole_answer_to,
+    };
     use crate::nono_words::CLOSE;
     use crate::{
         delete::retention::{Inspection, Retention},
+        folders,
         result::tests::Case,
         terminal,
         types::{LandResult, SafeGitOutput, SandyardResult},
+        work::Part,
     };
     use std::{
-        fs::File,
+        fs::{self, File},
         os::{
             fd::{AsRawFd, RawFd},
-            unix::{net::UnixStream, process::CommandExt},
+            unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
         },
         path::Path,
         process::{Command, Output, Stdio},
@@ -1422,6 +2014,119 @@ mod tests {
         let begin = Instant::now();
         let end = super::run_child(shell, limit, || Ok(()), |pipe| super::bounded(pipe, 1024));
         (end, begin.elapsed())
+    }
+
+    /// The disk gives the number of a folder that is gone to the next one.
+    #[test]
+    fn a_new_copy_is_looked_at_also_with_an_old_number() {
+        let folder = tempfile::tempdir_in("target").unwrap();
+        let base = folder.path().canonicalize().unwrap();
+        let place = base.join("copy");
+        let time = Duration::from_secs(60);
+        let look = |part| {
+            let copy = folders::open_checked_dir(&base, Path::new("copy")).unwrap();
+            nothing_keeps_git_waiting(&copy, part, &until(time))
+        };
+        // The look holds the folder itself open: when it is gone, and nothing else has it open,
+        // its number stays taken. On a disk that gives fresh numbers the rounds below cannot show
+        // that.
+        fs::create_dir_all(place.join(".git")).unwrap();
+        let copy = folders::open_checked_dir(&base, Path::new("copy")).unwrap();
+        let number = (copy.dev(), copy.ino());
+        nothing_keeps_git_waiting(&copy, Part::Records, &until(time)).unwrap();
+        drop(copy);
+        fs::remove_dir_all(&place).unwrap();
+        let held = FINE.with_borrow(|fine| {
+            fine.iter().any(|(folder, part)| {
+                let same = |info: fs::Metadata| (info.dev(), info.ino()) == number;
+                *part == Part::Records && folder.metadata().is_ok_and(same)
+            })
+        });
+        assert!(
+            held,
+            "the look keeps no open folder with the number {number:?}"
+        );
+        for _ in 0..20 {
+            fs::create_dir_all(place.join(".git")).unwrap();
+            look(Part::Records).unwrap();
+            look(Part::Files).unwrap();
+            fs::remove_dir_all(&place).unwrap();
+            for (part, name) in [(Part::Records, ".git/HEAD"), (Part::Files, ".gitignore")] {
+                crate::work::tests::pipe(&place.join(name));
+                let e = look(part).unwrap_err();
+                assert!(e.message.contains("is a pipe and no file"), "{e:?}");
+                fs::remove_dir_all(&place).unwrap();
+            }
+        }
+        // Each part has its own look, and one look is enough.
+        fs::create_dir_all(place.join(".git")).unwrap();
+        look(Part::Records).unwrap();
+        crate::work::tests::pipe(&place.join(".gitignore"));
+        crate::work::tests::pipe(&place.join(".git/HEAD"));
+        look(Part::Files).unwrap_err();
+        look(Part::Records).unwrap();
+    }
+
+    /// A socket is left behind by accident, a pipe is not, and each refusal says how to go on.
+    #[test]
+    fn the_refusal_of_a_socket_says_how_to_go_on() {
+        let of = |what| super::waits(Path::new("/x/copy"), &(".git/a b".into(), what));
+        let socket = of(crate::work::A_SOCKET);
+        assert_eq!(
+            socket.message,
+            "In the agent's copy, \".git/a b\" is a socket and no file, and Git could not go on there."
+        );
+        let hint = socket.hint.unwrap();
+        for words in [
+            "was killed",
+            "holds no data",
+            "'/x/copy/.git/a b'",
+            "then try again",
+        ] {
+            assert!(hint.contains(words), "{words}: {hint}");
+        }
+        let pipe = of("a pipe").hint.unwrap();
+        assert!(pipe.starts_with("No Git makes such an entry."), "{pipe}");
+    }
+
+    /// Each kept look holds a folder open, and a process has only 1024 open files.
+    #[test]
+    fn many_copies_do_not_keep_many_files_open() {
+        let folder = tempfile::tempdir_in("target").unwrap();
+        let base = folder.path().canonicalize().unwrap();
+        let look = |name: &str, part| {
+            let copy = folders::open_checked_dir(&base, Path::new(name)).unwrap();
+            nothing_keeps_git_waiting(&copy, part, &until(Duration::from_secs(60)))
+        };
+        let kept = || super::FINE.with_borrow(|fine| fine.len());
+        for n in 0..20 {
+            let name = n.to_string();
+            fs::create_dir_all(base.join(&name).join(".git")).unwrap();
+            for part in [Part::Records, Part::Files, Part::Files] {
+                look(&name, part).unwrap();
+            }
+            assert_eq!(kept(), super::KEPT_LOOKS.min(2 * (n + 1)));
+        }
+        // The last ones are still known, and the first one is looked at again.
+        for name in ["0", "19"] {
+            crate::work::tests::pipe(&base.join(name).join(".gitignore"));
+        }
+        look("19", Part::Files).unwrap();
+        look("0", Part::Files).unwrap_err();
+        // No other thread holds them, and none is left when a thread has ended.
+        std::thread::scope(|scope| scope.spawn(|| assert_eq!(kept(), 0)).join().unwrap());
+    }
+
+    #[test]
+    fn the_look_has_the_time_of_the_question() {
+        let folder = tempfile::tempdir_in("target").unwrap();
+        let base = folder.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("copy/.git")).unwrap();
+        let copy = folders::open_checked_dir(&base, Path::new("copy")).unwrap();
+        for part in [Part::Records, Part::Files] {
+            let e = nothing_keeps_git_waiting(&copy, part, &until(Duration::ZERO)).unwrap_err();
+            assert!(e.message.contains("after its time limit"), "{e:?}");
+        }
     }
 
     #[test]
@@ -1497,7 +2202,15 @@ mod tests {
         drop(case.lock);
         let answer = |job, is_success, reply: &str| {
             let reply = Ok(reply.as_bytes().to_vec());
-            whole_answer::<u32>(job, paths, &case.layout.yard_id, project, is_success, reply)
+            whole_answer::<u32>(
+                job,
+                paths,
+                &case.layout.yard_id,
+                project,
+                None,
+                is_success,
+                reply,
+            )
         };
         for job in [Job::Handover, Job::Report, Job::Result] {
             // Stopped, stopped while it wrote its answer, and killed.
@@ -1525,6 +2238,112 @@ mod tests {
         crate::folders::ensure_private_dir(&folder).unwrap();
         assert_eq!(answer(Job::Result, true, "{\"Ok\":7}"), Some(Ok(7)));
         assert!(folder.exists());
+    }
+
+    #[test]
+    fn whole_answer_reports_unfinished_review_only_when_this_calls_folder_remains() {
+        let case = Case::new();
+        let (paths, project, yard) = (
+            &case.paths,
+            &case.project.worktree_root,
+            &case.layout.yard_id,
+        );
+        let folder = handover_stage(paths, yard);
+        // Hold `case.lock` so cleanup fails with "yard is running" on every call below.
+
+        // 1. No review folder exists: must stay silent.
+        let mut err = Vec::new();
+        let _ = whole_answer_to::<u32>(
+            Job::Result,
+            paths,
+            yard,
+            project,
+            None,
+            false,
+            Ok(vec![]),
+            &mut err,
+        );
+        assert!(
+            err.is_empty(),
+            "unexpected warning without folder: {}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // 2. A review folder existed BEFORE this call started and was untouched: must stay silent.
+        crate::folders::ensure_private_dir(&folder).unwrap();
+        let before = stage_stamp(&folder);
+        let mut err = Vec::new();
+        let _ = whole_answer_to::<u32>(
+            Job::Result,
+            paths,
+            yard,
+            project,
+            before,
+            false,
+            Ok(vec![]),
+            &mut err,
+        );
+        assert!(
+            err.is_empty(),
+            "unexpected warning for pre-existing folder: {}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // 3. A review folder created BY this call (`before = None`) is still there: must warn.
+        let mut err = Vec::new();
+        let _ = whole_answer_to::<u32>(
+            Job::Result,
+            paths,
+            yard,
+            project,
+            None,
+            false,
+            Ok(vec![]),
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.contains("Sandyard could not delete the unfinished review:"),
+            "missing warning when this call's folder remains: {text:?}"
+        );
+    }
+
+    /// The parent compares yards after the offline answer. The signal mask
+    /// must have been restored by then, also when the answer was an error.
+    #[test]
+    fn result_leaves_ctrl_c_available_after_the_offline_answer() {
+        const INNER: &str = "SANDYARD_TEST_RESULT_INTERRUPT";
+        if std::env::var_os(INNER).is_none() {
+            let name = "offline::tests::result_leaves_ctrl_c_available_after_the_offline_answer";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env_remove("XDG_RUNTIME_DIR")
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("checked the mask"));
+            return;
+        }
+        let blocked = || {
+            let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+            let bits = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:"))
+                .unwrap();
+            u64::from_str_radix(bits.trim(), 16).unwrap() & (1 << (libc::SIGINT - 1)) != 0
+        };
+        assert!(!blocked());
+        // No service can start without a runtime directory.
+        let dir = private_tempdir();
+        let paths = crate::types::SandyardPaths::with_base(dir.path());
+        let yard = crate::types::YardId::new("test").unwrap();
+        let problem = super::result(&paths, &yard, dir.path()).unwrap_err();
+        let expected = crate::setup::installation_problem()
+            .unwrap_or_else(|| invalid("No user runtime directory."));
+        assert_eq!(problem, expected);
+        assert!(!blocked(), "SIGINT stayed blocked after result");
+        println!("checked the mask");
     }
 
     /// The signal goes only to the thread of this test, which holds it back.
@@ -1877,7 +2696,8 @@ mod tests {
                 told.set(told.get() + 1);
                 tell();
             };
-            let free = super::call_about_in(queue, || Ok(()), tell, || Ok(free()), Ok).unwrap();
+            let free = super::call_about_in(queue, || Ok(()), tell, || Ok(free()), Ok, |e| e);
+            let free = free.unwrap();
             (free, told.get())
         };
         let long = [Job::AfterRun, Job::Inspect, Job::Recheck, Job::Confirm];
@@ -2126,6 +2946,7 @@ mod tests {
                         Ok(())
                     },
                     |()| Ok(()),
+                    |e| e,
                 );
                 if i == 0 {
                     first_elapsed = t0.elapsed();
@@ -2163,6 +2984,55 @@ mod tests {
             rest_elapsed < Duration::from_millis(900),
             "subsequent calls waited again instead of sharing the command cap: {rest_elapsed:?}"
         );
+    }
+
+    /// A removal stopped in the wait for a place says that its service never ran, so `prune` does
+    /// not take the deletion by another command for its own. An error of a service that ran does
+    /// not say so.
+    #[test]
+    fn only_a_removal_that_never_started_says_so() {
+        use std::{cell::Cell, sync::atomic::AtomicU64, time::Duration};
+        let dir = private_tempdir();
+        seed_slots(dir.path());
+        let asked = |job: Job, stop: bool, fail: bool| {
+            let ran = Cell::new(false);
+            let queue = super::QueueConfig {
+                dir_path: dir.path(),
+                places: job.places(super::SLOTS),
+                quiet: Duration::ZERO,
+                max_wait: Duration::from_secs(60),
+                waited: &AtomicU64::new(0),
+            };
+            let stop = || match stop {
+                true => Err(invalid("Interrupted while waiting for an offline command.")),
+                false => Ok(()),
+            };
+            let service = || {
+                ran.set(true);
+                match fail {
+                    true => Err(invalid("cannot start systemd-run")),
+                    false => Ok(()),
+                }
+            };
+            let finish = |()| Err::<(), _>(invalid("The offline yard ended without an answer."));
+            let e = super::call_about_in(
+                queue,
+                stop,
+                || (),
+                service,
+                finish,
+                |e| super::not_started(job, e),
+            );
+            (e.unwrap_err().code, ran.get())
+        };
+        let not = super::NOT_STARTED.to_owned();
+        let other = "handover-invalid".to_owned();
+        assert_eq!(asked(Job::Confirm, true, false), (not.clone(), false));
+        assert_eq!(asked(Job::Confirm, false, true), (not, true));
+        assert_eq!(asked(Job::Confirm, false, false), (other.clone(), true));
+        // Other jobs keep the code that their callers know.
+        assert_eq!(asked(Job::Recheck, true, false), (other.clone(), false));
+        assert_eq!(asked(Job::Handover, false, true), (other, true));
     }
 
     #[test]
@@ -2366,6 +3236,7 @@ mod tests {
                     f1.unlock().unwrap();
                     Ok(42u32)
                 },
+                |e| e,
             )
             .unwrap()
         });

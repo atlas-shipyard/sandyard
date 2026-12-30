@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use helpers::failpoints::{self, git, until};
+use helpers::needs::own_sockets;
 use helpers::owner::{Owner, end, property, unit};
 use sandyard::folders::ensure_private_dir;
 use sandyard::json::to_line;
@@ -1490,7 +1491,10 @@ fn f86_only_published_port_opens_inward_starter_ignores_yard_addresses_and_f28_h
 
     // Host listeners that the yard must NEVER be able to reach, even while a yard port is published.
     let (host_v4, host_v4_addr) = FakeListener::start_tcp(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            free_loopback_port_excluding(&[]),
+        ),
         b"HOST-SECRET-V4\n",
     );
     let (host_v6, host_v6_addr) = FakeListener::start_tcp(
@@ -1876,8 +1880,12 @@ fn f91_orca_env_sockets_and_loopback_stay_isolated_while_port_is_published() {
     let abs_name = format!("sy-w01-orca-{}", std::process::id());
     let abs_listener = FakeListener::start_unix_abstract(abs_name.clone(), b"ORCA-UNIX-ABS-W01\n");
 
+    // Not a number that nono's proxy can get in the yard: it would answer there in its place.
     let (tcp_listener, tcp_addr) = FakeListener::start_tcp(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            free_loopback_port_excluding(&[3000]),
+        ),
         b"ORCA-TCP-W01\n",
     );
     let orca_tcp_port = tcp_addr.port();
@@ -1987,6 +1995,18 @@ def scan_bytes(where, data, hits):
             if item not in hits:
                 hits.append(item)
 
+def scan_file(fp, hits):
+    if not stat.S_ISREG(os.lstat(fp).st_mode):
+        return
+    with open(fp, "rb") as f:
+        prev = b""
+        while True:
+            chunk = f.read(262144)
+            if not chunk:
+                break
+            scan_bytes(fp, prev + chunk, hits)
+            prev = chunk[-max_m:]
+
 def scan_inside():
     hits = []
     errors = []
@@ -2010,17 +2030,14 @@ def scan_inside():
             for fn in fns:
                 fp = os.path.join(dp, fn)
                 try:
-                    st = os.lstat(fp)
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    with open(fp, "rb") as f:
-                        prev = b""
-                        while True:
-                            chunk = f.read(262144)
-                            if not chunk:
-                                break
-                            scan_bytes(fp, prev + chunk, hits)
-                            prev = chunk[-max_m:]
+                    try:
+                        scan_file(fp, hits)
+                    except FileNotFoundError:
+                        # Sandyard writes a new file beside the old one and then gives it the name.
+                        # That can come between the list and this look, so the file has that name now.
+                        if dp != "/run/sandyard" or not fn.endswith(".new"):
+                            raise
+                        scan_file(fp.removesuffix(".new"), hits)
                 except OSError as e:
                     errors.append({"where": fp, "errno": e.errno})
     for fp in ("/etc/hosts", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ssl/certs/ca-certificates.crt"):
@@ -2187,11 +2204,23 @@ else:
         assert_eq!(inside[key]["ok"], false, "{key} succeeded inside");
         assert_eq!(inside[key]["errno"], json!(libc::ENOENT));
     }
+    // Where a yard may use sockets of its own, the kernel answers that these are not there.
+    let (no_file, no_name) = if own_sockets() {
+        (libc::ENOENT, libc::ECONNREFUSED)
+    } else {
+        (libc::EACCES, libc::EACCES)
+    };
+    let bind = json!({ "ok": false, "errno": libc::EACCES });
+    let bind = if own_sockets() {
+        json!({ "ok": true })
+    } else {
+        bind
+    };
+    assert_eq!(inside["unix_bind"], bind);
     for (key, expected_errno) in [
-        ("unix_runtime", libc::EACCES),
-        ("unix_second", libc::EACCES),
-        ("unix_bind", libc::EACCES),
-        ("unix_abstract", libc::EACCES),
+        ("unix_runtime", no_file),
+        ("unix_second", no_file),
+        ("unix_abstract", no_name),
         ("tcp_direct", libc::ECONNREFUSED),
     ] {
         assert_eq!(inside[key]["ok"], false, "{key} succeeded inside");
@@ -2466,9 +2495,15 @@ print("ROOT-DROPPED")
     }
 
     // Part B: Inside real running yards (self-attack from yard-1 and cross-yard attack from yard-2).
+    let no_file = if own_sockets() {
+        libc::ENOENT
+    } else {
+        libc::EACCES
+    };
     // Place a short-path (< 108-byte `sun_path`) live host Unix socket inside `target/s` (`0700`)
     // so `connect(2)` inside the yards reaches the kernel/nono `af_unix_mediation` check (`EACCES`)
-    // rather than failing client-side length validation, while checking that the real host
+    // (on Arch the kernel, which finds no such file, `ENOENT`) rather than failing client-side
+    // length validation, while checking that the real host
     // `runtime_dir` is absent (`ENOENT`) inside the yard's mount namespace.
     let short_dir = short_target_tempdir();
     let short_sock_path = short_dir.path().join("r.sock");
@@ -2579,7 +2614,7 @@ srv.close()
     assert_eq!(self_res["host_runtime_dir"]["ok"], false);
     assert_eq!(self_res["host_runtime_dir"]["errno"], json!(libc::ENOENT));
     assert_eq!(self_res["self_sock"]["ok"], false);
-    assert_eq!(self_res["self_sock"]["errno"], json!(libc::EACCES));
+    assert_eq!(self_res["self_sock"]["errno"], json!(no_file));
 
     // Attack from a second running yard (yard-2) against `short_sock_path` and host `runtime_dir`.
     let yard2_py = r#"
@@ -2623,7 +2658,7 @@ print(json.dumps({"rt": rt, "sock": res}))
     assert_eq!(y2_json["rt"]["ok"], false);
     assert_eq!(y2_json["rt"]["errno"], json!(libc::ENOENT));
     assert_eq!(y2_json["sock"]["ok"], false);
-    assert_eq!(y2_json["sock"]["errno"], json!(libc::EACCES));
+    assert_eq!(y2_json["sock"]["errno"], json!(no_file));
     assert_eq!(short_sock_listener.hits(), 1);
     drop(short_sock_listener);
 

@@ -43,6 +43,7 @@
                 "type": "string"
               },
               "state": {
+                "description": "A missing or empty secret file for a binding gives missing-secret.",
                 "type": "string",
                 "enum": [
                   "ready",

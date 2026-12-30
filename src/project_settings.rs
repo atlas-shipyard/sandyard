@@ -42,9 +42,14 @@ use crate::yards::{
 
 /// File name of the optional per-project settings file at a worktree root.
 pub const SETTINGS_FILE_NAME: &str = ".sandyard.toml";
+/// The refusal of a settings file that is a link. A preview says it too.
+pub(crate) const SETTINGS_LINK: &str =
+    ".sandyard.toml must be a regular file, not a symbolic link.";
 
 const STORE_SCHEMA_VERSION: u32 = 1;
 const STORE_INDEX_FILE: &str = "index.json";
+pub(crate) const PROJECT_CPU_MINIMUM: &str =
+    "Set limits.cpus to at least 0.1 in .sandyard.toml, then run `sandyard approve`.";
 const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_MYERS_EDITS: usize = 2_000;
@@ -270,6 +275,7 @@ pub fn run_approve_with_after_read(
 pub fn run_approve_with_fail_index_write(
     paths: &SandyardPaths,
     project: Option<&Path>,
+    action: Approval,
     interactive: bool,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
@@ -284,13 +290,38 @@ pub fn run_approve_with_fail_index_write(
     run_approve_inner(
         paths,
         project,
-        Approval::File,
+        action,
         &mut io_ctx,
         ApproveHooks {
             after_read: None,
             fail_index_write: Some(fail_index_write),
         },
     )
+}
+
+/// The same for `sandyard approve --revoke DIGEST`.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn run_revoke_with_fail_index_write(
+    paths: &SandyardPaths,
+    project: &Path,
+    digest: &str,
+    fail_index_write: Box<dyn FnOnce(&Path) -> io::Result<()>>,
+) -> SandyardResult<i32> {
+    let (mut stdin, mut stdout) = (io::empty(), io::sink());
+    let mut io_ctx = PromptIo {
+        interactive: false,
+        flush_stdin: false,
+        stdin: &mut io::BufReader::new(&mut stdin),
+        stdout: &mut stdout,
+    };
+    let hooks = ApproveHooks {
+        after_read: None,
+        fail_index_write: Some(fail_index_write),
+    };
+    let action = Approval::Revoke(digest.to_owned());
+    run_approve_inner(paths, Some(project), action, &mut io_ctx, hooks)
 }
 
 /// Captures `.sandyard.toml` from `project.worktree_root` once, verifies it against the project's
@@ -376,10 +407,15 @@ pub fn parse_settings(bytes: &[u8]) -> SandyardResult<ProjectSettings> {
     if let Some(table) = raw.limits {
         let mut rules = Rules::default();
         let limit_err = |key: &str, e: Refusal| {
-            invalid_rules(format!(
+            let err = invalid_rules(format!(
                 "In {SETTINGS_FILE_NAME}, limits.{key}: {}",
                 e.message
-            ))
+            ));
+            if key == "cpus" && e.hint.as_deref() == Some(crate::cli::CPU_MINIMUM) {
+                err.with_hint(PROJECT_CPU_MINIMUM)
+            } else {
+                err
+            }
         };
         for (key, value) in table {
             match key.as_str() {
@@ -661,9 +697,7 @@ fn read_settings_once(root: &Path) -> SandyardResult<Option<Vec<u8>>> {
         Ok(f) => f,
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(at(&file_path)(refuse(format!(
-                "{SETTINGS_FILE_NAME} must be a regular file, not a symbolic link."
-            ))));
+            return Err(at(&file_path)(refuse(SETTINGS_LINK)));
         }
         Err(e) => return Err(at(&file_path)(error(e))),
     };
@@ -705,7 +739,13 @@ fn read_settings_once(root: &Path) -> SandyardResult<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn missing_index_refusal(proj_path: &Path) -> Refusal {
+/// Approval reads this worktree's file. Only revocation goes to the main checkout.
+fn approve_at(root: &Path, command: &str) -> String {
+    let folder = crate::escape::shell_name(root.as_os_str().as_bytes());
+    format!("{command} --project {folder}")
+}
+
+fn missing_index_refusal(proj_path: &Path, root: &Path) -> Refusal {
     Refusal::new(
         RefusalKind::UnsafeFolder,
         format!(
@@ -715,7 +755,7 @@ fn missing_index_refusal(proj_path: &Path) -> Refusal {
     .with_hint(format!(
         "Run `{}` to clear the incomplete record, or `{}` to finish an interrupted first approval.",
         in_project("sandyard approve --revoke-all"),
-        in_project("sandyard approve")
+        approve_at(root, "sandyard approve")
     ))
 }
 
@@ -736,6 +776,7 @@ fn capture_inner(
     after_read: Option<Box<dyn FnOnce()>>,
 ) -> SandyardResult<Option<ApprovedSettings>> {
     let grant = GrantedProject::from_identity(project)?;
+    let _main = crate::printed::for_grant(&grant.folder);
     let grant_id = grant.id.as_str();
     let captured = read_settings_once(&project.worktree_root)?;
     if let Some(hook) = after_read {
@@ -756,7 +797,9 @@ fn capture_inner(
     let record = match state {
         ProjectState::Empty => None,
         ProjectState::Valid(r) => Some(r),
-        ProjectState::MissingIndex { .. } => return Err(missing_index_refusal(&proj_path)),
+        ProjectState::MissingIndex { .. } => {
+            return Err(missing_index_refusal(&proj_path, &project.worktree_root));
+        }
         ProjectState::Damaged { reason } => {
             return Err(damaged_record_refusal(&proj_path, &reason));
         }
@@ -775,7 +818,7 @@ fn capture_inner(
         )
         .with_hint(format!(
             "Restore the file, run `{}` to allow running without it, or run `{}`.",
-            in_project("sandyard approve --absent"),
+            approve_at(&project.worktree_root, "sandyard approve --absent"),
             in_project("sandyard approve --revoke-all")
         )));
     };
@@ -798,11 +841,15 @@ fn capture_inner(
                 &latest.digest,
                 &latest_bytes,
                 &bytes,
-                false,
+                Some(&project.worktree_root),
             ));
         }
-        return Err(Refusal::new(RefusalKind::ApprovalRequired, message)
-            .with_hint("Review and approve it with `sandyard approve`."));
+        return Err(
+            Refusal::new(RefusalKind::ApprovalRequired, message).with_hint(format!(
+                "Review and approve it with `{}`.",
+                approve_at(&project.worktree_root, "sandyard approve")
+            )),
+        );
     }
 
     let proj_dir = maybe_proj
@@ -833,6 +880,7 @@ fn run_approve_inner(
         refuse_own_place(paths, &identity)?;
     }
     let grant = GrantedProject::from_identity(&identity)?;
+    let _main = crate::printed::for_grant(&grant.folder);
     let grant_id = grant.id.as_str();
 
     match action {
@@ -869,7 +917,7 @@ fn run_approve_inner(
                             "Run `{}` to clear it, or `{}` to finish an interrupted first \
                              approval.",
                             in_project("sandyard approve --revoke-all"),
-                            in_project("sandyard approve")
+                            approve_at(&identity.worktree_root, "sandyard approve")
                         ),
                     )?;
                 }
@@ -972,10 +1020,11 @@ fn run_approve_inner(
                     RefusalKind::InvalidCommand,
                     format!("{SETTINGS_FILE_NAME} is present in this worktree."),
                 )
-                .with_hint(
-                    "Remove the file before running `sandyard approve --absent`, or run \
-                     `sandyard approve` to approve it.",
-                ));
+                .with_hint(format!(
+                    "Remove the file before running `{}`, or run `{}` to approve it.",
+                    approve_at(&identity.worktree_root, "sandyard approve --absent"),
+                    approve_at(&identity.worktree_root, "sandyard approve")
+                )));
             }
             let already_allowed = |out: &mut dyn Write| -> SandyardResult<i32> {
                 write_line(
@@ -997,11 +1046,13 @@ fn run_approve_inner(
                 load_project_state(&store_dir, &store_path, grant_id)?;
             let mut record = match state {
                 ProjectState::Empty => return already_allowed(io_ctx.stdout),
-                ProjectState::MissingIndex { .. } => return Err(missing_index_refusal(&proj_path)),
+                ProjectState::MissingIndex { .. } => {
+                    return Err(missing_index_refusal(&proj_path, &identity.worktree_root));
+                }
                 ProjectState::Damaged { reason } => {
                     return Err(damaged_record_refusal(&proj_path, &reason));
                 }
-                ProjectState::Valid(r) if r.versions.is_empty() => {
+                ProjectState::Valid(r) if r.versions.is_empty() && !r.absent => {
                     return already_allowed(io_ctx.stdout);
                 }
                 ProjectState::Valid(r) => r,
@@ -1014,12 +1065,20 @@ fn run_approve_inner(
                     Some(d) => d,
                     None => ensure_project_dir(&store_dir, &store_path, grant_id)?.0,
                 };
-                write_record(&proj_dir, &proj_path, &record, None)?;
+                write_absence_change(
+                    &store_dir,
+                    &store_path,
+                    &proj_dir,
+                    &proj_path,
+                    &record,
+                    hooks.fail_index_write,
+                )?;
             }
             write_line(
                 io_ctx.stdout,
                 &format!("Approved running without {SETTINGS_FILE_NAME} for this project."),
             )?;
+            write_omitted_worktree_note(io_ctx.stdout, &record.project, &grant)?;
             io_ctx.stdout.flush().map_err(output_failed)?;
             Ok(0)
         }
@@ -1042,7 +1101,9 @@ fn run_approve_inner(
                         format!("No approval found for digest `{digest}`."),
                     ));
                 }
-                ProjectState::MissingIndex { .. } => return Err(missing_index_refusal(&proj_path)),
+                ProjectState::MissingIndex { .. } => {
+                    return Err(missing_index_refusal(&proj_path, &identity.worktree_root));
+                }
                 ProjectState::Damaged { reason } => {
                     return Err(damaged_record_refusal(&proj_path, &reason));
                 }
@@ -1057,16 +1118,46 @@ fn run_approve_inner(
             let proj_dir = maybe_proj
                 .ok_or_else(|| damaged_record_refusal(&proj_path, "missing project folder"))?;
             record.versions.remove(pos);
+            // The version files that no version names any more, also of an earlier revocation
+            // that ended between its new index and the removal of its file.
+            let unnamed = |record: &ApprovalRecord| -> SandyardResult<()> {
+                for name in names(&proj_dir).map_err(at(&proj_path))? {
+                    let Some(of) = name.strip_suffix(".bytes") else {
+                        continue;
+                    };
+                    if validate_hex_digest(of, "digest").is_ok()
+                        && !record.versions.iter().any(|e| e.digest == of)
+                    {
+                        remove_file_if_present(&proj_dir, &proj_path, &name)?;
+                    }
+                }
+                sync_dir(&proj_dir).map_err(error).map_err(at(&proj_path))
+            };
             if record.versions.is_empty() && !record.absent {
                 remove_file_if_present(&proj_dir, &proj_path, STORE_INDEX_FILE)?;
                 sync_dir(&proj_dir).map_err(error).map_err(at(&proj_path))?;
-                remove_file_if_present(&proj_dir, &proj_path, &blob_file_name(&digest))?;
-                sync_dir(&proj_dir).map_err(error).map_err(at(&proj_path))?;
+                unnamed(&record)?;
                 cleanup_empty_project_dir(&store_dir, &proj_dir, grant_id);
+            } else if let Err(save_err) =
+                write_record(&proj_dir, &proj_path, &record, hooks.fail_index_write)
+            {
+                // Only the last flush may have failed. Then the new index stands already, and
+                // the revocation is done but for the disk.
+                let saved = load_project_state(&store_dir, &store_path, grant_id);
+                if !matches!(saved, Ok((_, _, ProjectState::Valid(saved))) if saved == record) {
+                    return Err(save_err);
+                }
+                unnamed(&record)?;
+                return Err(Refusal::new(
+                    save_err.kind,
+                    format!("Approval {digest} is revoked, but the disk did not confirm it."),
+                )
+                .with_hint(format!(
+                    "Check the disk. `{}` shows what is approved.",
+                    approve_at(&identity.worktree_root, "sandyard approve --list")
+                )));
             } else {
-                write_record(&proj_dir, &proj_path, &record, None)?;
-                remove_file_if_present(&proj_dir, &proj_path, &blob_file_name(&digest))?;
-                sync_dir(&proj_dir).map_err(error).map_err(at(&proj_path))?;
+                unnamed(&record)?;
             }
             write_line(io_ctx.stdout, &format!("Revoked approval {digest}."))?;
             io_ctx.stdout.flush().map_err(output_failed)?;
@@ -1107,6 +1198,7 @@ fn revoke_all_for_path(
                 ));
             }
             let grant = GrantedProject::from_identity(&identity)?;
+            let _main = crate::printed::for_grant(&grant.folder);
             let shown_folder = grant.display_for_ls();
             let Some(store_dir) = maybe_store else {
                 return no_approvals_for_revoke(
@@ -1156,6 +1248,16 @@ fn revoke_all_for_path(
                 )?;
             }
             let _lock = lock_store_dir(&store_dir, &store_path)?;
+            if load_project_state(&store_dir, &store_path, &grant.id)?.2 != state {
+                return Err(Refusal::new(
+                    RefusalKind::ApprovalRequired,
+                    "Approvals changed while you were reviewing. Nothing was removed.",
+                )
+                .with_hint(format!(
+                    "Check the current approvals with `{}` before trying again.",
+                    in_project("sandyard approve --list")
+                )));
+            }
             remove_project_store(&store_dir, &store_path, &grant.id)?;
             write_line(
                 io_ctx.stdout,
@@ -1176,7 +1278,7 @@ fn revoke_all_for_path(
                 ));
             };
             let _lock = lock_store_dir(&store_dir, &store_path)?;
-            let mut matched_ids = Vec::new();
+            let mut matched = Vec::new();
             let mut damaged_records = Vec::new();
             for entry_name in names(&store_dir).map_err(at(&store_path))? {
                 if !is_valid_grant_id(&entry_name) {
@@ -1184,7 +1286,9 @@ fn revoke_all_for_path(
                 }
                 match load_project_state(&store_dir, &store_path, &entry_name)? {
                     (_, _, ProjectState::Valid(record)) if record.project.names_path(dir) => {
-                        matched_ids.push(entry_name);
+                        let main = record.project.has_main_folder(dir);
+                        let shown = record.project.display_for_ls();
+                        matched.push((entry_name, main, record.project.folder, shown));
                     }
                     (_, _, ProjectState::MissingIndex { blobs }) => {
                         damaged_records.push(format!(
@@ -1199,7 +1303,7 @@ fn revoke_all_for_path(
                     _ => {}
                 }
             }
-            if matched_ids.is_empty() {
+            if matched.is_empty() {
                 let mut msg = format!("No approvals found for {shown_dir}.");
                 if !damaged_records.is_empty() {
                     msg.push_str("\nDamaged record(s) whose folder could not be read: ");
@@ -1207,13 +1311,55 @@ fn revoke_all_for_path(
                 }
                 return Err(Refusal::new(RefusalKind::InvalidCommand, msg));
             }
-            for id in matched_ids {
+            // Every project whose main folder it was goes, as the owner names it so. Only when the
+            // path was no more than a worktree of two projects does only the owner know which.
+            let mut kept_others = std::collections::BTreeSet::new();
+            if matched.iter().any(|(_, main, _, _)| *main) {
+                matched.retain(|(_, main, folder, shown)| {
+                    if !*main {
+                        kept_others.insert((folder.clone(), shown.clone()));
+                    }
+                    *main
+                });
+            } else if matched.len() > 1 {
+                let folders: Vec<_> = matched.iter().map(|(_, _, _, s)| s.as_str()).collect();
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    format!(
+                        "{shown_dir} was a folder of more than one project: {}. Nothing was \
+                         revoked.",
+                        folders.join(", ")
+                    ),
+                )
+                .with_hint(
+                    "Run `sandyard approve --revoke-all --project FOLDER` with the main folder of \
+                     the project that you mean.",
+                ));
+            }
+            for (id, ..) in matched {
                 remove_project_store(&store_dir, &store_path, &id)?;
             }
-            write_line(
-                io_ctx.stdout,
-                &format!("Revoked all approvals for {shown_dir}."),
-            )?;
+            if kept_others.is_empty() {
+                write_line(
+                    io_ctx.stdout,
+                    &format!("Revoked all approvals for {shown_dir}."),
+                )?;
+            } else {
+                write_line(
+                    io_ctx.stdout,
+                    &format!("Revoked approvals for {shown_dir} as a main folder."),
+                )?;
+                for (folder, shown_other) in kept_others {
+                    let command = approve_at(&folder, "sandyard approve --revoke-all");
+                    write_line(
+                        io_ctx.stdout,
+                        &format!(
+                            "{shown_other} stays approved, because {shown_dir} was only a \
+                             worktree of it. To revoke that too: `{command}`."
+                        ),
+                    )?;
+                }
+            }
             if !damaged_records.is_empty() {
                 write_line(
                     io_ctx.stdout,
@@ -1301,10 +1447,10 @@ fn approve_file(
             RefusalKind::InvalidCommand,
             format!("No {SETTINGS_FILE_NAME} found in this worktree."),
         )
-        .with_hint(
-            "Create the file first, or run `sandyard approve --absent` to allow running without \
-             it.",
-        ));
+        .with_hint(format!(
+            "Create the file first, or run `{}` to allow running without it.",
+            approve_at(root, "sandyard approve --absent")
+        )));
     };
     if let Some(hook) = hooks.after_read {
         hook();
@@ -1314,7 +1460,7 @@ fn approve_file(
     let settings = parse_settings(&bytes)?;
 
     // Snapshot existing state under lock, then release the lock before waiting for terminal input.
-    let (snapshot_state, latest_snapshot, finishing_interrupted) = {
+    let (snapshot_state, latest_snapshot, finishing_interrupted, withdraw) = {
         let (store_path, maybe_store) = open_existing_store_dir(paths)?;
         let _lock = match &maybe_store {
             Some(store_dir) => Some(lock_store_dir(store_dir, &store_path)?),
@@ -1325,7 +1471,7 @@ fn approve_file(
             None => (store_path.join(grant_id), None, ProjectState::Empty),
         };
         match &state {
-            ProjectState::Empty => (state, None, false),
+            ProjectState::Empty => (state, None, false, false),
             ProjectState::Damaged { reason } => {
                 return Err(damaged_record_refusal(&proj_path, reason));
             }
@@ -1335,10 +1481,10 @@ fn approve_file(
                     let proj_dir = maybe_proj.as_ref().ok_or_else(|| {
                         damaged_record_refusal(&proj_path, "missing project folder")
                     })?;
-                    let _ = load_verified_blob(proj_dir, &proj_path, &digest)?;
-                    (state, None, true)
+                    load_verified_blob(proj_dir, &proj_path, &digest).map_err(unindexed)?;
+                    (state, None, true, false)
                 } else {
-                    return Err(missing_index_refusal(&proj_path));
+                    return Err(missing_index_refusal(&proj_path, root));
                 }
             }
             ProjectState::Valid(record) => {
@@ -1347,43 +1493,104 @@ fn approve_file(
                         damaged_record_refusal(&proj_path, "missing project folder")
                     })?;
                     let _ = load_verified_blob(proj_dir, &proj_path, &digest)?;
+                    // The worktree that asks counts for the project from now on, as for a new
+                    // version, so that `--revoke-all` finds it after it is gone.
                     if record.absent {
-                        let mut updated = record.clone();
-                        updated.absent = false;
-                        write_record(proj_dir, &proj_path, &updated, None)?;
-                        write_line(
-                            io_ctx.stdout,
-                            &format!(
-                                "Already approved: {digest}. Absence approval has been withdrawn \
-                                 because {SETTINGS_FILE_NAME} is present again."
-                            ),
-                        )?;
+                        // The question waits for the owner, so it is asked with the lock free.
+                        (state, None, false, true)
                     } else {
+                        let mut updated = record.clone();
+                        updated.project.add_worktrees_of(grant);
+                        if updated != *record {
+                            write_record(proj_dir, &proj_path, &updated, None)?;
+                        }
                         write_line(io_ctx.stdout, &format!("Already approved: {digest}."))?;
+                        write_omitted_worktree_note(io_ctx.stdout, &updated.project, grant)?;
+                        io_ctx.stdout.flush().map_err(output_failed)?;
+                        return Ok(0);
                     }
-                    io_ctx.stdout.flush().map_err(output_failed)?;
-                    return Ok(0);
-                }
-                let latest = if let Some(last) = record.versions.last() {
-                    let proj_dir = maybe_proj.as_ref().ok_or_else(|| {
-                        damaged_record_refusal(&proj_path, "missing project folder")
-                    })?;
-                    let prev_bytes = load_verified_blob(proj_dir, &proj_path, &last.digest)?;
-                    Some((last.digest.clone(), prev_bytes))
                 } else {
-                    None
-                };
-                (state, latest, false)
+                    let latest = if let Some(last) = record.versions.last() {
+                        let proj_dir = maybe_proj.as_ref().ok_or_else(|| {
+                            damaged_record_refusal(&proj_path, "missing project folder")
+                        })?;
+                        let prev_bytes = load_verified_blob(proj_dir, &proj_path, &last.digest)?;
+                        Some((last.digest.clone(), prev_bytes))
+                    } else {
+                        None
+                    };
+                    (state, latest, false, false)
+                }
             }
         }
     };
 
+    let approve = approve_at(root, "sandyard approve");
+    let changed = || {
+        Refusal::new(
+            RefusalKind::ApprovalRequired,
+            "Approvals for this project changed while you were reviewing. Nothing was saved.",
+        )
+        .with_hint(format!(
+            "Run `{approve}` again to review against the current approvals."
+        ))
+    };
+    if withdraw {
+        // Every other worktree of the project then needs the file.
+        confirm_prompt(
+            io_ctx,
+            &format!(
+                "This version is approved already. Approving it again withdraws the approval of \
+                 running without {SETTINGS_FILE_NAME} for every worktree of this project. Type \
+                 \"yes\" to confirm: "
+            ),
+            "Withdrawing the approval of running without the settings file requires an \
+             interactive terminal.",
+            &format!(
+                "Run `{approve}` in a terminal to confirm it. Nothing else is needed: this \
+                 version is approved."
+            ),
+            "Cancelled. Nothing was changed.",
+        )?;
+        let (store_path, store_dir) = ensure_store_dir(paths)?;
+        let _lock = lock_store_dir(&store_dir, &store_path)?;
+        let (proj_path, maybe_proj, current_state) =
+            load_project_state(&store_dir, &store_path, grant_id)?;
+        if current_state != snapshot_state {
+            return Err(changed());
+        }
+        let (ProjectState::Valid(record), Some(proj_dir)) = (current_state, maybe_proj) else {
+            return Err(changed());
+        };
+        let mut updated = record;
+        updated.project.add_worktrees_of(grant);
+        updated.absent = false;
+        write_absence_change(
+            &store_dir,
+            &store_path,
+            &proj_dir,
+            &proj_path,
+            &updated,
+            hooks.fail_index_write,
+        )?;
+        write_line(
+            io_ctx.stdout,
+            &format!(
+                "Already approved: {digest}. Absence approval has been withdrawn because \
+                 {SETTINGS_FILE_NAME} is present again."
+            ),
+        )?;
+        write_omitted_worktree_note(io_ctx.stdout, &updated.project, grant)?;
+        io_ctx.stdout.flush().map_err(output_failed)?;
+        return Ok(0);
+    }
+    let terminal = format!("Run `{approve}` in a terminal to review and confirm the settings.");
     if !io_ctx.interactive {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
             "Approving project settings requires an interactive terminal.",
         )
-        .with_hint("Run `sandyard approve` in a terminal to review and confirm the settings."));
+        .with_hint(terminal));
     }
 
     let preset_servers = preset_default_servers(settings.preset)?;
@@ -1403,7 +1610,7 @@ fn approve_file(
         io_ctx,
         "Approve these settings? Type \"yes\" to confirm: ",
         "Approving project settings requires an interactive terminal.",
-        "Run `sandyard approve` in a terminal to review and confirm the settings.",
+        &terminal,
         "Approval cancelled. Nothing was saved.",
     )?;
 
@@ -1414,11 +1621,7 @@ fn approve_file(
     let (proj_path, maybe_proj, current_state) =
         load_project_state(&store_dir, &store_path, grant_id)?;
     if current_state != snapshot_state {
-        return Err(Refusal::new(
-            RefusalKind::ApprovalRequired,
-            "Approvals for this project changed while you were reviewing. Nothing was saved.",
-        )
-        .with_hint("Run `sandyard approve` again to review against the current approvals."));
+        return Err(changed());
     }
 
     let mut record = match current_state {
@@ -1441,7 +1644,7 @@ fn approve_file(
         .map_err(at(&proj_path.join(&blob_name)))?
         .is_some()
     {
-        let _ = load_verified_blob(&proj_dir, &proj_path, &digest)?;
+        load_verified_blob(&proj_dir, &proj_path, &digest).map_err(unindexed)?;
         false
     } else {
         write_atomic_locked(&proj_dir, &proj_path, &blob_name, &bytes, None)?;
@@ -1471,7 +1674,7 @@ fn approve_file(
                 save_err.kind,
                 "The approval is saved, but the disk did not confirm it.",
             )
-            .with_hint("Check the disk, and then run `sandyard approve` again."));
+            .with_hint(format!("Check the disk, and then run `{approve}` again.")));
         }
         if wrote_blob {
             let cleanup = remove_file_if_present(&proj_dir, &proj_path, &blob_name)
@@ -1493,8 +1696,8 @@ fn approve_file(
                         ),
                     )
                     .with_hint(format!(
-                        "Run `{}` to clear the leftover file.",
-                        in_project("sandyard approve --revoke-all")
+                        "Check the disk and retry `{approve}` with the same file. {}",
+                        clear_leftover()
                     )));
                 }
             }
@@ -1506,8 +1709,36 @@ fn approve_file(
         io_ctx.stdout,
         &format!("Approved {SETTINGS_FILE_NAME} ({digest})."),
     )?;
+    write_omitted_worktree_note(io_ctx.stdout, &record.project, grant)?;
     io_ctx.stdout.flush().map_err(output_failed)?;
     Ok(0)
+}
+
+/// Reports when a linked worktree path could not be stored because all slots are occupied by
+/// removed linked worktrees, and names the main-folder `--revoke-all` alternative.
+fn write_omitted_worktree_note(
+    out: &mut dyn Write,
+    stored: &GrantedProject,
+    grant: &GrantedProject,
+) -> SandyardResult<()> {
+    let omitted = grant
+        .worktrees
+        .iter()
+        .find(|path| *path != &stored.folder && !stored.worktrees.contains(path));
+    if let Some(path) = omitted {
+        let main = crate::escape::shell_name(stored.folder.as_os_str().as_encoded_bytes());
+        write_line(
+            out,
+            &format!(
+                "Note: linked worktree {path:?} was not recorded because all {} linked-worktree \
+                 slots are already occupied by paths that could not be confirmed to still hold \
+                 this repository. If you remove this worktree later, revoke using the main \
+                 folder: `sandyard approve --revoke-all --project {main}`.",
+                crate::yards::MAX_GRANT_WORKTREES,
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 fn preset_default_servers(preset: Option<PresetKind>) -> SandyardResult<Vec<AllowedServer>> {
@@ -1590,7 +1821,7 @@ fn render_preview(
 
     if let Some((prev_digest, prev_bytes)) = latest_snapshot {
         write_line(out, "")?;
-        let diff = format_escaped_diff(prev_digest, prev_bytes, bytes, true);
+        let diff = format_escaped_diff(prev_digest, prev_bytes, bytes, None);
         for line in diff.lines() {
             write_line(out, line)?;
         }
@@ -1925,22 +2156,16 @@ fn format_escaped_diff(
     old_digest: &str,
     old_bytes: &[u8],
     new_bytes: &[u8],
-    in_preview: bool,
+    to_review: Option<&Path>,
 ) -> String {
-    format_escaped_diff_with_bound(
-        old_digest,
-        old_bytes,
-        new_bytes,
-        in_preview,
-        MAX_MYERS_EDITS,
-    )
+    format_escaped_diff_with_bound(old_digest, old_bytes, new_bytes, to_review, MAX_MYERS_EDITS)
 }
 
 fn format_escaped_diff_with_bound(
     old_digest: &str,
     old_bytes: &[u8],
     new_bytes: &[u8],
-    in_preview: bool,
+    to_review: Option<&Path>,
     max_edits: usize,
 ) -> String {
     let mut out = format!("Changes from latest approved version ({old_digest}):");
@@ -1964,13 +2189,13 @@ fn format_escaped_diff_with_bound(
     let new_mid = &new_rem[..new_rem.len() - suffix];
 
     let Some(mid_ops) = myers_diff(old_mid, new_mid, max_edits) else {
-        if in_preview {
-            out.push_str("\nThe changes are too many to show here. Read the whole file above.");
+        if let Some(root) = to_review {
+            let approve = approve_at(root, "sandyard approve");
+            out.push_str(&format!(
+                "\nThe changes are too many to show here. Run `{approve}` to review the whole file."
+            ));
         } else {
-            out.push_str(
-                "\nThe changes are too many to show here. Run `sandyard approve` to review the \
-                 whole file.",
-            );
+            out.push_str("\nThe changes are too many to show here. Read the whole file above.");
         }
         return out;
     };
@@ -2059,8 +2284,8 @@ fn symlink_store_refusal(path: &Path) -> Refusal {
         ),
     )
     .with_hint(
-        "Remove or replace the symbolic link with a private directory (mode 0700), then run \
-         `sandyard approve` again.",
+        "Remove or replace the symbolic link with a private directory (mode 0700), then repeat \
+         the command for this project.",
     )
 }
 
@@ -2329,6 +2554,19 @@ fn load_project_state(
     Ok((proj_path, Some(proj_dir), ProjectState::Valid(record)))
 }
 
+fn clear_leftover() -> String {
+    format!(
+        "`{}` removes the leftover file and revokes all approvals for this project, including \
+         permission to run without the settings file.",
+        in_project("sandyard approve --revoke-all")
+    )
+}
+
+/// A single-version revocation needs an index that names that version.
+fn unindexed(e: Refusal) -> Refusal {
+    e.with_hint(clear_leftover())
+}
+
 /// The two ways out for one stored version that cannot be used.
 fn one_or_all(digest: &str) -> String {
     format!(
@@ -2402,6 +2640,37 @@ fn load_verified_blob(proj_dir: &File, proj_path: &Path, digest: &str) -> Sandya
     Ok(bytes)
 }
 
+/// As with a new version or revocation, the new index can already stand after a failed flush.
+fn write_absence_change(
+    store_dir: &File,
+    store_path: &Path,
+    proj_dir: &File,
+    proj_path: &Path,
+    record: &ApprovalRecord,
+    after_stage: Option<IndexWriteHook>,
+) -> SandyardResult<()> {
+    if let Err(err) = write_record(proj_dir, proj_path, record, after_stage) {
+        let saved = load_project_state(store_dir, store_path, &record.project.id);
+        if !matches!(saved, Ok((_, _, ProjectState::Valid(saved))) if saved == *record) {
+            return Err(err);
+        }
+        let state = if record.absent {
+            "Absence is approved"
+        } else {
+            "Absence approval is withdrawn"
+        };
+        return Err(Refusal::new(
+            err.kind,
+            format!("{state}, but the disk did not confirm it."),
+        )
+        .with_hint(format!(
+            "Check the disk. `{}` shows what is approved.",
+            in_project("sandyard approve --list")
+        )));
+    }
+    Ok(())
+}
+
 fn write_record(
     proj_dir: &File,
     proj_path: &Path,
@@ -2410,6 +2679,17 @@ fn write_record(
 ) -> SandyardResult<()> {
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|e| Refusal::new(RefusalKind::InternalError, e.to_string()))?;
+    if bytes.len() as u64 > MAX_INDEX_FILE_BYTES {
+        return Err(invalid_rules(format!(
+            "The approval index would exceed {MAX_INDEX_FILE_BYTES} bytes. Nothing was saved."
+        ))
+        .with_hint(format!(
+            "List the approvals with `{}`. To remove an unused version, replace DIGEST in \
+             `{}` with its digest.",
+            in_project("sandyard approve --list"),
+            in_project("sandyard approve --revoke DIGEST")
+        )));
+    }
     write_atomic_locked(proj_dir, proj_path, STORE_INDEX_FILE, &bytes, after_stage)
 }
 
@@ -2650,7 +2930,7 @@ mod tests {
             "deadbeef",
             old_text.as_bytes(),
             new_text.as_bytes(),
-            true,
+            None,
             2,
         );
         assert!(
@@ -2663,11 +2943,12 @@ mod tests {
             "deadbeef",
             old_text.as_bytes(),
             new_text.as_bytes(),
-            false,
+            Some(Path::new("/shop")),
             2,
         );
         assert!(
-            bounded_capture.contains("Run `sandyard approve` to review the whole file."),
+            bounded_capture
+                .contains("Run `sandyard approve --project /shop` to review the whole file."),
             "{bounded_capture}"
         );
         assert!(!bounded_capture.contains("\n+ "), "{bounded_capture}");
@@ -2947,6 +3228,29 @@ BETA = "settings-beta"
             let err = parse_settings(text.as_bytes()).unwrap_err();
             assert_eq!(err.kind, RefusalKind::InvalidRules, "{text:?}");
             assert_eq!(err.hint, None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn no_project_can_name_a_model_server() {
+        // Positive control: valid project settings parse cleanly.
+        parse_settings(b"preset = \"claude\"\n").unwrap();
+        for text in [
+            "model_server = \"local\"\n",
+            "model-server = \"local\"\n",
+            "model = \"local\"\n",
+            "models = [\"local\"]\n",
+            "[model]\naddress = \"127.0.0.1:8443\"\n",
+            "[model_server]\nname = \"local\"\n",
+            "[model_servers.local]\naddress = \"127.0.0.1:8443\"\n",
+        ] {
+            let err = parse_settings(text.as_bytes()).unwrap_err();
+            assert_eq!(err.kind, RefusalKind::InvalidRules, "{text:?}");
+            assert!(
+                err.message.contains("unknown field"),
+                "{text:?}: {}",
+                err.message
+            );
         }
     }
 }

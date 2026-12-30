@@ -40,7 +40,7 @@ If your terminal does not find `sandyard`, [add it to your `PATH`](install.md#af
 sandyard check
 ```
 
-Example output on Ubuntu 24.04 (shortened on the last line):
+Here is an excerpt from `sandyard check` on Ubuntu 24.04. We shortened the last line and left out the `socket-files` lines that follow.
 
 ```text
 system: passed (ubuntu 24.04 (x86_64))
@@ -61,6 +61,8 @@ If any line says `failed`, fix what its hint names and run `sandyard check` agai
 
 Open a Git project with at least one commit. It needs no remote: `sandyard land` works on this computer and pushes nothing. Your home folder cannot be the project, also when you keep its settings in Git: give the project a folder of its own, and run `git init` there. If `HEAD` is detached, switch to a branch first. For this example pick a project where `hello.txt` does not exist and Git does not ignore it. Stay in the project folder for the commands below.
 
+Run `sandyard ls` and choose an unused yard name. This guide uses `hello`. If that name is taken, replace it in every `--yard hello` below. The name selects the same yard even when the project has several.
+
 ### Optional shell trial
 
 To try Sandyard without an agent, run this in a separate, temporary yard. It prints `/work/shop` and the Git status. With `--rm`, a normal exit removes the yard if it has no work to keep.
@@ -69,15 +71,23 @@ To try Sandyard without an agent, run this in a separate, temporary yard. It pri
 sandyard run --rm -- sh -c 'pwd; git status --short'
 ```
 
+To try the review and the landing without an agent too, make one commit in a yard that stays:
+
+```sh
+sandyard run --yard hello -- sh -c 'echo hello > hello.txt && git add hello.txt && git commit -m "Add hello.txt"'
+```
+
+Then continue at [step 6](#6-review-what-the-agent-committed-sandyard-diff). If you start an agent in this project afterwards, ask it for a file with another name.
+
 ### Start Claude Code
 
-Install Claude Code on this computer first. Run `sandyard ls` and choose an unused yard name. This guide uses `hello`. If that name is taken, replace it in every `--yard hello` below. The name selects the same yard even when the project has several.
+Install Claude Code on this computer first.
 
 ```sh
 sandyard run --yard hello claude
 ```
 
-On the first start, Sandyard copies your current branch with its [whole history](limits.md#4-data-can-leave-through-an-allowed-server). [Submodule folders](limits.md#other-practical-limits) are empty. The copy has your Git `user.name` and `user.email`, so the agent commits under your name and can read both. The agent sees the copy at `/work/shop`. Look for `yard hello` in the start message. Here are two lines from a project called `shop` that already has another yard.
+On the first start, Sandyard copies your current branch with its [whole history](limits.md#4-data-can-leave-through-an-allowed-server). [Submodule folders](limits.md#other-practical-limits) are empty. The copy has your Git `user.name` and `user.email`, so the agent commits under your name and can read both. When your Git settings have no name or no address, the copy uses a neutral one in its place. The agent sees the copy at `/work/shop`. Look for `yard hello` in the start message. Here are two lines from a project called `shop` that already has another yard.
 
 ```text
 Yard ready: project "shop", Claude Code (/usr/local/bin/claude), yard hello, run 20261213T201221-290-3ecd3e6b.
@@ -129,6 +139,13 @@ sandyard run --rm --unattended -- sh -c 'sleep 5; echo done'
 
 If systemd is set to end your user services when you log out, Sandyard warns and prints the `loginctl enable-linger <uid>` command that changes that setting: before an unattended run starts, and for a detached run when you detach. That is the default on a Debian 13 server and on the other systems, so closing your last SSH connection stops every running yard while keeping its saved work. An unattended run also ends after 12 hours, as every run does, unless you give another time with `--time-limit` or `time_limit` in the [settings](settings.md).
 
+When you come back to several agents, try
+[`sandyard ls --waiting`](commands.md#sandyard-ls). Start with the oldest
+finished work in each group. Follow the command on its line to review
+commits or return to the yard to commit files. Check the shared file
+names before choosing which yard to land first. If the list could not
+check a yard, it says why and gives a next step.
+
 To inspect all yards on this computer, run `sandyard ls` (or `sandyard ls --json`). To inspect allowed and blocked connections for the last run of the yard (while it runs or after it ends):
 
 ```sh
@@ -171,7 +188,9 @@ To copy one extra file into the yard, use `sandyard admit`. **The agent can read
 sandyard admit --yard hello sample.txt
 ```
 
-If any new commit holds an admitted file (by name unless your branch already has it, or with the same content under any name, even if a later commit removes it), both the short report after a run and `sandyard diff` warn about it at the top, before `Risks`. Under another name the file is found only when Git stored exactly the bytes that you admitted: not when Git converts its line endings (`text=auto` in `.gitattributes`, for example) or stores it through a filter such as Git LFS, and not after any change to it. That is a warning, not a refusal: `sandyard land` still lands those commits if you choose to, so ask the agent to take the file out of its commits before you land if you do not want it in your history.
+If any new commit holds an admitted file, both the short report after a run and `sandyard diff` warn about it at the top, before `Risks`. The warning stays even if a later commit removes the file. For files you admitted to this copy, Sandyard checks the name even after edits, unless your branch already has that name. When a branch change starts a fresh copy, Sandyard still checks for the earlier contents under any name. It checks the old name alone only if you admit it again.
+
+Under another name Sandyard finds the file only when Git stored exactly the bytes that you admitted. Converting line endings (`text=auto` in `.gitattributes`, for example), using a filter such as Git LFS or editing the file can prevent a match. `sandyard land` still lands those commits if you choose to, so ask the agent to take the file out of its commits before you land if you do not want it in your history.
 
 See [Common problems](problems.md) for hook installers, Git LFS, and other issues.
 
@@ -194,6 +213,7 @@ Commits (1)
   a8ecb306d943896f9882ad06ef430dd539ff81ed Add hello.txt
 1 file changed
 Left in the yard: 0 uncommitted files
+No other yard changed these files.
 
 ==== The report ends here. Below are the commits up to a8ecb306d943896f9882ad06ef430dd539ff81ed ====
 commit a8ecb306d943896f9882ad06ef430dd539ff81ed
@@ -222,16 +242,17 @@ Check that the commit ID matches and that the patch adds only `hello.txt` with t
 sandyard land --yard hello
 ```
 
-In this example the project has more than one yard, so the last line includes `--yard hello`.
+Here `hello` is the project's only yard. With several yards, the suggestion to run `diff` again includes `--yard hello`.
 
 ```text
 Landed 1 commit on your branch "main".
   before cb4830a0f8c325ed3fb9fac26691d858b6248f7b
   now    a8ecb306d943896f9882ad06ef430dd539ff81ed
-Only what `sandyard diff` had shown has landed. If the agent has worked since then, run `sandyard diff --yard hello` again.
+Only what `sandyard diff` had shown has landed. If the agent has worked since then, run `sandyard diff` again.
+Before landing, no other yard changed these files.
 ```
 
-`sandyard land` only accepts commits that `sandyard diff` has shown, checks that your branch has not moved and that nothing is staged, refuses to overwrite your uncommitted or ignored files, and runs no hooks or filters from the commits. Once landed, the files are ordinary project files and run normally when you build or open the project. If you made new commits on your branch (`branch-moved`), start the yard again and exit, then run `sandyard diff` and `sandyard land` again. If you are on another branch, or your branch is gone, follow the message.
+`sandyard land` only accepts commits that `sandyard diff` has shown (a review with `diff --json` has no patch and can shorten its list, and it still covers every commit, also those that the list leaves out), checks that your branch has not moved and that nothing is staged, refuses to overwrite your uncommitted or ignored files, and runs no hooks or filters from the commits. A `diff` in another worktree of the same yard can replace your review. If that happens, run `sandyard diff --yard hello` here again before landing. Once landed, the files are ordinary project files and run normally when you build or open the project. If you made new commits on your branch (`branch-moved`), start the yard again and exit, then run `sandyard diff` and `sandyard land` again. If you are on another branch, or your branch is gone, follow the message.
 
 If you prefer to have the agent push to its own `agent/YARD/...` branch on GitHub and open a pull request instead of landing locally, switch pushing on with `sandyard push on` using a GitHub App on a repository with an active branch ruleset protecting the default branch. See [Pushing from a yard](pushing.md).
 
@@ -255,7 +276,7 @@ sandyard run --yard two --memory 1G -- sh -c 'echo hello from yard 2'
 
 All yards together share one memory limit (half of your computer's memory, up to 12 GiB by default). Each yard is guaranteed a tenth of it, up to 768 MiB or its own limit if smaller. Ten such guarantees fit, even when ten builds would need [more memory than the yards share](settings.md#how-yards-share-the-memory). `--memory 1G` keeps these two small.
 
-Once a project has more than one yard, name the yard with `--yard NAME` in later commands that work on one yard (`diff`, `land`, `allow`, `admit`, `log`, `exec`, `shell`, `attach`, `publish`, `unpublish`, `sync`, `checkpoint`, `undo`, `stop`, `delete`). `sandyard deny` without `--yard` is for the whole project, also when it has several yards. `sandyard push on` and `sandyard push off` without `--yard` are for the whole project too.
+Once a project has more than one yard, name the yard with `--yard NAME` in later commands that work on one yard (`diff`, `result`, `land`, `allow`, `admit`, `log`, `exec`, `shell`, `attach`, `publish`, `unpublish`, `sync`, `checkpoint`, `undo`, `stop`, `model off`, `delete`). `sandyard deny` without `--yard` is for the whole project, also when it has several yards. `sandyard push on` and `sandyard push off` without `--yard` are for the whole project too.
 
 ## 9. Stop a running yard
 

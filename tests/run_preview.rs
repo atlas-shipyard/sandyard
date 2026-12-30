@@ -9,8 +9,8 @@ use helpers::{
 use sandyard::{
     keys::{run_key_add_scoped_with, run_key_add_with},
     log::read_run_log,
-    project_settings::{Approval, SETTINGS_FILE_NAME},
-    types::{KeyBinding, LogEvent, PresetKind},
+    project_settings::{Approval, SETTINGS_FILE_NAME, approvals_dir_path},
+    types::{GrantedProject, KeyBinding, LogEvent, PresetKind},
     yards::{acquire_yard, identify_project},
 };
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Cursor, Read},
+    io::{BufRead, BufReader, Cursor, Read, Seek},
     net::TcpStream,
     os::unix::ffi::OsStrExt,
     os::unix::fs::MetadataExt,
@@ -171,13 +171,13 @@ fn empty_storage_and_malformed_arguments() {
     assert!(text.contains(&line), "{text}");
     assert_eq!(guaranteed(&text), None, "{text}");
     // Only before Linux 6.18, and then the number still holds.
-    let mut command = run(&["--dry-run", "--cpus", "0.01", "--", "true"]);
+    let mut command = run(&["--dry-run", "--cpus", "0.1", "--", "true"]);
     let text = traced_preview(base, &mut command, None, true);
-    // SAFETY: takes a plain number. With one or two processors, 0.01 is enough.
+    // SAFETY: takes a plain number. With up to 24 processors, 0.1 is enough.
     let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-    let said = shared_cpu_max().starts_with("max") && cores > 2;
-    assert_eq!(text.contains("`cpus` of 0.01 is so small"), said, "{text}");
-    assert!(text.contains(" processes, 1% CPU, "), "{text}");
+    let said = shared_cpu_max().starts_with("max") && cores > 24;
+    assert_eq!(text.contains("`cpus` of 0.1 is so small"), said, "{text}");
+    assert!(text.contains(" processes, 10% CPU, "), "{text}");
     let mut command = run(&["--dry-run", "--memory", "32G", "--", "true"]);
     let text = traced_preview(base, &mut command, None, true);
     let shared = text
@@ -187,13 +187,18 @@ fn empty_storage_and_malformed_arguments() {
         .split_once(" of memory,")
         .unwrap()
         .0;
-    assert!(
-        text.contains(&format!("Yard limits: {shared} of memory,")),
-        "{text}"
-    );
+    // One yard alone gets a little less than 90% of it.
+    let yard = text
+        .lines()
+        .find_map(|s| s.strip_prefix("Yard limits: "))
+        .unwrap()
+        .split_once(" of memory,")
+        .unwrap()
+        .0;
+    assert_ne!(yard, shared, "{text}");
     assert!(
         text.contains(&format!(
-            "You asked for 32 GiB of memory. The shared limit (`memory` under `[shared]`) caps this yard at {shared}."
+            "You asked for 32 GiB of memory. This yard gets {yard}, because all yards together may use {shared} (`memory` under `[shared]`), and Sandyard ends a yard when they need more than 90% of it."
         )),
         "{text}"
     );
@@ -230,6 +235,29 @@ fn empty_storage_and_malformed_arguments() {
     }
     let mut command = run(&["--dry-run", "--memory", MARK]);
     traced_preview(base, &mut command, Some("invalid-rules"), false);
+    // Substrings matching model refusal phrasing inside unrelated malformed arguments must never
+    // bypass dry-run refusal scrubbing and echo the caller's argument.
+    let mut command = run(&[
+        "--dry-run",
+        "--memory",
+        &format!("{MARK} cannot use `--model-server`"),
+    ]);
+    traced_preview(base, &mut command, Some("invalid-rules"), false);
+    for words in [
+        [
+            "--dry-run",
+            "-p",
+            &format!("{MARK} reserved for model server"),
+        ],
+        [
+            "--dry-run",
+            "-p",
+            &format!("{MARK} lists more than one model"),
+        ],
+    ] {
+        let mut command = run(&words);
+        traced_preview(base, &mut command, Some("invalid-command"), false);
+    }
     // A command's argument cannot suppress the normal diagnostic.
     let (status, _, err) = end(&mut run(&["-p", MARK, "--", "echo", "--dry-run"]));
     assert_eq!(status, Some(1));
@@ -345,6 +373,265 @@ fn refusal(cmd: &mut Command, expected: &str) -> String {
     err
 }
 
+#[track_caller]
+fn one_password_refusal(owner: &Owner, err: &str) {
+    assert!(err.contains("1Password") && err.contains("OP_"), "{err}");
+    assert!(
+        err.contains("sign-in") && err.contains("Leave out"),
+        "{err}"
+    );
+    assert!(
+        !err.contains(MARK) && !err.contains("Give the value"),
+        "{err}"
+    );
+    assert!(owner.runs().is_empty() && owner.yards().is_empty());
+    owner.nothing_is_left();
+}
+
+#[test]
+fn one_password_names_stop_the_start_and_the_preview() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    for argument in [
+        "OP_A=marker-private",
+        "OP_VAULT=marker-private",
+        "op_A=marker-private",
+        "OP_CONNECT_HOST=marker-private",
+        "OP_A",
+    ] {
+        let run = |options: &[&str]| {
+            let mut cmd = owner.run(options);
+            cmd.env("OP_A", MARK).args(["-e", argument]).args(RAW);
+            cmd
+        };
+        let shown = traced_preview(
+            &owner.base,
+            &mut run(&["--dry-run"]),
+            Some("invalid-command"),
+            false,
+        );
+        one_password_refusal(&owner, &shown);
+        let err = refusal(&mut run(&[]), "invalid-command");
+        one_password_refusal(&owner, &err);
+        let name = argument.split('=').next().unwrap();
+        assert!(err.contains(&format!("The variable {name} ")), "{err}");
+    }
+    let args = ["-e", "OPX_A=plain", "-e", "OPTIONS=other"];
+    let plan = traced_preview(
+        &owner.base,
+        owner.run(&["--dry-run"]).args(args).args(RAW),
+        None,
+        true,
+    );
+    assert!(plan.contains("Supplied and route variables: OPX_A, OPTIONS\n"));
+    let read = ["--", "/bin/sh", "-c", r#"echo "$OPX_A" "$OPTIONS""#];
+    assert_eq!(success(owner.run(&args).args(read)).0, "plain other\n");
+    owner.nothing_is_left();
+}
+
+fn earlier_approval(owner: &Owner, project: &Path, settings: &str) {
+    let store = approvals_dir_path(&owner.paths()).unwrap();
+    let grant = GrantedProject::from_identity(&identify_project(project).unwrap()).unwrap();
+    let dir = store.join(&grant.id);
+    sandyard::folders::ensure_private_dir(&dir).unwrap();
+    let digest = format!("{:x}", Sha256::digest(settings));
+    let index = json!({
+        "schema_version": 1,
+        "project": grant,
+        "versions": [{"digest": digest, "approved_at": "2026-12-18T12:00:00.000Z"}],
+        "absent": false,
+    });
+    helpers::write(&dir.join("index.json"), index.to_string(), 0o600);
+    helpers::write(&dir.join(format!("{digest}.bytes")), settings, 0o600);
+    let (listed, _) = success(owner.sandyard().args(["approve", "--list"]));
+    assert!(
+        listed.contains(&digest) && !listed.contains("DAMAGED"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn one_password_names_in_earlier_approvals_are_checked_again() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let file = project.join(SETTINGS_FILE_NAME);
+    let settings = "[env]\nOP_VAULT = 'marker-private'\n";
+    fs::write(&file, settings).unwrap();
+    let store = approvals_dir_path(&owner.paths()).unwrap();
+    let err = refusal(owner.sandyard().arg("approve"), "invalid-rules");
+    one_password_refusal(&owner, &err);
+    assert!(err.contains("In .sandyard.toml, env.OP_VAULT"), "{err}");
+    assert!(!store.exists());
+
+    // A version approved when OP_VAULT was allowed. Both the index and the stored bytes
+    // must match the file, so that only the check of its variables can stop the run.
+    earlier_approval(&owner, &project, settings);
+    let shown = traced_preview(
+        &owner.base,
+        owner.run(&["--dry-run"]).args(RAW),
+        Some("invalid-rules"),
+        false,
+    );
+    one_password_refusal(&owner, &shown);
+    assert!(shown.contains(SETTINGS_FILE_NAME), "{shown}");
+    let err = refusal(&mut owner.run(RAW), "invalid-rules");
+    one_password_refusal(&owner, &err);
+    assert!(err.contains("In .sandyard.toml, env.OP_VAULT"), "{err}");
+
+    fs::write(file, settings.replace("OP_VAULT", "OPX_A")).unwrap();
+    approve(&owner, &project, Approval::File);
+    let mut run = owner.script(r#"echo "$OPX_A""#);
+    assert_eq!(success(&mut run).0, format!("{MARK}\n"));
+    owner.nothing_is_left();
+}
+
+/// A name after `--` reaches the key command even with a leading dash. Check how far that
+/// command read by keeping a second handle to the same open file.
+#[test]
+fn a_key_name_is_checked_before_the_key_is_read() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let file = owner.base.join("input");
+    fs::write(&file, "marker-private-fake-key-0123456789\n").unwrap();
+    let input = fs::File::open(file).unwrap();
+    let add = |name: &str| {
+        let mut cmd = owner.sandyard();
+        cmd.args(["key", "add", "--project", ".", "--host", "shop.example"])
+            .args(["--header", "x-api-key", "--path", "/v1/", "--", name])
+            .stdin(input.try_clone().unwrap());
+        cmd
+    };
+    let err = refusal(&mut add("-b"), "invalid-rules");
+    assert!(err.contains("does not begin with a dash: -b"), "{err}");
+    assert!(err.contains("Take another name."), "{err}");
+    assert_eq!((&input).stream_position().unwrap(), 0);
+    success(&mut add("a-b"));
+    assert_eq!(
+        (&input).stream_position().unwrap(),
+        input.metadata().unwrap().len()
+    );
+    owner.rules("allowed_servers = ['shop.example']\n");
+    let plan = traced_preview(&owner.base, owner.run(&["--dry-run"]).args(RAW), None, true);
+    assert!(
+        plan.contains("Key route: a-b -> shop.example:443"),
+        "{plan}"
+    );
+    assert!(owner.runs().is_empty() && owner.yards().is_empty());
+    owner.nothing_is_left();
+}
+
+/// Just below the minimum even rounding to a whole percent would give 10%. Check what a
+/// real start records at the boundary, without the usual test fixture's `--cpus` override.
+#[test]
+fn the_smallest_cpu_limit_works_on_the_command_line_and_in_files() {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let run = |options: &[&str]| {
+        let mut cmd = owner.sandyard();
+        cmd.args(["run", "--memory", "512M", "--max-processes", "128"])
+            .args(["--time-limit", "120s"])
+            .args(options)
+            .args(RAW)
+            .stdin(Stdio::null());
+        cmd
+    };
+    let refused = |cmd: &mut Command, source: &str| {
+        let err = refusal(cmd, "invalid-rules");
+        let why = "The smallest number of processors is 0.1, and 0.0999 is less.";
+        assert!(err.contains(&format!("{source}{why}")), "{err}");
+        assert!(owner.runs().is_empty() && owner.yards().is_empty());
+        owner.nothing_is_left();
+        err
+    };
+    let accepted = |options: &[&str]| {
+        let (out, _) = success(&mut run(options));
+        assert_eq!(out, "ENTERED\n");
+        let LogEvent::Start { limits, .. } = &events(&owner)[0] else {
+            panic!("missing start");
+        };
+        assert_eq!(limits.cpu_quota_percent, 10);
+        owner.nothing_is_left();
+    };
+    let preview_cpu = |options: &[&str], source: &str| {
+        let args = [&["--dry-run"][..], options].concat();
+        let text = traced_preview(&owner.base, &mut run(&args), Some("invalid-rules"), false);
+        assert!(
+            text.contains("at least 0.1") && text.contains(source),
+            "{text}"
+        );
+        assert!(!text.contains("0.0999") && !text.contains("-0.5"), "{text}");
+        assert!(!text.contains(owner.base.to_str().unwrap()));
+    };
+    for value in ["0", "-0.5"] {
+        preview_cpu(&["--cpus", value], "--cpus");
+        for table in ["limits", "shared"] {
+            owner.rules(&format!("[{table}]\ncpus = {value}\n"));
+            preview_cpu(&[], "config.toml");
+        }
+        owner.rules("");
+    }
+    let low = ["--cpus", "0.0999"];
+    preview_cpu(&low, "--cpus");
+    let err = refused(&mut run(&low), "");
+    assert!(err.contains("Give at least 0.1 processors."), "{err}");
+    for table in ["limits", "shared"] {
+        owner.rules(&format!("[{table}]\ncpus = 0.0999\n"));
+        preview_cpu(&[], "config.toml");
+        let err = refused(&mut run(&[]), &format!("\"{table}.cpus\": "));
+        let file = owner.paths().config_file;
+        let fix = format!("Correct {}, then run the command again.", file.display());
+        assert!(err.contains(&fix), "{err}");
+    }
+    owner.rules("");
+    let project = owner.base.join("project");
+    let file = project.join(SETTINGS_FILE_NAME);
+    for value in ["0", "-0.5"] {
+        let settings = format!("[limits]\ncpus = {value}\n");
+        fs::write(&file, &settings).unwrap();
+        earlier_approval(&owner, &project, &settings);
+        preview_cpu(&[], SETTINGS_FILE_NAME);
+        fs::remove_file(&file).unwrap();
+        success(owner.sandyard().arg("approve").arg("--revoke-all"));
+    }
+    let settings = "[limits]\ncpus = 0.0999\n";
+    fs::write(&file, settings).unwrap();
+    let source = "In .sandyard.toml, limits.cpus: ";
+    let fix = "Set limits.cpus to at least 0.1 in .sandyard.toml, then run `sandyard approve`.";
+    let err = refused(owner.sandyard().arg("approve"), source);
+    assert!(err.contains(fix), "{err}");
+    earlier_approval(&owner, &project, settings);
+    preview_cpu(&[], SETTINGS_FILE_NAME);
+    let err = refused(&mut run(&[]), source);
+    assert!(err.contains(fix), "{err}");
+    fs::remove_file(&file).unwrap();
+    success(owner.sandyard().arg("approve").arg("--revoke-all"));
+
+    accepted(&["--cpus", "0.1"]);
+    owner.rules("[limits]\ncpus = 0.1\n");
+    accepted(&[]);
+    owner.rules("");
+    fs::write(file, "[limits]\ncpus = 0.1\n").unwrap();
+    approve(&owner, &project, Approval::File);
+    accepted(&[]);
+
+    let yard_rules = owner.paths().yards_dir.join("yard-1/rules.toml");
+    for value in ["0", "-0.5"] {
+        let settings = format!("[limits]\ncpus = {value}\n");
+        helpers::write(&yard_rules, settings, 0o600);
+        preview_cpu(&[], "rules.toml");
+    }
+    helpers::write(&yard_rules, settings, 0o600);
+    preview_cpu(&[], "rules.toml");
+    let err = refusal(&mut run(&[]), "invalid-rules");
+    assert!(
+        err.contains(&format!("Correct {}", yard_rules.display())),
+        "{err}"
+    );
+    helpers::write(&yard_rules, "[limits]\ncpus = 0.1\n", 0o600);
+    accepted(&[]);
+}
+
 #[test]
 fn configuration_refusals_match_and_binding_waits() {
     let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -365,7 +652,30 @@ fn configuration_refusals_match_and_binding_waits() {
     let file = project.join(SETTINGS_FILE_NAME);
     fs::write(&file, "[env]\nMODE = 'marker-private'\n").unwrap();
     same(RAW, "approval-required");
-    fs::remove_file(file).unwrap();
+    // The bytes are approved. Only reaching them through a link must change the answer.
+    approve(&owner, &project, Approval::File);
+    let outside = owner.base.join("marker-private.toml");
+    fs::rename(&file, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &file).unwrap();
+    let link = ".sandyard.toml must be a regular file, not a symbolic link.";
+    let shown = traced_preview(
+        &owner.base,
+        owner.run(&["--dry-run"]).args(RAW),
+        Some("unsafe-folder"),
+        false,
+    );
+    assert!(shown.contains(link), "{shown}");
+    let err = refusal(&mut owner.run(RAW), "unsafe-folder");
+    assert!(err.contains(link), "{err}");
+    assert!(owner.runs().is_empty() && owner.yards().is_empty());
+    owner.nothing_is_left();
+    fs::remove_file(&file).unwrap();
+    fs::rename(&outside, &file).unwrap();
+    let plan = traced_preview(&owner.base, owner.run(&["--dry-run"]).args(RAW), None, true);
+    assert!(
+        plan.contains("Supplied and route variables: MODE\n"),
+        "{plan}"
+    );
     owner.rules("allowed_servers = ['marker-private/']\n");
     same(RAW, "invalid-rules");
     owner.rules("[limits]\ntmp_size = '0M'\n");
@@ -1182,4 +1492,345 @@ fn live_preset_and_raw_command_match_their_starts() {
             );
         }
     }
+}
+
+/// F200 end-to-end: `check`, `check --json`, side-effect-free `--dry-run` (ordinary and `--live`),
+/// real start text, `yard.{txt,json}` before and after a live refresh, and actual socket bind
+/// behavior inside the yard must all agree on both allowed and blocked systems.
+#[test]
+fn preview_start_and_guide_agree_with_real_socket_behavior_and_refresh() {
+    use sandyard::socket_wall::{BLOCKED_HELP, ONLY_START_CONFIRMS, SOCKETS_BLOCKED, SOCKETS_WORK};
+
+    const LIVE_BLOCKED: &str = "it still keeps its walls around files, programs and local \
+        sockets, and its record.";
+    const LIVE_OWN: &str = "it still keeps its walls around files and programs, and its \
+        record, while the starter's Landlock layer keeps outside sockets out.";
+    const ORDINARY: &str = "Both nono and Sandyard's filter check each name, and nono reads its \
+        list only at the start, so `allow` works from the next start.";
+
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let own = helpers::needs::own_sockets();
+    let expected_summary = if own { SOCKETS_WORK } else { SOCKETS_BLOCKED };
+    let unexpected_summary = if own { SOCKETS_BLOCKED } else { SOCKETS_WORK };
+
+    // 1. `check` (plain text and JSON): reports socket_files apart from required checks and never
+    // fails solely because socket files are blocked.
+    let (code, check_txt, check_err) = end(owner.sandyard().arg("check"));
+    assert_eq!(code, Some(0), "{check_txt}{check_err}");
+    assert!(
+        check_txt.contains(&format!("socket-files: {expected_summary}\n")),
+        "{check_txt}"
+    );
+    assert!(!check_txt.contains(unexpected_summary), "{check_txt}");
+    assert_eq!(check_txt.contains(BLOCKED_HELP), !own, "{check_txt}");
+
+    let (code, check_json_raw, check_json_err) = end(owner.sandyard().args(["check", "--json"]));
+    assert_eq!(code, Some(0), "{check_json_raw}{check_json_err}");
+    let check_json: Value = serde_json::from_str(&check_json_raw).unwrap();
+    let sf = &check_json["data"]["socket_files"];
+    assert_eq!(sf["allowed"], json!(own), "{check_json}");
+    assert_eq!(sf["summary"], json!(expected_summary), "{check_json}");
+    assert_eq!(sf["help"].is_null(), own, "{check_json}");
+
+    // 2. Side-effect-free preview (ordinary and --live): same status + "Only the start can confirm
+    // this." + matching --live wording.
+    for live in [false, true] {
+        let args: &[&str] = if live {
+            &["--dry-run", "--live", "--", "/usr/bin/true"]
+        } else {
+            &["--dry-run", "--", "/usr/bin/true"]
+        };
+        let text = traced_preview(&owner.base, &mut owner.run(args), None, true);
+        assert!(
+            text.contains(&format!("Socket files: {expected_summary}.")),
+            "{text}"
+        );
+        assert!(text.contains(ONLY_START_CONFIRMS), "{text}");
+        assert!(!text.contains(unexpected_summary), "{text}");
+        assert_eq!(text.contains(BLOCKED_HELP), !own, "{text}");
+        if live {
+            let want_live = if own { LIVE_OWN } else { LIVE_BLOCKED };
+            let unwant_live = if own { LIVE_BLOCKED } else { LIVE_OWN };
+            assert!(text.contains(want_live), "{text}");
+            assert!(!text.contains(unwant_live), "{text}");
+        } else {
+            assert!(text.contains(ORDINARY), "{text}");
+        }
+    }
+
+    // 3. Real --live yard: verify start text, yard.{txt,json} before refresh, yard.{txt,json}
+    // after a live `sandyard allow` refresh, and real AF_UNIX bind behavior.
+    const SOCKET_AND_GUIDE: &str = r#"
+import errno, json, os, socket, time
+def read_guide():
+    j = json.loads(open('/run/sandyard/yard.json').read())
+    t = open('/run/sandyard/yard.txt').read()
+    return {'json': j, 'txt': t}
+first = read_guide()
+print(json.dumps({'phase': 'before', 'guide': first}), flush=True)
+end = time.monotonic() + 20
+second = first
+while time.monotonic() < end:
+    cur = read_guide()
+    if cur['json']['generation'] > first['json']['generation'] and any(
+        s['host'] == 'refresh.example' for s in cur['json']['servers']
+    ):
+        second = cur
+        break
+    time.sleep(0.05)
+try:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.bind('/tmp/s8-real.sock')
+        os.unlink('/tmp/s8-real.sock')
+        bind = 'ok'
+    finally:
+        s.close()
+except OSError as e:
+    bind = errno.errorcode[e.errno]
+print(json.dumps({'phase': 'after', 'guide': second, 'bind': bind}), flush=True)
+"#;
+    let mut child = owner
+        .run(&[
+            "--live",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            SOCKET_AND_GUIDE,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut first_line = String::new();
+    out.read_line(&mut first_line).unwrap();
+    let first: Value = serde_json::from_str(&first_line)
+        .unwrap_or_else(|e| panic!("before guide: {e}: {first_line:?}"));
+    assert_eq!(first["phase"], "before");
+
+    // Trigger a real LiveGuide::refresh while the yard runs.
+    let (allow_code, allow_out, allow_err) =
+        end(owner.sandyard().args(["allow", "refresh.example"]));
+    assert_eq!(allow_code, Some(0), "{allow_out}{allow_err}");
+
+    let mut second_line = String::new();
+    out.read_line(&mut second_line).unwrap();
+    let second: Value = serde_json::from_str(&second_line)
+        .unwrap_or_else(|e| panic!("after guide: {e}: {second_line:?}"));
+    assert_eq!(second["phase"], "after");
+    let (status, _, start_err) = words(wait(child));
+    assert_eq!(status, Some(0), "{start_err}");
+
+    // Verify real --live start text (one short line, never dumps BLOCKED_HELP or preview suffix).
+    let expected_start_line = if own {
+        "Socket files: Socket files work in yards here (only sockets made inside this yard)."
+    } else {
+        "Socket files: They are blocked here (only Arch with a tried kernel allows them). \
+         `sandyard check` shows what helps."
+    };
+    assert!(start_err.contains(expected_start_line), "{start_err}");
+    assert!(!start_err.contains(unexpected_summary), "{start_err}");
+    assert!(!start_err.contains(ONLY_START_CONFIRMS), "{start_err}");
+    assert!(!start_err.contains(BLOCKED_HELP), "{start_err}");
+    let want_live = if own { LIVE_OWN } else { LIVE_BLOCKED };
+    let unwant_live = if own { LIVE_BLOCKED } else { LIVE_OWN };
+    assert!(start_err.contains(want_live), "{start_err}");
+    assert!(!start_err.contains(unwant_live), "{start_err}");
+
+    // Verify yard.{txt,json} both before and after refresh.
+    let g1 = first["guide"]["json"]["generation"].as_u64().unwrap();
+    let g2 = second["guide"]["json"]["generation"].as_u64().unwrap();
+    assert!(g2 > g1, "refresh did not advance generation: {g1} -> {g2}");
+    let yard_schema: Value =
+        serde_json::from_str(include_str!("../docs/schema/yard.json")).unwrap();
+    let validator = jsonschema::validator_for(&yard_schema).unwrap();
+    for (phase, entry) in [("before", &first["guide"]), ("after", &second["guide"])] {
+        let j = &entry["json"];
+        let txt = entry["txt"].as_str().unwrap();
+        validator.validate(j).unwrap();
+        assert_eq!(j["socket_files"], json!(own), "{phase}: {j}");
+        assert!(txt.contains(expected_summary), "{phase}: {txt}");
+        assert!(!txt.contains(unexpected_summary), "{phase}: {txt}");
+        let workarounds = j["workarounds"].as_str().unwrap();
+        if own {
+            assert!(!txt.contains("node --import tsx"), "{phase}: {txt}");
+            assert!(
+                !workarounds.contains("BLACK_NUM_WORKERS=1"),
+                "{phase}: {workarounds}"
+            );
+            assert!(
+                !workarounds.contains("node --import tsx"),
+                "{phase}: {workarounds}"
+            );
+        } else {
+            assert!(txt.contains("node --import tsx"), "{phase}: {txt}");
+            assert!(
+                workarounds.contains("BLACK_NUM_WORKERS=1"),
+                "{phase}: {workarounds}"
+            );
+        }
+    }
+
+    // Verify actual socket bind behavior matches what check, preview, start, and guide said.
+    let expected_bind = if own { "ok" } else { "EACCES" };
+    assert_eq!(second["bind"], json!(expected_bind), "{second}");
+
+    // 4. Ordinary (non-live) real start text matches too.
+    let (ord_code, _, ord_err) = end(&mut owner.run(&["--", "/usr/bin/true"]));
+    assert_eq!(ord_code, Some(0), "{ord_err}");
+    assert!(ord_err.contains(ORDINARY), "{ord_err}");
+    assert!(ord_err.contains(expected_start_line), "{ord_err}");
+    assert!(!ord_err.contains(ONLY_START_CONFIRMS), "{ord_err}");
+    assert!(!ord_err.contains(BLOCKED_HELP), "{ord_err}");
+    owner.nothing_is_left();
+}
+
+/// OMP beside Claude across preview, start text, `yard.{txt,json}`, and real socket bind:
+/// OMP always reports sockets blocked because of the agent (even on Arch), while Claude reports
+/// what the system allows.
+#[test]
+fn omp_and_claude_preview_start_and_guide_agree_with_real_socket_behavior() {
+    use sandyard::socket_wall::{BLOCKED_HELP, ONLY_START_CONFIRMS, SOCKETS_BLOCKED, SOCKETS_WORK};
+
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = Owner::new() else { return };
+    let own = helpers::needs::own_sockets();
+
+    // 1. Side-effect-free preview: OMP beside Claude.
+    let omp_preview = traced_preview(
+        &owner.base,
+        &mut owner.run(&["--dry-run", "omp"]),
+        None,
+        true,
+    );
+    assert!(
+        omp_preview.contains(&format!("Socket files: {SOCKETS_BLOCKED}."))
+            && omp_preview.contains("This yard runs OMP")
+            && omp_preview.contains(ONLY_START_CONFIRMS)
+            && omp_preview.contains(BLOCKED_HELP),
+        "{omp_preview}"
+    );
+    assert!(!omp_preview.contains(SOCKETS_WORK), "{omp_preview}");
+
+    let claude_preview = traced_preview(
+        &owner.base,
+        &mut owner.run(&["--dry-run", "claude"]),
+        None,
+        true,
+    );
+    let claude_summary = if own { SOCKETS_WORK } else { SOCKETS_BLOCKED };
+    assert!(
+        claude_preview.contains(&format!("Socket files: {claude_summary}."))
+            && claude_preview.contains(ONLY_START_CONFIRMS)
+            && !claude_preview.contains("This yard runs OMP"),
+        "{claude_preview}"
+    );
+    assert_eq!(
+        claude_preview.contains(BLOCKED_HELP),
+        !own,
+        "{claude_preview}"
+    );
+
+    // 2. Real starts: stand-in OMP beside stand-in Claude in `tool_dirs`.
+    const AGENT_PROBE: &str = r#"#!/usr/bin/python3 -I
+import errno, json, os, socket
+j = json.loads(open('/run/sandyard/yard.json').read())
+t = open('/run/sandyard/yard.txt').read()
+try:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.bind('/tmp/s8-agent.sock')
+        os.unlink('/tmp/s8-agent.sock')
+        bind = 'ok'
+    finally:
+        s.close()
+except OSError as e:
+    bind = errno.errorcode[e.errno]
+print(json.dumps({'json': j, 'txt': t, 'bind': bind}))
+"#;
+    let omp_bin = owner.program("tools/omp", AGENT_PROBE);
+    let _claude_bin = owner.program("tools/claude", AGENT_PROBE);
+    owner.rules(&format!("tool_dirs = [{:?}]\n", omp_bin.parent().unwrap()));
+    key(
+        &owner,
+        "api.anthropic.com",
+        Some(owner.base.join("project")),
+    );
+
+    let (omp_code, omp_out, omp_err) = end(&mut owner.run(&["--yard", "omp-y", "omp"]));
+    assert_eq!(omp_code, Some(0), "{omp_out}{omp_err}");
+    assert_eq!(omp_err.matches("Socket files:").count(), 1, "{omp_err}");
+    assert!(
+        omp_err.contains(
+            "Socket files: They are blocked here (OMP keeps the strict socket filter on every \
+             system). See \"A package that needs a local socket\" in the Common problems page of \
+             Sandyard's documentation."
+        ) && !omp_err.contains("sandyard check")
+            && !omp_err.contains(BLOCKED_HELP)
+            && !omp_err.contains(ONLY_START_CONFIRMS),
+        "{omp_err}"
+    );
+    let omp_seen: Value = serde_json::from_str(&omp_out).unwrap();
+    assert_eq!(omp_seen["bind"], json!("EACCES"), "{omp_seen}");
+    assert_eq!(omp_seen["json"]["socket_files"], json!(false), "{omp_seen}");
+    assert!(
+        omp_seen["txt"]
+            .as_str()
+            .unwrap()
+            .contains("this yard runs OMP")
+            && omp_seen["json"]["restrictions"]
+                .as_str()
+                .unwrap()
+                .contains("blocked for OMP on every system")
+            && omp_seen["json"]["workarounds"]
+                .as_str()
+                .unwrap()
+                .contains("this yard runs OMP"),
+        "{omp_seen}"
+    );
+
+    let (claude_code, claude_out, claude_err) =
+        end(&mut owner.run(&["--yard", "claude-y", "claude"]));
+    assert_eq!(claude_code, Some(0), "{claude_out}{claude_err}");
+    assert_eq!(
+        claude_err.matches("Socket files:").count(),
+        1,
+        "{claude_err}"
+    );
+    let claude_start_line = if own {
+        "Socket files: Socket files work in yards here (only sockets made inside this yard)."
+    } else {
+        "Socket files: They are blocked here (only Arch with a tried kernel allows them). \
+         `sandyard check` shows what helps."
+    };
+    assert!(
+        claude_err.contains(claude_start_line)
+            && !claude_err.contains("OMP")
+            && !claude_err.contains(BLOCKED_HELP)
+            && !claude_err.contains(ONLY_START_CONFIRMS),
+        "{claude_err}"
+    );
+    let claude_seen: Value = serde_json::from_str(&claude_out).unwrap();
+    assert_eq!(
+        claude_seen["bind"],
+        json!(if own { "ok" } else { "EACCES" }),
+        "{claude_seen}"
+    );
+    assert_eq!(
+        claude_seen["json"]["socket_files"],
+        json!(own),
+        "{claude_seen}"
+    );
+    assert!(
+        !claude_seen["txt"].as_str().unwrap().contains("OMP")
+            && !claude_seen["json"]["workarounds"]
+                .as_str()
+                .unwrap()
+                .contains("OMP"),
+        "{claude_seen}"
+    );
+    owner.nothing_is_left();
 }

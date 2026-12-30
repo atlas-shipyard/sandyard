@@ -15,6 +15,7 @@ use sandyard::{
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -80,6 +81,24 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     all
 }
 
+/// Takes the random mark of the last finished `diff` out of the note of the copy, and leaves every other byte.
+fn take_mark(files: &mut BTreeMap<PathBuf, Vec<u8>>) -> String {
+    let is_note = |path: &PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with("copy-") && name.ends_with(".json")
+    };
+    let mut notes = files.iter_mut().filter(|(path, _)| is_note(path));
+    let (Some((_, note)), None) = (notes.next(), notes.next()) else {
+        panic!("not one note of a copy");
+    };
+    let text = String::from_utf8(note.clone()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mark = value["finished_review"]["mark"].as_str().expect("a mark");
+    assert_eq!((mark.len(), text.matches(mark).count()), (32, 1), "{text}");
+    *note = text.replace(mark, "").into_bytes();
+    mark.to_owned()
+}
+
 /// The notes about yards for one run.
 fn notes(lab: &Lab) -> Vec<String> {
     names(&lab.base.join("state/sandyard/throwaway"))
@@ -138,11 +157,12 @@ fn stays_after(lab: &Lab, run: &str, yard: &str, err: &str, reason: &str) {
     for (command, end) in [
         ("sandyard diff ", format!(" --yard {yard}")),
         ("sandyard log ", format!(" --run {run}")),
-        ("sandyard delete ", format!(" --yard {yard}")),
     ] {
         let is_it = |line: &str| line.contains(command) && line.ends_with(&end);
         assert!(text.lines().any(is_it), "{command}: {err}");
     }
+    assert!(text.contains("choose the yard again"), "{err}");
+    assert!(!text.contains("To delete it: sandyard delete"), "{err}");
     assert!(!err.contains("Deleted the yard"), "{err}");
     assert!(lab.yards().contains(&yard.to_owned()), "{:?}", lab.yards());
     let why = ended_run(lab, run).2.expect("a reason in the log");
@@ -276,7 +296,7 @@ fn whatever_the_command_leaves_keeps_its_yard() {
             "a commit",
             &*format!("echo work > new; git add new; {commit}"),
             0,
-            "1 commit not landed",
+            "1 commit since the saved base",
         ),
         (
             "a signal",
@@ -328,7 +348,7 @@ fn the_next_command_names_a_yard_whose_launcher_is_gone() {
     // As long as its launcher lives, and as long as the run goes on, there is nothing to say.
     assert!(!diff().contains("stays"));
     kill(launcher.id() as i32);
-    launcher.wait().unwrap();
+    assert_eq!(launcher.wait().unwrap().signal(), Some(libc::SIGKILL));
     assert!(!diff().contains("stays"));
     assert_eq!(notes(&lab), [format!("{run}.json")]);
     fs::write(lab.paths().yards_dir.join("yard-1/home/done"), "").unwrap();
@@ -352,7 +372,7 @@ fn the_next_command_names_a_yard_whose_launcher_is_gone() {
     // A note that leads to nothing, or that nobody can read, removes nothing.
     let folder = lab.base.join("state/sandyard/throwaway");
     fs::write(folder.join("broken.json"), "{").unwrap();
-    let before = files(&lab.paths().yards_dir.join("yard-1"));
+    let mut before = files(&lab.paths().yards_dir.join("yard-1"));
     let pipe = Command::new("mkfifo")
         .arg(folder.join("pipe.json"))
         .status();
@@ -363,7 +383,10 @@ fn the_next_command_names_a_yard_whose_launcher_is_gone() {
         let is_it = |line: &str| line.contains(name) && line.contains("cannot be read");
         assert!(lines.any(is_it), "{name}: {said}");
     }
-    assert_eq!(files(&lab.paths().yards_dir.join("yard-1")), before);
+    // Each finished `diff` has a mark of its own. Nothing else has changed.
+    let mut after = files(&lab.paths().yards_dir.join("yard-1"));
+    assert_ne!(take_mark(&mut before), take_mark(&mut after));
+    assert_eq!(after, before);
 }
 
 /// Between its start and the final name of the yard, only a mark in the yard says that the command may
@@ -416,6 +439,446 @@ fn a_delivered_commit_is_no_work_of_the_agent() {
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("Deleted the yard yard-1"), "{err}");
     assert_eq!(lab.yards(), [""; 0]);
+}
+
+/// The agent takes the delivered commit. Even with exactly the same files, one more commit of
+/// the agent is enough to keep the yard.
+#[test]
+fn a_run_that_only_took_a_delivered_commit_leaves_no_yard() {
+    let Some(owner) = Owner::new() else { return };
+    let Some(other) = Owner::new() else { return };
+    let takes =
+        format!("{WAITS}; git merge -q --ff-only refs/sandyard/yours/main && git rev-parse HEAD");
+    let adds =
+        format!("{takes} && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m agent");
+    // The second run reuses the name that the first one freed. The third starts from the
+    // same files as the first one, so only its extra commit makes the difference.
+    let yard = "yard-1";
+    for (lab, command, taken_back, reason) in [
+        (&owner, &takes, false, None),
+        (&owner, &takes, true, Some("different from the copy's base")),
+        (&other, &adds, false, Some("1 commit since the saved base")),
+    ] {
+        let project = lab.base.join("project");
+        let launcher = started(lab, &["--rm"], command);
+        until("the run has begun", PATIENCE, || lab.yards() == [yard]);
+        let text = if taken_back { "three\n" } else { "two\n" };
+        fs::write(project.join("file"), text).unwrap();
+        git(&project, &["commit", "-q", "-a", "-m", "the owner goes on"]);
+        let tip = git(&project, &["rev-parse", "HEAD"]);
+        let (code, out, err) = end(lab.sandyard().arg("sync"));
+        assert_eq!(code, Some(0), "{out}{err}");
+        if taken_back {
+            git(&project, &["reset", "-q", "--hard", "HEAD~1"]);
+        }
+        let copy = copy(lab, yard);
+        fs::write(copy.join("../home/done"), "").unwrap();
+        let (code, out, err) = words(wait(launcher));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, format!("ready\n{tip}"), "{err}");
+        lab.nothing_is_left();
+        assert!(notes(lab).is_empty());
+        if let Some(reason) = reason {
+            assert_eq!(fs::read_to_string(copy.join("file")).unwrap(), text);
+            stays(lab, yard, &err, reason);
+            if !taken_back {
+                assert_eq!(git(&copy, &["rev-parse", "HEAD^"]), tip);
+                assert_eq!(git(&copy, &["diff", "HEAD^", "HEAD"]), "");
+            }
+        } else {
+            assert!(err.contains(&format!("Deleted the yard {yard}")), "{err}");
+            assert_eq!(lab.yards(), [""; 0]);
+            assert!(names(&lab.paths().reviews_dir).is_empty());
+            assert_eq!(ended(lab), (EndReason::CommandExited, Some(0), None));
+        }
+    }
+}
+
+/// The agent takes the first delivery and stays there while the owner sends seven or eight
+/// more. Each delivery has different files, so only the first can match the clean copy.
+#[test]
+fn a_copy_at_an_older_delivery_goes_only_without_work() {
+    let yard = "yard-1";
+    let commit = "git -c user.name=a -c user.email=a@b commit -q --allow-empty -m agent";
+    let orphan_after_commit = format!("{commit} && git checkout -q --orphan fresh");
+    for (later, action, file, reason) in [
+        (7, "true", "", ""),
+        (8, "true", "", ""),
+        (7, commit, "", "1 commit since the saved base"),
+        (8, commit, "", "1 commit since the saved base"),
+        (
+            8,
+            orphan_after_commit.as_str(),
+            "orphan",
+            "1 commit since the saved base",
+        ),
+        (
+            8,
+            "echo agent > file",
+            "file",
+            "1 file changed and not committed",
+        ),
+        (8, "echo agent > new", "new", "1 file new and not committed"),
+        (
+            8,
+            "echo agent > ignored",
+            "ignored",
+            "1 file that Git ignores",
+        ),
+    ] {
+        let Some(owner) = Owner::new() else { return };
+        let project = owner.base.join("project");
+        let deliver = |n: usize| {
+            fs::write(project.join("file"), format!("{n}\n")).unwrap();
+            git(&project, &["commit", "-qam", "delivery"]);
+            let (code, out, err) = end(owner.sandyard().arg("sync"));
+            assert_eq!(code, Some(0), "delivery {n}: {out}{err}");
+        };
+        let command = format!(
+            "set -e; {WAITS}; git merge -q --ff-only refs/sandyard/yours/main; \
+             git rev-parse HEAD > ~/taken; while [ ! -e ~/finish ]; do sleep 0.02; done; {action}"
+        );
+        let launcher = started(&owner, &["--rm"], &command);
+        until("the run has begun", PATIENCE, || owner.yards() == [yard]);
+        fs::write(project.join(".gitignore"), "ignored\n").unwrap();
+        git(&project, &["add", ".gitignore"]);
+        deliver(1);
+        let first = git(&project, &["rev-parse", "HEAD"]);
+        let home = owner.home(yard);
+        fs::write(home.join("done"), "").unwrap();
+        until("the agent took the first delivery", PATIENCE, || {
+            fs::read_to_string(home.join("taken")).is_ok_and(|tip| tip == first)
+        });
+        for n in 2..=later + 1 {
+            deliver(n);
+        }
+        let copy = copy(&owner, yard);
+        assert_eq!(git(&copy, &["rev-parse", "HEAD"]), first);
+        let last = git(&copy, &["rev-parse", "refs/sandyard/yours/main"]);
+        assert_eq!(last, git(&project, &["rev-parse", "HEAD"]));
+        fs::write(home.join("finish"), "").unwrap();
+        let (code, _, err) = words(wait(launcher));
+        assert_eq!(code, Some(0), "{later} later, {action}: {err}");
+        owner.nothing_is_left();
+        assert!(notes(&owner).is_empty());
+        if reason.is_empty() {
+            assert!(
+                err.contains("Deleted the yard yard-1"),
+                "{later} later: {err}"
+            );
+            assert!(owner.yards().is_empty());
+            assert!(names(&owner.paths().reviews_dir).is_empty());
+            assert_eq!(ended(&owner), (EndReason::CommandExited, Some(0), None));
+        } else {
+            stays(&owner, yard, &err, reason);
+            if file == "orphan" {
+                assert!(
+                    !err.contains("something gives no clear answer"),
+                    "orphan HEAD must not hide commit count: {err}"
+                );
+                assert_eq!(git(&copy, &["rev-parse", "refs/heads/main^"]), first);
+            } else if file.is_empty() {
+                assert_eq!(git(&copy, &["rev-parse", "HEAD^"]), first);
+                assert_eq!(git(&copy, &["diff", "HEAD^", "HEAD"]), "");
+            } else {
+                assert_eq!(git(&copy, &["rev-parse", "HEAD"]), first);
+                assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "agent\n");
+            }
+        }
+    }
+}
+
+/// The first delivery survives on a branch in the copy. The owner amends
+/// it and delivers the replacement. The working tree matches the owner.
+fn two_deliveries(lab: &Lab, options: &[&str], same_files: bool, tagged: bool) -> String {
+    let take = if same_files {
+        "git merge -q --ff-only refs/sandyard/yours/main"
+    } else {
+        "git branch draft refs/sandyard/yours/main"
+    };
+    let finish = if same_files {
+        "test \"$(cat file)\" = draft"
+    } else {
+        "git merge -q --ff-only refs/sandyard/yours/main && test \"$(git show draft:file)\" = draft"
+    };
+    let script = format!(
+        "set -e; touch ~/accepting; while test ! -f ~/first; do sleep .02; done; {take}; touch ~/saved; {WAITS}; {finish}"
+    );
+    let launcher = started(lab, options, &script);
+    let home = lab.paths().yards_dir.join("yard-1/home");
+    until("the run has begun", PATIENCE, || {
+        lab.yards() == ["yard-1"] && home.join("accepting").exists()
+    });
+    let project = lab.base.join("project");
+    let sync = || {
+        let (code, out, err) = end(lab.sandyard().arg("sync"));
+        assert_eq!(code, Some(0), "{out}{err}");
+    };
+    fs::write(project.join("file"), "draft\n").unwrap();
+    git(&project, &["commit", "-qam", "draft"]);
+    let draft = git(&project, &["rev-parse", "HEAD"]);
+    sync();
+    fs::write(home.join("first"), "").unwrap();
+    until("the copy kept the first delivery", PATIENCE, || {
+        home.join("saved").exists()
+    });
+    if tagged {
+        git(&project, &["tag", "saved"]);
+    }
+    if !same_files {
+        fs::write(project.join("file"), "final\n").unwrap();
+    }
+    git(&project, &["commit", "--amend", "-qam", "final"]);
+    let count = git(
+        &project,
+        &[
+            "rev-list",
+            "--count",
+            draft.trim(),
+            "--not",
+            "--branches",
+            "--tags",
+        ],
+    );
+    assert_eq!(count.trim(), if tagged { "0" } else { "1" });
+    sync();
+    fs::write(home.join("done"), "").unwrap();
+    let (code, _, err) = words(wait(launcher));
+    assert_eq!(code, Some(0), "{err}");
+    err
+}
+
+#[test]
+fn delivered_history_on_another_branch_survives_rm_unless_tagged() {
+    for tagged in [false, true] {
+        let Some(lab) = Lab::new() else { return };
+        let err = two_deliveries(&lab, &["--rm"], false, tagged);
+        if tagged {
+            assert!(err.contains("Deleted the yard yard-1"), "{err}");
+            assert!(lab.yards().is_empty());
+        } else {
+            stays(&lab, "yard-1", &err, "delivered with `sandyard sync`");
+            let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+            let draft = draft.trim();
+            let command = format!("git branch delivered-{} {draft}", &draft[..12]);
+            assert!(err.contains(&command), "{err}");
+            assert_eq!(
+                git(&copy(&lab, "yard-1"), &["show", "draft:file"]),
+                "draft\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn delivered_history_survives_a_message_only_amend() {
+    let Some(lab) = Lab::new() else { return };
+    let err = two_deliveries(&lab, &["--rm"], true, false);
+    stays(&lab, "yard-1", &err, "delivered with `sandyard sync`");
+}
+
+fn prune_entry(lab: &Lab) -> serde_json::Value {
+    let (code, out, err) = end(lab.sandyard().args(["prune", "--json"]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    value["data"]["yards"][0].clone()
+}
+
+#[test]
+fn delivered_history_allows_pruning_after_sync_and_landing() {
+    let Some(lab) = Lab::new() else { return };
+    let project = lab.base.join("project");
+    let script = format!(
+        "set -e; {WAITS}; git merge -q --ff-only refs/sandyard/yours/main; \
+         echo agent >> file; git -c user.name=a -c user.email=a@b commit -qam agent"
+    );
+    let launcher = started(&lab, &[], &script);
+    until("the run has begun", PATIENCE, || lab.yards() == ["yard-1"]);
+    fs::write(project.join("file"), "owner\n").unwrap();
+    git(&project, &["commit", "-qam", "owner"]);
+    let (code, out, err) = end(lab.sandyard().arg("sync"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    fs::write(copy(&lab, "yard-1").join("../home/done"), "").unwrap();
+    let (code, _, err) = words(wait(launcher));
+    assert_eq!(code, Some(0), "{err}");
+    for action in ["diff", "land"] {
+        let (code, out, err) = end(lab.sandyard().arg(action));
+        assert_eq!(code, Some(0), "{action}: {out}{err}");
+    }
+    assert_eq!(git(&project, &["show", "HEAD:file"]), "owner\nagent\n");
+    let free = prune_entry(&lab);
+    assert_eq!(free["removable"], true, "{free}");
+    let token = free["token"].as_str().unwrap();
+    let (code, out, err) = end(lab.sandyard().args(["prune", "--yes", token]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(lab.yards().is_empty());
+}
+
+#[test]
+fn delivered_history_needs_a_branch_or_tag_also_at_prune_confirmation() {
+    let Some(lab) = Lab::new() else { return };
+    two_deliveries(&lab, &[], false, false);
+    let project = lab.base.join("project");
+    let kept = prune_entry(&lab);
+    assert_eq!(kept["removable"], false, "{kept}");
+    assert!(kept["token"].is_null());
+    assert!(
+        kept["keep"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|why| why["kind"] == "delivery")
+    );
+    let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+    git(&project, &["tag", "saved", draft.trim()]);
+    let free = prune_entry(&lab);
+    assert_eq!(free["removable"], true, "{free}");
+    let token = free["token"].as_str().unwrap();
+    git(&project, &["tag", "-d", "saved"]);
+    let (code, out, err) = end(lab.sandyard().args(["prune", "--json", "--yes", token]));
+    assert_eq!(code, Some(1), "{out}{err}");
+    let answer: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(answer["data"]["chosen"][0]["outcome"], "kept", "{out}");
+    assert_eq!(lab.yards(), ["yard-1"]);
+    assert_eq!(prune_entry(&lab)["removable"], false);
+}
+
+#[test]
+fn delivered_history_names_a_loose_delivery_too() {
+    let Some(lab) = Lab::new() else { return };
+    let project = lab.base.join("project");
+    let launcher = started(&lab, &["--rm"], WAITS);
+    until("the run has begun", PATIENCE, || lab.yards() == ["yard-1"]);
+    let mut draft = String::new();
+    for (text, flag) in [("draft", "-q"), ("final", "--amend")] {
+        fs::write(project.join("file"), text).unwrap();
+        git(&project, &["commit", flag, "-am", text]);
+        if text == "draft" {
+            draft = git(&project, &["rev-parse", "HEAD"]);
+        }
+        let (code, out, err) = end(lab.sandyard().arg("sync"));
+        assert_eq!(code, Some(0), "{out}{err}");
+    }
+    fs::write(copy(&lab, "yard-1").join("../home/done"), "").unwrap();
+    let (code, _, err) = words(wait(launcher));
+    assert_eq!(code, Some(0), "{err}");
+    stays(&lab, "yard-1", &err, "delivered with `sandyard sync`");
+    assert!(err.contains(draft.trim()), "{err}");
+    assert!(!err.contains("only the copy has"), "{err}");
+}
+
+#[test]
+fn delivered_history_is_named_when_another_branch_replaces_the_copy() {
+    let Some(lab) = Lab::new() else { return };
+    two_deliveries(&lab, &[], false, false);
+    let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+    let project = lab.base.join("project");
+    git(&project, &["switch", "-qc", "next"]);
+    let (code, out, err) = end(&mut script(
+        &lab,
+        &[],
+        "test -z \"$(git branch --list draft)\"",
+    ));
+    assert_eq!(code, Some(0), "{out}{err}");
+    check_delivery_advice(&project, draft.trim(), &err);
+}
+
+#[test]
+fn delivered_history_is_named_when_undo_restores_a_checkpoint() {
+    let Some(lab) = Lab::new() else { return };
+    let (code, _, err) = end(&mut script(&lab, &[], "true"));
+    assert_eq!(code, Some(0), "{err}");
+    let (code, out, err) = end(lab.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    two_deliveries(&lab, &[], false, false);
+    let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+    let (code, out, err) = end(lab.sandyard().arg("undo"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Restored checkpoint"), "{out}");
+    check_delivery_advice(&lab.base.join("project"), draft.trim(), &out);
+}
+
+#[track_caller]
+fn check_delivery_advice(project: &Path, draft: &str, text: &str) {
+    let branch = format!("delivered-{}", &draft[..12]);
+    let command = format!("git branch {branch} {draft}");
+    assert!(text.contains("delivered with `sandyard sync`"), "{text}");
+    assert!(text.contains(&command), "{text}");
+    git(project, &["branch", &branch, draft]);
+    assert_eq!(git(project, &["rev-parse", &branch]).trim(), draft);
+}
+
+#[test]
+fn a_checkpoint_refusal_still_names_the_delivery_and_ignored_files() {
+    let Some(lab) = Lab::new() else { return };
+    let project = lab.base.join("project");
+    fs::write(project.join(".gitignore"), "build/\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-qm", "ignore build"]);
+    let (code, _, err) = end(&mut script(
+        &lab,
+        &[],
+        "mkdir build && touch build/a build/b",
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    let (code, out, err) = end(lab.sandyard().arg("checkpoint"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    two_deliveries(&lab, &[], false, false);
+    let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+
+    let (code, out, err) = end(lab.sandyard().args(["delete", "--dry-run", "--json"]));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    let preview: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(preview["error"]["code"], "uncommitted-work");
+    assert_eq!(preview["data"]["checkpoints"], 1);
+    let look = &preview["data"]["copies"][0]["look"];
+    assert_eq!(look["ignored"], 2);
+    assert_eq!(look["folders"], serde_json::json!([["build", 2]]));
+    let delivery = look["deliveries"][0].as_str().unwrap();
+    assert!(delivery.contains(draft.trim()), "{delivery}");
+    for args in [&["delete", "--dry-run"][..], &["delete"]] {
+        let (code, out, err) = end(lab.sandyard().args(args));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(
+            err.contains("uncommitted-work") && err.contains("1 checkpoint"),
+            "{err}"
+        );
+        assert!(err.contains(delivery), "{err}");
+        assert!(
+            err.contains("2 files that Git ignores, most of them in \"build\" (2)"),
+            "{err}"
+        );
+    }
+    check_delivery_advice(&project, draft.trim(), delivery);
+}
+
+#[test]
+fn delivered_history_has_the_same_way_back_in_prune_and_delete_preview() {
+    let Some(lab) = Lab::new() else { return };
+    two_deliveries(&lab, &[], false, false);
+    let draft = git(&copy(&lab, "yard-1"), &["rev-parse", "draft"]);
+    let draft = draft.trim();
+    let branch = format!("delivered-{}", &draft[..12]);
+    let command = format!("git branch {branch} {draft}");
+    let check = |args: &[&str]| {
+        let (code, out, err) = end(lab.sandyard().args(args));
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains("delivered with `sandyard sync`"), "{out}");
+        assert!(out.contains("no branch or tag"), "{out}");
+        assert!(out.contains(&command), "{out}");
+        assert!(!out.contains("not landed"), "{out}");
+        assert!(!out.contains("since the saved base"), "{out}");
+    };
+    check(&["delete", "--dry-run"]);
+    check(&["delete", "--dry-run", "--json"]);
+    check(&["prune"]);
+    check(&["prune", "--json"]);
+    let project = lab.base.join("project");
+    git(&project, &["branch", &branch, draft]);
+    assert_eq!(prune_entry(&lab)["removable"], true);
+    git(&project, &["branch", "-D", &branch]);
+    check(&["delete"]);
+    assert!(lab.yards().is_empty());
 }
 
 #[test]
@@ -559,9 +1022,11 @@ const HELD: &str = "deletion-held";
 /// As for `unlink`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn unlink(path: *const libc::c_char) -> libc::c_int {
-    // SAFETY: the caller gives a live text.
-    let unlink =
-        |path: *const libc::c_char| unsafe { libc::syscall(libc::SYS_unlink, path) as libc::c_int };
+    // SAFETY: `SYS_unlinkat` with `AT_FDCWD` and flags `0` matches `unlink(path)` on both x86-64
+    // and Arm64, and `path` is a live NUL-terminated C string supplied by the caller.
+    let unlink = |path: *const libc::c_char| unsafe {
+        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, path, 0) as libc::c_int
+    };
     if std::env::args_os()
         .nth(1)
         .is_some_and(|role| role == "internal-offline")
@@ -623,6 +1088,11 @@ fn a_reason_that_nobody_could_read_comes_again() {
     drop(launcher.stderr.take());
     wait(launcher);
     assert!(ended(&lab).2.unwrap().contains("new and not committed"));
+    assert_eq!(notes(&lab).len(), 2);
+    // A tool that asks for a result and throws away what it says beside uses up nothing.
+    let result = ["result", "--json", "--yard", "yard-1"];
+    let (_, _, err) = end(lab.sandyard().args(result));
+    assert!(!err.contains("stays, because"), "{err}");
     assert_eq!(notes(&lab).len(), 2);
     let (_, _, err) = end(lab.sandyard().args(["diff", "--yard", "yard-1"]));
     stays(&lab, "yard-1", &err, "1 file new and not committed");

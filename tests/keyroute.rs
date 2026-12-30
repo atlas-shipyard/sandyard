@@ -235,7 +235,7 @@ impl Pki {
 // ---------------------------------------------------------------------------
 
 /// What a fake server answers.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Answer {
     /// 200, and echoes the credential it got: in a header, plain, in base64 at three positions, in
     /// base64url, split between two chunks, and cut after its first part at the end.
@@ -244,6 +244,17 @@ enum Answer {
     Redirect(u16, String),
     /// A compressed answer.
     Gzip,
+    /// No answer: the server reads the request and closes.
+    Nothing,
+    /// 200, with the credential that it got in the name of a header, in capitals if `true`.
+    KeyInName(bool),
+    /// A head longer than the route reads.
+    LongHead,
+    /// A first line that is no status.
+    BadStatus,
+    /// 200, and only the end of the connection ends the answer. With `false` the server stops
+    /// without closing TLS.
+    UntilTheEnd(bool),
 }
 
 #[derive(Default)]
@@ -362,6 +373,26 @@ fn respond(answer: &Answer, request: &[u8]) -> Vec<u8> {
         Answer::Gzip => {
             b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc".to_vec()
         }
+        Answer::Nothing => Vec::new(),
+        Answer::LongHead => {
+            let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+            for _ in 0..2000 {
+                head.extend_from_slice(b"X-Long: 0123456789012345678901234567890123456789\r\n");
+            }
+            head.extend_from_slice(b"Content-Length: 2\r\n\r\nok");
+            head
+        }
+        Answer::BadStatus => b"HTTP/1.1 2OO OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        Answer::UntilTheEnd(_) => b"HTTP/1.1 200 OK\r\n\r\ndata: one\n\n".to_vec(),
+        Answer::KeyInName(capitals) => {
+            let got = header_of(request, "x-api-key").unwrap_or_default();
+            let got = if *capitals {
+                got.to_ascii_uppercase()
+            } else {
+                got
+            };
+            format!("HTTP/1.1 200 OK\r\nX-{got}: 1\r\nContent-Length: 2\r\n\r\nok").into_bytes()
+        }
     }
 }
 
@@ -389,7 +420,9 @@ impl Fake {
             seen.lock().unwrap().requests.push(request.clone());
             let answer = answer.lock().unwrap().clone();
             let _ = tls.write_all(&respond(&answer, &request));
-            tls.conn.send_close_notify();
+            if !matches!(answer, Answer::UntilTheEnd(false)) {
+                tls.conn.send_close_notify();
+            }
             let _ = tls.flush();
         })
     }
@@ -684,6 +717,14 @@ impl Answered {
         let body = String::from_utf8_lossy(&self.body);
         body.trim()
             .strip_prefix("sandyard: refused: ")
+            .map(str::to_owned)
+    }
+
+    /// The code of an answer after the request went out to the server.
+    fn unknown(&self) -> Option<String> {
+        let body = String::from_utf8_lossy(&self.body);
+        body.trim()
+            .strip_prefix("sandyard: sent, outcome not known: ")
             .map(str::to_owned)
     }
 }
@@ -1251,7 +1292,7 @@ fn the_program_refuses_a_key_without_a_project_and_can_skip_it_once() {
         &["/v1/messages"],
     );
     add_old_key(&setup.paths, &old, &made_up_key());
-    let run = |skip: &[&str]| {
+    let invoke = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sandyard"));
         command
             .env_clear()
@@ -1264,13 +1305,13 @@ fn the_program_refuses_a_key_without_a_project_and_can_skip_it_once() {
             .current_dir(&setup.project.worktree_root)
             .stdin(Stdio::null())
             .arg("run")
-            .args(skip)
-            .arg("claude");
+            .args(args);
         let (code, _, err) = end(&mut command);
         assert_eq!(code, Some(1), "{err}");
         assert!(!marker.exists(), "{err}");
         err
     };
+    let run = |skip: &[&str]| invoke(&[skip, &["claude"]].concat());
     let warning = "sandyard: warning: This run does not use the key `old`, and no other key serves \
                    api.anthropic.com:443. The agent may use a sign-in that is stored in the yard \
                    instead.\n";
@@ -1294,6 +1335,34 @@ fn the_program_refuses_a_key_without_a_project_and_can_skip_it_once() {
     }
     let err = run(&["--skip-key", "model", "--skip-key", "old"]);
     assert!(err.contains(warning) && err.contains(unused), "{err}");
+    // Use two bindings to the preset itself. Omitting either skip would choose a key
+    // or refuse to choose, instead of reaching the terminal sign-in again.
+    run_key_rm_with(&setup.paths, "old", &mut io::sink()).unwrap();
+    for name in ["a", "b"] {
+        let mut key = old.clone();
+        key.name = name.to_owned();
+        add_key(
+            &setup.paths,
+            &setup.project.worktree_root,
+            &key,
+            &made_up_key(),
+        );
+    }
+    let options = ["--yard", "demo", "--skip-key", "a", "--skip-key", "b"];
+    let err = run(&options);
+    let retry = err
+        .lines()
+        .find_map(|line| line.split_once("sandyard run "))
+        .unwrap_or_else(|| panic!("{err}"))
+        .1;
+    let args: Vec<_> = retry.split_whitespace().collect();
+    assert_eq!(args[0], "claude");
+    assert_eq!(args[1..], options);
+    let again = invoke(&args);
+    assert!(
+        again.contains("sandyard: refused: sign-in-required\n"),
+        "{again}"
+    );
     let err = run(&["--skip-key", "olt"]);
     assert!(
         err.starts_with("sandyard: refused: invalid-command\n"),
@@ -1876,17 +1945,26 @@ fn the_key_goes_only_over_verified_https_to_its_bound_server() {
             .answer(Answer::Redirect(status, location.clone()));
         let answered = routes.ask(&model, &request);
         assert_eq!(answered.status, 502, "{location}: {}", answered.head);
-        assert_eq!(answered.refused().as_deref(), Some("key-redirect"));
+        // The server has the request, so it is not refused.
+        assert_eq!(answered.refused(), None, "{}", answered.head);
+        assert_eq!(answered.unknown().as_deref(), Some("key-redirect"));
         assert!(!answered.head.contains("Location"), "{}", answered.head);
     }
     assert!(elsewhere.requests().is_empty());
+    // A server that takes the request and closes without an answer.
+    setup.good.answer(Answer::Nothing);
+    let answered = routes.ask(&model, &request);
+    assert_eq!(answered.status, 502, "{}", answered.head);
+    assert_eq!(answered.refused(), None, "{}", answered.head);
+    assert_eq!(answered.unknown().as_deref(), Some("key-sent-unknown"));
     setup.good.answer(Answer::Echo);
 
     // After all of it, the good server still gets the key. It got it only from the requests
-    // with a good server: the first, the four redirected ones and this one.
+    // with a good server: the first, the four redirected ones, the one without an answer and
+    // this one.
     let answered = routes.ask(&model, &request);
     assert_eq!(answered.status, 200, "{}", answered.head);
-    assert_eq!(setup.good.requests().len(), 6);
+    assert_eq!(setup.good.requests().len(), 7);
     let events = routes.events();
     setup.assert_clean(&events, &[&placeholder]);
     let keys = key_events(&events);
@@ -1894,7 +1972,37 @@ fn the_key_goes_only_over_verified_https_to_its_bound_server() {
         .iter()
         .filter(|e| e.0 == ConnectionDecision::Allowed)
         .count();
-    assert_eq!(allowed, 6, "{keys:?}");
+    assert_eq!(allowed, 7, "{keys:?}");
+    // Each request that went out without an answer to pass on has a second line of its own kind:
+    // sent, and the outcome is not known. It is no second use, and none of them is refused.
+    let sent: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            LogEvent::KeyOutcomeUnknown {
+                key, path, reason, ..
+            } => {
+                assert_eq!((key.as_str(), path.as_str()), ("model", "/v1/messages"));
+                Some(reason.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "key-redirect",
+            "key-redirect",
+            "key-redirect",
+            "key-redirect",
+            "key-sent-unknown"
+        ],
+        "{keys:?}"
+    );
+    let refused = keys
+        .iter()
+        .filter(|e| e.0 == ConnectionDecision::Blocked)
+        .count();
+    assert_eq!(refused, 4, "{keys:?}");
     let tls = keys
         .iter()
         .filter(|e| e.4.as_deref() == Some("key-tls"))
@@ -2515,14 +2623,65 @@ fn an_answer_that_echoes_the_key_is_scrubbed_first() {
         "{}",
         answered.head
     );
-    // A compressed answer is refused, since it cannot be checked.
-    setup.good.answer(Answer::Gzip);
-    let answered = routes.ask(&model, &request);
-    assert_eq!(answered.status, 502);
-    assert_eq!(answered.refused().as_deref(), Some("key-answer"));
+    // An answer with the key in the name of a header is not passed on, also with the key in
+    // capitals. The control: the server did put it there.
+    for capitals in [false, true] {
+        let echoed = respond(
+            &Answer::KeyInName(capitals),
+            format!("x\r\nx-api-key: {}\r\n\r\n", setup.model_key).as_bytes(),
+        );
+        let shown = setup.model_key.to_ascii_uppercase();
+        let put = if capitals { shown.as_bytes() } else { key };
+        assert!(holds(&echoed, put), "{capitals}");
+        setup.good.answer(Answer::KeyInName(capitals));
+        let answered = routes.ask(&model, &request);
+        assert_eq!(answered.status, 502, "{capitals}: {}", answered.head);
+        assert_eq!(answered.unknown().as_deref(), Some("key-answer"));
+        assert!(
+            !holds(&answered.raw.to_ascii_lowercase(), key),
+            "{capitals}: {}",
+            String::from_utf8_lossy(&answered.raw)
+        );
+    }
+    // A compressed answer is refused, since it cannot be checked, and so are a head that is too
+    // long and a first line that is no status.
+    for answer in [Answer::Gzip, Answer::LongHead, Answer::BadStatus] {
+        setup.good.answer(answer.clone());
+        let answered = routes.ask(&model, &request);
+        assert_eq!(answered.status, 502, "{answer:?}");
+        assert_eq!(answered.refused(), None, "{}", answered.head);
+        assert_eq!(
+            answered.unknown().as_deref(),
+            Some("key-answer"),
+            "{answer:?}"
+        );
+    }
     setup.assert_clean(&routes.events(), &[&mine]);
     assert!(!holds(&routes.traffic, key));
+    assert!(!holds(&routes.traffic.to_ascii_lowercase(), key));
     assert!(!holds(&routes.traffic, &key[..8]));
+}
+
+/// Only the end of the connection ends this answer, so the yard has to see whether that was clean.
+#[test]
+fn an_answer_that_broke_off_has_no_end_for_the_yard() {
+    let setup = Setup::new();
+    let plan = setup.both("yard-1");
+    let mine = variable(&plan, "SANDYARD_KEY_MODEL");
+    let mut routes = Routes::start(&plan, "20261228-000000-k02g");
+    let model = route_name("model");
+    let request = post(&model, "/v1/messages", &[("x-api-key", &mine)], "{}");
+    for (clean, body) in [
+        (true, "b\r\ndata: one\n\n\r\n0\r\n\r\n"),
+        (false, "b\r\ndata: one\n\n\r\n"),
+    ] {
+        setup.good.answer(Answer::UntilTheEnd(clean));
+        let answered = routes.ask(&model, &request);
+        assert_eq!(answered.status, 200, "{}", answered.head);
+        let framing = "\r\nTransfer-Encoding: chunked\r\n";
+        assert!(answered.head.contains(framing), "{}", answered.head);
+        assert_eq!(String::from_utf8_lossy(&answered.body), body, "{clean}");
+    }
 }
 
 fn dechunk(body: &[u8]) -> Vec<u8> {

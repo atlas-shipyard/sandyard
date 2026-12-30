@@ -17,6 +17,19 @@ tests/docs.rs is red until these lines fit together.
 Pass `--auto` once per tested system (default: one file, `<repo>/target/release-results.json`),
 and `--session` for JSON result files written by `tests/release/debian_session.py after-restart`.
 
+With `--arm64 DAY` the release also gets the archive for Arm64 and the installer that accepts both
+kinds of computer. DAY is the folder with the results of the test day on the Arm64 server: one folder
+for each step in ARM64_STEPS, with its end.json. `--arm64-person` is the file of the person checks
+made there. Without `--arm64` nothing for Arm64 is built, and the files for PCs are the same either way.
+
+A sentence on a page that needs a result of that server stands there as an open place:
+
+  [OPEN arm64 07-yard: One yard went from its start to `land` there.]
+
+The word after `arm64` is the step whose result closes it, or `all` for the whole day. To close it,
+take the brackets and the words before the colon away and correct the sentence. No release is made
+while one is open, with or without `--arm64`. `release.py --open-places` lists them.
+
 Never tags, never pushes, and never publishes a GitHub release.
 
 Exit codes:
@@ -38,8 +51,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -48,9 +63,14 @@ import tomllib
 
 ARCHIVE_NAME = "sandyard-x86_64-linux.tar.gz"
 CHECKSUM_NAME = f"{ARCHIVE_NAME}.sha256"
+ARM64_ARCHIVE_NAME = "sandyard-aarch64-linux.tar.gz"
+ARM64_CHECKSUM_NAME = f"{ARM64_ARCHIVE_NAME}.sha256"
 INSTALL_SCRIPT_NAME = "install.sh"
 INSTALL_CHECKSUM_NAME = f"{INSTALL_SCRIPT_NAME}.sha256"
 SOURCE_NAME = "release-source.json"
+# What tests/release/run.py writes for a test whose start counts: the program of the archive, only a wall helper,
+# no Sandyard at all, or the test program itself under another name. Everything else is refused.
+COUNTED_STARTS = ("archive", "wall_only", "none", "test_program")
 SOURCE_KEYS = ("commit", "version", "archive_sha256", "tree")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 COMMIT_PREFIX_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -78,6 +98,55 @@ EXPECTED_ARCHIVE_MEMBERS = (
     "sandyard",
     "sandyard-wall",
 )
+ARM64_NONO_SHA256 = "60bcd7192048e11ea586064e3d2c7cb224a1502b3c99387849ec5b4ab0963b20"
+ARM64_PIXI_SHA256 = "39a8fd90434903cf8f6cdab1542129054071e9879eec0e88223c91fcc2f13ec0"
+ELF_EM_X86_64 = 62
+ELF_EM_AARCH64 = 183
+ARM64_SWITCH_ENV = "SANDYARD_ARM64_SUPPORTED"
+ARM64_SWITCH_ON_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\0"
+ARM64_SWITCH_OFF_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\0"
+ARM64_SWITCH_MARKERS = (
+    ARM64_SWITCH_ON_MARK,
+    b"SANDYARD_ARM64_SUPPORTED=1",
+)
+ARM64_INSTALLER_REFUSAL = "Arm64 Linux is not supported in this build"
+ARM64_MACHINE = "Google Cloud c4a-standard-8"
+# The steps of the test day on the Arm64 server, and what each one shows. All must be there and green.
+ARM64_STEPS = {
+    "01-machine": "the server is a 64-bit Arm64 computer with Ubuntu 24.04 and memory pages of 4 KiB",
+    "02-packages": "the packages of the install page are there",
+    "03-code": "the released commit and the pinned programs",
+    "04-archive": "the archive of this release",
+    "05-refuse": "the installer of an ordinary build refuses the server and leaves nothing",
+    "06-install": "installation, `sandyard setup` and `sandyard check`",
+    "07-yard": "one yard from its start to `sandyard land`",
+    "08-prove": "`sandyard prove`",
+    "09-table": "every automated requirement",
+    "10-presets": "an agent cannot change what its next start loads, with each preset",
+    "11-measure": "start time and idle memory, measured and not judged",
+    "12-night-prepare": "the yards for the two agents",
+    "13-real-work": "real work of Claude Code and Codex",
+    "14-night": "eight hours without a person",
+    "15-sign-out": "both agents are signed out and no sign-in is left",
+    "16-logout": "a yard after the last logout",
+    "17-after-restart": "yards after a restart of the server",
+    "18-end": "the last look at the server",
+}
+# Nobody watches the host of a rented server, so these numbers are reported and never "passed".
+ARM64_ONLY_MEASURED = "11-measure"
+ARM64_ALL_STEPS = "all"
+# On a page with both: the table and its list are about the PCs, and each has its own counts.
+ARM64_ONLY_PCS = "These are the results on PCs (`x86_64`)."
+# The heading of docs/install.md under which the pages offer Arm64.
+ARM64_PAGE = "docs/install.md"
+ARM64_HEADING = "## On an Arm64 server"
+# What people read as a page.
+PAGE_ENDS = (".md", ".html", ".htm")
+OPEN_PLACE_RE = re.compile(r"\[OPEN arm64 ([a-z0-9-]+): ((?:[^\[\]]|\[[^\[\]]*\])+)\]")
+# Everything that looks like one, so that a mistake in writing it cannot hide it.
+OPEN_WORD_RE = re.compile(r"\[\s*(?i:open)\b[^\]]{0,40}?(?i:arm)|\bOPEN[\s_:-]+(?i:arm)")
+TRIAL_BUILD_MARKER = b"SANDYARD_PRIVATE_TRIAL_BUILD_DO_NOT_RELEASE"
+TRIAL_FEATURE = "model-trial"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEY_RE = re.compile(
     r"gh[pousr]_[a-zA-Z0-9]{16,}|"
@@ -177,7 +246,8 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
     (
         "What `pixi` does not solve",
         "limits.md#15-what-pixi-does-not-solve",
-        "`pixi` does not provide root or system packages, and does not enable system services or named sockets, Docker, or packages absent from conda-forge.",
+        "`pixi` does not provide root or system packages, and does not enable system services, Docker, or packages absent from conda-forge. "
+        "Programs that need named sockets of their own work only in non-OMP yards on Arch with a tried kernel.",
     ),
     (
         "Checkpoints and live server rules",
@@ -188,9 +258,17 @@ KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
         "Other practical limits",
         "limits.md#other-practical-limits",
         "Landed code runs normally outside the yard, disk reserve is an early stop rather than a hard quota, "
-        "nono uses space in `/tmp`, mounted tool folders reflect new submounts, and strict socket filtering "
-        "blocks local Unix sockets.",
+        "nono uses space in `/tmp`, mounted tool folders reflect new submounts, and local Unix sockets stay "
+        "blocked, except a yard's own sockets in non-OMP yards on Arch with a tried kernel.",
     ),
+)
+
+# Only on the page of a release with Arm64.
+ARM64_LIMIT = (
+    "On Arm64",
+    "limits.md#on-arm64",
+    "Only Ubuntu 24.04 with memory pages of 4 KiB, tested on one kind of rented server; "
+    "32-bit programs do not run there, and ten yards with real agents at once were not tried.",
 )
 
 PERSON_TOP_KEYS = frozenset({"rows", "sign_in_renewal"})
@@ -256,11 +334,33 @@ class AutoResults:
     sandyard_sha256: str
     sandyard_wall_sha256: str
     rows: dict[str, dict[str, object]]
+    archive_sha256: str = ""
     os_id: str = ""
     os_version_id: str = ""
     desktop_check: str = ""
     commit: str = ""
     version: str = ""
+    arch: str = ""
+
+
+@dataclass(frozen=True)
+class Arm64Day:
+    """What the test day on the Arm64 server has shown."""
+
+    auto: AutoResults
+    install_sha256: str
+    numbers: str
+    repeated: tuple[str, ...]
+    # Empty on a real day. Otherwise the word with which the results call themselves made up or a rehearsal.
+    made_up: str
+
+
+@dataclass(frozen=True)
+class Arm64Release:
+    built: BuiltArchive
+    day: Arm64Day
+    person: PersonResults
+    not_tested: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -441,6 +541,27 @@ def release_version(repo: Path, commit: str) -> str:
     return package
 
 
+def check_no_trial_build_config(repo: Path, commit: str) -> None:
+    """Refuse to release any commit that enables the private model-trial feature by default."""
+    try:
+        manifest = tomllib.loads(run_git(repo, "show", f"{commit}:Cargo.toml"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ReleaseError(f"Cargo.toml of {commit} is not valid TOML: {exc}") from exc
+    features = manifest.get("features")
+    if isinstance(features, dict):
+        default_features = features.get("default", [])
+        if isinstance(default_features, list) and TRIAL_FEATURE in default_features:
+            raise ReleaseError(
+                f"Refusing to release a private trial build: Cargo.toml enables `{TRIAL_FEATURE}` "
+                "in [features].default."
+            )
+    archive_script = run_git(repo, "show", f"{commit}:packaging/archive.sh")
+    if TRIAL_FEATURE in archive_script:
+        raise ReleaseError(
+            f"Refusing to release a private trial build: packaging/archive.sh references `{TRIAL_FEATURE}`."
+        )
+
+
 def check_page_version(page_text: str, version: str, rehearsal: bool) -> None:
     heading = f"# Sandyard {version}" + (" (rehearsal)" if rehearsal else "")
     first = page_text.split("\n", 1)[0]
@@ -508,16 +629,216 @@ def load_requirements(path: Path) -> list[Requirement]:
     return rows
 
 
-def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) -> BuiltArchive:
+def refuse_arm64_switch_env(env: dict[str, str] | os._Environ[str] | None = None) -> None:
+    """Refuse to build a release when the Arm64 build switch is turned on in the environment."""
+    source = os.environ if env is None else env
+    value = source.get(ARM64_SWITCH_ENV, "")
+    if value not in ("", "0"):
+        raise ReleaseError(
+            f"Refusing to build a release with {ARM64_SWITCH_ENV}={value!r}: "
+            "Arm64 support stays behind the trial switch and cannot be released yet."
+        )
+
+
+def read_commit_installer(repo: Path, commit: str) -> bytes:
+    """Read packaging/install.sh directly from `commit` via git show."""
+    proc = subprocess.run(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo), "show", f"{commit}:packaging/{INSTALL_SCRIPT_NAME}"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ReleaseError(
+            f"packaging/{INSTALL_SCRIPT_NAME} not found in commit {commit}: {detail}"
+        )
+    return proc.stdout
+
+
+def run_installer_pretended(
+    install_bytes: bytes,
+    *args: str,
+    machine: str = "aarch64",
+    pages: int = 4096,
+    os_release: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], str, bool]:
+    """Run install.sh in an empty throwaway home on a pretended computer, where every download fails.
+
+    Returns how it ended, the words that it gave to curl, and whether it left something in the home.
+    """
+    with tempfile.TemporaryDirectory(prefix="sandyard-release-installer-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        home = tmp / "home"
+        home.mkdir()
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir()
+        asked = tmp / "asked"
+        for name, body in (
+            ("uname", f"echo {machine}"),
+            ("getconf", f'case "$1" in LONG_BIT) echo 64 ;; PAGESIZE) echo {pages} ;; *) exit 1 ;; esac'),
+            ("curl", f'echo "$*" >>{shlex.quote(str(asked))}; exit 22'),
+        ):
+            (fake_bin / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            (fake_bin / name).chmod(0o755)
+        if os_release is not None:
+            line = b"\nos_release=/etc/os-release\n"
+            if install_bytes.count(line) != 1:
+                raise ReleaseError(f"Expected exactly one os_release line in {INSTALL_SCRIPT_NAME}.")
+            system = tmp / "os-release"
+            system.write_text(os_release, encoding="utf-8")
+            install_bytes = install_bytes.replace(line, f"\nos_release={shlex.quote(str(system))}\n".encode())
+        script = tmp / INSTALL_SCRIPT_NAME
+        script.write_bytes(install_bytes)
+        env = {
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "XDG_DATA_HOME": str(home / "data"),
+            "LC_ALL": "C",
+        }
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", str(script), *(arg.replace("TMP", str(tmp)) for arg in args)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ReleaseError(
+                f"Refusing to release: {INSTALL_SCRIPT_NAME} timed out during Arm64 refusal check."
+            ) from exc
+        return proc, asked.read_text(encoding="utf-8") if asked.exists() else "", any(home.iterdir())
+
+
+def refuse_arm64_switch_installer(install_bytes: bytes) -> None:
+    """Run install.sh in an empty throwaway home with pretended uname -m=aarch64 and demand Arm64 refusal."""
+    proc, _asked, left = run_installer_pretended(install_bytes, "TMP/nonexistent-archive.tar.gz")
+    if proc.returncode == 0 or ARM64_INSTALLER_REFUSAL not in proc.stderr:
+        snippet = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+        raise ReleaseError(
+            f"Refusing to release: {INSTALL_SCRIPT_NAME} did not refuse Arm64 Linux with "
+            f"{ARM64_INSTALLER_REFUSAL!r} (rc={proc.returncode}, output={' | '.join(snippet)!r})."
+        )
+    if left:
+        raise ReleaseError(
+            f"Refusing to release: {INSTALL_SCRIPT_NAME} wrote files into HOME during Arm64 refusal check."
+        )
+
+
+UBUNTU_2404 = 'ID=ubuntu\nVERSION_ID="24.04"\n'
+
+
+def installer_for_both(install_bytes: bytes) -> bytes:
+    """The installer of a release with Arm64: that of the commit with its one switch turned on."""
+    off, on = b"\narm64_supported=0\n", b"\narm64_supported=1\n"
+    if install_bytes.count(b"arm64_supported=") != 1 or install_bytes.count(off) != 1:
+        raise ReleaseError(f"Expected exactly one arm64_supported=0 line in packaging/{INSTALL_SCRIPT_NAME}.")
+    return install_bytes.replace(off, on)
+
+
+def check_installer_for_both(install_bytes: bytes) -> None:
+    """Demand that each kind of computer gets its own archive, and that every other Arm64 system is refused."""
+    problems: list[str] = []
+    for machine, name in (("aarch64", ARM64_ARCHIVE_NAME), ("x86_64", ARCHIVE_NAME)):
+        proc, asked, left = run_installer_pretended(install_bytes, machine=machine, os_release=UBUNTU_2404)
+        if proc.returncode == 0 or not asked.rstrip("\n").endswith(f"/releases/latest/download/{name}") or left:
+            problems.append(
+                f"{INSTALL_SCRIPT_NAME} with Arm64 switched on does not fetch {name} on Ubuntu 24.04 ({machine}): "
+                f"{(proc.stderr or proc.stdout).strip()[:300]!r}"
+            )
+    for system, os_release, pages in (
+        ("ubuntu 26.04 (aarch64)", 'ID=ubuntu\nVERSION_ID="26.04"\n', 4096),
+        ("debian 13 (aarch64)", 'ID=debian\nVERSION_ID="13"\n', 4096),
+        ("arch (aarch64)", "ID=arch\n", 4096),
+        ("ubuntu 24.04 (aarch64, 16 KiB pages)", UBUNTU_2404, 16384),
+        ("ubuntu 24.04 (aarch64, 64 KiB pages)", UBUNTU_2404, 65536),
+    ):
+        proc, asked, left = run_installer_pretended(install_bytes, pages=pages, os_release=os_release)
+        said = f"Unsupported system {system}. Use Ubuntu 24.04 with 4 KiB pages on 64-bit Arm64"
+        if proc.returncode == 0 or said not in proc.stderr or asked or left:
+            problems.append(
+                f"{INSTALL_SCRIPT_NAME} with Arm64 switched on does not refuse {system} by name: "
+                f"{(proc.stderr or proc.stdout).strip()[:300]!r}"
+            )
+    if problems:
+        raise ReleaseError(problems)
+
+
+def _elf_machine(data: bytes) -> int | None:
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[5] != 1:
+        return None
+    return struct.unpack_from("<H", data, 18)[0]
+
+
+def refuse_arm64_switch_archive(
+    members: dict[str, bytes],
+    *,
+    nono_sha256: str,
+    pixi_sha256: str,
+) -> None:
+    """Refuse any archive built with the Arm64 build switch or for Arm64."""
+    problems: list[str] = []
+    licences_head = members["THIRD-PARTY-LICENSES.txt"].decode("utf-8", errors="replace").splitlines()[:1]
+    if licences_head:
+        first = licences_head[0]
+        if "aarch64" in first:
+            problems.append(
+                f"Archive THIRD-PARTY-LICENSES.txt was generated for Arm64 ({first!r}); "
+                "refusing to release an Arm64 archive."
+            )
+    if nono_sha256 == ARM64_NONO_SHA256:
+        problems.append(
+            "Archive nono-needed pins the Arm64 nono binary; refusing to release an Arm64 archive."
+        )
+    if pixi_sha256 == ARM64_PIXI_SHA256:
+        problems.append(
+            "Archive pixi-needed pins the Arm64 pixi binary; refusing to release an Arm64 archive."
+        )
+    for binary_name in ("sandyard", "sandyard-wall"):
+        data = members[binary_name]
+        machine = _elf_machine(data)
+        if machine is not None and machine != ELF_EM_X86_64:
+            arch_label = "aarch64" if machine == ELF_EM_AARCH64 else f"ELF e_machine={machine}"
+            problems.append(
+                f"Archive binary {binary_name} was built for {arch_label}, not x86_64; "
+                "refusing to release a non-PC archive."
+            )
+    sandyard_bytes = members["sandyard"]
+    for marker in ARM64_SWITCH_MARKERS:
+        if marker in sandyard_bytes:
+            problems.append(
+                "Archive sandyard binary was built with the Arm64 support switch "
+                f"({ARM64_SWITCH_ENV}=1); refusing to release it."
+            )
+            break
+    else:
+        if _elf_machine(sandyard_bytes) is not None and (
+            sandyard_bytes.count(b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=") != 1
+            or sandyard_bytes.count(ARM64_SWITCH_OFF_MARK) != 1
+        ):
+            problems.append(
+                "Archive sandyard binary must carry exactly one off-state Arm64 build switch mark "
+                "(SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0); refusing to release it."
+            )
+    if problems:
+        raise ReleaseError(problems)
+
+
+def unpack_archive(
+    archive_bytes: bytes, checksum_bytes: bytes, archive_name: str
+) -> tuple[dict[str, bytes], list[str], str]:
+    """The files of an archive that fits its checksum file, their names, and the SHA-256 of the archive."""
     actual_sha = sha256_bytes(archive_bytes)
     try:
         checksum_text = checksum_bytes.decode("utf-8").strip()
     except UnicodeDecodeError as exc:
-        raise ReleaseError(f"{CHECKSUM_NAME} is not valid UTF-8: {exc}") from exc
+        raise ReleaseError(f"{archive_name}.sha256 is not valid UTF-8: {exc}") from exc
     parts = checksum_text.split()
-    if len(parts) != 2 or parts[0] != actual_sha or parts[1] != ARCHIVE_NAME:
+    if len(parts) != 2 or parts[0] != actual_sha or parts[1] != archive_name:
         raise ReleaseError(
-            f"{CHECKSUM_NAME} does not match {ARCHIVE_NAME} ({actual_sha}): {checksum_text!r}"
+            f"{archive_name}.sha256 does not match {archive_name} ({actual_sha}): {checksum_text!r}"
         )
 
     members: dict[str, bytes] = {}
@@ -536,10 +857,31 @@ def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) ->
                 if extracted is None:
                     raise ReleaseError(f"Could not read archive member {info.name!r}.")
                 members[info.name] = extracted.read()
+    return members, names, actual_sha
+
+
+def inspect_archive(
+    archive_bytes: bytes,
+    checksum_bytes: bytes,
+    commit: str,
+    *,
+    installer_bytes: bytes | None = None,
+) -> BuiltArchive:
+    if installer_bytes is not None:
+        refuse_arm64_switch_installer(installer_bytes)
+    members, names, actual_sha = unpack_archive(archive_bytes, checksum_bytes, ARCHIVE_NAME)
+    if INSTALL_SCRIPT_NAME in members:
+        refuse_arm64_switch_installer(members[INSTALL_SCRIPT_NAME])
     if tuple(sorted(names)) != EXPECTED_ARCHIVE_MEMBERS:
         raise ReleaseError(
             f"Archive members {sorted(names)} do not match expected {list(EXPECTED_ARCHIVE_MEMBERS)}."
         )
+    for binary_name in ("sandyard", "sandyard-wall"):
+        if TRIAL_BUILD_MARKER in members[binary_name]:
+            raise ReleaseError(
+                f"Refusing to release a private trial build: archive binary `{binary_name}` "
+                f"contains the `{TRIAL_FEATURE}` trial marker."
+            )
 
     nono_line = members["nono-needed"].decode("utf-8", errors="replace").strip().split()
     if len(nono_line) != 2 or not HEX64_RE.fullmatch(nono_line[1]):
@@ -547,6 +889,7 @@ def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) ->
     pixi_line = members["pixi-needed"].decode("utf-8", errors="replace").strip().split()
     if len(pixi_line) != 2 or not HEX64_RE.fullmatch(pixi_line[1]):
         raise ReleaseError(f"Invalid pixi-needed inside archive: {members['pixi-needed']!r}")
+    refuse_arm64_switch_archive(members, nono_sha256=nono_line[1], pixi_sha256=pixi_line[1])
     return BuiltArchive(
         commit=commit,
         archive_bytes=archive_bytes,
@@ -561,10 +904,73 @@ def inspect_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) ->
     )
 
 
-def build_archive_twice(repo: Path, commit: str) -> BuiltArchive:
-    """Build the release archive twice in two fresh checkout folders and compare bytes."""
+def inspect_arm64_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) -> BuiltArchive:
+    """Demand an archive for Arm64, with support switched on, from exactly this commit."""
+    members, names, actual_sha = unpack_archive(archive_bytes, checksum_bytes, ARM64_ARCHIVE_NAME)
+    if tuple(sorted(names)) != EXPECTED_ARCHIVE_MEMBERS:
+        raise ReleaseError(
+            f"Members {sorted(names)} of {ARM64_ARCHIVE_NAME} do not match expected {list(EXPECTED_ARCHIVE_MEMBERS)}."
+        )
+    problems: list[str] = []
+    pins: dict[str, list[str]] = {}
+    for tool, expected in (("nono", ARM64_NONO_SHA256), ("pixi", ARM64_PIXI_SHA256)):
+        pins[tool] = members[f"{tool}-needed"].decode("utf-8", errors="replace").split()
+        if len(pins[tool]) != 2 or pins[tool][1] != expected:
+            problems.append(f"{tool}-needed does not name the Arm64 program of {tool}: {members[f'{tool}-needed']!r}")
+    first = members["THIRD-PARTY-LICENSES.txt"].decode("utf-8", errors="replace").split("\n", 1)[0]
+    if "(aarch64-unknown-linux-gnu)" not in first:
+        problems.append(f"THIRD-PARTY-LICENSES.txt was not made for Arm64 ({first!r})")
+    commit_mark = f"SANDYARD_BUILD_COMMIT:{commit}\0".encode()
+    for name in ("sandyard", "sandyard-wall"):
+        data = members[name]
+        if len(data) < 20 or data[4] != 2 or _elf_machine(data) != ELF_EM_AARCH64:
+            problems.append(f"{name} is not a 64-bit Arm64 program")
+        if data.count(b"SANDYARD_BUILD_COMMIT:") != 1 or data.count(commit_mark) != 1:
+            problems.append(f"{name} does not carry the commit {commit}")
+        if TRIAL_BUILD_MARKER in data:
+            problems.append(f"{name} contains the `{TRIAL_FEATURE}` trial marker")
+    if (
+        members["sandyard"].count(b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=") != 1
+        or members["sandyard"].count(ARM64_SWITCH_ON_MARK) != 1
+    ):
+        problems.append("sandyard was not built with Arm64 support switched on")
+    if problems:
+        raise ReleaseError([f"Refusing to release {ARM64_ARCHIVE_NAME}: {p}." for p in problems])
+    return BuiltArchive(
+        commit=commit,
+        archive_bytes=archive_bytes,
+        checksum_bytes=checksum_bytes,
+        archive_sha256=actual_sha,
+        sandyard_sha256=sha256_bytes(members["sandyard"]),
+        sandyard_wall_sha256=sha256_bytes(members["sandyard-wall"]),
+        nono_version=pins["nono"][0],
+        nono_sha256=pins["nono"][1],
+        pixi_version=pins["pixi"][0],
+        pixi_sha256=pins["pixi"][1],
+    )
+
+
+def build_archive_twice(repo: Path, commit: str, *, arm64_installer: bytes | None = None) -> BuiltArchive:
+    """Build the release archive twice in two fresh checkout folders and compare bytes.
+
+    With `arm64_installer` it is the archive for Arm64, and archive.sh must put exactly this installer beside it.
+    """
+    arm64 = arm64_installer is not None
+    archive_name = ARM64_ARCHIVE_NAME if arm64 else ARCHIVE_NAME
+    checksum_name = f"{archive_name}.sha256"
+    refuse_arm64_switch_env()
     build_env = os.environ.copy()
-    build_env.pop("CARGO_TARGET_DIR", None)
+    # The time of the commit, which publish.py records for `archive.sh --reproduce`.
+    build_env.pop("SOURCE_DATE_EPOCH", None)
+    build_env.pop(ARM64_SWITCH_ENV, None)
+    for key in list(build_env):
+        if key in {
+            "CARGO_TARGET_DIR",
+            "CARGO_FEATURES",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+        } or key.startswith(("CARGO_PROFILE_", "CARGO_BUILD_")):
+            build_env.pop(key, None)
     build_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     build_env["GIT_CONFIG_NOSYSTEM"] = "1"
     build_env["GIT_TERMINAL_PROMPT"] = "0"
@@ -583,7 +989,7 @@ def build_archive_twice(repo: Path, commit: str) -> BuiltArchive:
             run_git(repo, "clone", "--quiet", "--no-checkout", str(repo), str(src_dir))
             run_git(src_dir, "checkout", "--quiet", "--detach", commit)
             proc = subprocess.run(
-                ["sh", "packaging/archive.sh", str(out_dir)],
+                ["sh", "packaging/archive.sh", *(["--arm64"] if arm64 else []), str(out_dir)],
                 cwd=src_dir,
                 env=build_env,
                 stdout=subprocess.PIPE,
@@ -593,11 +999,33 @@ def build_archive_twice(repo: Path, commit: str) -> BuiltArchive:
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout).strip()
                 raise ReleaseError(f"archive.sh build {idx} failed (exit {proc.returncode}): {detail}")
-            arc_path = out_dir / ARCHIVE_NAME
-            sum_path = out_dir / CHECKSUM_NAME
+            arc_path = out_dir / archive_name
+            sum_path = out_dir / checksum_name
+            trial_files = sorted(
+                p.name for p in out_dir.iterdir()
+                if p.name.endswith(".build-info")
+                or "aarch64" in p.name
+                or p.name in (INSTALL_SCRIPT_NAME, INSTALL_CHECKSUM_NAME)
+            )
+            if arm64:
+                beside = [archive_name, checksum_name, INSTALL_SCRIPT_NAME, INSTALL_CHECKSUM_NAME]
+                if sorted(p.name for p in out_dir.iterdir()) != sorted(beside):
+                    raise ReleaseError(
+                        f"archive.sh --arm64 build {idx} wrote {sorted(p.name for p in out_dir.iterdir())}, not {sorted(beside)}."
+                    )
+                if (out_dir / INSTALL_SCRIPT_NAME).read_bytes() != arm64_installer:
+                    raise ReleaseError(
+                        f"archive.sh --arm64 build {idx} wrote another {INSTALL_SCRIPT_NAME} than that of the commit with "
+                        "only its Arm64 switch turned on."
+                    )
+            elif trial_files:
+                raise ReleaseError(
+                    f"archive.sh build {idx} produced Arm64 trial file(s) {', '.join(trial_files)}; "
+                    "refusing to release an Arm64 trial archive."
+                )
             if not arc_path.is_file() or not sum_path.is_file():
                 raise ReleaseError(
-                    f"archive.sh build {idx} did not produce {ARCHIVE_NAME} and {CHECKSUM_NAME}."
+                    f"archive.sh build {idx} did not produce {archive_name} and {checksum_name}."
                 )
             outputs.append((arc_path.read_bytes(), sum_path.read_bytes()))
 
@@ -609,7 +1037,7 @@ def build_archive_twice(repo: Path, commit: str) -> BuiltArchive:
         )
     if sum1 != sum2:
         raise ReleaseError("Two fresh builds produced different .sha256 files.")
-    return inspect_archive(arc1, sum1, commit)
+    return inspect_arm64_archive(arc1, sum1, commit) if arm64 else inspect_archive(arc1, sum1, commit)
 
 
 def is_single_line(value: object) -> bool:
@@ -631,7 +1059,7 @@ def parse_auto_results(path: Path) -> AutoResults:
         if not is_single_line(raw.get(key)):
             problems.append(f"automated results: missing or invalid {key}")
     optional_str: dict[str, str] = {}
-    for key in ("os_id", "os_version_id", "desktop_check", "commit", "version"):
+    for key in ("archive_sha256", "os_id", "os_version_id", "desktop_check", "commit", "version", "arch"):
         val = raw.get(key)
         if val is None:
             optional_str[key] = ""
@@ -672,11 +1100,128 @@ def parse_auto_results(path: Path) -> AutoResults:
         sandyard_sha256=str(raw["sandyard_sha256"]).strip(),
         sandyard_wall_sha256=str(raw["sandyard_wall_sha256"]).strip(),
         rows=rows,
+        archive_sha256=optional_str["archive_sha256"],
         os_id=optional_str["os_id"],
         os_version_id=optional_str["os_version_id"],
         desktop_check=optional_str["desktop_check"],
         commit=optional_str["commit"],
         version=optional_str["version"],
+        arch=optional_str["arch"],
+    )
+
+
+def pages_of(repo: Path, commit: str) -> dict[str, str]:
+    """Every page of the commit that people read: Markdown and HTML."""
+    names = run_git(repo, "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+    return {
+        name: run_git(repo, "show", f"{commit}:{name}")
+        for name in names
+        if name.endswith(PAGE_ENDS)
+    }
+
+
+def open_places(pages: dict[str, str]) -> list[str]:
+    """One line for each sentence that still waits for a result of the Arm64 server."""
+    found: list[str] = []
+    for name, text in pages.items():
+        whole = list(OPEN_PLACE_RE.finditer(text))
+        for place in whole:
+            step, sentence = place[1], " ".join(place[2].split())
+            line = text.count("\n", 0, place.start()) + 1
+            if step in ARM64_STEPS:
+                why = f"step {step}, {ARM64_STEPS[step]}"
+            elif step == ARM64_ALL_STEPS:
+                why = "every step of the day"
+            else:
+                why = f"NO SUCH STEP: {step}"
+            found.append(f"{name}:{line}: open until the Arm64 server has shown it ({why}): {sentence}")
+        for word in OPEN_WORD_RE.finditer(text):
+            if not any(place.start() <= word.start() < place.end() for place in whole):
+                line = text.count("\n", 0, word.start()) + 1
+                found.append(f"{name}:{line}: an open place for Arm64 that is not written as it must be: {word[0]!r}")
+    return found
+
+
+def offers_arm64(pages: dict[str, str]) -> bool:
+    return ARM64_HEADING in pages.get(ARM64_PAGE, "").splitlines()
+
+
+def check_pages(pages: dict[str, str], *, arm64: bool) -> None:
+    """No open place, and Arm64 on the pages exactly when the release has an archive for it."""
+    problems = open_places(pages)
+    offered = offers_arm64(pages)
+    if offered and not arm64:
+        problems.append(
+            f"{ARM64_PAGE} offers Arm64 ({ARM64_HEADING!r}), and this release has no archive for it: "
+            "pass --arm64, or take Arm64 off the pages."
+        )
+    if arm64 and not offered:
+        problems.append(f"{ARM64_PAGE} does not offer Arm64: {ARM64_HEADING!r} is missing.")
+    if problems:
+        raise ReleaseError(problems)
+
+
+def read_arm64_day(folder: Path, commit: str, *, rehearsal: bool) -> Arm64Day:
+    """The results of the test day, only when every step is there, green and from this commit."""
+    problems: list[str] = []
+    words: list[str] = []
+    for step in ARM64_STEPS:
+        path = folder / step / "end.json"
+        try:
+            end = json.loads(path.read_text(encoding="utf-8"))
+            how = {key: end[key] for key in ("step", "commit", "result", "code", "rehearsal")}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            problems.append(f"Arm64 step {step} has no readable result ({type(exc).__name__}: {exc})")
+            continue
+        if how["step"] != step:
+            problems.append(f"Arm64 step {step} holds the result of {how['step']!r}")
+        if how["commit"] != commit:
+            problems.append(f"Arm64 step {step} was made with commit {how['commit']!r}, not {commit}")
+        if (how["result"], how["code"]) != ("success", "0") and step != ARM64_ONLY_MEASURED:
+            problems.append(f"Arm64 step {step} is not green ({how['result']!r}, {how['code']!r})")
+        if how["rehearsal"] != "":
+            words.append(str(how["rehearsal"]))
+            if not rehearsal:
+                problems.append(f"Arm64 step {step} is made up or from a rehearsal ({how['rehearsal']!r})")
+    if problems:
+        raise ReleaseError(problems)
+
+    auto = parse_auto_results(folder / "09-table" / "files" / "release-results.json")
+    if auto.arch != "aarch64" or system_key_for(auto.os_id, auto.os_version_id) != "ubuntu-24.04":
+        problems.append(f"Arm64 results are from {auto.system} ({auto.arch or 'processor not named'}), not Ubuntu 24.04 (aarch64)")
+    try:
+        info = (folder / "04-archive" / "files" / "build-info").read_text(encoding="utf-8")
+        numbers = (folder / ARM64_ONLY_MEASURED / "files" / "numbers.txt").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReleaseError([*problems, f"Arm64 results are not complete: {exc}"]) from exc
+    installers = re.findall(r"^install_sha256=([0-9a-f]{64})$", info, flags=re.M)
+    if len(installers) != 1:
+        problems.append("Arm64 step 04-archive does not name the installer")
+    # A step can be repeated. Then the table may be about the archive of an earlier run of step 04.
+    archives = re.findall(r"^archive_sha256=([0-9a-f]{64})$", info, flags=re.M)
+    if len(archives) != 1:
+        problems.append("Arm64 step 04-archive does not name the archive")
+    elif archives[0] != auto.archive_sha256:
+        problems.append(
+            f"Arm64 steps 04-archive and 09-table are about two archives: 04-archive has {archives[0]}, "
+            f"09-table tested {auto.archive_sha256 or 'one that it does not name'}"
+        )
+    verdict = numbers.strip().rsplit("\n", 1)[-1].strip()
+    if not re.fullmatch(r"(Numbers inside|Numbers OUTSIDE) the limits, no verdict\.|No complete numbers, no verdict\.", verdict):
+        # A trial of the measuring tool says so in its last line. It counts only where everything is a rehearsal.
+        if not rehearsal:
+            problems.append(f"Arm64 step {ARM64_ONLY_MEASURED} ends with {verdict!r}, which is no result")
+    if problems:
+        raise ReleaseError(problems)
+    repeated = tuple(
+        step for step in ARM64_STEPS if any(folder.glob(f"{step}.before-*"))
+    )
+    return Arm64Day(
+        auto=auto,
+        install_sha256=installers[0],
+        numbers=verdict,
+        repeated=repeated,
+        made_up=", ".join(dict.fromkeys(words)),
     )
 
 
@@ -817,6 +1362,7 @@ def validate_results(
     *,
     expected_version: str | None = None,
     sessions: Sequence[SessionResults] = (),
+    shown_elsewhere: Sequence[AutoResults] = (),
 ) -> list[str]:
     """Validate all requirements against built archive checksums, commit, and version.
 
@@ -848,6 +1394,16 @@ def validate_results(
             problems.append(
                 f"automated results{tag} checksum mismatch for sandyard-wall: "
                 f"results have {run_auto.sandyard_wall_sha256}, built archive has {built.sandyard_wall_sha256}"
+            )
+        if not run_auto.archive_sha256:
+            problems.append(
+                f"automated results{tag} do not name the archive that was tested "
+                f"(run tests/release/run.py again on {run_auto.system} with --archive of this release)"
+            )
+        elif run_auto.archive_sha256 != built.archive_sha256:
+            problems.append(
+                f"automated results{tag} checksum mismatch for the archive: "
+                f"results have {run_auto.archive_sha256}, built archive has {built.archive_sha256}"
             )
         if (multi or any_commit) and not run_auto.commit:
             problems.append(f"automated results{tag}: missing commit")
@@ -957,6 +1513,28 @@ def validate_results(
                         f"automated result{tag} does not say which tests had a test build in the place of the "
                         f"installed program (run tests/release/run.py again): {req.text}"
                     )
+                # A test counts only when somebody saw that it started the program of the archive, or no
+                # Sandyard at all. A test build in the place of the archive counts only where the row says so.
+                runs = entry.get("runs")
+                started_by: dict[str, list[object]] = {}
+                for r in runs if isinstance(runs, list) else []:
+                    if isinstance(r, dict) and isinstance(r.get("test"), str):
+                        started_by.setdefault(r["test"], []).append(r.get("started"))
+                built_here = test_build if isinstance(test_build, list) else []
+                again = f"(run tests/release/run.py again on {run_auto.system}): {req.text}"
+                for t in tests if res == "passed" else []:
+                    said = started_by.get(t, [])
+                    started = said[0] if len(said) == 1 else None
+                    if len(said) > 1:
+                        problems.append(f"automated result{tag} names {t} more than once in its runs {again}")
+                    elif started == "unknown":
+                        problems.append(f"automated result{tag}: nobody saw which program {t} started {again}")
+                    elif not is_single_line(started):
+                        problems.append(f"automated result{tag} does not say which program {t} started {again}")
+                    elif started not in COUNTED_STARTS and not (started == "debug_build" and t in built_here):
+                        problems.append(
+                            f"automated result{tag}: {t} started {started!r}, which a release does not count {again}"
+                        )
             detail = entry.get("detail")
             if req.cases and res == "passed" and detail != f"kept safe: {req.cases} of {req.cases}":
                 problems.append(f"counted cases are not complete{tag} ({detail}): {req.text}")
@@ -972,7 +1550,7 @@ def validate_results(
         if not req.needs_person and not passed_any[req.text]:
             problems.append(f"automated requirement did not pass on any tested system: {req.text}")
         # A case that one system cannot show has to be shown by another one.
-        passed = [e for a in autos if (e := a.rows.get(req.text, {})).get("result") == "passed"]
+        passed = [e for a in (*autos, *shown_elsewhere) if (e := a.rows.get(req.text, {})).get("result") == "passed"]
         if passed and all(e.get("not_shown") for e in passed):
             what = "; ".join(passed[0]["not_shown"])
             problems.append(f"automated requirement not shown in full on any tested system ({what}): {req.text}")
@@ -1117,6 +1695,57 @@ def ordered_autos(autos: Sequence[AutoResults]) -> list[tuple[str, str, AutoResu
     return ordered
 
 
+def arm64_summary(arm64: Arm64Release, requirements: list[Requirement]) -> str:
+    """The counts of the Arm64 server alone, beside those of the PCs."""
+    rows = arm64.day.auto.rows
+    automated = [r.text for r in requirements if not r.needs_person]
+    passed = sum(rows[text].get("result") == "passed" for text in automated)
+    persons = len(requirements) - len(automated)
+    return (
+        f"{passed} of {len(automated)} automated requirements passed, {len(automated) - passed} not on this system; "
+        f"{persons - len(arm64.not_tested)} of {persons} person checks passed, {len(arm64.not_tested)} not tested yet."
+    )
+
+
+def arm64_section(arm64: Arm64Release, requirements: list[Requirement]) -> list[str]:
+    """What was tried on the Arm64 server, and what was not."""
+    auto = arm64.day.auto
+    automated = [r for r in requirements if not r.needs_person]
+    passed = sum(auto.rows[r.text].get("result") == "passed" for r in automated)
+    lines = ["", "## Arm64", ""]
+    if arm64.day.made_up:
+        lines += [
+            f"> **These Arm64 results prove nothing.** They are made up or from a rehearsal: {arm64.day.made_up}.",
+            "",
+        ]
+    lines += [
+        f"- **Supported:** only Ubuntu 24.04 with memory pages of 4 KiB. Every other Arm64 system is refused. "
+        f"See [the limits on Arm64]({DOCS_URL}limits.md#on-arm64).",
+        f"- **Tested on:** {ARM64_MACHINE} with {auto.system}, kernel `{auto.kernel}`, at `{auto.time}`, "
+        f"with the archive below: {passed} of {len(automated)} automated requirements passed, "
+        f"{len(automated) - passed} not on this system.",
+        "- **Also there:** " + "; ".join(
+            what for step, what in ARM64_STEPS.items()
+            if step in ("05-refuse", "06-install", "07-yard", "08-prove", "10-presets", "13-real-work", "14-night", "16-logout", "17-after-restart")
+        ) + ".",
+        "- **Refused calls of 32-bit programs:** tried only in an emulated computer, because this server runs no 32-bit programs.",
+        f"- **Start time and idle memory:** measured, and not judged, because nobody can watch the host of a rented server. {arm64.day.numbers}",
+    ]
+    for req in automated:
+        if missed := auto.rows[req.text].get("not_shown"):
+            assert isinstance(missed, list)
+            lines.append(f"- **Not shown in full there:** {req.text} ({'; '.join(map(str, missed))}).")
+    if arm64.day.repeated:
+        lines.append(f"- **Run more than once:** {', '.join(arm64.day.repeated)}. The last result counts here.")
+    lines.append("- **Checked by a person there:**")
+    for req in requirements:
+        if req.needs_person:
+            row = arm64.person.rows[req.text]
+            said = f"passed ({row.date}, {row.machine})" if row.result == "passed" else "not tested"
+            lines.append(f"  - {req.text}: {said}: {row.seen}")
+    return lines
+
+
 def render_page(
     *,
     version: str,
@@ -1129,6 +1758,7 @@ def render_page(
     not_tested: list[str],
     install_sha256: str | None = None,
     sessions: Sequence[SessionResults] = (),
+    arm64: Arm64Release | None = None,
 ) -> str:
     autos = [auto] if isinstance(auto, AutoResults) else list(auto)
     multi = len(autos) > 1 or bool(sessions)
@@ -1179,7 +1809,7 @@ def render_page(
             "",
             "```sh",
             'export PATH="$HOME/.local/bin:$PATH"',
-            "if grep -qx 'ID=ubuntu' /etc/os-release; then sandyard setup; fi",
+            'if grep -qxE "ID=[\\"\']?ubuntu[\\"\']?" /etc/os-release; then sandyard setup; fi',
             "sandyard check",
             "```",
             "",
@@ -1194,7 +1824,8 @@ def render_page(
             "",
             "## Systems",
             "",
-            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04"
+            + (", and Ubuntu 24.04 on 64-bit Arm64 (`aarch64`), see [Arm64](#arm64) " if arm64 else " ") +
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` "
             f"{built.nono_version}, and pinned `pixi` {built.pixi_version}).",
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
@@ -1254,40 +1885,42 @@ def render_page(
                 )
 
     if person_machines:
-        lines.append(f"- **Person checks run on:** {', '.join(person_machines)}.")
+        lines.append(f"- **Person checks run on{' PCs' if arm64 else ''}:** {', '.join(person_machines)}.")
+    if arm64:
+        lines.extend(arm64_section(arm64, requirements))
 
     lines.extend(["", "## Verification results", ""])
     if not multi:
         if not_tested:
-            lines.append(
+            summary = (
                 f"{passed_count} of {len(requirements)} requirements passed; "
                 f"{len(not_tested)} person check(s) are not tested yet."
             )
         else:
-            lines.append(f"All {len(requirements)} requirements passed.")
+            summary = f"All {len(requirements)} requirements passed."
+    elif not_tested:
+        summary = (
+            "Every automated requirement passed on each applicable tested system listed above; "
+            f"{len(not_tested)} person check(s) are not tested yet."
+        )
     else:
-        if not_tested:
-            lines.append(
-                "Every automated requirement passed on each applicable tested system listed above; "
-                f"{len(not_tested)} person check(s) are not tested yet."
-            )
-        else:
-            lines.append(
-                "Every automated requirement passed on each applicable tested system listed above, "
-                f"and all {person_total} person checks passed."
-            )
+        summary = (
+            "Every automated requirement passed on each applicable tested system listed above, "
+            f"and all {person_total} person checks passed."
+        )
+    if arm64:
+        lines += [f"- **On PCs (`x86_64`):** {summary}", f"- **On Arm64 (`aarch64`):** {arm64_summary(arm64, requirements)}"]
+    else:
+        lines.append(summary)
     lines.append("")
     lines.append(
         "Some tests do not start `sandyard`. They check one part of it alone, such as the list of "
         "servers or the walls, with a test program built from Sandyard's source code."
     )
 
-    if sign_in_renewal_not_tested(person):
-        lines.append("")
-        lines.append("**Sign-in:** renewal of the sign-in: not tested.")
-    elif person.sign_in_renewal == "tested":
-        lines.append("")
-        lines.append("**Sign-in:** renewal of the sign-in: tested.")
+    renewals = [("on PCs: ", person), ("on Arm64: ", arm64.person)] if arm64 else [("", person)]
+    said = [f"{where}{'not tested' if sign_in_renewal_not_tested(who) else 'tested'}" for where, who in renewals]
+    lines += ["", f"**Sign-in:** renewal of the sign-in: {'; '.join(said)}."]
 
     if any(
         a.rows[req.text].get("test_build")
@@ -1308,6 +1941,7 @@ def render_page(
             TABLE_WORDS,
             "",
             "How each requirement was shown stands at the end of this page, under the same number.",
+            *(["", f"{ARM64_ONLY_PCS} What the Arm64 server has shown stands under [Arm64](#arm64)."] if arm64 else []),
             "",
             "| No. | Requirement | Result |",
             "| --- | --- | --- |",
@@ -1403,6 +2037,12 @@ def render_page(
         f"| `sandyard` | `{built.sandyard_sha256}` |",
         f"| `sandyard-wall` | `{built.sandyard_wall_sha256}` |",
     ]
+    if arm64:
+        checksum_rows += [
+            f"| `{ARM64_ARCHIVE_NAME}` | `{arm64.built.archive_sha256}` |",
+            f"| `sandyard` (Arm64) | `{arm64.built.sandyard_sha256}` |",
+            f"| `sandyard-wall` (Arm64) | `{arm64.built.sandyard_wall_sha256}` |",
+        ]
     if install_sha256 is not None:
         checksum_rows.append(f"| `{INSTALL_SCRIPT_NAME}` | `{install_sha256}` |")
 
@@ -1413,6 +2053,9 @@ def render_page(
             "",
             f"Built from commit `{built.commit}`.",
             "",
+            "That commit is in the development history, which is not published. The public commit of this release "
+            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.",
+            "",
             "| File | SHA-256 |",
             "| --- | --- |",
             *checksum_rows,
@@ -1422,6 +2065,14 @@ def render_page(
             "",
             f"Required `pixi` binary (`v{built.pixi_version}`, downloaded and verified by `install.sh`): "
             f"`{built.pixi_sha256}`.",
+            *(
+                [
+                    "",
+                    f"On Arm64: `nono` `{arm64.built.nono_sha256}`, `pixi` `{arm64.built.pixi_sha256}`.",
+                ]
+                if arm64
+                else []
+            ),
             "",
             "## Known limits",
             "",
@@ -1429,10 +2080,15 @@ def render_page(
             "",
         ]
     )
-    for title, href, summary in KNOWN_LIMITS:
+    for title, href, summary in (*KNOWN_LIMITS, *([ARM64_LIMIT] if arm64 else [])):
+        if arm64:
+            summary = summary.replace("64-bit x86_64 Linux only", "64-bit programs only")
         lines.append(f"- [{title}]({DOCS_URL}{href}) — {summary}")
 
-    lines.extend(["", "## How each requirement was shown", "", *evidence, ""])
+    lines.extend(["", "## How each requirement was shown", ""])
+    if arm64:
+        lines.extend([ARM64_ONLY_PCS, ""])
+    lines.extend([*evidence, ""])
     return "\n".join(lines)
 
 
@@ -1506,6 +2162,7 @@ def write_release_dir(
     install_sha256: str,
     version: str,
     tree: str,
+    arm64: BuiltArchive | None = None,
 ) -> list[str]:
     """Writes every file into a new folder beside out_dir, and puts it in its place with one rename.
 
@@ -1515,7 +2172,12 @@ def write_release_dir(
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".release-stage-", dir=out_dir.parent))
     names = [ARCHIVE_NAME, CHECKSUM_NAME, INSTALL_SCRIPT_NAME, INSTALL_CHECKSUM_NAME, page_name(version), SOURCE_NAME]
+    if arm64:
+        names[2:2] = [ARM64_ARCHIVE_NAME, ARM64_CHECKSUM_NAME]
     try:
+        if arm64:
+            (stage / ARM64_ARCHIVE_NAME).write_bytes(arm64.archive_bytes)
+            (stage / ARM64_CHECKSUM_NAME).write_bytes(arm64.checksum_bytes)
         (stage / ARCHIVE_NAME).write_bytes(built.archive_bytes)
         (stage / CHECKSUM_NAME).write_bytes(built.checksum_bytes)
         (stage / INSTALL_SCRIPT_NAME).write_bytes(install_bytes)
@@ -1561,13 +2223,18 @@ def run_release(
     expected_commit: str,
     forbidden: tuple[str, ...] = (),
     os_release: Path = Path("/etc/os-release"),
+    arm64_day: Path | None = None,
+    arm64_person: Path | None = None,
 ) -> int:
     if auto_path is not None and auto_paths is not None:
         raise ReleaseError("Pass either auto_path or auto_paths, not both.")
     resolved_autos = tuple(auto_paths) if auto_paths is not None else ((auto_path,) if auto_path is not None else ())
     if not resolved_autos:
         raise ReleaseError("At least one automated results file is required.")
+    if (arm64_day is None) != (arm64_person is None):
+        raise ReleaseError("--arm64 and --arm64-person belong together.")
 
+    refuse_arm64_switch_env()
     build_os = detect_os(os_release)
     if not build_os.is_ubuntu_24_04 and not rehearsal:
         raise ReleaseError(
@@ -1578,16 +2245,24 @@ def run_release(
 
     commit = require_expected_commit(repo, expected_commit)
     version = release_version(repo, commit)
+    check_no_trial_build_config(repo, commit)
+    check_pages(pages_of(repo, commit), arm64=arm64_day is not None)
     tree = run_git(repo, "rev-parse", f"{commit}^{{tree}}").strip()
     require_empty_out_dir(out_dir)
     requirements = load_requirements(table_path)
     autos = [parse_auto_results(p) for p in resolved_autos]
     sessions = [parse_session_results(p) for p in session_paths]
     person = parse_person_results(person_path)
-    install_src = repo / "packaging" / INSTALL_SCRIPT_NAME
-    if not install_src.is_file():
-        raise ReleaseError(f"install.sh not found: {install_src}")
-    install_bytes = install_src.read_bytes()
+    install_bytes = read_commit_installer(repo, commit)
+    refuse_arm64_switch_installer(install_bytes)
+    day = None
+    if arm64_day is not None and arm64_person is not None:
+        day = read_arm64_day(arm64_day, commit, rehearsal=rehearsal)
+        there = parse_person_results(arm64_person)
+        install_bytes = installer_for_both(install_bytes)
+        check_installer_for_both(install_bytes)
+        if day.install_sha256 != sha256_bytes(install_bytes):
+            raise ReleaseError(f"The Arm64 server was tested with another {INSTALL_SCRIPT_NAME} ({day.install_sha256}).")
     install_sha256 = sha256_bytes(install_bytes)
 
     built = build_archive_twice(repo, commit)
@@ -1599,6 +2274,16 @@ def run_release(
         expected_version=version,
         sessions=sessions,
     )
+    arm64 = None
+    if day is not None:
+        arm64_built = build_archive_twice(repo, commit, arm64_installer=install_bytes)
+        try:
+            open_there = validate_results(
+                requirements, arm64_built, day.auto, there, expected_version=version, shown_elsewhere=autos
+            )
+        except ReleaseError as exc:
+            raise ReleaseError([f"Arm64: {problem}" for problem in exc.problems]) from exc
+        arm64 = Arm64Release(arm64_built, day, there, tuple(open_there))
     page_text = render_page(
         version=version,
         rehearsal=rehearsal,
@@ -1610,21 +2295,42 @@ def run_release(
         not_tested=not_tested,
         install_sha256=install_sha256,
         sessions=sessions,
+        arm64=arm64,
     )
     check_page_version(page_text, version, rehearsal)
     privacy_problems = check_no_private_words(page_text, forbidden=forbidden)
     if privacy_problems:
         raise ReleaseError(privacy_problems)
 
-    for name in write_release_dir(out_dir, built, page_text, install_bytes, install_sha256, version, tree):
+    for name in write_release_dir(
+        out_dir, built, page_text, install_bytes, install_sha256, version, tree, arm64.built if arm64 else None
+    ):
         print(f"Wrote {out_dir / name}")
-    if not_tested:
+    if arm64 and arm64.day.repeated:
+        print(f"Arm64 steps that ran more than once: {', '.join(arm64.day.repeated)}.", file=sys.stderr)
+    if not_tested or (arm64 and arm64.not_tested):
         print(
-            f"Incomplete: {len(not_tested)} person requirement(s) marked 'not tested'.",
+            f"Incomplete: {len(not_tested)} person requirement(s) marked 'not tested'"
+            + (f", and {len(arm64.not_tested)} on Arm64." if arm64 else "."),
             file=sys.stderr,
         )
         return EXIT_INCOMPLETE
     return EXIT_OK
+
+
+class ListOpenPlaces(argparse.Action):
+    """Like --help: it needs no other option and ends the program."""
+
+    def __init__(self, option_strings: list[str], dest: str, **kwargs: object) -> None:
+        super().__init__(option_strings, dest, nargs=0, **kwargs)  # type: ignore[arg-type]
+
+    def __call__(self, parser: argparse.ArgumentParser, *_args: object, **_kwargs: object) -> None:
+        try:
+            found = open_places(pages_of(Path.cwd(), "HEAD"))
+        except ReleaseError as exc:
+            parser.exit(EXIT_ERROR, f"{exc}\n")
+        print("\n".join([*found, f"{len(found)} open places for Arm64 in HEAD."]))
+        parser.exit(EXIT_ERROR if found else EXIT_OK)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1637,6 +2343,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog=(
             "Exit codes: 0 = everything is shown; 3 = written with one or more 'not tested' person rows; "
             "1 = refused or validation failed (nothing written)."
+        ),
+    )
+    ap.add_argument(
+        "--open-places",
+        action=ListOpenPlaces,
+        help=(
+            "Only list the sentences on the pages of HEAD that wait for the Arm64 server, "
+            "with the step that closes each one. Exit code 1 when there is one."
         ),
     )
     ap.add_argument(
@@ -1669,6 +2383,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         required=True,
         help="TOML file with results for requirements that need a person.",
+    )
+    ap.add_argument(
+        "--arm64",
+        metavar="DAY",
+        type=Path,
+        default=None,
+        help=(
+            "Release the Arm64 archive too, with Arm64 support switched on. DAY is the folder with the "
+            "results of every step on the Arm64 server. Needs --arm64-person."
+        ),
+    )
+    ap.add_argument(
+        "--arm64-person",
+        metavar="FILE",
+        type=Path,
+        default=None,
+        help="As --person, for the checks that a person made on the Arm64 server.",
     )
     ap.add_argument(
         "--rehearsal",
@@ -1723,6 +2454,8 @@ def main(argv: list[str] | None = None) -> int:
             rehearsal=args.rehearsal,
             expected_commit=args.commit,
             forbidden=tuple(word for word in args.forbid if word),
+            arm64_day=args.arm64.resolve() if args.arm64 else None,
+            arm64_person=args.arm64_person.resolve() if args.arm64_person else None,
         )
     except ReleaseError as exc:
         print("release.py refused:", file=sys.stderr)

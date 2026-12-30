@@ -2,14 +2,17 @@
 mod helpers;
 
 use sandyard::{
-    presets::{checked_version, get_preset},
+    model::tables::PAIRS,
+    presets::{PASSED_MODEL_COMBINATIONS, checked_version, get_preset},
+    project_settings::parse_settings,
     rules::parse_rules_toml,
-    types::{PresetKind, Rules},
+    types::{AllowedServer, PresetKind, ProjectSettings, PublishSpec, Rules, RunOverrides},
     wall::protected_paths_for_run,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,6 +23,21 @@ fn root() -> PathBuf {
 
 fn page(name: &str) -> String {
     fs::read_to_string(root().join("docs").join(name)).unwrap()
+}
+
+#[test]
+fn the_end_of_the_service_is_not_an_empty_group() {
+    let limits = page("limits.md");
+    let line = limits.lines().find(|s| s.contains("dead disk")).unwrap();
+    for part in [
+        "the service has ended",
+        "the launcher can return",
+        "the control group still holds a program",
+        "five seconds",
+        "`yard-busy`",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
 }
 
 /// `-dev` stands in the number until the release, and packaging/release.py says what the release changes.
@@ -78,11 +96,119 @@ fn options(text: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Equal decisions within a minute share one line of the log, and `--follow` shows only the
+/// first. Its help says so where the owner meets the option.
+#[test]
+fn the_help_of_follow_says_that_a_repeat_is_shown_once() {
+    let help_text = help(&["log", "--help"])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let said = help_text.contains("A repeat within a minute is shown once");
+    assert!(said, "{help_text}");
+}
+
+#[test]
+fn both_detach_instructions_explain_when_doubling_works() {
+    let guide = page("commands.md");
+    for command in ["run", "attach"] {
+        let heading = format!("## sandyard {command}\n");
+        let section = guide
+            .split_once(&heading)
+            .unwrap()
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        assert!(
+            section.contains("If the first two keys differ, press the first key twice"),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn follow_needs_a_readable_start_before_it_can_give_up_on_systemd() {
+    for file in ["docs/commands.md", "docs/orca.md"] {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("a readable start line for this run"),
+            "{file}"
+        );
+        assert!(words.contains("can keep waiting"), "{file}");
+    }
+}
+
+#[test]
+fn the_log_guide_explains_when_follow_prefers_the_active_run() {
+    let page = page("commands.md");
+    let (_, log) = page.split_once("## sandyard log\n").unwrap();
+    let rule = log
+        .lines()
+        .find(|s| s.starts_with("Without `--run`,"))
+        .unwrap();
+    let (first, _) = rule.split_once("latest readable start time").unwrap();
+    assert!(
+        first.contains("`log --follow` prefers the active run"),
+        "{rule}"
+    );
+    assert!(first.contains("record of the yard"), "{rule}");
+    assert!(first.contains("`no-log`"), "{rule}");
+}
+
+#[test]
+fn diff_help_says_what_the_json_review_leaves_out() {
+    let text = help(&["diff", "--help"]);
+    let json = text
+        .lines()
+        .find(|s| s.trim_start().starts_with("--json"))
+        .unwrap();
+    for part in [
+        "without the patch",
+        "shortened lists",
+        "counts as the review",
+    ] {
+        assert!(json.contains(part), "{json}");
+    }
+}
+
+#[test]
+fn prove_help_names_the_option_that_ten_needs_with_json() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["prove", "--ten", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let report: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "invalid-command");
+    assert!(report["data"].is_null());
+    let hint = report["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--yes"), "{hint}");
+
+    let text = help(&["prove", "--help"]);
+    let ten = text
+        .lines()
+        .find(|s| s.trim_start().starts_with("--ten"))
+        .unwrap();
+    assert!(ten.contains("With --json, give --yes"), "{ten}");
+}
+
 #[test]
 fn the_page_of_commands_has_each_command_and_option() {
     let page = page("commands.md");
     let help_text = help(&["--help"]);
     let commands = commands_of(&help_text);
+    let index = page.split_once("\n## sandyard ").unwrap().0;
+    let listed: Vec<_> = index
+        .lines()
+        .filter_map(|s| s.strip_prefix("| `")?.split_once('`').map(|(name, _)| name))
+        .collect();
+    assert_eq!(listed, commands);
     let parts: Vec<(&str, &str)> = page
         .split("\n## sandyard ")
         .skip(1)
@@ -179,6 +305,15 @@ fn the_first_previews_work_without_an_installed_agent_or_a_yard() {
             "{out}"
         );
         assert!(!dir.path().join("XDG_DATA_HOME/sandyard/yards").exists());
+    }
+}
+
+#[test]
+fn the_command_guide_shows_both_cases_of_the_one_password_prefix() {
+    let page = page("commands.md");
+    let rule = page.lines().find(|line| line.contains("`OP_`")).unwrap();
+    for name in ["1Password", "`OP_COUNT`", "`op_count`", "`OPX_A`"] {
+        assert!(rule.contains(name), "{rule}");
     }
 }
 
@@ -288,6 +423,8 @@ fn the_page_of_refusals_has_each_code_once() {
     let others = [
         ("failed-check", include_str!("../src/json/commands.rs")),
         ("failed-proof", include_str!("../src/json/commands.rs")),
+        ("not-all-removed", include_str!("../src/json/commands.rs")),
+        ("not-started", include_str!("../src/task.rs")),
         ("not-running", include_str!("../src/supervisor.rs")),
         ("no-log", include_str!("../src/log.rs")),
         ("interrupted-landing", include_str!("../src/land.rs")),
@@ -304,6 +441,7 @@ fn the_page_of_refusals_has_each_code_once() {
         ("time-limit", include_str!("../src/supervisor.rs")),
         ("yard-not-confirmed", include_str!("../src/control.rs")),
         ("version-mismatch", include_str!("../src/terminal.rs")),
+        ("waited-for", include_str!("../src/terminal.rs")),
         ("sign-in-and-key", include_str!("../src/presets/grok.rs")),
         ("method-not-allowed", include_str!("../src/push/pr.rs")),
         ("path-not-allowed", include_str!("../src/push/pr.rs")),
@@ -376,10 +514,27 @@ fn the_page_of_refusals_has_each_code_once() {
         ("key-tls", include_str!("../src/routes.rs")),
         ("key-redirect", include_str!("../src/routes.rs")),
         ("key-answer", include_str!("../src/routes.rs")),
+        ("key-sent-unknown", include_str!("../src/routes.rs")),
         ("key-internal", include_str!("../src/routes.rs")),
+        (
+            "other-method-or-path",
+            include_str!("../src/model/request.rs"),
+        ),
+        ("too-large", include_str!("../src/model/request.rs")),
+        ("other-model", include_str!("../src/model/request.rs")),
+        ("field-twice", include_str!("../src/model/request.rs")),
+        ("answer-cut-off", include_str!("../src/model/request.rs")),
+        ("broken-head", include_str!("../src/model/request.rs")),
+        ("busy", include_str!("../src/model/serve.rs")),
+        ("agent-gone", include_str!("../src/model/serve.rs")),
     ];
     for (code, source) in others {
-        assert!(source.contains(&format!("\"{code}\"")), "{code}");
+        let prefix = if code == "not-started" {
+            "sandyard: refused: "
+        } else {
+            ""
+        };
+        assert!(source.contains(&format!("\"{prefix}{code}\"")), "{code}");
     }
     let all: Vec<&str> = codes
         .into_iter()
@@ -397,6 +552,60 @@ fn the_page_of_refusals_has_each_code_once() {
         assert!(page.contains(&format!("`{code}`")), "{code}");
     }
     assert_eq!(rows, all);
+    let confirmed = page
+        .lines()
+        .find(|line| line.starts_with("| `yard-not-confirmed`"))
+        .unwrap();
+    for command in ["allow", "deny", "model off"] {
+        assert!(
+            confirmed.contains(&format!("`sandyard {command}`")),
+            "{confirmed}"
+        );
+    }
+    for pair in &PAIRS {
+        let target = pair.line.strip_suffix(" HTTP/1.1").unwrap();
+        assert!(page.contains(&format!("`{target}`")), "{target}");
+    }
+    // A row about a model server names several codes. No code of the route is missing.
+    for source in [
+        include_str!("../src/model/request.rs"),
+        include_str!("../src/model/serve.rs"),
+    ] {
+        let (_, codes) = source.split_once("fn as_str(self)").unwrap();
+        let (codes, _) = codes.split_once("\n    }\n").unwrap();
+        let codes: Vec<&str> = codes.split('"').skip(1).step_by(2).collect();
+        assert!(codes.len() > 5, "{codes:?}");
+        for code in codes {
+            assert!(page.contains(&format!("`{code}`")), "{code}");
+        }
+    }
+}
+
+#[test]
+fn the_page_of_agents_has_each_combination_that_has_passed() {
+    let page = page("agents.md");
+    let (_, part) = page.split_once("\n## Model servers of your own\n").unwrap();
+    let (part, _) = part.split_once("\n## ").unwrap();
+    let rows: Vec<String> = part
+        .lines()
+        .filter(|line| line.starts_with("| "))
+        .skip(2)
+        .map(|line| line.rsplitn(2, " | ").last().unwrap().to_owned())
+        .collect();
+    let passed: Vec<String> = PASSED_MODEL_COMBINATIONS
+        .iter()
+        .map(|entry| {
+            let who = match (entry.preset, entry.checked_version) {
+                (Some(kind), Some(version)) => {
+                    format!("{} {version}", get_preset(kind).unwrap().display_name)
+                }
+                _ => "A raw command".to_owned(),
+            };
+            let (server, version) = (entry.server, entry.server_version);
+            format!("| {who} | `{server}` {version} | `{}`", entry.place)
+        })
+        .collect();
+    assert_eq!(rows, passed);
 }
 
 #[test]
@@ -517,6 +726,7 @@ fn every_relative_link_and_anchor_leads_to_something() {
     );
     let layout = root().join("docs/_layouts/default.html");
     files.push(layout.clone());
+    files.push(root().join("docs/schema/inspection.md"));
     let mut count = 0;
     for file in &files {
         let text = fs::read_to_string(file).unwrap();
@@ -538,6 +748,15 @@ fn every_relative_link_and_anchor_leads_to_something() {
                 // Liquid takes this fragment directly from the rendered heading's id.
                 continue;
             }
+            // The manual layout also serves schema/inspection.html. A bare link there
+            // points into schema/ instead of the site root.
+            let rel = if file == &layout && !rel.is_empty() {
+                rel.strip_prefix("{{ '/")
+                    .and_then(|path| path.strip_suffix("' | relative_url }}"))
+                    .unwrap_or_else(|| panic!("not relative to the site root: {link}"))
+            } else {
+                rel
+            };
             if file.extension().is_some_and(|ext| ext == "html") {
                 assert!(!rel.ends_with(".md"), "{file:?}: raw Markdown link {link}");
             }
@@ -666,6 +885,16 @@ fn the_page_of_limits_names_what_pixi_does_not_solve() {
     );
 }
 
+#[test]
+fn interrupted_landing_advice_uses_literal_file_names() {
+    let problems = page("problems.md");
+    for command in ["diff", "checkout"] {
+        let literal = format!("`git --literal-pathspecs {command} -- FILE`");
+        assert!(problems.contains(&literal), "{literal}");
+        assert!(!problems.contains(&format!("`git {command} -- FILE`")));
+    }
+}
+
 /// The report finds an admitted file under another name by the bytes that Git stored. The guide and
 /// the page of commands say what that does not find.
 #[test]
@@ -685,6 +914,21 @@ fn the_pages_say_what_the_search_for_an_admitted_file_does_not_find() {
     }
 }
 
+#[test]
+fn the_refusal_table_distinguishes_the_two_waits_of_deny() {
+    let text = page("refusals.md");
+    let row = text
+        .lines()
+        .find(|row| row.starts_with("| `yard-busy`"))
+        .unwrap();
+    assert!(!row.contains("`deny` does not refuse"), "{row}");
+    assert!(
+        row.contains("three seconds") && row.contains("ten seconds"),
+        "{row}"
+    );
+    assert!(row.contains("may have closed the server already"), "{row}");
+}
+
 /// `push on` stores the key of the App before it writes its record and the settings. The page
 /// does not promise that a refusal leaves nothing stored.
 #[test]
@@ -697,9 +941,62 @@ fn the_page_of_pushing_does_not_promise_that_a_refusal_stores_nothing() {
         .expect("what a refusal of `push on` leaves");
     assert!(
         said.contains("can leave the key in the secret store already")
-            && said.contains("keep the `.pem` file until `sandyard push on` succeeds"),
+            && said.contains("keep the `.pem` file until `sandyard push on` succeeds")
+            && said.contains("can even leave pushing on")
+            && said.contains("sandyard push off")
+            && !said.contains("nothing was switched on"),
         "{said}"
     );
+}
+
+#[test]
+fn the_first_settings_file_on_the_page_of_settings_is_one_that_sandyard_reads() {
+    let page = page("settings.md");
+    let (_, section) = page.split_once("\n## A first file\n").unwrap();
+    let (_, rest) = section.split_once("\n```toml\n").unwrap();
+    let example = rest.split_once("\n```\n").unwrap().0;
+    let settings = parse_settings(example.as_bytes()).unwrap();
+    assert_eq!(
+        settings,
+        ProjectSettings {
+            preset: Some(PresetKind::Claude),
+            allowed_servers: vec![
+                AllowedServer {
+                    host: "db.example.com".to_owned(),
+                    port: 5433,
+                },
+                AllowedServer {
+                    host: "registry.npmjs.org".to_owned(),
+                    port: 443,
+                },
+            ],
+            env: vec![("NODE_ENV".to_owned(), "development".to_owned())],
+            limits: RunOverrides {
+                memory_bytes: Some(6 << 30),
+                max_processes: Some(512),
+                cpu_quota_percent: Some(200),
+                runtime_limit_secs: Some(4 * 3600),
+            },
+            tmpfs_size_bytes: Some(1 << 30),
+            live: Some(true),
+            publish: vec![
+                PublishSpec {
+                    host_port: Some(8080),
+                    yard_port: 3000,
+                },
+                PublishSpec {
+                    host_port: None,
+                    yard_port: 5173,
+                },
+            ],
+        }
+    );
+    // A misspelt key in the project settings example must be rejected.
+    for (from, to) in [("preset =", "presett ="), ("tmp_size =", "tmp_sizes =")] {
+        let broken = example.replacen(from, to, 1);
+        assert_ne!(broken, example);
+        assert!(parse_settings(broken.as_bytes()).is_err(), "{from} -> {to}");
+    }
 }
 
 #[test]
@@ -708,19 +1005,54 @@ fn the_rules_file_on_the_page_of_settings_is_one_that_sandyard_reads() {
     let (_, section) = page.split_once("\n## Your rules\n").unwrap();
     let (_, rest) = section.split_once("\n```toml\n").unwrap();
     let example = rest.split_once("\n```\n").unwrap().0;
+    let expected = |rules: &Rules| {
+        rules.limits
+            == sandyard::types::YardLimits {
+                memory_bytes: 6 << 30,
+                guaranteed_memory_bytes: None,
+                max_processes: 256,
+                cpu_quota_percent: 150,
+                runtime_limit_secs: 12 * 3600,
+                tmpfs_size_bytes: 128 << 20,
+            }
+            && rules.disk_reserve_bytes == 5 << 30
+            && rules.allowed_servers
+                == vec![
+                    AllowedServer {
+                        host: "db.example.com".to_owned(),
+                        port: 5433,
+                    },
+                    AllowedServer {
+                        host: "registry.npmjs.org".to_owned(),
+                        port: 443,
+                    },
+                ]
+            && rules.own_addresses == vec![IpAddr::from([203, 0, 113, 7])]
+            && rules.tool_dirs == vec![PathBuf::from("/home/you/.local/bin")]
+            && rules.shared_memory_limit_bytes == Some(8 << 30)
+            && rules.shared_cpu_quota_percent == Some(400)
+    };
     let rules = parse_rules_toml(example).unwrap();
-    let defaults = Rules::default();
-    // The example fixes the limit for a 16 GB computer, including on smaller test machines.
-    let mut expected = defaults.limits;
-    expected.memory_bytes = 6 << 30;
-    assert_eq!(rules.limits, expected);
-    assert_eq!(rules.disk_reserve_bytes, defaults.disk_reserve_bytes);
-    // And it shows every other key.
-    assert!(!rules.allowed_servers.is_empty());
-    assert!(!rules.own_addresses.is_empty());
-    assert!(!rules.tool_dirs.is_empty());
-    assert!(rules.shared_memory_limit_bytes.is_some());
-    assert!(rules.shared_cpu_quota_percent.is_some());
+    assert!(expected(&rules), "{rules:?}");
+    // A misspelt key in the rules example must be rejected.
+    for (from, to) in [
+        ("allowed_servers =", "allowed_server ="),
+        ("disk_reserve =", "disk_reserves ="),
+    ] {
+        let broken = example.replacen(from, to, 1);
+        assert_ne!(broken, example);
+        assert!(parse_rules_toml(&broken).is_err(), "{from} -> {to}");
+    }
+    // A changed shared quota must not match the documented literal values.
+    for (from, to) in [
+        ("memory = \"8GiB\"", "memory = \"16GiB\""),
+        ("cpus = 4", "cpus = 8"),
+    ] {
+        let changed = example.replacen(from, to, 1);
+        assert_ne!(changed, example);
+        let parsed = parse_rules_toml(&changed).unwrap();
+        assert!(!expected(&parsed), "{from} -> {to}");
+    }
 }
 
 /// The row of `allow --until-stop` does not start with a code, so the test of the codes above does
@@ -836,4 +1168,72 @@ fn the_page_of_agents_names_the_version_of_each_agent_that_was_checked() {
         let address = address.expect("the step has an address");
         assert!(address.contains(version), "ci.yml: {address}");
     }
+}
+
+#[test]
+fn the_page_of_commands_and_refusals_separate_slow_start_and_runtime_time_limits() {
+    let commands = page("commands.md");
+    let line = commands
+        .lines()
+        .find(|line| line.contains("time-limit-exceeded"))
+        .expect("time-limit paragraph in docs/commands.md");
+    assert!(
+        line.contains("`time-limit-exceeded`")
+            && line.contains("`start-refused`")
+            && line.contains("`time-limit`")
+            && line.contains("if the log has opened"),
+        "{line}"
+    );
+    let refusals = page("refusals.md");
+    let row = refusals
+        .lines()
+        .find(|line| line.starts_with("| `time-limit` |"))
+        .expect("time-limit row in docs/refusals.md");
+    assert!(!row.contains("2h"), "{row}");
+}
+
+#[test]
+fn the_page_of_commands_distinguishes_json_and_text_temporary_server_guides() {
+    let commands = page("commands.md");
+    let line = commands
+        .lines()
+        .find(|line| line.contains("until this run stops") && line.contains("yard.json"))
+        .expect("until-stop guide paragraph in docs/commands.md");
+    assert!(
+        line.contains("always names it in `/run/sandyard/yard.json`")
+            && line.contains("when the list fits")
+            && line.contains("`until_stop_servers`"),
+        "{line}"
+    );
+}
+
+#[test]
+fn the_page_of_settings_describes_the_sixteen_worktree_cap_and_displacement() {
+    let settings = page("settings.md");
+    let line = settings
+        .lines()
+        .find(|line| line.contains("--revoke-all --project FOLDER"))
+        .expect("revoke-all paragraph in docs/settings.md");
+    assert!(
+        line.contains("16 remembered linked worktree paths in total")
+            && line.contains("displace an older live linked worktree path"),
+        "{line}"
+    );
+}
+
+#[test]
+fn the_page_of_limits_states_that_lock_holders_may_remain_unknown() {
+    let limits = page("limits.md");
+    let line = limits
+        .lines()
+        .find(|line| line.contains("/proc/locks"))
+        .expect("lock-holder limit in docs/limits.md");
+    assert!(
+        line.contains("reads `/proc/locks` up to three times in total")
+            && !line.contains("retry up to three")
+            && line.contains("overlay")
+            && line.contains("namespaces")
+            && line.contains("remain unknown"),
+        "{line}"
+    );
 }

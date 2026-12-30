@@ -494,7 +494,9 @@ impl Place {
             life.ended(&["plain-http"], &Yard::NotPossible(NO_PLAIN_HTTP));
         }
         if let Some(why) = ended.refusal().filter(|_| all.is_empty()) {
-            life.ended(&["plain-http", "deny"], &Yard::Refused(why));
+            let refused = Yard::Refused(why);
+            life.1.note("the yard that may reach the server", &refused);
+            life.ended(&["plain-http", "deny"], &refused);
             return Ok(());
         }
         if let Some(seen) = of(&all, BEFORE).filter(|seen| *seen != Seen::Worked) {

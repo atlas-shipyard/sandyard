@@ -1705,6 +1705,100 @@ mod tests {
     }
 
     #[test]
+    fn generated_pull_requests_keep_text_and_canonical_branch_names() {
+        use crate::generated::{Inputs, plain};
+        use serde_json::json;
+
+        let mut inputs = Inputs::new();
+        for i in 0..192 {
+            let id = yard(&format!("yard-{i}"));
+            let branch = format!("agent/{id}/feature-{}", inputs.number());
+            let head = if i % 2 == 0 {
+                format!("OWNER:{branch}")
+            } else {
+                branch.clone()
+            };
+            let base = format!("stable/{}", inputs.number());
+            let length = inputs.pick(&[1, 2, 511, 512]);
+            let title = "界".repeat(length);
+            let body = inputs.text().replace('\0', "");
+            let draft = i % 3 == 0;
+            let doc =
+                json!({"head": head, "title": title, "base": base, "body": body, "draft": draft});
+            inputs.case((&head, length, &base, &body, draft));
+            let wire = serde_json::to_vec(&doc).unwrap();
+            let parsed = parse_and_validate_pr_body(&wire, "owner", &id).unwrap();
+            assert_eq!(parsed.head, branch);
+            assert_eq!(parsed.title, title);
+            assert_eq!(parsed.body, Some(body));
+            assert_eq!(parsed.base, Some(base));
+            assert_eq!(parsed.draft, Some(draft));
+
+            let short = json!({"head": branch, "title": "x"});
+            inputs.case(&short);
+            let minimal =
+                parse_and_validate_pr_body(short.to_string().as_bytes(), "owner", &id).unwrap();
+            assert_eq!(
+                (minimal.base, minimal.body, minimal.draft),
+                (None, None, None)
+            );
+
+            for (field, value, code) in [
+                ("title", " ".into(), "invalid-title"),
+                ("title", "界".repeat(513), "invalid-title"),
+                (
+                    "title",
+                    format!("x{}", inputs.pick(&['\r', '\n', '\x7f'])),
+                    "invalid-title",
+                ),
+                ("body", "\0".into(), "invalid-body"),
+                ("head", format!("other:{branch}"), "head-owner-mismatch"),
+                (
+                    "head",
+                    format!("agent/other/{i}"),
+                    "head-branch-not-allowed",
+                ),
+                (
+                    "head",
+                    format!("{branch}{}", inputs.pick(&[".lock", "..", " ", "\n"])),
+                    "invalid-head-branch",
+                ),
+                ("base", format!("refs/heads/{i}"), "invalid-base-branch"),
+                ("extra", i.to_string(), "unknown-field"),
+            ] {
+                let mut bad = short.clone();
+                bad[field] = json!(value);
+                inputs.case((&id, field, &value));
+                let err = parse_and_validate_pr_body(bad.to_string().as_bytes(), "owner", &id)
+                    .unwrap_err();
+                assert_eq!(err.reason_code, code);
+                assert!(err.message.split_whitespace().count() >= 2);
+                for text in [&err.message, &err.hint, &err.branch] {
+                    plain(text);
+                }
+            }
+        }
+
+        let id = yard("yard-1");
+        for (bad, code) in [
+            ("", "invalid-json"),
+            ("{", "invalid-json"),
+            ("{}", "missing-field"),
+            (r#"{"title":"a","title":"b"}"#, "duplicate-json-key"),
+        ] {
+            inputs.case(bad);
+            let err = parse_and_validate_pr_body(bad.as_bytes(), "owner", &id).unwrap_err();
+            assert_eq!(err.reason_code, code);
+            assert!(err.message.split_whitespace().count() >= 2);
+        }
+        let oversized = vec![b' '; 65537];
+        inputs.case(("spaces", oversized.len()));
+        let err = parse_and_validate_pr_body(&oversized, "owner", &id).unwrap_err();
+        assert_eq!(err.reason_code, "body-too-large");
+        assert!(err.message.contains("64 KiB"));
+    }
+
+    #[test]
     fn head_branch_enforces_owner_and_yard_prefix() {
         let y = yard("yard-1");
 

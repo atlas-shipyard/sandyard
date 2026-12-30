@@ -101,6 +101,11 @@
                     "type": "integer",
                     "minimum": 0
                   },
+                  "deliveries": {
+                    "description": "Warnings for earlier deliveries. These alone do not block explicit deletion.",
+                    "type": "array",
+                    "items": { "type": "string" }
+                  },
                   "unnamed": {
                     "type": "integer",
                     "minimum": 0

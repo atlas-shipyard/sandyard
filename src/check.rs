@@ -33,8 +33,60 @@ fn report(kind: ProbeKind, result: SandyardResult<String>) -> ProbeReport {
     ProbeReport { kind, status }
 }
 
-pub(crate) const SYSTEM_HINT: &str =
+const fn flag_enabled(value: Option<&'static str>) -> bool {
+    match value {
+        Some(v) => matches!(v.as_bytes(), b"1"),
+        None => false,
+    }
+}
+
+/// Arm64 support stays off until the trial on a real Arm64 server passes.
+/// Build with `SANDYARD_ARM64_SUPPORTED=1` to accept Ubuntu 24.04 (4 KiB pages) on Arm64.
+pub const ARM64_SUPPORTED: bool = flag_enabled(option_env!("SANDYARD_ARM64_SUPPORTED"));
+
+/// The Arm64 machine that Sandyard is tested on. `check` names it before and after the trial there.
+pub const ARM64_TESTED_MACHINE: &str = "Google Cloud c4a-standard-8";
+
+pub(crate) const PC_SYSTEM_HINT: &str =
     "Use Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC.";
+
+pub(crate) const ARM64_SYSTEM_HINT: &str = "Use Ubuntu 24.04 with 4 KiB pages on 64-bit Arm64, or Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC.";
+
+pub(crate) const SYSTEM_HINT: &str = system_hint(ARM64_SUPPORTED);
+
+pub const fn system_hint(arm64_supported: bool) -> &'static str {
+    if arm64_supported {
+        ARM64_SYSTEM_HINT
+    } else {
+        PC_SYSTEM_HINT
+    }
+}
+
+/// Host properties that decide whether this computer is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemFacts<'a> {
+    pub arch: &'a str,
+    pub pointer_bits: u32,
+    pub page_size: usize,
+    pub arm64_supported: bool,
+}
+
+impl SystemFacts<'static> {
+    pub fn current() -> Self {
+        Self {
+            arch: std::env::consts::ARCH,
+            pointer_bits: usize::BITS,
+            page_size: host_page_size(),
+            arm64_supported: ARM64_SUPPORTED,
+        }
+    }
+}
+
+fn host_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).unwrap_or(0)
+}
 
 /// For a failure that names no cause with a repair of its own.
 pub(crate) const REPORT: &str =
@@ -91,8 +143,17 @@ pub(crate) fn refuse_wsl() -> SandyardResult<()> {
 }
 
 pub(crate) fn refuse_wsl_at(osrelease: &Path, version: &Path) -> SandyardResult<()> {
+    refuse_wsl_with(osrelease, version, ARM64_SUPPORTED)
+}
+
+pub fn refuse_wsl_with(
+    osrelease: &Path,
+    version: &Path,
+    arm64_supported: bool,
+) -> SandyardResult<()> {
     if linux_inside_windows(osrelease, version) {
-        Err(Refusal::new(RefusalKind::UnsupportedSystem, WSL_REFUSAL).with_hint(SYSTEM_HINT))
+        Err(Refusal::new(RefusalKind::UnsupportedSystem, WSL_REFUSAL)
+            .with_hint(system_hint(arm64_supported)))
     } else {
         Ok(())
     }
@@ -101,14 +162,38 @@ pub(crate) fn refuse_wsl_at(osrelease: &Path, version: &Path) -> SandyardResult<
 pub fn check_supported_system(path: &Path) -> ProbeReport {
     report(
         ProbeKind::System,
-        system(path, std::env::consts::ARCH, usize::BITS),
+        check_system_with(path, SystemFacts::current()),
     )
 }
 
-fn system(path: &Path, arch: &str, pointer_bits: u32) -> SandyardResult<String> {
+/// Stops before any probe, sign-in or change on processors other than `x86_64` when the system is
+/// not supported. PCs (`x86_64`) keep their existing per-command behaviour.
+pub fn require_early_system_support() -> SandyardResult<()> {
+    require_early_system_support_with(Path::new("/etc/os-release"), SystemFacts::current())
+}
+
+/// The same early stop for an explicit `os-release` path and host facts.
+pub fn require_early_system_support_with(
+    path: &Path,
+    facts: SystemFacts<'_>,
+) -> SandyardResult<()> {
+    if facts.arch == "x86_64" {
+        return Ok(());
+    }
+    check_system_with(path, facts).map(|_| ())
+}
+
+/// `ID` in os-release, or nothing when the file is damaged or unclear.
+pub(crate) fn system_id(path: &Path) -> Option<String> {
+    read_system(path).ok().map(|(id, _)| id)
+}
+
+/// `ID` and `VERSION_ID` in os-release, as they stand there.
+fn read_system(path: &Path) -> SandyardResult<(String, String)> {
     const LIMIT: u64 = 65536;
     let damaged = |reason: String| {
-        missing(reason).with_hint("Restore /etc/os-release from the package of your system.")
+        Refusal::new(RefusalKind::UnsupportedSystem, reason)
+            .with_hint("Restore /etc/os-release from the package of your system.")
     };
     let mut text = String::new();
     // Without this flag, opening a pipe would wait for ever.
@@ -130,18 +215,46 @@ fn system(path: &Path, arch: &str, pointer_bits: u32) -> SandyardResult<String> 
             .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
             .map(Into::into)
     };
+    let valid_quoted_other = |value: &str| -> bool {
+        if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            return !inner.contains('\'');
+        }
+        let Some(rest) = value.strip_prefix('"') else {
+            return false;
+        };
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if chars.next().is_none() {
+                        return false;
+                    }
+                }
+                '"' => return chars.next().is_none(),
+                _ => {}
+            }
+        }
+        false
+    };
     // A shell could read any other line in its own way and find another system in it.
     let plain = |line: &str| {
         line.is_empty()
             || line.starts_with('#')
             || line.split_once('=').is_some_and(|(name, value)| {
-                let inside = unquoted(value);
-                name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
-                    && (inside.is_some() || !value.contains([' ', '\t', ';', '&']))
-                    && !inside
-                        .as_deref()
-                        .unwrap_or(value)
-                        .contains(['"', '\'', '\\'])
+                if !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+                    return false;
+                }
+                if matches!(name, "ID" | "VERSION_ID") {
+                    let inside = unquoted(value);
+                    (inside.is_some() || !value.contains([' ', '\t', ';', '&']))
+                        && !inside
+                            .as_deref()
+                            .unwrap_or(value)
+                            .contains(['"', '\'', '\\'])
+                } else {
+                    valid_quoted_other(value)
+                        || !value.contains([' ', '\t', ';', '&', '"', '\'', '\\'])
+                }
             })
     };
     if let Some(line) = text.lines().find(|line| !plain(line)) {
@@ -155,20 +268,59 @@ fn system(path: &Path, arch: &str, pointer_bits: u32) -> SandyardResult<String> 
         }
         Ok(unquoted(value).unwrap_or(value.into()))
     };
-    let (id, version) = (field("ID=")?, field("VERSION_ID=")?);
+    Ok((field("ID=")?, field("VERSION_ID=")?))
+}
+
+pub fn check_system_with(path: &Path, facts: SystemFacts<'_>) -> SandyardResult<String> {
+    const SUPPORTED_PAGE_SIZE: usize = 4096;
+    let (id, raw_version) = read_system(path)?;
+    let version = if raw_version.chars().any(char::is_control) {
+        "unknown".to_owned()
+    } else {
+        raw_version
+    };
     let name = if id.is_empty() { "unknown" } else { &id };
     let space = if version.is_empty() { "" } else { " " };
-    let description = format!("{name}{space}{version} ({arch})");
-    if arch == "x86_64"
-        && pointer_bits == 64
+    let mut details = vec![facts.arch.to_owned()];
+    if facts.pointer_bits != 64 && facts.arch == "aarch64" {
+        details.push(format!("{}-bit", facts.pointer_bits));
+    }
+    if facts.page_size != SUPPORTED_PAGE_SIZE {
+        let pages = match facts.page_size {
+            0 => "unknown page size".to_owned(),
+            n if n.is_multiple_of(1024) => format!("{} KiB pages", n / 1024),
+            n => format!("{n} B pages"),
+        };
+        details.push(pages);
+    }
+    let description = format!("{name}{space}{version} ({})", details.join(", "));
+    let pc_supported = facts.arch == "x86_64"
+        && facts.pointer_bits == 64
+        && facts.page_size == SUPPORTED_PAGE_SIZE
         && (matches!(id.as_str(), "arch" | "omarchy")
             || (id == "debian" && version == "13")
-            || (id == "ubuntu" && matches!(version.as_str(), "24.04" | "26.04")))
-    {
-        Ok(description)
-    } else {
-        Err(missing(format!("Unsupported system {description}.")))
+            || (id == "ubuntu" && matches!(version.as_str(), "24.04" | "26.04")));
+    if pc_supported {
+        return Ok(description);
     }
+    let arm64_supported = facts.arm64_supported
+        && facts.arch == "aarch64"
+        && facts.pointer_bits == 64
+        && facts.page_size == SUPPORTED_PAGE_SIZE
+        && id == "ubuntu"
+        && version == "24.04";
+    if arm64_supported {
+        return Ok(format!(
+            "{name}{space}{version} (aarch64, 4 KiB pages; test machine: {ARM64_TESTED_MACHINE})"
+        ));
+    }
+    let reason = if !facts.arm64_supported && facts.arch == "aarch64" {
+        format!("Unsupported system {description}. Arm64 Linux is not supported in this build.")
+    } else {
+        format!("Unsupported system {description}.")
+    };
+    Err(Refusal::new(RefusalKind::UnsupportedSystem, reason)
+        .with_hint(system_hint(facts.arm64_supported)))
 }
 
 /// The probes of one check use the same folder in turn. A killed check leaves it behind. The next
@@ -399,9 +551,23 @@ fn bubblewrap_report(
 }
 
 pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckReport {
+    run_all_probes_on(
+        paths,
+        rules,
+        Path::new("/etc/os-release"),
+        SystemFacts::current(),
+    )
+}
+
+fn run_all_probes_on(
+    paths: &SandyardPaths,
+    rules: Option<&Rules>,
+    os_release: &Path,
+    facts: SystemFacts<'_>,
+) -> CheckReport {
     let defaults = Rules::default();
     let rules = rules.unwrap_or(&defaults);
-    let system = check_supported_system(Path::new("/etc/os-release"));
+    let system = report(ProbeKind::System, check_system_with(os_release, facts));
     let ubuntu =
         matches!(&system.status, ProbeStatus::Pass {detail} if detail.starts_with("ubuntu "));
     let problem = crate::setup::installation_problem();
@@ -454,7 +620,7 @@ pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckRepo
             let kinds = [ProbeKind::Limits, ProbeKind::SharedLimit];
             kinds.map(|kind| report(kind, stopped())).into()
         });
-        CheckReport {
+        let mut report = CheckReport {
             probes: vec![
                 system,
                 wall_probe,
@@ -467,14 +633,48 @@ pub fn run_all_probes(paths: &SandyardPaths, rules: Option<&Rules>) -> CheckRepo
                 shared_limit,
                 disk_reserve,
             ],
-        }
+        };
+        ask_for_no_report_elsewhere(&mut report.probes);
+        report
     })
+}
+
+/// On a system that is not supported a failed check is expected, so its advice asks for no report.
+fn ask_for_no_report_elsewhere(probes: &mut [ProbeReport]) {
+    let failed = |p: &ProbeReport| matches!(p.status, ProbeStatus::Fail { .. });
+    if probes
+        .iter()
+        .any(|p| p.kind == ProbeKind::System && failed(p))
+    {
+        for probe in probes {
+            let Some(advice) = explanation(probe).1 else {
+                continue;
+            };
+            if let ProbeStatus::Fail { hint, .. } = &mut probe.status {
+                *hint = Some(without_the_request(&advice));
+            }
+        }
+    }
+}
+
+/// `advice` without its request for a report, which is a sentence or the second half of one.
+fn without_the_request(advice: &str) -> String {
+    let sentences = advice.split_inclusive(". ").filter_map(|sentence| {
+        match sentence.to_ascii_lowercase().contains("report the problem") {
+            false => Some(sentence.to_owned()),
+            true => sentence
+                .split_once(", and report")
+                .map(|(rest, _)| format!("{rest}.")),
+        }
+    });
+    sentences.collect::<String>().trim_end().to_owned()
 }
 
 pub fn require_all_protections(
     paths: &SandyardPaths,
     rules: Option<&Rules>,
 ) -> SandyardResult<CheckReport> {
+    require_early_system_support()?;
     let report = run_all_probes(paths, rules);
     asked_to_end()?;
     require(report)
@@ -543,11 +743,64 @@ pub(crate) fn explanation(probe: &ProbeReport) -> (String, Option<String>) {
     }
 }
 
-pub(crate) fn collect(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
+/// Runs `sandyard check`'s probes, stopping before any probe on unsupported non-`x86_64` systems.
+pub fn collect_on(
+    paths: &SandyardPaths,
+    os_release: &Path,
+    facts: SystemFacts<'_>,
+) -> SandyardResult<CheckReport> {
+    collect_with_sockets_on(paths, os_release, facts).map(|(report, _)| report)
+}
+
+pub(crate) fn collect_with_sockets(
+    paths: &SandyardPaths,
+) -> SandyardResult<(CheckReport, crate::socket_wall::SocketWall)> {
+    collect_with_sockets_on(paths, Path::new("/etc/os-release"), SystemFacts::current())
+}
+
+/// Runs `sandyard check`'s required probes and evaluates optional socket-file support using the
+/// single [`crate::socket_wall`] decision rule (including the live self-test inside a private
+/// probe folder when the system, processor, kernel family, and Landlock ABI qualify).
+pub fn collect_with_sockets_on(
+    paths: &SandyardPaths,
+    os_release: &Path,
+    facts: SystemFacts<'_>,
+) -> SandyardResult<(CheckReport, crate::socket_wall::SocketWall)> {
+    require_early_system_support_with(os_release, facts)?;
     let rules = crate::rules::load_rules_of_the_files(paths, None)?;
-    let report = run_all_probes(paths, Some(&rules));
+    let report = run_all_probes_on(paths, Some(&rules), os_release, facts);
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let sockets = socket_wall_on(paths, os_release, facts.arch, release.trim_end());
     end_if_asked();
-    Ok(report)
+    Ok((report, sockets))
+}
+
+/// Evaluates [`crate::socket_wall::decide_on`] for `sandyard check` using a temporary private
+/// folder below `paths.runtime_dir` only when the system, processor, kernel, and Landlock ABI
+/// qualify. Leaves no folder behind and fails closed if the folder cannot be created.
+pub(crate) fn socket_wall_on(
+    paths: &SandyardPaths,
+    os_release: &Path,
+    arch: &str,
+    release: &str,
+) -> crate::socket_wall::SocketWall {
+    let _late = LateEnd::hold();
+    crate::socket_wall::decide_on(None, os_release, arch, release, || {
+        with_probe_dir(&paths.runtime_dir, |base| {
+            let dir = File::open(base).map_err(problem)?;
+            crate::socket_wall::try_layer_in(&dir).map_err(problem)
+        })
+        .map_err(|e| io::Error::other(e.message))
+    })
+}
+
+/// Formats the optional `socket-files:` block printed after the required probes in `sandyard check`.
+pub(crate) fn socket_files_lines(wall: crate::socket_wall::SocketWall) -> String {
+    let (summary, reason, help) = crate::socket_wall::describe_for_check(wall);
+    match help {
+        Some(help) => format!("socket-files: {summary}\n  {reason}\n  {help}"),
+        None => format!("socket-files: {summary}\n  {reason}"),
+    }
 }
 
 /// A run writes its log in this folder and stops where it cannot, and no probe of the list looks
@@ -562,11 +815,12 @@ pub(crate) fn log_folder(paths: &SandyardPaths) -> SandyardResult<()> {
 }
 
 pub fn run_check_command(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
-    let report = collect(paths)?;
+    let (report, sockets) = collect_with_sockets(paths)?;
     for probe in &report.probes {
         // A closed output must not hide the result, which is also the exit code.
         let _ = writeln!(io::stdout(), "{}", line(probe));
     }
+    let _ = writeln!(io::stdout(), "{}", socket_files_lines(sockets));
     log_folder(paths)?;
     Ok(report)
 }
@@ -659,19 +913,33 @@ mod tests {
                     Err(Refusal::new(RefusalKind::MissingProtection, "missing")),
                 );
             }
-            let data = crate::json_commands::check_data(&checks);
-            assert_eq!(crate::cli::check_status(&checks) == 0, i == 0);
-            let rows = data["checks"].as_array().unwrap();
-            assert_eq!(rows.len(), checks.probes.len());
-            for (probe, row) in checks.probes.iter().zip(rows) {
-                assert_eq!(row["passed"], probe.is_passed());
-                let name = row["name"].as_str().unwrap();
-                let detail = row["detail"].as_str().unwrap();
-                let rendered = match row["advice"].as_str() {
-                    None => format!("{name}: passed ({detail})"),
-                    Some(help) => format!("{name}: failed\n  {detail}\n  {help}"),
+            for sockets in [
+                crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried),
+                crate::socket_wall::SocketWall::OwnOnly,
+            ] {
+                let data = crate::json_commands::check_data(&checks, sockets);
+                assert_eq!(crate::cli::check_status(&checks) == 0, i == 0);
+                let rows = data["checks"].as_array().unwrap();
+                assert_eq!(rows.len(), checks.probes.len());
+                for (probe, row) in checks.probes.iter().zip(rows) {
+                    assert_eq!(row["passed"], probe.is_passed());
+                    let name = row["name"].as_str().unwrap();
+                    let detail = row["detail"].as_str().unwrap();
+                    let rendered = match row["advice"].as_str() {
+                        None => format!("{name}: passed ({detail})"),
+                        Some(help) => format!("{name}: failed\n  {detail}\n  {help}"),
+                    };
+                    assert_eq!(rendered, line(probe));
+                }
+                let sf = &data["socket_files"];
+                assert_eq!(sf["allowed"], sockets.is_own_only());
+                let summary = sf["summary"].as_str().unwrap();
+                let reason = sf["reason"].as_str().unwrap();
+                let rendered_sf = match sf["help"].as_str() {
+                    Some(help) => format!("socket-files: {summary}\n  {reason}\n  {help}"),
+                    None => format!("socket-files: {summary}\n  {reason}"),
                 };
-                assert_eq!(rendered, line(probe));
+                assert_eq!(rendered_sf, socket_files_lines(sockets));
             }
         }
     }
@@ -727,16 +995,27 @@ mod tests {
         let dir = tempfile::tempdir_in("target/tmp").unwrap();
         let file = dir.path().join("os-release");
         let marker = dir.path().join("started");
+        let pc_facts = SystemFacts {
+            arch: "x86_64",
+            pointer_bits: 64,
+            page_size: 4096,
+            arm64_supported: false,
+        };
         let check = |text: &str| {
             std::fs::write(&file, text).unwrap();
             let mut checks = passing();
-            checks.probes[0] = check_supported_system(&file);
+            checks.probes[0] = report(ProbeKind::System, check_system_with(&file, pc_facts));
             start(checks, &marker)
         };
         assert_eq!(
-            SYSTEM_HINT,
+            system_hint(false),
             "Use Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
         );
+        assert_eq!(
+            system_hint(true),
+            "Use Ubuntu 24.04 with 4 KiB pages on 64-bit Arm64, or Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
+        );
+        assert_eq!(SYSTEM_HINT, system_hint(ARM64_SUPPORTED));
         for text in [
             "ID=ubuntu\nVERSION_ID=24.04",
             "ID=ubuntu\nVERSION_ID=\"26.04\"",
@@ -745,23 +1024,28 @@ mod tests {
             std::fs::remove_file(&marker).unwrap();
         }
         // The same Debian file must fail on other targets, including the x32 ABI.
-        for (arch, bits) in [("aarch64", 64), ("x86", 32), ("x86_64", 32)] {
+        for (arch, bits, expected) in [
+            ("aarch64", 64, "Unsupported system debian 13 (aarch64)."),
+            ("x86", 32, "Unsupported system debian 13 (x86)."),
+            ("x86_64", 32, "Unsupported system debian 13 (x86_64)."),
+        ] {
             check("ID=debian\nVERSION_ID=13").unwrap();
             std::fs::remove_file(&marker).unwrap();
             let mut checks = passing();
-            checks.probes[0] = report(ProbeKind::System, system(&file, arch, bits));
+            let facts = SystemFacts {
+                arch,
+                pointer_bits: bits,
+                page_size: 4096,
+                arm64_supported: false,
+            };
+            checks.probes[0] = report(ProbeKind::System, check_system_with(&file, facts));
             assert_eq!(
                 explanation(&checks.probes[0]).1.as_deref(),
-                Some(SYSTEM_HINT)
+                Some(system_hint(false))
             );
             let refusal = start(checks, &marker).unwrap_err();
             assert_eq!(refusal.kind, RefusalKind::MissingProtection);
-            assert!(
-                refusal
-                    .message
-                    .contains(&format!("Unsupported system debian 13 ({arch}).")),
-                "{refusal}"
-            );
+            assert!(refusal.message.contains(expected), "{refusal}");
             assert!(!marker.exists());
         }
         for (text, name) in [
@@ -861,6 +1145,55 @@ mod tests {
         );
         let shown = line(&other);
         assert!(shown.ends_with(&format!("\n  {REPORT}")), "{shown}");
+    }
+
+    #[test]
+    fn a_system_that_is_not_supported_is_not_asked_to_report() {
+        use ProbeKind::*;
+        let failed =
+            |kind, hint: &str| report(kind, Err(missing("It failed.").with_hint(hint.to_owned())));
+        let hints = |probes: &[ProbeReport]| -> Vec<String> {
+            probes.iter().filter_map(|p| explanation(p).1).collect()
+        };
+        // Every form in which Sandyard asks for a report, and one advice without it.
+        let checks = |system| {
+            vec![
+                system,
+                report(Bubblewrap, Err(missing("It failed."))),
+                report(OwnAddresses, Err(missing("It failed."))),
+                failed(Nono, crate::nono::NO_KNOWN_REPAIR),
+                failed(
+                    Git,
+                    "Do not use Sandyard with this Git, and report the problem with what \
+                     `git --version` says.",
+                ),
+                failed(
+                    Limits,
+                    "Run `systemctl --user status` to see whether the systemd of your user works. \
+                     If it does, report the problem with this message.",
+                ),
+                failed(Pixi, "Repair it."),
+            ]
+        };
+        let mut probes = checks(failed(System, "Use another system."));
+        ask_for_no_report_elsewhere(&mut probes);
+        assert_eq!(
+            hints(&probes),
+            [
+                "Use another system.",
+                "Run `sandyard check` again.",
+                "Do not use Sandyard here.",
+                "No repair of this is known.",
+                "Do not use Sandyard with this Git.",
+                "Run `systemctl --user status` to see whether the systemd of your user works.",
+                "Repair it.",
+            ]
+        );
+        // On a supported system every line keeps its advice.
+        let mut probes = checks(report(System, Ok("debian 13 (x86_64)".to_owned())));
+        let before = hints(&probes);
+        ask_for_no_report_elsewhere(&mut probes);
+        assert_eq!(hints(&probes), before);
     }
 
     #[test]
@@ -1026,6 +1359,67 @@ mod tests {
         )
         .unwrap();
         refuse_wsl().unwrap();
+        dir.close().unwrap();
+    }
+
+    /// When `check` cannot create or open its probe folder (for example a `0500` runtime folder),
+    /// `socket_wall_on` must fail closed (`Blocked(NotHeld)` on a qualifying kernel, never
+    /// `OwnOnly`) and `describe_for_check` must use the repaired sentence without blaming the
+    /// kernel for a self-test that did not run.
+    #[test]
+    fn socket_wall_on_unwritable_runtime_dir_blocks_with_repaired_sentence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let os_file = dir.path().join("os-release");
+        fs::write(&os_file, "ID=arch\n").unwrap();
+
+        let mut paths = SandyardPaths::with_base(dir.path());
+        let ro_runtime = dir.path().join("ro-runtime");
+        fs::create_dir(&ro_runtime).unwrap();
+        fs::set_permissions(&ro_runtime, fs::Permissions::from_mode(0o500)).unwrap();
+        paths.runtime_dir = ro_runtime.clone();
+
+        let wall_ro = socket_wall_on(&paths, &os_file, "x86_64", "7.3.10-arch1-1");
+        let _ = fs::set_permissions(&ro_runtime, fs::Permissions::from_mode(0o700));
+
+        let file_runtime = dir.path().join("file-runtime");
+        fs::write(&file_runtime, "not a folder").unwrap();
+        paths.runtime_dir = file_runtime;
+        let wall_file = socket_wall_on(&paths, &os_file, "x86_64", "7.3.10-arch1-1");
+
+        let abi_qualifies =
+            crate::socket_wall::decide_on(None, &os_file, "x86_64", "7.3.10-arch1-1", || Ok(()))
+                == crate::socket_wall::SocketWall::OwnOnly;
+        for wall in [wall_ro, wall_file] {
+            assert!(!wall.is_own_only(), "{wall:?}");
+            if abi_qualifies {
+                assert_eq!(
+                    wall,
+                    crate::socket_wall::SocketWall::Blocked(
+                        crate::socket_wall::WhyBlocked::NotHeld
+                    )
+                );
+            } else {
+                assert_eq!(
+                    wall,
+                    crate::socket_wall::SocketWall::Blocked(
+                        crate::socket_wall::WhyBlocked::NoRight
+                    )
+                );
+            }
+        }
+        let (summary, reason, help) = crate::socket_wall::describe_for_check(
+            crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotHeld),
+        );
+        assert_eq!(summary, crate::socket_wall::SOCKETS_BLOCKED);
+        assert_eq!(
+            reason,
+            "Sandyard could not confirm the kernel's Landlock socket layer in its self-test, so \
+             it keeps the strict socket filter. This is optional; nothing is broken."
+        );
+        assert_eq!(help, Some(crate::socket_wall::BLOCKED_HELP));
         dir.close().unwrap();
     }
 }

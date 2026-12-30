@@ -27,20 +27,24 @@ use crate::folders::{ensure_private_dir, euid, optional_anchor, pinned, private}
 use crate::presets::get_preset;
 use crate::printed;
 use crate::rules::{
-    AllowTargets, DenialScope, GlobalDenialStart, HOLDS_FOR_EVERY_YARD, HOLDS_FOR_PROJECT,
-    UnreadableExclusions, allow_cmd_for_scope, exclusion_stored,
-    persist_global_denial_and_edit_initial, persist_project_denial_and_edit_initial,
-    persist_yard_denial_and_edit_initial, sync_global_denial_pass, sync_project_denial_pass,
-    validate_listed_server, write_allowed_server_full, yard_exclusion_stands,
+    AllowTargets, DENY_EDIT_WAIT, DenialScope, GlobalDenialStart, HOLDS_FOR_EVERY_YARD,
+    HOLDS_FOR_PROJECT, RulesEdit, UnreadableExclusions, allow_cmd_for_scope, exclusion_stored,
+    lock_rules_edit, persist_global_denial_and_edit_initial,
+    persist_project_denial_and_edit_initial, persist_yard_denial_and_edit_initial,
+    sync_global_denial_pass, sync_project_denial_pass, validate_listed_server,
+    write_allowed_server_full,
 };
 use crate::run::texts::{self, AllowedNow, Written};
-use crate::supervisor::{NOT_LIVE, NOT_ON_THIS_LIST, ONLY_A_ROUTE, running};
+use crate::supervisor::{CLOSED_FOR_MODEL, NOT_LIVE, NOT_ON_THIS_LIST, ONLY_A_ROUTE, running};
 use crate::terminal::{wait, watch};
 use crate::types::{
     AllowedServer, CheckedDir, DEFAULT_LOG_NAME_MAX_CHARS, Refusal, RefusalKind, RunId,
     SandyardPaths, SandyardResult, YardId, YardLayout,
 };
-use crate::yards::{MatchedYard, identify_project, names, optional};
+use crate::yards::{
+    MatchedYard, edit_matching_yards, held_without_these_runs, identify_project, is_in_use, names,
+    optional,
+};
 
 /// Largest control frame accepted on `RUN.ctl`.
 pub const MAX_CONTROL_FRAME: usize = 8 * 1024;
@@ -58,6 +62,8 @@ const DENY_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Per-yard bound for `sandyard allow`, so that a `--live` yard opens the name within F49's two
 /// seconds or the owner hears that it did not.
 const ALLOW_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Bound for `sandyard model off` so an open answer is cut within F182's two-second limit.
+const MODEL_OFF_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Passes over matching yards to catch any yard created concurrently while notifying runs.
 const MAX_SYNC_PASSES: usize = 4;
 /// Maximum concurrent `running_in_matched` (`systemctl`) lookups per batch so many stale lock
@@ -71,6 +77,7 @@ pub enum ControlRequest {
     Allow { server: AllowedServer },
     Deny { server: AllowedServer },
     AllowUntilStop { run: RunId, server: AllowedServer },
+    ModelOff,
 }
 
 /// Framed acknowledgement returned over `RUN.ctl` once the filter's list is updated.
@@ -405,8 +412,10 @@ impl ControlClient {
 
 #[derive(Debug)]
 enum SendFailure {
-    /// The run's control socket is absent or closed (for example because the run just ended).
+    /// The run's control socket is absent or refused a new connection.
     SocketGone,
+    /// The peer accepted the connection and closed it before replying (EOF / reset).
+    Disconnected,
     /// The run did not confirm within the caller's deadline.
     TimedOut(Duration),
     /// A hard security or protocol failure.
@@ -504,7 +513,7 @@ fn send_request_with_timeout(
         .set_write_timeout(Some(write_budget))
         .and_then(|()| stream.write_all(&frame))
         .map_err(|e| match e.kind() {
-            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => SendFailure::SocketGone,
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => SendFailure::Disconnected,
             ErrorKind::WouldBlock | ErrorKind::TimedOut => SendFailure::TimedOut(timeout),
             _ => SendFailure::Refusal(internal(format!(
                 "Could not send change to run {}: {e}.",
@@ -516,7 +525,7 @@ fn send_request_with_timeout(
         .set_read_timeout(Some(read_budget))
         .and_then(|()| decode_frame::<ControlResponse>(&mut stream))
         .map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => SendFailure::SocketGone,
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => SendFailure::Disconnected,
             ErrorKind::WouldBlock | ErrorKind::TimedOut => SendFailure::TimedOut(timeout),
             _ => SendFailure::Refusal(internal(format!(
                 "Run {} sent an invalid control acknowledgement: {e}.",
@@ -539,7 +548,7 @@ pub fn send_control_request(
             escape_name(run_id.as_str()),
             limit.as_secs_f64()
         ))),
-        Err(SendFailure::SocketGone) => Err(Refusal::new(
+        Err(SendFailure::SocketGone | SendFailure::Disconnected) => Err(Refusal::new(
             RefusalKind::YardStopped,
             format!(
                 "Run {} is not accepting control commands.",
@@ -550,7 +559,7 @@ pub fn send_control_request(
 }
 
 /// Sends one `allow --until-stop` request to exactly `run`'s control socket, and only there.
-/// A refusal from the run is returned as written, and `Ok` means that the run opened the
+/// A refusal keeps the run's code, and `Ok` means that the run opened the
 /// server and wrote it to its log and its guide. No socket, or nobody listening, means no
 /// run with this ID is running. A late or lost answer leaves the outcome unknown: the owner
 /// is told to look at the run's log or stop it, and the request is never sent again.
@@ -564,9 +573,18 @@ fn send_allow_until_stop(
         server: server.clone(),
     };
     match send_request_with_timeout(paths, run, &request, ALLOW_NOTIFY_TIMEOUT) {
+        // A successful opening consumes the refusal. Even an open server can give this answer.
+        Ok(ControlResponse::Refused { mut refusal })
+            if refusal.code == crate::supervisor::NO_BLOCK_SEEN =>
+        {
+            refusal.message = format!(
+                "The filter of this run has no unused refusal for {server} among the last 64 servers it refused. This request changed nothing. If the agent still cannot reach it, let it try once more before allowing it again."
+            );
+            Err(refusal)
+        }
         Ok(ControlResponse::Refused { refusal }) => Err(refusal),
         Ok(ControlResponse::Ok { .. }) => Ok(()),
-        Err(SendFailure::SocketGone) => Err(no_such_run(run, server)),
+        Err(SendFailure::SocketGone | SendFailure::Disconnected) => Err(no_such_run(run, server)),
         Err(SendFailure::TimedOut(_)) => Err(Refusal::new(
             RefusalKind::InternalError,
             format!(
@@ -629,7 +647,7 @@ pub fn run_allow_until_stop_command(
         "sandyard: warning: this opens all of {server} to run {run_name} until that run stops: \
          every path on that server and port, for downloads and for uploads. Anything in the yard \
          can then send data there. Nothing is saved for a later start.\n\
-         Type yes to open it, anything else keeps it closed: "
+         Type yes to send the request, anything else sends nothing: "
     )
     .and_then(|()| warning.flush())
     .map_err(|e| {
@@ -644,13 +662,185 @@ pub fn run_allow_until_stop_command(
     if line.strip_suffix(b"\r").unwrap_or(line) != b"yes" {
         return Err(Refusal::new(
             RefusalKind::InvalidCommand,
-            format!(
-                "The answer was not yes, so nothing was sent to run {run_name} and {server} stays closed."
-            ),
+            format!("The answer was not yes, so nothing was sent to run {run_name}."),
         ));
     }
     send_allow_until_stop(paths, run, &server)?;
     Ok(server)
+}
+
+/// Switches the model server off in one running yard over `RUN.ctl`, ending its model-route
+/// process within two seconds. There is no `on` for the same run.
+pub fn run_model_off_command(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: Option<&YardId>,
+    run: Option<&RunId>,
+) -> SandyardResult<()> {
+    let (run_id, label, yard_check) = match run {
+        Some(run_id) => {
+            if project.is_some() || yard.is_some() {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    "Do not combine `--run` with `--project` or `--yard`.",
+                )
+                .with_hint("Use `--run NAME` alone, or `--project` / `--yard` without `--run`."));
+            }
+            (
+                run_id.clone(),
+                format!("run {}", escape_name(run_id.as_str())),
+                None,
+            )
+        }
+        None => {
+            let project_dir = match project {
+                Some(path) => path.to_path_buf(),
+                None => std::env::current_dir()
+                    .map_err(|e| internal(format!("Could not read the current directory: {e}.")))?,
+            };
+            let identity = identify_project(&project_dir)?;
+            let (layout, folder) = crate::yards::find_open_yard(paths, &identity, None, yard)?;
+            let Some(run_id) = running(&layout.yard_dir)? else {
+                crate::yards::check_same_yard(paths, &layout.yard_id, &folder)?;
+                return Err(Refusal::new(
+                    RefusalKind::YardStopped,
+                    format!("Yard {} is not running.", layout.yard_id),
+                )
+                .with_hint(
+                    "Only a running yard can have its model server switched off. A new start \
+                     without `--model-server` already starts closed.",
+                ));
+            };
+            // A new yard can have the same name. From here on the socket belongs to this run alone.
+            crate::yards::check_same_yard(paths, &layout.yard_id, &folder)?;
+            (
+                run_id,
+                format!("yard {}", layout.yard_id),
+                Some((layout.yard_dir, layout.yard_id, folder)),
+            )
+        }
+    };
+    send_model_off(
+        paths,
+        &run_id,
+        &label,
+        yard_check.as_ref().map(|(dir, _, _)| dir.as_path()),
+        |dir| {
+            if let Some((_, id, folder)) = &yard_check {
+                crate::yards::check_same_yard(paths, id, folder)?;
+            }
+            running(dir)
+        },
+        crate::service::run_service_running,
+    )
+}
+
+fn send_model_off(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    label: &str,
+    yard_dir: Option<&Path>,
+    check_yard: impl FnOnce(&Path) -> SandyardResult<Option<RunId>>,
+    check_run: impl FnOnce(&RunId) -> SandyardResult<bool>,
+) -> SandyardResult<()> {
+    let escaped_run = escape_name(run_id.as_str());
+    match send_request_with_timeout(
+        paths,
+        run_id,
+        &ControlRequest::ModelOff,
+        MODEL_OFF_NOTIFY_TIMEOUT,
+    ) {
+        Ok(ControlResponse::Ok { .. }) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Model server switched off for {label} (run {escaped_run}). Open answers were cut \
+                 and new requests will be refused for the rest of this run."
+            );
+            Ok(())
+        }
+        Ok(ControlResponse::Refused { refusal }) => Err(refusal),
+        Err(SendFailure::Disconnected) => Err(Refusal::with_code(
+            RefusalKind::YardBusy,
+            "yard-not-confirmed",
+            format!("Run {escaped_run} closed its control channel before confirming `model off`."),
+        )
+        .with_hint(format!(
+            "The model server may still be open. Stop the yard with `sandyard stop --run \
+             {escaped_run}`."
+        ))),
+        Err(SendFailure::SocketGone) => match yard_dir {
+            Some(dir) => match check_yard(dir) {
+                Ok(Some(active)) if active == *run_id => Err(Refusal::with_code(
+                    RefusalKind::YardBusy,
+                    "yard-not-confirmed",
+                    format!(
+                        "Could not confirm `model off` for {label}: control channel did not \
+                         answer while run {escaped_run} still holds the yard."
+                    ),
+                )
+                .with_hint(format!("Stop it with `sandyard stop --run {escaped_run}`."))),
+                Ok(Some(_other)) => Err(Refusal::new(
+                    RefusalKind::YardStopped,
+                    format!(
+                        "Run {escaped_run} is no longer running; {label} is now held by a \
+                         different run."
+                    ),
+                )),
+                Ok(None) => Err(Refusal::new(
+                    RefusalKind::YardStopped,
+                    format!("{label} is no longer running."),
+                )),
+                Err(_) => Err(Refusal::with_code(
+                    RefusalKind::YardBusy,
+                    "yard-not-confirmed",
+                    format!(
+                        "Could not confirm `model off` for {label}: control channel did not \
+                         answer and the state of run {escaped_run} could not be read."
+                    ),
+                )
+                .with_hint(format!("Stop it with `sandyard stop --run {escaped_run}`."))),
+            },
+            None => {
+                if control_socket_path(paths, run_id).exists() {
+                    return Err(Refusal::with_code(
+                        RefusalKind::YardBusy,
+                        "yard-not-confirmed",
+                        format!(
+                            "Could not confirm `model off` for {label}: control channel did not \
+                             answer while run {escaped_run} may still be running."
+                        ),
+                    )
+                    .with_hint(format!("Stop it with `sandyard stop --run {escaped_run}`.")));
+                }
+                match check_run(run_id) {
+                    Ok(false) => Err(Refusal::new(
+                        RefusalKind::YardStopped,
+                        format!("{label} is no longer running."),
+                    )),
+                    Ok(true) | Err(_) => Err(Refusal::with_code(
+                        RefusalKind::YardBusy,
+                        "yard-not-confirmed",
+                        format!(
+                            "Could not confirm `model off` for {label}: control channel did not \
+                             answer and the state of run {escaped_run} could not be confirmed \
+                             stopped."
+                        ),
+                    )
+                    .with_hint(format!("Stop it with `sandyard stop --run {escaped_run}`."))),
+                }
+            }
+        },
+        Err(SendFailure::TimedOut(_)) => Err(Refusal::with_code(
+            RefusalKind::YardBusy,
+            "yard-not-confirmed",
+            format!(
+                "Run {escaped_run} did not confirm `model off` within {:.1}s.",
+                MODEL_OFF_NOTIFY_TIMEOUT.as_secs_f64(),
+            ),
+        )
+        .with_hint(format!("Stop it with `sandyard stop --run {escaped_run}`."))),
+        Err(SendFailure::Refusal(refusal)) => Err(refusal),
+    }
 }
 
 fn running_in_matched(matched: &MatchedYard) -> SandyardResult<Option<RunId>> {
@@ -664,6 +854,14 @@ fn running_in_matched(matched: &MatchedYard) -> SandyardResult<Option<RunId>> {
         return running(dir);
     }
     Ok(None)
+}
+
+/// Whether somebody holds this yard, for [`running_in_matched`] that has found no run in it. An
+/// inspection failure says nothing about a start.
+fn is_held(matched: &MatchedYard) -> bool {
+    [&matched.active_dir, &matched.yard_dir]
+        .into_iter()
+        .any(|dir| is_in_use(dir).unwrap_or(false))
 }
 
 fn running_in_batch(batch: &[MatchedYard]) -> Vec<SandyardResult<Option<RunId>>> {
@@ -713,6 +911,15 @@ fn run_still_holds_yard(matched: Option<&MatchedYard>, run_id: &RunId) -> bool {
     }
 }
 
+/// The same after its control has closed. The supervisor of a run that leaves a program behind
+/// keeps the name of its run in the lock and holds it open until it has exited a moment later.
+fn still_holds_after_its_control(matched: Option<&MatchedYard>, run_id: &RunId) -> bool {
+    run_still_holds_yard(matched, run_id) && {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        run_still_holds_yard(matched, run_id)
+    }
+}
+
 fn format_unconfirmed(yard: Option<&YardId>, run_id: Option<&RunId>, detail: &str) -> String {
     let detail = detail.trim_end_matches('.');
     match (yard, run_id) {
@@ -742,8 +949,8 @@ fn notify_deny_run(
         Ok(ControlResponse::Refused { refusal }) => {
             Err(format_unconfirmed(yard, Some(run_id), &refusal.message))
         }
-        Err(SendFailure::SocketGone) => {
-            if run_still_holds_yard(matched, run_id) {
+        Err(SendFailure::SocketGone | SendFailure::Disconnected) => {
+            if still_holds_after_its_control(matched, run_id) {
                 return Err(format_unconfirmed(
                     yard,
                     Some(run_id),
@@ -790,8 +997,12 @@ struct DenyProgress {
     preset_yards: BTreeMap<&'static str, Vec<String>>,
     rule_errors: Vec<(YardId, Refusal)>,
     unconfirmed: Vec<String>,
-    /// The exclusion stands where `deny` puts it, although a step after that failed.
-    exclusion_stands: bool,
+    /// Each run that confirmed, with its cut, or could not, with why.
+    answers: Vec<(RunId, Result<u64, String>)>,
+    /// What the locked edit established. A first start can still be using the draft folder.
+    exclusion_stands: Option<bool>,
+    /// No error means that the name was checked and the folder was gone or replaced.
+    unverified_yard: Option<(YardId, Option<Refusal>)>,
 }
 
 /// A step of `deny` that comes after the exclusion is stored. Its failure keeps its kind, and
@@ -827,21 +1038,45 @@ fn say_unreadable(out: &mut impl Write, unreadable: &[UnreadableExclusions]) {
 }
 
 fn deny_reallow_command(server: &AllowedServer, global: bool, yard: Option<&YardId>) -> String {
-    let arg = if server.port == 443 {
-        server.host.clone()
+    let scope = if global {
+        DenialScope::Global
+    } else if yard.is_some() {
+        DenialScope::Yard
     } else {
-        server.to_string()
+        DenialScope::Project
     };
-    if global {
-        format!("sandyard allow --global {arg}")
-    } else if let Some(y) = yard {
-        printed::in_project(&format!("sandyard allow --yard {y} {arg}"))
-    } else {
-        printed::in_project(&format!("sandyard allow {arg}"))
-    }
+    allow_cmd_for_scope(scope, server, yard)
+}
+
+#[cfg(test)]
+type BeforeDenyNotice = Box<dyn FnOnce(&mut DenyProgress)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_DENY_NOTICE: std::cell::RefCell<Option<BeforeDenyNotice>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl DenyProgress {
+    /// A first start can move into its final name while we look for its run. Neither name
+    /// is enough by itself to address a `deny --yard` to whatever run we found there.
+    fn same_yard(&mut self, matched: &MatchedYard) -> bool {
+        let Some(folder) = &matched.folder else {
+            return true;
+        };
+        let published = (matched.active_dir != matched.yard_dir).then_some(&matched.yard_dir);
+        let mut error = None;
+        for path in std::iter::once(&matched.active_dir).chain(published) {
+            match crate::yards::same_folder(path, folder) {
+                Ok(true) => return true,
+                Ok(false) => (),
+                Err(e) => error = Some(e),
+            }
+        }
+        self.unverified_yard = Some((matched.yard_id.clone(), error));
+        false
+    }
+
     fn collect_batch(
         &mut self,
         batch: &[MatchedYard],
@@ -882,6 +1117,8 @@ impl DenyProgress {
                         targets.push((Some(matched.clone()), run_id));
                     }
                 }
+                // A replacement without a run has no exclusion either.
+                _ if !self.same_yard(matched) => (),
                 Ok(None) => (),
                 Err(err) => self.unconfirmed.push(format_unconfirmed(
                     Some(&matched.yard_id),
@@ -889,6 +1126,12 @@ impl DenyProgress {
                     &err.message,
                 )),
             }
+        }
+        // The test hook models the notice after the edit. An early round while another
+        // command holds the rules must not take it.
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_DENY_NOTICE.take() {
+            hook(self);
         }
         targets
     }
@@ -900,6 +1143,13 @@ impl DenyProgress {
         server: &AllowedServer,
     ) {
         if targets.is_empty() {
+            return;
+        }
+        // Both the early notice and the one after the edit take this path. A named
+        // denial has exactly one target. The other kinds never pin a single folder.
+        if let [(Some(matched), _)] = targets
+            && !self.same_yard(matched)
+        {
             return;
         }
         let outcomes: Vec<Result<Option<u64>, String>> = thread::scope(|scope| {
@@ -917,13 +1167,32 @@ impl DenyProgress {
                 })
                 .collect()
         });
-        for outcome in outcomes {
+        for ((_, run_id), outcome) in targets.iter().zip(outcomes) {
             match outcome {
                 Ok(Some(cut)) => {
                     self.runs += 1;
                     self.total_cut += cut;
+                    self.answers.push((run_id.clone(), Ok(cut)));
                 }
                 Ok(None) => (),
+                Err(msg) => {
+                    self.unconfirmed.push(msg.clone());
+                    self.answers.push((run_id.clone(), Err(msg)));
+                }
+            }
+        }
+    }
+
+    /// Adds what the runs answered before the wait of [`hold_for_deny`]. Its cuts count, and the
+    /// answer of a run that has not answered since stands: that run has ended meanwhile.
+    fn add_early(&mut self, early: DenyProgress) {
+        self.total_cut += early.total_cut;
+        for (run_id, answer) in early.answers {
+            if self.answers.iter().any(|(later, _)| *later == run_id) {
+                continue;
+            }
+            match answer {
+                Ok(_) => self.runs += 1,
                 Err(msg) => self.unconfirmed.push(msg),
             }
         }
@@ -937,8 +1206,13 @@ impl DenyProgress {
             } else {
                 format!("yards {}", yards.join(", "))
             };
+            let model_note = if preset_supports_model_server(preset_name) {
+                ", a supported `--model-server` run closes its cloud servers"
+            } else {
+                ""
+            };
             eprintln!(
-                "sandyard: warning: preset {preset_name} (used by {where_used}) requires {server}, so its next start will refuse until you run `{reallow}` (unless an active key route serves {server}, or you run without preset {preset_name} via `sandyard run -- ...`)."
+                "sandyard: warning: preset {preset_name} (used by {where_used}) requires {server}, so its next start will refuse until you run `{reallow}` (unless an active key route serves {server}{model_note}, or you run without preset {preset_name} via `sandyard run -- ...`)."
             );
         }
     }
@@ -949,6 +1223,31 @@ impl DenyProgress {
         global: bool,
         yard: Option<&YardId>,
     ) -> SandyardResult<bool> {
+        if let Some((name, error)) = self.unverified_yard {
+            let mut message =
+                format!("Sandyard could not confirm the exclusion of {server} in yard {name}. ");
+            let hint = match error {
+                Some(e) => {
+                    message += &format!("Could not check the yard folder ({}).", e.message);
+                    e.hint
+                        .unwrap_or_else(|| "Check the yard folder and try again.".into())
+                }
+                None => {
+                    message += "The name no longer identifies the folder Sandyard checked. \
+                                No request was sent to a replacement yard.";
+                    "Look at `sandyard ls` and choose the yard again before repeating `deny`."
+                        .into()
+                }
+            };
+            for (_, err) in self.rule_errors {
+                message.push(' ');
+                message.push_str(&err.message);
+            }
+            return Err(
+                Refusal::with_code(RefusalKind::YardBusy, "yard-not-confirmed", message)
+                    .with_hint(hint),
+            );
+        }
         self.warn_presets(server, global, yard);
         let presets: Vec<&str> = self.preset_yards.keys().copied().collect();
         let changed_anything = self.denial_changed || self.rules_changed;
@@ -972,22 +1271,56 @@ impl DenyProgress {
                     format!("{r} other running yards confirmed and {n} open connections ended")
                 }
             };
-            let mut message = format!(
-                "Updated rules for {server} ({other}), but could not confirm in: {}.",
-                self.unconfirmed.join("; ")
-            );
-            if !self.rule_errors.is_empty() {
-                let errs: Vec<String> = self
-                    .rule_errors
-                    .iter()
-                    .map(|(y, e)| format_unconfirmed(Some(y), None, &e.message))
-                    .collect();
-                message.push_str(&format!(" Rule file errors: {}.", errs.join("; ")));
-            }
-            return Err(
-                Refusal::with_code(RefusalKind::YardBusy, "yard-not-confirmed", message).with_hint(
-                    "The rules on disk are updated, so a starting or paused yard removes the server and cuts its open connections as soon as its filter runs. If a yard stays unresponsive, stop it with `sandyard stop`.",
+            let unconfirmed = self.unconfirmed.join("; ");
+            let errs: Vec<String> = self
+                .rule_errors
+                .iter()
+                .map(|(y, e)| format_unconfirmed(Some(y), None, &e.message))
+                .collect();
+            let errs = errs.join("; ");
+            const UNRESPONSIVE: &str =
+                "If a yard stays unresponsive, stop it with `sandyard stop`.";
+            // Only what stands on the disk is said to stand there.
+            let (message, hint) = match (errs.is_empty(), self.exclusion_stands) {
+                (true, _) => (
+                    format!(
+                        "Updated rules for {server} ({other}), but could not confirm in: {unconfirmed}."
+                    ),
+                    format!(
+                        "The rules on disk are updated, so a starting or paused yard removes the server and cuts its open connections as soon as its filter runs. {UNRESPONSIVE}"
+                    ),
                 ),
+                (false, Some(true)) => (
+                    format!(
+                        "The exclusion of {server} is stored, but the own rules of these yards could not be changed: {errs}. Could not confirm in: {unconfirmed} ({other})."
+                    ),
+                    format!(
+                        "The exclusion is stored, so a yard that starts removes the server. When the rule files can be written again, run the same `sandyard deny` once more. {UNRESPONSIVE}"
+                    ),
+                ),
+                (false, stored) => {
+                    let status = if stored == Some(false) {
+                        format!(
+                            "The exclusion of {server} is not on the disk: it could not be saved."
+                        )
+                    } else {
+                        format!(
+                            "Sandyard could not tell whether the exclusion of {server} is stored."
+                        )
+                    };
+                    (
+                        format!(
+                            "{status} Rule file errors: {errs}. Could not confirm in: {unconfirmed} ({other})."
+                        ),
+                        format!(
+                            "Repair what the rule file errors name, for example a full disk, and run the same `sandyard deny` again. {UNRESPONSIVE}"
+                        ),
+                    )
+                }
+            };
+            return Err(
+                Refusal::with_code(RefusalKind::YardBusy, "yard-not-confirmed", message)
+                    .with_hint(hint),
             );
         }
 
@@ -1000,7 +1333,7 @@ impl DenyProgress {
         ))
         .chain(iter.map(|(y, e)| format_unconfirmed(Some(&y), None, &e.message)))
         .collect();
-        first_err.message = if self.exclusion_stands {
+        first_err.message = if self.exclusion_stands == Some(true) {
             let holds_for = if global {
                 HOLDS_FOR_EVERY_YARD.to_owned()
             } else if let Some(y) = yard {
@@ -1039,6 +1372,10 @@ fn runtime_ctl_runs(paths: &SandyardPaths) -> SandyardResult<Vec<RunId>> {
     Ok(runs)
 }
 
+fn preset_supports_model_server(preset_name: &str) -> bool {
+    matches!(preset_name, "claude" | "codex")
+}
+
 fn say_denied(
     server: &AllowedServer,
     changed_anything: bool,
@@ -1046,13 +1383,22 @@ fn say_denied(
     cut: u64,
     presets: &[&str],
 ) {
+    let any_model = presets.iter().any(|p| preset_supports_model_server(p));
+    let all_model = presets.iter().all(|p| preset_supports_model_server(p));
+    let exception = match (any_model, all_model) {
+        (true, true) => "unless a key route or supported --model-server applies",
+        (true, false) => {
+            "unless a key route, or supported --model-server for claude/codex, applies"
+        }
+        (false, _) => "unless a key route applies",
+    };
     let preset_note = match presets {
         [] => None,
         [one] => Some(format!(
-            "required by preset {one}; next start refuses until allowed"
+            "required by preset {one}; next start refuses until allowed ({exception})"
         )),
         many => Some(format!(
-            "required by presets {}; next start refuses until allowed",
+            "required by presets {}; next start refuses until allowed ({exception})",
             many.join(", ")
         )),
     };
@@ -1075,7 +1421,7 @@ fn say_denied(
     let _ = io::stdout().write_all(line.as_bytes());
 }
 
-/// Active key and push routes that still reach a denied server.
+/// Key grants and push settings that a server denial does not revoke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenServerRoutes {
     /// Sorted escaped key names still bound to this server, or `Err(())` when stored keys could
@@ -1096,9 +1442,17 @@ pub(crate) fn write_open_route_notes(
     match &routes.key_names {
         Ok(names) => {
             for name in names {
+                let advice = if global {
+                    "A yard with a grant may still use its route. See the grants with `sandyard key ls`.".to_owned()
+                } else {
+                    let revoke = printed::in_project("sandyard key revoke");
+                    format!(
+                        "A yard of this project may still use its route. To end access through this key for the project, run `{revoke} -- {name}`."
+                    )
+                };
                 let _ = writeln!(
                     out,
-                    "Note: stored key {name} is bound to {server}; yards keep reaching it through the key route until you run `sandyard key rm {name}`."
+                    "Note: stored key {name} is bound to {server}. {advice}"
                 );
             }
         }
@@ -1130,34 +1484,37 @@ pub(crate) fn write_open_route_notes(
     }
 }
 
-/// Discovers routes that still reach `server` after `sandyard deny` (never reading secrets) and
+/// Finds grants that may still reach `server` after `sandyard deny` (never reading secrets) and
 /// formats their notes with [`write_open_route_notes`]. Does not affect `deny`'s own success or
 /// failure.
 fn say_still_reachable_routes(
     paths: &SandyardPaths,
     server: &AllowedServer,
-    project_id: Option<&str>,
+    project: Option<(&str, &str)>,
     yard: Option<&YardId>,
-    global: bool,
     out: &mut impl Write,
 ) {
-    let key_names = match crate::keys::list_key_bindings(paths) {
-        Ok(mut bindings) => {
-            bindings.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(bindings
-                .into_iter()
+    // Pushing is indexed by project ID. Key grants use the separate repository grant ID.
+    let global = project.is_none();
+    let key_names = crate::keys::list_stored_keys(paths)
+        .map(|keys| {
+            keys.into_iter()
+                .filter(|key| match project {
+                    Some((_, grant)) => crate::keys::key_allows_project(key, grant),
+                    None => key.projects.as_ref().is_some_and(|p| !p.is_empty()),
+                })
+                .map(|key| key.binding)
                 .filter(|b| b.host.eq_ignore_ascii_case(&server.host) && b.port == server.port)
-                .map(|b| escape_name(&b.name))
-                .collect())
-        }
-        Err(_) => Err(()),
-    };
+                .map(|b| b.name)
+                .collect()
+        })
+        .map_err(|_| ());
     let push_open =
         if server.port == 443 && matches!(server.host.as_str(), "github.com" | "api.github.com") {
             if global {
                 crate::push::github::is_pushing_enabled_anywhere(paths)
             } else {
-                project_id.is_some_and(|pid| {
+                project.is_some_and(|(pid, _)| {
                     crate::push::github::is_pushing_enabled_for_project(paths, pid, yard)
                 })
             }
@@ -1178,6 +1535,7 @@ fn deny_in_every_yard(
     server: &AllowedServer,
     mut progress: DenyProgress,
     first_batch: &[MatchedYard],
+    early: DenyProgress,
 ) -> SandyardResult<bool> {
     let mut first_targets = progress.collect_batch(first_batch, true, server);
     for run_id in after_stored(server, HOLDS_FOR_EVERY_YARD, runtime_ctl_runs(paths))? {
@@ -1207,6 +1565,7 @@ fn deny_in_every_yard(
         }
         progress.notify_parallel(paths, &targets, server);
     }
+    progress.add_early(early);
     progress.finish(server, true, None)
 }
 
@@ -1215,7 +1574,8 @@ fn deny_in_every_yard(
 ///
 /// Always writes the persistent exclusion and rules file(s) first and notifies running yards
 /// second (in parallel, with a short per-yard timeout), so one unresponsive yard cannot delay
-/// cutting the others and a yard starting in between reads the updated exclusions.
+/// cutting the others and a yard starting in between reads the updated exclusions. When another
+/// command holds the rules, the running yards are also told once before, see [`hold_for_deny`].
 pub fn run_deny_command(
     paths: &SandyardPaths,
     target: &str,
@@ -1232,6 +1592,11 @@ pub fn run_deny_command(
                 "--global cannot be combined with --yard or --project.",
             ));
         }
+        let server = validate_listed_server(target)?;
+        let (edit, early) = hold_for_deny(paths, true, &server, || {
+            let runs = runtime_ctl_runs(paths).unwrap_or_default();
+            runs.into_iter().map(|run| (None, run)).collect()
+        })?;
         let GlobalDenialStart {
             server,
             denial_added,
@@ -1241,14 +1606,15 @@ pub fn run_deny_command(
         } = persist_global_denial_and_edit_initial(paths, target, &progress.seen_yards)?;
         progress.denial_changed = denial_added;
         progress.rules_changed = config_changed;
-        progress.exclusion_stands = true;
+        progress.exclusion_stands = Some(true);
 
         // The exclusion is stored from here on. So what a project's damaged file means for it is
         // said also when a later step fails.
-        let done = deny_in_every_yard(paths, &server, progress, &first_batch);
+        let done = deny_in_every_yard(paths, &server, progress, &first_batch, early);
+        drop(edit);
         say_unreadable(&mut io::stdout(), &unreadable);
         if done? {
-            say_still_reachable_routes(paths, &server, None, None, true, &mut io::stdout());
+            say_still_reachable_routes(paths, &server, None, None, &mut io::stdout());
         }
         return Ok(());
     }
@@ -1264,14 +1630,27 @@ pub fn run_deny_command(
     };
     let project = identify_project(&project_dir)?;
 
+    // `deny --yard` needs a yard, so without the folder of Sandyard's data it refuses anyway.
+    let (edit, early) = hold_for_deny(paths, yard.is_none(), &server, || {
+        // Only to find the yards: nothing is changed.
+        let unchanged = |_: &YardId, _: &fs::File, _: &Path| -> SandyardResult<bool> { Ok(false) };
+        let none = HashSet::new();
+        let matched = edit_matching_yards(paths, &project, yard, &none, false, unchanged);
+        let matched = matched.unwrap_or_default();
+        let runs = running_in_batch(&matched);
+        let runs = matched.into_iter().zip(runs);
+        runs.filter_map(|(matched, run)| Some((Some(matched), run.ok()??)))
+            .collect()
+    })?;
     let (inherited, first_batch) = if let Some(explicit_yard) = yard {
-        let (inherited, batch) = persist_yard_denial_and_edit_initial(
+        let (stored, inherited, batch) = persist_yard_denial_and_edit_initial(
             paths,
             &project,
             explicit_yard,
             &server,
             &progress.seen_yards,
         )?;
+        progress.exclusion_stands = stored;
         (inherited, batch)
     } else {
         let (denial_added, inherited, batch) = persist_project_denial_and_edit_initial(
@@ -1281,10 +1660,12 @@ pub fn run_deny_command(
             &progress.seen_yards,
         )?;
         progress.denial_changed = denial_added;
-        progress.exclusion_stands = true;
+        progress.exclusion_stands = Some(true);
         (inherited, batch)
     };
 
+    // A later allow must not reopen the server before this deny reaches the live filter.
+    // The separate lock of the exclusions was released when the disk edits finished.
     if !first_batch.is_empty() {
         let first_targets = progress.collect_batch(&first_batch, false, &server);
         progress.notify_parallel(paths, &first_targets, &server);
@@ -1308,28 +1689,50 @@ pub fn run_deny_command(
         }
     }
 
+    drop(edit);
     if yard.is_none() && inherited.contains(&server) {
         eprintln!(
             "sandyard: note: {server} is excluded for every yard of this project (including new ones), and remains in the global list for other projects; use `sandyard deny --global {server}` to exclude it everywhere."
         );
     }
 
-    if let Some(explicit_yard) = yard {
-        // For `--yard` the exclusion is in the file of that yard. It is there only when that file
-        // could be written, so the answer reads the file instead of guessing.
-        progress.exclusion_stands = yard_exclusion_stands(paths, explicit_yard, &server);
-    }
+    progress.add_early(early);
     if progress.finish(&server, false, yard)? {
         say_still_reachable_routes(
             paths,
             &server,
-            Some(&project.project_id),
+            Some((&project.project_id, &project.grant_id)),
             yard,
-            false,
             &mut io::stdout(),
         );
     }
     Ok(())
+}
+
+/// `deny` waits only [`DENY_EDIT_WAIT`] for an `allow` or another `deny` that still changes the
+/// lists and the exclusions: the owner may need the server closed now. So before that wait, the
+/// runs that `running` names close it, and what they answered comes back, for
+/// [`DenyProgress::add_early`]. They hear it again after the exclusion is stored, because the other
+/// command can open it again meanwhile. After the wait `deny` goes on, and says what it cannot
+/// make sure.
+fn hold_for_deny(
+    paths: &SandyardPaths,
+    create: bool,
+    server: &AllowedServer,
+    running: impl FnOnce() -> Vec<(Option<MatchedYard>, RunId)>,
+) -> SandyardResult<(RulesEdit, DenyProgress)> {
+    let mut edit = lock_rules_edit(paths, create, Duration::ZERO)?;
+    let mut first = DenyProgress::default();
+    if matches!(edit, RulesEdit::Busy) {
+        first.notify_parallel(paths, &running(), server);
+        edit = lock_rules_edit(paths, create, DENY_EDIT_WAIT)?;
+    }
+    if matches!(edit, RulesEdit::Busy) {
+        eprintln!(
+            "sandyard: warning: another `sandyard allow` or `sandyard deny` still changes the rules, so this `deny` goes on without waiting for it. Sandyard cannot make sure that the other command does not open {server} again: when it has ended, run this `deny` once more."
+        );
+    }
+    Ok((edit, first))
 }
 
 /// What one running yard has done with an `allow`.
@@ -1339,10 +1742,12 @@ enum AllowAnswer {
     Open,
     /// A yard without `--live`: nono's list holds until its next start.
     NextStart,
-    /// A `--live` yard with a list of its own, which a global `allow` does not change.
+    /// The list of this `--live` run does not include the name.
     OwnList,
     /// A key route or pushing closes the direct way for this whole run.
     OnlyRoute,
+    /// A model server run keeps this preset's cloud or sign-in server closed.
+    ModelClosed,
     /// The run has ended meanwhile, so its next start reads the rules.
     Gone,
 }
@@ -1372,11 +1777,21 @@ fn notify_allow_run(
         Ok(ControlResponse::Refused { refusal }) if refusal.code == ONLY_A_ROUTE => {
             Ok(AllowAnswer::OnlyRoute)
         }
+        Ok(ControlResponse::Refused { refusal }) if refusal.code == CLOSED_FOR_MODEL => {
+            Ok(AllowAnswer::ModelClosed)
+        }
         Ok(ControlResponse::Refused { refusal }) => {
             Err(format_unconfirmed(yard, Some(run_id), &refusal.message))
         }
-        Err(SendFailure::SocketGone) if has_ended() => Ok(AllowAnswer::Gone),
-        Err(SendFailure::SocketGone) => Err(format_unconfirmed(
+        Err(SendFailure::SocketGone | SendFailure::Disconnected)
+            if match matched {
+                Some(m) => !still_holds_after_its_control(Some(m), run_id),
+                None => has_ended(),
+            } =>
+        {
+            Ok(AllowAnswer::Gone)
+        }
+        Err(SendFailure::SocketGone | SendFailure::Disconnected) => Err(format_unconfirmed(
             yard,
             Some(run_id),
             "control channel did not answer",
@@ -1421,7 +1836,10 @@ pub fn run_allow_command(
             let matched = matched_layout(&layout);
             match running_in_matched(&matched) {
                 Ok(Some(run_id)) => vec![(Some(matched), run_id)],
-                Ok(None) => Vec::new(),
+                Ok(None) => {
+                    now.held = usize::from(is_held(&matched));
+                    Vec::new()
+                }
                 Err(err) => {
                     let detail = format_unconfirmed(Some(&layout.yard_id), None, &err.message);
                     return Err(not_confirmed(&server, &now, &[detail]));
@@ -1449,10 +1867,10 @@ pub fn run_allow_command(
                 now.written = Some(Written::GlobalList);
             }
             unreadable = could_not_read;
-            runtime_ctl_runs(paths)?
-                .into_iter()
-                .map(|run_id| (None, run_id))
-                .collect()
+            // First the runs that can be asked, so that a start in between counts as one of the two.
+            let runs = runtime_ctl_runs(paths)?;
+            now.held = held_without_these_runs(paths, &runs);
+            runs.into_iter().map(|run_id| (None, run_id)).collect()
         }
         AllowTargets::ProjectClearedNoYard { named } => {
             if !named {
@@ -1485,7 +1903,7 @@ pub fn run_allow_command(
             for (m, res) in matched_yards.into_iter().zip(active) {
                 match res {
                     Ok(Some(run_id)) => out.push((Some(m), run_id)),
-                    Ok(None) => (),
+                    Ok(None) => now.held += usize::from(is_held(&m)),
                     Err(err) => lookup_unconfirmed.push(format_unconfirmed(
                         Some(&m.yard_id),
                         None,
@@ -1526,26 +1944,30 @@ pub fn run_allow_command(
             })
             .collect()
     });
-    apply_allow_answers(&server, &mut now, global, opened, answers)?;
+    // The lists are written even when a running yard does not confirm the change.
+    let note = (remaining_projects > 0).then(|| {
+        let arg = crate::rules::server_cli_arg(&server);
+        if remaining_projects == 1 {
+            format!(
+                "Note: 1 project still excludes {server}; run `sandyard allow {arg}` in that project to open it there."
+            )
+        } else {
+            format!(
+                "Note: {remaining_projects} projects still exclude {server}; run `sandyard allow {arg}` in each of those projects to open it there."
+            )
+        }
+    });
+    if let Err(mut err) = apply_allow_answers(&server, &mut now, global, opened, answers) {
+        if let Some(note) = note {
+            err.message.push('\n');
+            err.message.push_str(&note);
+        }
+        return Err(err);
+    }
     let mut stdout = io::stdout();
     let _ = stdout.write_all(texts::allowed_now(&server, &now).as_bytes());
-    if remaining_projects > 0 {
-        let arg = if server.port == 443 {
-            server.host.clone()
-        } else {
-            server.to_string()
-        };
-        if remaining_projects == 1 {
-            let _ = writeln!(
-                stdout,
-                "Note: 1 project still excludes {server}; run `sandyard allow {arg}` in that project to open it there."
-            );
-        } else {
-            let _ = writeln!(
-                stdout,
-                "Note: {remaining_projects} projects still exclude {server}; run `sandyard allow {arg}` in each of those projects to open it there."
-            );
-        }
+    if let Some(note) = note {
+        let _ = writeln!(stdout, "{note}");
     }
     if let Some(why) = unlisted {
         let _ = writeln!(
@@ -1565,12 +1987,16 @@ fn apply_allow_answers(
     opened: Vec<YardId>,
     answers: Vec<(Option<YardId>, Result<AllowAnswer, String>)>,
 ) -> SandyardResult<()> {
-    // A silent yard may also have a route that keeps the direct way closed.
+    // A silent yard may also have a route that keeps the direct way closed. A live run
+    // can lack a server that the selected worktree adds at the next start.
     if now.yard.is_none()
         && now.written.is_none()
-        && answers
-            .iter()
-            .any(|(_, answer)| matches!(answer, Ok(AllowAnswer::OnlyRoute) | Err(_)))
+        && answers.iter().any(|(_, answer)| {
+            matches!(
+                answer,
+                Ok(AllowAnswer::OnlyRoute | AllowAnswer::ModelClosed) | Err(_)
+            ) || (!global && matches!(answer, Ok(AllowAnswer::OwnList)))
+        })
     {
         now.written = Some(if global {
             Written::GlobalList
@@ -1583,28 +2009,30 @@ fn apply_allow_answers(
     }
     let mut unconfirmed = Vec::new();
     for (yard_id, answer) in answers {
-        if matches!(answer, Ok(AllowAnswer::OnlyRoute) | Err(_))
-            && let Some(Written::Project { later, .. }) = &mut now.written
+        if matches!(
+            answer,
+            Ok(AllowAnswer::OnlyRoute | AllowAnswer::ModelClosed) | Err(_)
+        ) && let Some(Written::Project { later, .. }) = &mut now.written
         {
             later.retain(|other| yard_id.as_ref() != Some(other));
         }
         match answer {
             Ok(AllowAnswer::Open) => {
                 now.open += 1;
-                // With `--live` the name is open now, and no longer only from the next start.
-                if let Some(Written::Project {
-                    now: open_now,
-                    later,
-                }) = &mut now.written
+                // Keep the selected worktree's answer for the next start as well.
+                if let Some(Written::Project { now: open_now, .. }) = &mut now.written
                     && let Some(yard_id) = yard_id
                 {
-                    later.retain(|other| other != &yard_id);
+                    // The live run can have started in another worktree. Its reply tells
+                    // us more about this run than the selected worktree's settings do.
+                    now.stays_closed.retain(|(other, _)| other != &yard_id);
                     open_now.push(yard_id);
                 }
             }
             Ok(AllowAnswer::NextStart) => now.next_start += 1,
             Ok(AllowAnswer::OwnList) => now.own_list += 1,
             Ok(AllowAnswer::OnlyRoute) => now.only_route += 1,
+            Ok(AllowAnswer::ModelClosed) => now.model_closed += 1,
             Ok(AllowAnswer::Gone) => (),
             Err(detail) => unconfirmed.push(detail),
         }
@@ -1630,6 +2058,7 @@ fn with_yard_commands(server: &AllowedServer, yards: &[YardId]) -> Vec<(YardId, 
 fn matched_layout(layout: &YardLayout) -> MatchedYard {
     MatchedYard {
         yard_id: layout.yard_id.clone(),
+        folder: None,
         active_dir: layout.yard_dir.clone(),
         yard_dir: layout.yard_dir.clone(),
         preset: None,
@@ -1650,6 +2079,166 @@ fn not_confirmed(server: &AllowedServer, now: &AllowedNow, unconfirmed: &[String
 mod tests {
     use super::*;
     use crate::rules::validate_server_target;
+
+    /// What a run answered before the wait of `deny` counts once, also when the run has ended
+    /// before the second time. The control: a run that answers both times counts once, and its
+    /// later answer stands.
+    #[test]
+    fn early_deny_answers_stand_for_runs_that_have_ended_since() {
+        let [a, b] = ["run-a", "run-b"].map(|name| RunId::new(name).unwrap());
+        let early = || DenyProgress {
+            runs: 2,
+            total_cut: 3,
+            unconfirmed: vec!["run run-b (The log is full)".to_owned()],
+            answers: vec![
+                (a.clone(), Ok(3)),
+                (b.clone(), Err("run run-b (The log is full)".to_owned())),
+            ],
+            ..DenyProgress::default()
+        };
+        let mut ended = DenyProgress::default();
+        ended.add_early(early());
+        assert_eq!((ended.runs, ended.total_cut), (1, 3));
+        assert_eq!(ended.unconfirmed, ["run run-b (The log is full)"]);
+
+        let mut answered = DenyProgress {
+            runs: 2,
+            total_cut: 1,
+            answers: vec![(a.clone(), Ok(1)), (b.clone(), Ok(0))],
+            ..DenyProgress::default()
+        };
+        answered.add_early(early());
+        assert_eq!((answered.runs, answered.total_cut), (2, 4));
+        assert!(
+            answered.unconfirmed.is_empty(),
+            "{:?}",
+            answered.unconfirmed
+        );
+    }
+
+    /// A run refused `deny` because its log is full, and the file of the yard could not be written
+    /// either. The answer says what stands on the disk: not the exclusion when it is not there, and
+    /// the exclusion alone when only the list failed. The control: without an error of a rule file
+    /// the rules on disk are updated.
+    #[test]
+    fn an_unconfirmed_deny_says_only_what_stands_on_the_disk() {
+        let server = validate_server_target("held.example").unwrap();
+        let yard = YardId::new("one").unwrap();
+        let said = |stands: bool, failed: bool| {
+            let full = Refusal::new(
+                RefusalKind::InternalError,
+                "Could not write the rules (No space left on device).",
+            );
+            let progress = DenyProgress {
+                unconfirmed: vec!["run run-1 (The log is full)".to_owned()],
+                rule_errors: failed.then(|| (yard.clone(), full)).into_iter().collect(),
+                exclusion_stands: Some(stands),
+                ..DenyProgress::default()
+            };
+            let e = progress.finish(&server, false, Some(&yard)).unwrap_err();
+            assert_eq!(e.code, "yard-not-confirmed", "{e:?}");
+            assert!(e.message.contains("run run-1 (The log is full)"), "{e:?}");
+            (e.message, e.hint.unwrap())
+        };
+        let (message, hint) = said(false, true);
+        assert!(
+            message.starts_with("The exclusion of held.example:443 is not on the disk:"),
+            "{message}"
+        );
+        assert!(message.contains("No space left on device"), "{message}");
+        assert!(
+            !message.contains("Updated") && !hint.contains("updated"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("run the same `sandyard deny` again"),
+            "{hint}"
+        );
+        let (message, hint) = said(true, true);
+        assert!(
+            message.starts_with("The exclusion of held.example:443 is stored"),
+            "{message}"
+        );
+        assert!(message.contains("No space left on device"), "{message}");
+        assert!(hint.starts_with("The exclusion is stored"), "{hint}");
+        let (message, hint) = said(true, false);
+        assert!(
+            message.starts_with("Updated rules for held.example:443"),
+            "{message}"
+        );
+        assert!(hint.starts_with("The rules on disk are updated"), "{hint}");
+    }
+
+    #[test]
+    fn a_live_opening_in_another_worktree_only_speaks_for_this_run() {
+        let server = validate_server_target("shop.example").unwrap();
+        let one = YardId::new("one").unwrap();
+        let mut now = AllowedNow {
+            stays_closed: with_yard_commands(&server, std::slice::from_ref(&one)),
+            written: Some(Written::Project {
+                now: vec![],
+                later: vec![],
+            }),
+            ..AllowedNow::default()
+        };
+        let answers = vec![(Some(one), Ok(AllowAnswer::Open))];
+        apply_allow_answers(&server, &mut now, false, vec![], answers).unwrap();
+        let said = texts::allowed_now(&server, &now);
+        assert!(
+            said.contains("now in yard one until this run ends"),
+            "{said}"
+        );
+        assert!(!said.contains("stays closed"), "{said}");
+    }
+
+    #[test]
+    fn global_allow_distinguishes_a_live_opening_from_the_list_for_later_starts() {
+        let server = validate_server_target("shop.example").unwrap();
+        let one = YardId::new("one").unwrap();
+        let mut now = AllowedNow {
+            stays_closed: with_yard_commands(&server, &[one]),
+            written: Some(Written::GlobalList),
+            ..AllowedNow::default()
+        };
+        let answers = vec![(None, Ok(AllowAnswer::Open))];
+        apply_allow_answers(&server, &mut now, true, vec![], answers).unwrap();
+        for said in [
+            texts::allowed_now(&server, &now),
+            texts::allow_not_confirmed(&server, &now, "another run"),
+        ] {
+            assert!(said.contains("open now in 1 running yard"), "{said}");
+            assert!(!said.contains("stays closed in yard one"), "{said}");
+            assert!(
+                said.contains("the global list alone does not open it in yard one"),
+                "{said}"
+            );
+            assert!(
+                said.contains("`sandyard allow --yard one shop.example`"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn dash_commands_in_allow_and_deny() {
+        let server = validate_server_target("shop.example").unwrap();
+        let yard = YardId::new("-demo").unwrap();
+        let command = deny_reallow_command(&server, false, Some(&yard));
+        printed::check_dash_commands(&command, 1);
+        let now = AllowedNow {
+            stays_closed: with_yard_commands(&server, std::slice::from_ref(&yard)),
+            written: Some(Written::GlobalList),
+            ..AllowedNow::default()
+        };
+        printed::check_dash_commands(&texts::allowed_now(&server, &now), 1);
+        let routes = OpenServerRoutes {
+            key_names: Ok(vec!["-demo".into()]),
+            push_open: true,
+        };
+        let mut out = Vec::new();
+        write_open_route_notes(&server, Some(&yard), false, &routes, &mut out);
+        printed::check_dash_commands(&String::from_utf8(out).unwrap(), 1);
+    }
 
     #[test]
     fn unconfirmed_global_allow_reports_routes_with_and_without_a_live_opening() {
@@ -1684,6 +2273,43 @@ mod tests {
                 "{hint}"
             );
         }
+    }
+
+    /// A live run can have started with another version of the approved settings.
+    #[test]
+    fn allow_does_not_call_a_confirmed_open_yard_closed() {
+        let server = validate_server_target("shop.example").unwrap();
+        let [one, two] = ["one", "two"].map(|name| YardId::new(name).unwrap());
+        let mut now = AllowedNow {
+            stays_closed: with_yard_commands(&server, &[one.clone(), two]),
+            written: Some(Written::Project {
+                now: vec![],
+                later: vec![],
+            }),
+            ..AllowedNow::default()
+        };
+        let answers = vec![(Some(one), Ok(AllowAnswer::Open))];
+        apply_allow_answers(&server, &mut now, false, vec![], answers).unwrap();
+        let said = texts::allowed_now(&server, &now);
+        assert!(
+            said.contains("Allowed now in yard one until this run ends."),
+            "{said}"
+        );
+        assert!(said.contains("It stays closed in yard two:"), "{said}");
+        assert!(!said.contains("allow --yard one"), "{said}");
+
+        // In the other direction only the next start has the server in its settings.
+        let one = YardId::new("one").unwrap();
+        let answers = vec![(Some(one.clone()), Ok(AllowAnswer::OwnList))];
+        let mut now = AllowedNow::default();
+        apply_allow_answers(&server, &mut now, false, vec![one], answers).unwrap();
+        let said = texts::allowed_now(&server, &now);
+        assert!(
+            said.contains("Allowed from the next start in yard one."),
+            "{said}"
+        );
+        assert!(said.contains("current list"), "{said}");
+        assert!(!said.contains("list of its own"), "{said}");
     }
 
     #[test]
@@ -1768,7 +2394,7 @@ mod tests {
         assert!(err.message.starts_with(
             "The exclusion of shop.example:443 is taken back. Allowed now in yard a and from the next start in yard c.\n\
              Whether it is open now could not be confirmed in: yard b (timeout).\n\
-             It stays closed in yard d: to open it there, run `sandyard allow --yard d shop.example`.\n"
+             For later starts, the saved lists alone do not open it in yard d. To add it there, run `sandyard allow --yard d shop.example`.\n"
         ), "{}", err.message);
         assert!(
             err.message.contains("1 running yard without --live"),
@@ -1925,6 +2551,206 @@ mod tests {
         );
         let matched = matched_layout(&yard);
         assert_eq!(running_in_matched(&matched).unwrap(), None);
+    }
+
+    #[test]
+    fn an_allow_cannot_pass_a_deny_waiting_to_notify_the_yard() {
+        use crate::yards::{acquire_yard, finalize_staging_yard};
+
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".git/objects")).unwrap();
+        fs::create_dir_all(project.join(".git/refs")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let id = identify_project(&project).unwrap();
+        let (stage, lock) = acquire_yard(&paths, &id, None, None).unwrap();
+        let layout = finalize_staging_yard(&stage).unwrap();
+        drop(lock);
+        let server = "docs.example";
+        let yard = &layout.yard_id;
+        for (global, root, target) in [
+            (false, Some(project.as_path()), Some(yard)),
+            (false, Some(project.as_path()), None),
+            (true, None, None),
+        ] {
+            run_allow_command(&paths, server, global, root, target).unwrap();
+            // `allow` has closed the lock, but a program that another test starts at this moment has a
+            // copy until it runs. `deny` would find the lock taken, and rightly tell the runs first.
+            let wait = Duration::from_secs(5);
+            let RulesEdit::Held(free) = lock_rules_edit(&paths, false, wait).unwrap() else {
+                panic!("the rules are not free");
+            };
+            free.unlock().unwrap();
+            let other = paths.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            BEFORE_DENY_NOTICE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_| {
+                    // Probe the lock used by allow after the disk change, before notification.
+                    let edit = lock_rules_edit(&other, false, Duration::ZERO).unwrap();
+                    tx.send(matches!(edit, RulesEdit::Busy)).unwrap();
+                }));
+            });
+            run_deny_command(&paths, server, global, root, target).unwrap();
+            assert!(rx.try_recv().unwrap(), "allow could overtake deny");
+            run_allow_command(&paths, server, global, root, target).unwrap();
+        }
+    }
+
+    #[test]
+    fn named_deny_follows_publication_but_never_a_reused_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".git/objects")).unwrap();
+        fs::create_dir_all(project.join(".git/refs")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let id = identify_project(&project).unwrap();
+        let (stage, lock) = crate::yards::acquire_yard(&paths, &id, None, None).unwrap();
+        let yard = &stage.yard_id;
+        let server = validate_server_target("shop.example").unwrap();
+        let edit = || {
+            let (_, _, batch) =
+                persist_yard_denial_and_edit_initial(&paths, &id, yard, &server, &HashSet::new())
+                    .unwrap();
+            batch
+        };
+        let run = RunId::new("test-deny").unwrap();
+        let mut listener = ControlListener::bind(&paths, &run).unwrap();
+        // Supply the result of a live run lookup. The listener answers any request, including
+        // one sent by mistake, so a timeout cannot make the test pass.
+        let notify = |batch: &[MatchedYard], listener: &mut ControlListener| {
+            let targets = [(Some(batch[0].clone()), run.clone())];
+            let paths = paths.clone();
+            let server = server.clone();
+            let sender = thread::spawn(move || {
+                let mut progress = DenyProgress::default();
+                progress.notify_parallel(&paths, &targets, &server);
+                progress
+            });
+            let request = accept_one(listener, &sender).map(|(client, request)| {
+                client.reply(&ControlResponse::Ok { cut: 1 });
+                request
+            });
+            (request, sender.join().unwrap())
+        };
+
+        let batch = edit();
+        let layout = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let (request, progress) = notify(&batch, &mut listener);
+        assert_eq!(
+            request,
+            Some(ControlRequest::Deny {
+                server: server.clone()
+            })
+        );
+        assert_eq!(progress.total_cut, 1);
+        let final_batch = edit();
+        crate::yards::tests::release(lock);
+        fs::rename(&layout.yard_dir, dir.path().join("old")).unwrap();
+        // The folder is still the original one, but a link prevents checking it.
+        // A missing draft name must not hide the error at the published name.
+        std::os::unix::fs::symlink(dir.path().join("old"), &layout.yard_dir).unwrap();
+        let unreadable = |progress: DenyProgress| {
+            let err = progress.finish(&server, false, Some(yard)).unwrap_err();
+            assert_eq!(err.code, "yard-not-confirmed");
+            let reason = std::io::Error::from_raw_os_error(libc::ELOOP).to_string();
+            assert!(err.message.contains(&reason), "{err}");
+            assert!(!err.message.contains("no longer identifies"), "{err}");
+            assert!(!err.message.contains("Denied"), "{err}");
+            assert!(err.hint.unwrap().contains("Check the path"));
+        };
+        for matched in [&batch, &final_batch] {
+            let (request, progress) = notify(matched, &mut listener);
+            assert_eq!(request, None, "a request went to an unchecked folder");
+            unreadable(progress);
+            let mut progress = DenyProgress::default();
+            assert!(progress.collect_batch(matched, false, &server).is_empty());
+            unreadable(progress);
+        }
+        fs::remove_file(&layout.yard_dir).unwrap();
+        let (next, _lock) = crate::yards::acquire_yard(&paths, &id, None, Some(yard)).unwrap();
+        crate::yards::finalize_staging_yard(&next).unwrap();
+        let check = |progress: DenyProgress| {
+            let err = progress.finish(&server, false, Some(yard)).unwrap_err();
+            assert_eq!(err.code, "yard-not-confirmed");
+            assert!(err.message.contains("could not confirm"), "{err}");
+            assert!(!err.message.contains("Denied"), "{err}");
+            assert!(err.hint.unwrap().contains("choose the yard again"));
+        };
+        for batch in [batch, final_batch] {
+            let (request, progress) = notify(&batch, &mut listener);
+            assert_eq!(request, None, "the replacement received a denial");
+            check(progress);
+            // With no live run the new yard must not be reported as denied either.
+            let mut progress = DenyProgress::default();
+            assert!(progress.collect_batch(&batch, false, &server).is_empty());
+            check(progress);
+        }
+        assert!(!layout.yard_dir.join("denials.json").exists());
+    }
+
+    #[test]
+    fn deny_during_first_start_reports_the_locked_edit_when_the_run_times_out() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".git/objects")).unwrap();
+        fs::create_dir_all(project.join(".git/refs")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let id = identify_project(&project).unwrap();
+        let (stage, _lock) = crate::yards::acquire_yard(&paths, &id, None, None).unwrap();
+        let draft = stage.staging_dir.as_ref().unwrap();
+        let file = draft.join("denials.json");
+        let deny = || {
+            BEFORE_DENY_NOTICE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|progress| {
+                    progress.unconfirmed.push("run timed out".to_owned());
+                }));
+            });
+            let yard = Some(&stage.yard_id);
+            let e =
+                run_deny_command(&paths, "held.example", false, Some(&project), yard).unwrap_err();
+            assert_eq!(e.code, "yard-not-confirmed", "{e:?}");
+            assert!(e.message.contains("run timed out"), "{e:?}");
+            assert!(!stage.yard_dir.exists());
+            assert!(!draft.join(".denials.json.tmp").exists());
+            e.message
+        };
+
+        // Force the early round as well. Only the notice after the edit times out.
+        let held = lock_rules_edit(&paths, true, Duration::ZERO).unwrap();
+        assert!(matches!(held, RulesEdit::Held(_)));
+        crate::rules::FAIL_DENIAL_WRITE.set(true);
+        let failed = deny();
+        drop(held);
+        assert!(failed.contains("No space left on device"), "{failed}");
+        assert!(failed.contains("is not on the disk"), "{failed}");
+        assert!(!file.exists());
+
+        fs::create_dir(&file).unwrap();
+        let unknown = deny();
+        assert!(unknown.contains("expected regular file"), "{unknown}");
+        assert!(file.is_dir());
+        fs::remove_dir(&file).unwrap();
+
+        // Now only the list fails. A second attempt finds the exclusion already there.
+        fs::create_dir(&stage.yard_rules_file).unwrap();
+        for _ in 0..2 {
+            let saved = deny();
+            let bytes = fs::read(&file).unwrap();
+            let set: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                set["denied_servers"],
+                serde_json::json!(["held.example:443"])
+            );
+            assert!(saved.contains("expected regular file"), "{saved}");
+            assert!(saved.contains("held.example:443 is stored"), "{saved}");
+        }
+        assert!(unknown.contains("could not tell whether"), "{unknown}");
+        assert!(!unknown.contains("is not on the disk"), "{unknown}");
     }
 
     #[test]
@@ -2218,7 +3044,7 @@ mod tests {
     }
 
     #[test]
-    fn deny_note_names_bound_key_without_reading_secrets() {
+    fn deny_note_skips_unassigned_keys_without_reading_secrets() {
         let dir =
             tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
         let paths = SandyardPaths::with_base(dir.path());
@@ -2229,11 +3055,8 @@ mod tests {
             port: 443,
         };
         let mut out = Vec::new();
-        say_still_reachable_routes(&paths, &server, None, None, false, &mut out);
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("model-key"), "{text:?}");
-        assert!(text.contains("sandyard key rm model-key"), "{text:?}");
-        assert_eq!(text.lines().count(), 1, "{text:?}");
+        say_still_reachable_routes(&paths, &server, None, None, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -2250,20 +3073,14 @@ mod tests {
                 port: 443,
             };
             let mut out = Vec::new();
-            say_still_reachable_routes(&paths, &server, Some(&project_id), None, false, &mut out);
+            let project = Some((project_id.as_str(), ""));
+            say_still_reachable_routes(&paths, &server, project, None, &mut out);
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("sandyard push off"), "{host}: {text:?}");
             assert!(text.contains("this project"), "{host}: {text:?}");
 
             let mut out_yard = Vec::new();
-            say_still_reachable_routes(
-                &paths,
-                &server,
-                Some(&project_id),
-                Some(&yard),
-                false,
-                &mut out_yard,
-            );
+            say_still_reachable_routes(&paths, &server, project, Some(&yard), &mut out_yard);
             let text_yard = String::from_utf8(out_yard).unwrap();
             assert!(text_yard.contains("yard yard-1"), "{host}: {text_yard:?}");
             assert!(
@@ -2272,7 +3089,7 @@ mod tests {
             );
 
             let mut out_global = Vec::new();
-            say_still_reachable_routes(&paths, &server, None, None, true, &mut out_global);
+            say_still_reachable_routes(&paths, &server, None, None, &mut out_global);
             let text_global = String::from_utf8(out_global).unwrap();
             assert!(
                 text_global.contains("at least one project"),
@@ -2304,7 +3121,8 @@ mod tests {
                 port,
             };
             let mut out = Vec::new();
-            say_still_reachable_routes(&paths, &server, Some(&project_id), None, false, &mut out);
+            let project = Some((project_id.as_str(), ""));
+            say_still_reachable_routes(&paths, &server, project, None, &mut out);
             assert!(
                 out.is_empty(),
                 "expected no note for {host}:{port}, got {:?}",
@@ -2331,7 +3149,7 @@ mod tests {
             tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
         let empty_paths = SandyardPaths::with_base(empty_dir.path());
         let mut out = Vec::new();
-        say_still_reachable_routes(&empty_paths, &server, None, None, false, &mut out);
+        say_still_reachable_routes(&empty_paths, &server, None, None, &mut out);
         assert!(
             out.is_empty(),
             "expected no note, got {:?}",
@@ -2371,7 +3189,7 @@ mod tests {
             fs::set_permissions(&bad_path, Permissions::from_mode(mode)).unwrap();
 
             let mut out = Vec::new();
-            say_still_reachable_routes(&paths, &server, None, None, false, &mut out);
+            say_still_reachable_routes(&paths, &server, None, None, &mut out);
             let text = String::from_utf8(out).unwrap();
             assert_eq!(
                 text,
@@ -2392,14 +3210,7 @@ mod tests {
 
             // The push note below still appears when denying github.com.
             let mut gh_out = Vec::new();
-            say_still_reachable_routes(
-                &paths,
-                &github,
-                Some(&project_id),
-                None,
-                false,
-                &mut gh_out,
-            );
+            say_still_reachable_routes(&paths, &github, Some((&project_id, "")), None, &mut gh_out);
             let gh_text = String::from_utf8(gh_out).unwrap();
             let lines: Vec<&str> = gh_text.lines().collect();
             assert_eq!(lines.len(), 2, "{label}: {gh_text:?}");
@@ -2618,11 +3429,18 @@ mod tests {
                     refusal: Refusal::with_code(
                         RefusalKind::InvalidCommand,
                         NO_BLOCK_SEEN,
-                        "The filter of this run has not refused shop.example:443 earlier in this run.",
+                        "The filter of this run has not refused shop.example:443 earlier in this run, so it stays closed.",
                     ),
                 });
                 let err = sender.join().unwrap().unwrap_err();
                 assert_eq!(err.code, NO_BLOCK_SEEN);
+                assert!(
+                    err.message
+                        .contains("no unused refusal for shop.example:443"),
+                    "{err:?}"
+                );
+                assert!(err.message.contains("changed nothing"), "{err:?}");
+                assert!(!err.message.contains("stays closed"), "{err:?}");
             } else {
                 client.reply(&ControlResponse::Ok { cut: 0 });
                 assert_eq!(sender.join().unwrap().unwrap(), shop);
@@ -2660,7 +3478,14 @@ mod tests {
             let (result, warning) = sender.join().unwrap();
             let err = result.unwrap_err();
             assert_eq!(err.kind, RefusalKind::InvalidCommand);
-            assert!(err.message.contains("nothing was sent"), "{}", err.message);
+            // The server may be open already, so nothing here says that it is closed.
+            assert_eq!(
+                err.message,
+                "The answer was not yes, so nothing was sent to run run-1."
+            );
+            assert!(!warning.contains("closed"), "{warning}");
+            let ask = "Type yes to send the request, anything else sends nothing: ";
+            assert!(warning.ends_with(ask), "{warning}");
             for words in [
                 "shop.example:443",
                 "run-1",
@@ -2685,5 +3510,134 @@ mod tests {
         client.reply(&ControlResponse::Ok { cut: 0 });
         sender.join().unwrap().unwrap();
         assert_eq!(snapshot_files(dir.path()), before);
+    }
+
+    #[test]
+    fn model_off_eof_before_reply_reports_unconfirmed_not_stopped() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run = RunId::new("run-eof-1").unwrap();
+        let mut listener = ControlListener::bind(&paths, &run).unwrap();
+
+        let (client_paths, client_run) = (paths.clone(), run.clone());
+        let sender = thread::spawn(move || {
+            run_model_off_command(&client_paths, None, None, Some(&client_run))
+        });
+        let (client, req) = accept_one(&mut listener, &sender).expect("model off sent request");
+        assert!(matches!(req, ControlRequest::ModelOff));
+        // Close the peer connection without replying while the run listener remains alive.
+        drop(client);
+
+        let err = sender.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "yard-not-confirmed", "{err}");
+        assert!(
+            !err.message.contains("no longer running") && err.message.contains("before confirming"),
+            "{err}"
+        );
+
+        // Control: once the listener is dropped and liveness confirms stopped, `model off` reports
+        // stopped.
+        drop(listener);
+        let err = send_model_off(
+            &paths,
+            &run,
+            "run run-eof-1",
+            None,
+            |_| unreachable!(),
+            |_| Ok(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::YardStopped, "{err}");
+    }
+
+    #[test]
+    fn model_off_lost_socket_never_reports_stopped_when_unknown_and_never_hits_new_holder() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let old_run = RunId::new("run-old-1").unwrap();
+        let new_run = RunId::new("run-new-2").unwrap();
+        let yard_dir = dir.path().join("yard-a");
+        fs::create_dir_all(&yard_dir).unwrap();
+
+        // 1. Yard inspection error (e.g. systemd did not answer) -> unconfirmed, never stopped.
+        let err = send_model_off(
+            &paths,
+            &old_run,
+            "yard yard-a",
+            Some(&yard_dir),
+            |_| Err(internal("systemd did not say whether the yard runs.")),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "yard-not-confirmed", "{err}");
+        assert_ne!(err.kind, RefusalKind::YardStopped, "{err}");
+        assert!(!err.message.contains("is no longer running"), "{err}");
+
+        // 2. `--run` with gone socket and unreadable systemd state -> unconfirmed, never stopped.
+        let err = send_model_off(
+            &paths,
+            &old_run,
+            "run run-old-1",
+            None,
+            |_| unreachable!(),
+            |_| Err(internal("User systemd did not answer.")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "yard-not-confirmed", "{err}");
+        assert_ne!(err.kind, RefusalKind::YardStopped, "{err}");
+
+        // 3. `--run` with gone socket while service is still live -> unconfirmed.
+        let err = send_model_off(
+            &paths,
+            &old_run,
+            "run run-old-1",
+            None,
+            |_| unreachable!(),
+            |_| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "yard-not-confirmed", "{err}");
+        assert_ne!(err.kind, RefusalKind::YardStopped, "{err}");
+
+        // 4. Another run (`new_run`) now holds the yard: old run is named, yard is NOT called
+        // stopped, and `new_run`'s live control listener receives zero requests.
+        let mut new_listener = ControlListener::bind(&paths, &new_run).unwrap();
+        let err = send_model_off(
+            &paths,
+            &old_run,
+            "yard yard-a",
+            Some(&yard_dir),
+            |_| Ok(Some(new_run.clone())),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::YardStopped, "{err}");
+        assert!(err.message.contains("run-old-1"), "{err}");
+        assert!(
+            !err.message.contains("yard yard-a is no longer running"),
+            "must not claim the yard is no longer running when another run holds it: {err}"
+        );
+        assert!(
+            new_listener.try_accept().unwrap().is_none(),
+            "model off for old run must never send a request to the new run"
+        );
+
+        // 5. Confirmed stopped yard -> `YardStopped` for the yard.
+        let err = send_model_off(
+            &paths,
+            &old_run,
+            "yard yard-a",
+            Some(&yard_dir),
+            |_| Ok(None),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, RefusalKind::YardStopped, "{err}");
+        assert!(
+            err.message.contains("yard yard-a is no longer running"),
+            "{err}"
+        );
     }
 }

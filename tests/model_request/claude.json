@@ -1,0 +1,16 @@
+{"model":"qwen3-coder","messages":[
+{"role":"user","content":[{"type":"text","text":"Pear \u00fc \ud83c\udf50 \/ \u0041 \u0000 \"\\","cache_control":{"type":"ephemeral"}},
+{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUg=="},"cache_control":{"type":"ephemeral"}},
+{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="},"cache_control":{"type":"ephemeral"}}]},
+{"role":"assistant","content":[{"type":"thinking","thinking":"Hm.","signature":"c2ln"},
+{"type":"tool_use","id":"t1","name":"Read","input":{"path":"a.txt","list":[1,-2.5,0,true,null,{"path":"b","$ref":"http://x"}],"cache_control":"stays"},"cache_control":{"type":"ephemeral"}}]},
+{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"no such file","is_error":true,"cache_control":{"type":"ephemeral"}},
+{"tool_use_id":"t2","type":"tool_result","content":[{"type":"text","text":"b"},{"type":"image","source":{"data":"R0lGODlhAQABAAAA","media_type":"image/gif","type":"base64"}},
+{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="}},{"type":"tool_reference","tool_name":"Write"}]}]},
+{"role":"system","content":"Be short."}],
+"system":[{"type":"text","text":"You help.","cache_control":{"type":"ephemeral"}}],
+"tools":[{"name":"Read","description":"Reads","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"path":{"type":"string"},"$ref":{"type":"string"},"next":{"$ref":"#/properties/path"}},"required":["path"],"additionalProperties":false}},
+{"name":"Write","description":"Writes","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"defer_loading":true}],
+"metadata":{"user_id":"u"},"max_tokens":4096,"stream":true,"temperature":1,"thinking":{"type":"adaptive","display":"omitted"},
+"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},
+"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}

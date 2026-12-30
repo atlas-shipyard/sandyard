@@ -381,9 +381,9 @@ impl Note {
             "The yard {yard} stays, because of this: {why}.\n\
              To see the work in it: {}\n\
              To see the log: sandyard log --run {run}\n\
-             To delete it: {}\n",
+             {}\n",
             here_for("sandyard diff", yard),
-            here_for("sandyard delete", yard)
+            crate::printed::CHOOSE_AGAIN
         ));
         if heard {
             self.forget(folder);
@@ -481,6 +481,7 @@ mod tests {
         let end = |reason| RunEnd {
             reason,
             memory_cause: None,
+            memory_held: None,
             exit_code: Some(7),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -617,7 +618,7 @@ mod tests {
         }
         assert_eq!(
             all(&reasons[..1]),
-            format!("1 commit not landed, in the copy of {place}: 'new'")
+            format!("1 commit to check, in the copy of {place}: 'new'")
         );
     }
 

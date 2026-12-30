@@ -38,13 +38,15 @@ tmp_size = "1GiB"
 
 Nothing else is accepted. A file that names a key, pushing, a folder of yours, the disk reserve or the limits for all yards together is refused, and so is a name that Sandyard does not know.
 
+Sandyard checks `[env]` again at every start. If an earlier version approved a 1Password variable such as `OP_VAULT`, the preview and start now refuse it. Remove every name beginning with `OP_` from `[env]`, regardless of case, then review the changed file with `sandyard approve`. Keep your sign-in outside the yard.
+
 ## Approve it
 
 ```sh
 sandyard approve
 ```
 
-Sandyard shows the whole file, what it would do, and, when you have approved an earlier version, what is different. If you have not approved this version yet, it then asks:
+Sandyard shows the whole file, what it would do, and, when you have approved an earlier version, what is different. If you have not approved this version yet (or if running without `.sandyard.toml` is currently approved via `sandyard approve --absent`, which confirming withdraws across all worktrees), it then asks:
 
 ```text
 Effects of approving these settings:
@@ -64,10 +66,10 @@ The approval holds for this project and all its linked worktrees, and for this e
 A start reads the file of the worktree that you are in, also when you have not committed it.
 
 - **The file has changed.** One changed letter is enough. The refusal (`approval-required`) shows the difference to the version that you approved last. Look at it, and run `sandyard approve`.
-- **The file is gone**, and the project has approved settings. Put it back, or run `sandyard approve --absent` to allow starts without it.
+- **The file is gone**, and the project has approved settings. Put it back, or run `sandyard approve --absent` to allow starts without it. If the disk did not confirm a change to this approval, check the disk and run `sandyard approve --list` to see whether absence is approved.
 - **The file is a link**, or no ordinary file. It is never followed.
 
-`sandyard approve --list` shows what is approved. `sandyard approve --revoke DIGEST` takes one version back and `--revoke-all` takes all of them back, from the next start on. `--revoke-all --project FOLDER` also works after the folder is gone, also for a linked worktree in which you approved. A yard that runs already keeps the settings that it started with.
+`sandyard approve --list` shows what is approved. `sandyard approve --revoke DIGEST` takes one version back and `--revoke-all` takes all of them back, from the next start on. `--revoke-all --project FOLDER` also works after the folder is gone, for the main folder and for up to 16 remembered linked worktree paths in total; when all 16 slots are full, approving from another linked worktree can displace an older live linked worktree path (or leave the new path unrecorded when none of the 16 recorded paths can be confirmed as this repository, in which case the approval says so), and `--revoke-all --project` still works with the main folder. When the folder was a worktree of two projects, it refuses and names both main folders; then give the main folder of the one that you mean. A yard that runs already keeps the settings that it started with.
 
 ## Your rules
 
@@ -104,23 +106,23 @@ cpus = 4
 | --- | --- | --- |
 | `allowed_servers` | Servers that a yard may reach, as `NAME` or `NAME:PORT` | none |
 | `own_addresses` | Addresses that also lead to this computer, so that no yard connects to them (see [Common problems](problems.md)) | none |
-| `tool_dirs` | Folders with programs, which a yard shows read-only. Write whole paths: `~` is not filled in | none |
-| `memory` in `[limits]` | The most memory that one yard may use, at least `256MiB`. Only part is guaranteed by default | `6GiB` on a computer with 16 GB or more, otherwise `3GiB`, up to the shared limit |
+| `tool_dirs` | Folders with programs, which a yard shows read-only. Sandyard looks for the agent in these folders in the order you list them, then in their `bin` folders in the same order. A suggested line for a missing agent adds new folders after all those already listed. Write whole paths because `~` is not filled in | none |
+| `memory` in `[limits]` | The most memory that one yard may use, at least `256MiB`. Only part is guaranteed by default | `6GiB` on a computer with 16 GB or more, otherwise `3GiB`, up to 90% of the shared limit |
 | `max_processes` | Processes of one yard, at least 64 | 256 |
-| `cpus` in `[limits]` | Processors of one yard, from 0.01 to 1024, such as 0.5 or 2. Before Linux 6.18, a very small number (with eight processors, one below 0.04) can hold up everything that writes to the disk for a second or longer, and the start says so | 1.5 |
+| `cpus` in `[limits]` | Processors of one yard, from 0.1 to 1024, such as 0.5 or 2. Before Linux 6.18, on a computer with 25 processors or more, a very small number (with 64 processors, one below 0.26) can hold up everything that writes to the disk for a second or longer, and the start says so | 1.5 |
 | `time_limit` | Time of one run | `12h` |
 | `tmp_size` | Size of each temporary folder in a yard | `128MiB` |
 | `disk_reserve` | Free disk space below which a yard stops. It also stops below 4,096 free file entries, which no key changes | `5GiB` |
 | `memory` in `[shared]` | Memory of all yards together, at least `256MiB` | half of the computer's memory, up to 12 GiB |
-| `cpus` in `[shared]` | Processors of all yards together, from 0.01 to 1024. Used from Linux 6.18 on ([why](limits.md#other-practical-limits)) | half of the computer's processors, and before Linux 6.18 no limit |
+| `cpus` in `[shared]` | Processors of all yards together, from 0.1 to 1024. Used from Linux 6.18 on ([why](limits.md#other-practical-limits)) | half of the computer's processors, and before Linux 6.18 no limit |
 
 A size is a whole number with a unit, such as `KiB`, `MiB` or `GiB`, and a time is a whole number with a unit, such as `s`, `m` or `h`.
 
-A yard's `rules.toml` takes the same keys, but no `[shared]`. Its `allowed_servers` and `tool_dirs` take the place of the lists in `config.toml`, its `own_addresses` are added, and each of its limits wins. When `sandyard allow` adds a server for one yard, it writes this file. `--global` writes `config.toml` instead, `--until-stop` saves nothing, and taking back the exclusion of a project that has no yard or several writes the file of no yard. A yard whose file `allow` has written has a list of its own, and a later `sandyard allow --global SERVER` adds no server to it. If you make the file yourself, give it the mode `0600`. If you save `config.toml` or a `rules.toml` while `sandyard allow` or `sandyard deny` changes it, Sandyard does not write over your version and asks you to run the command again. `deny` can have stored the exclusion already by then. If you save more than once at that moment, or the command is ended, a version of yours can be beside the file, as `.config.toml.kept` or `.rules.toml.kept`. `allow` and `deny` refuse and name it until you have moved it. One case is not covered: an editor that still holds the old file open and writes into it after the change. What it writes then can be lost.
+A yard's `rules.toml` takes the same keys, but no `[shared]`. Its `allowed_servers` and `tool_dirs` take the place of the lists in `config.toml`, its `own_addresses` are added, and each of its limits wins. When `sandyard allow` adds a server for one yard, it writes this file. `--global` writes `config.toml` instead, `--until-stop` saves nothing, and taking back the exclusion of a project that has no yard or several changes no yard's rules file. A yard whose file `allow` has written has a list of its own, and a later `sandyard allow --global SERVER` adds no server to it. If `allow` cannot finish taking back an exclusion after it writes the list, the exclusion still holds. Correct the problem and run the same command again. If you make the file yourself, give it the mode `0600`. If `sandyard allow` or `sandyard deny` sees that you saved a different version of `config.toml` or a `rules.toml` while it was changing the file, it keeps your version and asks you to run the command again. `deny` can have stored the exclusion already by then. If you save more than once at that moment, or the command is ended, a version of yours can be beside the file, as `.config.toml.kept` or `.rules.toml.kept`. `allow` and `deny` refuse and name it until you have moved it. One case is not covered: an editor that still holds the old file open and writes into it after the change. What it writes then can be lost.
 
 ## How yards share the memory
 
-Linux can report a little less memory than the computer came with. Sandyard uses the 6 GiB limit when `MemTotal` in `/proc/meminfo` is at least 15 GiB (15,728,640 kB). A yard can never use more than the shared limit. For example, if Linux sees 4 GiB, the usual shared limit and the limit of one yard are both 2 GiB. If you ask to guarantee more than the shared limit, Sandyard refuses the start.
+Linux can report a little less memory than the computer came with. Sandyard uses the 6 GiB limit when `MemTotal` in `/proc/meminfo` is at least 15 GiB (15,728,640 kB). A yard gets a little less than 90% of the shared limit at most, because Sandyard ends a yard when all together need more than that. For example, if Linux sees 4 GiB, the usual shared limit is 2 GiB, and one yard may use 1842 MiB. When you ask for more, the start says what the yard gets. With `--guarantee-memory` a yard can have all of the shared limit, and a start that asks for more is refused.
 
 Three numbers decide about memory:
 
@@ -128,7 +130,7 @@ Three numbers decide about memory:
 - **What all yards together may use** (`memory` in `[shared]`). They never get more than that from your computer, and no swap.
 - **What each yard is guaranteed:** a tenth of what all yards may use, at most 768 MiB, and never more than the yard may use. Sandyard works it out, and no setting changes it.
 
-A new yard starts when its guaranteed part is still free. So ten yards fit, and up to 16 on a computer with more memory:
+A new yard starts when its guaranteed part is still free, and when the computer has at least a sixteenth of its memory available (at least 512 MiB, at most 1 GiB). With less, Sandyard may soon have to end a yard, as said below. So ten yards fit, and up to 16 on a computer with more memory:
 
 | Memory that Linux sees | All yards together | Guaranteed for each | Yards that fit |
 | --- | --- | --- | --- |
@@ -136,7 +138,7 @@ A new yard starts when its guaranteed part is still free. So ten yards fit, and 
 | 15 GiB | 7680 MiB | 768 MiB | 10 |
 | 24 GiB or more | 12288 MiB | 768 MiB | 16 |
 
-Above its guaranteed part, a yard gets what the others leave. File cache is taken back first, and last from yards within their guaranteed part. The files that an ended yard has left in memory count for nobody. If the yards still need more than 90% of what they may use together, or the computer has less than 512 MiB available, one yard ends. The same happens already below a sixteenth of the computer's memory (at least 512 MiB, at most 1 GiB) when the programs of your session have waited for memory in at least a fifth of the time for about two seconds. Files that a disk still has to write do not count as available then:
+Above its guaranteed part, a yard gets what the others leave. File cache is taken back first, and last from yards within their guaranteed part. The files that an ended yard has left in memory count for nobody. If the yards still need more than 90% of what they may use together, or the computer has less than 512 MiB available, one yard ends. The same happens already below a sixteenth of the computer's memory (at least 512 MiB, at most 1 GiB) when the programs of your session, the yards among them, have waited for memory in at least a fifth of the time for about two seconds. Files that a disk still has to write do not count as available then, and also not at a start:
 
 - Only a yard above its guaranteed part can be chosen. The one exception comes below.
 - It is the largest of those that grew by at least 64 MiB in the last two seconds. If none did, it is the largest.
@@ -146,9 +148,9 @@ The exception concerns the memory guard of the system (`systemd-oomd`), which ru
 
 The copy with the agent's work stays, with its commits and all files. The end of the run, `sandyard attach`, `sandyard log` and `sandyard result` say why memory ran out (the yard's own limit, stopped for other yards, for the computer or before the system memory guard acts, the shared limit, the system memory guard, or the whole computer — or openly that it cannot be known). If this comes too late, Linux ends a yard by its own rule, and then it can be one within its part. [Limits](limits.md#other-practical-limits) says when.
 
-A start is refused when the guaranteed part is not free, also when programs outside the yards have the memory. It is not kept free for later: a program of yours that takes a lot of memory after the start takes it from everybody.
+A start is refused when this memory is not free, also when programs outside the yards have it. The message says how much is there and how much a start needs. The memory is not kept free for later: a program of yours that takes a lot of memory after the start takes it from everybody.
 
-**One yard can be guaranteed all the memory that it may use.** If you count on that, add `--guarantee-memory` to your `sandyard run`. When Linux sees 15 GiB, this guarantees 6 GiB by default and leaves room for just two ordinary yards unless you choose less with `--memory`. This is an option and no setting, so no project can ask for it.
+**One yard can be guaranteed all the memory that it may use.** If you count on that, add `--guarantee-memory` to your `sandyard run`. When Linux sees 15 GiB, this guarantees 6 GiB by default and leaves room for just two ordinary yards unless you choose less with `--memory`. Only the command line can ask for this, so no project can.
 
 ## What wins
 

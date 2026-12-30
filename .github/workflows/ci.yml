@@ -101,7 +101,8 @@ jobs:
           # tcpdump is for the doorway, strace for the preview of a start. The agent of `complete`
           # makes a folder of Python. Grok Build comes compressed with brotli.
           # One test of the yards needs a disk that takes capital and small letters for the same.
-          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump strace python3-venv brotli ntfs-3g screen >/dev/null
+          # linux-libc-dev-armhf-cross supplies the 32-bit Arm kernel headers for the syscall table test.
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap curl tcpdump strace python3-venv brotli ntfs-3g screen linux-libc-dev-armhf-cross >/dev/null
           dpkg-query -W bubblewrap
 
       # GitHub keeps the services of its user running without a login. An ordinary computer does
@@ -220,7 +221,7 @@ jobs:
       - name: Test the release script
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
-          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py
+          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py tests/arm_emulation/machine.py tests/arm_emulation/guest_suite.py tests/arm_emulation/judge.py tests/arm_emulation/run.py tests/arm_emulation/test_emulation.py tests/next_start_loads/strace_parser.py tests/next_start_loads/mutate_in_yard.py tests/next_start_loads/judge.py tests/next_start_loads/pc_suite.py tests/next_start_loads/arm64_run.py tests/next_start_loads/test_next_start_loads.py
           python3 -B tests/release/test_release.py -v
           python3 -B tests/release/test_measure.py -v
 
@@ -289,6 +290,9 @@ jobs:
       - name: Run tests
         env:
           RUST_BACKTRACE: "1"
+          # The tests of handover, report, land and delete with the installed walls run in the last
+          # steps. Without this word they fail where they cannot run.
+          SANDYARD_HANDOVER_LATER: "1"
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail
@@ -303,11 +307,11 @@ jobs:
           names="$(cargo metadata --no-deps --format-version 1 | python3 -c '
           import json, sys
           names = [t["name"] for t in json.load(sys.stdin)["packages"][0]["targets"] if "test" in t["kind"]]
-          for need in ("install", "terminal"):
+          for need in ("install", "terminal", "model_attack"):
               if need not in names:
                   print(need, file=sys.stderr)
                   raise SystemExit(1)
-          print("\n".join(n for n in names if n not in ("install", "terminal")))
+          print("\n".join(n for n in names if n not in ("install", "terminal", "model_attack")))
           ')"
           [ -n "$names" ] || { echo empty >&2; exit 1; }
           tests=()
@@ -318,6 +322,14 @@ jobs:
           # unit test of src/budget.rs that starts a service.
           required=(
             budget::tests::a_slice_that_a_yard_joins_cannot_end_before
+            pc_lists_match_today_bit_for_bit
+            headers_and_filters_match_kernel_tables
+            planted_arm_fault_turns_keys_and_sockets_red
+            really_called_on_this_kernel_outside_and_under_each_list
+            mount_calls_in_user_namespace_work_outside_and_fail_under_the_wall_list
+            unknown_processor_does_not_compile
+            arm_emulation_tools_and_judge_pass_their_fast_tests
+            next_start_loads_inventory_and_judge_pass_their_fast_tests
             in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass
             in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked
             a_bind_mount_does_not_hide_where_a_folder_lies
@@ -329,6 +341,39 @@ jobs:
             ten_processes
             killed_before_rename
             five_thousand_risks_are_counted
+            address::tests::generated_host_names_agree_with_the_server_list
+            handover::tests::generated_object_numbers_decode_every_byte
+            keys::tests::generated_key_names_and_headers_survive_binding_json
+            land::tests::generated_copy_notes_keep_the_landing_and_refuse_bad_numbers
+            log::tests::generated_connection_counts_fit_the_same_log_space
+            log::tests::generated_log_lines_round_trip_and_reject_partial_events
+            ls::tests::generated_table_cells_align_by_columns
+            ls::tests::generated_yard_paths_survive_json_and_fit_the_table
+            push::guard::tests::generated_push_lines_keep_refs_and_stop_before_the_pack
+            push::pr::tests::generated_pull_requests_keep_text_and_canonical_branch_names
+            report::tests::generated_diff_json_keeps_subjects_and_paths_separate
+            report::tests::generated_raw_changes_preserve_names_and_flag_executables
+            routes::tests::generated_routes_keep_public_parameters_and_decode_names_once
+            rules::unit_tests::generated_server_edits_round_trip_comments_and_limits
+            text_properties::generated_escapes_never_split_a_letter_or_hide_a_control
+            text_properties::generated_json_refusals_keep_the_original_reason
+            text_properties::generated_names_remain_one_component_after_reading
+            text_properties::generated_settings_agree_with_the_limits_and_paths_written
+            text_properties::generated_sizes_and_times_keep_their_exact_units
+            text_properties::generated_terminal_streams_keep_text_but_drop_queries_and_titles
+            text_properties::generated_yard_notes_keep_the_generation_and_only_public_names
+            update::tests::generated_update_names_keep_one_line_each
+            work::tests::generated_git_records_keep_their_boundaries
+            model_cli_add_ls_rm_json_schema_and_golden
+            no_byte_of_a_request_goes_to_an_unverified_server
+            no_connection_at_all_to_forbidden_or_other_addresses
+            control_on_second_machine_and_filter_and_key_route_unchanged
+            key_binding_rollback_and_proved_stream_read
+            greeting_deadline_caps_silent_and_dripping_servers
+            killed_add_leftovers_and_damaged_records_do_not_hide_other_servers
+            key_input_matches_key_add_and_restores_tty_echo
+            unusable_and_malformed_certificates_are_refused_at_add
+            first_add_rm_ls_barrier_and_concurrent_unrelated_key_rm
           )
           # Ubuntu 24.04 has systemd 255, before systemd-creds supported --user.
           if [[ "$UBUNTU_VERSION" == 26.04 ]]; then
@@ -659,7 +704,7 @@ jobs:
           # Two ends within 100 ms were not shown on GitHub's computers (124 ms). Our own machines
           # hold them. Only GitHub's images set ImageOS.
           if [[ -n "${ImageOS:-}" ]]; then export SANDYARD_TEST_SAME_TENTH_MAY_MISS=1; fi
-          cargo test --no-fail-fast --test supervisor --test run --test exec --test unattended --test complete --test conda --test leftovers --test log --test follow --test ls --test orca --test ports --test project_settings --test hints --test budget --test shortage --test memory_reasons --test offline_queue --test reserve --test update --test control --test checkpoint --test live --test routes --test push_guard --test push_pr --test keyroute --test attach --test read_only --test env --test sync --test live_sync --test throwaway --test prune --test prune_selection --test start_settings --test run_preview --test result --test prove --test prove_ten --test own_folders -- --test-threads=2 --show-output \
+          cargo test --no-fail-fast --test supervisor --test run --test exec --test unattended --test complete --test conda --test leftovers --test log --test follow --test ls --test waiting --test orca --test orca_script --test ports --test project_settings --test hints --test budget --test shortage --test memory_reasons --test offline_queue --test reserve --test update --test control --test checkpoint --test printed_instance --test live --test routes --test push_guard --test push_pr --test keyroute --test model_route --test model_run --test attach --test read_only --test env --test sync --test live_sync --test throwaway --test task --test prune --test prune_selection --test start_settings --test run_preview --test result --test siblings --test prove --test prove_ten --test own_folders --test sockets -- --test-threads=2 --show-output \
             --skip in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
             --skip in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked \
             --skip a_bind_mount_does_not_hide_where_a_folder_lies \
@@ -667,6 +712,15 @@ jobs:
             --skip a_folder_that_is_swapped_after_the_check_still_cannot_lead_out \
             --skip the_mount_of_a_folder_cannot_be_changed 2>&1 | tee target/log
           if grep SKIPPED target/log; then exit 1; fi
+          mkdir -p target/trial/tmp
+          trial_bin="$(cargo test --features model-trial --target-dir target/trial --no-run --test model_run --message-format=json | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_run" and m.get("executable")][-1])')"
+          attack_bin="$(cargo test --features model-trial --target-dir target/trial --no-run --test model_attack --message-format=json | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_attack" and m.get("executable")][-1])')"
+          cp target/debug/sandyard-wall target/trial/debug/sandyard-wall
+          "$trial_bin" --test-threads=2 --show-output 2>&1 | tee target/log
+          if grep SKIPPED target/log; then exit 1; fi
+          "$attack_bin" --test-threads=1 --show-output 2>&1 | tee target/log
+          if grep SKIPPED target/log; then exit 1; fi
+          cargo test --features model-trial --target-dir target/trial --lib cli::tests::the_version_names_the_commit_when_the_build_knows_it
           export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
           cargo test --test codex -- --ignored --exact --show-output codex_welcome_screen_and_stop 2>&1 | tee target/log
           grep -F '1 passed' target/log
@@ -863,7 +917,7 @@ jobs:
           }
           script() { printf '#!/bin/sh\n%s\n' "$2" | sudo tee "$1" >/dev/null; sudo chmod 755 "$1"; }
           ubuntu=
-          if grep -qx 'ID=ubuntu' /etc/os-release; then ubuntu=1; fi
+          if grep -qxE "ID=[\"']?ubuntu[\"']?" /etc/os-release; then ubuntu=1; fi
 
           runtime="/run/user/$(id -u)"
           sudo systemd-run --unit="sandyard-check-$GITHUB_RUN_ID" -p User="$(id -un)" -p PAMName=login \
@@ -1151,6 +1205,7 @@ jobs:
       - name: Safe Git, the first copy and the landing with Git 2.43
         env:
           CARGO_TERM_COLOR: never
+          SANDYARD_HANDOVER_LATER: "1"
         run: |
           [ "${NO_TESTS_NEEDED:-}" != true ] || exit 0
           set -euo pipefail

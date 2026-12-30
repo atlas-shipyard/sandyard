@@ -23,7 +23,7 @@ use sandyard::keys::run_key_add_with;
 use sandyard::project_settings::{
     Approval, SETTINGS_FILE_NAME, approvals_dir_path, capture, capture_with_after_read,
     parse_settings, run_approve_with, run_approve_with_after_read,
-    run_approve_with_fail_index_write,
+    run_approve_with_fail_index_write, run_revoke_with_fail_index_write,
 };
 use sandyard::types::{
     AllowedServer, GrantedProject, KeyBinding, PresetKind, ProjectIdentity, ProjectSettings,
@@ -279,6 +279,29 @@ fn approve_cli_option_conflicts_and_help_text() {
             }
         }
     }
+}
+
+#[test]
+fn repeating_absent_agrees_with_the_list_after_the_last_version_is_revoked() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let bytes = b"live = true\n";
+    write_settings(&repo, bytes);
+    let approve = |action| {
+        let (res, out) = approve_interactive(&paths, &repo, action, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+        out
+    };
+    approve(Approval::File);
+    fs::remove_file(repo.join(SETTINGS_FILE_NAME)).unwrap();
+    let first = approve(Approval::Absent);
+    assert!(first.contains("Approved running without"), "{first}");
+    approve(Approval::Revoke(sha256(bytes)));
+    assert!(approve(Approval::List).contains("Absence: approved"));
+    assert_eq!(approve(Approval::Absent), first);
+    assert!(approve(Approval::List).contains("Absence: approved"));
 }
 
 #[test]
@@ -817,6 +840,63 @@ fn diff_shows_every_changed_line_without_truncation() {
 }
 
 #[test]
+fn an_approval_cannot_write_an_index_too_large_to_read() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("chosen project");
+    init_repo(&repo);
+    let original = b"# first\n";
+    write_settings(&repo, original);
+    let approve = || approve_interactive(&paths, &repo, Approval::File, "yes\n").0;
+    approve().unwrap();
+    let store = approvals_dir_path(&paths).unwrap().join(grant_of(&repo).id);
+    let index = store.join("index.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let encode = |r: &serde_json::Value| serde_json::to_vec_pretty(r).unwrap();
+    let first = encode(&record).len();
+    let entry = record["versions"][0].clone();
+    record["versions"]
+        .as_array_mut()
+        .unwrap()
+        .push(entry.clone());
+    let width = encode(&record).len() - first;
+    let versions = record["versions"].as_array_mut().unwrap();
+    versions.pop();
+    for i in 0..(1_048_576 - first) / width {
+        let bytes = format!("# version {i}\n");
+        let digest = sha256(bytes.as_bytes());
+        let mut version = entry.clone();
+        version["digest"] = digest.clone().into();
+        let blob = store.join(format!("{digest}.bytes"));
+        fs::write(&blob, bytes).unwrap();
+        fs::set_permissions(blob, Permissions::from_mode(0o600)).unwrap();
+        versions.push(version);
+    }
+    let before = encode(&record);
+    assert!(before.len() <= 1_048_576 && before.len() + width > 1_048_576);
+    fs::write(&index, &before).unwrap();
+    let project = id_of(&repo);
+    assert!(capture(&paths, &project).unwrap().is_some());
+    let next = b"# one too many\n";
+    write_settings(&repo, next);
+    let err = approve().unwrap_err();
+    assert_eq!(err.kind, RefusalKind::InvalidRules);
+    assert!(err.message.contains("1048576"), "{err}");
+    let hint = err.hint.as_deref().unwrap();
+    for option in ["--list", "--revoke DIGEST"] {
+        let command = format!("sandyard approve {option}");
+        assert_eq!(
+            named(hint, &command),
+            format!("{command} --project '{}'", repo.display())
+        );
+    }
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert!(!store.join(format!("{}.bytes", sha256(next))).exists());
+    write_settings(&repo, original);
+    assert!(capture(&paths, &project).unwrap().is_some());
+}
+
+#[test]
 fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
     let tmp = scratch_dir();
     let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
@@ -841,6 +921,7 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
     let err_first = run_approve_with_fail_index_write(
         &paths,
         Some(&repo),
+        Approval::File,
         true,
         &mut stdin,
         &mut stdout,
@@ -875,6 +956,7 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
     let err_second = run_approve_with_fail_index_write(
         &paths,
         Some(&repo),
+        Approval::File,
         true,
         &mut stdin,
         &mut stdout,
@@ -902,6 +984,7 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
     let err_resume = run_approve_with_fail_index_write(
         &paths,
         Some(&repo),
+        Approval::File,
         true,
         &mut stdin,
         &mut stdout,
@@ -911,8 +994,7 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
     assert_eq!(err_resume.kind, RefusalKind::DiskReserveLow, "{err_resume}");
     assert!(proj_dir.join(format!("{digest_a}.bytes")).exists());
 
-    // 4. If rollback itself fails (dir becomes read-only before cleanup), error names the
-    // leftover `.bytes` file and `--revoke-all`!
+    // 4. Fail the rollback too, both on the first approval and with a good version already saved.
     assert_eq!(
         approve_interactive(&paths, &repo, Approval::RevokeAll, "yes\n")
             .0
@@ -920,12 +1002,17 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
         0
     );
     let uid = Command::new("/usr/bin/id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    for (bytes, digest) in [(bytes_a, &digest_a), (bytes_b, &digest_b)] {
+        write_settings(&repo, bytes);
         let mut stdin = Cursor::new(b"yes\n".to_vec());
         let mut stdout = Vec::new();
         let err_rb = run_approve_with_fail_index_write(
             &paths,
             Some(&repo),
+            Approval::File,
             true,
             &mut stdin,
             &mut stdout,
@@ -938,10 +1025,21 @@ fn failed_index_write_removes_new_blob_and_reports_full_disk_truthfully() {
         fs::set_permissions(&proj_dir, Permissions::from_mode(0o700)).unwrap();
         assert_eq!(err_rb.kind, RefusalKind::DiskReserveLow, "{err_rb}");
         assert!(
-            err_rb.message.contains(&format!("{digest_a}.bytes")),
+            err_rb.message.contains(&format!("{digest}.bytes")),
             "{err_rb}"
         );
         assert!(err_rb.to_string().contains("--revoke-all"), "{err_rb}");
+        assert!(err_rb.to_string().contains("all approvals"), "{err_rb}");
+        let hint = err_rb.hint.unwrap();
+        assert!(
+            hint.contains("retry `sandyard approve --project "),
+            "{hint}"
+        );
+        approve_interactive(&paths, &repo, Approval::File, "yes\n")
+            .0
+            .unwrap();
+        let (_, list) = approve_interactive(&paths, &repo, Approval::List, "");
+        assert!(list.contains(&digest_a) && list.contains(digest), "{list}");
     }
 }
 
@@ -963,6 +1061,7 @@ fn a_failed_flush_after_the_new_index_keeps_the_version_file() {
     let refusal = run_approve_with_fail_index_write(
         &paths,
         Some(&repo),
+        Approval::File,
         true,
         &mut stdin,
         &mut stdout,
@@ -979,6 +1078,126 @@ fn a_failed_flush_after_the_new_index_keeps_the_version_file() {
     );
     assert!(proj_dir.join(format!("{}.bytes", sha256(bytes))).exists());
     assert!(capture(&paths, &project).unwrap().is_some());
+}
+
+#[test]
+fn a_failed_flush_during_either_change_of_absence_reports_what_is_visible() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let project = id_of(&repo);
+    let bytes = b"allowed_servers = [\"a.example\"]\n";
+    write_settings(&repo, bytes);
+    approve_interactive(&paths, &repo, Approval::File, "yes\n")
+        .0
+        .unwrap();
+    fs::remove_file(repo.join(SETTINGS_FILE_NAME)).unwrap();
+    for (absent, message) in [
+        (true, "Absence is approved"),
+        (false, "Absence approval is withdrawn"),
+    ] {
+        if !absent {
+            write_settings(&repo, bytes);
+        }
+        for after in [false, true] {
+            let action = if absent {
+                Approval::Absent
+            } else {
+                Approval::File
+            };
+            let err = run_approve_with_fail_index_write(
+                &paths,
+                Some(&repo),
+                action,
+                true,
+                &mut Cursor::new(b"yes\n"),
+                &mut Vec::new(),
+                Box::new(move |dir| {
+                    if after {
+                        fs::rename(dir.join(".index.json.tmp"), dir.join("index.json"))?;
+                    }
+                    Err(io::Error::from_raw_os_error(libc::ENOSPC))
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, RefusalKind::DiskReserveLow);
+            let (_, list) = approve_interactive(&paths, &repo, Approval::List, "");
+            assert_eq!(
+                list.contains("Absence: approved"),
+                absent == after,
+                "{list}"
+            );
+            if after {
+                assert!(
+                    err.message.contains(message) && err.message.contains("disk did not confirm"),
+                    "{err}"
+                );
+                assert!(!err.message.contains("unchanged"), "{err}");
+            } else {
+                assert!(err.message.contains("left unchanged"), "{err}");
+            }
+        }
+        if absent {
+            assert_eq!(capture(&paths, &project).unwrap(), None);
+        } else {
+            fs::remove_file(repo.join(SETTINGS_FILE_NAME)).unwrap();
+            assert_eq!(
+                capture(&paths, &project).unwrap_err().kind,
+                RefusalKind::ApprovalRequired
+            );
+        }
+    }
+}
+
+/// A revocation whose new index stands, but whose folder the disk did not confirm, says so, and
+/// leaves no version file. A file that an earlier revocation left is removed with the last one, so
+/// that the record is never damaged and a start without settings goes on.
+#[test]
+fn a_failed_flush_after_a_revocation_says_so_and_leaves_no_file() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let project = id_of(&repo);
+    let proj_dir = approvals_dir_path(&paths)
+        .unwrap()
+        .join(&grant_of(&repo).id);
+    let (a, b) = (
+        b"allowed_servers = [\"a.example\"]\n",
+        b"allowed_servers = [\"b.example\"]\n",
+    );
+    for bytes in [a, b] {
+        write_settings(&repo, bytes);
+        let (res, out) = approve_interactive(&paths, &repo, Approval::File, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+    }
+    let file_of = |bytes: &[u8]| proj_dir.join(format!("{}.bytes", sha256(bytes)));
+    let refusal = run_revoke_with_fail_index_write(
+        &paths,
+        &repo,
+        &sha256(a),
+        // As if the rename had worked and the flush of the folder had not.
+        Box::new(|dir| {
+            fs::rename(dir.join(".index.json.tmp"), dir.join("index.json"))?;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        refusal.message.contains("is revoked, but the disk"),
+        "{refusal}"
+    );
+    assert!(!refusal.message.contains("unchanged"), "{refusal}");
+    assert!(!file_of(a).exists() && file_of(b).exists());
+    // An earlier version left the file of a revoked version behind.
+    fs::write(file_of(a), a).unwrap();
+    let (res, out) = approve_interactive(&paths, &repo, Approval::Revoke(sha256(b)), "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    let left = fs::read_dir(&proj_dir).map(|d| d.count());
+    assert!(!proj_dir.exists(), "{left:?}");
+    fs::remove_file(repo.join(".sandyard.toml")).unwrap();
+    assert!(capture(&paths, &project).unwrap().is_none());
 }
 
 #[test]
@@ -1135,6 +1354,52 @@ sys.exit(code)
     assert_eq!(
         capture(&paths, &project).unwrap().unwrap().digest,
         sha256(original)
+    );
+}
+
+#[test]
+fn repairing_an_approval_cancels_a_pending_confirmation_to_remove_it() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("chosen project");
+    init_repo(&repo);
+    let bytes = b"allowed_servers = [\"one.example\"]\n";
+    write_settings(&repo, bytes);
+    approve_interactive(&paths, &repo, Approval::File, "yes\n")
+        .0
+        .unwrap();
+    let store = approvals_dir_path(&paths).unwrap().join(grant_of(&repo).id);
+    fs::remove_file(store.join("index.json")).unwrap();
+    let other = paths.clone();
+    let folder = repo.clone();
+    let mut stdin = HookedStdin::new("yes\n", move || {
+        approve_interactive(&other, &folder, Approval::File, "yes\n")
+            .0
+            .unwrap();
+        assert!(capture(&other, &id_of(&folder)).unwrap().is_some());
+    });
+    let mut stdout = Vec::new();
+    let result = run_approve_with(
+        &paths,
+        Some(&repo),
+        Approval::RevokeAll,
+        true,
+        &mut stdin,
+        &mut stdout,
+    );
+    let prompt = String::from_utf8(stdout).unwrap();
+    assert!(prompt.contains("Remove the damaged approval record"));
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, RefusalKind::ApprovalRequired);
+    assert!(err.message.contains("changed") && err.message.contains("Nothing was removed"));
+    let list = named(err.hint.as_deref().unwrap(), "sandyard approve --list");
+    let listed = pasted(&paths, tmp.path(), &list);
+    assert!(listed.status.success(), "{list}: {listed:?}");
+    let text = String::from_utf8(listed.stdout).unwrap();
+    assert!(text.contains(&sha256(bytes)), "{text}");
+    assert_eq!(
+        capture(&paths, &id_of(&repo)).unwrap().unwrap().digest,
+        sha256(bytes)
     );
 }
 
@@ -1571,9 +1836,25 @@ fn linked_worktrees_clone_new_repo_same_path_gone_revoke_and_withdrawal() {
     assert!(list_out.contains("Absence: approved"), "{list_out}");
     assert_eq!(capture(&paths, &proj_b).unwrap(), None);
 
-    // Restoring already-approved B withdraws `absent` and says so.
+    // Restoring already-approved B withdraws `absent` only when the owner says so.
     write_settings(&wt_b, bytes_b);
-    let (res_restore, out_restore) = approve_interactive(&paths, &wt_b, Approval::File, "");
+    let refused = approve_interactive(&paths, &wt_b, Approval::File, "").0;
+    assert_eq!(refused.unwrap_err().kind, RefusalKind::ApprovalRequired);
+    let mut stdout = Vec::new();
+    let without_terminal = run_approve_with(
+        &paths,
+        Some(&wt_b),
+        Approval::File,
+        false,
+        &mut Cursor::new(Vec::new()),
+        &mut stdout,
+    );
+    let without_terminal = without_terminal.unwrap_err();
+    assert!(without_terminal.message.contains("interactive terminal"));
+    fs::rename(wt_b.join(SETTINGS_FILE_NAME), wt_b.join("kept")).unwrap();
+    assert_eq!(capture(&paths, &proj_b).unwrap(), None);
+    fs::rename(wt_b.join("kept"), wt_b.join(SETTINGS_FILE_NAME)).unwrap();
+    let (res_restore, out_restore) = approve_interactive(&paths, &wt_b, Approval::File, "yes\n");
     assert_eq!(res_restore.unwrap(), 0);
     assert!(out_restore.contains("Already approved"), "{out_restore}");
     assert!(
@@ -1675,6 +1956,19 @@ fn missing_index_damaged_records_and_missing_blobs_recover_cleanly() {
 
     // `approve` finishes the interrupted first approval.
     write_settings(&repo, bytes_a);
+    let blob = proj_dir.join(format!("{digest_a}.bytes"));
+    fs::write(&blob, bytes_b).unwrap();
+    let broken = approve_interactive(&paths, &repo, Approval::File, "yes\n")
+        .0
+        .unwrap_err();
+    assert!(broken.message.contains("digest mismatch"), "{broken}");
+    let hint = broken.hint.unwrap();
+    assert!(
+        hint.contains("--revoke-all") && !hint.contains("--revoke "),
+        "{hint}"
+    );
+    fs::write(&blob, bytes_a).unwrap();
+
     let (res_finish, finish_out) = approve_interactive(&paths, &repo, Approval::File, "yes\n");
     assert_eq!(res_finish.unwrap(), 0);
     assert!(finish_out.contains("interrupted"), "{finish_out}");
@@ -1845,6 +2139,125 @@ fn pasted(paths: &SandyardPaths, folder: &Path, line: &str) -> std::process::Out
     }
     shell.arg("-c").arg(format!("\"$0\" {words}"));
     shell.arg(like.get_program()).output().unwrap()
+}
+
+#[test]
+fn revocation_names_the_main_checkout_even_after_the_worktree_is_gone() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    let linked = tmp.path().join("linked worktree");
+    let remove = |root: &Path| {
+        git(
+            root,
+            &["worktree", "remove", "--force", linked.to_str().unwrap()],
+        );
+    };
+    init_repo(&a);
+    init_repo(&b);
+    add_worktree(&a, &linked, "first");
+    for root in [&linked, &b] {
+        write_settings(root, b"# approved\n");
+        approve_interactive(&paths, root, Approval::File, "yes\n")
+            .0
+            .unwrap();
+    }
+    remove(&a);
+    add_worktree(&b, &linked, "second");
+    let refused = sandyard_cmd(&paths)
+        .current_dir(&b)
+        .args(["run", "--project", linked.to_str().unwrap(), "--", "true"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8(refused.stderr).unwrap();
+    let revoke = named(&said, "sandyard approve --revoke-all");
+    assert!(named(&said, "sandyard approve --absent").ends_with("linked worktree'"));
+    remove(&b);
+    let done = pasted(&paths, &b, &revoke);
+    assert!(done.status.success(), "{revoke}: {done:?}");
+    let approved = |root: &Path| {
+        approvals_dir_path(&paths)
+            .unwrap()
+            .join(grant_of(root).id)
+            .join("index.json")
+            .exists()
+    };
+    assert!(approved(&a) && !approved(&b), "{revoke}");
+}
+
+#[test]
+fn a_printed_approval_reads_the_selected_worktree() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let repo = tmp.path().join("main");
+    let linked = tmp.path().join("another checkout");
+    init_repo(&repo);
+    add_worktree(&repo, &linked, "side");
+    write_settings(&linked, b"# review\n");
+    for words in [
+        "run -- true",
+        "approve",
+        "approve --absent",
+        "run --dry-run -- true",
+    ] {
+        let refused = sandyard_cmd(&paths)
+            .current_dir(&linked)
+            .args(words.split_whitespace())
+            .output()
+            .unwrap();
+        let said = String::from_utf8(refused.stderr).unwrap();
+        let line = named(&said, "sandyard approve --project");
+        let retry = pasted(&paths, &repo, &line);
+        assert!(
+            String::from_utf8_lossy(&retry.stderr).contains("requires an interactive terminal"),
+            "{words}: {line}: {retry:?}"
+        );
+    }
+}
+
+#[test]
+fn a_list_from_a_subfolder_or_the_current_project_names_its_root() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let a = tmp.path().join("main");
+    let b = tmp.path().join("other");
+    let bytes = b"# approved\n";
+    for root in [&a, &b] {
+        init_repo(root);
+        write_settings(root, bytes);
+        approve_interactive(&paths, root, Approval::File, "yes\n")
+            .0
+            .unwrap();
+    }
+    fs::create_dir(a.join("src")).unwrap();
+    let store = approvals_dir_path(&paths).unwrap();
+    let damaged = store.join(grant_of(&a).id);
+    fs::remove_file(damaged.join(format!("{}.bytes", sha256(bytes)))).unwrap();
+    for extra in [&[][..], &["--project", "src"]] {
+        let out = sandyard_cmd(&paths)
+            .current_dir(&a)
+            .args(["approve", "--list"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        for start in [
+            "sandyard approve --revoke ",
+            "sandyard approve --revoke-all",
+        ] {
+            let line = named(&said, start);
+            assert!(
+                line.ends_with(&format!(" --project {}", a.display())),
+                "{line}"
+            );
+        }
+        if !extra.is_empty() {
+            let done = pasted(&paths, &b, &named(&said, "sandyard approve --revoke-all"));
+            assert!(done.status.success(), "{done:?}");
+            assert!(!damaged.exists() && store.join(grant_of(&b).id).exists());
+        }
+    }
 }
 
 /// The owner stands in one project and asks about another one with `--project`. What is printed then
@@ -2518,7 +2931,12 @@ fn invalid_fields_from_complete_valid_file_are_rejected_with_specific_reasons() 
         (
             "cpus zero",
             replace("cpus = 1.5", "cpus = 0"),
-            "0.01 to 1024",
+            "0.1 to 1024",
+        ),
+        (
+            "cpus too small",
+            replace("cpus = 1.5", "cpus = 0.05"),
+            "The smallest number of processors is 0.1, and 0.05 is less.",
         ),
         (
             "time_limit zero",
@@ -2857,4 +3275,307 @@ fn approvals_from_a_linked_worktree_are_revoked_by_its_path_after_it_is_gone() {
         capture(&paths, &id_of(&main)).unwrap_err().kind,
         RefusalKind::ApprovalRequired
     );
+}
+
+/// A worktree that approves a version that is approved already counts for the project from then
+/// on, as for a new version, so that its path finds the approvals after it is gone.
+#[test]
+fn an_approval_again_from_another_worktree_notes_that_worktree() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let (main, linked) = (tmp.path().join("repo"), tmp.path().join("repo-feature"));
+    init_repo(&main);
+    add_worktree(&main, &linked, "feature");
+    let bytes = b"allowed_servers = [\"alpha.example\"]\n";
+    for dir in [&main, &linked] {
+        write_settings(dir, bytes);
+        let (res, out) = approve_interactive(&paths, dir, Approval::File, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+    }
+    let index = approvals_dir_path(&paths)
+        .unwrap()
+        .join(grant_of(&main).id)
+        .join("index.json");
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(
+        record["project"]["worktrees"],
+        serde_json::json!([linked.to_str().unwrap()])
+    );
+}
+
+/// The same path was a linked worktree of two projects, one after the other, and both approved
+/// there. Its path alone does not say which one is meant, so nothing goes.
+#[test]
+fn a_path_that_two_projects_used_revokes_neither_by_itself() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let (one, two) = (tmp.path().join("one"), tmp.path().join("two"));
+    let place = tmp.path().join("place");
+    init_repo(&one);
+    init_repo(&two);
+    for (main, server) in [(&one, "alpha.example"), (&two, "beta.example")] {
+        add_worktree(main, &place, "feature");
+        let settings = format!("allowed_servers = [\"{server}\"]\n");
+        write_settings(&place, settings.as_bytes());
+        let (res, out) = approve_interactive(&paths, &place, Approval::File, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+        let place = place.to_str().unwrap();
+        git(main, &["worktree", "remove", "--force", place]);
+    }
+    let index = |main: &Path| {
+        let store = approvals_dir_path(&paths).unwrap();
+        store.join(grant_of(main).id).join("index.json")
+    };
+    let err = approve_interactive(&paths, &place, Approval::RevokeAll, "")
+        .0
+        .unwrap_err();
+    assert!(err.message.contains("more than one project"), "{err}");
+    assert!(err.message.contains(one.to_str().unwrap()), "{err}");
+    assert!(err.message.contains(two.to_str().unwrap()), "{err}");
+    assert!(index(&one).exists() && index(&two).exists());
+    // The control: by its main folder, only that project goes.
+    let (res, out) = approve_interactive(&paths, &two, Approval::RevokeAll, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(index(&one).exists() && !index(&two).exists());
+}
+
+/// The same path was the main folder of two projects, one after the other. It names both as their
+/// main folder, so both go, as when the folder was only ever one project.
+#[test]
+fn a_main_folder_of_two_gone_projects_revokes_both() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let (source, place) = (tmp.path().join("source"), tmp.path().join("place"));
+    init_repo(&source);
+    let mut grants = Vec::new();
+    for server in ["alpha.example", "beta.example"] {
+        clone_repo(&source, &place);
+        let settings = format!("allowed_servers = [\"{server}\"]\n");
+        write_settings(&place, settings.as_bytes());
+        let (res, out) = approve_interactive(&paths, &place, Approval::File, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+        grants.push(grant_of(&place).id);
+        fs::remove_dir_all(&place).unwrap();
+    }
+    assert_ne!(grants[0], grants[1]);
+    let store = approvals_dir_path(&paths).unwrap();
+    let index = |id: &str| store.join(id).join("index.json");
+    assert!(grants.iter().all(|id| index(id).exists()));
+    let (res, out) = approve_interactive(&paths, &place, Approval::RevokeAll, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("Revoked all approvals"), "{out}");
+    assert!(grants.iter().all(|id| !index(id).exists()));
+}
+
+/// The same gone path was the main folder of project A and later a linked worktree of project B.
+/// Revoking by that path removes A, never claims that all approvals were revoked, and names B with
+/// the exact command to revoke it too.
+#[test]
+fn a_main_folder_that_was_also_a_worktree_names_the_remaining_project() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let (place, other) = (tmp.path().join("place"), tmp.path().join("other repo"));
+    init_repo(&place);
+    write_settings(&place, b"allowed_servers = [\"alpha.example\"]\n");
+    let (res, out) = approve_interactive(&paths, &place, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    let grant_a = grant_of(&place).id;
+    fs::remove_dir_all(&place).unwrap();
+
+    init_repo(&other);
+    add_worktree(&other, &place, "feature");
+    write_settings(&place, b"allowed_servers = [\"beta.example\"]\n");
+    let (res, out) = approve_interactive(&paths, &place, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    let grant_b = grant_of(&other).id;
+    git(
+        &other,
+        &["worktree", "remove", "--force", place.to_str().unwrap()],
+    );
+
+    let store = approvals_dir_path(&paths).unwrap();
+    let index = |id: &str| store.join(id).join("index.json");
+    assert!(index(&grant_a).exists() && index(&grant_b).exists());
+
+    let (res, out) = approve_interactive(&paths, &place, Approval::RevokeAll, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(!index(&grant_a).exists());
+    assert!(index(&grant_b).exists());
+    assert!(!out.contains("Revoked all approvals"), "{out}");
+    assert!(out.contains("stays approved"), "{out}");
+    let expected_cmd = format!(
+        "`sandyard approve --revoke-all --project '{}'`",
+        other.to_str().unwrap()
+    );
+    assert!(out.contains(&expected_cmd), "{out}");
+
+    let (res, out) = approve_interactive(&paths, &other, Approval::RevokeAll, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(!index(&grant_b).exists());
+}
+
+/// The question whether to withdraw the approval of running without the file waits for the owner
+/// with the store of all approvals free, so that a command of another project goes on. A change of
+/// this project in between is found when the lock is taken again, and nothing is saved.
+#[test]
+fn the_question_of_a_withdrawal_holds_no_other_project_up() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let (main, other) = (tmp.path().join("repo"), tmp.path().join("other"));
+    init_repo(&main);
+    init_repo(&other);
+    let bytes = b"allowed_servers = [\"alpha.example\"]\n";
+    for dir in [&main, &other] {
+        write_settings(dir, bytes);
+        let (res, out) = approve_interactive(&paths, dir, Approval::File, "yes\n");
+        assert_eq!(res.unwrap(), 0, "{out}");
+    }
+    let absent = |paths: &SandyardPaths| {
+        fs::remove_file(main.join(SETTINGS_FILE_NAME)).unwrap();
+        let (res, out) = approve_interactive(paths, &main, Approval::Absent, "");
+        assert_eq!(res.unwrap(), 0, "{out}");
+        write_settings(&main, bytes);
+    };
+    absent(&paths);
+    let (hook_paths, hook_other) = (paths.clone(), other.clone());
+    let mut stdin = HookedStdin::new("yes\n", move || {
+        let began = std::time::Instant::now();
+        let (res, out) = approve_interactive(&hook_paths, &hook_other, Approval::List, "");
+        assert_eq!(res.unwrap(), 0, "{out}");
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+    });
+    let mut stdout = Vec::new();
+    let res = run_approve_with(
+        &paths,
+        Some(&main),
+        Approval::File,
+        true,
+        &mut stdin,
+        &mut stdout,
+    );
+    let out = String::from_utf8(stdout).unwrap();
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("Absence approval has been withdrawn"), "{out}");
+
+    // The control: what changes while the owner reads is found, and nothing is saved.
+    absent(&paths);
+    let (hook_paths, hook_main) = (paths.clone(), main.clone());
+    let mut stdin = HookedStdin::new("yes\n", move || {
+        let (res, out) = approve_interactive(&hook_paths, &hook_main, Approval::RevokeAll, "");
+        assert_eq!(res.unwrap(), 0, "{out}");
+    });
+    let mut stdout = Vec::new();
+    let res = run_approve_with(
+        &paths,
+        Some(&main),
+        Approval::File,
+        true,
+        &mut stdin,
+        &mut stdout,
+    );
+    let err = res.unwrap_err();
+    assert!(
+        err.message.contains("changed while you were reviewing"),
+        "{err}"
+    );
+    let index = approvals_dir_path(&paths).unwrap().join(grant_of(&main).id);
+    assert!(!index.exists());
+}
+
+#[test]
+fn approving_after_sixteen_removed_linked_worktrees_reports_omitted_path_and_main_alternative() {
+    let tmp = scratch_dir();
+    let paths = SandyardPaths::with_base(&tmp.path().join("xdg"));
+    let main = tmp.path().join("main");
+    init_repo(&main);
+
+    let v1 = b"allowed_servers = [\"one.example\"]\n";
+    let v2 = b"allowed_servers = [\"two.example\"]\n";
+    write_settings(&main, v1);
+    let (res, out) = approve_interactive(&paths, &main, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+
+    // Fill all 16 linked-worktree slots and remove every one of those linked checkouts.
+    for i in 0..sandyard::yards::MAX_GRANT_WORKTREES {
+        let wt = tmp.path().join(format!("gone-{i}"));
+        add_worktree(&main, &wt, &format!("gone-{i}"));
+        write_settings(&wt, v1);
+        let (res, out) = approve_interactive(&paths, &wt, Approval::File, "");
+        assert_eq!(res.unwrap(), 0, "{i}: {out}");
+        assert!(!out.contains("was not recorded"), "{i}: {out}");
+        fs::remove_dir_all(&wt).unwrap();
+    }
+
+    // A 17th linked worktree cannot be recorded while 16 gone paths occupy all slots.
+    let wt17 = tmp.path().join("seventeenth");
+    add_worktree(&main, &wt17, "seventeenth");
+    let main_arg = sandyard::escape::shell_name(main.as_os_str().as_encoded_bytes());
+    let expected_revoke = format!("sandyard approve --revoke-all --project {main_arg}");
+
+    // 1. Already-approved path reports the omission and main-folder alternative.
+    write_settings(&wt17, v1);
+    let (res, out) = approve_interactive(&paths, &wt17, Approval::File, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("was not recorded"), "{out}");
+    assert!(out.contains(&format!("{wt17:?}")), "{out}");
+    assert!(out.contains(&expected_revoke), "{out}");
+
+    // 2. Absent-approval path reports it too.
+    fs::remove_file(wt17.join(SETTINGS_FILE_NAME)).unwrap();
+    let (res, out) = approve_interactive(&paths, &wt17, Approval::Absent, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("was not recorded"), "{out}");
+    assert!(out.contains(&expected_revoke), "{out}");
+
+    // 3. Withdrawing absence approval reports it too.
+    write_settings(&wt17, v1);
+    let (res, out) = approve_interactive(&paths, &wt17, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("was not recorded"), "{out}");
+    assert!(out.contains(&expected_revoke), "{out}");
+
+    // 4. Approving a new version reports it too.
+    write_settings(&wt17, v2);
+    let (res, out) = approve_interactive(&paths, &wt17, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("was not recorded"), "{out}");
+    assert!(out.contains(&expected_revoke), "{out}");
+
+    // After removing the 17th worktree, revoking by its removed path fails while the main folder works.
+    fs::remove_dir_all(&wt17).unwrap();
+    let (res, _) = approve_interactive(&paths, &wt17, Approval::RevokeAll, "");
+    assert!(res.is_err());
+    let (res, out) = approve_interactive(&paths, &main, Approval::RevokeAll, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+
+    // 5. With 15 gone paths and the 16th live checkout temporarily inaccessible via its parent,
+    // approving a 17th reports the omission without falsely claiming 16 removed linked worktrees.
+    let (res, out) = approve_interactive(&paths, &main, Approval::File, "yes\n");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    for i in 0..15 {
+        let wt = tmp.path().join(format!("gone-b-{i}"));
+        add_worktree(&main, &wt, &format!("gone-b-{i}"));
+        write_settings(&wt, v1);
+        let (res, out) = approve_interactive(&paths, &wt, Approval::File, "");
+        assert_eq!(res.unwrap(), 0, "{i}: {out}");
+        fs::remove_dir_all(&wt).unwrap();
+    }
+    let gated = tmp.path().join("gated");
+    fs::create_dir_all(&gated).unwrap();
+    let wt16 = gated.join("live-16");
+    add_worktree(&main, &wt16, "live-16");
+    write_settings(&wt16, v1);
+    let (res, out) = approve_interactive(&paths, &wt16, Approval::File, "");
+    assert_eq!(res.unwrap(), 0, "{out}");
+    fs::set_permissions(&gated, fs::Permissions::from_mode(0o000)).unwrap();
+    let wt17b = tmp.path().join("seventeenth-b");
+    add_worktree(&main, &wt17b, "seventeenth-b");
+    write_settings(&wt17b, v1);
+    let (res, out) = approve_interactive(&paths, &wt17b, Approval::File, "");
+    fs::set_permissions(&gated, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(res.unwrap(), 0, "{out}");
+    assert!(out.contains("was not recorded"), "{out}");
+    assert!(!out.contains("removed linked worktrees"), "{out}");
+    assert!(out.contains(&expected_revoke), "{out}");
 }

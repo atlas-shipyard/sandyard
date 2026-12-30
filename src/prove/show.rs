@@ -7,7 +7,7 @@ use std::io::{self, Write as _};
 
 use serde_json::{Value, json};
 
-use super::attempts::{Attempt, Outcome, Word};
+use super::attempts::{Attempt, Outcome, RefusedStarts, Word};
 use super::list::{Promise, groups, is_no_fault, why_not};
 use super::ten::{PRETEND, Ten};
 use crate::types::{REFUSAL_EXIT_CODE, Timestamp};
@@ -33,6 +33,8 @@ pub(crate) struct Report {
     server: Option<String>,
     lines: Vec<Line>,
     not_claimed: Vec<Promise>,
+    /// The yards that Sandyard did not start. Only the text for a person names them here.
+    pub(super) refused: RefusedStarts,
     /// What ten yards at once have shown, only with `--ten`.
     pub(super) ten: Option<Ten>,
 }
@@ -80,6 +82,7 @@ impl Report {
             server,
             lines: claimed.into_iter().map(line).collect(),
             not_claimed,
+            refused: RefusedStarts::default(),
             ten: None,
         }
     }
@@ -163,6 +166,13 @@ impl Report {
 
     fn text(&self) -> String {
         let mut text = self.first_line() + "\n";
+        // Here, so that nobody has to search the lines of the promises for the cause.
+        if !self.refused.0.is_empty() {
+            text += "\n";
+        }
+        for (role, why) in &self.refused.0 {
+            let _ = writeln!(text, "Sandyard refused to start {role}. {why}");
+        }
         for group in self.groups() {
             let _ = writeln!(text, "\n{group}");
             for line in self.lines.iter().filter(|l| l.promise.group == group) {
@@ -242,7 +252,7 @@ fn ten_data(ten: &Ten) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::attempts::all;
+    use super::super::attempts::{Yard, all};
     use super::super::list;
     use super::*;
 
@@ -365,6 +375,45 @@ mod tests {
         let two = [named("home-folder"), named("processes")];
         let invalid = report(&list, &two, &[(Word::Invalid, "Fog."), HELD]);
         assert!(invalid.first_line().contains("these groups: Files, "));
+    }
+
+    #[test]
+    fn refused_starts_are_named_once_near_the_top() {
+        let list = list::all();
+        let two = [named("home-folder"), named("processes")];
+        let why = [
+            "shared-limit-exceeded: No room.",
+            "missing-protection: No wall.",
+        ];
+        let results = why.map(|why| (Word::NotTested, why));
+        let mut refused = report(&list, &two, &results);
+        let without = (refused.text(), data(&refused), refused.status());
+        assert!(!without.0.contains("refused to start"), "{}", without.0);
+
+        let start = |why: &str| Yard::Refused(why.into());
+        refused.refused.note("the second yard", &start(why[0]));
+        refused.refused.note("the main yard", &start(why[1]));
+        refused.refused.note("the main yard", &start(why[1]));
+        // Only a refusal counts.
+        let broken = Yard::Broken("it ended early".into());
+        refused.refused.note("the yard that leaves work", &broken);
+
+        let (first, rest) = without.0.split_once('\n').unwrap();
+        let lines = format!(
+            "\nSandyard refused to start the second yard. {}\nSandyard refused to start the main \
+             yard. {}\n",
+            why[0], why[1]
+        );
+        assert_eq!(refused.text(), format!("{first}\n{lines}{rest}"));
+        let promises = list.iter().filter(|p| p.is_claimed).count();
+        let counts = format!("0 held, 0 not held, {promises} not tested, 0 invalid, ");
+        assert!(first.starts_with(&counts), "{first}");
+        assert_eq!(refused.status(), REFUSAL_EXIT_CODE);
+        assert_eq!((data(&refused), refused.status()), (without.1, without.2));
+
+        // The same refusal of another yard is another line.
+        refused.refused.note("the main yard", &start(why[0]));
+        assert_eq!(refused.text().matches("refused to start").count(), 3);
     }
 
     #[test]

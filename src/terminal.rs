@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -37,8 +37,9 @@ use crate::printed::{self, Place};
 use crate::run::texts::END_IS_BEING_WRITTEN;
 use crate::starter::{ImportOutcome, StarterLink};
 use crate::types::{
-    CheckedDir, DeliveryStatus, EndReason, NonoAuditStatus, ProjectIdentity, PublishSpec, Refusal,
-    RefusalKind, RunEnd, RunId, RunMode, RunOutcome, SandyardResult, SupervisorMessage,
+    AllowedServer, CheckedDir, DeliveryStatus, EndReason, NonoAuditStatus, ProjectIdentity,
+    PublishSpec, Refusal, RefusalKind, RunEnd, RunId, RunMode, RunOutcome, SandyardResult,
+    SupervisorMessage,
 };
 use crate::yards::YardLock;
 
@@ -74,7 +75,14 @@ pub(crate) const LAST_OUTPUT: Duration = Duration::from_secs(10);
 const QUIET_END: Duration = Duration::from_secs(2);
 /// How long the end of a yard waits for all launchers of `exec` together.
 const LAST_WORD: Duration = Duration::from_secs(2);
-/// What `exec` says after [`Kind::Cut`].
+/// What comes before the words of Sandyard on the owner's terminal during a run, so that what the
+/// program has set does not hide or hold them back: the letters, colours and look as in
+/// [`reset_text`], synchronized output and wrapping at the end of a line.
+const OWN_LOOK: &str = "\x1b(B\x0f\x1b[0m\x1b[?2026l\x1b[?7h";
+/// When the changed list of servers does not fit into [`Kind::Servers`].
+const OLD_LIST: &str = "sandyard: the list of servers changed while this run started, and it is too \
+    long to show again. The log of the run names what changed.\r\n";
+/// What `exec` says after [`Kind::Cut`]. On a terminal it comes after the reset.
 const OUTPUT_CUT: &str = "\nsandyard: nothing took the output of this command for 10 seconds after \
     it had ended, so any further output was dropped.\n";
 /// The most that a pipe can hold (`fs.pipe-max-size`, which a program without rights cannot
@@ -116,6 +124,16 @@ fn dropped_on_detach_notice(bytes: usize) -> String {
     )
 }
 
+/// The same when another terminal has taken over. Whether the program was reading is not known then.
+fn dropped_on_takeover_notice(bytes: usize) -> String {
+    let what = if bytes == 1 {
+        "1 byte of unread input was".to_owned()
+    } else {
+        format!("{bytes} bytes of unread input were")
+    };
+    format!("\r\nsandyard: {what} dropped because another terminal has taken over.\r\n")
+}
+
 fn resumed_reading_notice(reading: bool, credit: usize, dropped: &mut usize) -> Option<String> {
     if !reading || credit == 0 || *dropped == 0 {
         return None;
@@ -125,6 +143,14 @@ fn resumed_reading_notice(reading: bool, credit: usize, dropped: &mut usize) -> 
     Some(format!(
         "\r\nsandyard: the program resumed reading ({bytes} {unit} of unread input were dropped).\r\n"
     ))
+}
+
+/// A notice of Sandyard during a run, with [`OWN_LOOK`] before it only on a terminal.
+fn own_words(notice: &str, terminal: bool) -> String {
+    match terminal {
+        true => format!("{OWN_LOOK}{notice}"),
+        false => notice.to_owned(),
+    }
 }
 
 fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
@@ -176,9 +202,32 @@ enum Kind {
     /// From the supervisor to an `exec` launcher: nothing took the output for [`LAST_OUTPUT`]
     /// after the command had ended, so what was still in its pipes was dropped. The end follows.
     Cut,
+    /// From the supervisor to a program that waits: the commit and local branch tips of the copy
+    /// before the command begins (newline-separated, with `HEAD` first).
+    StartCommit,
+    /// From the supervisor to a program that waits: [`crate::siblings::Facts`] of the copy recorded
+    /// under the yard lock before the command begins (binding copy identity even if the caller is
+    /// later dropped for standing still).
+    StartFacts,
+    /// From the supervisor to a program that waits: [`crate::siblings::Facts`] of the copy recorded
+    /// under the yard lock right after [`crate::yards::end_run`], binding the work query to that
+    /// exact copy identity and state.
+    StopFacts,
+    /// From the supervisor right before `Ready`: `model off` already switched off the model server
+    /// during the start.
+    ModelOff,
+    /// From the supervisor right before `Ready`: one-byte [`crate::socket_wall::SocketWall`] tag
+    /// reporting the wall this start actually confirmed.
+    SocketWall,
+    /// From the launcher that a run belongs to: it cannot read the rest of the input. No `InputEnd`
+    /// follows, because that would make the part that came before look like all of it.
+    InputFailed,
+    /// From the supervisor right before `Ready`: the servers that the yard reaches now, as JSON, when
+    /// the list has changed since the launcher read it.
+    Servers,
 }
 
-const KINDS: [Kind; 19] = [
+const KINDS: [Kind; 26] = [
     Kind::Lock,
     Kind::Taken,
     Kind::Input,
@@ -198,6 +247,13 @@ const KINDS: [Kind; 19] = [
     Kind::ReplayEnd,
     Kind::InputCredit,
     Kind::Cut,
+    Kind::StartCommit,
+    Kind::StartFacts,
+    Kind::StopFacts,
+    Kind::ModelOff,
+    Kind::SocketWall,
+    Kind::InputFailed,
+    Kind::Servers,
 ];
 const HEADER: usize = 5;
 
@@ -228,12 +284,16 @@ fn header(head: [u8; HEADER]) -> SandyardResult<(Kind, usize)> {
         | Kind::ReplayErrorOutput => CHUNK,
         Kind::Lock | Kind::Taken | Kind::InputEnd | Kind::Size | Kind::Took => SIZE_BYTES,
         Kind::InputCredit => 4,
+        Kind::SocketWall => 1,
+        Kind::StartCommit | Kind::StartFacts | Kind::StopFacts | Kind::Servers => LONGEST_MESSAGE,
         Kind::PortOpened
         | Kind::Detach
         | Kind::Detached
         | Kind::TakenOver
         | Kind::ReplayEnd
-        | Kind::Cut => 0,
+        | Kind::Cut
+        | Kind::ModelOff
+        | Kind::InputFailed => 0,
     };
     if length > limit {
         return Err(broken("The connection carried a message that is too long."));
@@ -706,6 +766,20 @@ pub(crate) fn wait(
     }
 }
 
+/// What a launcher sends when its own input has ended.
+#[cfg(test)]
+pub(crate) fn send_input_end(launcher: &UnixStream) {
+    (&mut &*launcher)
+        .write_all(&frame(Kind::InputEnd, &[]))
+        .unwrap();
+}
+
+/// Whether anybody still has the other end of this pipe open for reading.
+pub(crate) fn has_reader(pipe: &File) -> bool {
+    let mut files = [watch(Some(pipe), 0)];
+    wait(&mut files, Some(Duration::ZERO), None).is_ok() && files[0].revents & libc::POLLERR == 0
+}
+
 /// Waits for one of the files, for at most `limit` in all. [`wait`] also returns when a signal came
 /// to this thread, for example at the end of a child of another thread. This goes on for the time
 /// that is left, and after the limit it looks once more. Nothing here asks for Ctrl-C.
@@ -831,6 +905,56 @@ impl TerminalSession {
         self.requests_wake.as_fd()
     }
 
+    /// Only for [`RunMode::WaitedFor`], and before [`Self::receive_yard_lock`].
+    pub(crate) fn watch_caller(&mut self, caller: Caller) {
+        if let Some(pump) = &mut self.pump {
+            pump.caller = Some(caller);
+        }
+    }
+
+    /// Names this run for post-handoff refusal hints that print `--run ID`.
+    pub(crate) fn set_run_id(&mut self, run_id: RunId) {
+        if let Some(pump) = &mut self.pump {
+            pump.run_id = Some(run_id);
+        }
+    }
+
+    /// Tells the program that waits which commit and branch tips the copy has before the command begins.
+    pub(crate) fn send_start_commit(&mut self, commit: &str) -> SandyardResult<()> {
+        let gone = || broken("Nothing can be sent to the launcher any more.");
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        let message = frame(Kind::StartCommit, commit.as_bytes());
+        orders.send(Order::Say(message)).map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))
+    }
+
+    /// Tells the program that waits the copy's [`crate::siblings::Facts`] recorded under the yard
+    /// lock before the command begins.
+    pub(crate) fn send_start_facts(
+        &mut self,
+        facts: &crate::siblings::Facts,
+    ) -> SandyardResult<()> {
+        let gone = || broken("Nothing can be sent to the launcher any more.");
+        let bytes = serde_json::to_vec(facts)
+            .map_err(|_| broken("Could not encode start facts for the launcher."))?;
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        let message = frame(Kind::StartFacts, &bytes);
+        orders.send(Order::Say(message)).map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))
+    }
+
+    /// Tells the program that waits the copy's [`crate::siblings::Facts`] recorded under the yard
+    /// lock at the moment the run ended, so later work queries detect any copy swap or mutation.
+    pub(crate) fn send_stop_facts(&mut self, facts: &crate::siblings::Facts) -> SandyardResult<()> {
+        let gone = || broken("Nothing can be sent to the launcher any more.");
+        let bytes = serde_json::to_vec(facts)
+            .map_err(|_| broken("Could not encode stop facts for the launcher."))?;
+        let (orders, bell) = self.orders.as_mut().ok_or_else(gone)?;
+        let message = frame(Kind::StopFacts, &bytes);
+        orders.send(Order::Say(message)).map_err(|_| gone())?;
+        bell.write_all(b".").map_err(failed("wake the thread"))
+    }
+
     /// Installs a raw-output replay buffer hook on this session before live output begins.
     ///
     /// If output has already been buffered in `early` after the lock handoff and before `Ready`,
@@ -911,7 +1035,14 @@ impl TerminalSession {
     pub fn try_recv_request(&mut self) -> Option<AcceptedRunRequest> {
         let mut scratch = [0u8; 64];
         while let Ok(1..) = self.requests_wake.read(&mut scratch) {}
-        self.requests_rx.try_recv().ok()
+        self.requests_rx
+            .try_iter()
+            .find(|accepted| match accepted.request {
+                RunSocketRequest::Publish { .. } | RunSocketRequest::Unpublish { .. } => {
+                    still_waits(&accepted.stream)
+                }
+                _ => true,
+            })
     }
 
     /// Records an attach or detach lifecycle event for the supervisor's audit log.
@@ -959,7 +1090,7 @@ impl TerminalSession {
         };
         let end = Instant::now() + LOCK_TIME;
         let mut last = broken("The launcher did not come.");
-        let (launcher, size, lock) = loop {
+        let (launcher, size, lock, line) = loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 self.unlink_socket();
@@ -971,8 +1102,8 @@ impl TerminalSession {
                 continue;
             }
             let (launcher, _) = door.accept().map_err(failed("accept the launcher"))?;
-            match welcome(&launcher, lock_path) {
-                Ok((size, lock)) => break (launcher, size, lock),
+            match welcome(&launcher, lock_path, self.mode) {
+                Ok((size, lock, line)) => break (launcher, size, lock, line),
                 Err(e) => last = e,
             }
         };
@@ -987,6 +1118,10 @@ impl TerminalSession {
             .and_then(|()| launcher.set_nonblocking(true))
             .map_err(failed("answer the launcher"))?;
         pump.launcher = Some(launcher);
+        if let Some([stop, lost]) = line {
+            pump.line = Some(stop);
+            pump.report_lost_input = Some(lost);
+        }
         pump.door = Some(door);
         let thread = thread::Builder::new().spawn(move || pump.run());
         self.thread = Some(thread.map_err(failed("make a thread for the input and the output"))?);
@@ -1002,7 +1137,7 @@ impl TerminalSession {
     }
 
     /// Waits until the launcher has taken the rest of the output, but not longer than
-    /// [`rest_until`] says. Then it lets go of the launcher, and [`Self::has_let_go`] says so.
+    /// [`rest_until`] says. Then it lets go of the launcher, and [`Self::lost`] says so.
     /// `ended` is when the end of the yard began, and by now everything in it must have ended. Only
     /// the last message can follow.
     pub(crate) fn finish_output(&mut self, ended: Instant) -> SandyardResult<()> {
@@ -1026,17 +1161,41 @@ impl TerminalSession {
     /// Then this function waits until the launcher has taken everything, but not longer than
     /// 10 seconds.
     pub fn send_message(&mut self, msg: &SupervisorMessage) -> SandyardResult<()> {
-        self.send_with_notice(msg, "")
+        self.send_with_notice(msg, "", None)
     }
 
     /// The launcher sees the notice on stderr after Ready and before any buffered command output.
-    pub(crate) fn send_ready(&mut self, notice: &str) -> SandyardResult<()> {
-        self.send_with_notice(&SupervisorMessage::Ready, notice)
+    /// The state precedes `Ready` so the launcher's start message reports what this start really
+    /// confirmed rather than deciding again.
+    pub(crate) fn send_ready(&mut self, notice: &str, state: &ReadyState) -> SandyardResult<()> {
+        self.send_with_notice(&SupervisorMessage::Ready, notice, Some(state))
     }
 
-    fn send_with_notice(&mut self, msg: &SupervisorMessage, notice: &str) -> SandyardResult<()> {
+    fn send_with_notice(
+        &mut self,
+        msg: &SupervisorMessage,
+        notice: &str,
+        state: Option<&ReadyState>,
+    ) -> SandyardResult<()> {
         let mut all = Vec::new();
+        let mut list_is_old = false;
+        if let Some(state) = state {
+            if state.model_turned_off {
+                all.extend(frame(Kind::ModelOff, &[]));
+            }
+            all.extend(frame(Kind::SocketWall, &[state.sockets.encode()]));
+            if let Some(servers) = &state.servers {
+                let list = serde_json::to_vec(servers).map_err(|e| broken(e.to_string()))?;
+                list_is_old = list.len() > LONGEST_MESSAGE;
+                if !list_is_old {
+                    all.extend(frame(Kind::Servers, &list));
+                }
+            }
+        }
         write_supervisor_message(&mut all, msg)?;
+        if list_is_old {
+            all.extend(frame(Kind::ErrorOutput, OLD_LIST.as_bytes()));
+        }
         for chunk in notice.as_bytes().chunks(CHUNK) {
             all.extend(frame(Kind::ErrorOutput, chunk));
         }
@@ -1068,14 +1227,23 @@ impl TerminalSession {
         Ok(files[0].revents != 0)
     }
 
-    /// Returns true once, after the launcher of an unattended run was let go because it did not
-    /// take the output: for [`LET_GO_SECS`] during the run, or in time at its end.
-    pub fn has_let_go(&mut self) -> SandyardResult<bool> {
+    /// What a run that goes on alone has lost since the last look.
+    pub fn lost(&mut self) -> SandyardResult<Lost> {
         let mut files = [watch(Some(&self.gone), libc::POLLIN)];
         wait(&mut files, Some(Duration::ZERO), None)?;
-        // Without the mark, the closed pipe is only at its end.
-        let marked = files[0].revents & libc::POLLIN != 0;
-        Ok(marked && self.gone.read(&mut [0]).is_ok_and(|n| n == 1))
+        // Without a mark, the closed pipe is only at its end.
+        if files[0].revents & libc::POLLIN == 0 {
+            return Ok(Lost::default());
+        }
+        let mut marks = [0; 2];
+        let marks = match self.gone.read(&mut marks) {
+            Ok(size) => &marks[..size],
+            Err(_) => &[],
+        };
+        Ok(Lost {
+            output: marks.contains(&OUTPUT_LOST),
+            input: marks.contains(&INPUT_LOST),
+        })
     }
 }
 
@@ -1092,6 +1260,21 @@ impl Drop for TerminalSession {
         }
     }
 }
+
+/// See [`TerminalSession::lost`]. Each one is told once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lost {
+    /// The launcher was let go because it did not take the output: for [`LET_GO_SECS`] during the
+    /// run, or in time at its end.
+    pub output: bool,
+    /// The launcher went before it had sent the end of the input, and the command still read it. The
+    /// command sees an ordinary end after the part that has come.
+    pub input: bool,
+}
+
+/// The marks for [`Lost`] in the pipe to the supervisor.
+const OUTPUT_LOST: u8 = b'o';
+const INPUT_LOST: u8 = b'i';
 
 /// [`END_IS_BEING_WRITTEN`] as a part of the error output of the command.
 fn being_written(yard_has_tty: bool) -> String {
@@ -1112,12 +1295,28 @@ pub(crate) fn yard_has_stopped(socket_path: &Path) -> bool {
     entry.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
+/// Whether the run of this socket lets nobody in any more, for a program that has lost its
+/// connection. A run that ends closes its door before its wall, see [`yard_has_stopped`]. Any other
+/// failure to reach it means no.
+pub(crate) fn door_is_closed(socket_path: &Path) -> bool {
+    connect_existing_run_socket(socket_path)
+        .is_err_and(|refusal| refusal.kind == RefusalKind::YardStopped)
+}
+
 /// Checks that this is the launcher of this run.
-fn welcome(launcher: &UnixStream, lock_path: &Path) -> SandyardResult<(Vec<u8>, YardLock)> {
+fn welcome(
+    launcher: &UnixStream,
+    lock_path: &Path,
+    mode: RunMode,
+) -> SandyardResult<(Vec<u8>, YardLock, Option<[File; 2]>)> {
     crate::control::check_peer_owner(launcher)?;
     let mut data = [0; HEADER + SIZE_BYTES];
-    let (length, [lock]) = read_in_time(launcher, INTRODUCTION, || {
-        receive_files(launcher, &mut data)
+    let (length, lock, line) = read_in_time(launcher, INTRODUCTION, || match mode {
+        RunMode::Interactive | RunMode::Unattended => {
+            receive_files(launcher, &mut data).map(|(length, [lock])| (length, lock, None))
+        }
+        RunMode::WaitedFor => receive_files(launcher, &mut data)
+            .map(|(length, [lock, stop, lost])| (length, lock, Some([stop, lost].map(File::from)))),
     })
     .map_err(failed("receive the lock"))?;
     let first = Incoming(data[..length].to_vec()).next()?;
@@ -1125,7 +1324,7 @@ fn welcome(launcher: &UnixStream, lock_path: &Path) -> SandyardResult<(Vec<u8>, 
         return Err(broken("The launcher did not begin with the lock."));
     };
     let lock = YardLock::from_received_fd(lock, lock_path.to_owned())?;
-    Ok((size, lock))
+    Ok((size, lock, line))
 }
 
 /// Creates the supervisor-side runtime socket and private PTY (or pipes when `has_tty` is false).
@@ -1177,7 +1376,8 @@ pub fn create_supervisor_io(
     session.child = Some(child);
     session.pump = Some(Pump {
         mode,
-        detached_mode: mode == RunMode::Unattended,
+        run_id: None,
+        detached_mode: mode.goes_on_alone(),
         orders: Some((inbox, bell)),
         door: None,
         pending_clients: Vec::new(),
@@ -1191,6 +1391,11 @@ pub fn create_supervisor_io(
         launcher: None,
         here: Some(here),
         end_yard: None,
+        line: None,
+        report_lost_input: None,
+        caller: None,
+        told_to_stop: false,
+        command_may_run: false,
         incoming: Incoming::default(),
         to_launcher: Vec::new(),
         to_launcher_rem: 0,
@@ -1207,7 +1412,8 @@ pub fn create_supervisor_io(
         over: false,
         speak_at: None,
         end: None,
-        patience: (mode == RunMode::Unattended)
+        patience: mode
+            .goes_on_alone()
             .then(|| Duration::from_secs(LET_GO_SECS.load(Ordering::Relaxed))),
         waiting: None,
     });
@@ -1245,6 +1451,8 @@ fn pipes() -> io::Result<Files> {
 
 #[derive(Debug)]
 enum Order {
+    /// Goes to the launcher at once, also before `Ready`.
+    Say(Vec<u8>),
     Ready(Vec<u8>),
     /// The yard has ended, and nothing follows its output. The time is when its end began. The
     /// answer comes when all of the output is taken or dropped.
@@ -1255,16 +1463,41 @@ enum Order {
     /// The wall has ended, and the last message may take a while.
     Stopped,
     SetReplay(Box<dyn ReplayTap>, Sender<SandyardResult<()>>),
-    /// The yard ends with the terminal of an interactive run.
+    /// The yard ends with the terminal of an interactive run, or when the program that waits for it
+    /// says stop.
     EndWithTerminal(YardEnd),
 }
 
 /// Ends the yard at once, without the thread of the supervisor.
-pub(crate) struct YardEnd(pub(crate) Box<dyn FnOnce() + Send>);
+pub(crate) struct YardEnd(pub(crate) Box<dyn FnOnce(EndedBy) + Send>);
+
+/// Why the thread of the terminal ends the yard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EndedBy {
+    /// The terminal is gone, or the program that waits for the run says stop.
+    Launcher,
+    /// The rest of the input is lost, and the command still reads.
+    BrokenInput,
+}
 
 impl std::fmt::Debug for YardEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("YardEnd")
+    }
+}
+
+/// What the supervisor does for the program that waits for its run. Both may be called while the
+/// supervisor itself waits for a disk, so neither may do so.
+pub(crate) struct Caller {
+    /// Gives the order to stop as long as the command cannot run yet. After that [`YardEnd`] does.
+    pub(crate) stop: Box<dyn FnOnce() + Send>,
+    /// The program is dead and has not said stop.
+    pub(crate) gone: Box<dyn FnOnce() + Send>,
+}
+
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Caller")
     }
 }
 
@@ -1295,6 +1528,7 @@ enum PostClientStep {
 #[derive(Debug)]
 struct Pump {
     mode: RunMode,
+    run_id: Option<RunId>,
     /// True for unattended runs and for interactive runs after a detach or attach takeover, so
     /// leaving or losing the terminal no longer ends the yard.
     detached_mode: bool,
@@ -1313,8 +1547,20 @@ struct Pump {
     launcher: Option<UnixStream>,
     /// Closing this tells the supervisor that the launcher is gone.
     here: Option<io::PipeWriter>,
-    /// Ends the yard when `here` closes with the terminal of an interactive run.
+    /// Ends the yard when `here` closes with the terminal of an interactive run, or when the program
+    /// that waits for the run says stop.
     end_yard: Option<YardEnd>,
+    /// From the program that waits for the run. One letter says stop, and the end of the pipe without
+    /// a letter says that this program is dead. It is not a part of the connection with the input and
+    /// the output, because nobody reads that one while the command does not read its input, and a
+    /// signal can come in the middle of a message. `None` after either.
+    line: Option<File>,
+    /// A separate pipe back to the waiter. The stop pipe has only one writer.
+    report_lost_input: Option<File>,
+    caller: Option<Caller>,
+    told_to_stop: bool,
+    /// From here on only `end_yard` may give the order to stop, and none is needed after the end.
+    command_may_run: bool,
     incoming: Incoming,
     to_launcher: Vec<u8>,
     /// Unsent bytes remaining in a partially-sent frame at the front of `to_launcher`, or `0`
@@ -1430,13 +1676,25 @@ impl Pump {
 
     /// Goes on as if the launcher were gone, and leaves a mark for the log in unattended mode.
     fn let_go(&mut self) {
-        if self.mode == RunMode::Unattended {
-            if let Some(here) = &mut self.here {
-                let _ = here.write_all(b".");
-            }
-            self.here = None;
-            if self.held.is_none() {
-                self.input_ended = true;
+        if self.mode.goes_on_alone() {
+            if self.mode == RunMode::WaitedFor
+                && self.line.is_some()
+                && self.end_yard.is_some()
+                && self.end.is_none()
+                && !self.input_ended
+            {
+                if let Some(mut here) = self.here.take() {
+                    let _ = here.write_all(&[OUTPUT_LOST]);
+                }
+                // The waiter is alive but has not sent EOF. Warn it before closing the full
+                // output connection, and stop an open reader before it can see a false EOF. So the
+                // command gets no end after a part here, and nothing is said about a cut-off input.
+                if let Some(mut lost) = self.report_lost_input.take() {
+                    let _ = lost.write_all(b"i");
+                }
+                self.input_failed();
+            } else {
+                self.go_on_alone(true);
             }
         }
         self.launcher = None;
@@ -1451,6 +1709,7 @@ impl Pump {
     fn take_orders(&mut self) -> bool {
         while let Some((inbox, _)) = &self.orders {
             match inbox.try_recv() {
+                Ok(Order::Say(message)) => self.say(&message),
                 Ok(Order::Ready(message)) => {
                     self.say(&message);
                     self.begin();
@@ -1499,9 +1758,10 @@ impl Pump {
                 }
                 Ok(Order::EndWithTerminal(end)) => {
                     self.end_yard = Some(end);
+                    self.command_may_run = true;
                     // The launcher may have gone before this order came.
-                    if self.launcher.is_none() && !self.detached_mode {
-                        self.end_with_terminal();
+                    if self.told_to_stop || self.launcher.is_none() && !self.detached_mode {
+                        self.end_with_terminal(EndedBy::Launcher);
                     }
                 }
                 Ok(Order::SetReplay(mut tap, reply)) => {
@@ -1586,19 +1846,27 @@ impl Pump {
             // SAFETY: takes plain numbers. From here on the kernel lets nobody into the queue.
             unsafe { libc::shutdown(door.as_raw_fd(), libc::SHUT_RDWR) };
         }
-        self.accept_post_clients();
-        self.door = None;
-        for client in self.pending_clients.drain(..) {
-            let refusal = Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
-            write_refusal_best_effort(&client.stream.into(), refusal);
+        loop {
+            self.accept_post_clients();
+            if self.pending_clients.is_empty() {
+                break;
+            }
+            for client in self.pending_clients.drain(..) {
+                let refusal =
+                    Refusal::new(RefusalKind::YardStopped, "The yard is no longer running.");
+                write_refusal_best_effort(&client.stream.into(), refusal);
+            }
         }
+        self.door = None;
     }
 
+    /// Lets in as many as there is room for. The others wait in the queue of the kernel until the
+    /// next turn, so nobody is sent away before this side has read what they have sent.
     fn accept_post_clients(&mut self) {
         let Some(door) = &self.door else {
             return;
         };
-        loop {
+        while self.pending_clients.len() < MAX_PENDING_POST_CLIENTS {
             match door.accept() {
                 Ok((stream, _)) => {
                     if crate::control::check_peer_owner(&stream).is_err() {
@@ -1606,9 +1874,6 @@ impl Pump {
                     }
                     if stream.set_nonblocking(true).is_err() {
                         continue;
-                    }
-                    if self.pending_clients.len() >= MAX_PENDING_POST_CLIENTS {
-                        self.pending_clients.remove(0);
                     }
                     self.pending_clients.push(PendingPostClient {
                         stream,
@@ -1639,7 +1904,11 @@ impl Pump {
     }
 
     fn dispatch_post_request(&mut self, stream: UnixStream, request: PostClientRequest) {
-        if !self.requests_enabled || self.over || self.rest.is_some() {
+        // `Ready` can come a moment after the requests are allowed, and it goes to whoever is the
+        // launcher then. A viewer has had one already, and a second one would make it take its
+        // terminal again and lose the modes to give back.
+        let early = !self.ready && matches!(request, PostClientRequest::Attach { .. });
+        if !self.requests_enabled || early || self.over || self.rest.is_some() {
             let refusal = Refusal::new(
                 RefusalKind::YardStopped,
                 "The yard is just starting or stopping.",
@@ -1656,6 +1925,27 @@ impl Pump {
                         "version-mismatch",
                         "This attach client does not match the running yard's Sandyard version. Restart the yard or attach with the matching binary.",
                     );
+                    write_refusal_best_effort(&stream.into(), refusal);
+                    return;
+                }
+                // It would lose the output and the end to the new viewer.
+                if self.line.is_some() {
+                    let hint = match &self.run_id {
+                        Some(run) => format!(
+                            "To look on: {}\nTo end the run: {}",
+                            printed::log_follow_run(run),
+                            printed::stop_run(run)
+                        ),
+                        None => "To look on: sandyard log --follow --run ID\n\
+                                 To end the run: sandyard stop --run ID"
+                            .into(),
+                    };
+                    let refusal = Refusal::with_code(
+                        RefusalKind::YardRunning,
+                        "waited-for",
+                        "A program waits for the end of this run, and `attach` would take its place.",
+                    )
+                    .with_hint(hint);
                     write_refusal_best_effort(&stream.into(), refusal);
                     return;
                 }
@@ -1797,7 +2087,7 @@ impl Pump {
         };
         let output = |i: usize| self.outputs.get(i).map(|(_, f)| f).filter(|_| hear);
         let mut files =
-            Vec::with_capacity(6 + self.pending_clients.len() + self.closing_clients.len());
+            Vec::with_capacity(7 + self.pending_clients.len() + self.closing_clients.len());
         files.extend([
             watch(self.orders.as_ref().map(|(_, bell)| bell), libc::POLLIN),
             watch(self.launcher.as_ref(), talk),
@@ -1805,6 +2095,7 @@ impl Pump {
             watch(output(0), libc::POLLIN),
             watch(output(1), libc::POLLIN),
             watch(self.door.as_ref(), libc::POLLIN),
+            watch(self.line.as_ref(), libc::POLLIN),
         ]);
         let pending_start = files.len();
         for client in &self.pending_clients {
@@ -1820,6 +2111,7 @@ impl Pump {
         let input = files[2].revents;
         let outputs = [files[3].revents, files[4].revents];
         let door_ready = files[5].revents != 0;
+        let line_ready = files[6].revents != 0;
         let post_ready = door_ready
             || files[pending_start..closing_start]
                 .iter()
@@ -1833,6 +2125,10 @@ impl Pump {
         {
             let _ = bell.read(&mut [0; 64]);
         }
+        let no_room = door_ready && self.pending_clients.len() >= MAX_PENDING_POST_CLIENTS;
+        if line_ready {
+            self.hear_the_caller();
+        }
         if door_ready {
             self.accept_post_clients();
         }
@@ -1840,6 +2136,11 @@ impl Pump {
         let heard = self.launcher.as_ref().map(AsRawFd::as_raw_fd);
         if post_ready {
             self.poll_post_clients();
+        }
+        // Somebody waits at the door, and all who were let in have still not sent their request.
+        // The one who had the most time for it goes, and the next turn has a place.
+        if no_room && self.pending_clients.len() >= MAX_PENDING_POST_CLIENTS {
+            self.pending_clients.remove(0);
         }
         // What `poll` said about a launcher does not count for the one that has just replaced it.
         let launcher = match self.launcher.as_ref().map(AsRawFd::as_raw_fd) == heard {
@@ -1965,6 +2266,7 @@ impl Pump {
                     }
                 }
                 Ok(Some((Kind::InputEnd, _))) => self.input_ended = true,
+                Ok(Some((Kind::InputFailed, _))) => self.input_failed(),
                 Ok(Some((Kind::Took, _))) => self.waiting = None,
                 // It can also come after the last message, when nothing is left to resize.
                 Ok(Some((Kind::Size, size))) => {
@@ -1987,11 +2289,47 @@ impl Pump {
         }
     }
 
+    /// A letter counts also when the end of the pipe came right behind it, because a pipe gives both
+    /// in this order.
+    fn hear_the_caller(&mut self) {
+        let Some(line) = &mut self.line else { return };
+        match line.read(&mut [0]) {
+            Err(e) if later(&e) => (),
+            Ok(1..) => {
+                self.line = None;
+                self.told_to_stop = true;
+                match self.command_may_run {
+                    true => self.end_with_terminal(EndedBy::Launcher),
+                    false => {
+                        if let Some(caller) = self.caller.take() {
+                            (caller.stop)();
+                        }
+                    }
+                }
+            }
+            Ok(0) | Err(_) => {
+                self.line = None;
+                if let Some(caller) = self.caller.take() {
+                    (caller.gone)();
+                }
+            }
+        }
+    }
+
     /// The supervisor may be waiting for the disk, and the yard must not work on until then.
-    fn end_with_terminal(&mut self) {
+    fn end_with_terminal(&mut self, by: EndedBy) {
         if let Some(YardEnd(end)) = self.end_yard.take() {
-            end();
+            end(by);
             self.shut_door();
+        }
+    }
+
+    /// Whoever still reads would wait for a rest that never comes, so the yard ends. A command that has
+    /// closed its input needs none of it and goes on. Only the current launcher is heard here: once
+    /// another terminal has taken over, nobody reads the old connection any more.
+    fn input_failed(&mut self) {
+        if self.input.as_ref().is_some_and(has_reader) {
+            self.end_with_terminal(EndedBy::BrokenInput);
         }
     }
 
@@ -2004,13 +2342,29 @@ impl Pump {
         self.waiting = None;
         if !self.detached_mode {
             self.here = None;
+            // The input stays open. An end that nobody has sent could let the command finish with a
+            // part of it before the order to stop reaches it.
+            self.end_with_terminal(EndedBy::Launcher);
+        } else if self.mode.goes_on_alone() {
+            self.go_on_alone(false);
+        }
+    }
+
+    /// Nobody sends the rest of the input any more, so a command without a terminal gets its end now.
+    /// The marks for [`Lost`] go out before that, because the command can end at once.
+    fn go_on_alone(&mut self, output_is_lost: bool) {
+        let input_is_lost = self.held.is_none()
+            && !self.input_ended
+            && self.end.is_none()
+            && self.input.as_ref().is_some_and(has_reader);
+        let mut marks = Vec::new();
+        marks.extend(input_is_lost.then_some(INPUT_LOST));
+        marks.extend(output_is_lost.then_some(OUTPUT_LOST));
+        if let Some(mut here) = self.here.take() {
+            let _ = here.write_all(&marks);
+        }
+        if self.held.is_none() {
             self.input_ended = true;
-            self.end_with_terminal();
-        } else if self.mode == RunMode::Unattended {
-            self.here = None;
-            if self.held.is_none() {
-                self.input_ended = true;
-            }
         }
     }
 }
@@ -2195,7 +2549,11 @@ impl ExecRelay {
 
     pub(crate) fn mark_open_failed(&mut self, errno: i32) {
         self.held = None;
-        self.input = None;
+        // A start that was not confirmed in time may still run its command, see
+        // [`Self::into_input`].
+        if self.has_tty {
+            self.input = None;
+        }
         self.outputs.clear();
         self.early.clear();
         let message = if errno == libc::ETIMEDOUT {
@@ -2242,6 +2600,14 @@ impl ExecRelay {
     /// terminal, while the command still runs. Nobody can read its output or its code any more.
     pub(crate) fn owner_left(&self) -> bool {
         self.client.is_none() && self.exit_code.is_none() && !self.sent_last
+    }
+
+    /// The writing end of the input of a command that has not got all of it, also when its start
+    /// failed or was not confirmed. Closing it would look like the end of the input, and the command
+    /// could finish with a part of it. So it stays open until the command is gone. `None` after a real
+    /// end, after the end of the command, and with a terminal, whose end is a hang-up.
+    pub(crate) fn into_input(self) -> Option<File> {
+        self.input.filter(|_| !self.has_tty)
     }
 
     /// The yard has ended: its processes are gone, or were given up. Each of these commands that
@@ -2401,6 +2767,7 @@ impl ExecRelay {
             let end = RunEnd {
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_held: None,
                 exit_code: Some(code),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -2531,7 +2898,8 @@ impl ExecRelay {
     fn drop_client(&mut self) {
         self.client = None;
         self.to_client.clear();
-        self.input_ended = true;
+        // A command whose launcher is gone is stopped, see [`Self::owner_left`]. Until then its input
+        // stays open, see [`Self::into_input`].
         if self.has_tty {
             // Closing the master PTY end delivers SIGHUP to the interactive child's session.
             self.held = None;
@@ -2573,11 +2941,21 @@ pub fn handoff_yard_lock(
     socket_path: &Path,
     yard_lock: YardLock,
 ) -> SandyardResult<LauncherChannel> {
+    hand_over(socket_path, yard_lock, &[])
+}
+
+fn hand_over(
+    socket_path: &Path,
+    yard_lock: YardLock,
+    pipes: &[BorrowedFd],
+) -> SandyardResult<LauncherChannel> {
     let no_answer = "reach the supervisor of the yard";
     let socket = meet(socket_path).map_err(failed(no_answer))?;
     check_owner(&socket)?;
     let first = frame(Kind::Lock, &size_of_terminal(&io::stdout()));
-    send_files(&socket, &first, &[yard_lock.as_fd()]).map_err(failed("hand over the lock"))?;
+    let mut files = vec![yard_lock.as_fd()];
+    files.extend_from_slice(pipes);
+    send_files(&socket, &first, &files).map_err(failed("hand over the lock"))?;
     let mut answer = [0; HEADER + 1];
     socket
         .set_read_timeout(Some(MEETING))
@@ -2594,6 +2972,312 @@ pub fn handoff_yard_lock(
             })
         }
         _ => Err(broken("The supervisor did not take the lock.")),
+    }
+}
+
+/// The writing end of the pipe of the [`StopLine`], or -1. For the signal handler, which can reach
+/// nothing else.
+static STOP_LINE: AtomicI32 = AtomicI32::new(-1);
+
+static STOP_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// While this value lives, Ctrl-C, `SIGQUIT`, `SIGTERM` and `SIGHUP` do not end this program. The
+/// handler itself writes one letter for the supervisor into a pipe, so the order is out before
+/// anything else can happen to this program, also a `SIGKILL`. Without a letter, the end of the pipe
+/// tells the supervisor that this program is dead. So nobody else may ever hold the writing end:
+/// programs that start later do not inherit it.
+#[derive(Debug)]
+pub(crate) struct StopLine {
+    for_pump: Option<(io::PipeReader, io::PipeWriter)>,
+    _say: io::PipeWriter,
+    lost: io::PipeReader,
+    old_actions: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl StopLine {
+    pub(crate) fn open() -> SandyardResult<Self> {
+        let setup = failed("prepare for the order to stop");
+        let (hear, say) = io::pipe().map_err(&setup)?;
+        let (lost, warn) = io::pipe().map_err(&setup)?;
+        // Neither the signal handler nor the check for a warning may wait.
+        for fd in [say.as_fd(), lost.as_fd()] {
+            // SAFETY: a new open pipe, and F_SETFL takes a plain number.
+            check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })
+                .map_err(&setup)?;
+        }
+        STOP_LINE.store(say.as_raw_fd(), Ordering::SeqCst);
+        let mut line = Self {
+            for_pump: Some((hear, warn)),
+            _say: say,
+            lost,
+            old_actions: Vec::new(),
+        };
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the structures hold only numbers, for which zero is a valid value, and live
+            // during the calls. The handler uses only what is made for handlers.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                check(libc::sigaction(signal, ptr::null(), &raw mut old)).map_err(&setup)?;
+                // For example after `nohup`.
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_stop as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                check(libc::sigaction(signal, &raw const action, ptr::null_mut()))
+                    .map_err(&setup)?;
+                line.old_actions.push((signal, old));
+            }
+        }
+        Ok(line)
+    }
+
+    /// The same as [`LateEnd::is_held`], for the same reason.
+    pub(crate) fn is_held() -> bool {
+        STOP_LINE.load(Ordering::SeqCst) != -1
+    }
+
+    /// Whether somebody has asked this program to stop.
+    pub(crate) fn was_asked() -> bool {
+        STOP_ASKED.load(Ordering::SeqCst)
+    }
+
+    /// The pump leaves one byte before closing the connection if it had to cut the input.
+    pub(crate) fn input_lost(&mut self) -> bool {
+        self.lost.read(&mut [0]).is_ok_and(|n| n == 1)
+    }
+
+    /// [`handoff_yard_lock`] together with the supervisor's ends of the two pipes.
+    pub(crate) fn hand_over(
+        &mut self,
+        socket_path: &Path,
+        yard_lock: YardLock,
+    ) -> SandyardResult<LauncherChannel> {
+        let (hear, warn) = self
+            .for_pump
+            .take()
+            .ok_or_else(|| broken("The stop pipe was already handed over."))?;
+        hand_over(socket_path, yard_lock, &[hear.as_fd(), warn.as_fd()])
+    }
+}
+
+impl Drop for StopLine {
+    fn drop(&mut self) {
+        for (signal, old) in &self.old_actions {
+            // SAFETY: gives back exactly what `open` has read.
+            unsafe { libc::sigaction(*signal, old, ptr::null_mut()) };
+        }
+        STOP_LINE.store(-1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn on_stop(_: libc::c_int) {
+    // SAFETY: both may be used in a handler, and `errno` is this thread's own. The pipe is open as
+    // long as its number stands in `STOP_LINE`, and a wrong number would only give an error.
+    unsafe {
+        let errno = *libc::__errno_location();
+        STOP_ASKED.store(true, Ordering::SeqCst);
+        libc::write(STOP_LINE.load(Ordering::SeqCst), b"s".as_ptr().cast(), 1);
+        *libc::__errno_location() = errno;
+    }
+}
+
+/// Whether a read that failed says that there is an input and that it broke. An input that can only be
+/// written, as GNU `nohup` gives, has nothing to read, so it counts as an empty one.
+fn is_broken_input(e: &io::Error) -> bool {
+    !later(e) && e.raw_os_error() != Some(libc::EBADF)
+}
+
+/// The input of a launcher broke. What the supervisor had sent until then is older and is heard first:
+/// when the end of the run is in it, that end counts, and nothing went wrong.
+struct BrokenInput {
+    error: io::Error,
+    /// So many of these bytes are not read yet.
+    unread: usize,
+}
+
+impl BrokenInput {
+    fn new(error: io::Error, socket: &UnixStream) -> Self {
+        let mut unread: libc::c_int = 0;
+        // SAFETY: the descriptor is open, and `unread` is the live number that FIONREAD writes. When
+        // that goes wrong, it stays 0.
+        unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &raw mut unread) };
+        Self {
+            error,
+            unread: usize::try_from(unread).unwrap_or(0),
+        }
+    }
+
+    /// The error, once, when everything older has been heard.
+    fn take_due(broken: &mut Option<Self>) -> Option<io::Error> {
+        broken.take_if(|b| b.unread == 0).map(|b| b.error)
+    }
+
+    fn heard(broken: &mut Option<Self>, bytes: usize) {
+        if let Some(broken) = broken {
+            broken.unread = broken.unread.saturating_sub(bytes);
+        }
+    }
+}
+
+/// What a program hears that waits for a run, see [`wait_for_outcome`].
+pub(crate) enum Heard<'a> {
+    /// The input of this program could not be read before it heard of the end of the run. The command
+    /// got no end of its input from here, and the supervisor knows of it.
+    InputFailed,
+    /// The commit and local branch tips of the copy before the command begins. Without this, nobody knows them.
+    StartCommit(&'a str),
+    /// The copy's verified state recorded under the yard lock before the command begins.
+    StartFacts(Box<crate::siblings::Facts>),
+    /// The copy's verified state recorded under the yard lock at the end of the run.
+    StopFacts(Box<crate::siblings::Facts>),
+    /// The command runs.
+    Started,
+    /// Raw bytes of the yard. Whoever shows them has to make them safe first.
+    Output { is_error: bool, bytes: &'a [u8] },
+}
+
+/// Poll the inherited pipe even when reading through a separate nonblocking descriptor.
+/// A FIFO opened after its last writer left need not report that writer's hang-up.
+fn task_input(fd: BorrowedFd<'_>) -> io::Result<(File, Option<File>)> {
+    let input = File::from(fd.try_clone_to_owned()?);
+    if input.metadata()?.file_type().is_fifo() {
+        // Another reader can take the last byte after poll. F_SETFL on a duplicate
+        // would also change the caller's end of the pipe.
+        // SAFETY: input is open and F_GETFL takes no further argument.
+        let flags = check(unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) })?;
+        if flags & libc::O_ACCMODE == libc::O_WRONLY {
+            return Ok((File::open("/dev/null")?, None));
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            // The creator can pass us a readable pipe without permission to open it
+            // again. In that case keep reading the inherited descriptor.
+            let reader = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pinned(&input))
+                .ok();
+            return Ok((input, reader));
+        }
+    }
+    Ok((input, None))
+}
+
+/// Gives the input of this program to the command, and everything that comes back to `hear`, until the
+/// run has ended. Nothing reaches a terminal here, and no signal ends this.
+pub(crate) fn wait_for_outcome(
+    channel: LauncherChannel,
+    hear: &mut dyn FnMut(Heard),
+) -> SandyardResult<RunOutcome> {
+    let mut socket = channel.socket;
+    let setup = failed("prepare the connection");
+    socket.set_nonblocking(true).map_err(&setup)?;
+    let (input, separate) = task_input(io::stdin().as_fd()).map_err(&setup)?;
+    let mut reader = separate.as_ref().unwrap_or(&input);
+    let mut buffer = vec![0; CHUNK];
+    let mut incoming = Incoming::default();
+    let mut to_supervisor = Vec::new();
+    let (mut credit, mut ready, mut reading) = (0, false, false);
+    let mut told = Instant::now();
+    let mut broken_input = None;
+    loop {
+        if BrokenInput::take_due(&mut broken_input).is_some() {
+            to_supervisor.extend(frame(Kind::InputFailed, &[]));
+            hear(Heard::InputFailed);
+        }
+        let talk = match to_supervisor.is_empty() {
+            true => libc::POLLIN,
+            false => libc::POLLIN | libc::POLLOUT,
+        };
+        let input_now = reading && credit > 0 && to_supervisor.is_empty();
+        let mut files = [
+            watch(Some(&socket), talk),
+            watch(input_now.then_some(&input), libc::POLLIN),
+        ];
+        wait(&mut files, None, None)?;
+        if files[1].revents != 0 {
+            match reader.read(&mut buffer[..CHUNK.min(credit)]) {
+                Err(e) if later(&e) => (),
+                // An end of the input would make the part that came before look like all of it.
+                Err(e) if is_broken_input(&e) => {
+                    reading = false;
+                    broken_input = Some(BrokenInput::new(e, &socket));
+                }
+                Ok(0) | Err(_) => {
+                    reading = false;
+                    to_supervisor.extend(frame(Kind::InputEnd, &[]));
+                }
+                Ok(n) => {
+                    credit -= n;
+                    to_supervisor.extend(frame(Kind::Input, &buffer[..n]));
+                }
+            }
+        }
+        if files[0].revents & libc::POLLOUT != 0 && pass_on(&socket, &mut to_supervisor).is_err() {
+            // The reason for the end may still wait to be read.
+            to_supervisor.clear();
+            reading = false;
+        }
+        if files[0].revents & !libc::POLLOUT == 0 {
+            continue;
+        }
+        match socket.read(&mut buffer) {
+            Err(e) if later(&e) => continue,
+            Ok(0) | Err(_) => return lost(ready),
+            Ok(n) => {
+                BrokenInput::heard(&mut broken_input, n);
+                incoming.0.extend(&buffer[..n]);
+            }
+        }
+        loop {
+            match incoming.next() {
+                Ok(None) => break,
+                Ok(Some((Kind::StartCommit, commit))) => {
+                    if let Ok(commit) = str::from_utf8(&commit) {
+                        hear(Heard::StartCommit(commit));
+                    }
+                }
+                Ok(Some((Kind::StartFacts, bytes))) => {
+                    if let Ok(facts) = serde_json::from_slice::<crate::siblings::Facts>(&bytes) {
+                        hear(Heard::StartFacts(Box::new(facts)));
+                    }
+                }
+                Ok(Some((Kind::StopFacts, bytes))) => {
+                    if let Ok(facts) = serde_json::from_slice::<crate::siblings::Facts>(&bytes) {
+                        hear(Heard::StopFacts(Box::new(facts)));
+                    }
+                }
+                Ok(Some((Kind::InputCredit, bytes))) => {
+                    if let Ok(more) = <[u8; 4]>::try_from(bytes.as_slice()) {
+                        credit = (credit + u32::from_be_bytes(more) as usize).min(INPUT_WINDOW);
+                    }
+                }
+                Ok(Some((kind @ (Kind::Output | Kind::ErrorOutput), bytes))) => {
+                    hear(Heard::Output {
+                        is_error: kind == Kind::ErrorOutput,
+                        bytes: &bytes,
+                    });
+                    if told.elapsed() >= SIGN_OF_LIFE {
+                        told = Instant::now();
+                        to_supervisor.extend(frame(Kind::Took, &[]));
+                    }
+                }
+                Ok(Some((Kind::ModelOff | Kind::SocketWall | Kind::Servers, _))) => {}
+                Ok(Some((kind, content))) => match parse(kind, &content) {
+                    Ok(SupervisorMessage::Ready) => {
+                        (ready, reading) = (true, true);
+                        hear(Heard::Started);
+                    }
+                    Ok(SupervisorMessage::Refused { refusal }) => {
+                        return Ok(RunOutcome::Refused(refusal));
+                    }
+                    Ok(SupervisorMessage::Ended { end }) => return Ok(RunOutcome::Finished(end)),
+                    Err(_) => return lost(ready),
+                },
+                Err(_) => return lost(ready),
+            }
+        }
     }
 }
 
@@ -2617,6 +3301,30 @@ fn meet(socket_path: &Path) -> io::Result<UnixStream> {
     }
 }
 
+/// State reported by the supervisor right when the yard becomes ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyState {
+    /// True if `sandyard model off` already switched off the model server before `Ready`.
+    pub model_turned_off: bool,
+    /// The socket-file wall this start actually confirmed.
+    pub sockets: crate::socket_wall::SocketWall,
+    /// The servers that the yard reaches directly, when the list has changed since the launcher read
+    /// it.
+    pub servers: Option<Vec<AllowedServer>>,
+}
+
+impl Default for ReadyState {
+    fn default() -> Self {
+        Self {
+            model_turned_off: false,
+            sockets: crate::socket_wall::SocketWall::Blocked(
+                crate::socket_wall::WhyBlocked::NotTried,
+            ),
+            servers: None,
+        }
+    }
+}
+
 /// Connects the launcher's terminal (with `SIGWINCH` and raw-mode restore) or stdio pipes
 /// to the supervisor after lock handoff has already transferred ownership, returning the final
 /// [`RunOutcome`] sent over the control channel.
@@ -2624,11 +3332,20 @@ fn meet(socket_path: &Path) -> io::Result<UnixStream> {
 /// `started` is called once, when the command has started. Nothing of the command is shown before,
 /// and the terminal is still the ordinary one. It is never called when the start is refused or the
 /// command does not exist.
+///
+/// An input that cannot be read is an error. Without its launcher the command is stopped, and it never
+/// hears of an end of its input.
 pub fn connect_launcher_channel(
     channel: LauncherChannel,
     started: impl FnOnce(),
 ) -> SandyardResult<RunOutcome> {
-    match connect_and_tell(channel, None, started)? {
+    let stopped = |e: &io::Error| {
+        Err(broken(format!(
+            "Could not read the input of the command: {e}. The command was stopped, and it did not get \
+             an end of its input."
+        )))
+    };
+    match connect_and_tell(channel, None, |_| started(), stopped)? {
         ChannelOutcome::Outcome(outcome) => Ok(outcome),
         ChannelOutcome::Detached | ChannelOutcome::TakenOver => Ok(cut(EndReason::TerminalClosed)),
     }
@@ -2637,12 +3354,25 @@ pub fn connect_launcher_channel(
 /// Like [`connect_launcher_channel`], but intercepts `detach_keys` from the owner's terminal
 /// (only when `has_tty` is true and only on bytes read from host `stdin`) and distinguishes a
 /// clean detach or session takeover from a run end.
+///
+/// `input_failed` is called once when an input that is no terminal cannot be read, unless the end of the
+/// run or another terminal came before that. The command never hears of an end of its input from here
+/// then. After `Ok` this shows the words and goes on until the run has ended.
 pub fn connect_launcher_channel_detachable(
     channel: LauncherChannel,
     detach_keys: &DetachKeys,
-    started: impl FnOnce(),
+    started: impl FnOnce(ReadyState),
+    input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
 ) -> SandyardResult<ChannelOutcome> {
-    connect_and_tell(channel, Some(detach_keys), started)
+    connect_and_tell(channel, Some(detach_keys), started, input_failed)
+}
+
+/// What a launcher does that goes on without its input.
+pub struct AfterBrokenInput {
+    pub words: String,
+    /// The run belongs to this launcher, so the supervisor hears of it, and stops a command that still
+    /// reads.
+    pub tell_supervisor: bool,
 }
 
 /// Every launcher looks at its own terminal, so an `attach` from another one gets the filter that
@@ -2650,10 +3380,12 @@ pub fn connect_launcher_channel_detachable(
 fn connect_and_tell(
     channel: LauncherChannel,
     detach_keys: Option<&DetachKeys>,
-    started: impl FnOnce(),
+    started: impl FnOnce(ReadyState),
+    input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
 ) -> SandyardResult<ChannelOutcome> {
     let mut clean = [OutputFilter::new(), OutputFilter::new()];
-    let outcome = connect_launcher_channel_inner(channel, detach_keys, started, &mut clean);
+    let outcome =
+        connect_launcher_channel_inner(channel, detach_keys, started, input_failed, &mut clean);
     // The terminal is the owner's again.
     let replaced = || clean.iter().filter(|filter| filter.replaced);
     if replaced().next().is_some() {
@@ -2669,10 +3401,15 @@ fn connect_and_tell(
 fn connect_launcher_channel_inner(
     channel: LauncherChannel,
     detach_keys: Option<&DetachKeys>,
-    started: impl FnOnce(),
+    started: impl FnOnce(ReadyState),
+    mut input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
     [clean_output, clean_errors]: &mut [OutputFilter; 2],
 ) -> SandyardResult<ChannelOutcome> {
     let mut started = Some(started);
+    let mut model_turned_off = false;
+    let mut servers = None;
+    let mut sockets =
+        crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried);
     let LauncherChannel {
         mut socket,
         has_tty,
@@ -2703,6 +3440,7 @@ fn connect_launcher_channel_inner(
     // the 1-byte overshoot when `DetachDetector` flushes a held prefix right as `input_credit`
     // hits zero. Stays empty (0 capacity) whenever the program keeps up.
     let mut pending_input: VecDeque<u8> = VecDeque::new();
+    let mut unsent = UnsentInput::default();
     let mut input_credit: usize = 0;
     let mut stalled_since: Option<Instant> = None;
     let mut dropped_bytes: usize = 0;
@@ -2716,7 +3454,19 @@ fn connect_launcher_channel_inner(
     let mut reading = false;
     let mut told = Instant::now();
     let mut output_cut = false;
+    let mut broken_input = None;
     loop {
+        if let Some(e) = BrokenInput::take_due(&mut broken_input) {
+            let after = input_failed(&e)?;
+            let _ = show(
+                &mut errors,
+                own_words(&after.words, own[1]).as_bytes(),
+                &mut || {},
+            );
+            if after.tell_supervisor {
+                to_supervisor.extend(frame(Kind::InputFailed, &[]));
+            }
+        }
         if let Some(deadline) = detaching
             && Instant::now() >= deadline
         {
@@ -2725,10 +3475,16 @@ fn connect_launcher_channel_inner(
         if paced && detaching.is_none() {
             if let Some(notice) = resumed_reading_notice(reading, input_credit, &mut dropped_bytes)
             {
+                let notice = own_words(&notice, own[1]);
                 let _ = show(&mut errors, notice.as_bytes(), &mut || {});
                 warned_input_stuck = false;
             }
-            flush_pending_input(&mut pending_input, &mut input_credit, &mut to_supervisor);
+            flush_pending_input(
+                &mut pending_input,
+                &mut input_credit,
+                &mut to_supervisor,
+                &mut unsent,
+            );
             if pending_input.is_empty() && pending_input.capacity() > CHUNK {
                 pending_input.shrink_to(0);
             }
@@ -2806,6 +3562,12 @@ fn connect_launcher_channel_inner(
                 Ok(0) | Err(_) if has_tty => {
                     return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
                 }
+                // Only what came before has reached the command, and an end of input would make
+                // that look like all of it.
+                Err(e) if is_broken_input(&e) => {
+                    reading = false;
+                    broken_input = Some(BrokenInput::new(e, &socket));
+                }
                 Ok(0) | Err(_) => {
                     reading = false;
                     to_supervisor.extend(frame(Kind::InputEnd, &[]));
@@ -2831,13 +3593,14 @@ fn connect_launcher_channel_inner(
                                                 t.elapsed().as_secs()
                                             });
                                         let notice = stall_buffer_full_notice(secs, dropped_bytes);
+                                        let notice = own_words(&notice, own[1]);
                                         let _ = show(&mut errors, notice.as_bytes(), &mut || {});
                                     }
                                 }
                             } else if paced {
                                 let send = forward.len().min(input_credit);
                                 if send > 0 {
-                                    to_supervisor.extend(frame(Kind::Input, &forward[..send]));
+                                    unsent.queue(&mut to_supervisor, &forward[..send]);
                                     input_credit -= send;
                                 }
                                 if send < forward.len() {
@@ -2853,13 +3616,15 @@ fn connect_launcher_channel_inner(
                                     &mut pending_input,
                                     &mut input_credit,
                                     &mut to_supervisor,
+                                    &mut unsent,
                                 );
                                 let total = dropped_bytes.saturating_add(pending_input.len());
                                 pending_input.clear();
                                 pending_input.shrink_to(0);
                                 dropped_bytes = 0;
                                 if total > 0 {
-                                    let notice = dropped_on_detach_notice(total);
+                                    let notice =
+                                        own_words(&dropped_on_detach_notice(total), own[1]);
                                     let _ = show(&mut errors, notice.as_bytes(), &mut || {});
                                 }
                             }
@@ -2867,20 +3632,25 @@ fn connect_launcher_channel_inner(
                             reading = false;
                             detaching = Some(Instant::now() + INTRODUCTION);
                         }
+                    } else if paced {
+                        unsent.queue(&mut to_supervisor, &buffer[..n]);
+                        input_credit = input_credit.saturating_sub(n);
                     } else {
                         to_supervisor.extend(frame(Kind::Input, &buffer[..n]));
-                        if paced {
-                            input_credit = input_credit.saturating_sub(n);
-                        }
                     }
                 }
             }
         }
-        if files[0].revents & libc::POLLOUT != 0 && pass_on(&socket, &mut to_supervisor).is_err() {
+        if files[0].revents & libc::POLLOUT != 0
+            && unsent.send(&socket, &mut to_supervisor).is_err()
+        {
             // The last output, `Detached`, `TakenOver`, or the reason for the end may still wait
             // to be read. Preserve any locally buffered count so `Kind::TakenOver` still reports it.
             if paced {
-                dropped_bytes = dropped_bytes.saturating_add(pending_input.len());
+                dropped_bytes = dropped_bytes
+                    .saturating_add(pending_input.len())
+                    .saturating_add(unsent.len());
+                unsent = UnsentInput::default();
             }
             to_supervisor.clear();
             pending_input.clear();
@@ -2893,7 +3663,10 @@ fn connect_launcher_channel_inner(
         match socket.read(&mut buffer) {
             Err(e) if later(&e) => continue,
             Ok(0) | Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
-            Ok(n) => incoming.0.extend(&buffer[..n]),
+            Ok(n) => {
+                BrokenInput::heard(&mut broken_input, n);
+                incoming.0.extend(&buffer[..n]);
+            }
         }
         if question.gives_up() {
             clean_output.fit(&output, &input, &question);
@@ -2904,7 +3677,7 @@ fn connect_launcher_channel_inner(
                 told = Instant::now();
                 to_supervisor.extend(frame(Kind::Took, &[]));
                 // If this goes wrong, the next round finds out.
-                let _ = pass_on(&socket, &mut to_supervisor);
+                let _ = unsent.send(&socket, &mut to_supervisor);
             }
         };
         loop {
@@ -2921,9 +3694,17 @@ fn connect_launcher_channel_inner(
                         let drained = owners_terminal.as_mut().map_or(0, OwnersTerminal::drain);
                         let total = dropped_bytes
                             .saturating_add(pending_input.len())
+                            .saturating_add(unsent.len())
+                            .saturating_add(
+                                detector.as_ref().map_or(0, DetachDetector::pending_len),
+                            )
+                            .saturating_add(question.typed.len())
                             .saturating_add(drained);
+                        // First back from the second screen, which would take the words with it.
+                        drop(owners_terminal.take());
+                        drop(_borrowed_screen.take());
                         if total > 0 {
-                            let notice = dropped_on_detach_notice(total);
+                            let notice = dropped_on_takeover_notice(total);
                             let _ = show(&mut errors, notice.as_bytes(), &mut || {});
                         }
                     }
@@ -2969,8 +3750,31 @@ fn connect_launcher_channel_inner(
                     })
                 }
                 Ok(Some((Kind::ReplayEnd, _))) => Ok(()),
+                // After a task loses its waiter, attach gets the copy facts meant for that
+                // waiter. The ordinary end of the command still follows.
+                Ok(Some((Kind::StopFacts, _))) if ready && paced && !yard_has_tty => Ok(()),
                 Ok(Some((Kind::Cut, _))) => {
                     output_cut = true;
+                    Ok(())
+                }
+                Ok(Some((Kind::ModelOff, _))) => {
+                    model_turned_off = true;
+                    Ok(())
+                }
+                Ok(Some((Kind::SocketWall, bytes))) => {
+                    let [byte] = bytes.as_slice() else {
+                        return Err(broken("The connection carried an invalid socket-wall tag."));
+                    };
+                    let Some(wall) = crate::socket_wall::SocketWall::decode(*byte) else {
+                        return Err(broken("The connection carried an unknown socket-wall tag."));
+                    };
+                    sockets = wall;
+                    Ok(())
+                }
+                Ok(Some((Kind::Servers, bytes))) => {
+                    servers = Some(serde_json::from_slice(&bytes).map_err(|_| {
+                        broken("The connection carried an invalid list of servers.")
+                    })?);
                     Ok(())
                 }
                 Ok(Some((kind, content))) => match parse(kind, &content) {
@@ -2983,17 +3787,21 @@ fn connect_launcher_channel_inner(
                             let _ = show(&mut errors, &clean_errors.finish(), &mut took);
                         }
                         if output_cut {
-                            // They end the last line of the command, also for the reset.
-                            clean_errors.screen.words(OUTPUT_CUT);
-                            let _ = noting(own[1], clean_errors.screen, || {
-                                show(&mut errors, OUTPUT_CUT.as_bytes(), &mut took)
-                            });
+                            // After the reset, which leaves the second screen and a scroll region
+                            // and sets the look back, so that nothing of the program hides them.
+                            drop(owners_terminal.take());
+                            drop(_borrowed_screen.take());
+                            let _ = show(&mut errors, OUTPUT_CUT.as_bytes(), &mut took);
                         }
                         return Ok(ChannelOutcome::Outcome(RunOutcome::Finished(end)));
                     }
                     Ok(SupervisorMessage::Ready) => {
                         if let Some(started) = started.take() {
-                            started();
+                            started(ReadyState {
+                                model_turned_off,
+                                sockets,
+                                servers: servers.take(),
+                            });
                         }
                         ready = true;
                         reading = true;
@@ -3024,17 +3832,45 @@ fn connect_launcher_channel_inner(
     }
 }
 
+/// The pump can read input only from a whole frame. Remember its end in the outgoing
+/// buffer and its payload size, excluding headers and interleaved control messages.
+#[derive(Default)]
+struct UnsentInput(Vec<(usize, usize)>);
+
+impl UnsentInput {
+    fn queue(&mut self, outgoing: &mut Vec<u8>, bytes: &[u8]) {
+        outgoing.extend(frame(Kind::Input, bytes));
+        self.0.push((outgoing.len(), bytes.len()));
+    }
+
+    fn send(&mut self, to: impl Write, outgoing: &mut Vec<u8>) -> io::Result<()> {
+        let before = outgoing.len();
+        pass_on(to, outgoing)?;
+        let sent = before - outgoing.len();
+        self.0.retain_mut(|(end, _)| {
+            *end = end.saturating_sub(sent);
+            *end > 0
+        });
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|(_, size)| size).sum()
+    }
+}
+
 /// Moves as many locally buffered input bytes as `credit` allows into `to_supervisor`, keeping
 /// `Pump::to_command` strictly below `CHUNK` so control frames such as `Kind::Detach` never stall.
 fn flush_pending_input(
     pending: &mut VecDeque<u8>,
     credit: &mut usize,
     to_supervisor: &mut Vec<u8>,
+    unsent: &mut UnsentInput,
 ) {
     while *credit > 0 && !pending.is_empty() && to_supervisor.len() < CHUNK {
         let (first, _) = pending.as_slices();
         let take = (*credit).min(first.len()).min(CHUNK);
-        to_supervisor.extend(frame(Kind::Input, &first[..take]));
+        unsent.queue(to_supervisor, &first[..take]);
         pending.drain(..take);
         *credit -= take;
     }
@@ -3055,6 +3891,7 @@ fn cut(reason: EndReason) -> RunOutcome {
     RunOutcome::Finished(RunEnd {
         reason,
         memory_cause: None,
+        memory_held: None,
         exit_code: None,
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -3213,8 +4050,15 @@ pub fn open_exec_session(
         shell,
     };
     validate_run_socket_request(&req)?;
-    let mut socket = connect_existing_run_socket(socket_path)?;
     let payload = serde_json::to_vec(&req).map_err(|e| broken(e.to_string()))?;
+    // The starter's length-prefixed words can fit even when their JSON encoding does not.
+    if payload.len() > CHUNK {
+        return Err(Refusal::new(
+            RefusalKind::InvalidCommand,
+            "The command is too long for one exec request.",
+        ));
+    }
+    let mut socket = connect_existing_run_socket(socket_path)?;
     socket
         .set_write_timeout(Some(MEETING))
         .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
@@ -3293,6 +4137,7 @@ pub fn run_exec_collect(
                 Kind::Output => clean_out.filter_into(&content, &mut stdout),
                 Kind::ErrorOutput => clean_err.filter_into(&content, &mut stderr),
                 Kind::Cut => output_cut = true,
+                Kind::ModelOff | Kind::SocketWall | Kind::Servers => {}
                 _ => match parse(kind, &content)? {
                     SupervisorMessage::Ready => ready = true,
                     SupervisorMessage::Refused { refusal } => return Err(refusal),
@@ -3371,8 +4216,20 @@ pub(crate) fn write_run_reply(stream: &OwnedFd, payload: &[u8]) {
     };
 }
 
-/// Sends a validated one-shot post-handoff request on a connected, peer-verified `RUN.sock`
-/// stream and returns the supervisor's reply payload, or its [`Refusal`] when refused or stopped.
+/// Whether the command behind a publish or unpublish request still waits for the answer. It sends
+/// just one request and closes on timeout. On the nonblocking socket only WouldBlock means that it
+/// is there.
+pub(crate) fn still_waits(mut caller: &UnixStream) -> bool {
+    matches!(caller.read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+}
+
+/// What the owner does when the answer about a port did not come.
+const PORTS_UNCONFIRMED: &str = "The published ports may have changed, and a change that the yard has \
+    taken can still be under way. Check them with `sandyard ls` before trying again. When the list \
+    does not show the change, look once more after a few seconds.";
+
+/// Sends a publish or unpublish request on a connected, peer-verified `RUN.sock`. Once sent,
+/// a missing reply cannot tell us whether the supervisor had already begun the change.
 pub(crate) fn call_run_socket(
     mut socket: UnixStream,
     req: &RunSocketRequest,
@@ -3382,36 +4239,33 @@ pub(crate) fn call_run_socket(
     let payload = serde_json::to_vec(req).map_err(|e| broken(e.to_string()))?;
     socket
         .set_write_timeout(Some(timeout))
+        .and_then(|()| socket.set_read_timeout(Some(timeout)))
         .and_then(|()| socket.write_all(&frame(Kind::Request, &payload)))
         .map_err(failed("send request to the yard"))?;
-    socket
-        .set_read_timeout(Some(timeout))
-        .map_err(failed("wait for reply from the yard"))?;
+    let unconfirmed = |e: Refusal| e.with_hint(PORTS_UNCONFIRMED);
+    let lost = |e: io::Error| {
+        unconfirmed(if e.kind() == ErrorKind::UnexpectedEof {
+            broken("The reply from the yard ended early.")
+        } else {
+            failed("receive reply from the yard")(e)
+        })
+    };
     let mut head = [0u8; HEADER];
-    if let Err(e) = socket.read_exact(&mut head) {
-        return Err(
-            if matches!(
-                e.kind(),
-                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-            ) {
-                Refusal::new(RefusalKind::YardStopped, "The yard refused the connection.")
-            } else {
-                failed("receive reply from the yard")(e)
-            },
-        );
-    }
-    let (kind, length) = header(head)?;
+    socket.read_exact(&mut head).map_err(lost)?;
+    let (kind, length) = header(head).map_err(unconfirmed)?;
     let mut body = vec![0u8; length];
-    socket
-        .read_exact(&mut body)
-        .map_err(failed("receive reply body from the yard"))?;
+    socket.read_exact(&mut body).map_err(lost)?;
     match kind {
         Kind::Output => Ok(body),
-        Kind::Message => match parse(kind, &body)? {
+        Kind::Message => match parse(kind, &body).map_err(unconfirmed)? {
             SupervisorMessage::Refused { refusal } => Err(refusal),
-            _ => Err(broken("The supervisor sent an unexpected reply.")),
+            _ => Err(unconfirmed(broken(
+                "The supervisor sent an unexpected reply.",
+            ))),
         },
-        _ => Err(broken("The supervisor sent an unexpected reply frame.")),
+        _ => Err(unconfirmed(broken(
+            "The supervisor sent an unexpected reply frame.",
+        ))),
     }
 }
 
@@ -4018,8 +4872,16 @@ const MODES_PASSED: [u32; 20] = [
 /// the terminal answer or reach outside.
 const CSI_PASSED: &[u8] = b"mABCDEFGHfd`aeIZJKLMPX@STrsu";
 
-/// Escape sequences of one more byte: cursor save and restore, keypad mode, line feeds, reset.
-const ESCAPE_PASSED: &[u8] = b"78=>DEHMc";
+/// Escape sequences of one more byte: cursor save and restore, keypad mode, line feeds. The reset
+/// `ESC c` erases the owner's scrollback on many terminals, so [`SOFT_RESET`] comes in its place.
+const ESCAPE_PASSED: &[u8] = b"78=>DEHM";
+
+/// What a terminal does for `ESC c`, without erasing the scrollback: the modes and the look as in
+/// [`reset_text`], as far as the filter passes them, and an empty screen with the cursor at the top.
+/// A program on the second screen leaves it first.
+const SOFT_RESET: &[u8] = b"\x1b[?6l\x1b[r\x1b[?2026l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\x1b[?2004l\
+    \x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\
+    \x1b[?1015l\x1b(B\x0f\x1b[0m\x1b[H\x1b[2J";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Part {
@@ -4390,6 +5252,18 @@ impl OutputFilter {
                 out.extend([0x1B, b]);
                 self.part = Part::Ground;
             }
+            b'c' => {
+                // A terminal leaves the second screen for it. Only from there, so that the first
+                // screen of tmux gets no switch.
+                if self.screen.second {
+                    out.extend(b"\x1b[");
+                    self.screen.switch(b"1049", false, out);
+                    out.push(b'l');
+                }
+                self.screen.escape(b);
+                out.extend(SOFT_RESET);
+                self.part = Part::Ground;
+            }
             _ => {
                 self.drop_one();
                 self.part = Part::Ground;
@@ -4510,12 +5384,7 @@ impl Screen {
         }
     }
 
-    /// Words of Sandyard itself, which pass no filter.
-    fn words(&mut self, words: &str) {
-        words.bytes().for_each(|b| self.byte(b));
-    }
-
-    /// One of [`ESCAPE_PASSED`].
+    /// One of [`ESCAPE_PASSED`], or `ESC c`.
     fn escape(&mut self, b: u8) {
         match b {
             b'c' => {
@@ -4572,7 +5441,7 @@ impl Screen {
             if at > 0 {
                 out.push(b';');
             }
-            let number = std::str::from_utf8(mode).ok().and_then(|m| m.parse().ok());
+            let number = ascii_number(mode);
             let number: u32 = number.unwrap_or(0);
             let mut comes_out = mode;
             match number {
@@ -4624,15 +5493,17 @@ fn digits(text: &[u8]) -> bool {
         .all(|c| c.is_ascii_digit() || *c == b';' || *c == b':')
 }
 
+/// Parses a nonempty sequence of ASCII digits as a mode number.
+fn ascii_number(text: &[u8]) -> Option<u32> {
+    (!text.is_empty() && text.iter().all(u8::is_ascii_digit))
+        .then(|| std::str::from_utf8(text).ok()?.parse().ok())
+        .flatten()
+}
+
 /// Whether the control with these bytes between `CSI` and its last byte may pass.
 fn csi_passes(held: &[u8], last: u8) -> bool {
     if let Some((b'?', rest)) = held.split_first() {
-        let known = |p: &[u8]| {
-            std::str::from_utf8(p)
-                .ok()
-                .and_then(|p| p.parse::<u32>().ok())
-                .is_some_and(|mode| MODES_PASSED.contains(&mode))
-        };
+        let known = |p: &[u8]| ascii_number(p).is_some_and(|mode| MODES_PASSED.contains(&mode));
         return (last == b'h' || last == b'l') && rest.split(|c| *c == b';').all(known);
     }
     let end = held
@@ -4646,6 +5517,8 @@ fn csi_passes(held: &[u8], last: u8) -> bool {
     match inter {
         // The shape of the cursor.
         b" " => last == b'q',
+        // `CSI 3 J` erases the owner's scrollback.
+        b"" if last == b'J' => matches!(params, b"" | b"0" | b"1" | b"2"),
         b"" => CSI_PASSED.contains(&last),
         _ => false,
     }
@@ -5032,11 +5905,6 @@ pub(crate) fn end_if_asked() {
     }
 }
 
-/// The same after [`hold_interrupts`] and a Ctrl-C.
-pub(crate) fn end_by_interrupt() {
-    end_by(libc::SIGINT);
-}
-
 fn end_by(signal: libc::c_int) {
     // SAFETY: takes plain numbers and a live set.
     unsafe {
@@ -5176,6 +6044,44 @@ impl Drop for BorrowedScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_modes_require_ascii_digits() {
+        for sequence in [b"?+1049".as_slice(), b"?+25;1049", b"?25;+1049"] {
+            assert!(
+                !csi_passes(sequence, b'h'),
+                "{}",
+                String::from_utf8_lossy(sequence)
+            );
+            assert!(
+                !csi_passes(sequence, b'l'),
+                "{}",
+                String::from_utf8_lossy(sequence)
+            );
+        }
+        for sequence in [b"?1049".as_slice(), b"?025;01049", b"?25;1049"] {
+            assert!(csi_passes(sequence, b'h'));
+            assert!(csi_passes(sequence, b'l'));
+        }
+    }
+
+    #[test]
+    fn split_signed_private_mode_does_not_change_screen_state() {
+        for (first, second) in [
+            (b"\x1b[?+".as_slice(), b"1049h".as_slice()),
+            (b"\x1b[?25;".as_slice(), b"+1049h".as_slice()),
+        ] {
+            let mut filter = OutputFilter::new();
+            filter.filter(first);
+            let output = filter.filter(second);
+            assert!(!String::from_utf8_lossy(&output).contains("1049h"));
+            assert!(!filter.screen.second);
+        }
+
+        let mut filter = OutputFilter::new();
+        assert_eq!(filter.filter(b"\x1b[?025;01049h"), b"\x1b[?025;01049h");
+        assert!(filter.screen.second);
+    }
     use crate::yards::try_lock_yard;
 
     /// A visitor whose request, with these bytes, waits to be read.
@@ -5202,6 +6108,31 @@ mod tests {
             },
             branch: branch.into(),
             place: Place::default(),
+        }
+    }
+
+    #[test]
+    fn exec_checks_the_size_of_the_serialized_request_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing/run.sock");
+        let command = |arg: String| vec!["/usr/bin/true".to_owned(), arg];
+        let request = RunSocketRequest::OpenExec {
+            command: command(String::new()),
+            has_tty: false,
+            size: Vec::new(),
+            shell: false,
+        };
+        let room = CHUNK - serde_json::to_vec(&request).unwrap().len();
+        let attempt = |arg| open_exec_session(&socket, &command(arg), false, false).unwrap_err();
+        // A request that fits exactly still reaches the socket lookup.
+        assert_eq!(attempt("x".repeat(room)).kind, RefusalKind::YardStopped);
+        for long in ["x".repeat(room + 1), "\"".repeat(room / 2 + 1)] {
+            let refusal = attempt(long);
+            assert_eq!(refusal.kind, RefusalKind::InvalidCommand);
+            assert_eq!(
+                refusal.message,
+                "The command is too long for one exec request."
+            );
         }
     }
 
@@ -5357,8 +6288,9 @@ mod tests {
             ("\x1b[?47hpainted\x1b[?47l", false, true, false),
             ("text\r\n", false, false, false),
             ("\x1b[?25;1047h", false, true, true),
-            // tmux clears the screen for this and stays there.
-            ("\x1bc", true, true, true),
+            // The reset in its place leaves the second screen, as a terminal does.
+            ("\x1bc", true, true, false),
+            ("\x1b[?1049h", false, true, true),
             // A terminal may pass over each of these, or the filter drops it.
             ("\x1b[?+1049l", true, true, true),
             ("\x1b[?25;1049l", true, true, true),
@@ -5375,25 +6307,216 @@ mod tests {
         }
     }
 
-    /// [`OUTPUT_CUT`] ends a last line that ends in a return, so the reset adds no empty line. On the
-    /// second screen it changes nothing on the first one. The control is the same without the words.
+    /// `reset` in a yard leaves the second screen, but sends no switch on the first one: tmux would
+    /// take it there.
     #[test]
-    fn the_words_about_cut_output_end_the_last_line_for_the_reset() {
-        for (output, words, down) in [
-            ("100%\r", false, true),
-            ("100%\r", true, false),
-            ("100%\r\x1b[?1049hpainted", true, true),
+    fn the_reset_leaves_the_second_screen_only_from_there() {
+        let mut filter = OutputFilter::new();
+        let reset = String::from_utf8_lossy(SOFT_RESET);
+        let first = filter.filter(b"\x1bc");
+        assert_eq!(String::from_utf8_lossy(&first), reset);
+        let second = filter.filter(b"\x1b[?1049hpainted\x1bc");
+        assert_eq!(
+            String::from_utf8_lossy(&second),
+            format!("\x1b[?1049hpainted\x1b[?1049l{reset}")
+        );
+        assert!(!filter.screen.second && !filter.screen.open);
+        // The old switch comes out as 1049, and the reset leaves that too.
+        let old = filter.filter(b"\x1b[?47h\x1bc\x1bc");
+        assert_eq!(
+            String::from_utf8_lossy(&old),
+            format!("\x1b[?1049h\x1b[?1049l{reset}{reset}")
+        );
+    }
+
+    /// The program can set hidden letters, black on black, line drawing, synchronized output and no
+    /// wrapping, and the filter passes that. Each word of Sandyard during a run on a terminal sets
+    /// them back first, so what the program printed before cannot hide it. Elsewhere it is plain.
+    #[test]
+    fn what_the_program_printed_before_cannot_hide_the_words_of_sandyard() {
+        let set = b"\x1b[8m\x1b[30;40m\x1b(0\x1b)0\x0e\x1b[?2026h\x1b[?7l";
+        assert_eq!(OutputFilter::new().filter(set), set);
+        let mut dropped = 5;
+        for words in [
+            stall_buffer_full_notice(2, 5),
+            dropped_on_detach_notice(5),
+            resumed_reading_notice(true, 1, &mut dropped).unwrap(),
         ] {
-            let left = LeftBehind::new();
-            let mut filter = OutputFilter::new();
-            filter.filter(output.as_bytes());
-            left.note(filter.screen, || ());
-            if words {
-                filter.screen.words(OUTPUT_CUT);
-                left.note(filter.screen, || ());
-            }
-            assert_eq!(left.reset().ends_with(b"\n\x1b[J"), down, "{output:?}");
+            let shown = own_words(&words, true);
+            assert_eq!(
+                shown,
+                format!("\x1b(B\x0f\x1b[0m\x1b[?2026l\x1b[?7h{words}")
+            );
+            assert_eq!(own_words(&words, false), words);
+            assert!(!words.contains('\x1b'), "{words:?}");
         }
+        assert!(!OUTPUT_CUT.contains('\x1b'));
+    }
+
+    /// The words about cut output go to an output that is not a terminal as plain text, after what
+    /// the command wrote there.
+    #[test]
+    fn the_words_about_cut_output_are_plain_where_there_is_no_terminal() {
+        const INNER: &str = "SANDYARD_TEST_CUT_WORDS";
+        if std::env::var_os(INNER).is_some() {
+            let (yard, socket) = UnixStream::pair().unwrap();
+            let mut frames = Vec::new();
+            write_supervisor_message(&mut frames, &SupervisorMessage::Ready).unwrap();
+            frames.extend(frame(Kind::ErrorOutput, b"\x1b[8msaid\n"));
+            frames.extend(frame(Kind::Cut, &[]));
+            let end = RunEnd {
+                reason: EndReason::CommandExited,
+                memory_cause: None,
+                memory_held: None,
+                exit_code: Some(3),
+                signal: None,
+                nono_audit: NonoAuditStatus::Intact,
+                log_path: None,
+                blocked_hints: Vec::new(),
+            };
+            write_supervisor_message(&mut frames, &SupervisorMessage::Ended { end }).unwrap();
+            (&yard).write_all(&frames).unwrap();
+            let channel = LauncherChannel {
+                socket,
+                has_tty: false,
+                yard_has_tty: false,
+                paced: false,
+            };
+            let end = connect_launcher_channel(channel, || ()).unwrap();
+            drop(yard);
+            let RunOutcome::Finished(end) = end else {
+                panic!("{end:?}")
+            };
+            std::process::exit(end.exit_code.unwrap());
+        }
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let launcher = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal::tests::the_words_about_cut_output_are_plain_where_there_is_no_terminal",
+            ])
+            .env(INNER, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(guard);
+        let shown = launcher.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&shown.stderr);
+        assert_eq!(shown.status.code(), Some(3), "{err}");
+        assert_eq!(err, format!("\x1b[8msaid\n{OUTPUT_CUT}"));
+        assert_eq!(err.matches('\x1b').count(), 1, "{err:?}");
+    }
+
+    /// On a terminal, the words about cut output come after the reset that leaves the second
+    /// screen, so the owner still sees them on the first one. The control: the redirected case in
+    /// [`the_words_about_cut_output_are_plain_where_there_is_no_terminal`].
+    #[test]
+    fn the_words_about_cut_output_come_after_the_terminal_is_given_back() {
+        use std::os::unix::process::CommandExt;
+        const INNER: &str = "SANDYARD_TEST_CUT_WORDS_ON_A_TERMINAL";
+        if std::env::var_os(INNER).is_some() {
+            let (yard, socket) = UnixStream::pair().unwrap();
+            let mut frames = Vec::new();
+            write_supervisor_message(&mut frames, &SupervisorMessage::Ready).unwrap();
+            frames.extend(frame(Kind::Output, b"\x1b[?1049hsecond screen\r\n"));
+            frames.extend(frame(Kind::Cut, &[]));
+            let end = RunEnd {
+                reason: EndReason::CommandExited,
+                memory_cause: None,
+                memory_held: None,
+                exit_code: Some(3),
+                signal: None,
+                nono_audit: NonoAuditStatus::Intact,
+                log_path: None,
+                blocked_hints: Vec::new(),
+            };
+            write_supervisor_message(&mut frames, &SupervisorMessage::Ended { end }).unwrap();
+            (&yard).write_all(&frames).unwrap();
+            let channel = LauncherChannel {
+                socket,
+                has_tty: true,
+                yard_has_tty: true,
+                paced: false,
+            };
+            let end = connect_launcher_channel(channel, || ()).unwrap();
+            drop(yard);
+            let RunOutcome::Finished(end) = end else {
+                panic!("{end:?}")
+            };
+            std::process::exit(end.exit_code.unwrap());
+        }
+        let (outer, inner) = private_terminal().unwrap();
+        // So narrow that the launcher asks the terminal nothing.
+        let size = [24u16, 10, 0, 0].map(u16::to_ne_bytes).concat();
+        resize(&outer, &size).unwrap();
+        let mut launcher = std::process::Command::new(std::env::current_exe().unwrap());
+        launcher
+            .args([
+                "--exact",
+                "terminal::tests::the_words_about_cut_output_come_after_the_terminal_is_given_back",
+            ])
+            .env(INNER, "1")
+            .stdin(inner.try_clone().unwrap())
+            .stdout(inner.try_clone().unwrap())
+            .stderr(inner);
+        // SAFETY: between fork and exec only calls that take plain numbers and are safe there.
+        unsafe {
+            launcher.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let mut child = launcher.spawn().unwrap();
+        drop(guard);
+        // The launcher has the only inner end now, so the outer one ends with it.
+        drop(launcher);
+        let reader = thread::spawn(move || {
+            let mut outer = outer;
+            let mut shown = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match outer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => shown.extend_from_slice(&buf[..n]),
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            shown
+        });
+        let status = child.wait().unwrap();
+        let shown = reader.join().unwrap();
+        let shown = String::from_utf8_lossy(&shown).replace("\r\n", "\n");
+        assert_eq!(status.code(), Some(3), "{shown:?}");
+        let open = shown.find("\x1b[?1049h").expect(&shown);
+        let leave = shown.find("\x1b[?1049l").expect(&shown);
+        let words = shown.find(OUTPUT_CUT).expect(&shown);
+        assert!(open < leave && leave < words, "{shown:?}");
+        assert_eq!(shown.matches(OUTPUT_CUT).count(), 1, "{shown:?}");
+    }
+
+    #[test]
+    fn takeover_counts_only_input_frames_that_have_not_gone_through_whole() {
+        let mut outgoing = frame(Kind::Took, &[]);
+        let mut unsent = UnsentInput::default();
+        unsent.queue(&mut outgoing, b"one");
+        outgoing.extend(frame(Kind::Size, &[0; SIZE_BYTES]));
+        unsent.queue(&mut outgoing, b"four");
+        assert_eq!(unsent.len(), 7);
+        // Write through the control message and all but the last byte of the first input.
+        unsent
+            .send(&mut [0; HEADER * 2 + 2][..], &mut outgoing)
+            .unwrap();
+        assert_eq!(unsent.len(), 7);
+        unsent.send(&mut [0; 1][..], &mut outgoing).unwrap();
+        assert_eq!(unsent.len(), 4);
+        unsent.send(io::sink(), &mut outgoing).unwrap();
+        assert_eq!(unsent.len(), 0);
     }
 
     #[test]
@@ -5441,7 +6564,8 @@ mod tests {
         ensure_private_dir(&yard).unwrap();
         let lock = try_lock_yard(&yard).unwrap();
         let (launcher, here) = UnixStream::pair().unwrap();
-        let waiting = thread::spawn(move || welcome(&here, &yard.join(".lock")));
+        let waiting =
+            thread::spawn(move || welcome(&here, &yard.join(".lock"), RunMode::Interactive));
         let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: the handler does nothing, and the other test with this signal has the same one.
         assert_ne!(
@@ -5456,7 +6580,8 @@ mod tests {
         }
         let first = frame(Kind::Lock, &[7; SIZE_BYTES]);
         let sent = send_files(&launcher, &first, &[lock.as_fd()]);
-        let (size, _lock) = waiting.join().unwrap().unwrap();
+        let (size, _lock, line) = waiting.join().unwrap().unwrap();
+        assert!(line.is_none());
         sent.unwrap();
         assert_eq!(size, [7; SIZE_BYTES]);
     }
@@ -5600,7 +6725,7 @@ mod tests {
         let written = write_up_to(1 << 20, stdout, Duration::from_secs(10));
         let long_ago = Instant::now().checked_sub(LAST_OUTPUT * 2).unwrap();
         session.finish_output(long_ago).unwrap();
-        assert!(!session.has_let_go().unwrap());
+        assert_eq!(session.lost().unwrap(), Lost::default());
         session.send_message(&broken_run()).unwrap();
         assert_eq!((written, reader.join().unwrap()), (1 << 20, 1 << 20));
     }
@@ -5655,11 +6780,33 @@ mod tests {
         let (mut session, mut launcher, _lock, _dir) = connected();
         let (_, stdout, _) = session.child_stdio().unwrap();
         File::from(stdout).write_all(b"first").unwrap();
-        session.send_ready("notice\r\n").unwrap();
+        session
+            .send_ready(
+                "notice\r\n",
+                &ReadyState {
+                    sockets: crate::socket_wall::SocketWall::Blocked(
+                        crate::socket_wall::WhyBlocked::NotTried,
+                    ),
+                    ..ReadyState::default()
+                },
+            )
+            .unwrap();
         session.send_message(&broken_run()).unwrap();
 
         let mut all = Incoming::default();
         launcher.socket.read_to_end(&mut all.0).unwrap();
+        assert_eq!(
+            all.next().unwrap(),
+            Some((
+                Kind::SocketWall,
+                vec![
+                    crate::socket_wall::SocketWall::Blocked(
+                        crate::socket_wall::WhyBlocked::NotTried,
+                    )
+                    .encode()
+                ],
+            ))
+        );
         let (kind, bytes) = all.next().unwrap().unwrap();
         assert_eq!(parse(kind, &bytes).unwrap(), SupervisorMessage::Ready);
         assert_eq!(
@@ -5673,6 +6820,75 @@ mod tests {
             }
         }
         assert_eq!(output, b"first");
+    }
+
+    #[test]
+    fn send_ready_carries_model_turned_off_socket_wall_and_servers_before_ready() {
+        let (mut session, mut launcher, _lock, _dir) = connected();
+        let shop = AllowedServer {
+            host: "shop.example".to_owned(),
+            port: 443,
+        };
+        let state = ReadyState {
+            model_turned_off: true,
+            sockets: crate::socket_wall::SocketWall::OwnOnly,
+            servers: Some(vec![shop.clone()]),
+        };
+        let _ = session.child_stdio().unwrap();
+        session.send_ready("", &state).unwrap();
+        session.send_message(&broken_run()).unwrap();
+
+        let mut all = Incoming::default();
+        launcher.socket.read_to_end(&mut all.0).unwrap();
+        assert_eq!(all.next().unwrap(), Some((Kind::ModelOff, Vec::new())));
+        assert_eq!(
+            all.next().unwrap(),
+            Some((
+                Kind::SocketWall,
+                vec![crate::socket_wall::SocketWall::OwnOnly.encode()],
+            ))
+        );
+        let (kind, bytes) = all.next().unwrap().unwrap();
+        assert_eq!(kind, Kind::Servers);
+        let servers: Vec<AllowedServer> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(servers, [shop]);
+        let (kind, bytes) = all.next().unwrap().unwrap();
+        assert_eq!(parse(kind, &bytes).unwrap(), SupervisorMessage::Ready);
+    }
+
+    /// A list that no frame can carry must not end the start: the launcher would refuse the frame.
+    #[test]
+    fn a_much_too_long_list_of_servers_is_not_sent() {
+        let (mut session, mut launcher, _lock, _dir) = connected();
+        let _ = session.child_stdio().unwrap();
+        let long = AllowedServer {
+            host: "x".repeat(LONGEST_MESSAGE),
+            port: 443,
+        };
+        let state = ReadyState {
+            servers: Some(vec![long]),
+            ..ReadyState::default()
+        };
+        session.send_ready("", &state).unwrap();
+        session.send_message(&broken_run()).unwrap();
+        let mut all = Incoming::default();
+        launcher.socket.read_to_end(&mut all.0).unwrap();
+        let mut kinds = Vec::new();
+        while let Some((kind, bytes)) = all.next().unwrap() {
+            if kind == Kind::ErrorOutput {
+                assert_eq!(bytes, OLD_LIST.as_bytes());
+            }
+            if kind != Kind::InputCredit {
+                kinds.push(kind);
+            }
+        }
+        let want = [
+            Kind::SocketWall,
+            Kind::Message,
+            Kind::ErrorOutput,
+            Kind::Message,
+        ];
+        assert_eq!(kinds, want);
     }
 
     /// The owner changes the window while the last output still waits for the launcher.
@@ -5775,6 +6991,76 @@ mod tests {
         }
         assert_eq!(out_bytes, b"raw\x1b]52;c;cGF5bG9hZA==\x07out\n");
         assert_eq!(err_bytes, b"err\n");
+    }
+
+    #[test]
+    fn queued_port_changes_require_a_caller_still_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&path, RunMode::Unattended, false).unwrap();
+        let spec = PublishSpec {
+            host_port: None,
+            yard_port: 3000,
+        };
+        for publish in [true, false] {
+            let pump = session.pump.as_mut().unwrap();
+            pump.requests_enabled = true;
+            let mut queue = |publish| {
+                let (stream, caller) = UnixStream::pair().unwrap();
+                stream.set_nonblocking(true).unwrap();
+                let request = if publish {
+                    PostClientRequest::Publish { spec }
+                } else {
+                    PostClientRequest::Unpublish { spec }
+                };
+                pump.dispatch_post_request(stream, request);
+                caller
+            };
+            let expired = queue(publish);
+            let waiting = queue(!publish);
+            // Both were accepted before the first command gave up and closed its socket.
+            drop(expired);
+            let next = session.try_recv_request().unwrap();
+            let expected = if publish {
+                RunSocketRequest::Unpublish { spec }
+            } else {
+                RunSocketRequest::Publish { spec }
+            };
+            assert_eq!(next.request, expected);
+            assert!(session.try_recv_request().is_none());
+            drop(waiting);
+        }
+    }
+
+    #[test]
+    fn a_lost_port_reply_tells_the_owner_to_check_before_trying_again() {
+        let request = RunSocketRequest::Publish {
+            spec: PublishSpec {
+                host_port: None,
+                yard_port: 3000,
+            },
+        };
+        for timeout in [true, false] {
+            let (caller, mut yard) = UnixStream::pair().unwrap();
+            if !timeout {
+                yard.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let err = call_run_socket(caller, &request, Duration::from_millis(20)).unwrap_err();
+            let mut sent = Vec::new();
+            yard.read_to_end(&mut sent).unwrap();
+            assert_eq!(
+                sent,
+                frame(Kind::Request, &serde_json::to_vec(&request).unwrap())
+            );
+            assert_eq!(err.kind, RefusalKind::InternalError, "{err}");
+            if timeout {
+                let cause = io::Error::from_raw_os_error(libc::EAGAIN);
+                assert!(err.message.contains(&cause.to_string()), "{err}");
+            } else {
+                assert_eq!(err.message, "The reply from the yard ended early.");
+            }
+            assert_eq!(err.hint.as_deref(), Some(PORTS_UNCONFIRMED));
+        }
     }
 
     #[test]
@@ -6304,6 +7590,536 @@ mod tests {
         }
     }
 
+    /// The supervisor allows requests a moment before it says `Ready`. An attach in between hears that
+    /// the yard is just starting, and one after it gets exactly one `Ready`. A second one would take
+    /// the terminal of the owner twice and leave it raw at the end.
+    #[test]
+    fn an_attach_gets_one_ready_also_when_it_comes_before_the_one_of_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut pump, _launcher) = idle_pump(dir.path());
+        pump.ready = false;
+        let door = session.door.take().unwrap();
+        door.set_nonblocking(true).unwrap();
+        pump.door = Some(door);
+        let turns = |pump: &mut Pump| {
+            assert!(pump.take_orders());
+            for _ in 0..3 {
+                pump.carry(&mut vec![0; CHUNK], Some(Duration::from_millis(100)))
+                    .unwrap();
+            }
+        };
+        let attach = || {
+            let mut new = UnixStream::connect(dir.path().join("run/socket")).unwrap();
+            let request = br#"{"op":"attach","has_tty":true,"size":[],"paced":true}"#;
+            new.write_all(&frame(Kind::Request, request)).unwrap();
+            new
+        };
+        let messages = |stream: &UnixStream| {
+            stream.set_nonblocking(true).unwrap();
+            let mut all = Incoming::default();
+            let _ = (&mut &*stream).read_to_end(&mut all.0);
+            let mut messages = Vec::new();
+            while let Some((kind, content)) = all.next().unwrap() {
+                if kind == Kind::Message {
+                    messages.push(parse(kind, &content).unwrap());
+                }
+            }
+            messages
+        };
+        session.enable_requests().unwrap();
+        turns(&mut pump);
+        let early = attach();
+        turns(&mut pump);
+        session.send_message(&SupervisorMessage::Ready).unwrap();
+        turns(&mut pump);
+        let late = attach();
+        turns(&mut pump);
+        let answer = messages(&early);
+        assert!(
+            matches!(&answer[..], [SupervisorMessage::Refused { refusal }]
+                if refusal.message == "The yard is just starting or stopping."),
+            "{answer:?}"
+        );
+        let answer = messages(&late);
+        assert!(
+            matches!(answer[..], [SupervisorMessage::Ready]),
+            "{answer:?}"
+        );
+    }
+
+    /// More have come than there is room for, and only then does the pump get a turn, as after a
+    /// pause of the computer. Everyone who has sent a request is heard. When nobody has sent one,
+    /// the limit holds: the oldest go, and only as many stay as there is room for.
+    #[test]
+    fn more_requests_than_places_are_all_heard_and_silent_ones_still_make_room() {
+        const MORE: usize = 2 * MAX_PENDING_POST_CLIENTS + 3;
+        for silent in [0, MORE] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, _launcher) = idle_pump(dir.path());
+            let door = session.door.take().unwrap();
+            door.set_nonblocking(true).unwrap();
+            pump.door = Some(door);
+            pump.requests_enabled = true;
+            let (heard, requests) = channel();
+            pump.requests_tx = heard;
+            let come = || UnixStream::connect(dir.path().join("run/socket")).unwrap();
+            let quiet: Vec<_> = (0..silent).map(|_| come()).collect();
+            let port = |i: usize| 5000 + i as u16;
+            let clients: Vec<_> = (0..MORE)
+                .map(|i| {
+                    let mut client = come();
+                    let request = format!(r#"{{"op":"open_port","port":{}}}"#, port(i));
+                    client
+                        .write_all(&frame(Kind::Request, request.as_bytes()))
+                        .unwrap();
+                    client
+                })
+                .collect();
+            let mut buffer = vec![0; CHUNK];
+            // More turns than anybody needs. The last ones find nothing to do.
+            for _ in 0..3 * MORE {
+                pump.carry(&mut buffer, Some(Duration::from_millis(5)))
+                    .unwrap();
+                assert!(pump.pending_clients.len() <= MAX_PENDING_POST_CLIENTS);
+            }
+            let ports: Vec<_> = (requests.try_iter())
+                .map(|accepted| match accepted.request {
+                    RunSocketRequest::OpenPort { port } => port,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(ports, (0..MORE).map(port).collect::<Vec<_>>(), "{silent}");
+            // The control: those who say nothing do not keep their place.
+            let gone = |client: &UnixStream| {
+                client.set_nonblocking(true).unwrap();
+                matches!((&*client).read(&mut [0]), Ok(0))
+            };
+            let left = quiet.iter().filter(|client| !gone(client)).count();
+            assert!(left <= MAX_PENDING_POST_CLIENTS, "{left} silent ones stay");
+            drop(clients);
+        }
+    }
+
+    type Calls = std::sync::Arc<Mutex<Vec<&'static str>>>;
+
+    /// The same for a program that waits, with the writing end of its pipe, and with a list of what the
+    /// supervisor was told.
+    fn waited_pump(dir: &Path) -> (TerminalSession, Pump, UnixStream, io::PipeWriter, Calls) {
+        let (session, mut pump, client) = idle_pump(dir);
+        let (hear, say) = io::pipe().unwrap();
+        let calls = Calls::default();
+        let call = |name| {
+            let calls = calls.clone();
+            move || calls.lock().unwrap().push(name)
+        };
+        pump.mode = RunMode::WaitedFor;
+        pump.line = Some(File::from(OwnedFd::from(hear)));
+        pump.caller = Some(Caller {
+            stop: Box::new(call("stop")),
+            gone: Box::new(call("gone")),
+        });
+        (session, pump, client, say, calls)
+    }
+
+    /// One letter is an order to stop, and only a pipe that ends without one says that the program is
+    /// dead. The connection with the input is full in each case, and nobody reads it.
+    #[test]
+    fn a_letter_says_stop_and_only_the_end_without_one_says_dead() {
+        for (letters, hangs_up, runs, expected) in [
+            (1, false, false, vec!["stop"]),
+            (1, true, false, vec!["stop"]),
+            (3, true, false, vec!["stop"]),
+            (0, true, false, vec!["gone"]),
+            (0, false, false, vec![]),
+            (1, false, true, vec!["yard"]),
+            (1, true, true, vec!["yard"]),
+            (0, true, true, vec!["gone"]),
+        ] {
+            let what = format!("{letters} letters, hangs up: {hangs_up}, runs: {runs}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, mut client, mut say, calls) = waited_pump(dir.path());
+            let (orders, _bell) = session.orders.as_mut().unwrap();
+            let yard = calls.clone();
+            let end = YardEnd(Box::new(move |_| yard.lock().unwrap().push("yard")));
+            if runs {
+                orders.send(Order::EndWithTerminal(end)).unwrap();
+            }
+            pump.to_command.extend(vec![b'i'; CHUNK]);
+            client.set_nonblocking(true).unwrap();
+            let text = frame(Kind::Input, &[b'i'; CHUNK]);
+            while client.write(&text).is_ok() {}
+
+            say.write_all(&b"sss"[..letters]).unwrap();
+            let say = (!hangs_up).then_some(say);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut turns = 0;
+            let mut seen_at = None;
+            loop {
+                assert!(pump.take_orders(), "{what}");
+                pump.carry(&mut vec![0; CHUNK], Some(Duration::from_millis(50)))
+                    .unwrap();
+                turns += 1;
+                if expected.is_empty() {
+                    if turns >= 3 {
+                        break;
+                    }
+                } else {
+                    if seen_at.is_none() && !calls.lock().unwrap().is_empty() {
+                        seen_at = Some(turns);
+                    }
+                    if seen_at.is_some_and(|at| turns >= at + 2) || Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(*calls.lock().unwrap(), expected, "{what}");
+            assert_eq!(pump.line.is_none(), !expected.is_empty(), "{what}");
+            // The run itself goes on, and so does the connection.
+            assert!(pump.launcher.is_some(), "{what}");
+            drop(say);
+        }
+    }
+
+    /// The order came during the start, and the supervisor has not taken it before the command could
+    /// run. Then the yard ends at once.
+    #[test]
+    fn a_stop_during_the_start_also_ends_a_yard_that_begins_just_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut pump, _client, mut say, calls) = waited_pump(dir.path());
+        say.write_all(b"s").unwrap();
+        pump.hear_the_caller();
+        assert_eq!(*calls.lock().unwrap(), ["stop"]);
+        let yard = calls.clone();
+        let end = YardEnd(Box::new(move |_| yard.lock().unwrap().push("yard")));
+        let (orders, _bell) = session.orders.as_mut().unwrap();
+        orders.send(Order::EndWithTerminal(end)).unwrap();
+        assert!(pump.take_orders());
+        assert_eq!(*calls.lock().unwrap(), ["stop", "yard"]);
+    }
+
+    /// A command that still reads would wait for ever, so the yard ends. One that has closed its input goes
+    /// on, and so does every run that another terminal has taken over since. Nobody gets an end of input.
+    #[test]
+    fn a_broken_input_ends_the_yard_only_for_the_current_launcher_and_a_reader() {
+        for (reads, taken_over, expected) in [
+            (true, false, vec![EndedBy::BrokenInput]),
+            (false, false, vec![]),
+            (true, true, vec![]),
+        ] {
+            let what = format!("reads: {reads}, taken over: {taken_over}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, mut old) = idle_pump(dir.path());
+            let (command, input) = io::pipe().unwrap();
+            let mut command = reads.then_some(command);
+            pump.input = Some(File::from(OwnedFd::from(input)));
+            pump.door = session.door.take();
+            pump.door.as_ref().unwrap().set_nonblocking(true).unwrap();
+            pump.requests_enabled = true;
+            let ended = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let yard = ended.clone();
+            let end = YardEnd(Box::new(move |by| yard.lock().unwrap().push(by)));
+            let (orders, _bell) = session.orders.as_mut().unwrap();
+            orders.send(Order::EndWithTerminal(end)).unwrap();
+            assert!(pump.take_orders());
+
+            let mut new = taken_over.then(|| {
+                let mut new = UnixStream::connect(dir.path().join("run/socket")).unwrap();
+                let request = br#"{"op":"attach","has_tty":false,"size":[],"paced":true}"#;
+                new.write_all(&frame(Kind::Request, request)).unwrap();
+                new
+            });
+            let turn = |pump: &mut Pump| {
+                pump.carry(&mut vec![0; CHUNK], Some(Duration::from_millis(100)))
+                    .unwrap();
+            };
+            if let Some(new) = &mut new {
+                turn(&mut pump);
+                turn(&mut pump);
+                new.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut head = [0; HEADER];
+                new.read_exact(&mut head).unwrap();
+                assert_eq!(header(head).unwrap().0, Kind::Taken, "{what}");
+            }
+            // The old one may be closed already.
+            let _ = old.write_all(&frame(Kind::InputFailed, &[]));
+            for _ in 0..3 {
+                turn(&mut pump);
+            }
+            assert_eq!(*ended.lock().unwrap(), expected, "{what}");
+            assert!(pump.launcher.is_some() && !pump.input_ended, "{what}");
+            assert_eq!(pump.end_yard.is_some(), expected.is_empty(), "{what}");
+            // Whoever reads still waits, and gets what the new terminal sends.
+            if let (Some(command), Some(new)) = (&mut command, &mut new) {
+                new.write_all(&frame(Kind::Input, b"more")).unwrap();
+                turn(&mut pump);
+                turn(&mut pump);
+                let mut got = [0; 4];
+                command.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"more");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_only_pipe_is_empty_input_even_while_its_reader_is_open() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        let (mut input, separate) = task_input(writer.as_fd()).unwrap();
+        assert!(separate.is_none());
+        let mut files = [watch(Some(&input), libc::POLLIN)];
+        wait_in_time(&mut files, Duration::from_millis(100)).unwrap();
+        assert_eq!(files[0].revents, libc::POLLIN);
+        assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        writer.write_all(b"x").unwrap();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+    }
+
+    /// Two waiters saw the same byte. The first took it between the second one's poll and read.
+    #[test]
+    fn a_second_waiter_does_not_block_on_a_shared_pipe() {
+        let (mut first, mut writer) = io::pipe().unwrap();
+        let flags = || {
+            // SAFETY: first is an open pipe and F_GETFL takes no further argument.
+            check(unsafe { libc::fcntl(first.as_raw_fd(), libc::F_GETFL) }).unwrap()
+        };
+        let before = flags();
+        let (given, separate) = task_input(first.as_fd()).unwrap();
+        let mut second = separate.unwrap();
+        assert_eq!(flags(), before);
+        writer.write_all(b"a").unwrap();
+        let mut readers = [
+            watch(Some(&first), libc::POLLIN),
+            watch(Some(&given), libc::POLLIN),
+        ];
+        wait_in_time(&mut readers, Duration::from_secs(2)).unwrap();
+        assert!(readers.iter().all(|r| r.revents == libc::POLLIN));
+        first.read_exact(&mut [0]).unwrap();
+
+        let (tx, rx) = channel();
+        let reader = thread::spawn(move || {
+            let result = second.read(&mut [0]).map_err(|e| e.kind());
+            tx.send(result).unwrap();
+            second
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        // Release even a broken reader before asserting, and prove that real data still passes.
+        writer.write_all(b"b").unwrap();
+        let mut second = reader.join().unwrap();
+        assert_eq!(result, Ok(Err(ErrorKind::WouldBlock)));
+        let mut byte = [0];
+        second.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"b");
+        drop(writer);
+        assert_eq!(second.read(&mut byte).unwrap(), 0);
+    }
+
+    /// The window of an interactive run closes while its command waits for more input. The order to
+    /// stop needs a moment, and until then the command hears no end of its input. The control is a
+    /// launcher that sends the end before it goes.
+    #[test]
+    fn a_launcher_that_goes_gives_the_command_of_its_run_no_end_of_input() {
+        for sends_end in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, mut client) = idle_pump(dir.path());
+            (pump.mode, pump.detached_mode) = (RunMode::Interactive, false);
+            let (stdin, input) = io::pipe().unwrap();
+            pump.input = Some(File::from(OwnedFd::from(input)));
+            let ended = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let yard = ended.clone();
+            let end = YardEnd(Box::new(move |by| yard.lock().unwrap().push(by)));
+            let (orders, _bell) = session.orders.as_mut().unwrap();
+            orders.send(Order::EndWithTerminal(end)).unwrap();
+            assert!(pump.take_orders());
+            if sends_end {
+                client.write_all(&frame(Kind::InputEnd, &[])).unwrap();
+            }
+            drop(client);
+            while pump.launcher.is_some() {
+                pump.carry(&mut vec![0; CHUNK], Some(Duration::from_secs(5)))
+                    .unwrap();
+            }
+            assert_eq!(*ended.lock().unwrap(), [EndedBy::Launcher], "{sends_end}");
+            assert_eq!(pump.input.is_none(), sends_end);
+            let mut files = [watch(Some(&stdin), libc::POLLIN)];
+            let limit = if sends_end {
+                Duration::from_secs(10)
+            } else {
+                Duration::ZERO
+            };
+            wait_in_time(&mut files, limit).unwrap();
+            assert_eq!(files[0].revents & libc::POLLHUP != 0, sends_end);
+        }
+    }
+
+    /// The launcher of a run that goes on alone is killed while the command still reads its input.
+    /// The command gets an end after a part, so the supervisor hears that the rest is lost, and not
+    /// later than the command. The controls are a launcher that has sent the end, a command that has
+    /// closed its input, and a launcher that is let go because it takes no output.
+    #[test]
+    fn a_cut_off_input_is_told_and_only_then() {
+        for (mode, sends_end, reads, hangs) in [
+            (RunMode::Unattended, false, true, false),
+            (RunMode::WaitedFor, false, true, false),
+            (RunMode::Unattended, false, true, true),
+            (RunMode::Unattended, true, true, false),
+            (RunMode::Unattended, true, true, true),
+            (RunMode::Unattended, false, false, false),
+        ] {
+            let what = format!("{mode:?}, end: {sends_end}, reads: {reads}, hangs: {hangs}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, mut client) = idle_pump(dir.path());
+            pump.mode = mode;
+            let (stdin, input) = io::pipe().unwrap();
+            let mut stdin = reads.then_some(stdin);
+            pump.input = Some(File::from(OwnedFd::from(input)));
+            client.write_all(&frame(Kind::Input, b"a part")).unwrap();
+            if sends_end {
+                client.write_all(&frame(Kind::InputEnd, &[])).unwrap();
+            }
+            let turn = |pump: &mut Pump| {
+                pump.carry(&mut vec![0; CHUNK], Some(Duration::from_millis(100)))
+                    .unwrap();
+            };
+            turn(&mut pump);
+            assert_eq!(session.lost().unwrap(), Lost::default(), "{what}");
+            if hangs {
+                pump.let_go();
+            } else {
+                drop(client);
+                while pump.launcher.is_some() {
+                    turn(&mut pump);
+                }
+            }
+            let lost = Lost {
+                output: hangs,
+                input: !sends_end && reads,
+            };
+            assert_eq!(session.lost().unwrap(), lost, "{what}");
+            assert_eq!(session.lost().unwrap(), Lost::default(), "{what}: once");
+            // The run goes on, and its command has the part and then an end.
+            for _ in 0..3 {
+                turn(&mut pump);
+            }
+            if let Some(stdin) = &mut stdin {
+                let mut got = Vec::new();
+                stdin.read_to_end(&mut got).unwrap();
+                assert_eq!(got, b"a part", "{what}");
+            }
+        }
+    }
+
+    /// More waits than one look takes, and the end of the run can be the last of it.
+    #[test]
+    fn a_broken_input_counts_only_after_everything_that_waited() {
+        let (mut supervisor, socket) = UnixStream::pair().unwrap();
+        supervisor.write_all(&vec![b'o'; CHUNK + 10]).unwrap();
+        let mut broken = Some(BrokenInput::new(ErrorKind::ConnectionReset.into(), &socket));
+        // This one came later.
+        supervisor.write_all(b"later").unwrap();
+        assert!(BrokenInput::take_due(&mut broken).is_none());
+        BrokenInput::heard(&mut broken, CHUNK);
+        assert!(BrokenInput::take_due(&mut broken).is_none());
+        BrokenInput::heard(&mut broken, 15);
+        let error = BrokenInput::take_due(&mut broken).unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        assert!(BrokenInput::take_due(&mut broken).is_none());
+        // Nothing waits, so nothing holds it back.
+        let mut broken = Some(BrokenInput::new(error, &supervisor));
+        assert!(BrokenInput::take_due(&mut broken).is_some());
+    }
+
+    /// `attach` would take the output and the end away from a program that waits. A dead one needs
+    /// neither.
+    #[test]
+    fn attach_is_refused_only_while_a_program_waits() {
+        for waits in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, mut pump, _client, say, _calls) = waited_pump(dir.path());
+            let run_id = RunId::new("20261228T142731-188-120d7164").unwrap();
+            pump.run_id = Some(run_id);
+            let door = session.door.take().unwrap();
+            door.set_nonblocking(true).unwrap();
+            pump.door = Some(door);
+            pump.requests_enabled = true;
+            let _say = waits.then_some(say);
+            if !waits {
+                pump.hear_the_caller();
+            }
+            let mut new = UnixStream::connect(dir.path().join("run/socket")).unwrap();
+            let request = br#"{"op":"attach","has_tty":false,"size":[],"paced":true}"#;
+            new.write_all(&frame(Kind::Request, request)).unwrap();
+            let mut buffer = vec![0; CHUNK];
+            for _ in 0..2 {
+                pump.carry(&mut buffer, Some(Duration::from_secs(5)))
+                    .unwrap();
+            }
+            new.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut head = [0; HEADER];
+            new.read_exact(&mut head).unwrap();
+            let (kind, length) = header(head).unwrap();
+            if !waits {
+                assert_eq!(kind, Kind::Taken);
+                continue;
+            }
+            let mut body = vec![0; length];
+            new.read_exact(&mut body).unwrap();
+            let SupervisorMessage::Refused { refusal } = parse(kind, &body).unwrap() else {
+                panic!("no refusal");
+            };
+            assert_eq!(refusal.code, "waited-for");
+            assert_eq!(
+                refusal.hint.as_deref(),
+                Some(
+                    "To look on: sandyard log --follow --run 20261228T142731-188-120d7164\n\
+                     To end the run: sandyard stop --run 20261228T142731-188-120d7164"
+                )
+            );
+            assert!(pump.launcher.is_some());
+        }
+    }
+
+    /// The whole way: the pipe goes along with the lock, the commit comes before the end, and the
+    /// handler of a signal reaches the supervisor.
+    #[test]
+    fn a_program_that_waits_hears_the_commit_and_can_say_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let yard = dir.path().join("yard");
+        ensure_private_dir(&yard).unwrap();
+        let socket = dir.path().join("run/socket");
+        let mut session = create_supervisor_io(&socket, RunMode::WaitedFor, false).unwrap();
+        let (told, tell) = channel();
+        let gone = told.clone();
+        session.watch_caller(Caller {
+            stop: Box::new(move || told.send("stop").unwrap()),
+            gone: Box::new(move || gone.send("gone").unwrap()),
+        });
+        let lock = try_lock_yard(&yard).unwrap();
+        let place = socket.clone();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let launcher = thread::spawn(move || {
+            let mut line = StopLine::open().unwrap();
+            let channel = line.hand_over(&place, lock).unwrap();
+            let mut heard = Vec::new();
+            let outcome = wait_for_outcome(channel, &mut |one| {
+                if let Heard::StartCommit(commit) = one {
+                    heard.push(commit.to_owned());
+                    on_stop(0);
+                }
+            });
+            (heard, outcome.unwrap())
+        });
+        let _lock = session.receive_yard_lock(&yard.join(".lock")).unwrap();
+        session.send_start_commit(commit).unwrap();
+        let patience = Duration::from_secs(10);
+        assert_eq!(tell.recv_timeout(patience).unwrap(), "stop");
+        session.send_message(&broken_run()).unwrap();
+        let (heard, outcome) = launcher.join().unwrap();
+        assert_eq!(heard, [commit]);
+        assert!(matches!(outcome, RunOutcome::Refused(_)), "{outcome:?}");
+        // The launcher has closed its end behind the letter, and that is no second message.
+        assert!(tell.recv_timeout(Duration::from_millis(100)).is_err());
+    }
     /// A relay whose command wrote `earlier` (still waiting for the launcher) and `rest` (still in
     /// its pipe), and exited with 3; nothing has driven the relay since.
     fn exited(earlier: usize, rest: usize) -> (ExecRelay, LauncherChannel, File) {
@@ -6692,16 +8508,15 @@ mod tests {
             let paced = round % 2 == 1;
             let (wrote_tx, wrote_rx) = channel();
             let writer = thread::spawn(move || {
+                // This test starts driving the relay only after the signal. One byte
+                // fits in any empty pipe, but a 16 KiB piece can block until a read.
+                stdout.write_all(b"w").unwrap();
+                wrote_tx.send(()).unwrap();
                 let piece = if paced {
                     vec![b'w'; 1024]
                 } else {
                     vec![b'w'; 16 * 1024]
                 };
-                if stdout.write_all(&piece).is_err() {
-                    let _ = wrote_tx.send(());
-                    return;
-                }
-                let _ = wrote_tx.send(());
                 while !stop_writer.load(Relaxed) {
                     if paced {
                         thread::sleep(Duration::from_millis(1));
@@ -6739,7 +8554,7 @@ mod tests {
                 "round {round}"
             );
             assert!(
-                out.len() >= 1024 * 1024 && out.len() <= 1024 * 1024 + PIPE_MOST,
+                out.len() > 1024 * 1024 && out.len() <= 1024 * 1024 + PIPE_MOST,
                 "round {round}: {}",
                 out.len()
             );
@@ -6778,6 +8593,72 @@ mod tests {
         }
         assert!(!relay.to_client.is_empty());
         (relay, ch, stdout)
+    }
+
+    /// A launcher that goes away without an end of input gives none to the command either: the
+    /// supervisor stops the command. The control is a launcher that sends the end before it goes.
+    #[test]
+    fn a_launcher_that_goes_gives_its_command_no_end_of_input() {
+        for sends_end in [true, false] {
+            let (sup_sock, client_sock) = UnixStream::pair().unwrap();
+            let (mut relay, (stdin, _stdout, _stderr)) =
+                ExecRelay::new(sup_sock, false, &[]).unwrap();
+            if sends_end {
+                (&client_sock)
+                    .write_all(&frame(Kind::InputEnd, &[]))
+                    .unwrap();
+            }
+            drop(client_sock);
+            for _ in 0..100 {
+                if relay.client.is_none() {
+                    break;
+                }
+                let mut files = Vec::new();
+                relay.push_poll_fds(&mut files);
+                wait(&mut files, Some(Duration::from_secs(1)), None).unwrap();
+                relay.drive(&files);
+            }
+            assert!(relay.owner_left(), "{sends_end}");
+            // A test starting a program beside this one can hold another writer until exec.
+            // Check the relay's own writer too, so that copy cannot hide an early close.
+            assert_eq!(relay.input.is_none(), sends_end);
+            let mut files = [watch(Some(&stdin), libc::POLLIN)];
+            let limit = if sends_end {
+                Duration::from_secs(10)
+            } else {
+                Duration::ZERO
+            };
+            wait_in_time(&mut files, limit).unwrap();
+            assert_eq!(files[0].revents & libc::POLLHUP != 0, sends_end);
+        }
+    }
+
+    /// A start that was not confirmed in time may still run its command, and `exec` says so. The
+    /// command hears no end of its input, also when its launcher has sent one behind more than the
+    /// pipe holds.
+    #[test]
+    fn an_unconfirmed_start_gives_its_command_no_end_of_input() {
+        for sent in [0, 4 * CHUNK] {
+            let (sup_sock, client) = UnixStream::pair().unwrap();
+            let (mut relay, (stdin, _stdout, _stderr)) =
+                ExecRelay::new(sup_sock, false, &[]).unwrap();
+            if sent > 0 {
+                relay.to_child = vec![b'i'; sent];
+                relay.input_ended = true;
+                let (mut fds, input) = (Vec::new(), libc::POLLOUT);
+                relay.push_poll_fds(&mut fds);
+                fds[1].revents = input;
+                assert!(!relay.drive(&fds) && !relay.to_child.is_empty());
+            }
+            relay.mark_open_failed(libc::ETIMEDOUT);
+            assert!(relay.drive(&[]), "the launcher has its answer");
+            let input = relay.into_input();
+            assert!(input.is_some(), "{sent}");
+            let mut files = [watch(Some(&stdin), libc::POLLIN)];
+            wait_in_time(&mut files, Duration::ZERO).unwrap();
+            assert_eq!(files[0].revents & libc::POLLHUP, 0, "{sent}");
+            drop(client);
+        }
     }
 
     /// Drives `relay` for this long, as the supervisor does. It must not end.

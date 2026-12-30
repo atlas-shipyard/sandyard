@@ -251,7 +251,7 @@ class Watch:
             raise RuntimeError(f"the copy of {side.agent} does not begin with the project")
         # The newest copy is the one that this start has made.
         yard = self.home.yard_of(side.yard.name)
-        copies = [os.path.join(yard, n) for n in os.listdir(yard) if n.startswith("copy-") and not n.endswith(".json")]
+        copies = [os.path.join(yard, n) for n in os.listdir(yard) if n.startswith("copy-") and "." not in n]
         side.copy = max(copies, key=lambda path: os.stat(path).st_ctime_ns)
         side.signed = self.home.sign_in_age(side.agent)
         side.print = fingerprint(side.copy)

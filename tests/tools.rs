@@ -22,7 +22,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     slice::from_ref,
 };
 
@@ -642,8 +642,8 @@ fn advice(e: &Refusal) -> Vec<PathBuf> {
     parse_rules_toml(shown).expect(shown).tool_dirs
 }
 
-/// Starts a program where only the system and these folders are, and returns its exit code.
-fn start(program: &Path, dirs: &[PathBuf]) -> Option<i32> {
+/// Starts a program with only the system and these folders. Keep Bubblewrap's error output.
+fn start(program: &Path, dirs: &[PathBuf]) -> Output {
     let mut wall = Command::new("/usr/bin/bwrap");
     wall.args([
         "--ro-bind",
@@ -658,8 +658,7 @@ fn start(program: &Path, dirs: &[PathBuf]) -> Option<i32> {
     for dir in dirs {
         wall.arg("--ro-bind").args([dir, dir]);
     }
-    let out = wall.arg("--").arg(program).output().unwrap();
-    out.status.code()
+    wall.arg("--").arg(program).output().unwrap()
 }
 
 /// Whether [`start`] can build its wall here. The search is checked without it too.
@@ -782,13 +781,13 @@ fn the_yard_must_show_every_part_of_the_way() {
             });
             let expected = format!("needs folders that the yard does not show: [{missing:?}].");
             assert_eq!(reason, expected, "{what}");
-            assert_eq!(advice(&e), needed, "{what}");
+            let mut proposed = some.clone();
+            proposed.push(missing.clone());
+            assert_eq!(advice(&e), proposed, "{what}");
             if wall {
-                assert_ne!(
-                    start(&program, &some),
-                    Some(7),
-                    "{what} without {missing:?}"
-                );
+                let out = start(&program, &some);
+                let code = out.status.code();
+                assert_ne!(code, Some(7), "{what} without {missing:?}: {out:?}");
             }
         }
         let e = lab.find(&[], &[&bin]).expect_err(what);
@@ -796,9 +795,70 @@ fn the_yard_must_show_every_part_of_the_way() {
         let found = lab.find(&needed, &[]).expect(what);
         assert_eq!(found, bin.join("fake-agent"));
         if wall {
-            assert_eq!(start(&found, &needed), Some(7), "{what}");
+            let out = start(&found, &needed);
+            assert_eq!(out.status.code(), Some(7), "{what}: {out:?}");
         }
     }
+}
+
+#[test]
+fn a_new_tool_folder_with_codex_does_not_replace_the_listed_codex() {
+    for (listed, chosen) in [
+        (&["z", "a"][..], "a"),
+        (&["z"][..], "z"),
+        (&["a", "z"][..], "z"),
+    ] {
+        let lab = Lab::new();
+        let dirs: Vec<_> = listed.iter().map(|name| lab.dir(name)).collect();
+        let codex = lab.program(format!("{chosen}/codex"), SCRIPT);
+        let other = lab.program("m/other-agent", SCRIPT);
+        lab.program("m/codex", SCRIPT);
+        let new = other.parent().unwrap();
+        assert_eq!(lab.find_named("codex", &dirs, &[]).unwrap(), codex);
+        let missing = lab.find_named("other-agent", &dirs, &[new]).unwrap_err();
+        let proposed = advice(&missing);
+        assert_eq!(
+            lab.find_named("other-agent", &proposed, &[]).unwrap(),
+            other
+        );
+        assert_eq!(
+            lab.find_named("codex", &proposed, &[]).unwrap(),
+            codex,
+            "{listed:?}"
+        );
+        assert_eq!(proposed, [dirs, vec![new.to_owned()]].concat());
+    }
+}
+
+#[test]
+fn advice_for_another_agent_keeps_the_first_choice() {
+    let lab = Lab::new();
+    let names = ["z", "a"].map(|dir| lab.program(format!("{dir}/fake-agent"), SCRIPT));
+    let dirs = names.each_ref().map(|p| p.parent().unwrap().to_owned());
+    assert_eq!(lab.find(&dirs, &[]).unwrap(), names[0]);
+    let other = lab.program("m/other-agent", SCRIPT);
+    let missing = lab
+        .find_named("other-agent", &dirs, &[other.parent().unwrap()])
+        .unwrap_err();
+    let proposed = advice(&missing);
+    assert_eq!(
+        lab.find_named("other-agent", &proposed, &[]).unwrap(),
+        other
+    );
+    assert_eq!(lab.find(&proposed, &[]).unwrap(), names[0]);
+}
+
+#[test]
+fn the_first_tool_folder_in_the_settings_supplies_the_agent() {
+    let lab = Lab::new();
+    let names = ["b", "a"].map(|dir| lab.program(format!("{dir}/fake-agent"), SCRIPT));
+    let dirs = names.each_ref().map(|p| p.parent().unwrap().to_owned());
+    let configured = |order: &[PathBuf]| {
+        let rules = parse_rules_toml(&format!("tool_dirs = {order:?}")).unwrap();
+        lab.find(&rules.tool_dirs, &[]).unwrap()
+    };
+    assert_eq!(configured(&dirs), names[0]);
+    assert_eq!(configured(&[dirs[1].clone(), dirs[0].clone()]), names[1]);
 }
 
 #[test]
@@ -820,7 +880,8 @@ fn tool_folders_come_before_the_system_and_in_their_order() {
     assert_eq!(lab.find(&all, &[]).unwrap(), names[0]);
     assert_eq!(lab.find(&all[..1], &[]).unwrap(), below);
     if real_wall() {
-        assert_eq!(start(&below, &[package]), Some(7));
+        let out = start(&below, &[package]);
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
     }
     let direct = lab.program("package/fake-agent", SCRIPT);
     assert_eq!(lab.find(&all, &[]).unwrap(), direct);

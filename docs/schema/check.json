@@ -18,7 +18,8 @@
       ],
       "additionalProperties": false,
       "required": [
-        "checks"
+        "checks",
+        "socket_files"
       ],
       "properties": {
         "checks": {
@@ -48,6 +49,33 @@
                   "null"
                 ]
               }
+            }
+          }
+        },
+        "socket_files": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allowed",
+            "summary",
+            "reason",
+            "help"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "help": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         }

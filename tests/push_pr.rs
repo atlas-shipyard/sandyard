@@ -2630,6 +2630,7 @@ fn behind_filter_and_route_process_pr_opens_and_traffic_has_no_token() {
                 names: vec![PULLS_ROUTE.to_owned()],
                 bound_servers: Vec::new(),
                 link: Some(filters_end),
+                model_link: None,
             },
             door_end.into(),
             writer.into(),

@@ -85,6 +85,9 @@ fn inventory() -> Inventory {
         last_sync_time: Some(Timestamp::from_unix_ms(1_700_000_000_000)),
         push: true,
         pull_requests: true,
+        model: false,
+        socket_files: false,
+        sockets_blocked_by_agent: false,
         limits: YardLimits {
             memory_bytes: 96 << 20,
             guaranteed_memory_bytes: None,
@@ -115,17 +118,36 @@ fn full_inventory_has_a_bounded_summary_and_matching_generation() {
         &json!(base.path().join("tools")).to_string(),
     );
     assert_eq!(files.json, expected);
-    schema()
-        .validate(&serde_json::from_str(&files.json).unwrap())
-        .unwrap();
+    let guide: Value = serde_json::from_str(&files.json).unwrap();
+    let advice = guide["workarounds"].as_str().unwrap();
+    for setting in [
+        "BLACK_NUM_WORKERS=1",
+        "DJANGO_TEST_PROCESSES=1",
+        "NX_DAEMON=false",
+        "NX_ISOLATE_PLUGINS=false",
+        "PGHOST=127.0.0.1",
+    ] {
+        let option = format!("-e {setting}");
+        assert!(advice.contains(&option), "{option}");
+        assert!(include_str!("../docs/problems.md").contains(&option));
+        sandyard::run::given_variables(&[setting.to_owned()]).unwrap();
+    }
+    for refused in ["NODE_OPTIONS=1", "PYTHONPATH=/tmp"] {
+        assert!(
+            sandyard::run::given_variables(&[refused.to_owned()]).is_err(),
+            "{refused}"
+        );
+    }
+    assert_eq!(guide["variables"], json!(["LANG"]));
+    schema().validate(&guide).unwrap();
     assert!(files.text.len() <= 1024);
     assert_eq!(
         files.text,
         concat!(
             "Generation 42\n",
-            "Live mode: true. Servers: 100. Published ports: 1. Key routes: 1. Push: true. Pull requests: true. Changes pending for next start: false.\n",
+            "Live mode: true. Servers: 100. Published ports: 1. Key routes: 1. Push: true. Pull requests: true. Model: false. Changes pending for next start: false.\n",
             "Read /run/sandyard/blocked for blocked servers. Read /run/sandyard/yard.json for the full inventory.\n",
-            "Named Unix sockets are blocked. Run TypeScript with node --import tsx, not tsx. Python 3.14 pools need set_start_method(\"spawn\").\n",
+            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx.\n",
             "Reopen yard.txt and yard.json on each use. Retry if generations differ. Trust yard.json for that generation.\n",
             "Commit finished work on the current branch. Tell the owner which commits to review and what remains uncommitted.\n",
             "Last delivery of the owner's commits: reported, 2023-11-14T22:13:20.000Z, to refs/sandyard/yours/main. ",
@@ -148,9 +170,9 @@ fn full_inventory_has_a_bounded_summary_and_matching_generation() {
         files.text,
         concat!(
             "Generation 18446744073709551615\n",
-            "Live mode: false. Servers: 0. Published ports: 0. Key routes: 1. Push: true. Pull requests: true. Changes pending for next start: false.\n",
+            "Live mode: false. Servers: 0. Published ports: 0. Key routes: 1. Push: true. Pull requests: true. Model: false. Changes pending for next start: false.\n",
             "Read /run/sandyard/blocked for blocked servers. Read /run/sandyard/yard.json for the full inventory.\n",
-            "Named Unix sockets are blocked. Run TypeScript with node --import tsx, not tsx. Python 3.14 pools need set_start_method(\"spawn\").\n",
+            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx.\n",
             "Reopen yard.txt and yard.json on each use. Retry if generations differ. Trust yard.json for that generation.\n",
             "Commit finished work on the current branch. Tell the owner which commits to review and what remains uncommitted.\n"
         )
@@ -294,6 +316,19 @@ fn a_long_or_hidden_name_of_a_branch_never_makes_the_summary_too_long() {
         }
         assert_eq!(files.json.contains(&branch), !hidden);
     }
+
+    // Exercise the longest delivery notice together with the extra server count.
+    state.last_sync_status = Some(DeliveryStatus::Unknown);
+    state.until_stop_servers = state.servers.clone();
+    state.synced_ref = None;
+    let files = state.render(u64::MAX).unwrap();
+    assert!(files.text.len() <= 1024);
+    assert!(
+        files
+            .text
+            .contains("100 servers close when this run stops.")
+    );
+    assert!(files.text.contains("whose name cannot be shown"));
 }
 
 #[test]
@@ -372,6 +407,10 @@ fn until_stop_servers_show_in_json_and_text_with_none_one_and_many() {
         lines.next().unwrap(),
         "1 server closes when this run stops."
     );
+    assert_eq!(
+        lines.next().unwrap(),
+        "Closes at stop: s0.example.test:443."
+    );
 
     // Many: the count and the list keep the order of `servers`.
     state.until_stop_servers = state.servers[..3].to_vec();
@@ -382,9 +421,9 @@ fn until_stop_servers_show_in_json_and_text_with_none_one_and_many() {
     let value: Value = serde_json::from_str(&files.json).unwrap();
     assert_eq!(value["until_stop_servers"], json!(state.servers[..3]));
     assert!(
-        files
-            .text
-            .contains("3 servers close when this run stops.\n"),
+        files.text.contains(
+            "3 servers close when this run stops.\nCloses at stop: s0.example.test:443, s1.example.test:443, s2.example.test:443.\n"
+        ),
         "{}",
         files.text
     );
@@ -430,10 +469,286 @@ fn the_text_limit_holds_with_marks_and_the_longest_last_delivery() {
             files.text
         );
         let sentence = if count == 1 {
-            "1 server closes when this run stops.\n"
+            "1 server closes when this run stops.\nCloses at stop: s0.example.test:443.\n"
         } else {
-            "100 servers close when this run stops.\n"
+            "100 servers close when this run stops.\nSee until_stop_servers in yard.json.\n"
         };
         assert!(files.text.contains(sentence), "{}", files.text);
     }
+}
+
+#[test]
+fn socket_advice_names_tested_versions_remaining_limits_and_untried_items() {
+    let page = include_str!("../docs/problems.md");
+    let files = inventory().render(1).unwrap();
+    let guide: Value = serde_json::from_str(&files.json).unwrap();
+    let advice = guide["workarounds"].as_str().unwrap();
+
+    for (label, text) in [("docs/problems.md", page), ("yard.json", advice)] {
+        for version in [
+            "19.0", "26.12.0", "2.4.0", "9.0.2", "6.1.4", "24.2.1", "2.5.0", "3.4", "10.11.14",
+            "4.23.16", "3.14.11", "24.24.0",
+        ] {
+            assert!(text.contains(version), "{label} missing version {version}");
+        }
+        for limit in [
+            "--diff",
+            "--jobs 0",
+            "--jobs 1",
+            "--parallel=2",
+            "NX_DAEMON=false",
+            "NX_ISOLATE_PLUGINS=false",
+            "No known workaround",
+            "could not create any Unix-domain sockets",
+            "without telling the owner",
+        ] {
+            assert!(text.contains(limit), "{label} missing limit {limit}");
+        }
+        for untried in ["MySQL", "get_context(\"spawn\")", "not tried"] {
+            assert!(
+                text.contains(untried),
+                "{label} missing untried notice {untried}"
+            );
+        }
+    }
+
+    for phrase in [
+        "_socket.socket.__init__",
+        "We did not try `multiprocessing.get_context(\"spawn\")` in a yard",
+        "MySQL was not tried",
+        "project configuration file was **not tried**",
+        "Real Claude Code or Codex sessions, other agents' variables",
+        "third-party Nx plugins, and other Nx commands were **not tried**",
+        "Running plugins in the main process instead",
+        "CLAUDECODE=1",
+        "CODEX_THREAD_ID=t1",
+        "set by hand",
+        "black --workers 1 --check .",
+        "TMUX_TMPDIR",
+        "out-tmp",
+        "initdb -D FOLDER --auth=trust",
+        "only outside a yard",
+    ] {
+        assert!(page.contains(phrase), "docs/problems.md missing {phrase}");
+    }
+    assert!(!page.contains("ends in `forkserver.py`"));
+    for phrase in [
+        "MariaDB with a project config file and MySQL were not tried",
+        "mariadb --no-defaults --protocol=tcp -h 127.0.0.1 -P PORT",
+        "while --jobs 1, --jobs 2 and bare --jobs failed",
+        "leave that choice to the project",
+        "Real Claude Code or Codex sessions, other agents' variables",
+        "third-party Nx plugins and other commands were not tried",
+        "Running plugins in the main process instead",
+        "CLAUDECODE=1",
+        "CODEX_THREAD_ID=t1",
+        "set by hand",
+        "We did not try get_context(\"spawn\") in a yard",
+        "only with --parallel without a number",
+    ] {
+        assert!(advice.contains(phrase), "yard.json missing {phrase}");
+    }
+}
+
+#[test]
+fn temporary_endpoint_is_named_beside_permanent_endpoint_and_matches_json() {
+    let mut state = inventory();
+    let permanent = AllowedServer {
+        host: "permanent.example.test".into(),
+        port: 443,
+    };
+    let temporary = AllowedServer {
+        host: "temporary.example.test".into(),
+        port: 8443,
+    };
+    state.servers = vec![permanent.clone(), temporary.clone()];
+    state.until_stop_servers = vec![temporary.clone()];
+
+    let files = state.render(7).unwrap();
+    let value: Value = serde_json::from_str(&files.json).unwrap();
+    schema().validate(&value).unwrap();
+    assert_eq!(value["servers"], json!([permanent, temporary]));
+    assert_eq!(value["until_stop_servers"], json!([temporary]));
+    assert!(
+        files.text.contains(
+            "1 server closes when this run stops.\nCloses at stop: temporary.example.test:8443.\n"
+        ),
+        "{}",
+        files.text
+    );
+    assert!(
+        !files.text.contains("permanent.example.test"),
+        "{}",
+        files.text
+    );
+}
+
+#[test]
+fn yard_with_socket_files_says_they_work_and_omits_socket_workarounds() {
+    let mut state = inventory();
+    state.socket_files = true;
+    let files = state.render(5).unwrap();
+    let value: Value = serde_json::from_str(&files.json).unwrap();
+    schema().validate(&value).unwrap();
+    assert_eq!(value["socket_files"], json!(true));
+    assert!(files.text.len() <= 1024, "{}", files.text);
+    assert!(
+        files.text.contains("Socket files work in yards here"),
+        "{}",
+        files.text
+    );
+    for forbidden in [
+        "They are blocked here",
+        "node --import tsx",
+        "set_start_method",
+        "PostgreSQL",
+        "Black",
+        "Django",
+        "workarounds",
+    ] {
+        assert!(
+            !files.text.contains(forbidden),
+            "yard.txt leaked {forbidden}: {}",
+            files.text
+        );
+    }
+    let restrictions = value["restrictions"].as_str().unwrap();
+    let workarounds = value["workarounds"].as_str().unwrap();
+    assert!(
+        restrictions.contains("Socket files work in yards here")
+            && !restrictions.contains("named Unix sockets"),
+        "{restrictions}"
+    );
+    assert!(
+        workarounds.contains("Gradle does not work")
+            && workarounds.contains("Socket files work in yards here"),
+        "{workarounds}"
+    );
+    for forbidden in [
+        "They are blocked here",
+        "node --import tsx",
+        "set_start_method",
+        "BLACK_NUM_WORKERS",
+        "DJANGO_TEST_PROCESSES",
+        "NX_DAEMON",
+        "PGHOST",
+        "autoflake",
+        "isort",
+        "dmypy",
+        "tmux",
+        "MariaDB",
+        "PostgreSQL",
+    ] {
+        assert!(
+            !workarounds.contains(forbidden),
+            "yard.json workarounds leaked {forbidden}: {workarounds}"
+        );
+    }
+    // Control: with socket_files = false, both files report the block and carry F197 workarounds.
+    state.socket_files = false;
+    let blocked = state.render(6).unwrap();
+    let blocked_value: Value = serde_json::from_str(&blocked.json).unwrap();
+    schema().validate(&blocked_value).unwrap();
+    assert_eq!(blocked_value["socket_files"], json!(false));
+    assert!(
+        blocked.text.contains("They are blocked here")
+            && blocked.text.contains("node --import tsx")
+            && blocked.text.contains("set_start_method"),
+        "{}",
+        blocked.text
+    );
+    assert!(
+        blocked_value["workarounds"]
+            .as_str()
+            .unwrap()
+            .contains("They are blocked here")
+            && blocked_value["workarounds"]
+                .as_str()
+                .unwrap()
+                .contains("BLACK_NUM_WORKERS=1"),
+        "{blocked_value}"
+    );
+}
+
+#[test]
+fn omp_yard_guide_says_sockets_are_blocked_by_agent_beside_claude() {
+    // OMP yard: sockets blocked because of the agent, with F197 workarounds intact.
+    let mut omp = inventory();
+    omp.socket_files = false;
+    omp.sockets_blocked_by_agent = true;
+    let omp_files = omp.render(10).unwrap();
+    let omp_json: Value = serde_json::from_str(&omp_files.json).unwrap();
+    schema().validate(&omp_json).unwrap();
+    assert!(omp_files.text.len() <= 1024, "{}", omp_files.text);
+    assert_eq!(omp_json["socket_files"], json!(false));
+    assert!(
+        omp_files
+            .text
+            .contains("Socket files: They are blocked here because this yard runs OMP."),
+        "{}",
+        omp_files.text
+    );
+    assert!(
+        omp_files.text.contains("node --import tsx"),
+        "{}",
+        omp_files.text
+    );
+    assert!(
+        omp_json["restrictions"]
+            .as_str()
+            .unwrap()
+            .contains("blocked for OMP on every system"),
+        "{omp_json}"
+    );
+    let omp_workarounds = omp_json["workarounds"].as_str().unwrap();
+    assert!(
+        omp_workarounds.contains("They are blocked here because this yard runs OMP")
+            && omp_workarounds.contains("BLACK_NUM_WORKERS=1"),
+        "{omp_workarounds}"
+    );
+
+    // Claude yard on an allowed system: sockets work, no OMP mention and no workarounds.
+    let mut claude_own = inventory();
+    claude_own.socket_files = true;
+    claude_own.sockets_blocked_by_agent = false;
+    let claude_files = claude_own.render(11).unwrap();
+    let claude_json: Value = serde_json::from_str(&claude_files.json).unwrap();
+    schema().validate(&claude_json).unwrap();
+    assert_eq!(claude_json["socket_files"], json!(true));
+    assert!(
+        claude_files
+            .text
+            .contains("Socket files work in yards here")
+            && !claude_files.text.contains("OMP")
+            && !claude_files.text.contains("node --import tsx"),
+        "{}",
+        claude_files.text
+    );
+    assert!(
+        !claude_json["workarounds"].as_str().unwrap().contains("OMP"),
+        "{claude_json}"
+    );
+
+    // Claude yard on a blocked system: ordinary block wording, no OMP mention.
+    let mut claude_blocked = inventory();
+    claude_blocked.socket_files = false;
+    claude_blocked.sockets_blocked_by_agent = false;
+    let blocked_files = claude_blocked.render(12).unwrap();
+    let blocked_json: Value = serde_json::from_str(&blocked_files.json).unwrap();
+    assert!(
+        blocked_files.text.contains("They are blocked here") && !blocked_files.text.contains("OMP"),
+        "{}",
+        blocked_files.text
+    );
+    assert!(
+        !blocked_json["restrictions"]
+            .as_str()
+            .unwrap()
+            .contains("OMP")
+            && !blocked_json["workarounds"]
+                .as_str()
+                .unwrap()
+                .contains("OMP"),
+        "{blocked_json}"
+    );
 }

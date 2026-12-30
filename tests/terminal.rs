@@ -859,6 +859,8 @@ fn what_steers_the_terminal_is_dropped_whole_and_split_in_every_way() {
         ("keyboard protocol query", b"\x1b[?u".to_vec()),
         ("keyboard protocol push", b"\x1b[>1u".to_vec()),
         ("keyboard lock", b"\x1b[2h".to_vec()),
+        ("erase the scrollback", b"\x1b[3J".to_vec()),
+        ("erase the scrollback and more", b"\x1b[3;2J".to_vec()),
         ("mode that is not known", b"\x1b[?1001h".to_vec()),
         (
             "one mode of two that is not known",
@@ -923,9 +925,9 @@ fn colour_and_cursor_movement_pass_unchanged_and_split_in_every_way() {
         b"\x1b[4:3m",
         b"\x1b[A\x1b[3B\x1b[2C\x1b[D\x1b[2E\x1b[F\x1b[10G",
         b"\x1b[H\x1b[12;40H\x1b[1;1f\x1b[5d",
-        b"\x1b[J\x1b[2J\x1b[K\x1b[2K\x1b[3P\x1b[2@\x1b[L\x1b[M",
+        b"\x1b[J\x1b[0J\x1b[1J\x1b[2J\x1b[K\x1b[2K\x1b[3P\x1b[2@\x1b[L\x1b[M",
         b"\x1b[S\x1b[T\x1b[1;24r\x1b[s\x1b[u",
-        b"\x1b7\x1b8\x1bM\x1bD\x1bE\x1bH\x1b=\x1b>\x1bc",
+        b"\x1b7\x1b8\x1bM\x1bD\x1bE\x1bH\x1b=\x1b>",
         b"\x1b(B\x1b(0\x1b)0\x1b#8",
         b"\x1b[2 q",
         b"\x1b[?25l\x1b[?25h\x1b[?1049h\x1b[?1049l\x1b[?2004h\x1b[?2004l",
@@ -941,6 +943,21 @@ fn colour_and_cursor_movement_pass_unchanged_and_split_in_every_way() {
     // Everything at once, as an agent with a progress bar prints it.
     let all: Vec<u8> = passed.concat();
     check(&all, &all);
+}
+
+/// `ESC c` would erase the scrollback on many terminals. In its place comes what it sets back,
+/// with an empty screen, so `reset` works in a yard.
+#[test]
+fn the_reset_of_the_terminal_keeps_the_scrollback() {
+    let soft: &[u8] = b"\x1b[?6l\x1b[r\x1b[?2026l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\x1b[?2004l\
+        \x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\
+        \x1b[?1015l\x1b(B\x0f\x1b[0m\x1b[H\x1b[2J";
+    check(b"<\x1bc>", &[b"<", soft, b">"].concat());
+    check(
+        b"<\x1b[1;3r\x1b(0\x1bc>",
+        &[b"<\x1b[1;3r\x1b(0", soft, b">"].concat(),
+    );
+    assert!(!soft.windows(3).any(|w| w == b"[3J"));
 }
 
 #[test]
@@ -2335,8 +2352,9 @@ fn the_reset_leaves_the_second_screen_whenever_it_may_be_shown() {
             r"printf '\033[?47lafter\n'",
             false,
         ),
-        // tmux clears the screen and stays there.
-        ("a whole reset", r"printf '\033[?1049hon\033c'", true),
+        // The filter puts the switch off before the reset in its place, as a terminal leaves the
+        // second screen for it. tmux would clear the screen and stay there.
+        ("a whole reset", r"printf '\033[?1049hon\033c'", false),
         // A terminal can pass over a long list or a sign that does not belong there.
         (
             "off in a list",
@@ -2350,7 +2368,10 @@ fn the_reset_leaves_the_second_screen_whenever_it_may_be_shown() {
         ),
     ] {
         let shown = shown_by(script);
-        let (_, reset) = shown.split_once('\x18').unwrap();
+        let (program, reset) = shown.split_once('\x18').unwrap();
+        if what == "a whole reset" {
+            assert!(program.contains("on\x1b[?1049l\x1b[?6l"), "{shown:?}");
+        }
         assert_eq!(reset.starts_with(LEAVE), leaves, "{what}: {shown:?}");
         assert_eq!(reset.matches("1049").count(), usize::from(leaves), "{what}");
         // Everything else is there for every run.
