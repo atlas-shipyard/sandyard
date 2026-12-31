@@ -713,8 +713,11 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     let Some(owner) = Owner::new() else { return };
     owner.rules("[limits]\ndisk_reserve = \"1GiB\"\n[shared]\nmemory = \"100GiB\"\n");
     // One yard asks for all but a part of the free memory, so a small program is enough.
-    let (available, usable_before) = free_mib();
-    let size = format!("{}M", available - 512);
+    // Flush dirty pages left by earlier work so `usable` and `available` agree, then size the
+    // yard from `usable` (the same figure `Free::of` checks).
+    everything_is_written();
+    let (_, usable_before) = free_mib();
+    let size = format!("{}M", usable_before - 512);
     let start = || {
         let words = [
             "--memory",
