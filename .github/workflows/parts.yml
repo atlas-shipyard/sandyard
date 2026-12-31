@@ -2,12 +2,18 @@
 # steps from ci.yml and says which part runs which of them, so there is only one list of steps. Checkout and
 # cache are here once more, because only GitHub can run them. `python3 tests/ci/parts.py list` shows the parts.
 #
-# A build of a branch starts only when a person asks for it: `gh workflow run parts.yml --ref BRANCH`, once
-# for each finished part, after ci.yml has passed in the Ubuntu machine. With `-f system=ubuntu-26.04` it
-# runs on that release. Its answer has a name of its own, so it never stands for the one of 24.04.
+# They run for each pull request to main, for a push to main, and when a person asks for a branch:
+# `gh workflow run parts.yml --ref BRANCH`. With `-f system=ubuntu-26.04` it runs on that release. Its answer
+# has a name of its own, so it never stands for the one of 24.04.
+#
+# Anybody can open a pull request, and its code runs here before a person has read it. So it gets a token that can
+# only read, no secret and no cache. Keep the event `pull_request`. `pull_request_target` and `workflow_run` would
+# give the code of a stranger the rights of this repository.
 name: CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -72,8 +78,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The commit itself, and not the merge that GitHub makes of it: main moves forward to exactly this
+          # commit. For the other events this is empty, and checkout takes theirs.
+          ref: ${{ github.event.pull_request.head.sha }}
 
+      # Not for a pull request. GitHub keeps what one saves away from main, but its own next run would take it: a
+      # commit could leave programs there that no later reader of the change sees.
       - name: Cache the dependencies
+        if: github.event_name != 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

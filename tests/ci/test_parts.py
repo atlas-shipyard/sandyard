@@ -188,6 +188,9 @@ class Parts(unittest.TestCase):
         # Only the key of the cache differs: each release has its own.
         self.assertTrue(cache["with"]["key"].startswith(system + "-cargo-"))
         cache["with"]["key"] = cache["with"]["key"].replace(system, "${{ runner.os }}")
+        # A pull request is tested at its own commit, and without a cache: it could leave programs there for its next run.
+        self.assertEqual(checkout["with"].pop("ref"), "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(cache.pop("if"), "github.event_name != 'pull_request'")
         self.assertEqual([checkout, cache], [step for step in STEPS if "uses" in step])
         self.assertEqual(job["steps"][-1]["run"], "/usr/bin/python3 -B tests/ci/parts.py run ${{ matrix.part }}")
         # The parts are left out only for a clear yes of the first job, which always asks on the system of a push.
@@ -216,12 +219,34 @@ class Parts(unittest.TestCase):
         self.assertEqual(job["runs-on"], system)
         self.assertEqual(one["runs-on"], "ubuntu-24.04")
         self.assertTrue(flow["concurrency"]["group"].endswith(system))
-        # `on` is a yes in YAML. A push to main runs the parts, and the one job runs only when a person asks.
-        self.assertEqual(flow[True]["push"], {"branches": ["main"]})
+        # `on` is a yes in YAML. A pull request and a push to main run the parts, and the one job runs only when a
+        # person asks.
+        self.assertEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch"})
+        self.assertEqual((flow[True]["pull_request"], flow[True]["push"]), ({"branches": ["main"]}, {"branches": ["main"]}))
         choice = flow[True]["workflow_dispatch"]["inputs"]["system"]
         self.assertEqual((choice["type"], choice["options"], choice["default"]),
                          ("choice", ["ubuntu-24.04", "ubuntu-26.04"], "ubuntu-24.04"))
         self.assertEqual(whole[True], {"workflow_dispatch": None})
+
+    def test_no_workflow_gives_the_code_of_a_stranger_a_right(self):
+        for file in sorted((parts.ROOT / ".github/workflows").iterdir()):
+            text = file.read_text(encoding="utf-8")
+            flow = yaml.safe_load(text)
+            self.assertLessEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch"}, file.name)
+            self.assertEqual(flow["permissions"], {"contents": "read"}, file.name)
+            # Nobody has put a secret there yet, and none may come without a look at this. The words of a stranger,
+            # like a title or the name of a branch, must not become part of a command either.
+            self.assertNotRegex(text, r"\bsecrets\b\s*[.\[:]", file.name)
+            for name, job in flow["jobs"].items():
+                self.assertNotIn("secrets", job, name)
+                if "permissions" in job:
+                    self.assertEqual((file.name, name), ("parts.yml", "before"))
+                for step in job["steps"]:
+                    self.assertNotIn("github.event.", step.get("run", ""), step["name"])
+                    if "uses" in step:
+                        self.assertRegex(step["uses"], r"^actions/[a-z-]+@[0-9a-f]{40}$")
+                    if step.get("uses", "").startswith("actions/checkout@"):
+                        self.assertIs(step["with"]["persist-credentials"], False, name)
 
     @mock.patch.dict(os.environ, {"ImageOS": "ubuntu"})
     def test_steps_run_as_on_github(self):

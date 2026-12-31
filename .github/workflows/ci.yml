@@ -4,9 +4,10 @@
 # AppArmor rule, a network, another setting or Git 2.43 also goes into the group below that makes this
 # state, so that it does not stay SKIPPED.
 #
-# On GitHub, parts.yml runs these steps in parts side by side, for a push to main and when a person asks for
-# it. tests/ci/parts.py reads them here, so this is the only list. This job runs all of them one after the
-# other, as in the Ubuntu machine, and on GitHub only when a person asks for it. That takes hours.
+# On GitHub, parts.yml runs these steps in parts side by side, for a pull request, for a push to main and
+# when a person asks for it. tests/ci/parts.py reads them here, so this is the only list. This job runs all
+# of them one after the other, as in the Ubuntu machine, and on GitHub only when a person asks for it. That
+# takes hours.
 name: CI in one job
 
 on:
