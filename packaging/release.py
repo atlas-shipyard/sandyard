@@ -259,11 +259,21 @@ EXEMPT_SYSTEM_WORDS = frozenset({"sandyard", "ubuntu", "arch", "omarchy", "debia
 
 # Canonical supported-system slots for multi-system release pages: (system_key, required_kind, label).
 SUPPORTED_SYSTEM_SLOTS: tuple[tuple[str, str | None, str], ...] = (
-    ("arch", None, "Arch / Omarchy"),
+    ("arch", None, "Arch"),
     ("debian-13", "desktop", "Debian 13 (desktop)"),
     ("debian-13", "server", "Debian 13 (server)"),
     ("ubuntu-24.04", None, "Ubuntu 24.04"),
     ("ubuntu-26.04", None, "Ubuntu 26.04"),
+)
+# Canonical display order for automated suites on the release page:
+# (system_key, required_kind, label, always_list). Omarchy is listed only when its own evidence is supplied.
+PAGE_SYSTEM_SLOTS: tuple[tuple[str, str | None, str, bool], ...] = (
+    ("arch", None, "Arch", True),
+    ("omarchy", None, "Omarchy", False),
+    ("debian-13", "desktop", "Debian 13 (desktop)", True),
+    ("debian-13", "server", "Debian 13 (server)", True),
+    ("ubuntu-24.04", None, "Ubuntu 24.04", True),
+    ("ubuntu-26.04", None, "Ubuntu 26.04", True),
 )
 SESSION_SCRIPT_PATH = "tests/release/debian_session.py"
 SESSION_REQUIRED_CHECKS = ("logout", "linger", "restart", "encryption")
@@ -575,12 +585,14 @@ def load_release_run():
 
 
 # The short name of a system in the result column of the page.
-SYSTEM_FAMILY_NAMES = {"arch": "Arch / Omarchy", "omarchy": "Arch / Omarchy", "debian": "Debian 13", "ubuntu": "Ubuntu"}
+SYSTEM_FAMILY_NAMES = {"arch": "Arch", "omarchy": "Omarchy", "debian": "Debian 13", "ubuntu": "Ubuntu"}
 
 
 def system_key_for(os_id: str, os_version_id: str) -> str | None:
-    if os_id in ("arch", "omarchy"):
+    if os_id == "arch":
         return "arch"
+    if os_id == "omarchy":
+        return "omarchy"
     if os_id == "debian" and os_version_id == "13":
         return "debian-13"
     if os_id == "ubuntu" and os_version_id == "24.04":
@@ -588,6 +600,18 @@ def system_key_for(os_id: str, os_version_id: str) -> str | None:
     if os_id == "ubuntu" and os_version_id == "26.04":
         return "ubuntu-26.04"
     return None
+
+
+def auto_system_key(auto: AutoResults) -> str | None:
+    if auto.os_id == "arch" and auto.system.strip().lower().startswith("omarchy"):
+        return "omarchy"
+    return system_key_for(auto.os_id, auto.os_version_id) if auto.os_id else None
+
+
+def family_name_for(auto: AutoResults) -> str:
+    if auto_system_key(auto) == "omarchy":
+        return SYSTEM_FAMILY_NAMES["omarchy"]
+    return SYSTEM_FAMILY_NAMES[auto.os_id]
 
 
 def kind_for(desktop_check: str) -> str | None:
@@ -600,7 +624,9 @@ def kind_for(desktop_check: str) -> str | None:
 
 def slot_label(sys_key: str, kind: str) -> str:
     if sys_key == "arch":
-        return "Arch / Omarchy"
+        return "Arch"
+    if sys_key == "omarchy":
+        return "Omarchy"
     if sys_key == "debian-13":
         return "Debian 13 (desktop)" if kind == "desktop" else "Debian 13 (server)"
     if sys_key == "ubuntu-24.04":
@@ -2018,7 +2044,7 @@ def _missing_supported_slots(autos: Sequence[AutoResults]) -> list[str]:
     missing: list[str] = []
     for slot_sys, slot_kind, label in SUPPORTED_SYSTEM_SLOTS:
         present = any(
-            system_key_for(a.os_id, a.os_version_id) == slot_sys
+            auto_system_key(a) == slot_sys
             and (slot_kind is None or kind_for(a.desktop_check) == slot_kind)
             for a in autos
         )
@@ -3323,7 +3349,7 @@ def validate_results(
                     f"results have {run_auto.version!r}, expected {expected_version!r}"
                 )
 
-        sys_key = system_key_for(run_auto.os_id, run_auto.os_version_id) if run_auto.os_id else None
+        sys_key = auto_system_key(run_auto)
         kind = kind_for(run_auto.desktop_check) if run_auto.desktop_check else None
         if multi:
             if sys_key is None:
@@ -3608,13 +3634,13 @@ def md_cell(text: str) -> str:
 
 
 def ordered_autos(autos: Sequence[AutoResults]) -> list[tuple[str, str, AutoResults]]:
-    """Order automated runs canonically by SUPPORTED_SYSTEM_SLOTS (desktop before server)."""
+    """Order automated runs canonically by PAGE_SYSTEM_SLOTS (desktop before server)."""
     ordered: list[tuple[str, str, AutoResults]] = []
-    for slot_sys, slot_kind, label in SUPPORTED_SYSTEM_SLOTS:
+    for slot_sys, slot_kind, label, _always in PAGE_SYSTEM_SLOTS:
         matches = [
             a
             for a in autos
-            if system_key_for(a.os_id, a.os_version_id) == slot_sys
+            if auto_system_key(a) == slot_sys
             and (slot_kind is None or kind_for(a.desktop_check) == slot_kind)
         ]
         matches.sort(key=lambda a: 0 if kind_for(a.desktop_check) == "desktop" else 1)
@@ -3714,9 +3740,9 @@ def fast_release_section(
         raise ReleaseError(f"Invalid last full release version: {last_full_release!r}.")
 
     ubuntu_autos = [
-        a for a in autos if system_key_for(a.os_id, a.os_version_id) in FAST_UBUNTU_SLOTS
+        a for a in autos if auto_system_key(a) in FAST_UBUNTU_SLOTS
     ]
-    ubuntu_keys = {system_key_for(a.os_id, a.os_version_id) for a in ubuntu_autos}
+    ubuntu_keys = {auto_system_key(a) for a in ubuntu_autos}
     missing_ubuntu = [s for s in FAST_UBUNTU_SLOTS if s not in ubuntu_keys]
     if missing_ubuntu:
         raise ReleaseError(
@@ -3728,7 +3754,7 @@ def fast_release_section(
     prev_version = str(sample.get("previous_version", "")).strip()
     prev_sha = str(sample.get("previous_archive_sha256", "")).strip()
     auto_reqs = [r for r in requirements if not r.needs_person]
-    omarchy_tested = any(a.os_id == "omarchy" or "omarchy" in a.system.lower() for a in autos)
+    omarchy_tested = any(auto_system_key(a) == "omarchy" for a in autos)
 
     lines = [
         "",
@@ -3957,15 +3983,17 @@ def render_page(
         )
     else:
         lines.append("- **Automated checks by system:**")
-        for slot_sys, slot_kind, label in SUPPORTED_SYSTEM_SLOTS:
+        for slot_sys, slot_kind, label, always_list in PAGE_SYSTEM_SLOTS:
             matches = [
                 a
                 for a in autos
-                if system_key_for(a.os_id, a.os_version_id) == slot_sys
+                if auto_system_key(a) == slot_sys
                 and (slot_kind is None or kind_for(a.desktop_check) == slot_kind)
             ]
             matches.sort(key=lambda a: 0 if kind_for(a.desktop_check) == "desktop" else 1)
             if not matches:
+                if not always_list:
+                    continue
                 if fast:
                     lines.append(
                         f"  - **{label}:** first-try official-image check only (fast release; see [Fast release](#fast-release))."
@@ -4149,7 +4177,7 @@ def render_page(
                         not_on_labels.append(label)
                         continue
                     passed_labels.append(label)
-                    passed_families[SYSTEM_FAMILY_NAMES[a.os_id]] = None
+                    passed_families[family_name_for(a)] = None
                     tests = entry["tests"]
                     tb = entry["test_build"]
                     assert isinstance(tests, list) and isinstance(tb, list)
@@ -4174,7 +4202,12 @@ def render_page(
                 if req.cases:
                     shown = f"kept safe: {req.cases} of {req.cases}. {shown}"
                 if not_on_labels:
-                    result = f"passed on {' and '.join(passed_families)}"
+                    families = list(passed_families)
+                    if len(families) <= 2:
+                        family_text = " and ".join(families)
+                    else:
+                        family_text = ", ".join(families[:-1]) + " and " + families[-1]
+                    result = f"passed on {family_text}"
                     shown = (
                         f"Passed on {', '.join(passed_labels)}; "
                         f"not on this system on {', '.join(not_on_labels)}. {shown}"
@@ -4285,7 +4318,400 @@ def render_page(
     if arm64:
         lines.extend([ARM64_ONLY_PCS, ""])
     lines.extend([*evidence, ""])
-    return "\n".join(lines)
+    page_text = "\n".join(lines)
+    system_problems = check_page_systems(
+        page_text,
+        autos=autos,
+        sessions=sessions,
+        fast=fast,
+        first_try=first_try,
+        gate=gate,
+        measures=measures,
+        arm64=arm64,
+    )
+    if system_problems:
+        raise ReleaseError(system_problems)
+    return page_text
+
+
+_FIRST_TRY_LABEL_BY_KEY: dict[str, str] = {
+    "arch": "Arch",
+    "debian-13-desktop": "Debian 13 (desktop)",
+    "debian-13": "Debian 13 (server)",
+    "ubuntu-24.04": "Ubuntu 24.04",
+    "ubuntu-26.04": "Ubuntu 26.04",
+}
+_FIRST_TRY_KEY_BY_ROW_LABEL: dict[str, str] = {
+    "Arch (official image)": "arch",
+    "Arch (Omarchy not tried)": "arch",
+    "Arch": "arch",
+    "Debian 13 (desktop, from server image)": "debian-13-desktop",
+    "Debian 13 (server)": "debian-13",
+    "Ubuntu 24.04": "ubuntu-24.04",
+    "Ubuntu 26.04": "ubuntu-26.04",
+}
+_GATE_CI_LABEL_BY_KEY: dict[str, str] = {
+    "ubuntu-24.04": "Ubuntu 24.04",
+    "ubuntu-26.04": "Ubuntu 26.04",
+}
+_BULLET_RE = re.compile(r"^  - \*\*([^*]+):\*\* (.*)$")
+_ARCH_OMARCHY_RE = re.compile(r"\barch\s*/\s*omarchy\b", re.IGNORECASE)
+
+
+def _split_page_sections(page_text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {"": []}
+    current = ""
+    for line in page_text.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            sections.setdefault(current, [])
+            continue
+        sections[current].append(line)
+    return sections
+
+
+def _label_to_sys_key(label: str) -> tuple[str | None, str | None]:
+    if label == "Arch":
+        return "arch", None
+    if label == "Arch (desktop)":
+        return "arch", "desktop"
+    if label == "Arch (server)":
+        return "arch", "server"
+    if label == "Omarchy":
+        return "omarchy", None
+    if label == "Omarchy (desktop)":
+        return "omarchy", "desktop"
+    if label == "Omarchy (server)":
+        return "omarchy", "server"
+    if label == "Debian 13 (desktop)":
+        return "debian-13", "desktop"
+    if label == "Debian 13 (server)":
+        return "debian-13", "server"
+    if label == "Ubuntu 24.04":
+        return "ubuntu-24.04", None
+    if label == "Ubuntu 24.04 (desktop)":
+        return "ubuntu-24.04", "desktop"
+    if label == "Ubuntu 24.04 (server)":
+        return "ubuntu-24.04", "server"
+    if label == "Ubuntu 26.04":
+        return "ubuntu-26.04", None
+    if label == "Ubuntu 26.04 (desktop)":
+        return "ubuntu-26.04", "desktop"
+    if label == "Ubuntu 26.04 (server)":
+        return "ubuntu-26.04", "server"
+    return None, None
+
+
+def _split_family_list(text: str) -> list[str]:
+    parts: list[str] = []
+    for piece in text.split(","):
+        for sub in piece.split(" and "):
+            name = sub.strip()
+            if name:
+                parts.append(name)
+    return parts
+
+
+def _parse_not_shown_labels(text: str) -> list[str]:
+    """Extract system labels from `Label (reason), Label2 (reason2)`."""
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(text[start:i].strip())
+            start = i + 1
+    items.append(text[start:].strip())
+    labels: list[str] = []
+    for item in items:
+        if not item.endswith(")"):
+            continue
+        d = 0
+        open_idx = -1
+        for i in range(len(item) - 1, -1, -1):
+            if item[i] == ")":
+                d += 1
+            elif item[i] == "(":
+                d -= 1
+                if d == 0:
+                    open_idx = i
+                    break
+        if open_idx > 0:
+            label = item[:open_idx].strip()
+            if label:
+                labels.append(label)
+    return labels
+
+
+def check_page_systems(
+    page_text: str,
+    *,
+    autos: Sequence[AutoResults],
+    sessions: Sequence[SessionResults] = (),
+    fast: bool = False,
+    first_try: dict[str, dict] | None = None,
+    gate: GateResults | None = None,
+    measures: Sequence[MeasureResults] = (),
+    arm64: Arm64Release | None = None,
+) -> list[str]:
+    """Refuse any release page that names a system without matching supplied evidence."""
+    violations: list[str] = []
+    sections = _split_page_sections(page_text)
+
+    if _ARCH_OMARCHY_RE.search(page_text):
+        violations.append("generated page combines Arch and Omarchy as 'Arch / Omarchy'")
+
+    if arm64 is None:
+        if "Arm64" in sections or re.search(r"\b(?:64-bit\s+Arm64|On Arm64)\b", page_text):
+            violations.append("generated page names Arm64 without Arm64 evidence")
+
+    auto_keys: set[str] = set()
+    auto_pairs: set[tuple[str, str | None]] = set()
+    auto_labels: set[str] = set()
+    auto_families: set[str] = set()
+    auto_systems: set[str] = {a.system for a in autos if a.system}
+    for a in autos:
+        key = auto_system_key(a)
+        kind = kind_for(a.desktop_check) if a.desktop_check else None
+        if key is None:
+            continue
+        auto_keys.add(key)
+        auto_pairs.add((key, kind))
+        auto_families.add(family_name_for(a))
+        if kind is not None:
+            base = slot_label(key, kind)
+            auto_labels.add(base)
+            if key != "debian-13":
+                auto_labels.add(f"{base} ({kind})")
+        else:
+            auto_labels.add(slot_label(key, "server"))
+
+    has_omarchy = "omarchy" in auto_keys
+    required_slot_labels = {label for _sys, _kind, label in SUPPORTED_SYSTEM_SLOTS}
+    first_try_keys = set(first_try.keys()) if first_try else set()
+    first_try_labels = {
+        _FIRST_TRY_LABEL_BY_KEY[k] for k in first_try_keys if k in _FIRST_TRY_LABEL_BY_KEY
+    }
+    session_labels = {
+        f"Debian 13 ({s.kind})" for s in sessions if s.kind in ("desktop", "server")
+    }
+    gate_ci_labels = {
+        _GATE_CI_LABEL_BY_KEY[k]
+        for k in (gate.ci.keys() if gate is not None else ())
+        if k in _GATE_CI_LABEL_BY_KEY
+    }
+    measure_keys = {m.system for m in measures}
+
+    # 1. Systems section: automated checks and Debian 13 session checks.
+    sub_block = ""
+    for line in sections.get("Systems", []):
+        if line.startswith("- **Automated checks run on:** "):
+            rest = line[len("- **Automated checks run on:** ") :]
+            if not any(rest.startswith(f"{sys_name} ") for sys_name in auto_systems):
+                violations.append(
+                    f"generated page claims automated checks on {rest!r} without matching evidence"
+                )
+            sub_block = ""
+            continue
+        if line == "- **Automated checks by system:**":
+            sub_block = "auto"
+            continue
+        if line.startswith("- **Debian 13 session checks"):
+            sub_block = "session"
+            continue
+        if line.startswith("- **"):
+            sub_block = ""
+        else:
+            m_b = _BULLET_RE.match(line)
+            if m_b and sub_block == "auto":
+                label, rest = m_b.group(1).strip(), m_b.group(2).strip()
+                if rest == "not checked automatically for this release.":
+                    if label not in required_slot_labels:
+                        violations.append(
+                            f"generated page lists {label!r} under automated checks without matching evidence"
+                        )
+                elif rest.startswith("first-try official-image check only"):
+                    if not fast or label not in first_try_labels:
+                        violations.append(
+                            f"generated page claims first-try evidence for {label!r} without matching evidence"
+                        )
+                else:
+                    if label not in auto_labels:
+                        violations.append(
+                            f"generated page claims automated checks on {label!r} without matching evidence"
+                        )
+                    else:
+                        sys_key, label_kind = _label_to_sys_key(label)
+                        m_kind = re.search(r",\s*(desktop|server),\s*kernel\s+`", rest)
+                        claimed_kind = label_kind or (m_kind.group(1) if m_kind else None)
+                        if (
+                            sys_key is not None
+                            and claimed_kind is not None
+                            and (sys_key, claimed_kind) not in auto_pairs
+                            and (sys_key, None) not in auto_pairs
+                        ):
+                            violations.append(
+                                f"generated page claims {claimed_kind} automated checks on {label!r} without matching evidence"
+                            )
+            elif m_b and sub_block == "session":
+                label, rest = m_b.group(1).strip(), m_b.group(2).strip()
+                if not (
+                    rest.startswith("not run for this fast release")
+                    or rest.startswith("not checked by ")
+                ):
+                    if label not in session_labels:
+                        violations.append(
+                            f"generated page claims session checks on {label!r} without matching evidence"
+                        )
+        if (
+            not has_omarchy
+            and not line.startswith("- **Supported systems:**")
+            and not line.startswith("- **Person checks run on")
+            and "omarchy" in line.lower()
+        ):
+            violations.append(
+                f"generated page names Omarchy in Systems without Omarchy evidence: {line.strip()!r}"
+            )
+
+    # 2. Fast release section.
+    if "Fast release" in sections:
+        if not fast:
+            violations.append("generated page has a Fast release section without fast-release evidence")
+        fast_block = ""
+        for line in sections["Fast release"]:
+            if line.startswith("- **Automated release suites on"):
+                fast_block = "fast_auto"
+            elif line.startswith("- **Complete CI runs"):
+                fast_block = "fast_ci"
+            elif line.startswith("- **Judged start-time and idle-memory measurements"):
+                fast_block = "fast_measure"
+            elif line.startswith("- **") or line.startswith("|"):
+                fast_block = ""
+            else:
+                m_b = _BULLET_RE.match(line)
+                if m_b:
+                    label = m_b.group(1).strip()
+                    if fast_block == "fast_auto" and label not in auto_labels:
+                        violations.append(
+                            f"generated page claims fast-release suite on {label!r} without matching evidence"
+                        )
+                    elif fast_block == "fast_ci" and label not in gate_ci_labels:
+                        violations.append(
+                            f"generated page claims CI run on {label!r} without matching evidence"
+                        )
+                    elif fast_block == "fast_measure" and label not in measure_keys:
+                        violations.append(
+                            f"generated page claims measurement on {label!r} without matching evidence"
+                        )
+            if line.startswith("| ") and not line.startswith("| System |") and not line.startswith("| --- |"):
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if cells:
+                    row_label = cells[0]
+                    ft_key = _FIRST_TRY_KEY_BY_ROW_LABEL.get(row_label)
+                    if ft_key is None or ft_key not in first_try_keys:
+                        violations.append(
+                            f"generated page claims first-try result for {row_label!r} without matching evidence"
+                        )
+            if not has_omarchy and "omarchy" in line.lower() and "not tried" not in line.lower():
+                violations.append(
+                    f"generated page names Omarchy in Fast release without Omarchy evidence: {line.strip()!r}"
+                )
+
+    # 3. Verification results section: summary and table Result column.
+    for line in sections.get("Verification results", []):
+        m_sum = re.search(r"release suite\(s\) on ([^;]+);", line)
+        if m_sum:
+            for item in m_sum.group(1).split(","):
+                label = item.strip()
+                if label and label not in auto_labels:
+                    violations.append(
+                        f"generated page summary names {label!r} without matching evidence"
+                    )
+        if line.startswith("| "):
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) >= 3 and cells[0].isdigit():
+                result_cell = cells[2]
+                trimmed = result_cell
+                for suffix in (
+                    ", not in full on every system",
+                    ", repeated after a failure",
+                    ", with a test build",
+                ):
+                    if trimmed.endswith(suffix):
+                        trimmed = trimmed[: -len(suffix)]
+                if trimmed.startswith("passed on "):
+                    for fam in _split_family_list(trimmed[len("passed on ") :]):
+                        if fam not in auto_families:
+                            violations.append(
+                                f"generated page claims a requirement passed on {fam!r} without matching evidence"
+                            )
+                if not has_omarchy and "omarchy" in result_cell.lower():
+                    violations.append(
+                        f"generated page names Omarchy in result column without Omarchy evidence: {result_cell!r}"
+                    )
+        elif not has_omarchy and "omarchy" in line.lower():
+            violations.append(
+                f"generated page names Omarchy in Verification results without Omarchy evidence: {line.strip()!r}"
+            )
+
+    # 4. How each requirement was shown section.
+    for line in sections.get("How each requirement was shown", []):
+        m_num = re.match(r"^\d+\.\s+(.+)$", line)
+        if not m_num:
+            continue
+        body = m_num.group(1)
+        m_both = re.search(r"Passed on ([^;]+?);\s*not on this system on (.+?)\.(?:\s|$)", body)
+        if m_both:
+            for raw_list in (m_both.group(1), m_both.group(2)):
+                for item in raw_list.split(","):
+                    label = item.strip()
+                    if label and label not in auto_labels:
+                        violations.append(
+                            f"generated page cites {label!r} in requirement evidence without matching evidence"
+                        )
+        else:
+            for pat in (r"Passed on ([^;]+?)\.(?:\s|$)", r"not on this system on (.+?)\.(?:\s|$)"):
+                if m_part := re.search(pat, body):
+                    for item in m_part.group(1).split(","):
+                        label = item.strip()
+                        if label and label not in auto_labels:
+                            violations.append(
+                                f"generated page cites {label!r} in requirement evidence without matching evidence"
+                            )
+        if m_rep := re.search(r"Ran again alone: (.+?)(?:\. Not shown on:|$)", body):
+            for part in m_rep.group(1).split(";"):
+                sys_name, sep, _rest = part.strip().partition(":")
+                if sep and sys_name.strip() not in auto_systems:
+                    violations.append(
+                        f"generated page cites {sys_name.strip()!r} in Ran again alone without matching evidence"
+                    )
+        if m_ns := re.search(r"Not shown on: (.+)$", body):
+            allowed_ns = auto_labels | auto_systems
+            for lbl in _parse_not_shown_labels(m_ns.group(1)):
+                if lbl not in allowed_ns:
+                    violations.append(
+                        f"generated page cites {lbl!r} in Not shown on without matching evidence"
+                    )
+        if body.startswith("Measured by `tests/release/measure.py`"):
+            for sys_name in (*MEASURE_SYSTEMS, "omarchy"):
+                if re.search(rf"(?:^|[;:]\s*){re.escape(sys_name)}:", body) and sys_name not in measure_keys:
+                    violations.append(
+                        f"generated page cites measurement for {sys_name!r} without matching evidence"
+                    )
+        if (
+            not has_omarchy
+            and not body.startswith(("Person check (", "Not tested:"))
+            and "omarchy" in body.lower()
+        ):
+            violations.append(
+                f"generated page names Omarchy in requirement evidence without Omarchy evidence: {body!r}"
+            )
+
+    return violations
 
 
 def check_no_private_words(
@@ -4600,6 +5026,18 @@ def run_release(
         public=made_in_public(repo, commit),
     )
     check_page_version(page_text, version, rehearsal)
+    system_problems = check_page_systems(
+        page_text,
+        autos=autos,
+        sessions=sessions,
+        fast=fast,
+        first_try=first_try_records,
+        gate=gate,
+        measures=measures,
+        arm64=arm64,
+    )
+    if system_problems:
+        raise ReleaseError(system_problems)
     privacy_problems = check_no_private_words(page_text, forbidden=forbidden)
     if privacy_problems:
         raise ReleaseError(privacy_problems)

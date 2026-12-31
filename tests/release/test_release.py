@@ -4668,7 +4668,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{self.commit[:12]}`.\n"
             "- **Automated checks by system:**\n"
-            "  - **Arch / Omarchy:** Arch Linux, desktop, kernel `6.12.10-arch1-1`, at `2026-12-22T21:00:00Z` (2 passed, 1 not on this system, 1 not checked automatically).\n"
+            "  - **Arch:** Arch Linux, desktop, kernel `6.12.10-arch1-1`, at `2026-12-22T21:00:00Z` (2 passed, 1 not on this system, 1 not checked automatically).\n"
             "  - **Debian 13 (desktop):** Debian GNU/Linux 13 (trixie), desktop, kernel `6.12.122+deb13-amd64`, at `2026-12-22T21:10:00Z` (2 passed, 1 not on this system, 1 not checked automatically).\n"
             "  - **Debian 13 (server):** Debian GNU/Linux 13 (trixie), server, kernel `6.12.122+deb13-amd64`, at `2026-12-22T21:20:00Z` (2 passed, 1 not on this system, 1 not checked automatically).\n"
             "  - **Ubuntu 24.04:** Ubuntu 24.04.2 LTS, server, kernel `6.8.0-55-generic`, at `2026-12-22T21:30:00Z` (3 passed, 0 not on this system, 1 not checked automatically).\n"
@@ -4713,7 +4713,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             f"Every limit is described in full in [Limits of a yard]({release.DOCS_URL}limits.md):\n\n"
             f"{known_lines}\n\n"
             "## How each requirement was shown\n\n"
-            "1. Passed on Ubuntu 24.04, Ubuntu 26.04; not on this system on Arch / Omarchy, Debian 13 (desktop), Debian 13 (server). `setup::setup_and_remove`\n"
+            "1. Passed on Ubuntu 24.04, Ubuntu 26.04; not on this system on Arch, Debian 13 (desktop), Debian 13 (server). `setup::setup_and_remove`\n"
             "2. `install::a_fresh_user_installs_runs_a_yard_and_removes`; counterparts: `install::arch_empty_home_without_rust_installs_checks_and_runs_a_yard`, `install::debian_empty_home_without_rust_installs_checks_and_runs_a_yard`\n"
             "3. 1 of 2 with a test build. `foo::test_one` (test build), `foo::test_two`\n"
             "4. Person check (2026-12-22, Ubuntu 24.04 x86_64): Signed in via browser link and kept across restarts.\n"
@@ -4744,7 +4744,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, release.EXIT_OK, proc.stderr)
         cli_page = (out_cli / PAGE_NAME).read_text(encoding="utf-8")
-        self.assertIn("- **Arch / Omarchy:** Arch Linux, desktop,", cli_page)
+        self.assertIn("- **Arch:** Arch Linux, desktop,", cli_page)
         self.assertIn("- **Debian 13 (desktop):** passed on Debian GNU/Linux 13 (trixie),", cli_page)
 
     def test_missing_supported_systems_are_listed_not_left_out(self) -> None:
@@ -4767,7 +4767,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         )
         self.assertEqual(code, release.EXIT_OK)
         page = (out / PAGE_NAME).read_text(encoding="utf-8")
-        self.assertIn("  - **Arch / Omarchy:** not checked automatically for this release.", page)
+        self.assertIn("  - **Arch:** not checked automatically for this release.", page)
         self.assertIn("  - **Debian 13 (desktop):** not checked automatically for this release.", page)
         self.assertIn("  - **Ubuntu 26.04:** not checked automatically for this release.", page)
         self.assertIn(
@@ -5015,7 +5015,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn("checksum mismatch", str(ctx.exception))
         self.assertFalse((self.base / "refuse-sha").exists())
 
-        # 8. Duplicate system and kind (two Debian 13 server files, and Arch + Omarchy desktop).
+        # 8. Duplicate system and kind (two Debian 13 server files, two Arch desktop files, and two Omarchy desktop files).
         dup_debian_server = self.write_system_auto(
             "dup-debian-server.json",
             system="Debian GNU/Linux 13 (trixie)",
@@ -5031,6 +5031,21 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn("duplicate automated results", str(ctx.exception))
         self.assertFalse((self.base / "refuse-dup-debian").exists())
 
+        dup_arch = self.write_system_auto(
+            "dup-arch.json",
+            system="Arch Linux",
+            os_id="arch",
+            os_version_id="",
+            desktop_check="desktop checked",
+            kernel="6.12.10-arch1-1",
+            when="2026-12-22T21:04:00Z",
+            source=self.source,
+        )
+        with self.assertRaises(release.ReleaseError) as ctx:
+            run([ubuntu24, autos[0], dup_arch], (), "refuse-dup-arch")
+        self.assertIn("duplicate automated results for Arch (desktop)", str(ctx.exception))
+        self.assertFalse((self.base / "refuse-dup-arch").exists())
+
         omarchy = self.write_system_auto(
             "omarchy.json",
             system="Omarchy",
@@ -5041,10 +5056,20 @@ class MultiSystemReleaseTests(unittest.TestCase):
             when="2026-12-22T21:05:00Z",
             source=self.source,
         )
+        dup_omarchy = self.write_system_auto(
+            "dup-omarchy.json",
+            system="Omarchy",
+            os_id="omarchy",
+            os_version_id="",
+            desktop_check="desktop checked",
+            kernel="6.12.10-arch1-1",
+            when="2026-12-22T21:06:00Z",
+            source=self.source,
+        )
         with self.assertRaises(release.ReleaseError) as ctx:
-            run([ubuntu24, autos[0], omarchy], (), "refuse-dup-arch")
-        self.assertIn("duplicate automated results", str(ctx.exception))
-        self.assertFalse((self.base / "refuse-dup-arch").exists())
+            run([ubuntu24, omarchy, dup_omarchy], (), "refuse-dup-omarchy")
+        self.assertIn("duplicate automated results for Omarchy (desktop)", str(ctx.exception))
+        self.assertFalse((self.base / "refuse-dup-omarchy").exists())
 
         # 9. Unsupported system and invalid desktop_check.
         fedora = self.write_system_auto(
@@ -5099,6 +5124,181 @@ class MultiSystemReleaseTests(unittest.TestCase):
             run([ubuntu24, debian_server], [sessions[1], dup_sess], "refuse-sess-dup")
         self.assertIn("duplicate Debian 13 session results", str(ctx.exception))
         self.assertFalse((self.base / "refuse-sess-dup").exists())
+
+    def test_arch_and_omarchy_follow_evidence_and_refuse_unbacked_systems(self) -> None:
+        autos, sessions = self.five_system_files()
+        reason = "Debian has no such thing"
+        # Mark COMMON_ROW as not_on_system on Debian so the Result column prints passed family names.
+        for path in autos:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if payload["os_id"] == "debian":
+                entry = next(r for r in payload["results"] if r["requirement"] == self.COMMON_ROW)
+                entry.update(result="not_on_system", tests=[], test_build=[], detail=f"not on this system: {reason}")
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+        # 1. Arch alone without Omarchy: says "Arch" alone, never "Arch / Omarchy" or Omarchy in results.
+        with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+            page_arch = self.page_of("out-arch-only", autos, sessions)
+        self.assertNotIn("Arch / Omarchy", page_arch)
+        self.assertIn("  - **Arch:** Arch Linux, desktop,", page_arch)
+        self.assertNotIn("  - **Omarchy:**", page_arch)
+        self.assertIn(f"\n| 3 | {self.COMMON_ROW} | passed on Arch and Ubuntu, with a test build |\n", page_arch)
+        self.assertIn(
+            "1. Passed on Ubuntu 24.04, Ubuntu 26.04; not on this system on Arch, Debian 13 (desktop), Debian 13 (server).",
+            page_arch,
+        )
+        self.assertIn(
+            "3. Passed on Arch, Ubuntu 24.04, Ubuntu 26.04; not on this system on Debian 13 (desktop), Debian 13 (server).",
+            page_arch,
+        )
+
+        # 2. Arch + Omarchy desktop together: accepted, and Omarchy appears as its own system.
+        omarchy = self.write_system_auto(
+            "omarchy-desktop.json",
+            system="Omarchy",
+            os_id="omarchy",
+            os_version_id="",
+            desktop_check="desktop checked",
+            kernel="6.12.10-arch1-1",
+            when="2026-12-22T21:05:00Z",
+            source=self.source,
+        )
+        with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+            page_both = self.page_of("out-arch-and-omarchy", [*autos, omarchy], sessions)
+        self.assertNotIn("Arch / Omarchy", page_both)
+        self.assertIn("  - **Arch:** Arch Linux, desktop,", page_both)
+        self.assertIn("  - **Omarchy:** Omarchy, desktop,", page_both)
+        self.assertIn(
+            f"\n| 3 | {self.COMMON_ROW} | passed on Arch, Omarchy and Ubuntu, with a test build |\n",
+            page_both,
+        )
+        self.assertIn(
+            "1. Passed on Ubuntu 24.04, Ubuntu 26.04; not on this system on Arch, Omarchy, Debian 13 (desktop), Debian 13 (server).",
+            page_both,
+        )
+        self.assertIn(
+            "3. Passed on Arch, Omarchy, Ubuntu 24.04, Ubuntu 26.04; not on this system on Debian 13 (desktop), Debian 13 (server).",
+            page_both,
+        )
+
+        # 3. Omarchy whose /etc/os-release reports ID=arch and PRETTY_NAME="Omarchy" is still distinct from Arch.
+        omarchy_id_arch = self.write_system_auto(
+            "omarchy-id-arch.json",
+            system="Omarchy Linux",
+            os_id="arch",
+            os_version_id="",
+            desktop_check="desktop checked",
+            kernel="6.12.10-arch1-1",
+            when="2026-12-22T21:06:00Z",
+            source=self.source,
+        )
+        with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+            page_id_arch = self.page_of("out-omarchy-id-arch", [*autos, omarchy_id_arch], sessions)
+        self.assertIn("  - **Arch:** Arch Linux, desktop,", page_id_arch)
+        self.assertIn("  - **Omarchy:** Omarchy Linux, desktop,", page_id_arch)
+
+        # 4. Omarchy cannot silently satisfy the required Arch slot in an ordinary release.
+        with self.assertRaises(release.ReleaseError) as ctx:
+            with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+                release.run_release(
+                    repo=self.repo,
+                    expected_commit=self.commit,
+                    table_path=self.table,
+                    auto_paths=[omarchy, *autos[1:]],
+                    session_paths=sessions,
+                    person_path=self.person,
+                    out_dir=self.base / "out-omarchy-no-arch",
+                    rehearsal=False,
+                    os_release=self.ubuntu,
+                )
+        self.assertEqual(ctx.exception.problems, ["missing --auto for Arch"])
+        self.assertFalse((self.base / "out-omarchy-no-arch").exists())
+
+        # 5. check_page_systems accepts honest pages and refuses any page naming a system without evidence.
+        parsed_five = [release.parse_auto_results(p) for p in autos]
+        parsed_six = [*parsed_five, release.parse_auto_results(omarchy)]
+        parsed_sessions = [release.parse_session_results(p) for p in sessions]
+        self.assertEqual(release.check_page_systems(page_arch, autos=parsed_five, sessions=parsed_sessions), [])
+        self.assertEqual(release.check_page_systems(page_both, autos=parsed_six, sessions=parsed_sessions), [])
+
+        tampered_cases = [
+            (
+                "combined label in bullet",
+                page_arch.replace("  - **Arch:**", "  - **Arch / Omarchy:**", 1),
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "combined label even when Omarchy ran",
+                page_both.replace("  - **Arch:**", "  - **Arch / Omarchy:**", 1),
+                parsed_six,
+                parsed_sessions,
+            ),
+            (
+                "Omarchy bullet without Omarchy evidence",
+                page_both,
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "Omarchy in footnote without Omarchy evidence",
+                page_arch.replace(
+                    "not on this system on Arch, Debian 13 (desktop)",
+                    "not on this system on Arch, Omarchy, Debian 13 (desktop)",
+                ),
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "Omarchy in Result column without Omarchy evidence",
+                page_arch.replace("passed on Arch and Ubuntu", "passed on Arch, Omarchy and Ubuntu"),
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "Arch claimed without Arch evidence",
+                page_arch,
+                parsed_five[1:],
+                parsed_sessions,
+            ),
+            (
+                "Debian desktop session claimed without session evidence",
+                page_arch,
+                parsed_five,
+                [parsed_sessions[1]],
+            ),
+            (
+                "Arm64 named without Arm64 evidence",
+                page_arch + "\n## Arm64\n",
+                parsed_five,
+                parsed_sessions,
+            ),
+        ]
+        for label, bad_page, given_autos, given_sessions in tampered_cases:
+            with self.subTest(label=label):
+                problems = release.check_page_systems(
+                    bad_page, autos=given_autos, sessions=given_sessions
+                )
+                self.assertTrue(problems, f"expected refusal for {label}")
+
+        # 6. run_release refuses and writes nothing if the rendered page names an unbacked system.
+        out_tampered = self.base / "out-tampered-system"
+        with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+            with mock.patch.object(release, "render_page", return_value=page_both):
+                with self.assertRaises(release.ReleaseError) as ctx:
+                    release.run_release(
+                        repo=self.repo,
+                        expected_commit=self.commit,
+                        table_path=self.table,
+                        auto_paths=autos,
+                        session_paths=sessions,
+                        person_path=self.person,
+                        out_dir=out_tampered,
+                        rehearsal=False,
+                        os_release=self.ubuntu,
+                    )
+        self.assertIn("Omarchy", str(ctx.exception))
+        self.assertFalse(out_tampered.exists())
 
     def test_debian_is_exempt_from_privacy_check(self) -> None:
         text = "Supported systems: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04.\n"

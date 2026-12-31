@@ -3109,9 +3109,9 @@ def _make_measure(
 
 
 class TestFastReleasePageAndProtectedParts(unittest.TestCase):
-    # Exact SHA-256 digests of ordinary (non-fast) pages captured before adding --fast rendering.
+    # Exact SHA-256 digests of ordinary (non-fast) pages (updated when the Arch slot label changed from "Arch / Omarchy" to "Arch").
     ORDINARY_SINGLE_SHA256 = "2c0ce862e0fc8db62f7be8dfb44cdfbde547c09297ab53e42c9271121f452d24"
-    ORDINARY_MULTI_SHA256 = "4c96f71ab680f27e7fd74f01fdac41e66bb62b8f1e7f51b4375c46d7d90ec9a6"
+    ORDINARY_MULTI_SHA256 = "0cddcc57888b4ba486740ad1d4cba8d4aa9d51edf863ddaa75319c54c5c67595"
 
     def setUp(self) -> None:
         self.built = release.BuiltArchive(
@@ -3312,8 +3312,104 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         )
         self.assertIn("Omarchy was tested in the automated suite listed above", page_with)
         self.assertNotIn("Omarchy itself was not tried", page_with)
+        self.assertNotIn("Arch / Omarchy", page_with)
+        self.assertIn("  - **Arch:** first-try official-image check only", page_with)
+        self.assertIn("  - **Omarchy:** Omarchy Linux,", page_with)
+        self.assertEqual(
+            release.check_page_systems(
+                page_with,
+                autos=[self.u24, self.u26, self.omarchy, self.deb_srv, self.deb_desk],
+                sessions=[self.sess_srv, self.sess_desk],
+                fast=True,
+                first_try=self.five_ft,
+                gate=self.gate,
+                measures=self.five_measures,
+            ),
+            [],
+        )
         self.assertIn("Person checks supplied:** 1 passed, 0 not tested", page_with)
         self.assertNotIn("Not run for this fast release", page_with)
+
+        # 2b. Fast release without Omarchy says Arch alone and refuses tampered system claims.
+        self.assertNotIn("Arch / Omarchy", page)
+        self.assertIn("  - **Arch:** first-try official-image check only", page)
+        self.assertNotIn("  - **Omarchy:** Omarchy", page)
+        self.assertEqual(
+            release.check_page_systems(
+                page,
+                autos=[self.u24, self.u26],
+                fast=True,
+                first_try=self.five_ft,
+                gate=gate,
+            ),
+            [],
+        )
+        for bad_label, bad_page in (
+            (
+                "summary names Arch without Arch auto",
+                page.replace("on Ubuntu 24.04, Ubuntu 26.04;", "on Arch, Ubuntu 24.04, Ubuntu 26.04;"),
+            ),
+            (
+                "fast section claims Omarchy was tested without Omarchy auto",
+                page.replace(
+                    "Omarchy itself was not tried for this release; only the official Arch Linux cloud image was tested.",
+                    "Omarchy was tested in the automated suite listed above; the official-image first try used the official Arch Linux cloud image.",
+                ),
+            ),
+            (
+                "Omarchy marked first-try only",
+                page.replace(
+                    "  - **Arch:** first-try official-image check only",
+                    "  - **Omarchy:** first-try official-image check only",
+                ),
+            ),
+            (
+                "first-try table claims Omarchy without Omarchy auto",
+                page.replace("| Arch (Omarchy not tried) |", "| Omarchy |"),
+            ),
+        ):
+            with self.subTest(bad_label=bad_label):
+                self.assertTrue(
+                    release.check_page_systems(
+                        bad_page,
+                        autos=[self.u24, self.u26],
+                        fast=True,
+                        first_try=self.five_ft,
+                        gate=gate,
+                    ),
+                    bad_label,
+                )
+
+        # 2c. Fast release with both Arch and Omarchy keeps them separate in bullets and summary.
+        page_arch_omarchy = release.render_page(
+            version="0.7.0",
+            rehearsal=False,
+            build_os=self.os_info,
+            built=self.built,
+            requirements=self.reqs,
+            auto=[self.u24, self.u26, self.arch, self.omarchy],
+            person=None,
+            not_tested=[],
+            install_sha256="f" * 64,
+            fast=True,
+            first_try=self.five_ft,
+            last_full_release="0.6.0",
+            gate=self.gate,
+        )
+        self.assertNotIn("Arch / Omarchy", page_arch_omarchy)
+        self.assertIn("  - **Arch:** Arch Linux,", page_arch_omarchy)
+        self.assertIn("  - **Omarchy:** Omarchy Linux,", page_arch_omarchy)
+        self.assertIn("on Arch, Omarchy, Ubuntu 24.04, Ubuntu 26.04;", page_arch_omarchy)
+        self.assertEqual(
+            release.check_page_systems(
+                page_arch_omarchy,
+                autos=[self.u24, self.u26, self.arch, self.omarchy],
+                fast=True,
+                first_try=self.five_ft,
+                gate=self.gate,
+            ),
+            [],
+        )
         # 3. Normal 0.7 fast release: measures supplied WITHOUT --person.
         # Measurement rows (start time and idle memory) must be shown as measured with numbers and
         # comparison version (NOT "not run (fast release)"), while non-measurement person rows stay "not run".
