@@ -190,7 +190,12 @@ jobs:
 
       - name: Build everything once
         run: |
+          set -euo pipefail
           cargo test --locked --all-targets --no-run
+          # Use the same static probe in each test binary. The helpers still
+          # make and verify a separate runnable copy for every fixture.
+          rustc --edition=2024 -C target-feature=+crt-static tests/helpers/probe.rs -o target/ci-probe
+          echo "SANDYARD_TEST_PROBE=$PWD/target/ci-probe" >>"$GITHUB_ENV"
 
       - name: Check that every release requirement names existing tests
         run: |

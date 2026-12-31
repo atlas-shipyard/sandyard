@@ -841,6 +841,21 @@ class NothingFound(unittest.TestCase):
     def test_ci_keeps_source_lines_in_smaller_test_binaries(self):
         self.assertEqual(ENV.get("CARGO_PROFILE_TEST_DEBUG"), "line-tables-only")
 
+    def test_the_shared_probe_is_built_once_before_the_tests(self):
+        [step] = [one for one in STEPS if one["name"] == "Build everything once"]
+        self.assertIn(
+            "rustc --edition=2024 -C target-feature=+crt-static tests/helpers/probe.rs -o target/ci-probe",
+            step["run"],
+        )
+        self.assertIn('echo "SANDYARD_TEST_PROBE=$PWD/target/ci-probe" >>"$GITHUB_ENV"', step["run"])
+        helper = (parts.ROOT / "tests/helpers/mod.rs").read_text(encoding="utf-8")
+        self.assertIn('std::env::var_os("SANDYARD_TEST_PROBE")', helper)
+        for part, its in parts.plan(STEPS).items():
+            names = [one["name"] for one in its]
+            later = [one for one in its if parts.TESTS.search(one.get("run", ""))]
+            self.assertTrue(later, part)
+            self.assertLess(names.index("Build everything once"), names.index(later[0]["name"]), part)
+
     def test_a_step_without_its_log_is_red(self):
         def red(run):
             # Silent, because who runs this file may look for SKIPPED in its output.
