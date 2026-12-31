@@ -33,6 +33,19 @@ fn the_postgres_example_locates_the_server_on_ubuntu() {
 }
 
 #[test]
+fn the_pixi_wait_of_thirty_seconds_is_the_supervisors() {
+    let refusals = page("refusals.md");
+    assert!(
+        refusals.contains("the supervisor waited 30 seconds"),
+        "docs/refusals.md must say that the 30 seconds are the supervisor's"
+    );
+    assert!(
+        refusals.contains("no such limit"),
+        "docs/refusals.md must say that the look of sandyard check has no such limit"
+    );
+}
+
+#[test]
 fn the_install_page_lists_what_going_back_to_07_loses() {
     let page = page("install.md");
     let section = page
