@@ -2122,6 +2122,24 @@ mod tests {
         }
     }
 
+    /// Ports a publish test may keep. Empty when fewer than `LEAST_TEST_PORTS` remain, so the
+    /// caller falls back to a port the kernel picks.
+    fn ports_outside_ephemeral(low: u16, high: u16) -> Vec<u16> {
+        // `prove` binds 16384..32768 in its own test program. A number in that range can be
+        // taken between the moment this test lets it go and the bind that needs it.
+        let ports: Vec<u16> = (10_000..=u16::MAX)
+            .filter(|port| !(low..=high).contains(port) && !(16_384..32_768).contains(port))
+            .collect();
+        if ports.len() < LEAST_TEST_PORTS {
+            Vec::new()
+        } else {
+            ports
+        }
+    }
+
+    /// Enough numbers that tests running side by side do not share one port.
+    const LEAST_TEST_PORTS: usize = 32;
+
     fn non_ephemeral_ports() -> &'static [u16] {
         use std::sync::OnceLock;
         static PORTS: OnceLock<Vec<u16>> = OnceLock::new();
@@ -2135,14 +2153,7 @@ mod tests {
                     (low <= high).then_some((low, high))
                 })
                 .unwrap_or((32_768, 60_999));
-            let mut ports = Vec::new();
-            if high < u16::MAX {
-                ports.extend((high + 1)..=u16::MAX);
-            }
-            if low > 20_000 {
-                ports.extend(20_000..low);
-            }
-            ports
+            ports_outside_ephemeral(low, high)
         })
     }
 
@@ -3033,15 +3044,40 @@ mod tests {
     }
 
     #[test]
+    fn publish_test_ports_stay_clear_of_prove_and_need_enough_numbers() {
+        let check = |low: u16, high: u16| {
+            let ports = ports_outside_ephemeral(low, high);
+            assert!(
+                ports.len() >= LEAST_TEST_PORTS,
+                "{low}..{high}: {}",
+                ports.len()
+            );
+            assert!(
+                ports.iter().all(|port| !(low..=high).contains(port)),
+                "a publish test port lies in the ephemeral range {low}..{high}"
+            );
+            assert!(
+                ports.iter().all(|port| !(16_384..32_768).contains(port)),
+                "a publish test port lies where prove binds"
+            );
+        };
+        check(32_768, 60_999);
+        // A low ephemeral range still leaves numbers above it, and none of them may sit where prove binds.
+        check(1_024, 20_000);
+        // An ephemeral range that reaches the last number still leaves 10000..16384.
+        check(32_768, 65_535);
+        // One number above the range, and nothing below it: too few to share.
+        assert!(ports_outside_ephemeral(1_024, 65_534).is_empty());
+    }
+
+    #[test]
     fn bind_startup_for_holds_model_lock_across_bind_including_first_record() {
         let Some(kept) = keep_port() else {
             return;
         };
         let port = kept.port;
-        let_go(kept.v6);
-        if let Some(v4) = kept.v4 {
-            let_go(v4);
-        }
+        let mut kept_v4 = kept.v4;
+        let mut kept_v6 = Some(kept.v6);
 
         let dir =
             tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
@@ -3072,7 +3108,16 @@ mod tests {
                          cannot commit a conflicting reservation mid-bind"
                     );
                     saw_locked_during_bind = true;
-                    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p))
+                    assert_eq!(p, port);
+                    // The product binds `[::1]` itself. The IPv4 listener stays held until here.
+                    let_go(
+                        kept_v6
+                            .take()
+                            .expect("the reserved IPv6 listener is handed on once"),
+                    );
+                    Ok(kept_v4
+                        .take()
+                        .expect("the reserved IPv4 listener is handed on once"))
                 },
             )
         })
