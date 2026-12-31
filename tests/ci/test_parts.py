@@ -248,6 +248,23 @@ class Parts(unittest.TestCase):
                     if step.get("uses", "").startswith("actions/checkout@"):
                         self.assertIs(step["with"]["persist-credentials"], False, name)
 
+    def test_a_red_step_that_only_looks_does_not_stop_its_part(self):
+        names = {step["name"] for step in STEPS}
+        self.assertLessEqual({*parts.LOOKS, *parts.SPOILS}, names)
+        plan = parts.plan(STEPS)
+        tried = lambda part, red: [step["name"] for step in plan[part]][[step["name"] for step in plan[part]].index(red) + 1:]
+        goes_on = {step["name"] for its in plan.values() for step in its if "uses" not in step and parts.goes_on(step)}
+        # What was not tried after the red steps of a run on GitHub: five steps and three.
+        self.assertIn("Verify offline export and import", goes_on)
+        self.assertEqual(len([name for name in tried("walls", "Verify offline export and import") if not name.startswith("What ")]), 5)
+        self.assertIn(parts.YARDS, goes_on)
+        self.assertEqual(len([name for name in tried("memory", parts.YARDS) if not name.startswith("What ")]), 3)
+        # The controls: the later steps need what these make, or find a computer that is not as they expect.
+        for name in ("Install the packages", "Download and check nono 0.83.0", "Build everything once", "Take the rule and the installation away",
+                     "Install the helper, nono, the empty root folder and the rule", "Take one protection away at a time", *parts.SPOILS):
+            self.assertIn(name, names)
+            self.assertNotIn(name, goes_on)
+
     @mock.patch.dict(os.environ, {"ImageOS": "ubuntu"})
     def test_steps_run_as_on_github(self):
         def run(*steps):
@@ -267,6 +284,14 @@ class Parts(unittest.TestCase):
             note("one", "false\necho wrong >>OUT"), note("two", "echo wrong >>OUT"),
             note("end", "echo looked >>OUT", **{"if": "failure()"}),
             note("end2", "echo too >>OUT", **{"if": "failure()"})), (["one"], ["looked", "too"]))
+        # After red tests the part goes on, stays red, and looks after each red step. One that only makes something ends it.
+        self.assertEqual(run(
+            note("tests", ": cargo test\nfalse\necho wrong >>OUT"), note("Run clippy", "echo clippy >>OUT; false"),
+            note("fine", "echo fine >>OUT"), note("make", "false"), note("never", ": cargo test; echo wrong >>OUT"),
+            note("end", "echo looked >>OUT", **{"if": "failure()"})),
+            (["tests", "Run clippy", "make"], ["looked", "clippy", "looked", "fine", "looked"]))
+        self.assertEqual(run(note(parts.SPOILS[1], ": cargo test\necho ran >>OUT; false"), note("never", "echo wrong >>OUT")),
+                         ([parts.SPOILS[1]], ["ran"]))
         # A pipe that nobody reads gives an error and no signal, as in a step of GitHub.
         self.assertEqual(run(note("pipe", "(sleep 0.2; echo a || echo alive >>OUT) 2>/dev/null | true"))[1],
                          ["alive"])

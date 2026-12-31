@@ -61,6 +61,13 @@ SECTIONS = [
 SETUP = "Ubuntu setup and removal"
 PIXI = "install -m755 target/pixi/pixi target/debug/pixi"
 
+# After a red step the part goes on when the step only looked at something: a step with tests, or one of these. The
+# part stays red, and its log says more. After any other red step nothing more of the part runs.
+LOOKS = ("Check formatting", "Run clippy", "Check that every release requirement names existing tests",
+         "Build the archive as on a fresh computer")
+# These have tests too, but one that stops halfway leaves the computer in a state that the later steps do not expect.
+SPOILS = (SETUP, "Installing and removing", "The start without Bubblewrap", "Check with the normal rule and a rule that grants too much")
+
 COMMAND = re.compile(r"^cargo test --no-fail-fast((?: --test \w+)+) -- ", re.M)
 SKIPPED = "bash tests/ci/none.sh grep SKIPPED target/log\n"
 TAIL_ENDS = "bash tests/ci/none.sh systemctl --user list-units --all"
@@ -133,30 +140,47 @@ def variables(text):
     return {name: value for name, _, value in lines}
 
 
+def goes_on(step):
+    """Whether the later steps of a part still say something when this one is red."""
+    return step["name"] in LOOKS or step["name"] not in SPOILS and bool(TESTS.search(step["run"]))
+
+
+def run_step(env, added, step, script):
+    """Runs one step as GitHub does it. Returns its exit code."""
+    notes = script.with_suffix(".env")
+    script.write_text(step["run"], encoding="utf-8")
+    notes.touch()
+    print(f"::group::{step['name']}", flush=True)
+    began = time.monotonic()
+    # Signals as in a step of GitHub: Python would give SIGPIPE back to the programs and keep SIGXFSZ away.
+    code = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", script], cwd=ROOT, stdin=subprocess.DEVNULL, restore_signals=False,
+        preexec_fn=lambda: signal.signal(signal.SIGXFSZ, signal.SIG_DFL),
+        env={**os.environ, **{k: str(v) for k, v in {**env, **added, **(step.get("env") or {})}.items()},
+             "GITHUB_ENV": str(notes)}).returncode
+    added.update(variables(notes.read_text(encoding="utf-8")))
+    print(f"::endgroup::\n{'red' if code else 'ok'}, exit code {code}, {time.monotonic() - began:.0f} s: {step['name']}",
+          flush=True)
+    return code
+
+
 def run_steps(env, steps, folder):
-    """As GitHub does it: after a red step only those with failure() run. Returns the names of the red ones."""
+    """Runs the steps in order, and directly after a red one those with failure(). Returns the names of the red ones."""
+    # parts.yml has the steps with `uses` itself, before this program.
+    steps = [step for step in steps if "uses" not in step]
+    looks, steps = [step for step in steps if step.get("if")], [step for step in steps if not step.get("if")]
     red, added = [], {}
     for number, step in enumerate(steps):
-        # parts.yml has these steps itself, before this program.
-        if "uses" in step or bool(red) != bool(step.get("if")):
+        if not run_step(env, added, step, folder / f"{number}.sh"):
             continue
-        script, notes = folder / f"{number}.sh", folder / f"{number}.env"
-        script.write_text(step["run"], encoding="utf-8")
-        notes.touch()
-        print(f"::group::{step['name']}", flush=True)
-        began = time.monotonic()
-        # Signals as in a step of GitHub: Python would give SIGPIPE back to the programs and keep SIGXFSZ away.
-        code = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-eo", "pipefail", script], cwd=ROOT, stdin=subprocess.DEVNULL, restore_signals=False,
-            preexec_fn=lambda: signal.signal(signal.SIGXFSZ, signal.SIG_DFL),
-            env={**os.environ, **{k: str(v) for k, v in {**env, **added, **(step.get("env") or {})}.items()},
-                 "GITHUB_ENV": str(notes)}).returncode
-        added.update(variables(notes.read_text(encoding="utf-8")))
-        print(f"::endgroup::\n{'red' if code else 'ok'}, exit code {code}, {time.monotonic() - began:.0f} s: {step['name']}",
-              flush=True)
-        if code and not step.get("if"):
-            red.append(step["name"])
-            print(f"::error title=Red step::{step['name']}", flush=True)
+        red.append(step["name"])
+        print(f"::error title=Red step::{step['name']}", flush=True)
+        for look, one in enumerate(looks):
+            run_step(env, added, one, folder / f"{number}-{look}.sh")
+        if not goes_on(step):
+            print("".join(f"Not tried: {one['name']}\n" for one in steps[number + 1:]), end="", flush=True)
+            break
+        print("This part goes on. What is red from here on can also come from the red step.", flush=True)
     return red
 
 
