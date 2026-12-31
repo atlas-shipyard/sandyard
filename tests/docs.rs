@@ -33,6 +33,23 @@ fn the_postgres_example_locates_the_server_on_ubuntu() {
 }
 
 #[test]
+fn the_install_page_build_example_does_not_name_a_version_that_gets_old() {
+    let install = page("install.md");
+    let line = install
+        .lines()
+        .find(|line| line.contains("(source 0123456789ab)"))
+        .expect("docs/install.md names the source example");
+    assert!(
+        line.contains("version of this page"),
+        "the build example must follow the version of this page: {line}"
+    );
+    assert!(
+        !line.contains("sandyard 0."),
+        "the build example must not name a version number: {line}"
+    );
+}
+
+#[test]
 fn the_build_and_test_instructions_cover_both_ubuntu_versions() {
     let install = page("install.md");
     for step in [
